@@ -2,6 +2,7 @@
 //! Tree bodies are content-addressed; parent summaries authenticate exact bounds.
 //! A checkpoint serializes only the bounded packing frontier, never all field text.
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 type Result<T> = std::result::Result<T, String>;
 pub(crate) const PROFILE: &str = "rhx-immutable-content-v2";
 pub(crate) const CHUNK_BYTES: usize = 256 * 1024;
@@ -19,6 +20,11 @@ pub(crate) fn guard() -> Result<serde_json::Value> {
 pub(crate) trait BlockIo {
     fn read_block(&mut self, digest: &str) -> Result<Vec<u8>>;
     fn write_block(&mut self, body: &[u8]) -> Result<String>;
+    /// An implementation may retain verified immutable content by its digest.
+    /// Caller-supplied tree summaries are still compared on every `load`.
+    fn verified_block(&mut self, digest: &str) -> Result<VerifiedBlock> {
+        verified_tree_block(digest, &self.read_block(digest)?)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +45,70 @@ pub(crate) struct Record {
 enum Node {
     Leaf(Vec<Record>),
     Branch(Vec<TreeRef>),
+}
+
+/// Authenticated immutable block contents, never authority for a cursor or a
+/// requested tree reference. Only `verified_tree_block` can construct this value;
+/// sharing it preserves the private decoded node and its exact summary together.
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedBlock {
+    inner: Arc<VerifiedBlockData>,
+}
+#[derive(Debug)]
+struct VerifiedBlockData {
+    node: Node,
+    summary: TreeRef,
+    resident_bytes: usize,
+}
+impl VerifiedBlock {
+    pub(crate) fn digest(&self) -> &str {
+        &self.inner.summary.digest
+    }
+    /// Resident Rust storage including decoded vector/string capacities and
+    /// shared allocation bookkeeping. Allocator overhead and caller-held raw
+    /// bytes/cache entries are separate from this content charge.
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.inner.resident_bytes
+    }
+}
+
+fn ref_heap_bytes(root: &TreeRef) -> usize {
+    root.digest.capacity() + root.first.capacity() + root.last.capacity()
+}
+
+/// Authenticate and decode a bounded immutable tree body once. This checks the
+/// actual body, not a caller's reference; `load` binds that reference each time.
+pub(crate) fn verified_tree_block(digest: &str, raw: &[u8]) -> Result<VerifiedBlock> {
+    if raw.len() > BLOCK_BYTES || !digest_shape(digest) || crate::model::digest(raw) != digest {
+        return Err(fail("content hash differs"));
+    }
+    let node = decode(raw)?;
+    let summary = summary(&node, digest.to_owned())?;
+    let node_heap = match &node {
+        Node::Leaf(rows) => {
+            rows.capacity() * std::mem::size_of::<Record>()
+                + rows
+                    .iter()
+                    .map(|row| row.key.capacity() + row.value.capacity())
+                    .sum::<usize>()
+        }
+        Node::Branch(children) => {
+            children.capacity() * std::mem::size_of::<TreeRef>()
+                + children.iter().map(ref_heap_bytes).sum::<usize>()
+        }
+    };
+    let resident_bytes = std::mem::size_of::<VerifiedBlock>()
+        + std::mem::size_of::<VerifiedBlockData>()
+        + 2 * std::mem::size_of::<usize>()
+        + node_heap
+        + ref_heap_bytes(&summary);
+    Ok(VerifiedBlock {
+        inner: Arc::new(VerifiedBlockData {
+            node,
+            summary,
+            resident_bytes,
+        }),
+    })
 }
 fn fail(s: &str) -> String {
     format!("native content: {s}")
@@ -234,17 +304,13 @@ fn save<I: BlockIo + ?Sized>(io: &mut I, node: Node) -> Result<TreeRef> {
     }
     Ok(root)
 }
-fn load<I: BlockIo + ?Sized>(io: &mut I, root: &TreeRef) -> Result<Node> {
+fn load<I: BlockIo + ?Sized>(io: &mut I, root: &TreeRef) -> Result<VerifiedBlock> {
     checked_ref(root)?;
-    let raw = io.read_block(&root.digest)?;
-    if raw.len() > BLOCK_BYTES || crate::model::digest(&raw) != root.digest {
-        return Err(fail("content hash differs"));
-    }
-    let node = decode(&raw)?;
-    if summary(&node, root.digest.clone())? != *root {
+    let block = io.verified_block(&root.digest)?;
+    if block.inner.summary != *root {
         return Err(fail("content summary differs"));
     }
-    Ok(node)
+    Ok(block)
 }
 /// Direct references in one bounded content-tree node. Manifests own their own
 /// small list of tree roots; record payloads never invent additional references.
@@ -364,7 +430,9 @@ impl Builder {
     pub fn record_count(&self) -> u64 {
         self.records
     }
-    pub fn last_key(&self) -> Option<Vec<u8>> { self.last.clone() }
+    pub fn last_key(&self) -> Option<Vec<u8>> {
+        self.last.clone()
+    }
     pub fn last_record<I: BlockIo + ?Sized>(&self, io: &mut I) -> Result<Option<Record>> {
         if let Some(row) = self.pending.last() {
             return Ok(Some(row.clone()));
@@ -478,13 +546,18 @@ pub(crate) fn seek<I: BlockIo + ?Sized>(
     {
         return Ok(None);
     }
-    match load(io, root)? {
-        Node::Leaf(rows) => Ok(rows.into_iter().find(|r| {
-            bound.is_none_or(|key| r.key.as_slice() > key || (!strict && r.key.as_slice() == key))
-        })),
+    match &load(io, root)?.inner.node {
+        Node::Leaf(rows) => Ok(rows
+            .iter()
+            .find(|r| {
+                bound.is_none_or(|key| {
+                    r.key.as_slice() > key || (!strict && r.key.as_slice() == key)
+                })
+            })
+            .cloned()),
         Node::Branch(children) => {
             for child in children {
-                if let Some(row) = seek(io, Some(&child), bound, strict)? {
+                if let Some(row) = seek(io, Some(child), bound, strict)? {
                     return Ok(Some(row));
                 }
             }
@@ -513,11 +586,11 @@ pub(crate) fn floor<I: BlockIo + ?Sized>(
     if root.first.as_slice() > key {
         return Ok(None);
     }
-    match load(io, root)? {
-        Node::Leaf(rows) => Ok(rows.into_iter().rev().find(|r| r.key.as_slice() <= key)),
+    match &load(io, root)?.inner.node {
+        Node::Leaf(rows) => Ok(rows.iter().rev().find(|r| r.key.as_slice() <= key).cloned()),
         Node::Branch(children) => {
-            for child in children.into_iter().rev() {
-                if let Some(row) = floor(io, Some(&child), key)? {
+            for child in children.iter().rev() {
+                if let Some(row) = floor(io, Some(child), key)? {
                     return Ok(Some(row));
                 }
             }
@@ -533,14 +606,14 @@ pub(crate) fn visit<I: BlockIo + ?Sized>(
     let Some(root) = root else {
         return Ok(());
     };
-    match load(io, root)? {
+    match &load(io, root)?.inner.node {
         Node::Leaf(rows) => {
-            for row in &rows {
+            for row in rows {
                 f(row)?;
             }
         }
         Node::Branch(children) => {
-            for child in &children {
+            for child in children {
                 visit(io, Some(child), f)?;
             }
         }
@@ -575,7 +648,7 @@ pub(crate) fn range<I: BlockIo + ?Sized>(
         {
             return Ok(true);
         }
-        match load(io, root)? {
+        match &load(io, root)?.inner.node {
             Node::Leaf(items) => {
                 for row in items {
                     if bound.is_some_and(|k| {
@@ -591,12 +664,12 @@ pub(crate) fn range<I: BlockIo + ?Sized>(
                         return Ok(false);
                     }
                     *bytes += size;
-                    rows.push(row);
+                    rows.push(row.clone());
                 }
             }
             Node::Branch(children) => {
                 for child in children {
-                    if !walk(io, &child, bound, strict, limit, max_bytes, bytes, rows)? {
+                    if !walk(io, child, bound, strict, limit, max_bytes, bytes, rows)? {
                         return Ok(false);
                     }
                 }
@@ -781,7 +854,9 @@ impl JsonBuilder {
         bytes: &[u8],
     ) -> Result<()> {
         if self.tree.finished || self.tree.profile != PROFILE {
-            return Err(fail("JSON builder is complete or has an incompatible profile"));
+            return Err(fail(
+                "JSON builder is complete or has an incompatible profile",
+            ));
         }
         if offset != self.bytes || bytes.is_empty() || bytes.len() > CHUNK_BYTES {
             return Err(fail("JSON chunk append envelope differs"));
@@ -812,7 +887,9 @@ impl JsonBuilder {
     }
     pub fn finish<I: BlockIo + ?Sized>(&mut self, io: &mut I) -> Result<JsonValueRef> {
         if self.tree.finished || self.tree.profile != PROFILE {
-            return Err(fail("JSON builder is complete or has an incompatible profile"));
+            return Err(fail(
+                "JSON builder is complete or has an incompatible profile",
+            ));
         }
         if self.bytes == 0 {
             return Err(fail("empty JSON value"));
@@ -895,4 +972,145 @@ pub(crate) fn decode_gram(key: &[u8]) -> Result<(String, u64)> {
         return Err(fail("noncanonical gram key"));
     }
     Ok((gram, position))
+}
+
+#[cfg(test)]
+mod verified_block_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Memory {
+        bodies: BTreeMap<String, Vec<u8>>,
+        reads: usize,
+    }
+    impl BlockIo for Memory {
+        fn read_block(&mut self, digest: &str) -> Result<Vec<u8>> {
+            self.reads += 1;
+            self.bodies
+                .get(digest)
+                .cloned()
+                .ok_or_else(|| fail("fixture block absent"))
+        }
+        fn write_block(&mut self, body: &[u8]) -> Result<String> {
+            let digest = crate::model::digest(body);
+            self.bodies.insert(digest.clone(), body.to_vec());
+            Ok(digest)
+        }
+    }
+    #[derive(Default)]
+    struct Cached {
+        memory: Memory,
+        blocks: BTreeMap<String, VerifiedBlock>,
+    }
+    impl BlockIo for Cached {
+        fn read_block(&mut self, digest: &str) -> Result<Vec<u8>> {
+            self.memory.read_block(digest)
+        }
+        fn write_block(&mut self, body: &[u8]) -> Result<String> {
+            self.memory.write_block(body)
+        }
+        fn verified_block(&mut self, digest: &str) -> Result<VerifiedBlock> {
+            if let Some(block) = self.blocks.get(digest) {
+                return Ok(block.clone());
+            }
+            let block = verified_tree_block(digest, &self.read_block(digest)?)?;
+            self.blocks.insert(digest.to_owned(), block.clone());
+            Ok(block)
+        }
+    }
+    fn leaf() -> Node {
+        Node::Leaf(vec![
+            Record {
+                key: b"a".to_vec(),
+                value: b"first".to_vec(),
+            },
+            Record {
+                key: b"b".to_vec(),
+                value: b"second".to_vec(),
+            },
+        ])
+    }
+
+    #[test]
+    fn default_verification_rejects_hash_and_decoding_failures() {
+        let mut io = Memory::default();
+        let root = save(&mut io, leaf()).unwrap();
+        let block = io.verified_block(&root.digest).unwrap();
+        assert_eq!(block.digest(), root.digest);
+        assert!(block.resident_bytes() > std::mem::size_of::<VerifiedBlockData>());
+        let body = io.bodies.get_mut(&root.digest).unwrap();
+        body[0] ^= 1;
+        assert!(io.verified_block(&root.digest).is_err());
+        let malformed = b"not a tree block";
+        let digest = io.write_block(malformed).unwrap();
+        assert!(io.verified_block(&digest).is_err());
+    }
+
+    #[test]
+    fn cached_node_is_shared_but_every_requested_summary_is_checked() {
+        let mut io = Cached::default();
+        let root = save(&mut io, leaf()).unwrap();
+        let first = load(&mut io, &root).unwrap();
+        let second = load(&mut io, &root).unwrap();
+        assert!(Arc::ptr_eq(&first.inner, &second.inner));
+        assert_eq!(io.memory.reads, 1);
+
+        let mut changed = root.clone();
+        changed.count += 1;
+        assert!(load(&mut io, &changed).is_err());
+        changed = root.clone();
+        changed.last = b"c".to_vec();
+        assert!(load(&mut io, &changed).is_err());
+        changed = root.clone();
+        changed.height += 1;
+        assert!(load(&mut io, &changed).is_err());
+        changed = root.clone();
+        changed.digest = "0".repeat(64);
+        // Even a faulty adapter returning a verified block under the wrong key
+        // cannot authenticate the caller's different digest through `load`.
+        io.blocks.insert(changed.digest.clone(), first);
+        assert!(load(&mut io, &changed).is_err());
+        assert_eq!(io.memory.reads, 1);
+    }
+
+    #[test]
+    fn cached_readers_reuse_nodes_and_return_only_selected_records() {
+        let mut io = Cached::default();
+        let left = save(&mut io, leaf()).unwrap();
+        let right = save(
+            &mut io,
+            Node::Leaf(vec![Record {
+                key: b"c".to_vec(),
+                value: b"third".to_vec(),
+            }]),
+        )
+        .unwrap();
+        let root = save(&mut io, Node::Branch(vec![left, right])).unwrap();
+        assert_eq!(
+            seek(&mut io, Some(&root), Some(b"a"), true)
+                .unwrap()
+                .unwrap()
+                .key,
+            b"b"
+        );
+        assert_eq!(
+            floor(&mut io, Some(&root), b"z").unwrap().unwrap().key,
+            b"c"
+        );
+        assert_eq!(
+            range(&mut io, Some(&root), Some(b"a"), true, 4, 1024)
+                .unwrap()
+                .len(),
+            2
+        );
+        let mut keys = Vec::new();
+        visit(&mut io, Some(&root), &mut |row| {
+            keys.push(row.key.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(keys, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+        assert_eq!(io.memory.reads, 3);
+    }
 }

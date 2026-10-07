@@ -17,7 +17,8 @@ from typing import Any, Iterator, Mapping
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from .retained_rebuild_contract import RebuildContractError
 
-MAGIC = b"RHXBLK01"
+MAGIC = b"RHXPRP02"
+VERSION = 2
 HEADER = struct.Struct("<8sHHI32s32sQQ")
 HEADER_BYTES = 128
 FIELD_CHUNK = 1
@@ -25,6 +26,7 @@ PREPARED_CHUNK = 2
 FIELD_BEGIN = 3
 BATCH_STATE = 4
 UNIT_ERROR = 5
+PREPARED_TEXT = 6
 
 
 def _physical_integer(value: Any, bits: int) -> int:
@@ -122,7 +124,7 @@ class Frame:
 
 
 @dataclass(frozen=True)
-class Prepared:
+class PreparedText:
     frame: Frame
     request_digest: bytes
     source: int
@@ -131,7 +133,49 @@ class Prepared:
     cursor: FoldCursor
     folded_utf8: memoryview
     gram_count: int
-    gram_bytes: memoryview
+    sorted_records: int
+    gram_digest: bytes
+    gram_bytes: int
+    first_key: bytes
+    last_key: bytes
+
+
+@dataclass(frozen=True)
+class Prepared:
+    """An issued native sorted result; spans retain one immutable response."""
+    frame: Frame
+    text: PreparedText
+    response_digest: bytes
+    text_digest: bytes
+    gram_run: memoryview
+
+    @property
+    def request_digest(self) -> bytes:
+        return self.text.request_digest
+
+    @property
+    def source(self) -> int:
+        return self.text.source
+
+    @property
+    def field(self) -> int:
+        return self.text.field
+
+    @property
+    def segment(self) -> int:
+        return self.text.segment
+
+    @property
+    def cursor(self) -> FoldCursor:
+        return self.text.cursor
+
+    @property
+    def folded_utf8(self) -> memoryview:
+        return self.text.folded_utf8
+
+    @property
+    def gram_count(self) -> int:
+        return self.text.gram_count
 
 
 class FrameCodec:
@@ -146,9 +190,9 @@ class FrameCodec:
         self.max_payload = max_payload
 
     def encode(self, kind: int, unit: int, payload: bytes) -> bytes:
-        if kind not in (1, 2, 3, 4, 5) or len(payload) > self.max_payload:
+        if kind not in (1, 2, 3, 4, 5, 6) or len(payload) > self.max_payload:
             raise RebuildContractError("bulk record exceeds execution envelope")
-        header = HEADER.pack(MAGIC, 1, kind, 0, self.build, self.casefold,
+        header = HEADER.pack(MAGIC, VERSION, kind, 0, self.build, self.casefold,
                              _physical_integer(unit, 64), len(payload))
         digest = hashlib.sha256(header)
         digest.update(payload)
@@ -172,14 +216,17 @@ class FrameCodec:
             variant, name, _physical_integer(raw_bytes, 64), raw_digest,
         ))
 
-    def frames(self, data: bytes) -> Iterator[Frame]:
+    def frames(self, data: bytes | memoryview) -> Iterator[Frame]:
+        if not (type(data) is bytes or (type(data) is memoryview and data.readonly
+                and data.c_contiguous and data.ndim == 1 and data.format == "B" and type(data.obj) is bytes)):
+            raise RebuildContractError("native frame backing must be immutable bytes")
         view = memoryview(data)
         offset = 0
         while offset < len(view):
             if len(view) - offset < HEADER_BYTES:
                 raise RebuildContractError("truncated native frame header")
             magic, version, kind, flags, build, fold, unit, length = HEADER.unpack(view[offset:offset + 96])
-            if (magic != MAGIC or version != 1 or flags != 0 or kind not in (1, 2, 3, 4, 5)
+            if (magic != MAGIC or version != VERSION or flags != 0 or kind not in (1, 2, 3, 4, 5, 6)
                     or build != self.build or fold != self.casefold):
                 raise RebuildContractError("native frame binding or version differs")
             if length > self.max_payload or length > len(view) - offset - HEADER_BYTES:
@@ -194,32 +241,29 @@ class FrameCodec:
             yield Frame(kind, unit, digest, payload, view[offset:end])
             offset = end
 
-    def prepared(self, frame: Frame) -> Prepared:
-        if frame.kind != PREPARED_CHUNK:
-            raise RebuildContractError("expected prepared field chunk")
+    def prepared_text(self, frame: Frame) -> PreparedText:
+        """Decode bounded metadata, not the already native-sorted gram records.
+
+        Publication requires NativeBulk.inspect_sorted's issued-ticket check.
+        A reopened text frame derives authority from its frozen paired receipt,
+        never from this syntactic decoder or a caller-supplied sorted flag.
+        """
+        if frame.kind != PREPARED_TEXT:
+            raise RebuildContractError("expected prepared text frame")
         reader = _Reader(frame.payload)
         digest = bytes(reader.take(32))
         source, field, segment = reader.number("<Q"), reader.number("<I"), reader.number("<Q")
         cursor = reader.cursor()
+        count, records, gram_bytes = (reader.number("<Q") for _ in range(3))
+        gram_digest = bytes(reader.take(32))
+        first, last = bytes(reader.blob()), bytes(reader.blob())
         folded = reader.blob()
-        # One bounded chunk, never an entire scientific field.
-        bytes(folded).decode("utf-8", errors="strict")
-        count = reader.number("<Q")
-        if count > (len(reader.value) - reader.offset) // 13:
-            raise RebuildContractError("gram count exceeds returned frame")
-        start = reader.offset
-        for _ in range(count):
-            width = reader.number("<B")
-            if width not in (1, 2, 3):
-                raise RebuildContractError("invalid prepared gram width")
-            for _ in range(width):
-                reader.scalar()
-            position = reader.number("<Q")
-            if position + width > cursor.folded_scalars:
-                raise RebuildContractError("prepared position outside field prefix")
         reader.finish()
-        return Prepared(frame, digest, source, field, segment, cursor, folded,
-                        count, reader.value[start:])
+        if (records > count or records == 0 and (gram_bytes or first or last or gram_digest != hashlib.sha256(b"").digest())
+                or records > 0 and (gram_bytes < records * 17 or not first or first > last)):
+            raise RebuildContractError("prepared sorted run extent differs")
+        return PreparedText(frame, digest, source, field, segment, cursor, folded,
+                            count, records, gram_digest, gram_bytes, first, last)
 
     def batch_state(self, frame: Frame) -> dict[str, Any]:
         if frame.kind != BATCH_STATE or frame.unit != 0:
@@ -244,6 +288,16 @@ class NativeConstruction:
 
     def __init__(self, connection: sqlite3.Connection) -> None:
         self.connection = connection
+
+    def control(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        raw = self.connection.execute("SELECT rhx_bulk_control(?)", (canonical_json_bytes(request).decode(),)).fetchone()[0]
+        return loads_strict_json_object(raw)
+
+    def packed(self, request: Mapping[str, Any], body: bytes | memoryview = b"") -> Mapping[str, Any]:
+        if not self.connection.in_transaction:
+            raise RebuildContractError("packed transport requires its owning transaction")
+        raw = self.connection.execute("SELECT rhx_bulk_packed(?,?)", (canonical_json_bytes(request).decode(), body)).fetchone()[0]
+        return loads_strict_json_object(raw)
 
     def construct(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         if not self.connection.in_transaction:
@@ -275,22 +329,88 @@ class NativeBulk(NativeConstruction):
         if (self.configuration.get("configured") is not True
                 or self.configuration.get("build_digest") != config["build_digest"]):
             raise RebuildContractError("native preparation configuration differs", reason="binding_mismatch", operation="bulk_control")
+        expansion = self.configuration.get("max_expansion")
+        if type(expansion) is not int or expansion < 1:
+            raise RebuildContractError("native casefold expansion bound is missing", reason="binding_mismatch", operation="bulk_control")
+        # Actual admitted Folder metadata controls the physical chunk size.
+        # This only narrows the configured pool's permissive raw-unit envelope;
+        # arbitrary scientific fields continue across more chunks.
+        wire_limit = min(config["max_frame_payload"], config["max_response_bytes"] - 201)
+        chunk_limit = (wire_limit - 1024) // (124 * expansion) - 3
+        if chunk_limit < 4:
+            raise RebuildContractError("native casefold unit cannot fit the selected response envelope",
+                                       reason="resource_budget", operation="bulk_control")
+        self.config["max_chunk_bytes"] = min(config["max_chunk_bytes"], chunk_limit)
         self.codec = FrameCodec(config["build_digest"], self.configuration["casefold_digest"], config["max_frame_payload"])
-
-    def control(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
-        raw = self.connection.execute("SELECT rhx_bulk_control(?)", (canonical_json_bytes(request).decode(),)).fetchone()[0]
-        return loads_strict_json_object(raw)
 
     def prepare(self, frames: bytes = b"") -> tuple[tuple[Prepared, ...], Mapping[str, Any]]:
         output, state = self.prepare_raw(frames)
-        return tuple(self.codec.prepared(frame) for frame in output), state
+        return tuple(self.inspect_sorted(frame) for frame in output), state
+
+    def inspect_sorted(self, frame: Frame) -> Prepared:
+        """Validate one response against the native driver's issued ticket.
+
+        No semantic per-gram Python pass or source-content JSON transport. The
+        returned text/gram views hold the same immutable bounded response.
+        """
+        if frame.kind != PREPARED_CHUNK:
+            raise RebuildContractError("expected native sorted result")
+        raw = self.connection.execute("SELECT rhx_bulk_inspect_sorted(?)", (frame.raw,)).fetchone()[0]
+        value = loads_strict_json_object(raw)
+        keys = {"unit", "source", "field", "segment", "request_sha256", "response_sha256", "text_sha256", "gram_sha256",
+                "text_offset", "text_bytes", "gram_offset", "gram_bytes", "generated_occurrences", "sorted_records",
+                "first_key", "last_key", "cursor"}
+        if set(value) != keys:
+            raise RebuildContractError("native sorted inspection shape differs")
+        for name in ("unit", "source", "field", "segment", "text_offset", "text_bytes", "gram_offset", "gram_bytes",
+                     "generated_occurrences", "sorted_records"):
+            _physical_integer(value[name], 64)
+        digests = {}
+        for name in ("request_sha256", "response_sha256", "text_sha256", "gram_sha256"):
+            encoded = value[name]
+            if type(encoded) is not str or len(encoded) != 64 or any(c not in "0123456789abcdef" for c in encoded):
+                raise RebuildContractError("native sorted inspection digest differs")
+            digests[name] = bytes.fromhex(encoded)
+        def octets(name: str) -> bytes:
+            values = value[name]
+            if type(values) is not list or any(type(n) is not int or not 0 <= n <= 255 for n in values):
+                raise RebuildContractError("native sorted inspection boundary differs")
+            return bytes(values)
+        start, size, gram_start, gram_size = (value[name] for name in ("text_offset", "text_bytes", "gram_offset", "gram_bytes"))
+        if (value["unit"] != frame.unit or start != HEADER_BYTES + 8 or size < HEADER_BYTES
+                or gram_start != start + size + 8 or gram_start + gram_size != len(frame.raw)
+                or struct.unpack_from("<Q", frame.raw, HEADER_BYTES)[0] != size
+                or struct.unpack_from("<Q", frame.raw, start + size)[0] != gram_size):
+            raise RebuildContractError("native sorted inspection spans differ")
+        text_frames = tuple(self.codec.frames(frame.raw[start:start + size]))
+        if len(text_frames) != 1:
+            raise RebuildContractError("native sorted text frame differs")
+        text = self.codec.prepared_text(text_frames[0])
+        cursor = value["cursor"]
+        expected_cursor = {"raw_bytes": text.cursor.raw_bytes, "folded_scalars": text.cursor.folded_scalars,
+            "tail": [ord(char) for char in text.cursor.tail], "pending": list(text.cursor.pending), "finished": text.cursor.finished}
+        cursor_types = (type(cursor) is dict and set(cursor) == set(expected_cursor)
+            and type(cursor["finished"]) is bool
+            and all(type(cursor[name]) is int for name in ("raw_bytes", "folded_scalars"))
+            and all(type(cursor[name]) is list and all(type(n) is int for n in cursor[name]) for name in ("tail", "pending")))
+        if (not cursor_types or cursor != expected_cursor
+                or (text.frame.unit, text.source, text.field, text.segment, text.request_digest)
+                != (frame.unit, value["source"], value["field"], value["segment"], digests["request_sha256"])
+                or (text.gram_count, text.sorted_records, text.gram_bytes, text.gram_digest, text.first_key, text.last_key)
+                != (value["generated_occurrences"], value["sorted_records"], gram_size, digests["gram_sha256"], octets("first_key"), octets("last_key"))):
+            raise RebuildContractError("native sorted inspection metadata differs")
+        return Prepared(frame, text, digests["response_sha256"], digests["text_sha256"], frame.raw[gram_start:])
+
+    def acknowledge_sorted(self, item: Prepared) -> None:
+        self.control({"action": "acknowledge_sorted", "unit": item.frame.unit,
+            "request_sha256": item.request_digest.hex(), "response_sha256": item.response_digest.hex()})
 
     def prepare_raw(self, frames: bytes = b"") -> tuple[tuple[Frame, ...], Mapping[str, Any]]:
         """Receive a bounded response without serially decoding every gram.
 
         Envelope binding, extent, checksum and terminal-state checks stay here.
-        Each Prepared body still requires codec.prepared before publication;
-        the extraction owner can schedule those bounded frames separately.
+        Each result still requires native issued-ticket inspection before
+        publication; the extraction owner schedules those bounded frames.
         """
         raw = self.connection.execute("SELECT rhx_bulk_prepare(?)", (frames,)).fetchone()[0]
         if type(raw) is not bytes or len(raw) > self.max_response_bytes:

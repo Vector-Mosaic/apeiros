@@ -436,8 +436,14 @@ class RetainedJob:
         try:
             self.connection.execute("BEGIN IMMEDIATE")
             self.connection.set_progress_handler(interrupt_sql, 10_000)
+            byte_budget = min(resources["memory_bytes"] // 8, 64 * 1024 * 1024)
+            # Construction owns deadline/byte admission and a separate cap on
+            # zero-work transitions. This high safety count is not its ordinary
+            # transaction quantum; other independent component owners retain
+            # their existing selected row target.
+            rows = min(1_000_000, max(256, byte_budget // 16)) if previous["phase"] in {"ordinary_build", "temporal_build"} else 256
             successor = dict(operation(self.connection, {
-                "max_units": 256, "max_bytes": min(resources["memory_bytes"] // 8, 64 * 1024 * 1024),
+                "max_units": rows, "max_bytes": byte_budget,
                 "unit_target_ms": resources["unit_target_ms"],
                 "deadline_monotonic": deadline,
             }))

@@ -1,4 +1,4 @@
-//! Closed binary lexical-preparation transport, version 1 (all integers LE).
+//! Closed binary lexical-preparation transport, version 2 (all integers LE).
 //!
 //! Python/Core consumes THIS layout; source qualification and canonical source
 //! metadata stay with their existing Core owner, not a new native canonicalizer.
@@ -6,7 +6,7 @@
 //! the admitted Folder digest. Scientific strings/revisions are never narrowed
 //! to the transport's physical source/field/segment/unit ordinals.
 //!
-//! Header (128 bytes): magic `RHXBLK01` [0:8], version u16=1 [8:10], kind u16
+//! Header (128 bytes): magic `RHXPRP02` [0:8], version u16=2 [8:10], kind u16
 //! [10:12], flags u32=0 [12:16], build SHA256 [16:48], casefold SHA256 [48:80],
 //! unit u64 [80:88], payload length u64 [88:96], checksum [96:128]. Checksum is
 //! SHA256(header[0:96] || payload), NOT a payload-only or chained chunk digest.
@@ -20,11 +20,15 @@
 //! raw length u64, raw bytes. A field may span any number of byte-bounded frames.
 //! Raw UTF8 can split within a scalar; the cursor carries the incomplete prefix.
 //!
-//! Kind 2 PreparedChunk: request checksum[32], source u64, field u32, segment u64,
-//! successor cursor, folded UTF8 length u64 + bytes, gram count u64, then each
-//! gram (width u8 in 1..3, width u32 Unicode scalars, start u64). Rows are emitted
-//! by end position then width. Short-gram occurrences are externally deduplicated
-//! for membership; all trigram start positions remain exact folded-scalar offsets.
+//! Kind 2 PreparedSorted: text frame length u64 + complete kind6 frame, then gram
+//! run length u64 + strict RunFiles bytes (<u64 keylen,u64 valuelen,key,value>).
+//! Kind 6 PreparedText: request checksum[32], source u64, field u32, segment u64,
+//! successor cursor, generated occurrences u64, sorted records u64, gram bytes
+//! u64, gram SHA256[32], first key blob, last key blob, folded UTF8 blob. Empty
+//! grams use zero counts/extent, SHA256(empty), empty boundaries and no run file.
+//! The native producer derives/scans/sorts once; issued tickets admit exact result
+//! bytes. These transport hashes are not independent scientific authentication.
+//! RHXPRP02 is a different domain from the unchanged physical block RHXBLK02.
 //!
 //! Kind 3 FieldBegin: source u64, field u32, variant u8(root=0/delegated=1), name
 //! u8(id=0/title=1/content=2/relationships=3), total raw bytes u64, raw SHA256[32].
@@ -41,17 +45,18 @@
 //!
 //! Max payload is a caller-selected TRANSPORT/WORK UNIT budget, not a maximum
 //! scientific field size. Oversized input must be split, never dropped/truncated.
-use crate::bulk_prepare::{FoldCursor, Gram, PrepareJob, PreparedChunk};
+use crate::bulk_prepare::{FoldCursor, PrepareJob, PreparedSorted, PreparedText};
 use sha2::{Digest, Sha256};
 
 pub const HEADER_BYTES: usize = 128;
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const FIELD_CHUNK: u16 = 1;
 pub const PREPARED_CHUNK: u16 = 2;
 pub const FIELD_BEGIN: u16 = 3;
 pub const BATCH_STATE: u16 = 4;
 pub const UNIT_ERROR: u16 = 5;
-const MAGIC: &[u8; 8] = b"RHXBLK01";
+pub const PREPARED_TEXT: u16 = 6;
+const MAGIC: &[u8; 8] = b"RHXPRP02";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Binding {
@@ -100,7 +105,7 @@ pub struct UnitError {
 fn known_kind(kind: u16) -> bool {
     matches!(
         kind,
-        FIELD_CHUNK | PREPARED_CHUNK | FIELD_BEGIN | BATCH_STATE | UNIT_ERROR
+        FIELD_CHUNK | PREPARED_CHUNK | FIELD_BEGIN | BATCH_STATE | UNIT_ERROR | PREPARED_TEXT
     )
 }
 
@@ -279,60 +284,171 @@ pub fn decode_job(frame: &FrameView<'_>) -> Result<PrepareJob, String> {
     })
 }
 
-pub fn decode_prepared(frame: &FrameView<'_>) -> Result<PreparedChunk, String> {
-    let mut input = Reader::new(frame, PREPARED_CHUNK)?;
+pub fn decode_prepared_text(frame: &FrameView<'_>) -> Result<PreparedText, String> {
+    let mut input = Reader::new(frame, PREPARED_TEXT)?;
     let request_digest = input.take(32)?.try_into().unwrap();
     let source = input.u64()?;
     let field = input.u32()?;
     let segment = input.u64()?;
     let next = input.cursor()?;
+    let generated_occurrences = input.u64()?;
+    let sorted_records = input.u64()?;
+    let gram_bytes = input.u64()?;
+    let gram_digest = input.take(32)?.try_into().unwrap();
+    let first_key = input.blob()?.to_vec();
+    let last_key = input.blob()?.to_vec();
     let folded_utf8 = std::str::from_utf8(input.blob()?)
-        .map_err(|_| "prepared text is not UTF-8")?
+        .map_err(|_| "prepared text is not UTF8")?
         .to_owned();
-    let count =
-        usize::try_from(input.u64()?).map_err(|_| "bulk gram count exceeds address width")?;
-    // Smallest gram occupies 13 bytes. Check against remaining wire bytes before
-    // allocating from the untrusted count; the frame bound owns total admission.
-    if count > (input.bytes.len() - input.offset) / 13 {
-        return Err("bulk gram count exceeds payload".into());
-    }
-    let mut grams = Vec::new();
-    grams
-        .try_reserve_exact(count)
-        .map_err(|_| "cannot reserve bounded decoded grams")?;
-    for _ in 0..count {
-        let width = input.byte()?;
-        if !(1..=3).contains(&width) {
-            return Err("bulk gram width is invalid".into());
-        }
-        let mut scalars = ['\0'; 3];
-        for scalar in &mut scalars[..width as usize] {
-            *scalar = input.scalar()?;
-        }
-        let start = input.u64()?;
-        if start
-            .checked_add(width as u64)
-            .is_none_or(|end| end > next.folded_scalars)
-        {
-            return Err("bulk gram lies outside emitted field prefix".into());
-        }
-        grams.push(Gram {
-            width,
-            scalars,
-            start,
-        });
-    }
     input.finish()?;
-    Ok(PreparedChunk {
+    let text = PreparedText {
         unit: frame.unit,
         source,
         field,
         segment,
         request_digest,
         next,
+        generated_occurrences,
+        sorted_records,
+        gram_bytes,
+        gram_digest,
+        first_key,
+        last_key,
         folded_utf8,
-        grams,
+    };
+    validate_prepared_text(&text)?;
+    Ok(text)
+}
+
+fn validate_prepared_text(text: &PreparedText) -> Result<(), String> {
+    text.next.validate()?;
+    if text.sorted_records > text.generated_occurrences
+        || text.first_key.len() > 24
+        || text.last_key.len() > 24
+    {
+        return Err("prepared sorted descriptor counters/envelope differ".into());
+    }
+    if text.sorted_records == 0 {
+        let empty: [u8; 32] = Sha256::digest([]).into();
+        if text.gram_bytes != 0
+            || text.gram_digest != empty
+            || !text.first_key.is_empty()
+            || !text.last_key.is_empty()
+        {
+            return Err("prepared empty gram closure differs".into());
+        }
+    } else if text.gram_bytes
+        < text
+            .sorted_records
+            .checked_mul(16)
+            .ok_or("sorted descriptor overflow")?
+        || text.first_key.is_empty()
+        || text.first_key > text.last_key
+    {
+        return Err("prepared gram descriptor boundaries differ".into());
+    }
+    Ok(())
+}
+
+pub struct SortedView<'a> {
+    pub text: PreparedText,
+    pub text_offset: usize,
+    pub text_bytes: &'a [u8],
+    pub gram_offset: usize,
+    pub gram_bytes: &'a [u8],
+}
+
+/// Inspect only the closed transport and paired descriptor. The Driver must
+/// additionally compare the outer digest to its native-issued ticket. Cold
+/// construction admits the saved text/run pair through the frozen catalog.
+pub fn decode_sorted<'a>(
+    frame: &'a FrameView<'a>,
+    binding: &Binding,
+    max_payload: usize,
+) -> Result<SortedView<'a>, String> {
+    let mut input = Reader::new(frame, PREPARED_CHUNK)?;
+    let text_bytes = input.blob()?;
+    let text_offset = HEADER_BYTES + 8;
+    let text_frame = decode_frame(text_bytes, binding, max_payload)?;
+    if text_frame.unit != frame.unit {
+        return Err("nested prepared unit differs".into());
+    }
+    let text = decode_prepared_text(&text_frame)?;
+    let gram_offset = HEADER_BYTES + input.offset + 8;
+    let gram_bytes = input.blob()?;
+    input.finish()?;
+    if text.gram_bytes != gram_bytes.len() as u64 {
+        return Err("prepared run extent differs".into());
+    }
+    Ok(SortedView {
+        text,
+        text_offset,
+        text_bytes,
+        gram_offset,
+        gram_bytes,
     })
+}
+
+pub fn prepared_text_frame_bytes(text: &PreparedText) -> Result<usize, String> {
+    validate_prepared_text(text)?;
+    sum_bytes(&[
+        HEADER_BYTES,
+        52,
+        cursor_bytes(&text.next),
+        24,
+        32,
+        24,
+        text.first_key.len(),
+        text.last_key.len(),
+        text.folded_utf8.len(),
+    ])
+}
+
+pub fn encode_prepared_text(
+    binding: &Binding,
+    text: &PreparedText,
+    max_payload: usize,
+) -> Result<Vec<u8>, String> {
+    let mut output = Writer::new(binding, PREPARED_TEXT, text.unit, max_payload);
+    output.reserve_payload(prepared_text_frame_bytes(text)? - HEADER_BYTES)?;
+    output.push(&text.request_digest)?;
+    output.u64(text.source)?;
+    output.u32(text.field)?;
+    output.u64(text.segment)?;
+    output.cursor(&text.next)?;
+    output.u64(text.generated_occurrences)?;
+    output.u64(text.sorted_records)?;
+    output.u64(text.gram_bytes)?;
+    output.push(&text.gram_digest)?;
+    output.blob(&text.first_key)?;
+    output.blob(&text.last_key)?;
+    output.blob(text.folded_utf8.as_bytes())?;
+    Ok(output.finish())
+}
+
+pub fn sorted_frame_bytes(sorted: &PreparedSorted) -> Result<usize, String> {
+    if sorted.text.gram_bytes != sorted.gram_run.len() as u64 {
+        return Err("prepared run extent differs".into());
+    }
+    sum_bytes(&[
+        HEADER_BYTES,
+        16,
+        prepared_text_frame_bytes(&sorted.text)?,
+        sorted.gram_run.len(),
+    ])
+}
+
+pub fn encode_sorted(
+    binding: &Binding,
+    sorted: &PreparedSorted,
+    max_payload: usize,
+) -> Result<Vec<u8>, String> {
+    let mut output = Writer::new(binding, PREPARED_CHUNK, sorted.text.unit, max_payload);
+    output.reserve_payload(sorted_frame_bytes(sorted)? - HEADER_BYTES)?;
+    let text = encode_prepared_text(binding, &sorted.text, max_payload)?;
+    output.blob(&text)?;
+    output.blob(&sorted.gram_run)?;
+    Ok(output.finish())
 }
 
 pub fn decode_field_begin(frame: &FrameView<'_>) -> Result<FieldBegin, String> {
@@ -502,26 +618,6 @@ fn sum_bytes(parts: &[usize]) -> Result<usize, String> {
     })
 }
 
-pub fn prepared_frame_bytes(chunk: &PreparedChunk) -> Result<usize, String> {
-    let grams = chunk.grams.iter().try_fold(0usize, |total, gram| {
-        if !(1..=3).contains(&gram.width) {
-            return Err("noncanonical prepared gram".to_string());
-        }
-        total
-            .checked_add(9 + 4 * gram.width as usize)
-            .ok_or_else(|| "bulk encoded length overflow".to_string())
-    })?;
-    sum_bytes(&[
-        HEADER_BYTES,
-        52,
-        cursor_bytes(&chunk.next),
-        8,
-        chunk.folded_utf8.len(),
-        8,
-        grams,
-    ])
-}
-
 pub fn encode_job(
     binding: &Binding,
     job: &PrepareJob,
@@ -544,44 +640,6 @@ pub fn encode_job(
     output.cursor(&job.cursor)?;
     output.byte(u8::from(job.final_chunk))?;
     output.blob(&job.bytes)?;
-    Ok(output.finish())
-}
-
-pub fn encode_prepared(
-    binding: &Binding,
-    chunk: &PreparedChunk,
-    max_payload: usize,
-) -> Result<Vec<u8>, String> {
-    let mut output = Writer::new(binding, PREPARED_CHUNK, chunk.unit, max_payload);
-    output.reserve_payload(prepared_frame_bytes(chunk)? - HEADER_BYTES)?;
-    output.push(&chunk.request_digest)?;
-    output.u64(chunk.source)?;
-    output.u32(chunk.field)?;
-    output.u64(chunk.segment)?;
-    output.cursor(&chunk.next)?;
-    output.blob(chunk.folded_utf8.as_bytes())?;
-    output.u64(chunk.grams.len() as u64)?;
-    for gram in &chunk.grams {
-        if !(1..=3).contains(&gram.width)
-            || gram.scalars[gram.width as usize..]
-                .iter()
-                .any(|scalar| *scalar != '\0')
-        {
-            return Err("noncanonical prepared gram".into());
-        }
-        if gram
-            .start
-            .checked_add(gram.width as u64)
-            .is_none_or(|end| end > chunk.next.folded_scalars)
-        {
-            return Err("prepared gram lies outside field prefix".into());
-        }
-        output.byte(gram.width)?;
-        for scalar in &gram.scalars[..gram.width as usize] {
-            output.u32(*scalar as u32)?;
-        }
-        output.u64(gram.start)?;
-    }
     Ok(output.finish())
 }
 
@@ -679,11 +737,17 @@ mod tests {
         let folder =
             Folder::from_config(json!({"unicode_version":"test","mappings":[[223,"ss"]]})).unwrap();
         let chunk = prepare_chunk(&folder, &decoded, &AtomicBool::new(false)).unwrap();
-        let result = encode_prepared(&binding, &chunk, 4096).unwrap();
+        let sorted = crate::bulk_prepare::sort_prepared(chunk, &AtomicBool::new(false)).unwrap();
+        let result = encode_sorted(&binding, &sorted, 4096).unwrap();
+        let outer = decode_frame(&result, &binding, 4096).unwrap();
+        let decoded = decode_sorted(&outer, &binding, 4096).unwrap();
+        assert_eq!(decoded.text, sorted.text);
+        assert_eq!(decoded.gram_bytes, sorted.gram_run);
         assert_eq!(
-            decode_prepared(&decode_frame(&result, &binding, 4096).unwrap()).unwrap(),
-            chunk
+            &result[decoded.text_offset..decoded.text_offset + decoded.text_bytes.len()],
+            decoded.text_bytes
         );
+        assert_eq!(&result[decoded.gram_offset..], decoded.gram_bytes);
         assert!(decode_job(&decode_frame(&result, &binding, 4096).unwrap()).is_err());
     }
     #[test]
@@ -738,7 +802,14 @@ mod tests {
         writer.blob(b"").unwrap();
         writer.u64(u64::MAX).unwrap();
         let bytes = writer.finish();
-        assert!(decode_prepared(&decode_frame(&bytes, &binding, 4096).unwrap()).is_err());
+        assert!(
+            decode_sorted(
+                &decode_frame(&bytes, &binding, 4096).unwrap(),
+                &binding,
+                4096
+            )
+            .is_err()
+        );
         let mut invalid = job();
         invalid.cursor.tail = vec!['a'];
         assert!(encode_job(&binding, &invalid, 4096).is_err());

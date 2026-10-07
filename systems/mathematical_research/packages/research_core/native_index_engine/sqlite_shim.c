@@ -99,6 +99,7 @@ static void rhx_callback(sqlite3_context *context, int argc,
     unsigned char final_flag = 0;
     unsigned char hash_has_state = 1;
     size_t total = 0, output_length = 0;
+    size_t argument_total_limit;
     unsigned char *output;
     int index, failed = 0;
     sqlite3 *db = sqlite3_context_db_handle(context);
@@ -112,11 +113,16 @@ static void rhx_callback(sqlite3_context *context, int argc,
         sqlite3_result_error(context, "native index initialization is incomplete", -1);
         return;
     }
+    /* Packed transport has separately bounded descriptor TEXT and run BLOB.
+     * Neither argument grows beyond the existing envelope; native admission
+     * charges their actual copies/decoding before allocation. */
+    argument_total_limit = registration->operation == 17
+        ? RHX_ARGUMENT_BYTES * 2 : RHX_ARGUMENT_BYTES;
     for (index = 0; index < argc; ++index) {
         int bytes;
         /* save_content is JSON, JSON, BLOB with a JSON response. The first
          * two values retain the strict TEXT validation below. */
-        if (registration->binary && !(registration->operation == 14 && index < 2)) {
+        if (registration->binary && !(registration->operation == 14 && index < 2) && !(registration->operation == 17 && index == 0)) {
             if (registration->operation == 12 && index == 2) {
                 sqlite3_int64 flag;
                 if (sqlite3_value_type(values[index]) != SQLITE_INTEGER ||
@@ -141,7 +147,8 @@ static void rhx_callback(sqlite3_context *context, int argc,
             }
             arguments[index] = sqlite3_value_blob(values[index]);
             bytes = sqlite3_value_bytes(values[index]);
-            if (bytes < 0 || (size_t)bytes > RHX_ARGUMENT_BYTES - total) {
+            if (bytes < 0 || (size_t)bytes > RHX_ARGUMENT_BYTES ||
+                (size_t)bytes > argument_total_limit - total) {
                 sqlite3_result_error_toobig(context);
                 return;
             }
@@ -163,7 +170,8 @@ static void rhx_callback(sqlite3_context *context, int argc,
             return;
         }
         bytes = sqlite3_value_bytes(values[index]);
-        if (bytes < 0 || (size_t)bytes > RHX_ARGUMENT_BYTES - total) {
+        if (bytes < 0 || (size_t)bytes > RHX_ARGUMENT_BYTES ||
+            (size_t)bytes > argument_total_limit - total) {
             sqlite3_result_error_toobig(context);
             return;
         }
@@ -191,11 +199,11 @@ static void rhx_callback(sqlite3_context *context, int argc,
      */
     if (output_length > INT_MAX) {
         sqlite3_result_error_toobig(context);
-    } else if ((!registration->binary || registration->operation == 14 || failed) && !rhx_valid_utf8(output, output_length)) {
+    } else if ((!registration->binary || registration->operation == 14 || registration->operation == 16 || registration->operation == 17 || failed) && !rhx_valid_utf8(output, output_length)) {
         sqlite3_result_error(context, "native index response is not strict UTF-8", -1);
     } else if (failed) {
         sqlite3_result_error(context, (const char *)output, (int)output_length);
-    } else if (registration->binary && registration->operation != 14) {
+    } else if (registration->binary && registration->operation != 14 && registration->operation != 16 && registration->operation != 17) {
         sqlite3_result_blob(context, output, (int)output_length, SQLITE_TRANSIENT);
     } else {
         sqlite3_result_text(context, (const char *)output, (int)output_length,
@@ -222,7 +230,8 @@ int rx_extension_init(sqlite3 *db, char **error,
         {"rhx_bulk_prepare", 1, 9, 1}, {"rhx_bulk_construct", 1, 10, 0},
         {"rhx_bulk_control", 1, 11, 0}, {"rhx_sha256_step", 3, 12, 1},
         {"rhx_rebuild_reduce", 1, 13, 0}, {"rhx_save_content", 3, 14, 1},
-        {"rhx_rebuild_manifest", 1, 15, 0}
+        {"rhx_rebuild_manifest", 1, 15, 0},
+        {"rhx_bulk_inspect_sorted", 1, 16, 1}, {"rhx_bulk_packed", 2, 17, 1}
     };
     RhxShared *shared;
     sqlite3_stmt *active;

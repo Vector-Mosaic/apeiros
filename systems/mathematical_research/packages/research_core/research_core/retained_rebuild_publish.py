@@ -31,6 +31,7 @@ CONSTRUCTION_TABLES = (
     "rhx_bulk_work", "rhx_bulk_cursor", "rhx_bulk_output", "rhx_bulk_streams",
     "rhx_bulk_allocation", "rhx_bulk_manifest", "rhx_rebuild_fields", "rhx_rebuild_sources",
     "rhx_rebuild_lifetimes", "rhx_rebuild_json", "rhx_rebuild_pump_segments", "rhx_rebuild_runs",
+    "rhx_bulk_packed_input", "rhx_bulk_packed_state", "rhx_bulk_packed_output", "rhx_bulk_packed_modes",
 )
 
 

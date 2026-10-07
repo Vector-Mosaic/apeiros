@@ -44,6 +44,8 @@ fn operation(value: i32) -> &'static str {
         13 => "rebuild_reduce",
         14 => "save_content",
         15 => "rebuild_manifest",
+        16 => "bulk_inspect_sorted",
+        17 => "bulk_packed",
         _ => "unknown",
     }
 }

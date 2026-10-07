@@ -15,6 +15,8 @@ import sqlite3
 import stat
 import struct
 import tempfile
+from collections import OrderedDict
+from dataclasses import dataclass
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
@@ -29,6 +31,21 @@ RUN_DDL = (
     "consumed_records INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope,stream,run_id)) WITHOUT ROWID"
 )
 _LENGTHS = struct.Struct("<QQ")
+_REFERENCE = ("run_id", "byte_length", "record_count", "first_key", "last_key")
+
+
+def _identity(value):
+    return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns,
+            value.st_ctime_ns, value.st_mode, value.st_nlink)
+
+
+@dataclass(frozen=True)
+class _Resident:
+    body: bytes
+    identity: tuple
+    descriptor: tuple
+    generation: int
+    charge: int
 
 
 def _sync_directory(path: Path) -> None:
@@ -50,6 +67,198 @@ class RunFiles:
             raise RebuildContractError("run root is not an ordinary directory")
         self.root = root
         self.max_segment_bytes = max_segment_bytes
+        self._resident = OrderedDict()
+        self._resident_bytes = 0
+        self._residency_binding = None
+        self._resident_limit = 0
+        self._residency_generation = 0
+        self._strict = set()
+        self._pending_strict = set()
+        self._metrics = dict.fromkeys(("run_bytes_produced", "run_files_produced", "run_bytes_published_new",
+            "run_files_published_new", "run_files_reused", "run_auth_bytes", "run_read_bytes",
+            "run_cache_hit_bytes", "run_cache_misses", "run_strict_inspection_bytes"), 0)
+
+    def bind_residency(self, connection: sqlite3.Connection, epoch: str, max_bytes: int) -> None:
+        """Assign only the owner's cache share; rebind always drops old custody.
+
+        Main owns the aggregate memory envelope, including native's copied input,
+        SQLite buffers and the temporary read/BLOB transfer. Cache charges include
+        a conservative second byte extent plus descriptor/object overhead. No
+        fraction of global memory is independently claimed here.
+        """
+        if not isinstance(connection, sqlite3.Connection) or type(epoch) is not str or not epoch or type(max_bytes) is not int or max_bytes < 0:
+            raise RebuildContractError("invalid run residency binding")
+        self.invalidate_residency()
+        self._residency_binding = (connection, epoch)
+        self._resident_limit = max_bytes
+
+    def invalidate_residency(self) -> None:
+        """Call on failed/unknown COMMIT or rollback; SQL remains authoritative."""
+        self._resident.clear()
+        self._resident_bytes = 0
+        self._residency_generation += 1
+        self._strict.clear()
+        self._pending_strict.clear()
+
+    def close(self) -> None:
+        self.invalidate_residency()
+        self._residency_binding = None
+        self._resident_limit = 0
+
+    def measurement_snapshot(self) -> dict[str, int]:
+        """Attempt-local byte custody costs, not durable scientific progress.
+
+        These are not checkpointed scientific progress. Invalidate does not erase
+        cost already incurred; a reopened process starts a new measurement epoch.
+        Produced extents count complete publication attempts, including reuse;
+        inspection extents count completed native inspection requests, whose
+        cache hits/decode work and SQLite allocation are measured by their owners.
+        """
+        return {**self._metrics, "run_resident_bytes": self._resident_bytes,
+                "run_resident_entries": len(self._resident)}
+
+    def _descriptor(self, reference: Mapping[str, Any]) -> tuple:
+        self.path(reference["run_id"])
+        size, count = reference["byte_length"], reference["record_count"]
+        if (type(size) is not int or not 0 < size <= self.max_segment_bytes or type(count) is not int
+                or count <= 0 or type(reference["first_key"]) is not bytes or type(reference["last_key"]) is not bytes):
+            raise RebuildContractError("invalid packed run descriptor")
+        return tuple(reference[key] for key in _REFERENCE)
+
+    @contextmanager
+    def resident(self, reference: Mapping[str, Any], *, connection: sqlite3.Connection):
+        """Borrow authenticated immutable bytes, never cached catalog/EOF state.
+
+        Strict ordering is deliberately a separate native-earned fact. Every hit
+        reopens the protected path and checks its held identity before and after
+        borrowing; consumers read the immutable cached bytes, not mutable mmap.
+        """
+        descriptor_key = self._descriptor(reference)
+        generation = self._residency_generation
+        if self._residency_binding is None or self._residency_binding[0] is not connection:
+            raise RebuildContractError("run residency is not bound to this connection/attempt")
+        path = self.path(reference["run_id"])
+        entry = path.lstat()
+        if (not stat.S_ISREG(entry.st_mode) or entry.st_size != reference["byte_length"]
+                or entry.st_nlink != 1 or entry.st_mode & 0o222):
+            self.invalidate_residency()
+            raise RebuildContractError("resident run is no longer protected")
+        held = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        primary = None
+        candidate = None
+        try:
+            if _identity(os.fstat(held)) != _identity(entry):
+                raise RebuildContractError("resident run changed during opening")
+            cached = self._resident.get(descriptor_key)
+            if cached is not None:
+                if cached.identity != _identity(entry):
+                    raise RebuildContractError("resident run identity changed")
+                self._resident.move_to_end(descriptor_key)
+                self._metrics["run_cache_hit_bytes"] += len(cached.body)
+                candidate = cached
+            else:
+                self._metrics["run_cache_misses"] += 1
+                with os.fdopen(os.dup(held), "rb") as reader:
+                    body = reader.read(reference["byte_length"] + 1)
+                self._metrics["run_read_bytes"] += len(body)
+                self._metrics["run_auth_bytes"] += len(body)
+                if len(body) != reference["byte_length"] or hashlib.sha256(body).hexdigest() != reference["run_id"]:
+                    raise RebuildContractError("resident run content differs")
+                candidate = _Resident(body, _identity(entry), descriptor_key, generation,
+                    2 * len(body) + 2 * (len(reference["first_key"]) + len(reference["last_key"])) + 4096)
+            yield candidate
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            try:
+                if (generation != self._residency_generation or _identity(os.fstat(held)) != _identity(entry)
+                        or _identity(path.lstat()) != _identity(entry)):
+                    self.invalidate_residency()
+                    raise RebuildContractError("resident run changed during use")
+                if primary is None and candidate is not None and candidate.charge <= self._resident_limit:
+                    if descriptor_key not in self._resident:
+                        while self._resident and candidate.charge > self._resident_limit - self._resident_bytes:
+                            removed_key, removed = self._resident.popitem(last=False)
+                            self._resident_bytes -= removed.charge
+                            self._strict.discard(removed_key)
+                        self._resident[descriptor_key] = candidate
+                        self._resident_bytes += candidate.charge
+                    if descriptor_key in self._pending_strict:
+                        self._strict.add(descriptor_key)
+                self._pending_strict.discard(descriptor_key)
+            except Exception:
+                self.invalidate_residency()
+                if primary is None or isinstance(primary, GeneratorExit):
+                    raise
+            finally:
+                if primary is not None:
+                    self.invalidate_residency()
+                os.close(held)
+
+    def inspect_resident(self, reference: Mapping[str, Any], resident: _Resident, inspect) -> None:
+        """Cache only native strict inspection earned for these exact bytes."""
+        descriptor = self._descriptor(reference)
+        if (type(resident) is not _Resident or resident.descriptor != descriptor
+                or resident.generation != self._residency_generation):
+            raise RebuildContractError("strict inspection resident binding differs")
+        if descriptor not in self._strict:
+            request = {"action": "inspect", "sha256": reference["run_id"],
+                "records": reference["record_count"], "first_key": list(reference["first_key"]),
+                "last_key": list(reference["last_key"])}
+            result = inspect(request, resident.body)
+            self._metrics["run_strict_inspection_bytes"] += len(resident.body)
+            expected = {"sha256": reference["run_id"], "byte_count": reference["byte_length"],
+                        "record_count": reference["record_count"], "first_key": request["first_key"],
+                        "last_key": request["last_key"], "strict": True}
+            if result != expected:
+                raise RebuildContractError("native strict run inspection differs")
+            self._pending_strict.add(descriptor)
+
+    def publish_packed(self, body: bytes | memoryview, reference: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Durably publish native-authored framing without Python record rewrite.
+
+        This establishes byte custody only. It does not authorize strict/sorted
+        shortcuts from a caller's metadata; native inspection owns that fact.
+        """
+        reference = dict(zip(_REFERENCE, self._descriptor(reference)))
+        immutable = type(body) is bytes or (type(body) is memoryview and body.readonly
+            and body.c_contiguous and body.ndim == 1 and body.format == "B" and type(body.obj) is bytes)
+        if not immutable or len(body) != reference["byte_length"]:
+            raise RebuildContractError("packed run bytes differ from native descriptor")
+        self._metrics["run_auth_bytes"] += len(body)
+        if hashlib.sha256(body).hexdigest() != reference["run_id"]:
+            raise RebuildContractError("packed run bytes differ from native descriptor")
+        self._metrics["run_bytes_produced"] += len(body)
+        self._metrics["run_files_produced"] += 1
+        destination = self.path(reference["run_id"])
+        pending = self.root / (".publish-" + reference["run_id"])
+        existed = destination.exists()
+        if pending.exists():
+            self._finish_publication(reference["run_id"], len(body), pending)
+        elif existed:
+            self.verify(reference["run_id"], len(body))
+        else:
+            descriptor, name = tempfile.mkstemp(prefix=".run-", dir=self.root)
+            temporary = Path(name)
+            try:
+                with os.fdopen(descriptor, "wb") as output:
+                    output.write(body)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.chmod(temporary, 0o400)
+                os.rename(temporary, pending)
+                _sync_directory(self.root)
+                self._finish_publication(reference["run_id"], len(body), pending)
+            finally:
+                if temporary.exists():
+                    os.chmod(temporary, 0o600)
+                    temporary.unlink()
+        _sync_directory(self.root)
+        self._metrics["run_files_reused" if existed else "run_files_published_new"] += 1
+        if not existed:
+            self._metrics["run_bytes_published_new"] += len(body)
+        return {key: reference[key] for key in _REFERENCE}
 
     def publish(self, records: Iterable[tuple[bytes, bytes]]) -> Mapping[str, Any]:
         """Create one bounded sorted segment under the held job attempt lease.
@@ -87,6 +296,9 @@ class RunFiles:
             run_id = digest.hexdigest()
             destination = self.path(run_id)
             pending = self.root / (".publish-" + run_id)
+            existed = destination.exists()
+            self._metrics["run_bytes_produced"] += size
+            self._metrics["run_files_produced"] += 1
             # The deterministic pending name makes the only publication crash
             # window recoverable without a directory scan or deleting unknown
             # orphans. Protection precedes publication, never follows it.
@@ -102,6 +314,9 @@ class RunFiles:
             # Even reuse closes an earlier rename/fsync interruption before a
             # producer is allowed to commit a reference to this run.
             _sync_directory(self.root)
+            self._metrics["run_files_reused" if existed else "run_files_published_new"] += 1
+            if not existed:
+                self._metrics["run_bytes_published_new"] += size
             return {"run_id": run_id, "byte_length": size, "record_count": count,
                     "first_key": first, "last_key": last}
         finally:
@@ -171,6 +386,8 @@ class RunFiles:
                 if not block:
                     raise RebuildContractError("retained run is truncated")
                 digest.update(block)
+                self._metrics["run_read_bytes"] += len(block)
+                self._metrics["run_auth_bytes"] += len(block)
                 remaining -= len(block)
             if os.read(descriptor, 1) or digest.hexdigest() != run_id:
                 raise RebuildContractError("retained run content differs")
@@ -200,6 +417,23 @@ class RunFiles:
         with self._verified_file(run_id, expected_length):
             pass
 
+    def next_record_extent(self, reference: Mapping[str, Any], offset: int) -> int:
+        """Inspect only a fixed transport header after whole-run authentication."""
+        size = reference["byte_length"]
+        if type(offset) is not int or not 0 <= offset < size:
+            raise RebuildContractError("invalid next-record cursor")
+        with self._verified_file(reference["run_id"], size) as descriptor:
+            os.lseek(descriptor, offset, os.SEEK_SET)
+            header = os.read(descriptor, _LENGTHS.size)
+            self._metrics["run_read_bytes"] += len(header)
+            if len(header) != _LENGTHS.size:
+                raise RebuildContractError("truncated next run header")
+            key_size, value_size = _LENGTHS.unpack(header)
+            extent = _LENGTHS.size + key_size + value_size
+            if extent > size - offset:
+                raise RebuildContractError("next record exceeds run extent")
+            return extent
+
     def records(self, reference: Mapping[str, Any], *, offset: int = 0,
                 max_bytes: int | None = None) -> Iterator[tuple[bytes, bytes, int]]:
         """Read a validated segment prefix, returning exact successor byte offsets."""
@@ -215,6 +449,7 @@ class RunFiles:
             position = offset
             while position < size:
                 header = os.read(descriptor, _LENGTHS.size)
+                self._metrics["run_read_bytes"] += len(header)
                 if len(header) != _LENGTHS.size:
                     raise RebuildContractError("truncated immutable run record")
                 key_size, value_size = _LENGTHS.unpack(header)
@@ -224,6 +459,7 @@ class RunFiles:
                 if extent > budget - consumed:
                     return
                 key, value = os.read(descriptor, key_size), os.read(descriptor, value_size)
+                self._metrics["run_read_bytes"] += len(key) + len(value)
                 if len(key) != key_size or len(value) != value_size:
                     raise RebuildContractError("truncated immutable run record")
                 consumed += extent

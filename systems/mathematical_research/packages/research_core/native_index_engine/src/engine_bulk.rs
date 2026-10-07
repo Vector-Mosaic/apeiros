@@ -26,6 +26,19 @@ enum Control {
     },
     Status,
     Cancel,
+    AcknowledgeSorted {
+        unit: u64,
+        request_sha256: String,
+        response_sha256: String,
+    },
+    ConfigureAssembly {
+        memory_bytes: usize,
+        cache_bytes: usize,
+        packed_target_bytes: usize,
+        max_batch_bytes: usize,
+    },
+    DiscardAssembly,
+    AssemblyStatus,
 }
 
 fn digest_bytes(text: &str) -> Result<[u8; 32]> {
@@ -61,7 +74,10 @@ impl State {
                 max_response_bytes,
                 max_call_ms,
             } => {
-                if self.bulk_driver.is_some() || self.stage.is_some() {
+                if self.bulk_driver.is_some()
+                    || self.stage.is_some()
+                    || self.bulk_assembly.is_some()
+                {
                     return Err(
                         "bulk preparation is configured once before use on a fresh connection"
                             .into(),
@@ -108,17 +124,68 @@ impl State {
                         max_call_time: Duration::from_millis(max_call_ms),
                     },
                 )?;
+                let max_expansion = driver.max_expansion();
                 self.bulk_driver = Some(driver);
                 Ok(json!({"configured":true,"format_id":FORMAT_ID,
                     "projection_profile_digest":self.profile,"build_digest":build_digest,
-                    "casefold_digest":folder.digest}))
+                    "casefold_digest":folder.digest,"max_expansion":max_expansion}))
             }
             Control::Status => {
                 let usage = self.bulk_driver.as_ref().map(bulk_prepare::Driver::usage);
                 Ok(json!({"configured":usage.is_some(),
                     "reserved_bytes":usage.map(|value| value.0),
-                    "inflight_units":usage.map(|value| value.1)}))
+                    "inflight_units":usage.map(|value| value.1),
+                    "assembly":self.bulk_assembly.as_ref().map(|a|a.lock().map(|s|s.status()).map_err(|_|"assembly state poisoned")).transpose()?}))
             }
+            Control::AcknowledgeSorted {
+                unit,
+                request_sha256,
+                response_sha256,
+            } => {
+                self.bulk_driver
+                    .as_mut()
+                    .ok_or("bulk preparation not configured")?
+                    .acknowledge(
+                        unit,
+                        digest_bytes(&request_sha256)?,
+                        digest_bytes(&response_sha256)?,
+                    )?;
+                Ok(json!({"acknowledged":true,"unit":unit}))
+            }
+            Control::ConfigureAssembly {
+                memory_bytes,
+                cache_bytes,
+                packed_target_bytes,
+                max_batch_bytes,
+            } => {
+                if self.stage.is_some()
+                    || self.bulk_assembly.is_some()
+                    || self.bulk_driver.as_ref().is_some_and(|d| !d.is_drained())
+                {
+                    return Err("assembly configuration overlaps active preparation/save or prior configuration".into());
+                }
+                let assembly = crate::bulk_packed::Assembly::new(
+                    memory_bytes,
+                    cache_bytes,
+                    packed_target_bytes,
+                    max_batch_bytes,
+                )?;
+                self.bulk_driver = None;
+                let status = assembly.status();
+                self.bulk_assembly = Some(Arc::new(std::sync::Mutex::new(assembly)));
+                Ok(json!({"configured":true,"assembly":status}))
+            }
+            Control::DiscardAssembly => {
+                if let Some(assembly) = &self.bulk_assembly {
+                    assembly
+                        .lock()
+                        .map_err(|_| "assembly state poisoned")?
+                        .discard();
+                }
+                Ok(json!({"discarded":true,"durable_state_unchanged":true}))
+            }
+            Control::AssemblyStatus => Ok(json!({"configured":self.bulk_assembly.is_some(),
+                "assembly":self.bulk_assembly.as_ref().map(|a|a.lock().map(|s|s.status()).map_err(|_|"assembly state poisoned")).transpose()?})),
             Control::Cancel => {
                 let pending = self
                     .bulk_driver
@@ -131,7 +198,12 @@ impl State {
         }
     }
 
-    pub fn dispatch_binary(&mut self, db: crate::sql::Db, op: i32, args: &[&[u8]]) -> Result<Vec<u8>> {
+    pub fn dispatch_binary(
+        &mut self,
+        db: crate::sql::Db,
+        op: i32,
+        args: &[&[u8]],
+    ) -> Result<Vec<u8>> {
         if op == 14 {
             let result = (|| {
                 if args.len() != 3 {
@@ -143,11 +215,31 @@ impl State {
                     .map_err(|_| "native operation=save_content reason=internal_error; result encoding failed".into())
             })();
             if result.is_err() {
-                if let Some(stage) = self.stage.as_mut() { stage.poisoned = true; }
+                if let Some(stage) = self.stage.as_mut() {
+                    stage.poisoned = true;
+                }
             }
             return result;
         }
         match op {
+            16 if args.len() == 1 => serde_json::to_vec(
+                &self
+                    .bulk_driver
+                    .as_ref()
+                    .ok_or("bulk preparation not configured")?
+                    .inspect_sorted(args[0])?,
+            )
+            .map_err(|_| "cannot encode sorted inspection".into()),
+            17 if args.len() == 2 => {
+                let assembly = self
+                    .bulk_assembly
+                    .as_ref()
+                    .ok_or("bulk assembly memory not configured")?;
+                serde_json::to_vec(&crate::bulk_packed::dispatch_bytes(
+                    db, assembly, args[0], args[1],
+                )?)
+                .map_err(|_| "cannot encode packed response".into())
+            }
             9 if args.len() == 1 => self
                 .bulk_driver
                 .as_mut()
@@ -160,9 +252,9 @@ impl State {
                 && args[3][0] <= 1 =>
             {
                 let state = if args[3][0] == 0 { None } else { Some(args[0]) };
-                let result = crate::resumable_hash::step(state, args[1], args[2][0] == 1)
-                    .map_err(|error| {
-                        use crate::native_error::{failure, Reason};
+                let result = crate::resumable_hash::step(state, args[1], args[2][0] == 1).map_err(
+                    |error| {
+                        use crate::native_error::{Reason, failure};
                         use crate::resumable_hash::Error;
                         let reason = match error {
                             Error::InvalidState | Error::AlreadyFinalized => Reason::InvalidCursor,
@@ -171,7 +263,8 @@ impl State {
                             Error::ChunkTooLarge => Reason::ResourceBudget,
                         };
                         failure(12, reason, &error.to_string())
-                    })?;
+                    },
+                )?;
                 Ok(result.state)
             }
             _ => Err("unknown closed native binary operation/arity".into()),

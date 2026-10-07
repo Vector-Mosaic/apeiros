@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 import sqlite3
 import struct
+import tempfile
 import time
 import unittest
 
@@ -80,7 +82,7 @@ class NativeBulkTransportTests(unittest.TestCase):
             raw = text.encode()
             cursor = struct.pack("<QQBBB", 0, 0, 0, 0, 0)
             body = struct.pack("<QIQ", unit, 2, 0) + cursor + b"\x01" + struct.pack("<Q",len(raw)) + raw
-            header = b"RHXBLK01" + struct.pack("<HHI", 1, 1, 0) + build + folder + struct.pack("<QQ",unit,len(body))
+            header = b"RHXPRP02" + struct.pack("<HHI", 2, 1, 0) + build + folder + struct.pack("<QQ",unit,len(body))
             return header + hashlib.sha256(header + body).digest() + body
 
         def frames(raw):
@@ -88,19 +90,26 @@ class NativeBulkTransportTests(unittest.TestCase):
             while offset < len(raw):
                 header = raw[offset:offset + 128]
                 self.assertEqual(len(header), 128)
-                self.assertEqual(header[:8], b"RHXBLK01")
+                self.assertEqual(header[:8], b"RHXPRP02")
+                self.assertEqual(struct.unpack_from("<H", header, 8)[0], 2)
                 self.assertEqual(header[16:80], build + folder)
                 kind = struct.unpack_from("<H", header, 10)[0]
                 unit, size = struct.unpack_from("<QQ", header, 80)
                 body = raw[offset + 128:offset + 128 + size]
                 self.assertEqual(len(body),size)
                 self.assertEqual(header[96:],hashlib.sha256(header[:96] + body).digest())
-                output.append((kind,unit,body))
+                output.append((kind,unit,body,raw[offset:offset + 128 + size]))
                 offset += 128 + size
             self.assertEqual(output[-1][0],4)
             return output
 
         good = frame(1,"Straße")
+        legacy = bytearray(good)
+        legacy[:8] = b"RHXBLK01"
+        legacy[8:10] = struct.pack("<H",1)
+        legacy[96:128] = hashlib.sha256(legacy[:96] + legacy[128:]).digest()
+        with self.assertRaises(sqlite3.DatabaseError):
+            connection.execute("SELECT rhx_bulk_prepare(?)", (bytes(legacy),)).fetchone()
         with self.assertRaises(sqlite3.DatabaseError):
             connection.execute("SELECT rhx_bulk_prepare(?)", (good + b"truncated",)).fetchone()
         idle = frames(connection.execute("SELECT rhx_bulk_prepare(?)", (b"",)).fetchone()[0])[-1][2]
@@ -115,9 +124,23 @@ class NativeBulkTransportTests(unittest.TestCase):
             request = b""
             self.assertLessEqual(len(raw),control["max_response_bytes"])
             values = frames(raw)
-            for kind,unit,body in values[:-1]:
+            for kind,unit,body,issued in values[:-1]:
                 self.assertEqual(kind,2)
                 self.assertNotIn(unit,collected)
+                inspection = json.loads(connection.execute("SELECT rhx_bulk_inspect_sorted(?)", (issued,)).fetchone()[0])
+                self.assertEqual(inspection["response_sha256"], hashlib.sha256(issued).hexdigest())
+                self.assertEqual(inspection["request_sha256"], frame(unit,"Straße")[96:128].hex())
+                text_size = struct.unpack_from("<Q",body)[0]
+                nested = body[8:8 + text_size]
+                self.assertEqual(nested[:8], b"RHXPRP02")
+                self.assertEqual(struct.unpack_from("<H",nested,10)[0],6)
+                self.assertEqual(nested[96:128], hashlib.sha256(nested[:96] + nested[128:]).digest())
+                self.assertEqual(inspection["text_sha256"], hashlib.sha256(nested).hexdigest())
+                gram_size = struct.unpack_from("<Q",body,8 + text_size)[0]
+                run = body[16 + text_size:]
+                self.assertEqual(len(run), gram_size)
+                self.assertEqual(inspection["gram_sha256"], hashlib.sha256(run).hexdigest())
+                body = nested[128:]
                 self.assertEqual(body[:32],frame(unit,"Straße")[96:128])
                 self.assertEqual(struct.unpack_from("<QIQ",body,32),(unit,2,0))
                 raw_bytes, scalar_count = struct.unpack_from("<QQ",body,52)
@@ -129,25 +152,37 @@ class NativeBulkTransportTests(unittest.TestCase):
                 offset += 1 + pending_count
                 self.assertEqual(body[offset],1)
                 offset += 1
-                length = struct.unpack_from("<Q",body,offset)[0]
-                offset += 8
-                collected[unit] = body[offset:offset + length].decode()
-                offset += length
-                count = struct.unpack_from("<Q",body,offset)[0]
-                offset += 8
-                grams = []
-                for _ in range(count):
-                    width = body[offset]
-                    offset += 1
-                    text = "".join(chr(struct.unpack_from("<I",body,offset + 4*n)[0]) for n in range(width))
-                    offset += 4 * width
-                    position = struct.unpack_from("<Q",body,offset)[0]
+                generated, sorted_count, run_bytes = struct.unpack_from("<QQQ",body,offset)
+                offset += 24
+                self.assertEqual(body[offset:offset + 32], hashlib.sha256(run).digest())
+                offset += 32
+                blobs = []
+                for _ in range(3):
+                    length = struct.unpack_from("<Q",body,offset)[0]
                     offset += 8
-                    grams.append((text,position))
+                    blobs.append(body[offset:offset + length])
+                    offset += length
+                collected[unit] = blobs[2].decode()
                 self.assertEqual(offset,len(body))
                 text = expected[unit]
-                self.assertEqual(grams,[(text[end + 1-width:end + 1],end + 1-width)
-                    for end in range(len(text)) for width in range(1,min(3,end+1)+1)])
+                occurrences = [(text[end + 1-width:end + 1],0 if width < 3 else end + 1-width)
+                    for end in range(len(text)) for width in range(1,min(3,end+1)+1)]
+                keys = sorted({gram.encode() + b"\0\0" + position.to_bytes(8,"big")
+                               for gram,position in occurrences})
+                expected_run = b"".join(struct.pack("<QQ",len(key),0) + key for key in keys)
+                self.assertEqual(run,expected_run)
+                self.assertEqual((generated,sorted_count,run_bytes),(len(occurrences),len(keys),len(run)))
+                self.assertEqual(blobs[:2],[keys[0],keys[-1]])
+                if unit == 1:
+                    changed = bytearray(issued)
+                    changed[-1] ^= 1
+                    changed[96:128] = hashlib.sha256(changed[:96] + changed[128:]).digest()
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        connection.execute("SELECT rhx_bulk_inspect_sorted(?)",(bytes(changed),)).fetchone()
+                acknowledgement = {"action":"acknowledge_sorted","unit":unit,
+                    "request_sha256":inspection["request_sha256"],"response_sha256":inspection["response_sha256"]}
+                # This transport-only fixture has no durable source-prefix consumer.
+                connection.execute("SELECT rhx_bulk_control(?)",(json.dumps(acknowledgement),)).fetchone()
             state = values[-1][2]
             if state[-1] == 2:
                 self.assertEqual(struct.unpack_from("<QQQQQ",state,32)[1:], (32,32,0,0))
@@ -162,3 +197,199 @@ class NativeBulkTransportTests(unittest.TestCase):
             connection.execute("SELECT rhx_bulk_prepare(?)", (b"",)).fetchone()
         with self.assertRaisesRegex(sqlite3.DatabaseError,"once"):
             connection.execute("SELECT rhx_bulk_control(?)", (json.dumps(control),)).fetchone()
+
+
+class NativePackedConstructionTests(unittest.TestCase):
+    """Real SQLite/native callback boundaries, not a retained-build qualifier."""
+    scope = b"packed-loaded-guard"
+    binding = b"b" * 32
+    batch_bytes = 16 * 1024 * 1024
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="rh-packed-loaded-")
+        self.addCleanup(self.temporary.cleanup)
+        self.database = Path(self.temporary.name) / "protocol.sqlite3"
+        self.connection = None
+        self.addCleanup(lambda: self.connection.close() if self.connection is not None else None)
+        self.open()
+        from research_core.native_store_profile import declared_schema
+        self.connection.execute("BEGIN")
+        for statement in declared_schema()["main"]:
+            self.connection.execute(statement)
+        self.call("rhx_bulk_construct", {"action":"prepare","first_page":1})
+        self.connection.commit()
+
+    def open(self, memory=256 * 1024 * 1024):
+        from research_core.native_store import NativeConnection
+        if self.connection is not None:
+            self.connection.close()
+        self.connection = sqlite3.connect(self.database, isolation_level=None)
+        NativeConnection(self.connection)
+        self.call("rhx_bulk_control", {"action":"configure_assembly","memory_bytes":memory,
+            "cache_bytes":64 * 1024 * 1024,"packed_target_bytes":4 * 1024 * 1024,
+            "max_batch_bytes":self.batch_bytes})
+
+    def call(self, name, request, body=None):
+        arguments = (json.dumps(request,separators=(",",":")),)
+        if body is not None:
+            arguments += (body,)
+        return json.loads(self.connection.execute(
+            f"SELECT {name}({','.join('?' for _ in arguments)})",arguments).fetchone()[0])
+
+    def construct(self, action, **fields):
+        return self.call("rhx_bulk_construct", {"action":action,"scope":list(self.scope),
+            "binding":list(self.binding),**fields})
+
+    def initialize(self, kind="merge_many", **fields):
+        if kind == "merge_many":
+            fields = {"input_prefixes":[list(prefix) for prefix in (b"a/",b"b/",b"c/")],
+                "output_prefix":list(b"out/"),"duplicate_policy":"RequireIdentical",
+                "max_cursor_bytes":96 * 1024 * 1024,**fields}
+        return self.construct("initialize",initialization={"kind":kind,**fields})
+
+    def admit(self, stream, rows):
+        raw = b"".join(struct.pack("<QQ",len(key),len(value)) + key + value for key,value in rows)
+        return self.call("rhx_bulk_packed", {"action":"admit","scope":list(self.scope),
+            "stream":list(stream),"ordinal":0,"sha256":hashlib.sha256(raw).hexdigest(),
+            "records":len(rows),"first_key":list(rows[0][0]),"last_key":list(rows[-1][0])},raw)
+
+    def close_stream(self, stream, records):
+        return self.call("rhx_bulk_packed", {"action":"close","scope":list(self.scope),
+            "stream":list(stream),"ordinal":int(records > 0),"records":records},b"")
+
+    def step(self):
+        return self.construct("step",budget={"max_units":1,"max_millis":1000,
+                                              "max_output_bytes":self.batch_bytes})
+
+    def snapshot(self):
+        return {table:self.connection.execute(f"SELECT * FROM {table} ORDER BY 1,2").fetchall()
+                for table in ("rhx_bulk_cursor","rhx_bulk_packed_input","rhx_bulk_packed_state",
+                              "rhx_bulk_packed_output","rhx_bulk_packed_modes","rhx_bulk_work")}
+
+    def rollback(self):
+        self.connection.rollback()
+        self.call("rhx_bulk_control",{"action":"discard_assembly"})
+
+    def drain(self):
+        rows = []
+        for (body,) in self.connection.execute("SELECT body FROM rhx_bulk_packed_output ORDER BY seq"):
+            offset = 0
+            while offset < len(body):
+                key_bytes,value_bytes = struct.unpack_from("<QQ",body,offset)
+                offset += 16
+                rows.append((body[offset:offset + key_bytes],body[offset + key_bytes:offset + key_bytes + value_bytes]))
+                offset += key_bytes + value_bytes
+            self.assertEqual(offset,len(body))
+        # This tiny protocol fixture asserts native queue/cursor atomicity only;
+        # RunPump tests separately own fsync/publication of immutable run files.
+        self.connection.execute("DELETE FROM rhx_bulk_packed_output")
+        return rows
+
+    def seed_merge(self):
+        self.connection.execute("BEGIN")
+        self.initialize()
+        self.admit(b"a/",[(b"a",b"A"),(b"d",b"D")])
+        self.admit(b"b/",[(b"a",b"A"),(b"c",b"C")])
+        for stream,count in ((b"a/",2),(b"b/",2),(b"c/",0)):
+            self.close_stream(stream,count)
+        self.connection.commit()
+
+    def test_packed_merge_checkpoint_rollback_and_cold_reopen(self):
+        self.seed_merge()
+        before = self.snapshot()
+        self.connection.execute("CREATE TEMP TRIGGER reject_cursor BEFORE UPDATE ON main.rhx_bulk_cursor "
+                                "BEGIN SELECT RAISE(ABORT,'guard cursor persistence failure'); END")
+        self.connection.execute("BEGIN")
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.step()
+        self.rollback()
+        self.assertEqual(self.snapshot(),before)
+        self.connection.execute("DROP TRIGGER reject_cursor")
+        self.connection.execute("BEGIN")
+        self.step()
+        rows = self.drain()
+        self.connection.commit()
+        self.assertEqual(rows,[(b"a",b"A")])
+        self.assertEqual(self.connection.execute("SELECT read_records FROM rhx_bulk_packed_state "
+            "WHERE stream IN (?,?) ORDER BY stream",(b"a/",b"b/")).fetchall(),[(1,),(1,)])
+        self.open()  # Cold native State and exact same durable protocol database.
+        for _ in range(12):
+            self.connection.execute("BEGIN")
+            result = self.step()
+            rows.extend(self.drain())
+            self.connection.commit()
+            if result["step"]["completed"]:
+                break
+        else:
+            self.fail("tiny loaded merge did not finish")
+        self.assertEqual(rows,[(b"a",b"A"),(b"c",b"C"),(b"d",b"D")])
+        self.assertEqual(result["state"]["input_consumed"],[2,2,0])
+        self.assertEqual(result["state"]["duplicates_collapsed"],1)
+        self.assertEqual(self.connection.execute("SELECT count(*) FROM rhx_bulk_packed_input").fetchone()[0],0)
+        self.assertEqual(self.connection.execute("SELECT count(*) FROM rhx_bulk_packed_state WHERE batch_binding IS NOT NULL").fetchone()[0],0)
+        self.assertEqual(self.connection.execute("SELECT output_closed FROM rhx_bulk_streams WHERE stream=?",(b"out/",)).fetchone()[0],1)
+
+    def test_packed_binding_cold_body_and_closed_request_reject_tampering(self):
+        self.seed_merge()
+        before = self.snapshot()
+        self.connection.execute("BEGIN")
+        self.connection.execute("UPDATE rhx_bulk_packed_input SET first_key=? WHERE stream=?",(b"x",b"a/"))
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.step()
+        self.rollback()
+        self.assertEqual(self.snapshot(),before)
+        self.open()
+        self.connection.execute("BEGIN")
+        body = self.connection.execute("SELECT body FROM rhx_bulk_packed_input WHERE stream=?",(b"a/",)).fetchone()[0]
+        self.connection.execute("UPDATE rhx_bulk_packed_input SET body=? WHERE stream=?",(body[:-1] + b"X",b"a/"))
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.step()
+        self.rollback()
+        self.assertEqual(self.snapshot(),before)
+        self.connection.execute("BEGIN")
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.admit(b"a/",[(b"z",b"Z")])
+        self.rollback()
+        self.connection.execute("BEGIN")
+        for malformed in ('{"action":"close","action":"close","scope":[1],"stream":[2],"ordinal":0,"records":0}',
+                          '{"action":"close","scope":[1],"stream":[2],"ordinal":0.0,"records":0}',
+                          '{"action":"close","scope":[1],"stream":[2],"ordinal":0,"records":0,"extra":1}'):
+            with self.subTest(request=malformed),self.assertRaises(sqlite3.DatabaseError):
+                self.connection.execute("SELECT rhx_bulk_packed(?,?)",(malformed,b"")).fetchone()
+        self.rollback()
+        self.assertEqual(self.snapshot(),before)
+
+    def test_exact_cursor_envelope_rejects_unreopenable_checkpoint(self):
+        self.open(memory=128 * 1024 * 1024)
+        self.connection.execute("BEGIN")
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.initialize("ordinary",input_prefix=[97] * 100000,output_prefix=list(b"out/"))
+        self.rollback()
+        self.assertIsNone(self.connection.execute("SELECT 1 FROM rhx_bulk_cursor").fetchone())
+        self.connection.execute("BEGIN")
+        self.initialize("ordinary",input_prefix=list(b"in/"),output_prefix=list(b"out/"))
+        self.step()  # Native ordinary initialization consumes no input row.
+        value = json.dumps([[97],[255] * 66000],separators=(",",":")).encode()
+        self.connection.execute("INSERT INTO rhx_bulk_work VALUES(?,?,?)",(self.scope,b"in/a",value))
+        self.connection.commit()
+        before = self.snapshot()
+        self.connection.execute("BEGIN")
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.step()  # Legal singleton row, but this profile cannot reopen its JSON cursor.
+        self.rollback()
+        self.assertEqual(self.snapshot(),before)
+        saved = self.connection.execute("SELECT state FROM rhx_bulk_cursor").fetchone()[0]
+        bound = (64 * 1024 * 1024 - 3 * self.batch_bytes) // 64
+        self.assertLess(len(saved),bound)
+        self.connection.execute("UPDATE rhx_bulk_cursor SET state=?",(saved + b" " * (bound - len(saved)),))
+        self.construct("inspect")
+        self.connection.execute("UPDATE rhx_bulk_cursor SET state=?",(saved + b" " * (bound + 1 - len(saved)),))
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.construct("inspect")
+        self.connection.execute("UPDATE rhx_bulk_cursor SET state=?",(saved,))
+        self.open()  # Larger declared execution profile resumes the same legal scientific row.
+        self.connection.execute("BEGIN")
+        self.step()
+        self.connection.commit()
+        self.open()
+        self.assertEqual(self.construct("inspect")["rows"],1)

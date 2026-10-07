@@ -4,6 +4,8 @@ mod bulk_dictionary;
 mod bulk_frame;
 mod bulk_history;
 mod bulk_merge;
+mod bulk_merge_many;
+mod bulk_packed;
 mod bulk_prepare;
 mod compact_dictionary;
 mod engine;

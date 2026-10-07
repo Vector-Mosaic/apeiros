@@ -1,4 +1,4 @@
-//! Resumable reduction of bounded prepared frames into immutable native fields.
+//! Resumable reduction of admitted text and sorted grams into native fields.
 //!
 //! Core owns admitted raw source/digest and request-to-result authentication. It
 //! commits output blocks, consumed work, and this cursor in ONE transaction. Each
@@ -8,7 +8,7 @@
 //! publishes a serving root, runs an audit/comparison, or deletes retained data.
 use crate::bulk_assembly::{BulkIo, Result};
 use crate::bulk_frame::Binding;
-use crate::bulk_prepare::{FoldCursor, PreparedChunk};
+use crate::bulk_prepare::{FoldCursor, PreparedText};
 use crate::native_blocks::{self as blocks, BlockIo, FieldManifest, TreeRef};
 use crate::native_fields::{self as fields, GramBuilder, TextBuilder, TextSummary};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 pub const GRAMS: &[u8] = b"grams/";
 pub const FACTS: &[u8] = b"facts/";
-const PROFILE: &str = "rhx-prepared-field-reduction-v1";
+const PROFILE: &str = "rhx-sorted-field-reduction-v2";
 
 fn fail(reason: &str) -> String {
     format!("field reduction: {reason}")
@@ -31,15 +31,19 @@ fn occurrence_count(scalars: u64) -> Result<u64> {
     )
 }
 
-/// Exactly one decoded bounded frame may be cached by the callback adapter.
-/// The cache must be transaction-local and keyed by the complete work key and
-/// binding. Validate RHXBLK01 kind 2, checksum, payload envelope and the admitted
-/// original request digest before returning it. A cached value is not authority
-/// to reuse the frame after rollback, input replacement, or another build.
+/// Adapters may retain bounded immutable decoded text by its complete kind-6
+/// frame SHA and authenticated binding. Each lookup must still establish the
+/// live work key and frozen source/request admission; a cached value never
+/// authenticates a durable cursor or revives consumed work. Cold admission
+/// checks the frame checksum, payload envelope and paired gram descriptor.
+/// Producer-ticket and frozen descriptor admission bind its text and sorted
+/// grams to the original request. GRAMS is an independently admitted, globally
+/// sorted RequireIdentical input stream; the reducer never emits its records.
 #[derive(Clone)]
 pub struct PreparedFrame {
+    pub binding: Binding,
     pub checksum: [u8; 32],
-    pub chunk: Arc<PreparedChunk>,
+    pub chunk: Arc<PreparedText>,
 }
 pub trait FieldIo: BulkIo + BlockIo {
     fn prepared(&mut self, key: &[u8], binding: &Binding) -> Result<Option<PreparedFrame>>;
@@ -125,11 +129,6 @@ pub enum Phase {
 struct PartialFrame {
     checksum: [u8; 32],
     text_byte: usize,
-    gram_index: usize,
-    gram_byte: usize,
-    gram_scalar: u64,
-    gram_width: u8,
-    gram_tail: Vec<char>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,7 +147,10 @@ pub struct Cursor {
     gram_root: Option<TreeRef>,
     after_gram: Option<Vec<u8>>,
     last_gram: Option<String>,
+    /// Generated producer occurrences accepted with completed text frames.
     pub emitted_grams: u64,
+    /// Sum before global RequireIdentical deduplication across frame runs.
+    pub sorted_input_records: u64,
     pub consumed_grams: u64,
     pub unique_facts: u64,
     pub root: Option<String>,
@@ -171,6 +173,7 @@ pub fn new(binding: FieldBinding) -> Result<Cursor> {
         after_gram: None,
         last_gram: None,
         emitted_grams: 0,
+        sorted_input_records: 0,
         consumed_grams: 0,
         unique_facts: 0,
         root: None,
@@ -191,8 +194,8 @@ impl Cursor {
             "next_segment":self.next_segment,"raw_bytes_completed":self.folded.raw_bytes,
             "raw_bytes_total":self.binding.raw_bytes,"text_bytes":text_bytes,"characters":characters,
             "frame_text_bytes":self.partial.as_ref().map(|p|p.text_byte),
-            "frame_grams":self.partial.as_ref().map(|p|p.gram_index),
-            "grams_emitted":self.emitted_grams,"grams_consumed":self.consumed_grams,
+            "grams_emitted":self.emitted_grams,"sorted_input_records":self.sorted_input_records,
+            "grams_consumed":self.consumed_grams,
             "unique_facts":self.unique_facts,"root":self.root,"waiting":self.waiting})
     }
 }
@@ -208,7 +211,9 @@ pub fn validate<I: FieldIo + ?Sized>(
     if &cursor.binding != expected
         || cursor.profile != PROFILE
         || cursor.folded.raw_bytes > expected.raw_bytes
-        || cursor.consumed_grams > cursor.emitted_grams
+        || cursor.consumed_grams > cursor.sorted_input_records
+        || cursor.sorted_input_records > cursor.emitted_grams
+        || (cursor.sorted_input_records == 0) != (cursor.emitted_grams == 0)
         || cursor.unique_facts > cursor.consumed_grams
         || (cursor.phase == Phase::Done) != cursor.root.is_some()
         || (cursor.partial.is_some() && cursor.phase != Phase::Prepared)
@@ -225,13 +230,8 @@ pub fn validate<I: FieldIo + ?Sized>(
     ) {
         grams_complete(io)?;
     }
-    if cursor.emitted_grams
-        != add(
-            occurrence_count(cursor.folded.folded_scalars)?,
-            cursor.partial.as_ref().map_or(0, |p| p.gram_index as u64),
-        )?
-    {
-        return Err(fail("emitted gram count differs from consumed frames"));
+    if cursor.emitted_grams != occurrence_count(cursor.folded.folded_scalars)? {
+        return Err(fail("generated gram count differs from consumed frames"));
     }
     match (&cursor.after_gram, &cursor.last_gram) {
         (None, None) if cursor.consumed_grams == 0 && cursor.unique_facts == 0 => (),
@@ -315,7 +315,36 @@ pub fn validate<I: FieldIo + ?Sized>(
 
 fn checked_frame(cursor: &Cursor, frame: &PreparedFrame) -> Result<()> {
     let chunk = &frame.chunk;
+    if frame.binding != cursor.binding.frames() {
+        return Err(fail("prepared frame binding differs"));
+    }
     chunk.next.validate()?;
+    if let Some(partial) = &cursor.partial {
+        if partial.checksum != frame.checksum
+            || partial.text_byte > chunk.folded_utf8.len()
+            || !chunk.folded_utf8.is_char_boundary(partial.text_byte)
+        {
+            return Err(fail("partial frame cursor differs"));
+        }
+    }
+    // One pass over the admitted text checks both full-frame continuity and the
+    // durable text frontier. There is no occurrence cursor or per-gram rescan.
+    let mut scalars = 0u64;
+    let mut prefix_scalars = 0u64;
+    let mut tail = cursor.folded.tail.clone();
+    for (byte, ch) in chunk.folded_utf8.char_indices() {
+        scalars = add(scalars, 1)?;
+        if cursor.partial.as_ref().is_some_and(|p| byte < p.text_byte) {
+            prefix_scalars = add(prefix_scalars, 1)?;
+        }
+        if tail.len() == 2 {
+            tail.remove(0);
+        }
+        tail.push(ch);
+    }
+    let generated = occurrence_count(chunk.next.folded_scalars)?
+        .checked_sub(occurrence_count(cursor.folded.folded_scalars)?)
+        .ok_or_else(|| fail("prepared scalar count regressed"))?;
     if chunk.source != cursor.binding.source
         || chunk.field != cursor.binding.field
         || chunk.segment != cursor.next_segment
@@ -323,60 +352,20 @@ fn checked_frame(cursor: &Cursor, frame: &PreparedFrame) -> Result<()> {
         || chunk.next.raw_bytes < cursor.folded.raw_bytes
         || chunk.next.raw_bytes > cursor.binding.raw_bytes
         || (chunk.next.finished && chunk.next.raw_bytes != cursor.binding.raw_bytes)
-        || add(
-            cursor.folded.folded_scalars,
-            chunk.folded_utf8.chars().count() as u64,
-        )? != chunk.next.folded_scalars
+        || add(cursor.folded.folded_scalars, scalars)? != chunk.next.folded_scalars
+        || tail != chunk.next.tail
+        || chunk.generated_occurrences != generated
+        || chunk.sorted_records > generated
+        || (chunk.sorted_records == 0) != (generated == 0)
     {
         return Err(fail("prepared frame continuity differs"));
     }
     if let Some(partial) = &cursor.partial {
-        if partial.checksum != frame.checksum
-            || partial.text_byte > chunk.folded_utf8.len()
-            || !chunk.folded_utf8.is_char_boundary(partial.text_byte)
-            || partial.gram_index > chunk.grams.len()
-            || partial.gram_byte > chunk.folded_utf8.len()
-            || !chunk.folded_utf8.is_char_boundary(partial.gram_byte)
-            || !(1..=3).contains(&partial.gram_width)
-            || partial.gram_tail.len() > 2
-            || add(
-                cursor.folded.folded_scalars,
-                chunk.folded_utf8[..partial.gram_byte].chars().count() as u64,
-            )? != partial.gram_scalar
-            || add(
-                cursor.folded.folded_scalars,
-                chunk.folded_utf8[..partial.text_byte].chars().count() as u64,
-            )? != cursor.text.offsets().0
+        if add(cursor.folded.folded_scalars, prefix_scalars)? != cursor.text.offsets().0
             || add(cursor.completed_text_bytes, partial.text_byte as u64)?
                 != cursor.text.offsets().1
-            || (partial.gram_index != 0 && partial.text_byte != chunk.folded_utf8.len())
         {
             return Err(fail("partial frame cursor differs"));
-        }
-        let mut expected_tail = cursor.folded.tail.clone();
-        for ch in chunk.folded_utf8[..partial.gram_byte]
-            .chars()
-            .rev()
-            .take(2)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
-            if expected_tail.len() == 2 {
-                expected_tail.remove(0);
-            }
-            expected_tail.push(ch);
-        }
-        let expected_index = occurrence_count(partial.gram_scalar)?
-            .checked_sub(occurrence_count(cursor.folded.folded_scalars)?)
-            .and_then(|n| n.checked_add(partial.gram_width as u64 - 1))
-            .ok_or_else(|| fail("partial gram count overflow"))?;
-        if partial.gram_tail != expected_tail
-            || partial.gram_width as usize > expected_tail.len() + 1
-            || expected_index != partial.gram_index as u64
-            || (partial.gram_byte == chunk.folded_utf8.len() && partial.gram_width != 1)
-        {
-            return Err(fail("partial gram frontier differs"));
         }
     }
     Ok(())
@@ -406,7 +395,7 @@ fn grams_complete<I: FieldIo + ?Sized>(io: &mut I) -> Result<()> {
     Ok(())
 }
 
-/// One bounded text append, one gram, one frame transition or bounded frontier
+/// One bounded text append, one sorted gram, one frame transition or bounded frontier
 /// finalization. The caller's budget checks signals between these units.
 pub fn step<I: FieldIo + ?Sized>(io: &mut I, cursor: &mut Cursor) -> Result<bool> {
     if io.canceled() {
@@ -432,11 +421,6 @@ pub fn step<I: FieldIo + ?Sized>(io: &mut I, cursor: &mut Cursor) -> Result<bool
                 cursor.partial = Some(PartialFrame {
                     checksum: frame.checksum,
                     text_byte: 0,
-                    gram_index: 0,
-                    gram_byte: 0,
-                    gram_scalar: cursor.folded.folded_scalars,
-                    gram_width: 1,
-                    gram_tail: cursor.folded.tail.clone(),
                 });
             } else if cursor.partial.as_ref().unwrap().checksum != frame.checksum {
                 return Err(fail("partial frame checksum differs"));
@@ -455,62 +439,11 @@ pub fn step<I: FieldIo + ?Sized>(io: &mut I, cursor: &mut Cursor) -> Result<bool
                 partial.text_byte = end;
                 return Ok(false);
             }
-            if partial.gram_byte < chunk.folded_utf8.len() {
-                let ch = chunk.folded_utf8[partial.gram_byte..]
-                    .chars()
-                    .next()
-                    .unwrap();
-                let width = partial.gram_width as usize;
-                if width > partial.gram_tail.len() + 1 {
-                    return Err(fail("partial gram width differs"));
-                }
-                let mut scalars = ['\0'; 3];
-                let prior = width - 1;
-                scalars[..prior]
-                    .copy_from_slice(&partial.gram_tail[partial.gram_tail.len() - prior..]);
-                scalars[prior] = ch;
-                let start = partial
-                    .gram_scalar
-                    .checked_sub(prior as u64)
-                    .ok_or_else(|| fail("gram position underflow"))?;
-                let actual = chunk
-                    .grams
-                    .get(partial.gram_index)
-                    .ok_or_else(|| fail("prepared gram missing"))?;
-                if actual.width as usize != width
-                    || actual.scalars != scalars
-                    || actual.start != start
-                {
-                    return Err(fail("prepared gram disagrees with folded text"));
-                }
-                let gram: String = scalars[..width].iter().collect();
-                io.emit_stream(
-                    GRAMS,
-                    &blocks::gram_key(&gram, if width < 3 { 0 } else { start })?,
-                    &[],
-                )?;
-                cursor.emitted_grams = add(cursor.emitted_grams, 1)?;
-                partial.gram_index += 1;
-                if width == (partial.gram_tail.len() + 1).min(3) {
-                    if partial.gram_tail.len() == 2 {
-                        partial.gram_tail.remove(0);
-                    }
-                    partial.gram_tail.push(ch);
-                    partial.gram_byte += ch.len_utf8();
-                    partial.gram_scalar = add(partial.gram_scalar, 1)?;
-                    partial.gram_width = 1;
-                } else {
-                    partial.gram_width += 1;
-                }
-                return Ok(false);
-            }
-            if partial.gram_index != chunk.grams.len()
-                || partial.gram_tail != chunk.next.tail
-                || partial.gram_scalar != chunk.next.folded_scalars
-            {
-                return Err(fail("prepared frame completion differs"));
-            }
             io.remove_work(&key)?;
+            // Counts describe admitted producer output, not reducer emissions.
+            // Global RequireIdentical merging can reduce sorted_input_records.
+            cursor.emitted_grams = add(cursor.emitted_grams, chunk.generated_occurrences)?;
+            cursor.sorted_input_records = add(cursor.sorted_input_records, chunk.sorted_records)?;
             cursor.folded = FoldState::from_cursor(&chunk.next);
             cursor.completed_text_bytes = cursor.text.offsets().1;
             cursor.next_segment = add(cursor.next_segment, 1)?;
@@ -530,7 +463,6 @@ pub fn step<I: FieldIo + ?Sized>(io: &mut I, cursor: &mut Cursor) -> Result<bool
             if !cursor.folded.finished || cursor.folded.raw_bytes != cursor.binding.raw_bytes {
                 return Err(fail("prepared completion totals differ"));
             }
-            io.finish_stream(GRAMS)?;
             cursor.phase = Phase::FinishText;
         }
         Phase::FinishText => {
@@ -564,7 +496,7 @@ pub fn step<I: FieldIo + ?Sized>(io: &mut I, cursor: &mut Cursor) -> Result<bool
                 .characters;
             if (width < 3 && position != 0)
                 || add(position, width)? > characters
-                || cursor.consumed_grams >= cursor.emitted_grams
+                || cursor.consumed_grams >= cursor.sorted_input_records
             {
                 return Err(fail("gram record exceeds constructed text"));
             }
@@ -617,7 +549,7 @@ pub fn step<I: FieldIo + ?Sized>(io: &mut I, cursor: &mut Cursor) -> Result<bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bulk_prepare::{PrepareJob, prepare_chunk};
+    use crate::bulk_prepare::{PrepareJob, prepare_chunk, sort_prepared};
     use crate::model::Folder;
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
@@ -630,6 +562,7 @@ mod tests {
         output: BTreeMap<Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>>,
         input_closed: BTreeSet<Vec<u8>>,
         output_closed: BTreeSet<Vec<u8>>,
+        admitted_grams: BTreeSet<Vec<u8>>,
         cache: Option<(Vec<u8>, Binding, PreparedFrame)>,
         canceled: bool,
         requested: Option<Vec<u8>>,
@@ -745,22 +678,23 @@ mod tests {
                 crate::bulk_assembly::MAX_WORK_VALUE,
             )?;
             let decoded = PreparedFrame {
+                binding: *binding,
                 checksum: frame.checksum,
-                chunk: Arc::new(crate::bulk_frame::decode_prepared(&frame)?),
+                chunk: Arc::new(crate::bulk_frame::decode_prepared_text(&frame)?),
             };
             self.cache = Some((key.to_vec(), *binding, decoded.clone()));
             Ok(Some(decoded))
         }
     }
     impl Memory {
-        // Fixture substitute for Core's disk-backed RequireIdentical merge.
-        fn merge_grams(&mut self) {
-            assert!(self.output_closed.contains(GRAMS));
-            for (key, value) in self.output.remove(GRAMS).unwrap_or_default() {
+        // Fixture substitute for admitted packed inputs and RequireIdentical
+        // merging. The reducer does not create this stream or its EOF.
+        fn supply_grams(&mut self) {
+            assert!(!self.output.contains_key(GRAMS));
+            assert!(!self.output_closed.contains(GRAMS));
+            for key in std::mem::take(&mut self.admitted_grams) {
                 let full = [GRAMS, key.as_slice()].concat();
-                if let Some(old) = self.work.insert(full, value.clone()) {
-                    assert_eq!(old, value);
-                }
+                assert!(self.work.insert(full, Vec::new()).is_none());
             }
             self.input_closed.insert(GRAMS.to_vec());
         }
@@ -809,9 +743,18 @@ mod tests {
             let job = crate::bulk_frame::decode_job(&frame).unwrap();
             let prepared = prepare_chunk(&folder(), &job, &AtomicBool::new(false)).unwrap();
             folded = prepared.next.clone();
-            let frame = crate::bulk_frame::encode_prepared(
+            // Expected keys come from the preparation fixture, independently
+            // of field reduction. Native sorter framing has its own tests.
+            for gram in &prepared.grams {
+                io.admitted_grams.insert(
+                    blocks::gram_key(&gram.text(), if gram.width < 3 { 0 } else { gram.start })
+                        .unwrap(),
+                );
+            }
+            let sorted = sort_prepared(prepared, &AtomicBool::new(false)).unwrap();
+            let frame = crate::bulk_frame::encode_prepared_text(
                 &binding.frames(),
-                &prepared,
+                &sorted.text,
                 crate::bulk_assembly::MAX_WORK_VALUE,
             )
             .unwrap();
@@ -834,8 +777,8 @@ mod tests {
     }
     fn finish(io: &mut Memory, mut cursor: Cursor) -> Cursor {
         for _ in 0..10_000 {
-            if io.output_closed.contains(GRAMS) && !io.input_closed.contains(GRAMS) {
-                io.merge_grams();
+            if cursor.phase == Phase::Grams && !io.input_closed.contains(GRAMS) {
+                io.supply_grams();
             }
             let done = step(io, &mut cursor).unwrap();
             cursor = reopen(io, cursor);
@@ -851,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_frames_resume_every_unit_unicode_split_expansion_erasure_and_facts() {
+    fn sorted_frames_resume_every_unit_unicode_split_expansion_erasure_and_facts() {
         let (mut io, cursor) = setup("aß\0🙂Xabaé".as_bytes(), &[1, 2, 1]);
         let cursor = finish(&mut io, cursor);
         let manifest = manifest(&mut io, &cursor);
@@ -882,6 +825,14 @@ mod tests {
         assert_eq!(facts.len() as u64, cursor.unique_facts);
         assert!(io.work.is_empty());
         assert!(io.output_closed.contains(FACTS));
+        assert!(!io.output.contains_key(GRAMS));
+        assert!(!io.output_closed.contains(GRAMS));
+        assert_eq!(
+            cursor.emitted_grams,
+            occurrence_count(manifest.characters).unwrap()
+        );
+        assert!(cursor.consumed_grams <= cursor.sorted_input_records);
+        assert!(facts.windows(2).all(|pair| pair[0].0 < pair[1].0));
     }
 
     #[test]
@@ -898,6 +849,41 @@ mod tests {
     }
 
     #[test]
+    fn prepared_stage_advances_text_pieces_without_occurrence_steps() {
+        let raw = "a".repeat(4096);
+        let (mut io, mut cursor) = setup(raw.as_bytes(), &[raw.len()]);
+        for _ in 0..4 {
+            assert!(!step(&mut io, &mut cursor).unwrap());
+            cursor = reopen(&mut io, cursor);
+        }
+        assert_eq!(cursor.phase, Phase::Grams);
+        assert_eq!(cursor.emitted_grams, occurrence_count(4096).unwrap());
+        assert_eq!(cursor.sorted_input_records, 4096);
+        assert_eq!(cursor.consumed_grams, 0);
+        assert!(!io.output.contains_key(GRAMS));
+    }
+
+    #[test]
+    fn cross_frame_short_grams_are_deduplicated_by_supplied_stream() {
+        let (mut io, cursor) = setup(b"aaaaaa", &[3]);
+        let cursor = finish(&mut io, cursor);
+        assert_eq!(cursor.emitted_grams, 15);
+        assert_eq!(cursor.sorted_input_records, 8);
+        assert_eq!(cursor.consumed_grams, 6);
+        assert_eq!(cursor.unique_facts, 3);
+        let manifest = manifest(&mut io, &cursor);
+        fields::audit_field(&mut io, &manifest, &folder()).unwrap();
+    }
+
+    #[test]
+    fn occurrence_reducer_profile_is_rejected() {
+        let (mut io, mut cursor) = setup(b"aba", &[3]);
+        cursor.profile = "rhx-prepared-field-reduction-v1".into();
+        assert!(validate(&mut io, &cursor, &cursor.binding).is_err());
+        assert!(step(&mut io, &mut cursor).is_err());
+    }
+
+    #[test]
     fn large_prepared_text_splits_at_utf8_boundary_without_consuming_frame() {
         let raw = format!("a{}", "🙂".repeat(blocks::CHUNK_BYTES / 4));
         let (mut io, mut cursor) = setup(raw.as_bytes(), &[raw.len()]);
@@ -910,8 +896,17 @@ mod tests {
         cursor = reopen(&mut io, cursor);
         assert!(!step(&mut io, &mut cursor).unwrap());
         assert_eq!(cursor.partial.as_ref().unwrap().text_byte, raw.len());
-        assert_eq!(cursor.partial.as_ref().unwrap().gram_index, 0);
+        assert_eq!(cursor.emitted_grams, 0);
+        assert_eq!(cursor.sorted_input_records, 0);
         assert!(io.work.contains_key(&cursor.binding.input_key(0)));
+        assert!(!step(&mut io, &mut cursor).unwrap());
+        assert_eq!(cursor.phase, Phase::PreparedEof);
+        assert_eq!(
+            cursor.emitted_grams,
+            occurrence_count(1 + (blocks::CHUNK_BYTES / 4) as u64).unwrap()
+        );
+        assert!(cursor.sorted_input_records > 0);
+        assert!(!io.output.contains_key(GRAMS));
     }
 
     #[test]
@@ -938,22 +933,20 @@ mod tests {
         assert_eq!(cursor.phase, Phase::Grams);
         assert!(!step(&mut io, &mut cursor).unwrap());
         assert!(cursor.waiting);
-        io.merge_grams();
+        io.supply_grams();
         let cursor = finish(&mut io, cursor);
         assert!(cursor.root.is_some());
     }
 
     #[test]
-    fn changed_frame_missing_gram_and_corrupt_resume_are_rejected() {
+    fn changed_frame_counts_and_corrupt_resume_are_rejected() {
         let (mut io, mut cursor) = setup(b"aba", &[3]);
         step(&mut io, &mut cursor).unwrap();
         let mut bad = cursor.clone();
         bad.partial.as_mut().unwrap().text_byte = 1;
         assert!(validate(&mut io, &bad, &bad.binding).is_err());
-        step(&mut io, &mut cursor).unwrap(); // first unigram
         let mut bad = cursor.clone();
-        bad.partial.as_mut().unwrap().gram_width = 2;
-        bad.partial.as_mut().unwrap().gram_index += 1;
+        bad.sorted_input_records = 1;
         assert!(validate(&mut io, &bad, &bad.binding).is_err());
         let mut bad = cursor.clone();
         bad.phase = Phase::FinishGrams;
@@ -970,17 +963,21 @@ mod tests {
             .prepared(&key, &cursor.binding.frames())
             .unwrap()
             .unwrap();
+        let mut changed_binding = frame.clone();
+        changed_binding.binding.casefold[0] ^= 1;
+        io.cache = Some((key.clone(), cursor.binding.frames(), changed_binding));
+        assert!(step(&mut io, &mut cursor).is_err());
         let mut chunk = (*frame.chunk).clone();
-        chunk.grams.remove(0);
-        let bad = crate::bulk_frame::encode_prepared(
-            &cursor.binding.frames(),
-            &chunk,
-            crate::bulk_assembly::MAX_WORK_VALUE,
-        )
-        .unwrap();
-        io.work.insert(key, bad);
-        io.cache = None;
-        step(&mut io, &mut cursor).unwrap();
+        chunk.generated_occurrences += 1;
+        io.cache = Some((
+            key,
+            cursor.binding.frames(),
+            PreparedFrame {
+                binding: frame.binding,
+                checksum: frame.checksum,
+                chunk: Arc::new(chunk),
+            },
+        ));
         assert!(step(&mut io, &mut cursor).is_err());
     }
 
@@ -993,7 +990,7 @@ mod tests {
             }
             step(&mut io, &mut cursor).unwrap();
         }
-        io.merge_grams();
+        io.supply_grams();
         step(&mut io, &mut cursor).unwrap();
         let mut bad = cursor.clone();
         bad.last_gram = Some("wrong".into());

@@ -4,6 +4,9 @@ Only this working database owns its component cursors and prepared-run receipts.
 The main job catalog may summarize them after commit; there is no cross-database
 atomicity claim. A closed marker proves the checks below, not a whole-file hash,
 native graph closure, independent qualification, or production readiness.
+Catalog closure covers this exact request's prepared and prepared-grams lanes.
+Native issuance owns gram semantics; this stage closes the paired immutable
+bytes, producer receipts, logical counts, and source/lexical cursor boundaries.
 """
 from __future__ import annotations
 
@@ -28,12 +31,12 @@ from . import workspace_schema as schema
 from . import workspace_store as store
 
 
-_VERSION = 1
-_CLOSURE = "research_core.retained_extraction_closure.v1"
-_FROZEN = "research_core.retained_extraction_frozen.v1"
+_VERSION = 2
+_CLOSURE = "research_core.retained_extraction_closure.v2"
+_FROZEN = "research_core.retained_extraction_frozen.v2"
 _FROZEN_ISSUER = object()
 _KEY = struct.Struct(">QIQ")
-_PHASES = ("running", "receipts", "catalog", "outputs", "fields", "closed")
+_PHASES = ("running", "receipts", "catalog", "gram_catalog", "outputs", "fields", "closed")
 _TAIL_KEYS = frozenset({"project_id", "project_commit", "root_digest", "transition_head_digest",
     "canonical_authority_digest", "schema_version", "root_digest_version", "current_dependency_root_digest",
     "current_dependency_entry_count", "capture_coverage_root_digest", "capture_coverage_entry_count"})
@@ -42,7 +45,10 @@ _DDL = (
     "request_sha256 TEXT NOT NULL, binding_json TEXT NOT NULL, state_json TEXT NOT NULL, closure_json TEXT, closure_sha256 TEXT)",
     "CREATE TABLE rebuild_extraction_receipt (source_id INTEGER NOT NULL, field INTEGER NOT NULL, segment INTEGER NOT NULL, "
     "byte_offset INTEGER NOT NULL, byte_end INTEGER NOT NULL, is_last INTEGER NOT NULL, run_id TEXT NOT NULL UNIQUE, "
-    "byte_length INTEGER NOT NULL, PRIMARY KEY(source_id,field,segment)) WITHOUT ROWID",
+    "byte_length INTEGER NOT NULL, gram_run_id TEXT, gram_byte_length INTEGER NOT NULL, gram_records INTEGER NOT NULL, "
+    "gram_first_key BLOB NOT NULL, gram_last_key BLOB NOT NULL, response_sha256 BLOB NOT NULL, text_sha256 BLOB NOT NULL, "
+    "unit INTEGER UNIQUE, PRIMARY KEY(source_id,field,segment)) WITHOUT ROWID",
+    "CREATE INDEX rebuild_extraction_gram_receipt ON rebuild_extraction_receipt(gram_run_id)",
 )
 
 
@@ -60,6 +66,27 @@ def _sha(value: Any) -> str:
     if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
         raise RebuildContractError("invalid extraction digest")
     return value
+
+
+def _run_reference(value: Any) -> tuple[str, int, int, bytes, bytes]:
+    if not isinstance(value, dict) or set(value) != {"run_id", "byte_length", "record_count", "first_key", "last_key"}:
+        raise RebuildContractError("invalid prepared run reference")
+    fences = []
+    for name in ("first_key", "last_key"):
+        encoded = value[name]
+        if not isinstance(encoded, str):
+            raise RebuildContractError("invalid prepared run fence")
+        try:
+            fence = bytes.fromhex(encoded)
+        except ValueError as error:
+            raise RebuildContractError("invalid prepared run fence") from error
+        if not fence or fence.hex() != encoded:
+            raise RebuildContractError("noncanonical prepared run fence")
+        fences.append(fence)
+    count = _natural(value["record_count"], positive=True)
+    if fences[0] > fences[1] or (count == 1) != (fences[0] == fences[1]):
+        raise RebuildContractError("prepared run count and fences differ")
+    return (_sha(value["run_id"]), _natural(value["byte_length"], positive=True), count, *fences)
 
 
 def _sidecar_free(path: Path) -> None:
@@ -91,9 +118,12 @@ def _main_path(connection: sqlite3.Connection) -> Path:
 
 
 def _initial_state() -> dict[str, Any]:
-    return {"phase": "running", "receipt_after": "", "catalog_after": "", "output_after": [0, 0, 0], "field_after": [0, 0],
+    return {"phase": "running", "receipt_after": "", "catalog_after": "", "gram_catalog_after": "", "output_after": [0, 0, 0], "field_after": [0, 0],
         "receipt_count": 0, "receipt_chunks": 0, "catalog_checked": 0, "outputs_checked": 0, "fields_checked": 0,
         "raw_bytes_checked": 0, "last_output_field": [0, 0], "next_segment": 0, "next_offset": 0,
+        "gram_catalog_checked": 0, "output_gram_runs": 0, "output_gram_records": 0, "output_generated_grams": 0,
+        "output_folded_bytes": 0, "field_gram_runs": 0, "field_gram_records": 0,
+        "checked_field_gram_runs": 0, "checked_field_gram_records": 0,
         "last_output_final": True, "units": 0, "bytes": 0, "checkpoint_sequence": 0,
         "capture_units_completed": 0, "capture_bytes_completed": 0}
 
@@ -114,7 +144,7 @@ def _state(connection: sqlite3.Connection) -> dict[str, Any]:
                 raise RebuildContractError("invalid extraction key cursor")
             for number in value[name]:
                 _natural(number)
-    for name in ("receipt_after", "catalog_after"):
+    for name in ("receipt_after", "catalog_after", "gram_catalog_after"):
         if value[name]:
             _sha(value[name])
     return dict(value)
@@ -144,7 +174,7 @@ def _read_closure(connection: sqlite3.Connection, request: Mapping[str, Any]) ->
     for key in ("schema_version", "root_digest_version", "current_dependency_entry_count", "capture_coverage_entry_count"):
         _natural(tail[key])
     expected = {"source_rows", "physical_sources", "field_count", "field_bytes", "field_chunks", "prepared_chunks",
-        "prepared_raw_bytes", "prepared_folded_bytes", "gram_rows", "receipt_count"}
+        "prepared_raw_bytes", "prepared_folded_bytes", "gram_rows", "sorted_gram_rows", "gram_runs", "receipt_count"}
     if not isinstance(closure["work"], dict) or set(closure["work"]) != expected:
         raise RebuildContractError("extraction closure counts have an invalid shape")
     for value in closure["work"].values():
@@ -202,6 +232,11 @@ class FrozenExtraction(SourceGroupReader):
         if binding["run_root"] != str(files.root) or binding["max_segment_bytes"] != files.max_segment_bytes:
             raise RebuildContractError("prepared run custody differs from frozen extraction")
         return {"scope": bytes.fromhex(self._reference["request_sha256"]), "stream": b"prepared"}
+
+    def prepared_grams_stream(self, files: RunFiles) -> dict[str, bytes]:
+        """Issue the paired native-sorted lane from this actual v2 closure."""
+        binding = self.prepared_stream(files)
+        return {"scope": binding["scope"], "stream": b"prepared-grams"}
 
     def __enter__(self):
         return self
@@ -332,6 +367,7 @@ class ExtractionStage:
         self.transaction_observer = transaction_observer
         self.source = schema.open_immutable_snapshot_connection(source_database)
         try:
+            self.source.execute(f"PRAGMA cache_size=-{max(1, self.request['resources']['memory_bytes'] // 24 // 1024)}")
             self.source.execute("BEGIN")
             binding = {"source_file_identity": self.source_identity, "source_database": str(source_database),
                 "working_database": str(self.path), "run_root": str(files.root), "field_chunk_bytes": field_chunk_bytes,
@@ -406,11 +442,13 @@ class ExtractionStage:
         return tail
 
     def _receipt(self, state: dict[str, Any], available: int) -> tuple[int, int]:
+        comparison = ">" if state["receipt_after"] else ">="
         row = self.connection.execute("SELECT receipt_sha256,length(CAST(receipt_json AS BLOB)) FROM rebuild_source_run "
-            "WHERE receipt_sha256>? ORDER BY receipt_sha256 LIMIT 1", (state["receipt_after"],)).fetchone()
+            f"WHERE receipt_sha256{comparison}? ORDER BY receipt_sha256 LIMIT 1", (state["receipt_after"],)).fetchone()
         if row is None:
             state["phase"] = "catalog"
             return 0, 0
+        _sha(row[0])
         if row[1] > available:
             return 0, row[1]
         raw = self.connection.execute("SELECT receipt_json FROM rebuild_source_run WHERE receipt_sha256=?", (row[0],)).fetchone()[0]
@@ -419,14 +457,17 @@ class ExtractionStage:
                 or set(receipt) != {"request_sha256", "retention", "chunks"} or receipt["request_sha256"] != self.request_sha256):
             raise RebuildContractError("prepared source receipt is not bound")
         retention = receipt["retention"]
-        if set(retention) != {"kind", "reference"} or retention["kind"] != "immutable_run":
+        if not isinstance(retention, dict) or set(retention) != {"kind", "reference"} or retention["kind"] != "immutable_run":
             raise RebuildContractError("preparation lacks an immutable-run receipt")
         reference = retention["reference"]
-        if set(reference) != {"segments", "kind"} or reference["kind"] != "prepared_field_chunks.v1":
+        if (not isinstance(reference, dict) or set(reference) != {"segments", "kind"}
+                or reference["kind"] != "prepared_sorted_chunks.v2" or not isinstance(reference["segments"], list)
+                or not isinstance(receipt["chunks"], list)):
             raise RebuildContractError("preparation receipt kind differs")
         chunks = {}
         for chunk in receipt["chunks"]:
-            if set(chunk) != {"source_id", "field", "segment", "offset", "end", "is_last", "sha256"} or type(chunk["is_last"]) is not bool:
+            if (not isinstance(chunk, dict) or set(chunk) != {"source_id", "field", "segment", "offset", "end", "is_last", "sha256"}
+                    or type(chunk["is_last"]) is not bool):
                 raise RebuildContractError("invalid retained source chunk receipt")
             for name in ("source_id", "field", "segment", "offset", "end"):
                 _natural(chunk[name], positive=name == "source_id")
@@ -438,38 +479,48 @@ class ExtractionStage:
         if not chunks:
             raise RebuildContractError("empty preparation receipt")
         for part in reference["segments"]:
-            if set(part) != {"run_id", "byte_length", "record_count", "first_key", "last_key"} or part["record_count"] != 1:
+            if not isinstance(part, dict) or set(part) != {"text", "grams", "response_sha256", "text_sha256"}:
                 raise RebuildContractError("invalid prepared segment receipt")
-            key_bytes = bytes.fromhex(part["first_key"])
-            if len(key_bytes) != _KEY.size or part["last_key"] != part["first_key"]:
+            text_id, text_bytes, text_count, key_bytes, last_key = _run_reference(part["text"])
+            if len(key_bytes) != _KEY.size or text_count != 1 or last_key != key_bytes:
                 raise RebuildContractError("prepared segment has a different source key")
             key = _KEY.unpack(key_bytes)
             chunk = chunks.pop(key, None)
             if chunk is None:
                 raise RebuildContractError("prepared segment omits or repeats its source chunk")
-            _sha(part["run_id"])
-            _natural(part["byte_length"], positive=True)
-            registered = self.connection.execute("SELECT byte_length,record_count,first_key,last_key,consumed_bytes,consumed_records "
-                "FROM rhx_rebuild_runs WHERE scope=? AND stream=? AND run_id=?",
-                (bytes.fromhex(self.request_sha256), b"prepared", part["run_id"])).fetchone()
-            if registered is None or tuple(registered) != (part["byte_length"], 1, key_bytes, key_bytes, 0, 0):
-                raise RebuildContractError("prepared run catalog differs from its producer receipt")
-            self.connection.execute("INSERT INTO rebuild_extraction_receipt VALUES(?,?,?,?,?,?,?,?)",
-                (*key, chunk["offset"], chunk["end"], int(chunk["is_last"]), part["run_id"], part["byte_length"]))
+            text_digest = bytes.fromhex(_sha(part["text_sha256"]))
+            response_digest = bytes.fromhex(_sha(part["response_sha256"]))
+            self._registered(b"prepared", (text_id, text_bytes, text_count, key_bytes, last_key))
+            grams = (None, 0, 0, b"", b"") if part["grams"] is None else _run_reference(part["grams"])
+            if grams[0] is not None:
+                self._registered(b"prepared-grams", grams)
+            self.connection.execute("INSERT INTO rebuild_extraction_receipt VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+                (*key, chunk["offset"], chunk["end"], int(chunk["is_last"]), text_id, text_bytes,
+                 *grams, response_digest, text_digest))
             state["receipt_chunks"] += 1
         if chunks:
             raise RebuildContractError("prepared receipt lost source chunks")
         state.update(receipt_after=row[0], receipt_count=state["receipt_count"] + 1)
         return row[1], 0
 
+    def _registered(self, stream: bytes, reference: tuple[Any, ...]) -> None:
+        if reference[1] > self.files.max_segment_bytes:
+            raise RebuildContractError("prepared immutable run exceeds its construction envelope")
+        registered = self.connection.execute("SELECT byte_length,record_count,first_key,last_key,consumed_bytes,consumed_records "
+            "FROM rhx_rebuild_runs WHERE scope=? AND stream=? AND run_id=?",
+            (bytes.fromhex(self.request_sha256), stream, reference[0])).fetchone()
+        if registered is None or tuple(registered) != (*reference[1:], 0, 0):
+            raise RebuildContractError("prepared run catalog differs from its producer receipt")
+
     def _catalog(self, state: dict[str, Any], available: int) -> tuple[int, int]:
+        comparison = ">" if state["catalog_after"] else ">="
         row = self.connection.execute("SELECT run_id,byte_length,record_count,first_key,last_key,consumed_bytes,consumed_records "
-            "FROM rhx_rebuild_runs WHERE scope=? AND stream=? AND run_id>? ORDER BY run_id LIMIT 1",
+            f"FROM rhx_rebuild_runs WHERE scope=? AND stream=? AND run_id{comparison}? ORDER BY run_id LIMIT 1",
             (bytes.fromhex(self.request_sha256), b"prepared", state["catalog_after"])).fetchone()
         if row is None:
             if state["catalog_checked"] != state["receipt_chunks"]:
                 raise RebuildContractError("prepared run catalog inventory differs from source receipts")
-            state["phase"] = "outputs"
+            state["phase"] = "gram_catalog"
             return 0, 0
         receipt = self.connection.execute("SELECT source_id,field,segment,byte_length FROM rebuild_extraction_receipt WHERE run_id=?", (row[0],)).fetchone()
         if receipt is None:
@@ -480,27 +531,63 @@ class ExtractionStage:
         state.update(catalog_after=row[0], catalog_checked=state["catalog_checked"] + 1)
         return 0, 0
 
+    def _gram_catalog(self, state: dict[str, Any], available: int) -> tuple[int, int]:
+        comparison = ">" if state["gram_catalog_after"] else ">="
+        row = self.connection.execute("SELECT run_id,byte_length,record_count,first_key,last_key,consumed_bytes,consumed_records "
+            f"FROM rhx_rebuild_runs WHERE scope=? AND stream=? AND run_id{comparison}? ORDER BY run_id LIMIT 1",
+            (bytes.fromhex(self.request_sha256), b"prepared-grams", state["gram_catalog_after"])).fetchone()
+        if row is None:
+            state["phase"] = "outputs"
+            return 0, 0
+        # This is a physical-reference inventory, not a logical occurrence count.
+        # Multiple authenticated chunks may deliberately share one immutable run.
+        receipt = self.connection.execute("SELECT gram_byte_length,gram_records,gram_first_key,gram_last_key "
+            "FROM rebuild_extraction_receipt WHERE gram_run_id=? LIMIT 1", (row[0],)).fetchone()
+        if receipt is None or tuple(row)[1:] != (*receipt, 0, 0):
+            raise RebuildContractError("prepared gram catalog contains an unreceipted or changed run")
+        if row[1] > available:
+            return 0, row[1]
+        # Native issuance owns the strict sorted-key grammar. Here the exact
+        # immutable bytes are hashed once per physical reference, never decoded
+        # into a Python per-gram collection or scanned again for each shared use.
+        self.files.verify(row[0], row[1])
+        state.update(gram_catalog_after=row[0], gram_catalog_checked=state["gram_catalog_checked"] + 1)
+        return row[1], 0
+
     def _output(self, state: dict[str, Any], available: int) -> tuple[int, int]:
-        row = self.connection.execute("SELECT source_id,field,segment,unit,request_sha256,run_id FROM rebuild_prepare_output "
-            "WHERE (source_id,field,segment)>(?,?,?) ORDER BY source_id,field,segment LIMIT 1", tuple(state["output_after"])).fetchone()
+        where = "WHERE (source_id,field,segment)>(?,?,?) " if state["outputs_checked"] else ""
+        row = self.connection.execute("SELECT source_id,field,segment,unit,request_sha256,run_id,gram_run_id,response_sha256,text_sha256 FROM rebuild_prepare_output "
+            + where + "ORDER BY source_id,field,segment LIMIT 1", tuple(state["output_after"]) if where else ()).fetchone()
         if row is None:
             if not state["last_output_final"] or state["outputs_checked"] != state["receipt_chunks"]:
                 raise RebuildContractError("prepared output and source receipts do not close")
             state["phase"] = "fields"
             return 0, 0
-        source_id, field, segment, unit, request_sha, run_id = row
+        source_id, field, segment, unit, request_sha, run_id, gram_run_id, response_sha, text_sha = row
+        _natural(source_id, positive=True)
+        _natural(segment)
+        if _natural(field) > 3:
+            raise RebuildContractError("prepared output references an invalid field")
         if self.connection.execute("SELECT 1 FROM rebuild_source_field WHERE source_id=? AND field_no=?", (source_id, field)).fetchone() is None:
             raise RebuildContractError("prepared output references a field outside source extraction")
-        receipt = self.connection.execute("SELECT byte_offset,byte_end,is_last,run_id,byte_length FROM rebuild_extraction_receipt "
+        receipt = self.connection.execute("SELECT byte_offset,byte_end,is_last,run_id,byte_length,gram_run_id,gram_byte_length,"
+            "gram_records,gram_first_key,gram_last_key,response_sha256,text_sha256,unit FROM rebuild_extraction_receipt "
             "WHERE source_id=? AND field=? AND segment=?", (source_id, field, segment)).fetchone()
-        if receipt is None or receipt[3] != run_id:
+        if (receipt is None or (receipt[3], receipt[5], receipt[10], receipt[11]) != (run_id, gram_run_id, response_sha, text_sha)
+                or type(response_sha) is not bytes or len(response_sha) != 32 or type(text_sha) is not bytes or len(text_sha) != 32
+                or receipt[12] is not None):
             raise RebuildContractError("prepared output lacks its exact source receipt")
         if receipt[4] > available:
             return 0, receipt[4]
+        completed = self.connection.execute("SELECT completed_chunks FROM rebuild_prepare_state WHERE singleton=1").fetchone()[0]
+        if not 1 <= _natural(unit, positive=True) <= _natural(completed):
+            raise RebuildContractError("prepared output unit is outside its committed prefix")
+        if self.connection.execute("SELECT 1 FROM rebuild_extraction_receipt WHERE unit=?", (unit,)).fetchone() is not None:
+            raise RebuildContractError("prepared output repeats a committed unit")
         if [source_id, field] != state["last_output_field"]:
             if not state["last_output_final"]:
                 raise RebuildContractError("prepared field lacks its final output")
-            state.update(last_output_field=[source_id, field], next_segment=0, next_offset=0)
+            state.update(last_output_field=[source_id, field], next_segment=0, next_offset=0, field_gram_runs=0, field_gram_records=0)
         if segment != state["next_segment"] or receipt[0] != state["next_offset"] or segment and state["last_output_final"]:
             raise RebuildContractError("prepared field chunks have a gap or follow finality")
         records = tuple(self.files.records({"run_id": run_id, "byte_length": receipt[4]}, max_bytes=receipt[4]))
@@ -509,24 +596,47 @@ class ExtractionStage:
         frames = tuple(self.native.codec.frames(records[0][1]))
         if len(frames) != 1:
             raise RebuildContractError("prepared run must contain one exact frame")
-        prepared = self.native.codec.prepared(frames[0])
+        if hashlib.sha256(frames[0].raw).digest() != text_sha:
+            raise RebuildContractError("prepared text frame differs from its issued receipt")
+        prepared = self.native.codec.prepared_text(frames[0])
         if ((prepared.source, prepared.field, prepared.segment, prepared.frame.unit, prepared.request_digest)
                 != (source_id, field, segment, unit, request_sha)
                 or prepared.cursor.raw_bytes != receipt[1] or prepared.cursor.finished != bool(receipt[2])):
             raise RebuildContractError("prepared frame differs from durable source/output cursors")
+        expected_gram_digest = hashlib.sha256(b"").digest() if gram_run_id is None else bytes.fromhex(_sha(gram_run_id))
+        if ((prepared.gram_bytes, prepared.sorted_records, prepared.first_key, prepared.last_key, prepared.gram_digest)
+                != (receipt[6], receipt[7], receipt[8], receipt[9], expected_gram_digest)
+                or (gram_run_id is None) != (prepared.sorted_records == 0)):
+            raise RebuildContractError("prepared text commitment differs from its paired gram run")
+        gram_runs = int(gram_run_id is not None)
+        field_runs = state["field_gram_runs"] + gram_runs
+        field_records = state["field_gram_records"] + _natural(prepared.sorted_records)
         if prepared.cursor.finished:
-            final = self.connection.execute("SELECT next_segment,cursor FROM rebuild_prepare_field WHERE source_id=? AND field=?", (source_id, field)).fetchone()
-            if final is None or final[0] != segment + 1 or _cursor(final[1]) != prepared.cursor:
+            final = self.connection.execute("SELECT next_segment,cursor,gram_runs,gram_records FROM rebuild_prepare_field WHERE source_id=? AND field=?", (source_id, field)).fetchone()
+            if (final is None or final[0] != segment + 1 or _cursor(final[1]) != prepared.cursor
+                    or tuple(final)[2:] != (field_runs, field_records)):
                 raise RebuildContractError("final lexical cursor differs from its retained prepared frame")
+        # The UNIQUE unit index plus range and final cardinality close the exact
+        # contiguous committed unit set without ordering by field or rescanning.
+        self.connection.execute("UPDATE rebuild_extraction_receipt SET unit=? WHERE source_id=? AND field=? AND segment=?",
+            (unit, source_id, field, segment))
         state.update(output_after=[source_id, field, segment], outputs_checked=state["outputs_checked"] + 1,
+            output_gram_runs=state["output_gram_runs"] + gram_runs,
+            output_gram_records=state["output_gram_records"] + prepared.sorted_records,
+            output_generated_grams=state["output_generated_grams"] + _natural(prepared.gram_count),
+            output_folded_bytes=state["output_folded_bytes"] + len(prepared.folded_utf8),
+            field_gram_runs=field_runs, field_gram_records=field_records,
             next_segment=segment + 1, next_offset=receipt[1], last_output_final=bool(receipt[2]))
         return receipt[4], 0
 
     def _field(self, state: dict[str, Any], available: int) -> tuple[int, int]:
+        first = state["fields_checked"] == 0
         row = self.connection.execute("SELECT source_id,field_no,byte_count,next_offset,next_segment,complete,typeof(utf8),length(utf8) "
-            "FROM rebuild_source_field WHERE (source_id,field_no)>(?,?) ORDER BY source_id,field_no LIMIT 1", tuple(state["field_after"])).fetchone()
-        next_prepared = self.connection.execute("SELECT source_id,field FROM rebuild_prepare_field WHERE (source_id,field)>(?,?) "
-            "ORDER BY source_id,field LIMIT 1", tuple(state["field_after"])).fetchone()
+            "FROM rebuild_source_field " + ("" if first else "WHERE (source_id,field_no)>(?,?) ")
+            + "ORDER BY source_id,field_no LIMIT 1", () if first else tuple(state["field_after"])).fetchone()
+        next_prepared = self.connection.execute("SELECT source_id,field FROM rebuild_prepare_field "
+            + ("" if first else "WHERE (source_id,field)>(?,?) ")
+            + "ORDER BY source_id,field LIMIT 1", () if first else tuple(state["field_after"])).fetchone()
         if (None if row is None else tuple(row)[:2]) != (None if next_prepared is None else tuple(next_prepared)):
             raise RebuildContractError("source and preparation field inventories differ")
         if row is None:
@@ -535,7 +645,7 @@ class ExtractionStage:
         source_id, field, size, offset, segments, complete, storage_type, retained_size = row
         if field not in (0, 1, 2, 3) or self.connection.execute("SELECT 1 FROM rebuild_source_item WHERE source_id=?", (source_id,)).fetchone() is None:
             raise RebuildContractError("prepared field is outside the exact physical source inventory")
-        prepared = self.connection.execute("SELECT next_segment,cursor FROM rebuild_prepare_field WHERE source_id=? AND field=?", (source_id, field)).fetchone()
+        prepared = self.connection.execute("SELECT next_segment,cursor,gram_runs,gram_records FROM rebuild_prepare_field WHERE source_id=? AND field=?", (source_id, field)).fetchone()
         retains_descriptor = _retains_capture_descriptor(self.connection, source_id, field)
         retained = (storage_type == "blob" and retained_size == size) if retains_descriptor else storage_type == "null"
         if not retained:
@@ -549,17 +659,22 @@ class ExtractionStage:
         if not cursor.finished or cursor.raw_bytes != size or last is None or tuple(last) != (segments - 1, size, 1):
             raise RebuildContractError("final prepared field differs from the source extent")
         state.update(field_after=[source_id, field], fields_checked=state["fields_checked"] + 1,
+            checked_field_gram_runs=state["checked_field_gram_runs"] + _natural(prepared[2]),
+            checked_field_gram_records=state["checked_field_gram_records"] + _natural(prepared[3]),
             raw_bytes_checked=state["raw_bytes_checked"] + size)
         return 0, 0
 
     def _finish(self, state: dict[str, Any]) -> None:
         source = self.extractor._load_state()
-        prepared = self.connection.execute("SELECT next_unit,completed_chunks,raw_bytes,folded_bytes,gram_rows FROM rebuild_prepare_state WHERE singleton=1").fetchone()
+        prepared = self.connection.execute("SELECT next_unit,completed_chunks,raw_bytes,folded_bytes,gram_rows,sorted_gram_rows,gram_runs FROM rebuild_prepare_state WHERE singleton=1").fetchone()
         if (source["phase"] != "complete" or not all(source[key] for key in ("journal_prefix_complete", "source_authentication_complete", "capture_complete"))
                 or self.connection.execute("SELECT 1 FROM rebuild_source_chunk LIMIT 1").fetchone() is not None
                 or prepared is None or prepared[0] != prepared[1] + 1
                 or state["outputs_checked"] != prepared[1] or prepared[1] != source["field_chunks"]
                 or state["raw_bytes_checked"] != prepared[2] or prepared[2] != source["field_bytes"]
+                or state["output_folded_bytes"] != prepared[3] or state["output_generated_grams"] != prepared[4]
+                or state["output_gram_records"] != prepared[5] or state["checked_field_gram_records"] != prepared[5]
+                or state["output_gram_runs"] != prepared[6] or state["checked_field_gram_runs"] != prepared[6]
                 or state["fields_checked"] != source["physical_sources"] * 4):
             raise RebuildContractError("extraction/preparation closure counts differ")
         binding = self.connection.execute("SELECT binding_json FROM rebuild_extraction_stage WHERE singleton=1").fetchone()[0]
@@ -567,7 +682,8 @@ class ExtractionStage:
             "source_tail": self._source_tail(), "work": {
             "source_rows": source["source_rows"], "physical_sources": source["physical_sources"], "field_count": state["fields_checked"],
             "field_bytes": source["field_bytes"], "field_chunks": source["field_chunks"], "prepared_chunks": prepared[1],
-            "prepared_raw_bytes": prepared[2], "prepared_folded_bytes": prepared[3], "gram_rows": prepared[4], "receipt_count": state["receipt_count"]}}
+            "prepared_raw_bytes": prepared[2], "prepared_folded_bytes": prepared[3], "gram_rows": prepared[4],
+            "sorted_gram_rows": prepared[5], "gram_runs": prepared[6], "receipt_count": state["receipt_count"]}}
         raw = _json(closure)
         self.connection.execute("UPDATE rebuild_extraction_stage SET closure_json=?,closure_sha256=? WHERE singleton=1",
             (raw, hashlib.sha256(raw.encode()).hexdigest()))
@@ -578,7 +694,7 @@ class ExtractionStage:
             raise RebuildContractError("extraction working connection is closed")
         state = _state(self.connection)
         source = self.extractor._load_state()
-        prepared = self.connection.execute("SELECT completed_chunks,raw_bytes,folded_bytes,gram_rows FROM rebuild_prepare_state WHERE singleton=1").fetchone()
+        prepared = self.connection.execute("SELECT completed_chunks,raw_bytes,folded_bytes,gram_rows,sorted_gram_rows,gram_runs FROM rebuild_prepare_state WHERE singleton=1").fetchone()
         authentication_units = authentication_bytes = capture_journals = 0
         if self.connection.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='rebuild_auth_state'").fetchone():
             counts = self.connection.execute("SELECT json_extract(state_json,'$.completed_units'),json_extract(state_json,'$.completed_bytes') "
@@ -595,6 +711,7 @@ class ExtractionStage:
             "capture_units_completed": state["capture_units_completed"], "capture_bytes_completed": state["capture_bytes_completed"],
             "authenticated_journal_prefix": source["next_sequence"] - 1, "journal_total": self.request["source"]["project_commit"],
             "prepared_chunks": prepared[0], "prepared_raw_bytes": prepared[1], "prepared_folded_bytes": prepared[2], "gram_rows": prepared[3],
+            "sorted_gram_rows": prepared[4], "gram_runs": prepared[5], "gram_catalog_checked": state["gram_catalog_checked"],
             "receipts_checked": state["receipt_count"], "catalog_checked": state["catalog_checked"],
             "outputs_checked": state["outputs_checked"], "fields_checked": state["fields_checked"],
             "required_bytes": 0, "stopped": False, "diagnostics_complete": self.diagnostics_complete and self.preparer.diagnostics_complete}
@@ -613,6 +730,7 @@ class ExtractionStage:
             raise RebuildContractError("immutable extraction input identity changed")
         used = units = required = 0
         stopped = False
+        transaction_ended = False
         self._measure_transaction("begin")
         interrupted = lambda: int(stop() or time.monotonic() >= deadline)
         try:
@@ -659,7 +777,8 @@ class ExtractionStage:
                     if source_complete and self.connection.execute("SELECT 1 FROM rebuild_source_chunk LIMIT 1").fetchone() is None:
                         state["phase"] = "receipts"
                     break
-                operation = {"receipts": self._receipt, "catalog": self._catalog, "outputs": self._output, "fields": self._field}[state["phase"]]
+                operation = {"receipts": self._receipt, "catalog": self._catalog, "gram_catalog": self._gram_catalog,
+                    "outputs": self._output, "fields": self._field}[state["phase"]]
                 consumed, required = operation(state, byte_budget - used)
                 if required:
                     break
@@ -674,6 +793,10 @@ class ExtractionStage:
             self._measure_transaction("commit_start")
             self.connection.execute("COMMIT")
             self._measure_transaction("committed")
+            # Transaction timing ends at durable COMMIT. Observer publication
+            # and ephemeral native-ticket acknowledgement are post-commit work.
+            transaction_ended = True
+            self._measure_transaction("end")
             self.preparer.committed()
         except BaseException:
             # Native continuation and memory results cannot survive rollback.
@@ -686,13 +809,13 @@ class ExtractionStage:
                     self._measure_transaction("rolled_back")
             except Exception:
                 self.diagnostics_complete = False
-            self._measure_transaction("end")
+            if not transaction_ended:
+                self._measure_transaction("end")
             try:
                 self.close()
             except Exception:
                 self.diagnostics_complete = False
             raise
-        self._measure_transaction("end")
         result = self.progress()
         result.update(required_bytes=required, stopped=stopped or bool(stop()))
         return result

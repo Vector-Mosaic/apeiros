@@ -13,10 +13,10 @@ import shutil
 import stat
 import sys
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .retained_rebuild_contract import (
-    MEASUREMENT_SCHEMA, MEASUREMENT_OWNERS, STAGES, unavailable_measurements, validate_measurements,
+    MEASUREMENT_SCHEMA, MEASUREMENT_OWNERS, STAGES, unavailable_measurements, validate_measurements, validate_bulk_measurements,
 )
 
 
@@ -55,9 +55,10 @@ class AttemptMeasurements:
         self.active: dict[str, dict[str, Any]] = {}
         self.current_stage: str | None = None
         self.stage_started: int | None = None
+        self.bulk_reader: Callable[[], Mapping[str, Any]] | None = None
         self.value: dict[str, Any] = {"schema": MEASUREMENT_SCHEMA, "complete": True,
             "elapsed_ns": None, "process_cpu_ns": None, "process_peak_rss_bytes": None,
-            "transactions": {name: _owner() for name in MEASUREMENT_OWNERS}, "stages": {},
+            "transactions": {name: _owner() for name in MEASUREMENT_OWNERS}, "stages": {}, "bulk": None,
             "storage": {"samples": 0, "known_files_bytes": None, "known_files_peak_bytes": None,
                 "filesystem_free_bytes": None, "filesystem_min_free_bytes": None}}
         try:
@@ -65,6 +66,19 @@ class AttemptMeasurements:
             self.cpu_started, _ = _process()
         except Exception:
             self.complete = False
+
+    def sample_bulk(self) -> None:
+        """Fixed attempt costs, outside native callbacks, at existing cadence."""
+        if self.bulk_reader is not None:
+            try:
+                value = validate_bulk_measurements(self.bulk_reader())
+                self.value["bulk"] = copy.deepcopy(value)
+            except Exception:
+                self.complete = False
+
+    def freeze_bulk(self) -> None:
+        self.sample_bulk()
+        self.bulk_reader = None
 
     def stage(self, name: str) -> None:
         """Wall attribution to the reported stage, including non-unit work."""
@@ -159,6 +173,7 @@ class AttemptMeasurements:
 
     def snapshot(self) -> dict[str, Any]:
         """Called only at existing emission cadence/terminal, no corpus scans."""
+        self.sample_bulk()
         if self.current_stage is not None:
             self.stage(self.current_stage)
         try:

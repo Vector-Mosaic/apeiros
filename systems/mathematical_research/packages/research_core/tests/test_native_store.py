@@ -197,7 +197,7 @@ class NativeStoreColdOpenTests(unittest.TestCase):
                 unit_target_ms=1000, stop_timeout_seconds=10))
         bulk = NativeBulk(working, dict(build_digest=request_digest(request), workers=1, max_inflight=2,
             memory_bytes=request["resources"]["memory_bytes"], max_chunk_bytes=4096,
-            max_frame_payload=1024 * 1024, max_batch_input=1024 * 1024,
+            max_frame_payload=2 * 1024 * 1024, max_batch_input=1024 * 1024,
             max_batch_frames=2, max_response_bytes=2 * 1024 * 1024, max_call_ms=50))
         stage = ExtractionStage(source_database, working, request,
             source_file_identity=_identity(_plain(source_database, protected=True)), native=bulk,
@@ -260,6 +260,7 @@ class NativeStoreColdOpenTests(unittest.TestCase):
                                        (value, source_id))
                     cursor = extraction._initial_state()
                     cursor["field_after"] = [source_id, 1]
+                    cursor["fields_checked"] = 1  # Exercise this exact later field boundary.
                     with self.assertRaises(RebuildContractError):
                         stage._field(cursor, 1024 * 1024)
                 finally:
@@ -269,6 +270,7 @@ class NativeStoreColdOpenTests(unittest.TestCase):
                 connection.execute("UPDATE rebuild_source_item SET kind='context' WHERE source_id=?", (source_id,))
                 cursor = extraction._initial_state()
                 cursor["field_after"] = [source_id, 1]
+                cursor["fields_checked"] = 1
                 with self.assertRaises(store_module.WorkspaceIntegrityError):
                     stage._field(cursor, 1024 * 1024)
             finally:
@@ -613,6 +615,145 @@ class NativeStoreColdOpenTests(unittest.TestCase):
         self.assertEqual(len(postings), 1)
         self.assertEqual(len(postings[0].positions), 1200)
         self.assertEqual(postings[0].positions, tuple(sorted(set(postings[0].positions))))
+
+    def test_json_typed_residency_rechecks_summary_and_cold_body(self):
+        """Loaded reducer guard, not full construction or scale qualification."""
+        from dataclasses import replace
+        from research_core.evidence_store import EvidenceCAS
+        from research_core.retained_rebuild_contract import request_digest
+        from research_core.retained_rebuild_native import NativeConstruction
+        from research_core.retained_rebuild_runtime import connect_working
+
+        fixture = self.fixture()
+        installed = EvidenceCAS(fixture.store.paths).ingest_bytes(
+            b"typed-residency-fixture", original_name="typed-residency.txt",
+            media_type="text/plain", encoding="utf-8")
+        observation_id = "observation.native-typed-residency"
+        capture_id = store_module.canonical_raw_capture_id(
+            project_id=fixture.store.project_id, capture_kind="output", observation_id=observation_id)
+        # This is descriptor text, not an operating-system filename. Its bounded
+        # size makes three real JSON input chunks and one persisted tree frontier.
+        fixture.store.commit_raw_capture(
+            record={"capture_id": capture_id, "mission_id": fixture.mission_id,
+                "executive_epoch_id": fixture.executive_epoch_id, "capture_kind": "output",
+                "observation_id": observation_id, "assignment_id": "assignment.native-typed-residency",
+                "provenance": {"kind": "focused_store_test"}, "completion": {"lifecycle": "completed"}},
+            artifacts=({"ordinal": 0, "role": "result", "logical_name": "x" * (600 * 1024),
+                        "blob_sha256": installed.record.sha256},),
+            blobs=(replace(installed.record, availability_state="verified_available"),),
+            lease=fixture.lease, command_id="capture.native-typed-residency", actor="successor-writer-test")
+        self.quiesce(fixture)
+        frozen, request = self.frozen_source(fixture)
+        source_id, raw, total, digest = tuple(frozen.connection.execute(
+            "SELECT f.source_id,f.utf8,f.byte_count,f.sha256 FROM rebuild_source_field f "
+            "JOIN rebuild_source_group g ON g.descriptor_source_id=f.source_id "
+            "WHERE f.field_no=2").fetchone())
+        self.assertIs(type(raw), bytes)
+        self.assertEqual(len(raw), total)
+        self.assertEqual(json.loads(raw)["id"], f"capture:{capture_id}")
+        chunk_bytes = 256 * 1024
+        self.assertGreater(total, 2 * chunk_bytes)
+        self.assertLess(total, 3 * chunk_bytes)
+        target = Path(fixture.temporary.name) / "typed-residency.sqlite3"
+        scope = b"json-typed-residency"
+        binding = list(bytes.fromhex(request_digest(request)))
+        step = {"action": "step", "scope": list(scope), "binding": binding,
+            "budget": {"max_units": 1, "max_millis": 1000, "max_output_bytes": 16 * 1024 * 1024}}
+        assembly = {"action": "configure_assembly", "memory_bytes": 512 * 1024 * 1024,
+            "cache_bytes": 8 * 1024 * 1024, "packed_target_bytes": 1024 * 1024,
+            "max_batch_bytes": 16 * 1024 * 1024}
+
+        def control(connection, payload):
+            return json.loads(connection.execute(
+                "SELECT rhx_bulk_control(?)", (json.dumps(payload),)).fetchone()[0])
+
+        with closing(connect_working(target, create=True)) as connection:
+            native.attach(connection)
+            connection.execute("ATTACH DATABASE ? AS rebuild_source", (frozen.path.as_uri() + "?mode=ro&immutable=1",))
+            self.assertTrue(control(connection, assembly)["configured"])
+            connection.execute("BEGIN IMMEDIATE")
+            for statement in profile.declared_schema()["main"]:
+                connection.execute(statement)
+            builder = NativeConstruction(connection)
+            builder.construct({"action": "prepare", "first_page": 1})
+            builder.reduce({"action": "prepare"})
+            initial = builder.reduce({"action": "initialize", "scope": list(scope), "binding": binding,
+                "initialization": {"kind": "json", "source_id": source_id}})
+            self.assertEqual(initial["total_bytes"], total)
+            connection.execute("COMMIT")
+            for number in range(1, 4):
+                connection.execute("BEGIN IMMEDIATE")
+                result = builder.reduce(step)
+                self.assertFalse(result["step"]["completed"])
+                self.assertEqual(result["state"]["bytes"], min(number * chunk_bytes, total))
+                connection.execute("COMMIT")
+            saved = connection.execute("SELECT state FROM rhx_bulk_cursor WHERE scope=?", (scope,)).fetchone()[0]
+            self.assertLess(len(saved), 3 * 1024 * 1024)
+            cursor = json.loads(saved)
+            self.assertEqual(cursor["state"]["kind"], "json")
+            json_cursor = cursor["state"]["cursor"]
+            self.assertIsNone(json_cursor["reference"])
+            levels = json_cursor["builder"]["tree"]["levels"]
+            self.assertEqual([len(level) for level in levels], [1])
+            frontier = levels[0][0]
+            self.assertEqual((frontier["height"], frontier["count"]), (0, 1))
+            body = connection.execute("SELECT body FROM rhx_index_blobs WHERE digest=?", (frontier["digest"],)).fetchone()[0]
+            warm = control(connection, {"action": "assembly_status"})["assembly"]
+            self.assertGreater(warm["resident_bytes"], 0)
+            self.assertLessEqual(warm["resident_bytes"], warm["cache_limit_bytes"])
+            self.assertEqual((warm["authenticated_bytes"], warm["decoded_bytes"]), (len(body), len(body)))
+            emitted = connection.execute("SELECT count(*) FROM rhx_bulk_output").fetchone()[0]
+            # Keep the same digest but change its requested summary. Also corrupt
+            # the owned destination body: a warm rejection must come from the
+            # exact TreeRef comparison, not from rehashing that SQL body.
+            frontier["count"] += 1
+            changed = json.dumps(cursor, separators=(",", ":")).encode()
+            corrupt = body[:-1] + bytes([body[-1] ^ 1])
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("UPDATE rhx_bulk_cursor SET state=? WHERE scope=?", (changed, scope))
+            connection.execute("UPDATE rhx_index_blobs SET body=? WHERE digest=?", (corrupt, frontier["digest"]))
+            connection.execute("COMMIT")
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                with self.assertRaisesRegex(sqlite3.DatabaseError, "content summary differs"):
+                    builder.reduce(step)
+                rejected = control(connection, {"action": "assembly_status"})["assembly"]
+                self.assertEqual((rejected["authenticated_bytes"], rejected["decoded_bytes"]),
+                                 (warm["authenticated_bytes"], warm["decoded_bytes"]))
+            finally:
+                connection.execute("ROLLBACK")
+            self.assertEqual(connection.execute("SELECT state FROM rhx_bulk_cursor WHERE scope=?", (scope,)).fetchone()[0], changed)
+            self.assertEqual(connection.execute("SELECT count(*) FROM rhx_bulk_output").fetchone()[0], emitted)
+            connection.execute("UPDATE rhx_bulk_cursor SET state=? WHERE scope=?", (saved, scope))
+            self.assertTrue(control(connection, {"action": "discard_assembly"})["durable_state_unchanged"])
+            self.assertEqual(control(connection, {"action": "assembly_status"})["assembly"]["resident_bytes"], 0)
+
+        with closing(connect_working(target, create=False)) as connection:
+            native.attach(connection)
+            connection.execute("ATTACH DATABASE ? AS rebuild_source", (frozen.path.as_uri() + "?mode=ro&immutable=1",))
+            self.assertFalse(control(connection, {"action": "assembly_status"})["configured"])
+            self.assertTrue(control(connection, assembly)["configured"])
+            builder = NativeConstruction(connection)
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                with self.assertRaisesRegex(sqlite3.DatabaseError, "content hash differs"):
+                    builder.reduce(step)
+            finally:
+                connection.execute("ROLLBACK")
+            self.assertEqual(connection.execute("SELECT state FROM rhx_bulk_cursor WHERE scope=?", (scope,)).fetchone()[0], saved)
+            self.assertEqual(connection.execute("SELECT count(*) FROM rhx_bulk_output").fetchone()[0], emitted)
+            # Restore the test-owned body and prove that the same persisted
+            # checkpoint resumes cold. Stop before full Capture validation.
+            connection.execute("UPDATE rhx_index_blobs SET body=? WHERE digest=?", (body, frontier["digest"]))
+            connection.execute("BEGIN IMMEDIATE")
+            result = builder.reduce(step)
+            self.assertFalse(result["step"]["completed"])
+            resumed = json.loads(connection.execute("SELECT state FROM rhx_bulk_cursor WHERE scope=?", (scope,)).fetchone()[0])
+            reference = resumed["state"]["cursor"]["reference"]
+            self.assertEqual((reference["sha256"], reference["utf8_bytes"]), (digest, total))
+            connection.execute("COMMIT")
+        self.assertEqual(frozen.connection.execute(
+            "SELECT utf8 FROM rebuild_source_field WHERE source_id=? AND field_no=2", (source_id,)).fetchone()[0], raw)
 
 
 if __name__ == "__main__":

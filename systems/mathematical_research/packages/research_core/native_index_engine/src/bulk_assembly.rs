@@ -97,7 +97,6 @@ impl Budget {
         if self.max_output_bytes == 0
             || self.max_output_bytes > 64 * 1024 * 1024
             || self.max_units == 0
-            || self.max_units > 100_000
             || self.max_millis == 0
             || self.max_millis > 5_000
         {
@@ -140,6 +139,7 @@ pub fn prepare(db: Db, first_page: u64) -> Result<()> {
     if !db.in_transaction() || first_page == 0 || first_page > i64::MAX as u64 {
         return Err("bulk preparation requires caller transaction and valid allocator".into());
     }
+    crate::bulk_packed::prepare(db)?;
     db.execute("CREATE TABLE IF NOT EXISTS main.rhx_bulk_work(scope BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,PRIMARY KEY(scope,key)) WITHOUT ROWID", &[])?;
     db.execute("CREATE TABLE IF NOT EXISTS main.rhx_bulk_cursor(scope BLOB PRIMARY KEY,binding BLOB NOT NULL,state BLOB NOT NULL) WITHOUT ROWID", &[])?;
     db.execute("CREATE TABLE IF NOT EXISTS main.rhx_bulk_output(seq INTEGER PRIMARY KEY AUTOINCREMENT,scope BLOB NOT NULL,stream BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL)", &[])?;
@@ -164,17 +164,18 @@ pub fn initialize_cursor<T: Serialize>(
     scope: &[u8],
     binding: &[u8; 32],
     state: &T,
+    assembly: Option<&crate::bulk_packed::Shared>,
 ) -> Result<()> {
     if !db.in_transaction() || scope.is_empty() || scope.len() > 128 {
         return Err("bulk cursor initialization requires bound scope and transaction".into());
     }
+    let encoded = encode(state)?;
+    if let Some(assembly) = assembly {
+        crate::bulk_packed::admit_cursor_extent(encoded.len(), assembly)?;
+    }
     db.execute_exact(
         "INSERT INTO main.rhx_bulk_cursor(scope,binding,state) VALUES(?,?,?)",
-        &[
-            Bind::Blob(scope),
-            Bind::Blob(binding),
-            Bind::Blob(&encode(state)?),
-        ],
+        &[Bind::Blob(scope), Bind::Blob(binding), Bind::Blob(&encoded)],
         1,
     )
 }
@@ -197,17 +198,18 @@ pub fn write_cursor<T: Serialize>(
     scope: &[u8],
     binding: &[u8; 32],
     state: &T,
+    assembly: Option<&crate::bulk_packed::Shared>,
 ) -> Result<()> {
     if !db.in_transaction() {
         return Err("bulk checkpoint requires enclosing transaction".into());
     }
+    let encoded = encode(state)?;
+    if let Some(assembly) = assembly {
+        crate::bulk_packed::admit_cursor_extent(encoded.len(), assembly)?;
+    }
     db.execute_exact(
         "UPDATE main.rhx_bulk_cursor SET state=? WHERE scope=? AND binding=?",
-        &[
-            Bind::Blob(&encode(state)?),
-            Bind::Blob(scope),
-            Bind::Blob(binding),
-        ],
+        &[Bind::Blob(&encoded), Bind::Blob(scope), Bind::Blob(binding)],
         1,
     )
 }
@@ -240,11 +242,15 @@ pub struct SqlBulkIo<'a> {
     emitted_bytes: usize,
     output_limit: usize,
     pub requested_input: Option<Vec<u8>>,
+    packed: Option<crate::bulk_packed::PackedIo>,
 }
 impl<'a> SqlBulkIo<'a> {
     pub fn set_output_limit(&mut self, bytes: usize) -> Result<()> {
         if bytes == 0 || bytes > 64 * 1024 * 1024 || self.emitted_bytes != 0 {
             return Err("bulk output allocation outside callback envelope".into());
+        }
+        if let Some(packed) = &mut self.packed {
+            packed.set_output_limit(bytes)?;
         }
         self.output_limit = bytes;
         Ok(())
@@ -261,7 +267,7 @@ impl<'a> SqlBulkIo<'a> {
             return Err("bulk output must be durably drained before next callback".into());
         }
         Ok(Self {
-            db, scope, cancel,emitted_bytes:0,output_limit:8*1024*1024,requested_input:None,
+            db, scope, cancel,emitted_bytes:0,output_limit:8*1024*1024,requested_input:None,packed:None,
             get: db.prepare_unbound("SELECT value FROM main.rhx_bulk_work WHERE scope=? AND key=?")?,
             put: db.prepare_unbound("INSERT INTO main.rhx_bulk_work(scope,key,value) VALUES(?,?,?) ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value")?,
             remove: db.prepare_unbound("DELETE FROM main.rhx_bulk_work WHERE scope=? AND key=?")?,
@@ -272,6 +278,27 @@ impl<'a> SqlBulkIo<'a> {
             page_put: db.prepare_unbound("INSERT INTO main.rhx_index_pages(id,body) VALUES(?,?)")?,
             output: db.prepare_unbound("INSERT INTO main.rhx_bulk_output(scope,stream,key,value) VALUES(?,?,?,?)")?,
         })
+    }
+    pub fn with_packed(mut self, assembly: Option<crate::bulk_packed::Shared>) -> Result<Self> {
+        if let Some(assembly) = assembly {
+            let mut pending = self.db.prepare(
+                "SELECT 1 FROM main.rhx_bulk_packed_output WHERE scope=? LIMIT 1",
+                &[Bind::Blob(self.scope)],
+            )?;
+            if pending.step()? {
+                return Err("packed output must be durably drained before next callback".into());
+            }
+            self.packed = Some(crate::bulk_packed::PackedIo::new(
+                self.db, self.scope, assembly,
+            )?);
+        }
+        Ok(self)
+    }
+    pub fn flush_packed(&mut self) -> Result<()> {
+        if let Some(packed) = &mut self.packed {
+            packed.flush()?;
+        }
+        Ok(())
     }
     fn check(&self) -> Result<()> {
         if self.db.in_transaction() {
@@ -374,6 +401,9 @@ enum State {
     Merge {
         cursor: crate::bulk_merge::MergeCursor,
     },
+    MergeMany {
+        cursor: crate::bulk_merge_many::MergeManyCursor,
+    },
     Ordinary {
         cursor: crate::ordinary_bulk::OrdinaryCursor,
     },
@@ -405,6 +435,12 @@ enum Initialization {
         right_prefix: Vec<u8>,
         output_prefix: Vec<u8>,
         duplicate_policy: crate::bulk_merge::DuplicatePolicy,
+    },
+    MergeMany {
+        input_prefixes: Vec<Vec<u8>>,
+        output_prefix: Vec<u8>,
+        duplicate_policy: crate::bulk_merge::DuplicatePolicy,
+        max_cursor_bytes: usize,
     },
     Ordinary {
         input_prefix: Vec<u8>,
@@ -452,6 +488,11 @@ enum Request {
 fn summary(e: &Envelope) -> serde_json::Value {
     use serde_json::json;
     match &e.state {
+        State::MergeMany { cursor } => {
+            let mut value = cursor.progress();
+            value["kind"] = json!("merge_many");
+            value
+        }
         State::Merge { cursor } => {
             json!({"kind":"merge","complete":cursor.complete,"rows":cursor.rows_written,"duplicates_collapsed":cursor.duplicates_collapsed,"left_consumed":cursor.left_consumed(),"right_consumed":cursor.right_consumed(),"waiting":cursor.waiting})
         }
@@ -476,6 +517,7 @@ pub fn dispatch(
     db: Db,
     configured_profile: &str,
     request: &serde_json::Value,
+    assembly: Option<crate::bulk_packed::Shared>,
 ) -> Result<serde_json::Value> {
     use serde_json::json;
     let request: Request =
@@ -494,6 +536,29 @@ pub fn dispatch(
             initialization,
         } => {
             let state = match initialization {
+                Initialization::MergeMany {
+                    input_prefixes,
+                    output_prefix,
+                    duplicate_policy,
+                    max_cursor_bytes,
+                } => {
+                    let shared = assembly
+                        .as_ref()
+                        .ok_or("merge-many requires configured aggregate assembly budget")?;
+                    let a = shared.lock().map_err(|_| "assembly state poisoned")?;
+                    if max_cursor_bytes > (a.memory_bytes - a.cache_bytes) / 2 {
+                        return Err("merge cursor exceeds assigned assembly budget".into());
+                    }
+                    drop(a);
+                    let cursor = crate::bulk_merge_many::MergeManyCursor::new(
+                        input_prefixes,
+                        output_prefix.clone(),
+                        duplicate_policy,
+                        max_cursor_bytes,
+                    )?;
+                    crate::bulk_packed::output_mode(db, &scope, &output_prefix)?;
+                    State::MergeMany { cursor }
+                }
                 Initialization::Merge {
                     left_prefix,
                     right_prefix,
@@ -530,7 +595,7 @@ pub fn dispatch(
                 profile: configured_profile.into(),
                 state,
             };
-            initialize_cursor(db, &scope, &binding, &envelope)?;
+            initialize_cursor(db, &scope, &binding, &envelope, assembly.as_ref())?;
             Ok(summary(&envelope))
         }
         Request::Step {
@@ -538,23 +603,34 @@ pub fn dispatch(
             binding,
             budget,
         } => {
+            if let Some(assembly) = &assembly {
+                crate::bulk_packed::cursor_charge(db, &scope, assembly)?;
+            }
             let mut envelope: Envelope = read_cursor(db, &scope, &binding)?;
             if envelope.profile != configured_profile {
                 return Err("bulk configured projection changed on resume".into());
             }
             let cancel = AtomicBool::new(false);
-            let mut raw = SqlBulkIo::new(db, &scope, &cancel)?;
-            raw.output_limit = budget.max_output_bytes;
+            let mut raw = SqlBulkIo::new(db, &scope, &cancel)?.with_packed(assembly.clone())?;
+            raw.set_output_limit(budget.max_output_bytes)?;
             let (report, needed) = match &mut envelope.state {
+                State::MergeMany { cursor } => {
+                    let mut session = crate::bulk_merge_many::begin(&mut raw, cursor)?;
+                    let result = budget.run(&mut raw, |io| session.step(io))?;
+                    raw.flush_packed()?;
+                    (result, raw.requested_input)
+                }
                 State::Merge { cursor } => {
                     let mut io = raw;
                     let result = budget.run(&mut io, |io| crate::bulk_merge::step(io, cursor))?;
+                    io.flush_packed()?;
                     (result, io.requested_input)
                 }
                 State::Ordinary { cursor } => {
                     let mut io = raw;
                     let result =
                         budget.run(&mut io, |io| crate::ordinary_bulk::step(io, cursor))?;
+                    io.flush_packed()?;
                     (result, io.requested_input)
                 }
                 State::Temporal {
@@ -568,15 +644,19 @@ pub fn dispatch(
                     let mut io = DictionaryIo { raw, context };
                     let result =
                         budget.run(&mut io, |io| crate::temporal_bulk::step(io, cursor))?;
+                    io.raw.flush_packed()?;
                     (result, io.raw.requested_input)
                 }
             };
-            write_cursor(db, &scope, &binding, &envelope)?;
+            write_cursor(db, &scope, &binding, &envelope, assembly.as_ref())?;
             Ok(
                 json!({"step":report,"input_needed":needed,"state":summary(&envelope),"next_page":next_page(db)?}),
             )
         }
         Request::Inspect { scope, binding } => {
+            if let Some(assembly) = &assembly {
+                crate::bulk_packed::cursor_charge(db, &scope, assembly)?;
+            }
             let envelope: Envelope = read_cursor(db, &scope, &binding)?;
             if envelope.profile != configured_profile {
                 return Err("bulk configured projection changed".into());
@@ -594,6 +674,9 @@ pub fn dispatch(
                 return Err(
                     "bulk interval admission batch exceeds bounded control envelope".into(),
                 );
+            }
+            if let Some(assembly) = &assembly {
+                crate::bulk_packed::cursor_charge(db, &scope, assembly)?;
             }
             let envelope: Envelope = read_cursor(db, &scope, &binding)?;
             if envelope.profile != configured_profile {
@@ -614,8 +697,8 @@ pub fn dispatch(
                 return Err("initial interval admission closed after construction started".into());
             }
             let cancel = AtomicBool::new(false);
-            let mut raw = SqlBulkIo::new(db, &scope, &cancel)?;
-            raw.output_limit = max_output_bytes;
+            let mut raw = SqlBulkIo::new(db, &scope, &cancel)?.with_packed(assembly.clone())?;
+            raw.set_output_limit(max_output_bytes)?;
             let mut io = DictionaryIo { raw, context };
             for row in rows {
                 crate::temporal_bulk::ingest_leaf(&mut io, row, cursor.latest_cut)?;
@@ -623,6 +706,7 @@ pub fn dispatch(
             if finished {
                 io.finish_stream(&[b'E', 0])?;
             }
+            io.raw.flush_packed()?;
             Ok(json!({"admitted":true,"input_output_closed":finished}))
         }
         Request::LeafStep {
@@ -630,6 +714,9 @@ pub fn dispatch(
             binding,
             budget,
         } => {
+            if let Some(assembly) = &assembly {
+                crate::bulk_packed::cursor_charge(db, &scope, assembly)?;
+            }
             let mut envelope: Envelope = read_cursor(db, &scope, &binding)?;
             if envelope.profile != configured_profile {
                 return Err("bulk configured projection changed".into());
@@ -647,7 +734,7 @@ pub fn dispatch(
             }
             let ingest = leaf_ingest.get_or_insert_with(LeafIngest::default);
             let cancel = AtomicBool::new(false);
-            let mut raw = SqlBulkIo::new(db, &scope, &cancel)?;
+            let mut raw = SqlBulkIo::new(db, &scope, &cancel)?.with_packed(assembly.clone())?;
             raw.set_output_limit(budget.max_output_bytes)?;
             let mut io = DictionaryIo { raw, context };
             let report = budget.run(&mut io, |io| {
@@ -677,10 +764,11 @@ pub fn dispatch(
                 Ok(false)
             })?;
             let needed = io.raw.requested_input.clone();
+            io.raw.flush_packed()?;
             drop(io);
             let rows = ingest.rows;
             let complete = ingest.complete;
-            write_cursor(db, &scope, &binding, &envelope)?;
+            write_cursor(db, &scope, &binding, &envelope, assembly.as_ref())?;
             Ok(json!({"step":report,"input_needed":needed,"rows":rows,"complete":complete}))
         }
     }
@@ -724,6 +812,14 @@ impl pages::PageIo for SqlBulkIo<'_> {
 }
 impl BulkIo for SqlBulkIo<'_> {
     fn get_work(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(packed) = &mut self.packed {
+            if let Some(prefix) = packed.input_prefix(key) {
+                return Ok(packed
+                    .next(&prefix, None)?
+                    .filter(|(candidate, _)| candidate == key)
+                    .map(|(_, value)| value));
+            }
+        }
         self.get
             .rebind(&[Bind::Blob(self.scope), Bind::Blob(key)])?;
         if self.get.step()? {
@@ -734,6 +830,13 @@ impl BulkIo for SqlBulkIo<'_> {
     }
     fn put_work(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.check()?;
+        if self
+            .packed
+            .as_ref()
+            .is_some_and(|p| p.input_prefix(key).is_some())
+        {
+            return Err("cannot randomly replace packed immutable input".into());
+        }
         if key.len() > MAX_WORK_KEY || value.len() > MAX_WORK_VALUE {
             return Err("bulk bounded work row envelope".into());
         }
@@ -742,10 +845,20 @@ impl BulkIo for SqlBulkIo<'_> {
     }
     fn remove_work(&mut self, key: &[u8]) -> Result<()> {
         self.check()?;
+        if let Some(packed) = &mut self.packed {
+            if let Some(prefix) = packed.input_prefix(key) {
+                return packed.remove(&prefix, key);
+            }
+        }
         self.remove
             .execute(&[Bind::Blob(self.scope), Bind::Blob(key)])
     }
     fn next_work(&mut self, prefix: &[u8], after: Option<&[u8]>) -> Result<Option<WorkRow>> {
+        if let Some(packed) = &mut self.packed {
+            if packed.has_input(prefix) {
+                return packed.next(prefix, after);
+            }
+        }
         let end = prefix_end(prefix).ok_or("bulk namespace requires finite upper bound")?;
         self.forward.rebind(&[
             Bind::Blob(self.scope),
@@ -761,6 +874,9 @@ impl BulkIo for SqlBulkIo<'_> {
         }
     }
     fn prev_work(&mut self, prefix: &[u8], before: Option<&[u8]>) -> Result<Option<WorkRow>> {
+        if self.packed.as_ref().is_some_and(|p| p.has_input(prefix)) {
+            return Err("packed sequential input has no random backward access".into());
+        }
         let end = prefix_end(prefix).ok_or("bulk namespace requires finite upper bound")?;
         let upper = before.map(|v| v.min(end.as_slice())).unwrap_or(&end);
         self.backward.rebind(&[
@@ -778,6 +894,11 @@ impl BulkIo for SqlBulkIo<'_> {
         self.cancel.load(Ordering::Relaxed)
     }
     fn stream_finished(&mut self, prefix: &[u8]) -> Result<bool> {
+        if let Some(packed) = &self.packed {
+            if packed.has_input(prefix) {
+                return packed.finished(prefix);
+            }
+        }
         let mut q = self.db.prepare(
             "SELECT input_closed FROM main.rhx_bulk_streams WHERE scope=? AND stream=?",
             &[Bind::Blob(self.scope), Bind::Blob(prefix)],
@@ -800,6 +921,13 @@ impl BulkIo for SqlBulkIo<'_> {
                 self.output_limit.saturating_sub(self.emitted_bytes)
             ));
         }
+        if let Some(packed) = &mut self.packed {
+            if packed.has_output(prefix) {
+                packed.emit(prefix, key, value)?;
+                self.emitted_bytes += required;
+                return Ok(());
+            }
+        }
         let mut closed = self.db.prepare(
             "SELECT output_closed FROM main.rhx_bulk_streams WHERE scope=? AND stream=?",
             &[Bind::Blob(self.scope), Bind::Blob(prefix)],
@@ -821,6 +949,9 @@ impl BulkIo for SqlBulkIo<'_> {
     }
     fn finish_stream(&mut self, prefix: &[u8]) -> Result<()> {
         self.check()?;
+        if let Some(packed) = &mut self.packed {
+            packed.close_output(prefix)?;
+        }
         self.db.execute("INSERT INTO main.rhx_bulk_streams(scope,stream,output_closed) VALUES(?,?,1) ON CONFLICT(scope,stream) DO UPDATE SET output_closed=1", &[Bind::Blob(self.scope),Bind::Blob(prefix)])
     }
     fn request_input(&mut self, prefix: &[u8]) {
@@ -828,7 +959,8 @@ impl BulkIo for SqlBulkIo<'_> {
     }
     fn yield_requested(&self) -> bool {
         self.requested_input.is_some()
-            || self.emitted_bytes >= (self.output_limit / 2).min(1024 * 1024).max(1)
+            || self.packed.as_ref().is_some_and(|p| p.yield_requested())
+            || self.emitted_bytes >= (self.output_limit / 2).max(1)
     }
 }
 
@@ -872,6 +1004,8 @@ pub fn completed(
     for sql in [
         "SELECT 1 FROM main.rhx_bulk_output WHERE scope=? LIMIT 1",
         "SELECT 1 FROM main.rhx_bulk_work WHERE scope=? LIMIT 1",
+        "SELECT 1 FROM main.rhx_bulk_packed_input WHERE scope=? LIMIT 1",
+        "SELECT 1 FROM main.rhx_bulk_packed_output WHERE scope=? LIMIT 1",
     ] {
         let mut pending = db.prepare(sql, &[Bind::Blob(scope)])?;
         if pending.step()? {

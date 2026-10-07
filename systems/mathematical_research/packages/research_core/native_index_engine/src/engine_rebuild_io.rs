@@ -12,19 +12,20 @@ pub(super) struct ReductionIo<'a> {
     pub(super) db: Db,
     pub(super) raw: SqlBulkIo<'a>,
     pub(super) source_sql: super::source_sql::SourceSql,
+    scope: &'a [u8],
+    assembly: Option<crate::bulk_packed::Shared>,
     content_get: Statement,
     content_put: Statement,
+    prepared_present: Statement,
+    prepared_admitted: Statement,
+    prepared_run: Statement,
     selected_source: Statement,
     typed_selector: Statement,
     retired_selector: Statement,
     capture_selector: Statement,
     absent_selector: Statement,
     authenticated_selector: Option<(crate::bulk_history::Selection, u64)>,
-    prepared_cache: Option<(
-        Vec<u8>,
-        crate::bulk_frame::Binding,
-        crate::rebuild_fields::PreparedFrame,
-    )>,
+    prepared_cache: Option<(Vec<u8>, String, crate::rebuild_fields::PreparedFrame)>,
 }
 impl<'a> ReductionIo<'a> {
     pub(super) fn new(
@@ -32,12 +33,16 @@ impl<'a> ReductionIo<'a> {
         scope: &'a [u8],
         cancel: &'a AtomicBool,
         output_limit: usize,
+        assembly: Option<crate::bulk_packed::Shared>,
     ) -> Result<Self> {
-        let mut raw = SqlBulkIo::new(db, scope, cancel)?;
+        let mut raw = SqlBulkIo::new(db, scope, cancel)?.with_packed(assembly.clone())?;
         raw.set_output_limit(output_limit)?;
-        Ok(Self { db,raw,source_sql:super::source_sql::SourceSql::new(db)?,
-            content_get:db.prepare_unbound("SELECT body FROM main.rhx_index_blobs WHERE digest=?")?,
+        Ok(Self { db,raw,scope,assembly,source_sql:super::source_sql::SourceSql::new(db)?,
+            content_get:db.prepare_unbound("SELECT body,length(body) FROM main.rhx_index_blobs WHERE digest=?")?,
             content_put:db.prepare_unbound("INSERT INTO main.rhx_index_blobs(digest,body) VALUES(?,?)")?,
+            prepared_present:db.prepare_unbound("SELECT length(value),typeof(value) FROM main.rhx_bulk_work WHERE scope=? AND key=?")?,
+            prepared_admitted:db.prepare_unbound("SELECT request_sha256,unit,text_sha256,gram_run_id IS NULL,COALESCE(gram_run_id,'') FROM rebuild_source.rebuild_prepare_output WHERE source_id=? AND field=? AND segment=?")?,
+            prepared_run:db.prepare_unbound("SELECT byte_length,record_count,first_key,last_key FROM rebuild_source.rhx_rebuild_runs WHERE scope=? AND stream=? AND run_id=?")?,
             selected_source:db.prepare_unbound("SELECT s.source_id,s.project_id,s.mission_id,s.variant,s.kind,s.identity,s.revision,g.qualification_json FROM rebuild_source.rebuild_source_item s JOIN rebuild_source.rebuild_source_group_item i ON i.source_id=s.source_id JOIN rebuild_source.rebuild_source_group g ON g.group_id=i.group_id WHERE s.kind=? AND s.identity=? AND s.revision=? AND (?='' OR s.variant=?) AND s.source_id>? AND (?=0 OR s.source_id=?) ORDER BY s.source_id LIMIT 1")?,
             typed_selector:db.prepare_unbound("SELECT revision FROM rebuild_source.rebuild_source_selection WHERE kind=? AND identity=? AND project_commit=?")?,
             retired_selector:db.prepare_unbound("SELECT revision FROM rebuild_source.rebuild_source_retirement WHERE kind=? AND identity=? AND project_commit=?")?,
@@ -45,6 +50,41 @@ impl<'a> ReductionIo<'a> {
             absent_selector:db.prepare_unbound("SELECT 1 FROM rebuild_source.rebuild_source_exclusion WHERE kind=? AND identity=? AND revision=? LIMIT 1")?,
             authenticated_selector:None,
             prepared_cache:None })
+    }
+    /// Raw bytes are kept only for the current bounded operation. Callers must
+    /// authenticate them before use; verified tree reads use the shared codec
+    /// once instead of hashing here and again while decoding the same body.
+    fn content_body(&mut self, digest: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        digest_bytes(digest)?;
+        self.content_get.rebind(&[Bind::Text(digest)])?;
+        if !self.content_get.step()? {
+            return Err("rebuild immutable block absent".into());
+        }
+        let bytes = self.content_get.integer(1)?;
+        if bytes > max_bytes as u64 {
+            return Err(failure(
+                "resource_budget",
+                "rebuild immutable block exceeds envelope",
+            ));
+        }
+        let body = self.content_get.blob(0)?;
+        if body.len() as u64 != bytes {
+            return Err(failure(
+                "invalid_format",
+                "rebuild immutable block length differs",
+            ));
+        }
+        Ok(body)
+    }
+    fn note_content_work(&self, authenticated: u64, decoded: u64) -> Result<()> {
+        if let Some(assembly) = &self.assembly {
+            let mut state = assembly
+                .lock()
+                .map_err(|_| "native assembly cache poisoned")?;
+            state.authenticated_bytes = state.authenticated_bytes.saturating_add(authenticated);
+            state.decoded_bytes = state.decoded_bytes.saturating_add(decoded);
+        }
+        Ok(())
     }
     /// One live immutable body owns each outgoing edge once. The output key
     /// includes edge ordinal because two fields can share a child digest.
@@ -159,22 +199,39 @@ impl BulkIo for ReductionIo<'_> {
 }
 impl BlockIo for ReductionIo<'_> {
     fn read_block(&mut self, digest: &str) -> Result<Vec<u8>> {
-        digest_bytes(digest)?;
-        self.content_get.rebind(&[Bind::Text(digest)])?;
-        if !self.content_get.step()? {
-            return Err("rebuild immutable block absent".into());
-        }
-        let body = self.content_get.blob(0)?;
-        if body.len() > super::super::MAX_BLOB || model::digest(&body) != digest {
+        let body = self.content_body(digest, super::super::MAX_BLOB)?;
+        if model::digest(&body) != digest {
             return Err(failure(
                 "invalid_checksum",
                 "rebuild immutable block digest/envelope differs",
             ));
         }
+        self.note_content_work(body.len() as u64, 0)?;
         Ok(body)
     }
     fn write_block(&mut self, body: &[u8]) -> Result<String> {
         self.write_content(body)
+    }
+    fn verified_block(&mut self, digest: &str) -> Result<blocks::VerifiedBlock> {
+        if let Some(assembly) = &self.assembly {
+            if let Some(block) = assembly
+                .lock()
+                .map_err(|_| "native assembly cache poisoned")?
+                .block(digest)
+            {
+                return Ok(block);
+            }
+        }
+        let body = self.content_body(digest, blocks::BLOCK_BYTES)?;
+        let block = blocks::verified_tree_block(digest, &body)?;
+        self.note_content_work(body.len() as u64, body.len() as u64)?;
+        if let Some(assembly) = &self.assembly {
+            assembly
+                .lock()
+                .map_err(|_| "native assembly cache poisoned")?
+                .retain_block(digest, block.clone());
+        }
+        Ok(block)
     }
 }
 impl crate::rebuild_fields::FieldIo for ReductionIo<'_> {
@@ -183,33 +240,152 @@ impl crate::rebuild_fields::FieldIo for ReductionIo<'_> {
         key: &[u8],
         binding: &crate::bulk_frame::Binding,
     ) -> Result<Option<crate::rebuild_fields::PreparedFrame>> {
-        if let Some((cached_key, cached_binding, frame)) = &self.prepared_cache {
-            if cached_key == key && cached_binding == binding {
-                return Ok(Some(frame.clone()));
-            }
+        const PREFIX: &[u8] = b"prepared/";
+        if !key.starts_with(PREFIX) || key.len() != PREFIX.len() + 20 {
+            return Err(failure("invalid_format", "prepared work key shape differs"));
         }
-        let Some(bytes) = self.get_work(key)? else {
+        let identity = &key[PREFIX.len()..];
+        let source = u64::from_be_bytes(identity[..8].try_into().unwrap());
+        let field = u32::from_be_bytes(identity[8..12].try_into().unwrap());
+        let segment = u64::from_be_bytes(identity[12..20].try_into().unwrap());
+        // A cached body cannot resurrect a consumed or rolled-back work key.
+        // Existence and frozen admission are small reads; the body is copied
+        // only on a cold miss. Changed queued bytes cannot redefine a frozen SHA.
+        self.prepared_present
+            .rebind(&[Bind::Blob(self.scope), Bind::Blob(key)])?;
+        if !self.prepared_present.step()? {
+            self.prepared_cache = None;
             return Ok(None);
+        }
+        let queued_bytes = self.prepared_present.integer(0)?;
+        if self.prepared_present.text(1)? != "blob" {
+            return Err(failure(
+                "invalid_format",
+                "prepared queued value is not a BLOB",
+            ));
+        }
+        self.prepared_admitted.rebind(&[
+            Bind::Int(source),
+            Bind::Int(field as u64),
+            Bind::Int(segment),
+        ])?;
+        if !self.prepared_admitted.step()? {
+            return Err(failure(
+                "binding_mismatch",
+                "prepared frozen admission absent",
+            ));
+        }
+        let request_digest = self.prepared_admitted.blob(0)?;
+        let unit = self.prepared_admitted.integer(1)?;
+        let text_digest = self.prepared_admitted.blob(2)?;
+        if request_digest.len() != 32 || text_digest.len() != 32 {
+            return Err(failure(
+                "invalid_format",
+                "prepared frozen SHA256 width differs",
+            ));
+        }
+        let gram_absent = self.prepared_admitted.integer(3)? == 1;
+        let gram_run = self.prepared_admitted.text(4)?;
+        let text_digest = digest_text(&text_digest);
+        let cached = self
+            .prepared_cache
+            .as_ref()
+            .filter(|(cached_key, digest, _)| cached_key == key && digest == &text_digest)
+            .map(|(_, _, frame)| frame.clone());
+        let cached = match cached {
+            Some(frame) => Some(frame),
+            None => match &self.assembly {
+                Some(assembly) => assembly
+                    .lock()
+                    .map_err(|_| "native assembly cache poisoned")?
+                    .text(&text_digest),
+                None => None,
+            },
         };
-        let frame =
-            crate::bulk_frame::decode_frame(&bytes, binding, crate::bulk_assembly::MAX_WORK_VALUE)?;
-        let chunk = crate::bulk_frame::decode_prepared(&frame)?;
-        let mut admitted=self.db.prepare("SELECT request_sha256,unit FROM rebuild_source.rebuild_prepare_output WHERE source_id=? AND field=? AND segment=?",
-            &[Bind::Int(chunk.source),Bind::Int(chunk.field as u64),Bind::Int(chunk.segment)])?;
-        if !admitted.step()?
-            || admitted.blob(0)?.as_slice() != chunk.request_digest
-            || admitted.integer(1)? != chunk.unit
+        let cold = cached.is_none();
+        let result = match cached {
+            Some(frame) => frame,
+            None => {
+                if queued_bytes > crate::bulk_assembly::MAX_WORK_VALUE as u64 {
+                    return Err(failure(
+                        "resource_budget",
+                        "prepared text exceeds work envelope",
+                    ));
+                }
+                let bytes = self
+                    .get_work(key)?
+                    .ok_or("prepared work disappeared during callback")?;
+                if bytes.len() as u64 != queued_bytes || model::digest(&bytes) != text_digest {
+                    return Err(failure(
+                        "invalid_checksum",
+                        "prepared text differs from frozen SHA256",
+                    ));
+                }
+                let frame = crate::bulk_frame::decode_frame(
+                    &bytes,
+                    binding,
+                    crate::bulk_assembly::MAX_WORK_VALUE,
+                )?;
+                let chunk = crate::bulk_frame::decode_prepared_text(&frame)?;
+                // Full frozen SHA and the frame's header/payload checksum are
+                // separate hashes. Count bytes actually authenticated by both.
+                self.note_content_work(
+                    (bytes.len() as u64).saturating_mul(2).saturating_sub(32),
+                    frame.payload.len() as u64,
+                )?;
+                crate::rebuild_fields::PreparedFrame {
+                    binding: *binding,
+                    checksum: frame.checksum,
+                    chunk: Arc::new(chunk),
+                }
+            }
+        };
+        let chunk = &result.chunk;
+        if result.binding != *binding
+            || crate::bulk_frame::prepared_text_frame_bytes(chunk)? as u64 != queued_bytes
+            || chunk.source != source
+            || chunk.field != field
+            || chunk.segment != segment
+            || request_digest.as_slice() != chunk.request_digest
+            || unit != chunk.unit
+            || gram_absent != (chunk.sorted_records == 0)
+            || (!gram_absent && gram_run != digest_text(&chunk.gram_digest))
         {
             return Err(failure(
                 "binding_mismatch",
                 "prepared result does not match admitted source request",
             ));
         }
-        let result = crate::rebuild_fields::PreparedFrame {
-            checksum: frame.checksum,
-            chunk: Arc::new(chunk),
-        };
-        self.prepared_cache = Some((key.to_vec(), *binding, result.clone()));
+        if cold && !gram_absent {
+            self.prepared_run.rebind(&[
+                Bind::Blob(&binding.build),
+                Bind::Blob(b"prepared-grams"),
+                Bind::Text(&gram_run),
+            ])?;
+            if !self.prepared_run.step()?
+                || self.prepared_run.integer(0)? != chunk.gram_bytes
+                || self.prepared_run.integer(1)? != chunk.sorted_records
+                || self.prepared_run.blob(2)? != chunk.first_key
+                || self.prepared_run.blob(3)? != chunk.last_key
+            {
+                return Err(failure(
+                    "binding_mismatch",
+                    "prepared gram run descriptor differs",
+                ));
+            }
+        }
+        // Cache immutable, fully admitted content only. Neither this handle nor
+        // its SHA authenticates a durable cursor; the reducer validates that
+        // cursor and every requested tree summary on each callback.
+        if cold {
+            if let Some(assembly) = &self.assembly {
+                assembly
+                    .lock()
+                    .map_err(|_| "native assembly cache poisoned")?
+                    .retain_text(&text_digest, result.clone());
+            }
+        }
+        self.prepared_cache = Some((key.to_vec(), text_digest, result.clone()));
         Ok(Some(result))
     }
 }

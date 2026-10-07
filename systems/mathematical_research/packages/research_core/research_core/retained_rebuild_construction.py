@@ -85,7 +85,7 @@ def feedback_stream(prefix: bytes) -> bytes | None:
         _require(head in (b"out", b"X", b"Y") and len(level) == 1,
                  "unknown ordinary feedback stream")
         return head + b"/ordinary/out/" + level
-    if prefix == b"grams/" or prefix in (b"P", b"T", b"Q"):
+    if prefix in (b"P", b"T", b"Q"):
         return prefix
     if len(prefix) == 2 and prefix[0] == ord("E"):
         return prefix
@@ -122,7 +122,7 @@ class ConstructionStage:
     """
 
     def __init__(self, job: Any, layout: Any, frozen_extraction: Any, files: Any, *,
-                 casefold_digest: str | bytes) -> None:
+                 casefold_digest: str | bytes, merge_fan_in: int, max_cursor_bytes: int) -> None:
         from .retained_rebuild_extraction import FrozenExtraction
         _require(type(frozen_extraction) is FrozenExtraction,
                  "construction requires the issued frozen extraction owner")
@@ -145,7 +145,8 @@ class ConstructionStage:
         self.field_count = closure["work"]["field_count"]
         self.field_bytes = closure["work"]["field_bytes"]
         self.native = NativeConstruction(self.connection)
-        self.pump = RunPump(self.connection, files, self.native, frozen=self.frozen, source_files=files)
+        self.pump = RunPump(self.connection, files, self.native, frozen=self.frozen, source_files=files,
+                            merge_fan_in=merge_fan_in, max_cursor_bytes=max_cursor_bytes)
         self.horizon = job.request["source"]["project_commit"]
         # The new Store profile introduces one eventless, nonsemantic B+1 cut.
         # Source selections remain authenticated only through B. The completed
@@ -158,7 +159,7 @@ class ConstructionStage:
         return _scope(self.binding, label, ordinals)
 
     def _initial(self) -> dict[str, Any]:
-        return {"version": 1, "closure_sha256": self.closure_sha256, "phase": "prepare",
+        return {"version": 2, "closure_sha256": self.closure_sha256, "phase": "prepare",
                 "field_after": [0, -1], "json_after": 0, "fields_done": 0, "json_done": 0,
                 "ordinary_index": 0, "register_index": 0, "active": None, "collect": None,
                 "normalization": None, "normalization_sequence": 0, "context": None,
@@ -166,7 +167,7 @@ class ConstructionStage:
 
     def _validate_state(self, saved: Mapping[str, Any] | None) -> dict[str, Any]:
         state = self._initial() if saved is None else copy.deepcopy(saved)
-        _require(set(state) == set(self._initial()) and state["version"] == 1
+        _require(set(state) == set(self._initial()) and state["version"] == 2
                  and state["closure_sha256"] == self.closure_sha256 and state["phase"] in _STAGES,
                  "construction checkpoint binding or shape differs")
         for name in ("json_after", "fields_done", "json_done", "ordinary_index", "register_index",
@@ -194,13 +195,17 @@ class ConstructionStage:
             # Reserve 10% (at most 100ms) for the final scalar checkpoint/COMMIT;
             # this is scheduling headroom, not a measured latency guarantee.
             deadline = budget["deadline_monotonic"] - min(100, budget["unit_target_ms"] / 10) / 1000
-            row_limit = min(budget["max_units"], 100000)
+            # The caller owns the safety-count ceiling. Useful native work is
+            # scheduled by this shared deadline and byte envelope, not a second
+            # small per-record quantum in the orchestration layer.
+            row_limit = budget["max_units"]
             byte_limit = min(budget["max_bytes"], self.files.max_segment_bytes)
             first_rows = state["work_units"]
             first_bytes = state["read_bytes"] + state["written_bytes"]
             phase = state["phase"]
             # Transitions can report zero rows; cap those actions too. No global
             # row/byte allowance is increased to amortize their COMMIT overhead.
+            zero_actions = 0
             for _ in range(row_limit):
                 remaining_rows = row_limit - (state["work_units"] - first_rows)
                 remaining_bytes = byte_limit - (state["read_bytes"] + state["written_bytes"] - first_bytes)
@@ -211,12 +216,17 @@ class ConstructionStage:
                           "max_rows": remaining_rows,
                           "max_millis": max(1, min(5000, remaining_ms // 2)),
                           "should_stop": lambda: self.job.stop.requested or time.monotonic() >= deadline}
+                before_rows = state["work_units"]
                 try:
                     self._advance(state, bounds)
                 except _BatchFull:
                     break
                 if state["phase"] != phase:
                     break  # Preserve the outer phase boundary and readback.
+                if state["work_units"] == before_rows:
+                    zero_actions += 1
+                    if zero_actions >= 256:
+                        break
             successor = dict(self.job.state)
             successor["components"] = {**successor["components"], "assembly": state}
             successor.update(phase=construction_checkpoint_phase(state["phase"]),
@@ -227,7 +237,20 @@ class ConstructionStage:
         # The job invokes this best-effort observer after committing and before
         # normal readback emission, so generic checkpoint work cannot hide the
         # selected native stage's actual progress behind the output cadence.
-        self.job.run_unit(unit, observation=lambda: self._observe(self.job.state["components"]["assembly"]))
+        try:
+            self.job.run_unit(unit, observation=lambda: self._observe(self.job.state["components"]["assembly"]))
+        except BaseException:
+            # Process residency is never recovery authority. An uncertain
+            # COMMIT or rollback invalidates both cached immutable bytes and
+            # native assembly cursors; preserve the original failure even if
+            # best-effort invalidation also fails.
+            for invalidate in (lambda: self.files.invalidate_residency(),
+                               lambda: self.native.control({"action": "discard_assembly"})):
+                try:
+                    invalidate()
+                except BaseException:
+                    self.job.diagnostics_complete = False
+            raise
         return self.job.state["components"]["assembly"]["phase"] == "complete"
 
     def _context(self, state: Mapping[str, Any]) -> dict[str, Any]:
@@ -238,8 +261,8 @@ class ConstructionStage:
         context = {
             "phase": phase, "ordinary_role": None,
             "fields_completed": state["fields_done"], "fields_total": self.field_count,
-            "current_field": None, "merge_pass": None, "completed_pairs": None,
-            "pairs_total": None, "temporal_height": None,
+            "current_field": None, "merge_pass": None, "completed_groups": None,
+            "groups_total": None, "temporal_height": None,
             "history_cut": None, "history_horizon": None,
         }
         if phase == "fields" and active.get("field") is not None:
@@ -252,14 +275,14 @@ class ConstructionStage:
             _require(0 <= index < len(ORDINARY_ROLES), "invalid diagnostic ordinary role")
             context["ordinary_role"] = ORDINARY_ROLES[index]
         # Suppress suspended transport context while normalization/collection
-        # owns the displayed work. A pair count is not a record denominator.
+        # owns the displayed work. A merge-group count is not a row denominator.
         transport = active.get("readback_input")
         if (state["normalization"] is None and state["collect"] is None
                 and transport is not None and transport != "prepared"):
             merge = active["inputs"][transport]["merge"]
-            if not merge["done"]:
-                context.update(merge_pass=merge["level"], completed_pairs=merge["pair"],
-                               pairs_total=max(1, (merge["input_groups"] + 1) // 2))
+            if not merge["done"] and merge["groups_total"]:
+                context.update(merge_pass=merge["level"], completed_groups=merge["group"],
+                               groups_total=merge["groups_total"])
         if phase == "selection_lifetimes" and progress.get("phase") == "selection_intervals":
             _require(progress["horizon"] == self.horizon, "diagnostic source horizon differs")
             context["history_horizon"] = self.horizon
@@ -319,13 +342,13 @@ class ConstructionStage:
                     current = merge["current"]
                     if current is not None:
                         progress = current["progress"] or {}
-                        completed = progress.get("left_consumed", 0) + progress.get("right_consumed", 0)
+                        completed = sum(progress.get("input_consumed", ()))
                         total = current["total_records"]
                     else:
-                        # Between pairs no row cursor is active. A merge pass
+                        # Between groups no row cursor is active. A merge pass
                         # has a known number of completed output run groups.
-                        unit, completed = "prepared_chunks", merge["pair"]
-                        total = max(1, (merge["input_groups"] + 1) // 2)
+                        unit, completed = "prepared_chunks", merge["group"]
+                        total = merge["groups_total"] or None
                 else:
                     completed = (lane["feed"] or {}).get("completed_records", 0)
                     total = merge["result_records"]
@@ -505,6 +528,27 @@ class ConstructionStage:
         state["work_units"] += report["step"]["units"]
         return True
 
+    def _drain_packed(self, state: dict[str, Any], scope: bytes, bounds: Mapping[str, Any]) -> bool:
+        """Publish an actual native strict run before another producer call.
+
+        Native ownership of the packed-output table is the ordering authority;
+        Python neither sorts its records nor assigns a caller-controlled strict
+        flag. Unsorted, unpacked outputs still require native Normalize.
+        """
+        pending = self.connection.execute(
+            "SELECT 1 FROM rhx_bulk_packed_output WHERE scope=? LIMIT 1", (scope,)).fetchone()
+        if pending is None:
+            return False
+        drained = self.pump.drain(scope, max_bytes=bounds["max_bytes"], max_rows=bounds["max_rows"])
+        if drained["required_bytes"]:
+            self._required_bytes(drained["required_bytes"], bounds)
+            raise RebuildContractError(
+                f"packed native run requires {drained['required_bytes']} bytes in one execution unit",
+                reason="resource_budget", operation="run_publish")
+        state["written_bytes"] += drained["bytes"]
+        state["work_units"] += drained["records"]
+        return True
+
     @staticmethod
     def _budget(bounds: Mapping[str, Any]) -> dict[str, int]:
         return {"max_units": bounds["max_rows"], "max_millis": bounds["max_millis"],
@@ -538,7 +582,8 @@ class ConstructionStage:
         lane = active["inputs"][key]
         active["readback_input"] = key
         if lane["merge"] is None or not lane["merge"]["done"]:
-            source = self.pump.native_source(bytes.fromhex(lane["source_scope"]), bytes.fromhex(lane["stream"]))
+            source = (lane["source"] if "source" in lane else self.pump.native_source(
+                bytes.fromhex(lane["source_scope"]), bytes.fromhex(lane["stream"])))
             result = self.pump.merge_step(lane["merge"], source=source, binding=self.binding,
                 pump_id=b"route/" + hashlib.sha256(scope + prefix).digest(),
                 duplicate_policy=duplicate_policy(bytes.fromhex(lane["stream"])),
@@ -558,6 +603,8 @@ class ConstructionStage:
     def _drive(self, state: dict[str, Any], bounds: Mapping[str, Any], *, temporal: bool = False) -> bool:
         active = state["active"]
         scope = bytes.fromhex(active["scope"])
+        if self._drain_packed(state, scope, bounds):
+            return False
         if self._normalize(state, scope, bounds):
             return False
         if active["complete"]:
@@ -693,6 +740,12 @@ class ConstructionStage:
                 "source": source, "field": field, "raw_bytes": size, "raw_digest": list(_digest(digest)),
                 "build": list(self.binding), "casefold": list(self.casefold)}}, ordinals=(source, field))
             state["active"]["field"] = [source, field]
+            # Sorted-v2 gram runs are paired with the frozen text frames by the
+            # preparation owner. They are globally merged before direct native
+            # packing; the field no longer emits occurrence feedback to sort.
+            state["active"]["inputs"][b"grams/".hex()] = {
+                "source": self.pump.prepared_grams_source(source, field),
+                "stream": b"grams/".hex(), "merge": None, "feed": None}
             prepared = self.frozen.connection.execute(
                 "SELECT next_segment FROM rebuild_prepare_field WHERE source_id=? AND field=?",
                 (source, field)).fetchone()

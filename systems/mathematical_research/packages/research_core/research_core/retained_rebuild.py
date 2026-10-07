@@ -22,19 +22,20 @@ from .json_support import canonical_json_bytes, loads_strict_json_object
 from .native_store import FORMAT_ID, NativeIndex, attach, bridge_for
 from .retained_rebuild_contract import ACTIONS, CAPABILITY_SCHEMA, CONTRACT_VERSION, RECOVERY_VERSION, RebuildContractError, safe_failure
 from .retained_rebuild_job import RetainedJob, RebuildUnitExceeded, StopControl, StopRequested
-from .retained_rebuild_native import NativeBulk, sha256_step
+from .retained_rebuild_native import NativeBulk, NativeConstruction, sha256_step
 from .retained_rebuild_publish import PublicationStage, seal_target, verify_sealed
 from .retained_rebuild_runs import RunFiles
 from .retained_rebuild_runtime import (
-    ALGORITHM_ID, JobLayout, MaterializationStage, held_attempt, native_configuration,
+    ALGORITHM_ID, JobLayout, MaterializationStage, held_attempt, native_configuration, resource_plan, assembly_configuration,
     connect_working, open_target, read_bound_manifest, read_filesystem_capability, read_request,
 )
 from . import workspace_schema as schema
+from .owner_content_projection import projection_profile_digest
 
 
 def capabilities() -> dict[str, Any]:
     return {"schema": CAPABILITY_SCHEMA, "contract_version": CONTRACT_VERSION, "recovery_version": RECOVERY_VERSION,
-        "format_id": FORMAT_ID, "algorithm_id": ALGORITHM_ID, "actions": list(ACTIONS),
+        "format_id": FORMAT_ID, "algorithm_id": ALGORITHM_ID, "projection_digest": projection_profile_digest(), "actions": list(ACTIONS),
         "stop_signals": ["SIGTERM", "SIGINT"], "checkpoint_owners": ["target", "extraction", "verification"],
         "progress_file": "progress.json", "result_file": "result.json", "completion_file": "completion.json",
         "runtime_qualified": False, "qualification_evidence": None,
@@ -44,7 +45,7 @@ def capabilities() -> dict[str, Any]:
 
 
 def _files(layout: JobLayout, request: Mapping[str, Any]) -> RunFiles:
-    return RunFiles(layout.runs, max_segment_bytes=min(request["resources"]["memory_bytes"] // 8, 64 * 1024 * 1024) + 16)
+    return RunFiles(layout.runs, max_segment_bytes=resource_plan(request)["max_batch_bytes"])
 
 
 def _close_component(component: Any, job: RetainedJob) -> None:
@@ -57,13 +58,41 @@ def _close_component(component: Any, job: RetainedJob) -> None:
             raise
 
 
+def _bind_bulk_measurements(job: RetainedJob, files: RunFiles, native: NativeConstruction | None = None) -> None:
+    """Read fixed counters only at the existing progress/result snapshot cadence."""
+    def read() -> Mapping[str, Any]:
+        measured = None
+        if native is not None:
+            status = native.control({"action": "assembly_status"})
+            if set(status) != {"configured", "assembly"} or type(status["configured"]) is not bool:
+                raise RebuildContractError("assembly measurement status differs")
+            measured = status["assembly"]
+            if not status["configured"] or measured is None:
+                raise RebuildContractError("configured assembly measurement is unavailable")
+        return {"runs": files.measurement_snapshot(), "native": measured}
+    try:
+        if job.measurements is not None:
+            job.measurements.bulk_reader = read
+    except Exception:
+        job.diagnostics_complete = False
+
+
+def _freeze_bulk_measurements(job: RetainedJob) -> None:
+    try:
+        if job.measurements is not None:
+            job.measurements.freeze_bulk()
+    except Exception:
+        job.diagnostics_complete = False
+
+
 def _extraction_observation(job: RetainedJob, progress: Mapping[str, Any]) -> None:
     phase, stage, unit, completed, total = "source_extraction", "source_projection", "source_rows", progress["source_rows"], None
     source_phase = progress["source_phase"]
-    if progress["phase"] in {"receipts", "catalog", "outputs", "fields"}:
+    if progress["phase"] in {"receipts", "catalog", "gram_catalog", "outputs", "fields"}:
         suffix = progress["phase"]
         phase, stage, unit = "preparation", "preparation_" + suffix, "closure_rows"
-        completed = progress[{"receipts": "receipts_checked", "catalog": "catalog_checked", "outputs": "outputs_checked", "fields": "fields_checked"}[suffix]]
+        completed = progress[{"receipts": "receipts_checked", "catalog": "catalog_checked", "gram_catalog": "gram_catalog_checked",
+                              "outputs": "outputs_checked", "fields": "fields_checked"}[suffix]]
     elif source_phase == "journals":
         phase, stage, unit = "authentication", "source_journal", "journal_rows"
         completed, total = progress["authenticated_journal_prefix"], progress["journal_total"]
@@ -104,12 +133,13 @@ def _extract(job: RetainedJob, layout: JobLayout, files: RunFiles) -> Mapping[st
             else:
                 attach(connection)
                 config = native_configuration(job.request)
-                connection.execute(f"PRAGMA cache_size=-{max(1, job.request['resources']['memory_bytes'] // 16 // 1024)}")
+                connection.execute(f"PRAGMA cache_size=-{max(1, resource_plan(job.request)['sqlite_cache_bytes'] // 1024)}")
                 native = NativeBulk(connection, config)
                 identity = job.state["components"]["input"]["binding"]["database_file"]
                 stage = ExtractionStage(Path(job.request["source"]["backup_root"]) / "workspace.sqlite3", connection,
                     job.request, source_file_identity=identity, native=native, files=files,
                     initialize=not bool(present), observe=lambda work: job.observe(work, stage="field_preparation"),
+                    field_chunk_bytes=native.config["max_chunk_bytes"],
                     transaction_observer=lambda event: job.measure_transaction("extraction", event))
                 while True:
                     job.stop.check()
@@ -152,19 +182,31 @@ def _build(job: RetainedJob, layout: JobLayout) -> None:
                 stage.step()
         finally:
             _close_component(stage, job)
-    files = _files(layout, job.request)
-    reference = _extract(job, layout, files)
     from .retained_rebuild_extraction import verify_frozen
     from .retained_rebuild_construction import ConstructionStage
 
-    with verify_frozen(reference, job.request) as frozen:
+    with ExitStack() as components:
+        files = _files(layout, job.request)
+        components.callback(_close_component, files, job)
+        components.callback(_freeze_bulk_measurements, job)
+        _bind_bulk_measurements(job, files)
+        reference = _extract(job, layout, files)  # Closes/drains preparation first.
+        frozen = components.enter_context(verify_frozen(reference, job.request))
         if job.state["components"].get("closure") is None:
             frozen.validate_open()
             if any(row[1] not in {"main", "temp"} for row in job.connection.execute("PRAGMA database_list")):
                 raise RebuildContractError("target has an unexpected construction attachment")
+            plan = resource_plan(job.request)
+            native = NativeConstruction(job.connection)
+            native.control(assembly_configuration(job.request))
+            _bind_bulk_measurements(job, files, native)
+            files.bind_residency(job.connection, job.attempt_id, plan["run_cache_bytes"])
+            frozen.connection.execute(f"PRAGMA cache_size=-{max(1, plan['sqlite_cache_bytes'] // 1024)}")
             job.connection.execute("ATTACH DATABASE ? AS rebuild_source", (frozen.path.as_uri() + "?mode=ro&immutable=1",))
+            job.connection.execute(f"PRAGMA rebuild_source.cache_size=-{max(1, plan['sqlite_cache_bytes'] // 1024)}")
             construction = ConstructionStage(job, layout, frozen, files,
-                casefold_digest=frozen.construction_binding()["casefold_digest"])
+                casefold_digest=frozen.construction_binding()["casefold_digest"],
+                merge_fan_in=plan["merge_fan_in"], max_cursor_bytes=plan["max_cursor_bytes"])
             while not construction.step():
                 job.stop.check()
                 layout.require_disk_headroom(job.request)

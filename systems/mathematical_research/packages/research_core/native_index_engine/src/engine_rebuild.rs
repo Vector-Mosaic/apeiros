@@ -675,6 +675,7 @@ pub(super) fn dispatch(
     configured_profile: &str,
     configured_casefold: &str,
     request: &Value,
+    assembly: Option<crate::bulk_packed::Shared>,
 ) -> Result<Value> {
     if !db.in_transaction() || configured_profile.is_empty() {
         return Err(failure(
@@ -699,6 +700,12 @@ pub(super) fn dispatch(
                     cursor: SelectorCursor::default(),
                 },
                 Initialization::Field { field } => {
+                    if assembly.is_none() {
+                        return Err(failure(
+                            "resource_budget",
+                            "sorted field requires configured assembly memory",
+                        ));
+                    }
                     let mut q=db.prepare("SELECT byte_count,sha256 FROM rebuild_source.rebuild_source_field WHERE source_id=? AND field_no=?",&[Bind::Int(field.source),Bind::Int(field.field as u64)])?;
                     if !q.step()?
                         || q.integer(0)? != field.raw_bytes
@@ -711,6 +718,7 @@ pub(super) fn dispatch(
                             "field initialization differs from admitted source/job",
                         ));
                     }
+                    crate::bulk_packed::output_mode(db, &scope, crate::rebuild_fields::FACTS)?;
                     State::Field {
                         cursor: crate::rebuild_fields::new(field)?,
                         recorded: false,
@@ -824,10 +832,13 @@ pub(super) fn dispatch(
                 profile: configured_profile.into(),
                 state,
             };
-            bulk::initialize_cursor(db, &scope, &binding, &envelope)?;
+            bulk::initialize_cursor(db, &scope, &binding, &envelope, assembly.as_ref())?;
             Ok(progress(&envelope.state))
         }
         Request::Inspect { scope, binding } => {
+            if let Some(assembly) = &assembly {
+                crate::bulk_packed::cursor_charge(db, &scope, assembly)?;
+            }
             let envelope: Envelope = bulk::read_cursor(db, &scope, &binding)?;
             if envelope.profile != configured_profile {
                 return Err(failure(
@@ -842,6 +853,9 @@ pub(super) fn dispatch(
             binding,
             budget,
         } => {
+            if let Some(assembly) = &assembly {
+                crate::bulk_packed::cursor_charge(db, &scope, assembly)?;
+            }
             let mut envelope: Envelope = bulk::read_cursor(db, &scope, &binding)?;
             if envelope.profile != configured_profile {
                 return Err(failure(
@@ -850,7 +864,35 @@ pub(super) fn dispatch(
                 ));
             }
             let cancel = AtomicBool::new(false);
-            let mut io = ReductionIo::new(db, &scope, &cancel, budget.max_output_bytes)?;
+            // Output normalization owns only bounded destination/source queues.
+            // It must not prepare the scientific-source attachment statements
+            // required by the field/content/history reductions below.
+            if let State::Normalize { cursor } = &mut envelope.state {
+                if cursor.destination_scope() != scope.as_slice() {
+                    return Err(failure(
+                        "binding_mismatch",
+                        "normalizer destination differs from bound scope",
+                    ));
+                }
+                let mut io =
+                    bulk::SqlBulkIo::new(db, &scope, &cancel)?.with_packed(assembly.clone())?;
+                io.set_output_limit(budget.max_output_bytes)?;
+                let report = budget.run(&mut io, |io| normalize::step(db, io, cursor))?;
+                let needed = io.requested_input.clone();
+                io.flush_packed()?;
+                drop(io);
+                bulk::write_cursor(db, &scope, &binding, &envelope, assembly.as_ref())?;
+                return Ok(
+                    json!({"step":report,"input_needed":needed,"state":progress(&envelope.state),"next_page":bulk::next_page(db)?}),
+                );
+            }
+            let mut io = ReductionIo::new(
+                db,
+                &scope,
+                &cancel,
+                budget.max_output_bytes,
+                assembly.clone(),
+            )?;
             match &envelope.state {
                 State::Field { cursor, .. } => {
                     let mut expected = cursor.binding.clone();
@@ -872,14 +914,6 @@ pub(super) fn dispatch(
                         return Err(failure(
                             "invalid_cursor",
                             "JSON resume offset exceeds admitted extent",
-                        ));
-                    }
-                }
-                State::Normalize { cursor } => {
-                    if cursor.destination_scope() != scope.as_slice() {
-                        return Err(failure(
-                            "binding_mismatch",
-                            "normalizer destination differs from bound scope",
                         ));
                     }
                 }
@@ -906,7 +940,10 @@ pub(super) fn dispatch(
                 State::Lifetime { cursor } => sources::step_lifetime(io, cursor),
                 State::Endpoint { cursor } => sources::step_endpoint(io, cursor),
                 State::RetainedEvents { cursor } => sources::step_retained_events(io, cursor),
-                State::Normalize { cursor } => normalize::step(db, io, cursor),
+                State::Normalize { .. } => Err(failure(
+                    "invalid_cursor",
+                    "normalizer reached scientific-source reduction dispatch",
+                )),
             })?;
             let needed = io.raw.requested_input.clone();
             // Each emitting component owns a distinct scope. Core combines all
@@ -919,8 +956,9 @@ pub(super) fn dispatch(
             {
                 io.finish_stream(b"references/")?;
             }
+            io.raw.flush_packed()?;
             drop(io);
-            bulk::write_cursor(db, &scope, &binding, &envelope)?;
+            bulk::write_cursor(db, &scope, &binding, &envelope, assembly.as_ref())?;
             Ok(
                 json!({"step":report,"input_needed":needed,"state":progress(&envelope.state),"next_page":bulk::next_page(db)?}),
             )
@@ -943,7 +981,12 @@ fn completed_envelope(db: Db, profile: &str, scope: &[u8], binding: &[u8; 32]) -
     if envelope.profile != profile {
         return Err("completed reduction profile differs".into());
     }
-    for table in ["rhx_bulk_work", "rhx_bulk_output"] {
+    for table in [
+        "rhx_bulk_work",
+        "rhx_bulk_output",
+        "rhx_bulk_packed_input",
+        "rhx_bulk_packed_output",
+    ] {
         let mut q = db.prepare(
             &format!("SELECT 1 FROM main.{table} WHERE scope=? LIMIT 1"),
             &[Bind::Blob(scope)],

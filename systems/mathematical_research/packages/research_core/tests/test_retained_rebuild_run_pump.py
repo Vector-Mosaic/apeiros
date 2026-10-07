@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from research_core.retained_rebuild_contract import RebuildContractError
 from research_core.retained_rebuild_native import NativeConstruction
@@ -14,49 +15,35 @@ from research_core.retained_rebuild_run_pump import RunPump, _checked_records
 from research_core.retained_rebuild_runs import RUN_DDL, RunFiles
 
 
-class _NoNativeCalls:
-    """Transport tests never replace a native comparator with Python sorting."""
-    def __init__(self, connection):
-        self.connection = connection
-
-    def construct(self, request):
-        raise AssertionError("transport-only fixture cannot construct")
-
-
 class _PumpFixture(unittest.TestCase):
-    native_merge = False
-
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="rh-run-pump-")
         self.root = Path(self.temporary.name).resolve()
         self.addCleanup(self._cleanup_files)
-        self.files = RunFiles(self.root / "runs", max_segment_bytes=1024 * 1024)
+        self.files = RunFiles(self.root / "runs", max_segment_bytes=16 * 1024 * 1024)
         self.connection = sqlite3.connect(":memory:", isolation_level=None)
         self.addCleanup(self.connection.close)
-        if self.native_merge:
-            from research_core.native_store import NativeConnection
-            from research_core.native_store_profile import declared_schema
-            NativeConnection(self.connection)  # Missing admitted library fails this selected gate.
-            self.native = NativeConstruction(self.connection)
-            self.connection.execute("BEGIN")
-            for statement in declared_schema()["main"]:
-                self.connection.execute(statement)
-            self.native.construct({"action": "prepare", "first_page": 1})
-        else:
-            self.native = _NoNativeCalls(self.connection)
-            self.connection.execute("BEGIN")
-            for statement in (
-                "CREATE TABLE rhx_bulk_work(scope BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,PRIMARY KEY(scope,key)) WITHOUT ROWID",
-                "CREATE TABLE rhx_bulk_output(seq INTEGER PRIMARY KEY AUTOINCREMENT,scope BLOB NOT NULL,stream BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL)",
-                "CREATE INDEX pump_test_output_scope ON rhx_bulk_output(scope,seq)",
-                "CREATE TABLE rhx_bulk_streams(scope BLOB NOT NULL,stream BLOB NOT NULL,input_closed INTEGER NOT NULL DEFAULT 0,output_closed INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(scope,stream)) WITHOUT ROWID",
-            ):
-                self.connection.execute(statement)
+        from research_core.native_store import NativeConnection
+        from research_core.native_store_profile import declared_schema
+        NativeConnection(self.connection)  # Missing admitted library fails this selected gate.
+        self.native = NativeConstruction(self.connection)
+        self.native.control({"action": "configure_assembly", "memory_bytes": 256 * 1024 * 1024,
+            "cache_bytes": 64 * 1024 * 1024, "packed_target_bytes": 4 * 1024 * 1024,
+            "max_batch_bytes": 16 * 1024 * 1024})
+        self.connection.execute("BEGIN")
+        for statement in declared_schema()["main"]:
+            self.connection.execute(statement)
+        self.native.construct({"action": "prepare", "first_page": 1})
         self.connection.execute(RUN_DDL)
         self.connection.execute("CREATE TABLE pump_test_checkpoint(singleton INTEGER PRIMARY KEY,body TEXT NOT NULL)")
         self.connection.execute("INSERT INTO pump_test_checkpoint VALUES(1,'null')")
-        self.pump = RunPump(self.connection, self.files, self.native)
+        self.files.bind_residency(self.connection, "fixture", 8 * 1024 * 1024)
+        self.addCleanup(self.files.close)
+        self.pump = RunPump(self.connection, self.files, self.native, merge_fan_in=4, max_cursor_bytes=96 * 1024 * 1024)
         self.pump.install()
+        self.native.construct({"action": "initialize", "scope": list(b"consumer"), "binding": list(b"c" * 32),
+            "initialization": {"kind": "merge_many", "input_prefixes": [list(b"in/")], "output_prefix": list(b"out/"),
+                               "duplicate_policy": "Reject", "max_cursor_bytes": 96 * 1024 * 1024}})
         self.connection.commit()
 
     def _cleanup_files(self):
@@ -74,9 +61,14 @@ class _PumpFixture(unittest.TestCase):
                 self.connection.execute("UPDATE pump_test_checkpoint SET body=? WHERE singleton=1",
                                         (json.dumps(result.cursor),))
             self.connection.rollback() if rollback else self.connection.commit()
+            if rollback:
+                self.pump.invalidate_residency()
+                self.native.control({"action": "discard_assembly"})
             return result
         except BaseException:
             self.connection.rollback()
+            self.pump.invalidate_residency()
+            self.native.control({"action": "discard_assembly"})
             raise
 
     def saved(self):
@@ -100,8 +92,49 @@ class _PumpFixture(unittest.TestCase):
         return self.unit(lambda: self.pump.feed(sequence or self.chain(), cursor, scope=b"consumer", prefix=b"in/",
             max_bytes=max_bytes, max_rows=max_rows, should_stop=lambda: stop), rollback=rollback)
 
+    def consume_input(self):
+        for _ in range(100):
+            if self.connection.execute("SELECT 1 FROM rhx_bulk_packed_output WHERE scope=?", (b"consumer",)).fetchone():
+                self.unit(lambda: self.pump.drain(b"consumer", max_bytes=self.files.max_segment_bytes, max_rows=100))
+            if self.connection.execute("SELECT 1 FROM rhx_bulk_packed_input WHERE scope=?", (b"consumer",)).fetchone() is None:
+                return
+            self.unit(lambda: self.native.construct({"action": "step", "scope": list(b"consumer"), "binding": list(b"c" * 32),
+                "budget": {"max_units": 100, "max_millis": 50, "max_output_bytes": self.files.max_segment_bytes}}))
+        self.fail("fixture native consumer did not consume its admitted segment")
+
 
 class RunPumpTransportTests(_PumpFixture):
+    def test_packed_drain_never_falls_through_and_rollback_reuses_raw_file(self):
+        self.emit([(b"a", b"body")])
+        self.close()
+        self.feed()
+        for _ in range(100):
+            self.unit(lambda: self.native.construct({"action": "step", "scope": list(b"consumer"),
+                "binding": list(b"c" * 32), "budget": {"max_units": 1, "max_millis": 50,
+                "max_output_bytes": self.files.max_segment_bytes}}))
+            pending = self.connection.execute(
+                "SELECT byte_count,body FROM rhx_bulk_packed_output WHERE scope=?", (b"consumer",)).fetchone()
+            if pending is not None:
+                break
+        else:
+            self.fail("native producer did not emit its tiny packed batch")
+        # These unrelated raw rows deliberately require normalization. An
+        # insufficient packed allowance cannot accidentally send them to publish.
+        self.connection.executemany("INSERT INTO rhx_bulk_output(scope,stream,key,value) VALUES(?,?,?,?)",
+                                    [(b"consumer", b"raw/", b"z", b"1"), (b"consumer", b"raw/", b"a", b"2")])
+        blocked = self.unit(lambda: self.pump.drain(b"consumer", max_bytes=1, max_rows=1))
+        self.assertEqual(blocked, {"records": 0, "bytes": 0, "segments": 0, "required_bytes": pending[0]})
+        first = self.unit(lambda: self.pump.drain(b"consumer", max_bytes=4096, max_rows=1), rollback=True)
+        paths = set(self.files.root.iterdir())
+        self.assertIsNotNone(self.connection.execute("SELECT 1 FROM rhx_bulk_packed_output").fetchone())
+        self.assertIsNone(self.connection.execute("SELECT 1 FROM rhx_rebuild_pump_segments WHERE scope=?", (b"consumer",)).fetchone())
+        repeated = self.unit(lambda: self.pump.drain(b"consumer", max_bytes=4096, max_rows=1))
+        self.assertEqual(repeated, first)
+        self.assertEqual(set(self.files.root.iterdir()), paths)
+        self.assertEqual(self.connection.execute("SELECT COUNT(*) FROM rhx_bulk_output WHERE scope=?", (b"consumer",)).fetchone()[0], 2)
+        run_id = self.connection.execute("SELECT run_id FROM rhx_rebuild_pump_segments WHERE scope=?", (b"consumer",)).fetchone()[0]
+        self.assertEqual(self.files.path(run_id).read_bytes(), pending[1])
+
     def test_routed_drain_preserves_identical_segment_occurrences(self):
         for number in range(2):
             self.emit([(b"a", b"same")], scope=b"normalize/" + bytes([number]), catalog_scope=b"producer")
@@ -159,21 +192,21 @@ class RunPumpTransportTests(_PumpFixture):
         self.assertIsNone(self.connection.execute("SELECT 1 FROM rhx_bulk_streams WHERE scope=?", (b"consumer",)).fetchone())
         self.feed(insufficient.cursor, rollback=True)
         self.assertEqual(self.saved(), stopped.cursor)
-        self.assertIsNone(self.connection.execute("SELECT 1 FROM rhx_bulk_work").fetchone())
+        self.assertIsNone(self.connection.execute("SELECT 1 FROM rhx_bulk_packed_input").fetchone())
         fed = self.feed(stopped.cursor)
         self.assertEqual(fed.cursor["completed_records"], 1)
         self.assertEqual((fed.bytes, fed.read_bytes, fed.written_bytes), (21, 21, 0))
-        self.assertEqual(tuple(self.connection.execute("SELECT key,value FROM rhx_bulk_work").fetchone()), (b"in/a", b"body"))
-        self.connection.execute("DELETE FROM rhx_bulk_work")  # Fixture consumer accepts its bounded queue.
+        self.assertEqual(tuple(self.connection.execute("SELECT first_key,record_count FROM rhx_bulk_packed_input").fetchone()), (b"a", 1))
+        self.consume_input()
         complete = self.feed(fed.cursor)
         self.assertTrue(complete.complete)
-        self.assertEqual(self.connection.execute("SELECT input_closed FROM rhx_bulk_streams WHERE scope=? AND stream=?",
+        self.assertEqual(self.connection.execute("SELECT closed FROM rhx_bulk_packed_state WHERE scope=? AND stream=?",
                                                  (b"consumer", b"in/")).fetchone()[0], 1)
 
     def test_end_of_current_segment_is_not_end_of_an_open_stream(self):
         self.emit([(b"a", b"one")])
         fed = self.feed()
-        self.connection.execute("DELETE FROM rhx_bulk_work")
+        self.consume_input()
         waiting = self.feed(fed.cursor)
         self.assertFalse(waiting.complete)
         self.assertFalse(waiting.progressed)
@@ -181,7 +214,7 @@ class RunPumpTransportTests(_PumpFixture):
         self.close()
         last = self.feed(waiting.cursor)
         self.assertEqual(last.cursor["completed_records"], 2)
-        self.connection.execute("DELETE FROM rhx_bulk_work")
+        self.consume_input()
         self.assertTrue(self.feed(last.cursor).complete)
 
     def test_missing_segment_is_rejected_instead_of_silent_eof(self):
@@ -198,7 +231,7 @@ class RunPumpTransportTests(_PumpFixture):
         self.close()
         result = self.feed(max_bytes=self.files.max_segment_bytes)
         self.assertEqual(result.records, 1)
-        self.assertEqual(self.connection.execute("SELECT key FROM rhx_bulk_work").fetchone()[0], b"in/" + key)
+        self.assertEqual(self.connection.execute("SELECT first_key FROM rhx_bulk_packed_input").fetchone()[0], key)
 
     def test_cleanup_failure_rejects_success_but_does_not_mask_primary(self):
         class BrokenClose:
@@ -237,7 +270,9 @@ class RunPumpFrozenFieldTests(_PumpFixture):
         fixture._complete()
         reference = fixture.stage.freeze()
         with verify_frozen(reference, fixture.request) as frozen:
-            pump = RunPump(self.connection, self.files, self.native, frozen=frozen, source_files=fixture.files)
+            fixture.files.bind_residency(self.connection, "frozen-fixture", 8 * 1024 * 1024)
+            pump = RunPump(self.connection, self.files, self.native, frozen=frozen, source_files=fixture.files,
+                           merge_fan_in=4, max_cursor_bytes=96 * 1024 * 1024)
             def advance(cursor):
                 return self.unit(lambda: pump.feed_prepared_field(cursor, source_id=1, field=2, scope=b"field",
                     max_bytes=1024 * 1024, max_rows=1, should_stop=lambda: False))
@@ -255,19 +290,24 @@ class RunPumpFrozenFieldTests(_PumpFixture):
 
 
 class NativeRunPumpMergeTests(_PumpFixture):
-    native_merge = True
-
     def merge(self, policy="Reject", *, rollback_first=False, max_output_bytes=None):
         source = self.pump.native_source(b"producer", b"records/")
         cursor = None
+        transfer_limit = 128
+        max_output_bytes = self.files.max_segment_bytes if max_output_bytes is None else max_output_bytes
         self.merge_read_bytes = self.merge_written_bytes = 0
         for index in range(800):
             result = self.unit(lambda: self.pump.merge_step(cursor, source=source, binding=b"b" * 32,
-                pump_id=b"test-merge", duplicate_policy=policy, max_bytes=128, max_rows=1,
+                pump_id=b"test-merge", duplicate_policy=policy, max_bytes=transfer_limit, max_rows=1,
                 max_millis=50, should_stop=lambda: False, max_output_bytes=max_output_bytes),
                 rollback=rollback_first and index == 0)
             self.assertEqual(result.bytes, result.read_bytes + result.written_bytes)
-            self.assertLessEqual(result.read_bytes + result.written_bytes, 128)
+            self.assertLessEqual(result.read_bytes + result.written_bytes, transfer_limit)
+            if result.required_bytes:
+                # A whole admitted packed batch can outlive a transaction's
+                # smaller remaining allowance. Carry it intact to a fresh unit.
+                self.assertLessEqual(result.required_bytes, 4096)
+                transfer_limit = result.required_bytes
             self.assertFalse(result.read_bytes and result.written_bytes)
             if not (rollback_first and index == 0):
                 self.merge_read_bytes += result.read_bytes
@@ -275,22 +315,20 @@ class NativeRunPumpMergeTests(_PumpFixture):
             cursor = self.saved()  # Resume only the state coupled to committed output.
             if cursor is not None and cursor["current"] is not None:
                 pair = cursor["current"]
-                self.assertLessEqual(pair["progress"]["left_consumed"] + pair["progress"]["right_consumed"],
+                self.assertLessEqual(sum(pair["progress"]["input_consumed"]),
                                      pair["total_records"])
             if result.complete:
                 return result
         self.fail("bounded native merge did not complete the tiny fixture")
 
     def read_result(self, sequence):
-        cursor, output = None, []
-        for _ in range(100):
-            result = self.feed(cursor, sequence=sequence, max_rows=1)
-            output.extend(self.connection.execute("SELECT key,value FROM rhx_bulk_work WHERE scope=? ORDER BY key",
-                                                   (b"consumer",)).fetchall())
-            self.connection.execute("DELETE FROM rhx_bulk_work WHERE scope=?", (b"consumer",))
-            cursor = result.cursor
-            if result.complete:
-                return [(key.removeprefix(b"in/"), value) for key, value in output]
+        output = []
+        for ordinal in range(100):
+            reference, files, ended = self.pump._segment(sequence, ordinal)
+            if ended:
+                return output
+            self.assertIsNotNone(reference)
+            output.extend((key, value) for key, value, _ in files.records(reference))
         self.fail("bounded final stream did not finish")
 
     def test_multiple_individually_sorted_segments_require_external_native_merge(self):
@@ -300,11 +338,12 @@ class NativeRunPumpMergeTests(_PumpFixture):
         self.close()
         # Transport's remaining allowance need not shrink the admitted native
         # output-record envelope; drain/feed still obey their smaller bound.
-        merged = self.merge(rollback_first=True, max_output_bytes=4096)
+        merged = self.merge(rollback_first=True, max_output_bytes=16 * 1024 * 1024)
         self.assertEqual(merged.cursor["result_records"], 8)
         self.assertGreater(self.merge_read_bytes, 0)
         self.assertGreater(self.merge_written_bytes, 0)
-        self.assertGreaterEqual(merged.cursor["level"], 2)
+        self.assertEqual(merged.cursor["fan_in"], 4)
+        self.assertEqual(merged.cursor["level"], 1)
         self.assertEqual(self.read_result(merged.cursor["result"]),
                          [(bytes([97 + index]), str(index + 1).encode()) for index in range(8)])
 
@@ -330,11 +369,36 @@ class NativeRunPumpMergeTests(_PumpFixture):
         with self.assertRaises(sqlite3.OperationalError):
             self.merge("RequireIdentical")
 
-    def test_closed_empty_input_has_real_native_closure_and_zero_result_rows(self):
+    def test_closed_empty_input_alias_has_zero_result_rows(self):
         self.close()
         result = self.merge()
         self.assertEqual(result.cursor["result_records"], 0)
         self.assertEqual(self.read_result(result.cursor["result"]), [])
+
+    def test_single_segment_alias_requires_native_strict_inspection_and_writes_no_run(self):
+        self.emit([(b"a", b"first"), (b"b", b"second")])
+        self.close()
+        before = self.files.measurement_snapshot()
+        with patch.object(self.native, "construct", side_effect=AssertionError("single alias must not run a merge")):
+            result = self.merge()
+        self.assertEqual(result.cursor["result"]["kind"], "single")
+        self.assertEqual(result.cursor["result_records"], 2)
+        after = self.files.measurement_snapshot()
+        self.assertEqual(after["run_files_produced"], before["run_files_produced"])
+        self.assertGreater(after["run_strict_inspection_bytes"], before["run_strict_inspection_bytes"])
+
+    def test_old_non_strict_segment_cannot_claim_a_single_segment_alias(self):
+        self.emit([(b"a", b"same"), (b"a", b"same")])
+        self.close()
+        with self.assertRaises(sqlite3.OperationalError):
+            self.merge("RequireIdentical")
+
+    def test_single_alias_checks_record_count_against_native_framing(self):
+        self.emit([(b"a", b"one")])
+        self.close()
+        self.connection.execute("UPDATE rhx_rebuild_runs SET record_count=2")
+        with self.assertRaises(sqlite3.OperationalError):
+            self.merge()
 
     def test_native_normalization_routes_a_sorted_batch_back_to_its_producer(self):
         self.unit(lambda: self.native.reduce({"action": "prepare"}))
@@ -353,7 +417,7 @@ class NativeRunPumpMergeTests(_PumpFixture):
             if complete:
                 break
             report = self.unit(lambda: self.native.reduce({"action": "step", "scope": list(normal),
-                "binding": list(b"b" * 32), "budget": {"max_units": 1, "max_millis": 50, "max_output_bytes": 128}}))
+                "binding": list(b"b" * 32), "budget": {"max_units": 1, "max_millis": 50, "max_output_bytes": self.files.max_segment_bytes}}))
             complete = report["step"]["completed"]
         else:
             self.fail("tiny native normalization did not finish")

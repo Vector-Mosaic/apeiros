@@ -251,13 +251,19 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
     def _immutable_blob_count_separation(self):
         with tempfile.TemporaryDirectory(prefix="rhx-blob-counts-") as directory:
             connection, bridge = self._connection(Path(directory) / "fixture.sqlite3")
-            text = "Straße abc xyz " * 1024
+            text = "Straße abc xyz " * 2048
             old, new = _source("unchanged-fields", 1, text), _source("unchanged-fields", 2, text)
             descriptor = self._import(connection, bridge, [old], [old])
             bodies = dict(connection.execute("SELECT digest,body FROM rhx_index_blobs"))
             fields = {digest: body for digest, body in bodies.items()
                 if body.startswith(b"{") and json.loads(body)["type"] == "field-v2"}
-            self.assertGreater(max(map(len, fields.values())), 16384)
+            # field-v2 is a small manifest; its immutable RHXBLK02 text bodies
+            # carry the large content whose reuse must not restage any bytes.
+            text_roots = {manifest["text"]["digest"] for body in fields.values()
+                if (manifest := json.loads(body))["text"] is not None}
+            text_bodies = {digest: bodies[digest] for digest in text_roots}
+            self.assertTrue(all(body.startswith(b"RHXBLK02") for body in text_bodies.values()))
+            self.assertGreater(max(map(len, text_bodies.values())), 16384)
             before = bridge.stats()["counters"]
             connection.execute("BEGIN IMMEDIATE")
             successor = bridge.index(descriptor)
@@ -280,6 +286,7 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
             self.assertEqual(after.get("blob_body_bytes_flushed", 0) - before.get("blob_body_bytes_flushed", 0), staged_bytes)
             final_bodies = dict(connection.execute("SELECT digest,body FROM rhx_index_blobs"))
             self.assertEqual({digest: final_bodies[digest] for digest in fields}, fields)
+            self.assertEqual({digest: final_bodies[digest] for digest in text_bodies}, text_bodies)
             self.assertEqual(set(final_bodies) - set(bodies), set(staged))
             self.assertTrue(bridge.index(descriptor).audit_structure()["complete_graph"])
             current_snapshot = {table: connection.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()

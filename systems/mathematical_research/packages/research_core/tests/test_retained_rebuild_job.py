@@ -14,12 +14,16 @@ from research_core.retained_rebuild_contract import (
     REQUEST_SCHEMA, STAGES, WORK_UNITS, MEASUREMENT_OWNERS, MAX_RESULT_BYTES, MAX_PROGRESS_BYTES,
     RebuildContractError, request_digest, safe_failure,
     validate_progress, validate_request, validate_result, CONSTRUCTION_PHASES,
-    CONSTRUCTION_ORDINARY_ROLES, construction_checkpoint_phase,
+    CONSTRUCTION_ORDINARY_ROLES, construction_checkpoint_phase, BULK_RUN_COUNTERS, BULK_NATIVE_COUNTERS,
 )
 from research_core.retained_rebuild_job import RetainedJob, StopControl, StopRequested
 
 
 def request_fixture() -> dict:
+    # Consumer guards must reach the selected implementation's actual boundary,
+    # not fail earlier because this shared synthetic request names an old builder.
+    from research_core.retained_rebuild_runtime import ALGORITHM_ID
+
     return {
         "schema": REQUEST_SCHEMA, "job_id": "1" * 32,
         "source": {"backup_root": "/immutable/backup", "manifest_sha256": "2" * 64,
@@ -30,7 +34,7 @@ def request_fixture() -> dict:
                    "captured_at": "2026-10-07T00:00:00Z"},
         "software": {"release_sha": "7" * 40, "native_sha256": "8" * 64,
                      "format_id": "rhx-temporal-compact-v2",
-                     "projection_digest": "9" * 64, "algorithm_id": "native-bulk-v1",
+                     "projection_digest": "9" * 64, "algorithm_id": ALGORITHM_ID,
                      "filesystem_capability_sha256": "a" * 64},
         "resources": {"workers": 2, "memory_bytes": 8 * 1024 * 1024,
                       "disk_reserve_bytes": 1024, "unit_target_ms": 30_000,
@@ -40,7 +44,7 @@ def request_fixture() -> dict:
 
 def construction_fixture() -> dict:
     return {"phase": "fields", "ordinary_role": None, "fields_completed": 2, "fields_total": 12,
-            "current_field": "relationships", "merge_pass": 1, "completed_pairs": 2, "pairs_total": 3,
+            "current_field": "relationships", "merge_pass": 1, "completed_groups": 2, "groups_total": 3,
             "temporal_height": None, "history_cut": None, "history_horizon": None}
 
 
@@ -371,6 +375,8 @@ class RetainedRebuildJobTests(unittest.TestCase):
         result = self.job.result("failed", ValueError("private"))
         measure = result["measurements"]
         maximum = (1 << 63) - 1
+        measure["bulk"] = {"runs": {name: maximum for name in BULK_RUN_COUNTERS},
+                           "native": {name: maximum for name in BULK_NATIVE_COUNTERS}}
         endpoint = {"unit": max(WORK_UNITS, key=len), "completed_units": maximum, "total_units": maximum}
         phase = {"calls": maximum, "timed_calls": maximum, "elapsed_ns": maximum,
             "max_ns": maximum, "wall_ns": maximum, "entries": maximum,
@@ -414,7 +420,7 @@ class RetainedRebuildJobTests(unittest.TestCase):
                 context = {**construction_fixture(), "phase": phase, "ordinary_role": role,
                     "fields_completed": maximum, "fields_total": maximum,
                     "current_field": "relationships" if phase == "fields" else None,
-                    "merge_pass": maximum, "completed_pairs": maximum, "pairs_total": maximum,
+                    "merge_pass": maximum, "completed_groups": maximum, "groups_total": maximum,
                     "temporal_height": maximum if phase == "temporal_pages" else None,
                     "history_cut": maximum if phase == "temporal_pages" else None,
                     "history_horizon": maximum if phase in ("temporal_pages", "selection_lifetimes", "temporal_union") else None}
@@ -426,6 +432,34 @@ class RetainedRebuildJobTests(unittest.TestCase):
                 decoded = loads_strict_json_object(raw)
                 self.assertEqual(validate_progress(decoded), progress)
                 self.assertEqual(namespace["validate_progress"](decoded), progress)
+
+    def test_bulk_measurement_reader_is_bounded_best_effort_and_never_checkpoint_authority(self):
+        supplied = {"runs": {name: 7 for name in BULK_RUN_COUNTERS}, "native": None}
+        measurements = self.job.measurements
+        measurements.bulk_reader = lambda: supplied
+        self.job.run_unit(self.unit)
+        expected = copy.deepcopy(self.job.measurement_snapshot()["bulk"])
+        self.assertEqual(expected, supplied)
+        # Diagnostic snapshot owns its own values, not the producer's buffers.
+        supplied["runs"]["run_bytes_produced"] = 9
+        self.assertEqual(measurements.value["bulk"], expected)
+        before = self.job.state["sequence"]
+        with patch.object(measurements, "bulk_reader", side_effect=OSError("private content")):
+            self.job.run_unit(self.unit)
+            failed = self.job.measurement_snapshot()
+        self.assertEqual(self.job.state["sequence"], before + 1)
+        self.assertFalse(failed["complete"])
+        self.assertEqual(failed["bulk"], expected)
+        measurements.bulk_reader = lambda: supplied
+        measurements.freeze_bulk()
+        self.assertIsNone(measurements.bulk_reader)
+        self.assertEqual(measurements.value["bulk"]["runs"]["run_bytes_produced"], 9)
+        from research_core.retained_rebuild_contract import validate_bulk_measurements
+        for malformed in ({"runs": None, "native": None},
+                {**expected, "runs": {**expected["runs"], "path": "private"}},
+                {**expected, "native": {name: True for name in BULK_NATIVE_COUNTERS}}):
+            with self.assertRaises(RebuildContractError):
+                validate_bulk_measurements(malformed)
 
     def test_measurement_storage_is_fixed_path_sample_and_malformed_data_fails_closed(self):
         from research_core.retained_rebuild_contract import validate_measurements

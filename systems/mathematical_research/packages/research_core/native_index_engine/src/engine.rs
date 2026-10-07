@@ -80,6 +80,7 @@ pub struct State {
     folder: Option<model::Folder>, profile: String, stage: Option<Stage>, next_token: u64,
     metrics: BTreeMap<String, u64>,
     bulk_driver: Option<crate::bulk_prepare::Driver>,
+    bulk_assembly: Option<crate::bulk_packed::Shared>,
 }
 struct Stage { base: Option<Descriptor>, manifest: Manifest, next_page: u64, token: u64, poisoned: bool, temporal_import:Option<TemporalImport>, save_content:Option<save_content::Driver> }
 
@@ -121,12 +122,12 @@ impl State {
             8 if args.len() == 1 => crate::temporal::guard(&args[0]),
             10 if args.len() == 1 => {
                 if self.stage.is_some() { return Err("bulk construction cannot overlap an ordinary staged save".into()); }
-                crate::bulk_assembly::dispatch(db, &self.profile, &args[0])
+                crate::bulk_assembly::dispatch(db, &self.profile, &args[0], self.bulk_assembly.clone())
             },
             11 if args.len() == 1 => self.bulk_control(&args[0]),
             13 if args.len() == 1 => {
                 if self.stage.is_some() { return Err("native operation=rebuild_reduce reason=binding_mismatch; ordinary successor pending".into()); }
-                rebuild::dispatch(db, &self.profile, &self.folder.as_ref().unwrap().digest, &args[0])
+                rebuild::dispatch(db, &self.profile, &self.folder.as_ref().unwrap().digest, &args[0], self.bulk_assembly.clone())
             },
             15 if args.len() == 1 => {
                 if self.stage.is_some() { return Err("native operation=rebuild_manifest reason=binding_mismatch; ordinary successor pending".into()); }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import sqlite3
 import tempfile
 import unittest
@@ -69,6 +70,98 @@ class RetainedRunTests(unittest.TestCase):
         self.assertEqual(result["required_bytes"], 23)
         self.assertEqual(self.connection.execute("SELECT COUNT(*) FROM rhx_bulk_output").fetchone()[0], 1)
         self.assertEqual(tuple(self.files.root.iterdir()), ())
+
+    def test_packed_publication_keeps_exact_native_authored_framing(self):
+        import struct
+        body = struct.pack("<QQ", 1, 3) + b"aone" + struct.pack("<QQ", 1, 3) + b"btwo"
+        reference = dict(run_id=hashlib.sha256(body).hexdigest(), byte_length=len(body),
+                         record_count=2, first_key=b"a", last_key=b"b")
+        with patch.object(self.files, "publish", side_effect=AssertionError("no record rewriting")):
+            self.assertEqual(self.files.publish_packed(body, reference=reference), reference)
+            self.files.publish_packed(memoryview(b"prefix" + body)[6:], reference=reference)
+        self.assertEqual(self.files.path(reference["run_id"]).read_bytes(), body)
+        metrics = self.files.measurement_snapshot()
+        self.assertEqual(metrics["run_bytes_produced"], 2 * len(body))
+        self.assertEqual(metrics["run_files_published_new"], 1)
+        self.assertEqual(metrics["run_files_reused"], 1)
+        with self.assertRaises(RebuildContractError):
+            self.files.publish_packed(body + b"x", reference=reference)
+        for mutable in (bytearray(body), memoryview(bytearray(body)).toreadonly()):
+            with self.assertRaises(RebuildContractError):
+                self.files.publish_packed(mutable, reference=reference)
+
+    def test_residency_authenticates_once_but_checks_identity_every_borrow(self):
+        reference = self.files.publish(((b"a", b"one"),))
+        self.files.bind_residency(self.connection, "attempt-one", 8192)
+        self.addCleanup(self.files.close)
+        before = self.files.measurement_snapshot()["run_auth_bytes"]
+        with self.files.resident(reference, connection=self.connection) as first:
+            expected = first.body
+        with patch("research_core.retained_rebuild_runs.hashlib.sha256", side_effect=AssertionError("cached bytes rehashed")):
+            with self.files.resident(reference, connection=self.connection) as second:
+                self.assertIs(second.body, expected)
+        self.assertEqual(self.files.measurement_snapshot()["run_auth_bytes"] - before, reference["byte_length"])
+        path = self.files.path(reference["run_id"])
+        os.chmod(path, 0o600)
+        with self.assertRaises(RebuildContractError):
+            with self.files.resident(reference, connection=self.connection):
+                pass
+        self.assertEqual(self.files.measurement_snapshot()["run_resident_entries"], 0)
+
+    def test_invalidation_rebind_close_cannot_resurrect_an_active_borrow(self):
+        reference = self.files.publish(((b"a", b"one"),))
+        for invalidate in (self.files.invalidate_residency, self.files.close,
+                           lambda: self.files.bind_residency(self.connection, "replacement", 8192)):
+            self.files.bind_residency(self.connection, "attempt", 8192)
+            with self.assertRaises(RebuildContractError):
+                with self.files.resident(reference, connection=self.connection):
+                    invalidate()
+            self.assertEqual(self.files.measurement_snapshot()["run_resident_entries"], 0)
+
+    def test_descriptor_binding_and_cache_share_are_not_inferred_from_file_hash(self):
+        reference = self.files.publish(((b"a", b"one"),))
+        self.files.bind_residency(self.connection, "attempt", 1)
+        with self.files.resident(reference, connection=self.connection) as resident:
+            with self.assertRaises(RebuildContractError):
+                self.files.inspect_resident({**reference, "record_count": 2}, resident,
+                    lambda *_: self.fail("descriptor mismatch must fail before inspection"))
+        self.assertEqual(self.files.measurement_snapshot()["run_resident_entries"], 0)
+        with self.assertRaises(RebuildContractError):
+            with self.files.resident({**reference, "byte_length": reference["byte_length"] + 1}, connection=self.connection):
+                pass
+
+    def test_resident_exit_failure_invalidates_without_masking_primary(self):
+        reference = self.files.publish(((b"a", b"one"),))
+        self.files.bind_residency(self.connection, "attempt", 8192)
+        path = self.files.path(reference["run_id"])
+        with self.assertRaisesRegex(RebuildContractError, "changed during use"):
+            with self.files.resident(reference, connection=self.connection):
+                os.chmod(path, 0o600)
+        self.assertEqual(self.files.measurement_snapshot()["run_resident_entries"], 0)
+        os.chmod(path, 0o400)
+        primary = sqlite3.IntegrityError("consumer failed")
+        with self.assertRaises(sqlite3.IntegrityError) as found:
+            with self.files.resident(reference, connection=self.connection):
+                os.chmod(path, 0o600)
+                raise primary
+        self.assertIs(found.exception, primary)
+        self.assertEqual(self.files.measurement_snapshot()["run_resident_entries"], 0)
+
+    def test_resident_lru_obeys_assigned_share_and_rebind_starts_cold(self):
+        first = self.files.publish(((b"a", b"one"),))
+        second = self.files.publish(((b"b", b"two"),))
+        self.files.bind_residency(self.connection, "attempt", 5000)
+        for reference in (first, second):
+            with self.files.resident(reference, connection=self.connection):
+                pass
+        snapshot = self.files.measurement_snapshot()
+        self.assertEqual(snapshot["run_resident_entries"], 1)
+        self.assertLessEqual(snapshot["run_resident_bytes"], 5000)
+        before = snapshot["run_cache_misses"]
+        self.files.bind_residency(self.connection, "another-attempt", 5000)
+        with self.files.resident(second, connection=self.connection):
+            pass
+        self.assertEqual(self.files.measurement_snapshot()["run_cache_misses"], before + 1)
 
     def test_early_reader_close_still_checks_postuse_identity(self) -> None:
         reference = self.files.publish(((b"a", b"one"), (b"b", b"two")))

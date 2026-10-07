@@ -1,7 +1,7 @@
 """Bounded native merge/run transport, with transaction-coupled checkpoints.
 
 Native producers normalize each physical segment before it enters this pump.
-Separate segments are *not* concatenated: pairwise native merge creates strictly
+Separate segments are *not* concatenated: bounded native multiway merge creates strictly
 ordered logical streams. Content hashes identify files, while the ordinal catalog
 preserves logical segment occurrences (including duplicate content).
 
@@ -16,7 +16,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 import sqlite3
 from typing import Any, Callable, Mapping
 
@@ -31,7 +30,7 @@ PUMP_DDL = (
 )
 _REF_COLUMNS = "run_id,byte_length,record_count,first_key,last_key,consumed_bytes,consumed_records"
 _REF_KEYS = tuple(_REF_COLUMNS.split(","))
-_LEFT, _RIGHT, _OUTPUT = b"L/", b"R/", b"O/"
+_OUTPUT = b"O/"
 # Native bulk_assembly's physical queue envelope, not a scientific admission
 # limit. In particular canonical target identities can exceed 256 KiB.
 _MAX_WORK_KEY, _MAX_WORK_VALUE = 2_000_256, 8 * 1024 * 1024
@@ -97,10 +96,14 @@ class PumpStep:
 
 class RunPump:
     def __init__(self, connection: sqlite3.Connection, files: RunFiles, native: Any, *,
-                 frozen: Any = None, source_files: RunFiles | None = None) -> None:
+                 frozen: Any = None, source_files: RunFiles | None = None,
+                 merge_fan_in: int, max_cursor_bytes: int) -> None:
         _require(native.connection is connection, "pump and native connection differ")
         self.connection, self.files, self.native = connection, files, native
         self.frozen, self.source_files = frozen, source_files
+        _require(type(merge_fan_in) is int and merge_fan_in >= 2
+                 and type(max_cursor_bytes) is int and max_cursor_bytes > 0, "invalid assigned merge envelope")
+        self.merge_fan_in, self.max_cursor_bytes = merge_fan_in, max_cursor_bytes
         if frozen is not None:
             from .retained_rebuild_extraction import FrozenExtraction
             _require(type(frozen) is FrozenExtraction and source_files is not None,
@@ -110,6 +113,11 @@ class RunPump:
         else:
             _require(source_files is None, "source files lack frozen extraction binding")
             self._prepared = None
+
+    def invalidate_residency(self) -> None:
+        self.files.invalidate_residency()
+        if self.source_files is not None and self.source_files is not self.files:
+            self.source_files.invalidate_residency()
 
     def _transaction(self) -> None:
         _require(self.connection.in_transaction, "pump requires caller output/checkpoint transaction")
@@ -126,6 +134,17 @@ class RunPump:
         _require(binding == self._prepared, "prepared stream binding changed")
         return {"kind": "prepared", "scope": binding["scope"].hex(), "stream": binding["stream"].hex()}
 
+    def prepared_grams_source(self, source_id: int, field: int) -> dict[str, Any]:
+        _require(self.frozen is not None and type(source_id) is int and 0 < source_id < 1 << 63
+                 and type(field) is int and field in (0, 1, 2, 3), "invalid prepared gram field")
+        lane = self.frozen.prepared_grams_stream(self.source_files)
+        row = self.frozen.connection.execute(
+            "SELECT gram_runs,gram_records FROM rebuild_prepare_field WHERE source_id=? AND field=?",
+            (source_id, field)).fetchone()
+        _require(row is not None, "prepared gram field is absent")
+        return {"kind": "prepared_grams", "scope": lane["scope"].hex(), "stream": lane["stream"].hex(),
+                "source_id": source_id, "field": field}
+
     def native_source(self, scope: bytes, stream: bytes) -> dict[str, str]:
         source = {"kind": "native", "scope": _bytes(scope, "source scope").hex(),
                   "stream": _bytes(stream, "source stream", maximum=_MAX_WORK_KEY).hex()}
@@ -133,6 +152,10 @@ class RunPump:
         return source
 
     def _source_closed(self, source: Mapping[str, Any]) -> None:
+        if source.get("kind") == "prepared_grams":
+            _require(source == self.prepared_grams_source(source["source_id"], source["field"]),
+                     "prepared gram source identity differs")
+            return
         _require(set(source) == {"kind", "scope", "stream"}, "invalid pump source")
         scope, stream = bytes.fromhex(source["scope"]), bytes.fromhex(source["stream"])
         _bytes(scope, "source scope")
@@ -147,6 +170,9 @@ class RunPump:
             _require(self.connection.execute(
                 "SELECT 1 FROM rhx_bulk_output WHERE scope=? AND stream=? LIMIT 1", (scope, stream)).fetchone() is None,
                 "closed producer still has undrained output")
+            _require(self.connection.execute(
+                "SELECT 1 FROM rhx_bulk_packed_output WHERE scope=? AND stream=? LIMIT 1", (scope, stream)).fetchone() is None,
+                "closed producer still has packed output")
 
     def _next_ordinal(self, scope: bytes, stream: bytes) -> int:
         row = self.connection.execute(
@@ -172,6 +198,20 @@ class RunPump:
         _bytes(scope, "output scope")
         destination = scope if catalog_scope is None else _bytes(catalog_scope, "catalog scope")
         limit = min(_positive(max_bytes), self.files.max_segment_bytes)
+        _positive(max_rows)
+        packed = self.connection.execute(
+            "SELECT seq,stream,sha256,byte_count,record_count,first_key,last_key FROM rhx_bulk_packed_output "
+            "WHERE scope=? ORDER BY seq LIMIT 1", (scope,)).fetchone()
+        if packed is not None:
+            if packed[3] > limit:
+                return {"records": 0, "bytes": 0, "segments": 0, "required_bytes": packed[3]}
+            raw = self.connection.execute("SELECT body FROM rhx_bulk_packed_output WHERE seq=? AND scope=?",
+                                          (packed[0], scope)).fetchone()[0]
+            reference = dict(zip(_REF_KEYS[:5], packed[2:]))
+            reference = self.files.publish_packed(raw, reference=reference)
+            self._append(destination, packed[1], reference)
+            self.connection.execute("DELETE FROM rhx_bulk_packed_output WHERE seq=? AND scope=?", (packed[0], scope))
+            return {"records": 1, "bytes": packed[3], "segments": 1, "required_bytes": 0}
         descriptors = self.connection.execute(
             "SELECT seq,length(key),length(value) FROM rhx_bulk_output WHERE scope=? ORDER BY seq LIMIT ?",
             (scope, _positive(max_rows))).fetchall()
@@ -260,6 +300,8 @@ class RunPump:
         _bytes(stream, "collection stream", maximum=_MAX_WORK_KEY)
         _require(self.connection.execute("SELECT 1 FROM rhx_bulk_output WHERE scope=? AND stream=? LIMIT 1",
                                          (scope, stream)).fetchone() is None, "collection has undrained output")
+        _require(self.connection.execute("SELECT 1 FROM rhx_bulk_packed_output WHERE scope=? AND stream=? LIMIT 1",
+                                         (scope, stream)).fetchone() is None, "collection has packed output")
         self.connection.execute(
             "INSERT INTO rhx_bulk_streams(scope,stream,output_closed) VALUES(?,?,1) "
             "ON CONFLICT(scope,stream) DO UPDATE SET output_closed=1", (scope, stream))
@@ -318,14 +360,61 @@ class RunPump:
             "SELECT output_closed FROM rhx_bulk_streams WHERE scope=? AND stream=?", (scope, stream)).fetchone()
         pending = self.connection.execute(
             "SELECT 1 FROM rhx_bulk_output WHERE scope=? AND stream=? LIMIT 1", (scope, stream)).fetchone()
-        return None, self.files, closed is not None and closed[0] == 1 and pending is None
+        packed = self.connection.execute(
+            "SELECT 1 FROM rhx_bulk_packed_output WHERE scope=? AND stream=? LIMIT 1", (scope, stream)).fetchone()
+        return None, self.files, closed is not None and closed[0] == 1 and pending is None and packed is None
 
     def feed(self, sequence: Mapping[str, Any], cursor: Mapping[str, Any] | None, *,
              scope: bytes, prefix: bytes, max_bytes: int, max_rows: int,
              should_stop: Callable[[], bool]) -> PumpStep:
         """Refill only an empty native input queue; absence is never guessed EOF."""
-        return self._feed(sequence, cursor, scope=scope, prefix=prefix, record_prefix=prefix,
-                          max_bytes=max_bytes, max_rows=max_rows, should_stop=should_stop)
+        return self._feed_packed(sequence, cursor, scope=scope, prefix=prefix,
+                                 max_bytes=max_bytes, max_rows=max_rows, should_stop=should_stop)
+
+    def _feed_packed(self, sequence, cursor, *, scope, prefix, max_bytes, max_rows, should_stop):
+        self._transaction()
+        _bytes(scope, "consumer scope")
+        _bytes(prefix, "input prefix", maximum=_MAX_WORK_KEY)
+        _positive(max_bytes)
+        _positive(max_rows)
+        identity = hashlib.sha256(canonical_json_bytes(sequence) + scope + b"\0" + prefix).hexdigest()
+        initial = {"identity": identity, "ordinal": 0, "done": False, "completed_records": 0, "completed_bytes": 0}
+        state = initial if cursor is None else _copy(cursor)
+        _require(set(state) == set(initial) and state["identity"] == identity
+                 and all(type(state[name]) is int and state[name] >= 0 for name in ("ordinal", "completed_records", "completed_bytes"))
+                 and type(state["done"]) is bool, "incompatible packed feed cursor")
+        saved = self.connection.execute(
+            "SELECT next_ordinal,total_records,closed FROM rhx_bulk_packed_state WHERE scope=? AND stream=?", (scope, prefix)).fetchone()
+        if saved is not None:
+            _require(tuple(saved) == (state["ordinal"], state["completed_records"], int(state["done"])),
+                     "packed admission and Core cursor disagree")
+        else:
+            _require(state["ordinal"] == state["completed_records"] == 0 and not state["done"],
+                     "packed cursor lost native transport state")
+        if state["done"] or should_stop():
+            return PumpStep(state, False, state["done"])
+        if self.connection.execute("SELECT 1 FROM rhx_bulk_packed_input WHERE scope=? AND stream=? LIMIT 1",
+                                   (scope, prefix)).fetchone() is not None:
+            return PumpStep(state, False, False)
+        reference, files, ended = self._segment(sequence, state["ordinal"])
+        if reference is None:
+            if not ended:
+                return PumpStep(state, False, False)
+            self.native.packed({"action": "close", "scope": list(scope), "stream": list(prefix),
+                                "ordinal": state["ordinal"], "records": state["completed_records"]}, b"")
+            state["done"] = True
+            return PumpStep(state, True, True)
+        size = reference["byte_length"]
+        if size > max_bytes:
+            return PumpStep(state, False, False, required_bytes=size)
+        with files.resident(reference, connection=self.connection) as resident:
+            self.native.packed({"action": "admit", "scope": list(scope), "stream": list(prefix),
+                "ordinal": state["ordinal"], "sha256": reference["run_id"], "records": reference["record_count"],
+                "first_key": list(reference["first_key"]), "last_key": list(reference["last_key"])}, resident.body)
+        state["ordinal"] += 1
+        state["completed_records"] += reference["record_count"]
+        state["completed_bytes"] += size
+        return PumpStep(state, True, False, records=1, bytes=size, read_bytes=size)
 
     def feed_prepared_field(self, cursor: Mapping[str, Any] | None, *, source_id: int,
                             field: int, scope: bytes, max_bytes: int, max_rows: int,
@@ -425,18 +514,12 @@ class RunPump:
             return PumpStep(state, False, False)
         # records() returning nothing with bytes left means insufficient budget,
         # not EOF. Inspect only the fixed transport header, not semantic values.
-        with files._verified_file(reference["run_id"], reference["byte_length"]) as descriptor:
-            os.lseek(descriptor, offset, os.SEEK_SET)
-            header = os.read(descriptor, _LENGTHS.size)
-            _require(len(header) == _LENGTHS.size, "truncated next run header")
-            key_size, value_size = _LENGTHS.unpack(header)
-            required = _LENGTHS.size + key_size + value_size
-            _require(required <= reference["byte_length"] - offset, "next record exceeds run extent")
+        required = files.next_record_extent(reference, offset)
         return PumpStep(state, False, False, required_bytes=required)
 
     @staticmethod
-    def _scope(identity: str, level: int, pair: int) -> bytes:
-        return b"merge/" + hashlib.sha256(bytes.fromhex(identity) + level.to_bytes(8, "big") + pair.to_bytes(8, "big")).digest()
+    def _scope(identity: str, level: int, group: int) -> bytes:
+        return b"merge/" + hashlib.sha256(bytes.fromhex(identity) + level.to_bytes(8, "big") + group.to_bytes(8, "big")).digest()
 
     def _sequence_record_count(self, sequence: Mapping[str, Any], binding: bytes) -> int:
         if sequence["kind"] == "empty":
@@ -445,29 +528,41 @@ class RunPump:
         if sequence["kind"] == "single":
             reference, _ = self._reference(sequence["origin"], scope, stream, sequence["run_id"])
             return reference["record_count"]
-        _require(sequence["kind"] == "chain" and stream == _OUTPUT, "pair input is not a completed native merge")
+        _require(sequence["kind"] == "chain" and stream == _OUTPUT, "group input is not a completed native merge")
         self._source_closed({"kind": "native", "scope": scope.hex(), "stream": stream.hex()})
         summary = self.native.construct({"action": "inspect", "scope": list(scope), "binding": list(binding)})
-        _require(summary["kind"] == "merge" and summary["complete"] is True,
+        _require(summary["kind"] == "merge_many" and summary["complete"] is True,
                  "previous native merge is not complete")
-        return summary["rows"]
+        return summary["rows_written"]
 
-    def _initial_pair(self, state: dict[str, Any]) -> list[dict[str, str]]:
+    def _initial_group(self, state: dict[str, Any]) -> list[dict[str, str]]:
         source = state["source"]
         scope, stream = bytes.fromhex(source["scope"]), bytes.fromhex(source["stream"])
+        if source["kind"] == "prepared_grams":
+            rows = self.frozen.connection.execute(
+                "SELECT segment,gram_run_id FROM rebuild_prepare_output INDEXED BY rebuild_prepare_output_grams "
+                "WHERE source_id=? AND field=? AND segment>? "
+                "AND gram_run_id IS NOT NULL ORDER BY segment LIMIT ?",
+                (source["source_id"], source["field"], -1 if state["after"] is None else state["after"], state["fan_in"])).fetchall()
+            _require(len(rows) == min(state["fan_in"], max(0, state["input_groups"] - state["fan_in"] * state["group"])),
+                     "prepared gram catalog differs from frozen extent")
+            if rows:
+                state["after"] = rows[-1][0]
+            return [{"kind": "single", "origin": "prepared", "scope": source["scope"],
+                     "stream": source["stream"], "run_id": row[1]} for row in rows]
         if source["kind"] == "prepared":
             rows = self.frozen.connection.execute(
-                "SELECT run_id FROM rhx_rebuild_runs WHERE scope=? AND stream=? AND run_id>? ORDER BY run_id LIMIT 2",
-                (scope, stream, state["after"] or "")).fetchall()
-            _require(len(rows) == min(2, max(0, state["input_groups"] - 2 * state["pair"])),
+                "SELECT run_id FROM rhx_rebuild_runs WHERE scope=? AND stream=? AND run_id>? ORDER BY run_id LIMIT ?",
+                (scope, stream, state["after"] or "", state["fan_in"])).fetchall()
+            _require(len(rows) == min(state["fan_in"], max(0, state["input_groups"] - state["fan_in"] * state["group"])),
                      "prepared merge catalog differs from frozen extent")
             if rows:
                 state["after"] = rows[-1][0]
             return [{"kind": "single", "origin": "prepared", "scope": source["scope"],
                      "stream": source["stream"], "run_id": row[0]} for row in rows]
         rows = self.connection.execute(
-            "SELECT ordinal,run_id FROM rhx_rebuild_pump_segments WHERE scope=? AND stream=? AND ordinal>? ORDER BY ordinal LIMIT 2",
-            (scope, stream, -1 if state["after"] is None else state["after"])).fetchall()
+            "SELECT ordinal,run_id FROM rhx_rebuild_pump_segments WHERE scope=? AND stream=? AND ordinal>? ORDER BY ordinal LIMIT ?",
+            (scope, stream, -1 if state["after"] is None else state["after"], state["fan_in"])).fetchall()
         expected = 0 if state["after"] is None else state["after"] + 1
         _require(all(row[0] == expected + index for index, row in enumerate(rows)),
                  "merge source has an ordinal gap")
@@ -482,7 +577,7 @@ class RunPump:
                    binding: bytes, pump_id: bytes, duplicate_policy: str, max_bytes: int,
                    max_rows: int, max_millis: int, should_stop: Callable[[], bool],
                    max_output_bytes: int | None = None) -> PumpStep:
-        """One bounded action of a complete external pairwise reduction.
+        """One bounded action of a native grouped fan-in reduction.
 
         ``cursor['result']`` is an ordered chain only after complete=True. The
         main construction driver feeds that chain into an ordinary/native stage.
@@ -499,82 +594,112 @@ class RunPump:
                  "invalid merge output envelope")
         _require(type(max_millis) is int and 0 < max_millis <= 5000, "invalid native step duration")
         self._source_closed(source)
-        identity = hashlib.sha256(canonical_json_bytes(source) + binding + pump_id + duplicate_policy.encode()).hexdigest()
-        source_groups = (self.frozen.validate_open()["work"]["prepared_chunks"] if source["kind"] == "prepared"
-                         else self._next_ordinal(bytes.fromhex(source["scope"]), bytes.fromhex(source["stream"])))
-        initial = {"version": 1, "identity": identity, "source": dict(source), "level": 0,
-                   "pair": 0, "input_groups": source_groups, "source_groups": source_groups,
+        identity = hashlib.sha256(canonical_json_bytes([source, self.merge_fan_in, self.max_cursor_bytes])
+                                  + binding + pump_id + duplicate_policy.encode()).hexdigest()
+        if source["kind"] == "prepared_grams":
+            source_groups = self.frozen.connection.execute(
+                "SELECT gram_runs FROM rebuild_prepare_field WHERE source_id=? AND field=?",
+                (source["source_id"], source["field"])).fetchone()[0]
+        elif source["kind"] == "prepared":
+            source_groups = self.frozen.validate_open()["work"]["prepared_chunks"]
+        else:
+            source_groups = self._next_ordinal(bytes.fromhex(source["scope"]), bytes.fromhex(source["stream"]))
+        initial = {"version": 2, "identity": identity, "source": dict(source), "level": 0,
+                   "group": 0, "input_groups": source_groups, "source_groups": source_groups,
+                   "fan_in": self.merge_fan_in, "groups_total": (source_groups + self.merge_fan_in - 1) // self.merge_fan_in,
                    "after": None, "current": None, "done": False, "result": None,
-                   "pairs_completed": 0, "last_pair_records": 0, "result_records": None}
+                   "groups_completed": 0, "last_group_records": 0, "result_records": None}
         state = initial if cursor is None else _copy(cursor)
-        _require(set(state) == set(initial) and state["version"] == 1 and state["identity"] == identity
+        _require(set(state) == set(initial) and state["version"] == 2 and state["identity"] == identity
                  and state["source"] == dict(source) and state["source_groups"] == source_groups
-                 and type(state["done"]) is bool, "incompatible merge pump cursor")
-        for name in ("level", "pair", "pairs_completed", "input_groups", "last_pair_records"):
+                 and state["fan_in"] == self.merge_fan_in and type(state["done"]) is bool, "incompatible merge pump cursor")
+        for name in ("level", "group", "groups_completed", "input_groups", "last_group_records", "groups_total"):
             _require(type(state[name]) is int and 0 <= state[name] < (1 << 64), "invalid merge ordinal")
         if state["done"] or should_stop():
             return PumpStep(state, False, state["done"])
         current = state["current"]
         if current is None:
+            if state["level"] == 0 and source_groups == 0:
+                state.update(done=True, result={"kind": "empty"}, result_records=0)
+                return PumpStep(state, True, True)
+            if state["group"] == state["groups_total"]:
+                if state["groups_total"] == 1:
+                    state.update(done=True, result_records=state["last_group_records"],
+                        result={"kind": "chain", "scope": self._scope(identity, state["level"], 0).hex(), "stream": _OUTPUT.hex()})
+                else:
+                    groups = state["groups_total"]
+                    state.update(input_groups=groups, groups_total=(groups + state["fan_in"] - 1) // state["fan_in"],
+                                 level=state["level"] + 1, group=0, after=None)
+                return PumpStep(state, True, state["done"])
+            original_after = state["after"]
             if state["level"] == 0:
-                sequences = self._initial_pair(state)
+                sequences = self._initial_group(state)
             else:
                 count = state["input_groups"]
                 _require(type(count) is int and count > 1, "invalid merge pass group count")
                 sequences = [{"kind": "chain", "scope": self._scope(identity, state["level"] - 1, group).hex(),
                               "stream": _OUTPUT.hex()}
-                             for group in range(2 * state["pair"], min(2 * state["pair"] + 2, count))]
-            if not sequences and state["pair"]:
-                if state["pair"] == 1:
-                    state.update(done=True, result_records=state["last_pair_records"],
-                                 result={"kind": "chain", "scope": self._scope(identity, state["level"], 0).hex(),
-                                         "stream": _OUTPUT.hex()})
-                else:
-                    state.update(input_groups=state["pair"], level=state["level"] + 1, pair=0, after=None)
-                return PumpStep(state, True, state["done"])
-            sequences += [{"kind": "empty"}] * (2 - len(sequences))
-            scope = self._scope(identity, state["level"], state["pair"])
+                             for group in range(state["fan_in"] * state["group"], min(state["fan_in"] * (state["group"] + 1), count))]
+            _require(bool(sequences), "nonempty merge group disappeared")
+            if state["level"] == 0 and source_groups == 1:
+                sequence = sequences[0]
+                reference, files = self._reference(sequence["origin"], bytes.fromhex(sequence["scope"]),
+                                                   bytes.fromhex(sequence["stream"]), sequence["run_id"])
+                if reference["byte_length"] > max_bytes:
+                    state["after"] = original_after
+                    return PumpStep(state, False, False, required_bytes=reference["byte_length"])
+                with files.resident(reference, connection=self.connection) as resident:
+                    files.inspect_resident(reference, resident, self.native.packed)
+                state.update(done=True, result=sequence, result_records=reference["record_count"])
+                return PumpStep(state, True, True, records=1, bytes=reference["byte_length"], read_bytes=reference["byte_length"])
+            scope = self._scope(identity, state["level"], state["group"])
             total_records = sum(self._sequence_record_count(sequence, binding) for sequence in sequences)
             progress = self.native.construct({"action": "initialize", "scope": list(scope), "binding": list(binding),
-                "initialization": {"kind": "merge", "left_prefix": list(_LEFT), "right_prefix": list(_RIGHT),
-                                   "output_prefix": list(_OUTPUT), "duplicate_policy": duplicate_policy}})
-            state["current"] = {"scope": scope.hex(), "left": sequences[0], "right": sequences[1],
-                                "left_cursor": None, "right_cursor": None, "progress": _copy(progress),
+                "initialization": {"kind": "merge_many", "input_prefixes": [list(self._input_prefix(index)) for index in range(len(sequences))],
+                    "output_prefix": list(_OUTPUT), "duplicate_policy": duplicate_policy, "max_cursor_bytes": self.max_cursor_bytes}})
+            state["current"] = {"scope": scope.hex(), "inputs": sequences,
+                                "feed_cursors": [None] * len(sequences), "progress": _copy(progress),
                                 "total_records": total_records}
             return PumpStep(state, True, False)
         _require(type(current) is dict and set(current) == {
-                    "scope", "left", "right", "left_cursor", "right_cursor", "progress", "total_records"}
-                 and current["scope"] == self._scope(identity, state["level"], state["pair"]).hex()
+                    "scope", "inputs", "feed_cursors", "progress", "total_records"}
+                 and current["scope"] == self._scope(identity, state["level"], state["group"]).hex()
+                 and 0 < len(current["inputs"]) == len(current["feed_cursors"]) <= self.merge_fan_in
                  and type(current["total_records"]) is int and current["total_records"] >= 0,
-                 "incompatible current merge pair")
+                 "incompatible current merge group")
         scope = bytes.fromhex(current["scope"])
         drained = self.drain(scope, max_bytes=max_bytes, max_rows=max_rows)
         if drained["records"] or drained["required_bytes"]:
             return PumpStep(state, bool(drained["records"]), False, drained["required_bytes"],
                             drained["records"], drained["bytes"], written_bytes=drained["bytes"])
-        for side, prefix in (("left", _LEFT), ("right", _RIGHT)):
-            fed = self.feed(current[side], current[side + "_cursor"], scope=scope, prefix=prefix,
+        for index, sequence in enumerate(current["inputs"]):
+            fed = self.feed(sequence, current["feed_cursors"][index], scope=scope, prefix=self._input_prefix(index),
                             max_bytes=max_bytes, max_rows=max_rows, should_stop=should_stop)
-            current[side + "_cursor"] = fed.cursor
+            current["feed_cursors"][index] = fed.cursor
             if fed.progressed or fed.required_bytes or should_stop():
                 return PumpStep(state, fed.progressed, False, fed.required_bytes, fed.records, fed.bytes,
                                 read_bytes=fed.read_bytes, written_bytes=fed.written_bytes)
         report = self.native.construct({"action": "step", "scope": list(scope), "binding": list(binding),
-            "budget": {"max_units": min(max_rows, 100000), "max_millis": max_millis,
+            "budget": {"max_units": max_rows, "max_millis": max_millis,
                        "max_output_bytes": output_limit}})
         current["progress"] = _copy(report["state"])
-        completed_pair = False
+        completed_group = False
         if report["state"]["complete"]:
             closed = self.connection.execute(
                 "SELECT output_closed FROM rhx_bulk_streams WHERE scope=? AND stream=?", (scope, _OUTPUT)).fetchone()
             _require(closed is not None and closed[0] == 1, "native completed without output closure")
-            if self.connection.execute("SELECT 1 FROM rhx_bulk_output WHERE scope=? LIMIT 1", (scope,)).fetchone() is None:
-                state.update(pair=state["pair"] + 1, current=None,
-                             pairs_completed=state["pairs_completed"] + 1,
-                             last_pair_records=report["state"]["rows"])
-                completed_pair = True
-        return PumpStep(state, completed_pair or report["step"]["units"] > 0, False,
+            if (self.connection.execute("SELECT 1 FROM rhx_bulk_output WHERE scope=? LIMIT 1", (scope,)).fetchone() is None
+                    and self.connection.execute("SELECT 1 FROM rhx_bulk_packed_output WHERE scope=? LIMIT 1", (scope,)).fetchone() is None):
+                state.update(group=state["group"] + 1, current=None,
+                             groups_completed=state["groups_completed"] + 1,
+                             last_group_records=report["state"]["rows_written"])
+                completed_group = True
+        return PumpStep(state, completed_group or report["step"]["units"] > 0, False,
                         records=report["step"]["units"])
+
+    @staticmethod
+    def _input_prefix(index: int) -> bytes:
+        return b"I/" + index.to_bytes(8, "big") + b"/"
 
     def retire_step(self, scope: bytes, stream: bytes, *, max_rows: int) -> Mapping[str, int | bool]:
         """Retire only released construction metadata, never immutable files.
@@ -589,6 +714,9 @@ class RunPump:
         _require(self.connection.execute(
             "SELECT 1 FROM rhx_bulk_output WHERE scope=? AND stream=? LIMIT 1", (scope, stream)).fetchone() is None,
             "cannot retire undrained segment metadata")
+        _require(self.connection.execute(
+            "SELECT 1 FROM rhx_bulk_packed_output WHERE scope=? AND stream=? LIMIT 1", (scope, stream)).fetchone() is None,
+            "cannot retire undrained packed metadata")
         rows = self.connection.execute(
             "SELECT ordinal FROM rhx_rebuild_pump_segments WHERE scope=? AND stream=? ORDER BY ordinal LIMIT ?",
             (scope, stream, _positive(max_rows))).fetchall()

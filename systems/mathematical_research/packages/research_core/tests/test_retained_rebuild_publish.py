@@ -23,6 +23,35 @@ class RetainedPublicationTests(unittest.TestCase):
         binding.start()
         self.addCleanup(binding.stop)
 
+    def test_sorted_v2_packed_auxiliaries_retire_without_removing_retained_runs(self):
+        with tempfile.TemporaryDirectory(prefix="rh-packed-publication-") as temporary:
+            root = Path(temporary).resolve()
+            retained = root / "retained.run"
+            retained.write_bytes(b"retained recovery evidence")
+            connection = sqlite3.connect(root / "target.sqlite", isolation_level=None)
+            self.addCleanup(connection.close)
+            request = request_fixture()
+            connection.execute("BEGIN")
+            RetainedJob.initialize(connection, request)
+            packed = ("rhx_bulk_packed_input", "rhx_bulk_packed_state", "rhx_bulk_packed_output", "rhx_bulk_packed_modes")
+            for table in packed:
+                self.assertIn(table, CONSTRUCTION_TABLES)
+                connection.execute(f"CREATE TABLE {table}(id INTEGER PRIMARY KEY, body BLOB)")
+                connection.execute(f"INSERT INTO {table} VALUES(1,?)", (b"owned bounded auxiliary",))
+            connection.execute("COMMIT")
+            job = RetainedJob(connection, request, job_root=root, attempt_id="e" * 32, action="build", stop=StopControl())
+            descriptor = {"contract_version": 1, "prototype": "rhx-index-v1", "projection_profile_digest": self.native_profile,
+                          "generation": 1, "root_digest": "c" * 64}
+            publication = PublicationStage(job, SimpleNamespace(require_disk_headroom=lambda request: None), None, descriptor)
+            for _ in CONSTRUCTION_TABLES:
+                self.assertFalse(publication.step())
+            self.assertEqual(job.state["components"]["closure"]["table"], len(CONSTRUCTION_TABLES))
+            self.assertEqual(job.state["components"]["closure"]["retired_rows"], len(packed))
+            for table in packed:
+                self.assertIsNone(connection.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone())
+            self.assertEqual(retained.read_bytes(), b"retained recovery evidence")
+            self.assertFalse(job.state["built"])
+
     def test_only_exact_auxiliary_rows_retire_with_durable_cursor_and_science_unchanged(self):
         with tempfile.TemporaryDirectory(prefix="rh-publication-") as temporary:
             root = Path(temporary).resolve()

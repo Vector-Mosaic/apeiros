@@ -14,7 +14,9 @@ from research_core.json_support import canonical_json_bytes
 from research_core.native_store import bridge_for
 from research_core.owner_content_projection import projection_profile_digest
 from research_core.retained_rebuild_contract import RebuildContractError
-from research_core.retained_rebuild_runtime import JobLayout, bind_manifest, native_configuration, open_target, read_request
+from research_core.retained_rebuild_runtime import (
+    ALGORITHM_ID, JobLayout, assembly_configuration, bind_manifest, native_configuration, open_target, read_request, resource_plan,
+)
 from test_retained_rebuild_job import request_fixture
 
 
@@ -55,6 +57,30 @@ class RetainedRuntimeTests(unittest.TestCase):
         tiny["resources"]["memory_bytes"] = 1
         with self.assertRaises(RebuildContractError):
             native_configuration(tiny)
+
+    def test_sorted_v2_phase_budgets_reserve_shared_memory_and_legal_merge_heads(self):
+        self.assertEqual(ALGORITHM_ID, "rhx-retained-bulk-sorted-v2")
+        for memory in (512 * 1024 * 1024, 6 * 1024 ** 3):
+            request = request_fixture()
+            request["resources"].update(workers=4, memory_bytes=memory)
+            plan, pool = resource_plan(request), native_configuration(request)
+            configuration = assembly_configuration(request)
+            self.assertLessEqual(plan["native_bytes"] + 3 * plan["sqlite_cache_bytes"]
+                                 + plan["run_cache_bytes"] + plan["transport_bytes"], memory)
+            self.assertEqual(configuration["memory_bytes"], pool["memory_bytes"])
+            self.assertGreaterEqual(plan["merge_fan_in"], 2)
+            # Native independently validates the exact namespace/key bound.
+            exact = (1028 + 4 * 2_000_256 + 4 * 1024
+                     + plan["merge_fan_in"] * (1030 + 8 * 2_000_256 + 4 * 1024))
+            self.assertLessEqual(exact, plan["max_cursor_bytes"])
+            self.assertLessEqual(4 * plan["max_batch_bytes"] + plan["max_cursor_bytes"],
+                                 plan["native_bytes"] - plan["native_cache_bytes"])
+            self.assertLessEqual(plan["packed_target_bytes"] + 2_000_256 + 8_388_608 + 16, plan["max_batch_bytes"])
+            self.assertLessEqual(pool["max_frame_payload"] + 128 + 36, plan["max_batch_bytes"])
+        request["resources"]["memory_bytes"] = 16 * 1024 * 1024
+        self.assertGreater(native_configuration(request)["max_chunk_bytes"], 0)
+        with self.assertRaisesRegex(RebuildContractError, "two legal merge heads"):
+            assembly_configuration(request)
 
     def test_manifest_binding_rejects_changed_scalar_or_active_writer(self):
         request = request_fixture()

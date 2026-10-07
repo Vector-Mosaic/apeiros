@@ -58,11 +58,11 @@ class RetainedConstructionContractTests(unittest.TestCase):
             for level in (0, 1, 31, 255):
                 self.assertEqual(feedback_stream(prefix + b"/ordinary/in/" + bytes([level])),
                                  prefix + b"/ordinary/out/" + bytes([level]))
-        for stream in (b"grams/", b"P", b"T", b"Q", b"E\0", b"E\x20"):
+        for stream in (b"P", b"T", b"Q", b"E\0", b"E\x20"):
             self.assertEqual(feedback_stream(stream), stream)
         # A terminal output is drained but cannot masquerade as a requested
         # input for an unneeded next level.
-        for stream in (b"out/ordinary/out/\0", b"leaves/", b"input/", b"facts/", b"references/"):
+        for stream in (b"grams/", b"out/ordinary/out/\0", b"leaves/", b"input/", b"facts/", b"references/"):
             self.assertIsNone(feedback_stream(stream))
         with self.assertRaises(RebuildContractError):
             feedback_stream(b"foreign/ordinary/in/\0")
@@ -98,7 +98,60 @@ class RetainedConstructionContractTests(unittest.TestCase):
         # Constructor admission fails before any fake native runtime, Store,
         # target cursor or published profile could be installed.
         with self.assertRaisesRegex(RebuildContractError, "issued frozen extraction"):
-            ConstructionStage(None, None, {"complete": True}, None, casefold_digest="1" * 64)
+            ConstructionStage(None, None, {"complete": True}, None, casefold_digest="1" * 64,
+                              merge_fan_in=2, max_cursor_bytes=1 << 20)
+
+    def test_sorted_v2_rejects_occurrence_era_assembly_checkpoint(self):
+        stage = object.__new__(ConstructionStage)
+        stage.closure_sha256 = "f" * 64
+        saved = stage._initial()
+        self.assertEqual(saved["version"], 2)
+        saved["version"] = 1
+        with self.assertRaisesRegex(RebuildContractError, "checkpoint binding or shape"):
+            stage._validate_state(saved)
+
+    def test_field_grams_route_uses_frozen_source_without_occurrence_feedback(self):
+        # Test the routing decision only. A real FrozenExtraction/RunPump owns
+        # admission of the source mapping and native owns all record meaning.
+        stage = object.__new__(ConstructionStage)
+        stage.binding = bytes.fromhex("1" * 64)
+        source = {"kind": "fixture-indexed-prepared-grams", "source_id": 17, "field": 2}
+        lane = {"source": source, "stream": b"grams/".hex(), "merge": None, "feed": None}
+        active = {"scope": b"fixture-field".hex(), "field": [17, 2], "inputs": {b"grams/".hex(): lane}}
+        state = {"phase": "fields", "active": active, "read_bytes": 0, "written_bytes": 0, "work_units": 0}
+        calls = []
+        def merge(cursor, **kwargs):
+            calls.append((cursor, kwargs))
+            return SimpleNamespace(cursor={"done": False}, required_bytes=0, read_bytes=0, written_bytes=0, records=0)
+        stage.pump = SimpleNamespace(merge_step=merge)
+        bounds = {"max_bytes": 4096, "byte_limit": 8192, "max_rows": 500_000,
+                  "max_millis": 800, "should_stop": lambda: False}
+        stage._input(state, b"grams/", bounds)
+        self.assertIs(calls[0][1]["source"], source)
+        self.assertEqual(calls[0][1]["duplicate_policy"], "RequireIdentical")
+        self.assertEqual(calls[0][1]["max_rows"], 500_000)
+        self.assertEqual(active["readback_input"], b"grams/".hex())
+        self.assertIsNone(feedback_stream(b"grams/"))
+
+    def test_native_packed_output_is_drained_before_normalization_or_producer_resume(self):
+        stage = object.__new__(ConstructionStage)
+        connection = sqlite3.connect(":memory:")
+        self.addCleanup(connection.close)
+        connection.execute("CREATE TABLE rhx_bulk_packed_output(scope BLOB NOT NULL)")
+        scope = b"fixture-packed"
+        connection.execute("INSERT INTO rhx_bulk_packed_output VALUES(?)", (scope,))
+        stage.connection = connection
+        drains = []
+        def drain(actual_scope, **kwargs):
+            drains.append((actual_scope, kwargs))
+            return {"required_bytes": 0, "records": 120_000, "bytes": 4096}
+        stage.pump = SimpleNamespace(drain=drain)
+        state = {"active": {"scope": scope.hex()}, "work_units": 0, "written_bytes": 0}
+        bounds = {"max_bytes": 8192, "byte_limit": 8192, "max_rows": 500_000}
+        with patch.object(stage, "_normalize", side_effect=AssertionError("strict output must not be normalized")):
+            self.assertFalse(stage._drive(state, bounds))
+        self.assertEqual(drains, [(scope, {"max_bytes": 8192, "max_rows": 500_000})])
+        self.assertEqual((state["work_units"], state["written_bytes"]), (120_000, 4096))
 
     def _context_readback(self, active, *, phase="fields", normalization=None, collection=None,
                           ordinary_index=0, fields_done=7):
@@ -123,9 +176,9 @@ class RetainedConstructionContractTests(unittest.TestCase):
     def test_merge_and_feed_report_their_actual_work_not_finished_producer(self):
         key = b"grams/".hex()
         active = {"readback_input": key, "progress": {"rows": 999}, "inputs": {key: {
-            "merge": {"done": False, "level": 2, "pair": 1, "input_groups": 5,
+            "merge": {"done": False, "level": 2, "group": 1, "input_groups": 17, "groups_total": 3,
                 "current": {"total_records": 100,
-                "progress": {"left_consumed": 23, "right_consumed": 19}}}, "feed": None}}}
+                "progress": {"input_consumed": [23, 11, 8, 0]}}}, "feed": None}}}
         stage, work = self._readback(active)
         self.assertEqual((stage, work["completed_units"], work["total_units"], work["pending_units"]),
                          ("run_merge", 42, 100, 58))
@@ -207,13 +260,13 @@ class RetainedConstructionContractTests(unittest.TestCase):
             self.assertNotIn("193", str(context))
         key = b"input/".hex()
         active = {"readback_input": key, "inputs": {key: {"merge": {
-            "done": False, "level": 3, "pair": 2, "input_groups": 7,
-            "current": {"total_records": 40, "progress": {"left_consumed": 9, "right_consumed": 5}}}}}}
+            "done": False, "level": 3, "group": 2, "input_groups": 25, "groups_total": 4,
+            "current": {"total_records": 40, "progress": {"input_consumed": [9, 3, 2]}}}}}}
         for index, role in enumerate(ORDINARY_ROLES):
             stage, work, context = self._context_readback(active, phase="ordinary_pages", ordinary_index=index)
             self.assertEqual((stage, work["completed_units"], work["total_units"]), ("run_merge", 14, 40))
             self.assertEqual((context["phase"], context["ordinary_role"]), ("ordinary_pages", role))
-            self.assertEqual((context["merge_pass"], context["completed_pairs"], context["pairs_total"]), (3, 2, 4))
+            self.assertEqual((context["merge_pass"], context["completed_groups"], context["groups_total"]), (3, 2, 4))
         _, _, normalized = self._context_readback(active, phase="ordinary_pages",
             normalization={"progress": {"rows_removed": 2, "rows_total": 5}})
         self.assertEqual(normalized["ordinary_role"], "current")
@@ -255,7 +308,7 @@ class RetainedConstructionContractTests(unittest.TestCase):
         invalid = (
             {"phase": "not_an_assembly_phase"}, {"source_id": 1}, {"current_field": "private"},
             {"fields_completed": 38}, {"ordinary_role": "current"},
-            {"merge_pass": 0}, {"merge_pass": 0, "completed_pairs": 3, "pairs_total": 2},
+            {"merge_pass": 0}, {"merge_pass": 0, "completed_groups": 3, "groups_total": 2},
             {"temporal_height": 1}, {"history_cut": 17}, {"history_horizon": (1 << 63) - 1},
             {"phase": "temporal_pages", "history_cut": 19, "history_horizon": 18},
         )
@@ -331,7 +384,10 @@ class RetainedConstructionBatchTests(unittest.TestCase):
         self.stage = object.__new__(ConstructionStage)
         self.stage.job, self.stage.connection = self.job, self.connection
         self.stage.closure_sha256 = "f" * 64
-        self.stage.files = SimpleNamespace(max_segment_bytes=1024)
+        self.invalidations = []
+        self.stage.files = SimpleNamespace(max_segment_bytes=1024,
+            invalidate_residency=lambda: self.invalidations.append("files"))
+        self.stage.native = SimpleNamespace(control=lambda request: self.invalidations.append(request))
         self.stage.field_count, self.stage.source_count = 4, 1
         self.stage.horizon, self.stage.target_cut = 17, 18
         self.stage.frozen = SimpleNamespace(validate_open=lambda: None)
@@ -341,6 +397,14 @@ class RetainedConstructionBatchTests(unittest.TestCase):
         self.job.run_unit(lambda _connection, _budget: {**self.job.state,
             "components": {"assembly": state}, "phase": "ordinary_build", "unit": "closure_rows"})
         self.sequence = self.job.state["sequence"]
+        # Select a small count ceiling for most boundary guards independently
+        # of the production job's high safety ceiling; retain its real BEGIN,
+        # checkpoint, COMMIT and post-commit observer.
+        self.unit_max_units = 256
+        run_unit = self.job.run_unit
+        self.job.run_unit = lambda operation, **options: run_unit(
+            lambda connection, budget: operation(connection, {**budget, "max_units": self.unit_max_units}),
+            **options)
 
     def _append(self, state, *, rows=1, size=1):
         ordinal = self.connection.execute("SELECT count(*) FROM ordered_output").fetchone()[0] + 1
@@ -397,6 +461,20 @@ class RetainedConstructionBatchTests(unittest.TestCase):
         progress = loads_strict_json_object((self.root / "progress.json").read_bytes())
         self.assertEqual((progress["status"], progress["checkpoint"]["completed_units"]), ("stopping", 1))
 
+    def test_large_selected_count_is_not_replaced_by_a_tiny_row_quantum(self):
+        self.unit_max_units = 1_000_001
+        budgets = []
+        def advance(state, bounds):
+            budgets.append(dict(bounds))
+            self.assertEqual(self.stage._budget(bounds)["max_units"], bounds["max_rows"])
+            self._append(state, rows=100_001, size=512)
+        with patch.object(self.stage, "_advance", side_effect=advance):
+            self.stage.step()
+        self.assertEqual([item["max_rows"] for item in budgets], [1_000_001, 900_000])
+        self.assertEqual([item["max_bytes"] for item in budgets], [1024, 512])
+        self.assertEqual(self.job.state["completed_units"], 200_002)
+        self.assertEqual(self.job.state["sequence"], self.sequence + 1)
+
     def test_byte_remainder_yields_legal_record_and_preserves_native_envelope(self):
         def advance(state, bounds):
             size = 900 if state["work_units"] == 0 else 200
@@ -425,6 +503,7 @@ class RetainedConstructionBatchTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as caught:
                 self.stage.step()
         self.assertIs(caught.exception, original)
+        self.assertEqual(self.invalidations, ["files", {"action": "discard_assembly"}])
         self.assertEqual(self.job.state["sequence"], self.sequence)
         self.connection.close()
         self.connection = sqlite3.connect(self.database, isolation_level=None)
@@ -441,7 +520,22 @@ class RetainedConstructionBatchTests(unittest.TestCase):
         self.assertEqual(self.connection.execute("SELECT ordinal FROM ordered_output ORDER BY ordinal").fetchall(), [(1,), (2,)])
         self.assertEqual(self.job.state["sequence"], self.sequence + 1)
 
+    def test_residency_cleanup_failure_cannot_replace_primary_transaction_failure(self):
+        original = RuntimeError("fixture original failure")
+        def invalidate():
+            self.invalidations.append("files")
+            raise RuntimeError("fixture residency cleanup failure")
+        self.stage.files.invalidate_residency = invalidate
+        with patch.object(self.stage, "_advance", side_effect=original):
+            with self.assertRaises(RuntimeError) as caught:
+                self.stage.step()
+        self.assertIs(caught.exception, original)
+        self.assertEqual(self.invalidations, ["files", {"action": "discard_assembly"}])
+        self.assertFalse(self.job.diagnostics_complete)
+        self.assertEqual(self.job.state["sequence"], self.sequence)
+
     def test_zero_row_transitions_and_outer_phase_boundary_remain_bounded(self):
+        self.unit_max_units = 1_000_001
         with patch.object(self.stage, "_advance") as advance, \
                 patch("research_core.retained_rebuild_job.time.monotonic", return_value=0.0):
             self.stage.step()

@@ -65,7 +65,7 @@ WORK_UNITS = ("bytes", "journal_rows", "source_rows", "field_bytes", "prepared_c
               "rechecked_cas_objects", "consumed_cas_inventory_records", "consumed_fence_digests")
 STAGES = PHASES + (
     "source_journal", "source_authentication", "capture_replay", "source_projection", "field_preparation",
-    "preparation_receipts", "preparation_catalog", "preparation_outputs", "preparation_fields",
+    "preparation_receipts", "preparation_catalog", "preparation_gram_catalog", "preparation_outputs", "preparation_fields",
     "field_build", "json_build", "source_index", "selectors", "selection_lifetimes", "lifetimes",
     "facts", "endpoint", "temporal_union", "retained_union", "retained_events", "candidate_discovery",
     "dictionary_owner", "dictionary_target", "dictionary_term", "ordinary_pages", "candidate_resolution",
@@ -102,7 +102,7 @@ FAILURE_OPERATIONS = (
     "unknown", "request_validate", "retained_checkpoint", "retained_input", "run_publish", "run_read",
     "frame_decode", "configure", "bulk_control", "bulk_prepare", "bulk_construct", "rebuild_reduce",
     "sha256_step", "read", "apply_delta", "finalize", "abort", "audit_graph", "temporal_guard",
-    "import", "statistics", "save_content", "rebuild_manifest",
+    "import", "statistics", "save_content", "rebuild_manifest", "bulk_inspect_sorted", "bulk_packed",
 )
 _NATIVE_CAUSE = re.compile(r"\Anative operation=([a-z_]+) reason=([a-z_]+)(?:;|\Z)")
 
@@ -370,17 +370,44 @@ def _failure(value: Any) -> None:
 
 def unavailable_measurements() -> dict[str, Any]:
     return {"schema": MEASUREMENT_SCHEMA, "complete": False, "elapsed_ns": None,
-        "process_cpu_ns": None, "process_peak_rss_bytes": None, "transactions": {}, "stages": {},
+        "process_cpu_ns": None, "process_peak_rss_bytes": None, "transactions": {}, "stages": {}, "bulk": None,
         "storage": {"samples": 0, "known_files_bytes": None, "known_files_peak_bytes": None,
             "filesystem_free_bytes": None, "filesystem_min_free_bytes": None}}
+
+
+BULK_RUN_COUNTERS = (
+    "run_bytes_produced", "run_files_produced", "run_bytes_published_new", "run_files_published_new", "run_files_reused",
+    "run_auth_bytes", "run_read_bytes", "run_cache_hit_bytes", "run_cache_misses", "run_strict_inspection_bytes",
+    "run_resident_bytes", "run_resident_entries",
+)
+BULK_NATIVE_COUNTERS = (
+    "memory_bytes", "cache_limit_bytes", "resident_bytes", "callback_limit_bytes", "packed_target_bytes", "max_batch_bytes",
+    "authenticated_bytes", "decoded_bytes", "admitted_records", "emitted_records",
+)
+
+
+def validate_bulk_measurements(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    row = _object(value, ("runs", "native"), "bulk measurements")
+    for name, keys in (("runs", BULK_RUN_COUNTERS), ("native", BULK_NATIVE_COUNTERS)):
+        if row[name] is None:
+            if name == "runs":
+                raise RebuildContractError("bulk run measurement is absent")
+            continue
+        counters = _object(row[name], keys, "bulk " + name)
+        for key in keys:
+            _natural(counters[key], key)
+    return dict(row)
 
 
 def validate_measurements(value: Any) -> dict[str, Any]:
     """Content-free attempt diagnostics; never evidence of a durable cursor."""
     row = _object(value, ("schema", "complete", "elapsed_ns", "process_cpu_ns", "process_peak_rss_bytes",
-        "transactions", "stages", "storage"), "measurements")
+        "transactions", "stages", "storage", "bulk"), "measurements")
     if row["schema"] != MEASUREMENT_SCHEMA or type(row["complete"]) is not bool:
         raise RebuildContractError("invalid measurement identity")
+    validate_bulk_measurements(row["bulk"])
     for field in ("elapsed_ns", "process_cpu_ns", "process_peak_rss_bytes"):
         if row[field] is not None:
             _natural(row[field], field)
@@ -462,7 +489,7 @@ def validate_construction(value: Any) -> dict[str, Any] | None:
         return None
     row = _object(value, (
         "phase", "ordinary_role", "fields_completed", "fields_total", "current_field",
-        "merge_pass", "completed_pairs", "pairs_total", "temporal_height",
+        "merge_pass", "completed_groups", "groups_total", "temporal_height",
         "history_cut", "history_horizon",
     ), "construction")
     if row["phase"] not in CONSTRUCTION_PHASES:
@@ -477,11 +504,11 @@ def validate_construction(value: Any) -> dict[str, Any] | None:
         _natural(row[name], name)
     if row["fields_completed"] > row["fields_total"]:
         raise RebuildContractError("completed fields exceed owned total")
-    merge = (row["merge_pass"], row["completed_pairs"], row["pairs_total"])
+    merge = (row["merge_pass"], row["completed_groups"], row["groups_total"])
     if any(item is not None for item in merge):
-        for name in ("merge_pass", "completed_pairs", "pairs_total"):
-            _natural(row[name], name, positive=name == "pairs_total")
-        if row["completed_pairs"] > row["pairs_total"]:
+        for name in ("merge_pass", "completed_groups", "groups_total"):
+            _natural(row[name], name, positive=name == "groups_total")
+        if row["completed_groups"] > row["groups_total"]:
             raise RebuildContractError("completed merge pairs exceed pass total")
     for name in ("temporal_height", "history_cut", "history_horizon"):
         if row[name] is not None:

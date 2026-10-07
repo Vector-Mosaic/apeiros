@@ -35,7 +35,7 @@ from .workspace_schema import _WorkspaceConnection, _connect_workspace
 from . import workspace_recovery as recovery
 
 
-ALGORITHM_ID = "native-bulk-v1"
+ALGORITHM_ID = "rhx-retained-bulk-sorted-v2"
 
 
 def _bind_semantic_projection(request: Mapping[str, Any]) -> None:
@@ -133,28 +133,73 @@ class JobLayout:
             raise RebuildContractError("selected retained-job disk reserve is exhausted")
 
 
+def resource_plan(request: Mapping[str, Any]) -> dict[str, int]:
+    """Phase-exclusive commitments inside the one admitted request envelope.
+
+    This is an execution allocation, not a measured RSS bound. Three SQLite
+    caches share one eighth; native workers OR assembly get one half; immutable
+    Python residency gets one eighth only during assembly; the remaining quarter
+    covers transport copies, Python/metadata and callback work. Preparation can
+    use the disabled run-cache share for its received frames/metadata. Native checks its
+    own concurrent allocations. No worker/connection receives the whole request.
+    """
+    total = request["resources"]["memory_bytes"]
+    if total < 256 * 1024:
+        raise RebuildContractError("selected aggregate budget cannot admit a packed execution unit",
+                                   reason="resource_budget", operation="configure")
+    native = total // 2
+    batch = min(64 * 1024 * 1024, max(16 * 1024 * 1024, total // 32))
+    cache = native // 4
+    cursor = max(0, min((native - cache) // 2, native - cache - 4 * batch))
+    # Conservative allowance for the native 2,000,256-byte legal key and the
+    # actual bounded namespace grammar. Native independently checks its exact
+    # serialized cursor cost; this is not a smaller accepted scientific key.
+    head = 2 * 1024 * 1024
+    fan_in = max(0, min(16, (cursor - (1028 + 4 * head + 4096)) // (1030 + 8 * head + 4096)))
+    return {"native_bytes": native, "sqlite_cache_bytes": total // 24,
+            "run_cache_bytes": total // 8, "transport_bytes": total // 4,
+            "native_cache_bytes": cache, "max_cursor_bytes": cursor,
+            "max_batch_bytes": batch, "packed_target_bytes": min(4 * 1024 * 1024, batch),
+            "merge_fan_in": fan_in}
+
+
 def native_configuration(request: Mapping[str, Any]) -> dict[str, Any]:
     """Partition one aggregate request; do not assign its whole RAM to each pool."""
     resources = request["resources"]
     aggregate = resources["memory_bytes"]
-    memory = aggregate * 3 // 5
-    response = min(64 * 1024 * 1024, aggregate // 8)
+    plan = resource_plan(request)
+    memory = plan["native_bytes"]
+    response = min(64 * 1024 * 1024, aggregate // 16)
     # Worst lexical expansion receives a conservative bounded envelope. Native
     # admission checks the actual frame and raises before accepting an oversized
     # execution unit. A field continues across any number of these chunks.
-    chunk = min(65536, (response - 1024) // 256)
+    payload = min(response - 1024, plan["max_batch_bytes"] - 1024)
+    # Sorted-v2 reserves encoded keys/run framing and fold expansion, not the
+    # old occurrence-frame multiplier. 512 exceeds this selected Folder's
+    # native worst encoded factor (124 * 3); native also checks its actual
+    # bound and charges sort/output memory before accepting a unit.
+    chunk = min(65536, (payload - 4096) // 512)
     if chunk < 4:
         raise RebuildContractError("selected memory budget cannot hold one lexical execution unit")
-    payload = min(response - 1024, chunk * 256 + 1024)
-    inflight = min(resources["workers"] * 2, max(1, memory // (chunk * 256 + 4096)),
-                   max(1, (aggregate // 4) // (payload + 128)))
+    inflight = min(resources["workers"] * 2, max(1, memory // (chunk * 1664 + 8192)),
+                   max(1, (aggregate // 8) // (payload + 128)))
     return {
         "build_digest": request_digest(request), "workers": resources["workers"],
         "max_inflight": inflight, "memory_bytes": memory, "max_chunk_bytes": chunk,
         "max_frame_payload": payload, "max_batch_input": min(response, inflight * (chunk + 256)),
         "max_batch_frames": inflight, "max_response_bytes": response,
-        "max_call_ms": min(1000, resources["unit_target_ms"]),
+        "max_call_ms": min(250, resources["unit_target_ms"]),
     }
+
+
+def assembly_configuration(request: Mapping[str, Any]) -> dict[str, Any]:
+    plan = resource_plan(request)
+    if plan["merge_fan_in"] < 2:
+        raise RebuildContractError("selected aggregate budget cannot reserve two legal merge heads",
+                                   reason="resource_budget", operation="configure")
+    return {"action": "configure_assembly", "memory_bytes": plan["native_bytes"],
+            "cache_bytes": plan["native_cache_bytes"], "packed_target_bytes": plan["packed_target_bytes"],
+            "max_batch_bytes": plan["max_batch_bytes"]}
 
 
 def bind_manifest(request: Mapping[str, Any], manifest: Any) -> None:
@@ -247,7 +292,7 @@ def open_target(layout: JobLayout, request: Mapping[str, Any], *, create: bool, 
             raise RebuildContractError("loaded native implementation differs from request")
         # Two active SQLite owners plus native workers do not each receive the
         # full aggregate RAM allowance. No corpus-sized TEMP table is introduced.
-        connection.execute(f"PRAGMA cache_size=-{max(1, request['resources']['memory_bytes'] // 16 // 1024)}")
+        connection.execute(f"PRAGMA cache_size=-{max(1, resource_plan(request)['sqlite_cache_bytes'] // 1024)}")
         if read_only:
             connection.execute("PRAGMA query_only=ON")
         known = connection.execute("SELECT 1 FROM sqlite_master WHERE name='rhx_rebuild_job'").fetchone()

@@ -2,7 +2,7 @@
 //!
 //! A field is a stream, not a `FieldFacts` allocation. The caller commits each
 //! result and its successor cursor together, retains folded text blocks, and
-//! externally sorts/deduplicates membership rows. It must not collect all chunks
+//! publishes its native-sorted/deduplicated membership run. It must not collect all chunks
 //! of a field (or all positions of a hot gram) back into an unbounded structure.
 //! Distinct fields can run concurrently; the next chunk of one field depends on
 //! its preceding committed cursor. Physical ordinals do not replace scientific
@@ -86,6 +86,116 @@ pub struct PreparedChunk {
     pub next: FoldCursor,
     pub folded_utf8: String,
     pub grams: Vec<Gram>,
+}
+
+/// Durable text half of a sorted-v2 preparation result. The descriptor binds the
+/// exact native-ordered gram bytes; it is not a claim that a hash proves their
+/// correspondence to text. That correspondence is established by preparation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedText {
+    pub unit: u64,
+    pub source: u64,
+    pub field: u32,
+    pub segment: u64,
+    pub request_digest: [u8; 32],
+    pub next: FoldCursor,
+    pub generated_occurrences: u64,
+    pub sorted_records: u64,
+    pub gram_bytes: u64,
+    pub gram_digest: [u8; 32],
+    pub first_key: Vec<u8>,
+    pub last_key: Vec<u8>,
+    pub folded_utf8: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedSorted {
+    pub text: PreparedText,
+    pub gram_run: Vec<u8>,
+}
+
+/// Sort native keys in the worker that derived the occurrences. Only a bounded
+/// chunk is resident; arbitrary fields continue through committed FoldCursors.
+/// Fixed-width keys avoid a heap allocation per occurrence and make sort scratch
+/// a known part of the pool reservation. UTF8/NUL encoding is owned by gram_key.
+pub fn sort_prepared(chunk: PreparedChunk, cancel: &AtomicBool) -> Result<PreparedSorted, String> {
+    #[derive(Clone, Eq, PartialEq)]
+    struct Key {
+        bytes: [u8; 24],
+        length: u8,
+    }
+    impl Ord for Key {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.bytes[..self.length as usize].cmp(&other.bytes[..other.length as usize])
+        }
+    }
+    impl PartialOrd for Key {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    stopped(cancel)?;
+    let generated_occurrences = chunk.grams.len() as u64;
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(chunk.grams.len())
+        .map_err(|_| "cannot reserve bounded sort keys")?;
+    for gram in &chunk.grams {
+        stopped(cancel)?;
+        let key = crate::native_blocks::gram_key(
+            &gram.text(),
+            if gram.width < 3 { 0 } else { gram.start },
+        )?;
+        if key.len() > 24 {
+            return Err("native gram key exceeds scalar envelope".into());
+        }
+        let mut bytes = [0; 24];
+        bytes[..key.len()].copy_from_slice(&key);
+        keys.push(Key {
+            bytes,
+            length: key.len() as u8,
+        });
+    }
+    // This sort is bounded by admitted max_chunk_bytes and its conservative
+    // expansion reservation. Qualification owns its worst-unit stop latency.
+    keys.sort_unstable();
+    stopped(cancel)?;
+    keys.dedup();
+    let bytes = keys
+        .iter()
+        .try_fold(0usize, |n, key| n.checked_add(16 + key.length as usize))
+        .ok_or("sorted run extent overflow")?;
+    let mut gram_run = Vec::new();
+    gram_run
+        .try_reserve_exact(bytes)
+        .map_err(|_| "cannot reserve bounded sorted run")?;
+    for key in &keys {
+        stopped(cancel)?;
+        gram_run.extend_from_slice(&(key.length as u64).to_le_bytes());
+        gram_run.extend_from_slice(&0u64.to_le_bytes());
+        gram_run.extend_from_slice(&key.bytes[..key.length as usize]);
+    }
+    let text = PreparedText {
+        unit: chunk.unit,
+        source: chunk.source,
+        field: chunk.field,
+        segment: chunk.segment,
+        request_digest: chunk.request_digest,
+        next: chunk.next,
+        generated_occurrences,
+        sorted_records: keys.len() as u64,
+        gram_bytes: gram_run.len() as u64,
+        gram_digest: Sha256::digest(&gram_run).into(),
+        first_key: keys
+            .first()
+            .map(|k| k.bytes[..k.length as usize].to_vec())
+            .unwrap_or_default(),
+        last_key: keys
+            .last()
+            .map(|k| k.bytes[..k.length as usize].to_vec())
+            .unwrap_or_default(),
+        folded_utf8: chunk.folded_utf8,
+    };
+    Ok(PreparedSorted { text, gram_run })
 }
 
 fn stopped(cancel: &AtomicBool) -> Result<(), String> {
@@ -326,7 +436,7 @@ struct QueuedJob {
 /// try_submit reports Busy: submission NEVER waits for result-held credits.
 pub struct Completion {
     pub unit: u64,
-    pub result: Result<PreparedChunk, String>,
+    pub result: Result<PreparedSorted, String>,
     _credit: Credit,
 }
 
@@ -400,6 +510,7 @@ impl PreparePool {
                         };
                         let result = catch_unwind(AssertUnwindSafe(|| {
                             prepare_bounded(&folder, &queued.job, &shared_worker.cancel, expand)
+                                .and_then(|chunk| sort_prepared(chunk, &shared_worker.cancel))
                         }))
                         .unwrap_or_else(|_| {
                             Err("bulk preparation worker panic; unit not committed".into())
@@ -456,7 +567,10 @@ impl PreparePool {
         // Vec<Gram> + folded UTF8 + simultaneously encoded frame. Capacity
         // of caller-owned Vec is charged, not only its logical length.
         let bytes = scalars
-            .checked_mul(3 * size_of::<Gram>() + 4 + 3 * 21 + 4)
+            // Occurrences + fixed sort keys + encoded run + nested/outer wire
+            // buffers and their simultaneous result copies. No uncharged Vec
+            // growth: every large allocation uses exact reservation.
+            .checked_mul(3 * size_of::<Gram>() + 3 * 32 + 3 * 40 * 3 + 4 * 4)
             .and_then(|output| output.checked_add(job.bytes.capacity()))
             .and_then(|total| {
                 job.cursor
@@ -478,8 +592,8 @@ impl PreparePool {
     /// call can contain it. Caller splits units, never truncates a result.
     pub fn encoded_result_bound(&self, job: &PrepareJob) -> Result<usize, String> {
         output_bound(job, self.expand)?
-            .checked_mul(4 + 3 * 21)
-            .and_then(|bytes| bytes.checked_add(256))
+            .checked_mul(4 + 3 * 40)
+            .and_then(|bytes| bytes.checked_add(1024))
             .ok_or_else(|| "bulk wire envelope overflow".into())
     }
 
@@ -610,6 +724,14 @@ pub struct Driver {
     limits: DriverLimits,
     active: Option<ActiveBatch>,
     cancelled: bool,
+    issued: BTreeMap<u64, Issued>,
+    acknowledged: Option<(u64, Issued)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Issued {
+    request: [u8; 32],
+    response: [u8; 32],
 }
 
 impl Driver {
@@ -653,11 +775,75 @@ impl Driver {
             limits,
             active: None,
             cancelled: false,
+            issued: BTreeMap::new(),
+            acknowledged: None,
         })
     }
 
     pub fn usage(&self) -> (usize, usize) {
         self.pool.usage()
+    }
+
+    pub fn max_expansion(&self) -> usize {
+        self.pool.expand
+    }
+
+    pub fn is_drained(&self) -> bool {
+        self.issued.is_empty()
+            && self.pool.usage().1 == 0
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|batch| batch.outstanding.is_empty())
+    }
+
+    pub fn acknowledge(
+        &mut self,
+        unit: u64,
+        request: [u8; 32],
+        response: [u8; 32],
+    ) -> Result<(), String> {
+        let ticket = Issued { request, response };
+        if self.acknowledged.as_ref() == Some(&(unit, ticket.clone())) {
+            return Ok(());
+        }
+        if self.issued.get(&unit) != Some(&ticket) {
+            return Err("prepared acknowledgment does not match issued result".into());
+        }
+        self.issued.remove(&unit);
+        self.acknowledged = Some((unit, ticket));
+        Ok(())
+    }
+
+    pub fn inspect_sorted(&self, bytes: &[u8]) -> Result<serde_json::Value, String> {
+        use crate::bulk_frame as frame;
+        let view = frame::decode_frame(bytes, &self.binding, self.limits.max_frame_payload)?;
+        let response: [u8; 32] = Sha256::digest(bytes).into();
+        let ticket = self
+            .issued
+            .get(&view.unit)
+            .ok_or("prepared result was not issued by this driver")?;
+        if ticket.response != response {
+            return Err("prepared result differs from native-issued bytes".into());
+        }
+        let sorted = frame::decode_sorted(&view, &self.binding, self.limits.max_frame_payload)?;
+        let text = &sorted.text;
+        if text.request_digest != ticket.request {
+            return Err("prepared result request differs from issued unit".into());
+        }
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        Ok(
+            serde_json::json!({"unit":text.unit,"source":text.source,"field":text.field,"segment":text.segment,
+            "request_sha256":hex(&text.request_digest),"response_sha256":hex(&response),
+            "text_sha256":crate::model::digest(sorted.text_bytes),"gram_sha256":hex(&text.gram_digest),
+            "text_offset":sorted.text_offset,"text_bytes":sorted.text_bytes.len(),
+            "gram_offset":sorted.gram_offset,"gram_bytes":sorted.gram_bytes.len(),
+            "generated_occurrences":text.generated_occurrences,"sorted_records":text.sorted_records,
+            "first_key":text.first_key,"last_key":text.last_key,
+            "cursor":{"raw_bytes":text.next.raw_bytes,"folded_scalars":text.next.folded_scalars,
+                "tail":text.next.tail.iter().map(|c|*c as u32).collect::<Vec<_>>(),
+                "pending":text.next.pending,"finished":text.next.finished}}),
+        )
     }
 
     pub fn batch(&mut self, input: &[u8]) -> Result<Vec<u8>, String> {
@@ -670,6 +856,9 @@ impl Driver {
         // Header + 73-byte BatchState payload, always the final response frame.
         const STATE_BYTES: usize = 201;
         if !input.is_empty() {
+            if !self.issued.is_empty() {
+                return Err("prepared result awaits durable Core acknowledgment".into());
+            }
             if self
                 .active
                 .as_ref()
@@ -737,6 +926,7 @@ impl Driver {
         let mut output = Vec::new();
         let mut staged = 0usize;
         let mut staged_errors = 0u64;
+        let mut tickets = Vec::new();
         if let Some(batch) = self.active.as_mut() {
             loop {
                 if start.elapsed() >= self.limits.max_call_time {
@@ -786,7 +976,7 @@ impl Driver {
                     .get(&result.unit)
                     .ok_or("unexpected bulk completion identity")?;
                 let needed = match &result.result {
-                    Ok(chunk) => frame::prepared_frame_bytes(chunk)?,
+                    Ok(chunk) => frame::sorted_frame_bytes(chunk)?,
                     Err(message) if message.len() <= 256 => {
                         frame::HEADER_BYTES + 42 + message.len()
                     }
@@ -797,7 +987,7 @@ impl Driver {
                 }
                 let encoded = match &result.result {
                     Ok(chunk) => {
-                        frame::encode_prepared(&self.binding, chunk, self.limits.max_frame_payload)?
+                        frame::encode_sorted(&self.binding, chunk, self.limits.max_frame_payload)?
                     }
                     Err(message) => frame::encode_unit_error(
                         &self.binding,
@@ -823,6 +1013,15 @@ impl Driver {
                         .map_err(|_| "cannot reserve bounded batch response")?;
                 }
                 output.extend_from_slice(&encoded);
+                if result.result.is_ok() {
+                    tickets.push((
+                        result.unit,
+                        Issued {
+                            request: request_digest,
+                            response: Sha256::digest(&encoded).into(),
+                        },
+                    ));
+                }
                 staged += 1;
                 if result.result.is_err() {
                     staged_errors += 1;
@@ -866,6 +1065,9 @@ impl Driver {
                 .map_err(|_| "cannot reserve bounded batch state")?;
         }
         output.extend_from_slice(&encoded_state);
+        for (unit, ticket) in tickets {
+            self.issued.insert(unit, ticket);
+        }
         if let Some(batch) = self.active.as_mut() {
             for _ in 0..staged {
                 // Existence was checked above; this final transition allocates
@@ -889,6 +1091,7 @@ impl Driver {
     /// Already returned-but-uncommitted units are Core's responsibility as above.
     pub fn cancel(&mut self) -> Vec<u64> {
         self.cancelled = true;
+        self.issued.clear();
         self.pool.cancel();
         match self.active.as_mut() {
             Some(batch) => {
@@ -1056,7 +1259,7 @@ mod tests {
             PoolLimits {
                 workers: 1,
                 max_inflight: 2,
-                memory_bytes: 4096,
+                memory_bytes: 8192,
                 max_chunk_bytes: 2,
             },
         )
@@ -1071,7 +1274,7 @@ mod tests {
         for _ in 0..100 {
             pool.try_submit(job(b"aa", cursor, false)).unwrap();
             let completion = pool.receive_timeout(Duration::from_secs(5)).unwrap();
-            cursor = completion.result.as_ref().unwrap().next.clone();
+            cursor = completion.result.as_ref().unwrap().text.next.clone();
         }
         assert_eq!(cursor.folded_scalars, 200);
     }
@@ -1119,7 +1322,7 @@ mod tests {
                 max_frame_payload: 4096,
                 max_batch_input: 16_384,
                 max_batch_frames: 16,
-                max_response_bytes: 1600,
+                max_response_bytes: 4096,
                 max_call_time: Duration::from_millis(100),
             },
         )
@@ -1140,7 +1343,12 @@ mod tests {
             let (view, used) = frame::decode_prefix(&bytes[offset..], binding, 4096).unwrap();
             assert!(state.is_none(), "state must be final response frame");
             match view.kind {
-                frame::PREPARED_CHUNK => units.push(frame::decode_prepared(&view).unwrap().unit),
+                frame::PREPARED_CHUNK => units.push(
+                    frame::decode_sorted(&view, binding, 4096)
+                        .unwrap()
+                        .text
+                        .unit,
+                ),
                 frame::UNIT_ERROR => {
                     units.push(frame::decode_unit_error(&view).unwrap().unit);
                     errors += 1;
@@ -1164,8 +1372,8 @@ mod tests {
             input.extend(crate::bulk_frame::encode_job(&binding, &request, 4096).unwrap());
         }
         let first = driver.batch(&input).unwrap();
-        assert!(first.len() <= 1600);
-        assert!(first.capacity() <= 1600);
+        assert!(first.len() <= 4096);
+        assert!(first.capacity() <= 4096);
         let (mut state, units, errors) = response(&first, &binding);
         assert_eq!(state.accepted_this_call, 7);
         assert_eq!(errors, 0);
@@ -1177,8 +1385,8 @@ mod tests {
                 "driver failed to drain bounded batch"
             );
             let next = driver.batch(&[]).unwrap();
-            assert!(next.len() <= 1600);
-            assert!(next.capacity() <= 1600);
+            assert!(next.len() <= 4096);
+            assert!(next.capacity() <= 4096);
             let (next_state, units, errors) = response(&next, &binding);
             assert_eq!(next_state.accepted_this_call, 0);
             assert_eq!(errors, 0);
@@ -1252,7 +1460,8 @@ mod tests {
             driver.pool.receive_timeout(Duration::from_secs(5)).unwrap(),
         ];
         results.sort_by_key(|result| result.unit);
-        results[1].result.as_mut().unwrap().grams[0].width = 0;
+        let original_bytes = results[1].result.as_ref().unwrap().text.gram_bytes;
+        results[1].result.as_mut().unwrap().text.gram_bytes = u64::MAX;
         driver.active = Some(ActiveBatch {
             digest: [9; 32],
             total: 2,
@@ -1267,10 +1476,104 @@ mod tests {
         assert_eq!(active.emitted, 0);
         assert_eq!(active.outstanding.len(), 2);
         assert_eq!(active.ready.len(), 2);
-        active.ready[1].result.as_mut().unwrap().grams[0].width = 1;
+        active.ready[1].result.as_mut().unwrap().text.gram_bytes = original_bytes;
         let (state, units, _) = response(&driver.batch(&[]).unwrap(), &binding);
         assert_eq!(units, vec![1, 2]);
         assert_eq!(state.emitted_total, 2);
         assert_eq!(state.pending, 0);
+    }
+
+    #[test]
+    fn issued_result_rejects_recomputed_checksum_and_ack_is_bounded() {
+        use crate::bulk_frame as frame;
+        let (mut driver, binding) = driver();
+        let mut request = job(b"aaaa", FoldCursor::default(), true);
+        request.unit = 17;
+        let input = frame::encode_job(&binding, &request, 4096).unwrap();
+        let mut response = driver.batch(&input).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            let (view, used) = frame::decode_prefix(&response, &binding, 4096).unwrap();
+            if view.kind == frame::PREPARED_CHUNK {
+                break response[..used].to_vec();
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+            response = driver.batch(&[]).unwrap();
+        };
+        let info = driver.inspect_sorted(&result).unwrap();
+        assert_eq!(info["generated_occurrences"], 9);
+        assert_eq!(info["sorted_records"], 4);
+        assert!(!driver.is_drained());
+        assert!(driver.batch(&input).is_err());
+        let mut forged = result.clone();
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        let mut sha = Sha256::new();
+        sha.update(&forged[..96]);
+        sha.update(&forged[128..]);
+        forged[96..128].copy_from_slice(&sha.finalize());
+        assert!(frame::decode_frame(&forged, &binding, 4096).is_ok());
+        assert!(driver.inspect_sorted(&forged).is_err());
+        let ticket = driver.issued.get(&17).unwrap().clone();
+        assert!(driver.acknowledge(17, [0; 32], ticket.response).is_err());
+        driver
+            .acknowledge(17, ticket.request, ticket.response)
+            .unwrap();
+        driver
+            .acknowledge(17, ticket.request, ticket.response)
+            .unwrap();
+        assert!(driver.is_drained());
+        assert!(driver.inspect_sorted(&result).is_err());
+    }
+
+    #[test]
+    fn native_sorted_run_matches_occurrences_across_every_utf8_split() {
+        let folder = folder();
+        let raw = "AAß🦀\0AAA";
+        let (_, all) = oracle(&folder, raw);
+        let expected: BTreeSet<_> = all
+            .iter()
+            .map(|g| {
+                crate::native_blocks::gram_key(&g.text(), if g.width < 3 { 0 } else { g.start })
+                    .unwrap()
+            })
+            .collect();
+        for split in 0..=raw.len() {
+            let first = prepare_chunk(
+                &folder,
+                &job(&raw.as_bytes()[..split], FoldCursor::default(), false),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let second = prepare_chunk(
+                &folder,
+                &job(&raw.as_bytes()[split..], first.next.clone(), true),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let mut actual = BTreeSet::new();
+            let mut generated = 0;
+            for chunk in [first, second] {
+                let sorted = sort_prepared(chunk, &AtomicBool::new(false)).unwrap();
+                generated += sorted.text.generated_occurrences;
+                let mut offset = 0;
+                let mut last: Option<Vec<u8>> = None;
+                let mut count = 0;
+                while offset < sorted.gram_run.len() {
+                    let (key, value, end) =
+                        crate::bulk_packed::record(&sorted.gram_run, offset).unwrap();
+                    assert!(value.is_empty());
+                    assert!(last.as_ref().is_none_or(|v| v.as_slice() < key));
+                    actual.insert(key.to_vec());
+                    last = Some(key.to_vec());
+                    offset = end;
+                    count += 1;
+                }
+                assert_eq!(count, sorted.text.sorted_records);
+            }
+            assert_eq!(generated, all.len() as u64);
+            assert_eq!(actual, expected);
+        }
     }
 }

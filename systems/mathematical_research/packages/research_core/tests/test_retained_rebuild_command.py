@@ -112,6 +112,8 @@ class RetainedCommandTests(unittest.TestCase):
 
     def test_capability_report_does_not_self_qualify_or_advertise_capture(self):
         value = capabilities()
+        from research_core.owner_content_projection import projection_profile_digest
+        self.assertEqual(value["projection_digest"], projection_profile_digest())
         self.assertFalse(value["runtime_qualified"])
         self.assertIsNone(value["qualification_evidence"])
         self.assertEqual(value["actions"], ["build", "resume", "seal", "qualify"])
