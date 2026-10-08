@@ -237,6 +237,7 @@ def _qualification_observation(job: RetainedJob, status: Mapping[str, Any]) -> N
         ("input", "source_authentication"): "verify_input_authentication",
         ("input", "captures"): "verify_input_captures",
         ("input", "final_fields"): "verify_input_fields",
+        ("input", "field_prefix"): "verify_input_fields",
         ("timeline", "terms"): "verify_timeline_terms",
         ("timeline", "targets"): "verify_timeline_targets",
         ("timeline", "fragments"): "verify_timeline_fragments",
@@ -312,20 +313,21 @@ def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
             job.stop.check()
             layout.require_disk_headroom(job.request)
             deadline = time.monotonic() + job.request["resources"]["unit_target_ms"] / 1000
-            graph_finishing = False
-            interrupted = lambda: int(not graph_finishing and (job.stop.requested or time.monotonic() >= deadline))
+            bounded_finishing = False
+            interrupted = lambda: int(not bounded_finishing and (job.stop.requested or time.monotonic() >= deadline))
 
             @contextmanager
-            def finish_graph_response():
-                # Only the admitted graph response and its scalar checkpoint
-                # may finish after a scheduling target or requested stop. The
-                # graph owner checks both before admitting another probe.
-                nonlocal graph_finishing
-                graph_finishing = True
+            def finish_bounded_response():
+                # Only an admitted graph response or lexical input prefix and
+                # its scalar checkpoint may finish after target/requested stop.
+                # Both owners check before admission; input header/source work
+                # remains outside this context.
+                nonlocal bounded_finishing
+                bounded_finishing = True
                 try:
                     yield
                 finally:
-                    graph_finishing = False
+                    bounded_finishing = False
             job.measure_transaction("verification", "begin")
             commit_attempted = False
             try:
@@ -339,7 +341,7 @@ def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
                         frozen_extraction=frozen, cas_capability=capability, evaluation=evaluation)
                 status = qualifier.step({"max_units": 256, "max_bytes": min(job.request["resources"]["memory_bytes"] // 8, 64 * 1024 * 1024),
                     "deadline_monotonic": deadline, "stop_requested": lambda: job.stop.requested},
-                    graph_completion=finish_graph_response)
+                    graph_completion=finish_bounded_response, input_completion=finish_bounded_response)
                 for connection in (source, job.connection, verifier):
                     connection.set_progress_handler(None, 0)
                 commit_attempted = True

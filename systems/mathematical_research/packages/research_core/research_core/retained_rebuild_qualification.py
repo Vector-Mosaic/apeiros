@@ -16,7 +16,7 @@ staging evidence; these counters do not establish such a bound by themselves.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import hashlib
 from pathlib import Path
 import sqlite3
@@ -365,7 +365,9 @@ class RetainedQualification:
             subphase = progress.get("phase", subphase)
             work.update(unit="consumed_source_projections", completed_units=component.get("sources", 0),
                         read_bytes=component.get("field_bytes", 0))
-            if subphase == "journals":
+            if component.get("input_prefix") is True:
+                subphase = "field_prefix"
+            elif subphase == "journals":
                 work.update(unit="authenticated_journal_rows", completed_units=progress.get("authenticated_journal_prefix", 0),
                             total_units=progress.get("journal_total"))
             elif subphase == "source_authentication":
@@ -449,7 +451,7 @@ class RetainedQualification:
             work["pending_units"] = max(0, work["total_units"] - work["completed_units"])
         return subphase, work
 
-    def step(self, budget, *, graph_completion=None):
+    def step(self, budget, *, graph_completion=None, input_completion=None):
         """One bounded component call and its successor commit in one transaction."""
         self._guard()
         if not isinstance(budget, Mapping) or set(budget) - {"max_units", "max_bytes", "deadline_monotonic", "stop_requested"}:
@@ -465,6 +467,8 @@ class RetainedQualification:
             _fail("qualification stop check must be callable")
         if graph_completion is not None and not callable(graph_completion):
             _fail("graph completion context must be callable")
+        if input_completion is not None and not callable(input_completion):
+            _fail("input completion context must be callable")
         if (deadline is not None and time.monotonic() >= deadline) or (stopped is not None and stopped()):
             return {**self.status(), "stopped": True}
         state = self._state()
@@ -478,12 +482,17 @@ class RetainedQualification:
         # Only this known bounded component may finish an admitted native
         # response and its scalar checkpoint after the target or requested stop.
         # The graph owner checks stop/deadline before every next probe/fact.
-        # No policy change reaches source, relation, preservation or CAS work.
+        # Source authentication and all other components stay interruptible.
+        # Input may enter the same protection later, only after admitting its
+        # bounded lexical prefix. ExitStack keeps it through the scalar save
+        # and status read, including on errors, never through another input unit.
         completion = graph_completion if state["phase"] == "graph" and graph_completion is not None else nullcontext
-        with completion():
-            return self._step_component(state, budget)
+        with completion(), ExitStack() as contexts:
+            prefix_completion = (None if input_completion is None else
+                lambda: contexts.enter_context(input_completion()))
+            return self._step_component(state, budget, prefix_completion=prefix_completion)
 
-    def _step_component(self, state, budget):
+    def _step_component(self, state, budget, *, prefix_completion=None):
         units, byte_limit = budget["max_units"], budget["max_bytes"]
         deadline, stopped = budget.get("deadline_monotonic"), budget.get("stop_requested")
         options = {"deadline_monotonic": deadline, "stop_requested": stopped}
@@ -491,7 +500,7 @@ class RetainedQualification:
         try:
             phase, done = state["phase"], False
             if phase == "input":
-                result = self.semantic.input_step(self.extractor, budget)
+                result = self.semantic.input_step(self.extractor, budget, prefix_completion=prefix_completion)
                 prior_input = state["components"].get("input", {})
                 previous = prior_input.get("source_progress", {})
                 capture = result.get("source_progress", {}).get("capture_replay", {})

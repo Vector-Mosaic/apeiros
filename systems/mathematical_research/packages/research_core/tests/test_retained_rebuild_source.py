@@ -6,6 +6,7 @@ stand in for source custody, retained-history or Capture replay qualification.
 """
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -275,6 +276,138 @@ class RetainedRebuildSourceTests(unittest.TestCase):
         self.assertEqual(following, first[1:])
         # A newly eligible next segment cannot jump ahead of in-flight fields.
         self.extractor.acknowledge_consumed(following, consumer_reference={"fixture_cursor": 4})
+        self._assert_verifier_prefix_reopen_and_atomic_ack()
+
+    def _assert_verifier_prefix_reopen_and_atomic_ack(self):
+        """Actual extractor queue + independent lexical consumer, not full source qualification."""
+        from research_core import retained_rebuild_verify as verify
+        from research_core.retained_rebuild_qualification import RetainedQualification
+
+        raw = ("x" * 255 + "ß𐀀A\0" * 2048).encode("utf-8")
+        fields = {"id": "", "title": "", "content": raw.decode("utf-8"), "relationships": ""}
+        projection = SourceProjection("project", "mission", "context", "context.prefix", 1,
+            "1" * 64, 1, {"mission_id": "mission"}, {"root": fields}, selected_at_commit=1)
+        binding = {"request_sha256": self.binding["request_sha256"], "project_id": "project",
+                   "source_cut": 2, "target_cut": 3, "target_descriptor": {"fixture": "independent"}}
+        budget = {"max_units": 256, "max_bytes": 65536}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "verification.sqlite3"
+            db = sqlite3.connect(path, isolation_level=None)
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            try:
+                extractor = SourceExtractor(self.source, db, self.binding)
+                extractor._emit_source(projection, current=True)
+                extractor.step({"max_units": 4, "max_bytes": 65536})
+                owner = verify.RetainedVerifier(db, binding)
+                # Two distinct empty-final originals each acknowledge once.
+                for _ in range(2):
+                    empty = owner.input_step(extractor, budget)
+                    self.assertEqual((empty["input_units"], empty["input_bytes"]), (1, 0))
+                original = extractor.ready_chunks({"max_units": 1, "max_bytes": 65536})["chunks"][0]
+                self.assertEqual(original["utf8"], raw)
+                db.commit()
+                db.execute("BEGIN")
+                for options in ({"stop_requested": lambda: True}, {"deadline_monotonic": 1}):
+                    completed = []
+                    result = owner.input_step(extractor, {**budget, **options},
+                        prefix_completion=lambda: completed.append(True))
+                    self.assertEqual((result["field_bytes"], result["input_units"]), (0, 0))
+                    self.assertEqual(completed, [])
+
+                clock, stopping, finishing = [100.0], [False], [False]
+                @contextmanager
+                def finish():
+                    finishing[0] = True
+                    try:
+                        yield
+                    finally:
+                        finishing[0] = False
+                # Cross deadline DURING one admitted subpiece with a real SQL
+                # progress handler, retain that prefix, never start a second.
+                real_add = owner.add_field_chunk
+                def expire(*args, **kwargs):
+                    clock[0] = 102.0
+                    return real_add(*args, **kwargs)
+                db.set_progress_handler(lambda: int(not finishing[0] and clock[0] >= 101), 1)
+                try:
+                    with ExitStack() as contexts, patch.object(verify.time, "monotonic", side_effect=lambda: clock[0]), \
+                            patch.object(owner, "add_field_chunk", side_effect=expire) as calls:
+                        partial = owner.input_step(extractor, {**budget, "deadline_monotonic": 101},
+                            prefix_completion=lambda: contexts.enter_context(finish()))
+                        self.assertEqual(calls.call_count, 1)
+                        self.assertTrue(finishing[0])
+                finally:
+                    db.set_progress_handler(None, 0)
+                self.assertFalse(finishing[0])
+                self.assertEqual((partial["field_bytes"], partial["input_bytes"], partial["input_units"]), (256, 256, 0))
+                subphase, work = RetainedQualification._work("input", {**partial,
+                    "source_progress": {"phase": "source_authentication"}})
+                self.assertEqual((subphase, work["read_bytes"]), ("field_prefix", 256))
+                self.assertEqual(extractor.ready_chunks({"max_units": 1, "max_bytes": 65536})["chunks"][0], original)
+                self.assertEqual(bytes(db.execute("SELECT pending FROM rv_field WHERE name='content'").fetchone()[0]), b"\xc3")
+
+                def reopen():
+                    nonlocal db, extractor, owner
+                    db.commit()
+                    db.close()
+                    db = sqlite3.connect(path, isolation_level=None)
+                    db.row_factory = sqlite3.Row
+                    db.execute("BEGIN")
+                    extractor = SourceExtractor(self.source, db, self.binding)
+                    owner = verify.RetainedVerifier(db, binding)
+                reopen()
+                saved = owner.progress()
+                # Changed same-length original cannot be spliced onto a prefix.
+                db.execute("UPDATE rebuild_source_chunk SET utf8=? WHERE field_no=2", (b"z" + raw[1:],))
+                with self.assertRaisesRegex(verify.VerificationError, "queued chunk"):
+                    owner.input_step(extractor, budget)
+                db.rollback()
+                db.execute("BEGIN")
+                self.assertEqual(owner.progress(), saved)
+                # Genuine SQL failure still rolls all current prefix outputs
+                # and its cursor back; no source acknowledgment survives.
+                db.execute("CREATE TRIGGER fail_prefix BEFORE INSERT ON rv_position BEGIN SELECT RAISE(ABORT,'injected'); END")
+                with self.assertRaises(sqlite3.IntegrityError):
+                    owner.input_step(extractor, budget)
+                db.rollback()
+                db.execute("BEGIN")
+                reopen()
+                self.assertEqual(owner.progress(), saved)
+                self.assertEqual(extractor.ready_chunks({"max_units": 1, "max_bytes": 65536})["chunks"][0], original)
+                # Stop during an admitted piece finishes only that piece.
+                real_add = owner.add_field_chunk
+                def request_stop(*args, **kwargs):
+                    stopping[0] = True
+                    return real_add(*args, **kwargs)
+                with patch.object(owner, "add_field_chunk", side_effect=request_stop) as calls:
+                    partial = owner.input_step(extractor, {**budget, "stop_requested": lambda: stopping[0]})
+                    self.assertEqual(calls.call_count, 1)
+                self.assertEqual((partial["field_bytes"], partial["input_units"]), (512, 0))
+                reopen()
+                # Batching is retained: three admitted pieces, not three
+                # mandatory transactions. Every transaction then cold reopens.
+                partial = owner.input_step(extractor, {**budget, "max_units": 3})
+                self.assertEqual(partial["input_bytes"], 3 * 256)
+                reopen()
+                while db.execute("SELECT 1 FROM rebuild_source_chunk WHERE field_no=2").fetchone():
+                    result = owner.input_step(extractor, {**budget, "max_units": 3})
+                    self.assertLessEqual(result["input_bytes"], 3 * 256)
+                    reopen()
+                self.assertEqual(result["input_units"], 1)
+                self.assertEqual(owner.progress()["field_bytes"], len(raw))
+                self.assertIsNone(owner._cursor("input_chunk"))
+                self.assertEqual(owner.input_step(extractor, budget)["input_units"], 1)  # Empty last field.
+                self.assertEqual(db.execute("SELECT count(*) FROM rebuild_source_run").fetchone()[0], 4)
+                folded = raw.decode().casefold()
+                actual = b"".join(bytes(row[0]) for row in db.execute("SELECT body FROM rv_text WHERE name='content' ORDER BY offset"))
+                self.assertEqual(actual, folded.encode())
+                self.assertEqual({tuple(row) for row in db.execute("SELECT gram,width FROM rv_fact WHERE name='content'")},
+                    {(folded[i:i+n], n) for n in (1, 2, 3) for i in range(len(folded)-n+1)})
+                self.assertEqual({tuple(row) for row in db.execute("SELECT gram,position FROM rv_position WHERE name='content'")},
+                    {(folded[i:i+3], i) for i in range(len(folded)-2)})
+            finally:
+                db.close()
 
     def test_ordinary_scope_shape_is_separate_from_current_membership(self):
         self.extractor._emit_source(self._projected(), current=False)

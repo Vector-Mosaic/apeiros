@@ -28,6 +28,10 @@ from .research_model import deep_thaw
 
 
 VERSION = 1
+# A scheduling quantum, not a field/source limit. At most 256 new raw bytes
+# are casefolded and expanded into lexical SQL per admitted subpiece; arbitrary
+# fields continue from their durable UTF-8 and folded-scalar state.
+_INPUT_PREFIX_BYTES = 256
 PRESENT = "01" * 32
 ROLES = ("occurrences", "heads", "current", "events", "ordinary")
 METADATA_FIELDS = (
@@ -255,7 +259,7 @@ class RetainedVerifier:
             _fail("independent extractor field inventory is absent")
         self.add_field_chunk(key, field[0], offset=chunk["offset"], body=chunk["utf8"], final=chunk["is_last"])
 
-    def input_step(self, extractor, budget):
+    def input_step(self, extractor, budget, *, prefix_completion=None):
         """Drive a fresh canonical extractor into this independent workspace.
 
         One call either authenticates/extracts source, consumes a bounded queue
@@ -267,23 +271,19 @@ class RetainedVerifier:
             _fail("independent source extractor is not this verifier's owner")
         if not isinstance(budget, Mapping) or not {"max_units", "max_bytes"} <= set(budget):
             _fail("verifier input requires unit and byte budgets")
-        queue = extractor.ready_chunks({name: budget[name] for name in ("max_units", "max_bytes")})
+        if any(type(budget[name]) is not int or budget[name] < 1 for name in ("max_units", "max_bytes")):
+            _fail("verifier input requires positive unit and byte budgets")
+        if prefix_completion is not None and not callable(prefix_completion):
+            _fail("input prefix completion must be callable")
+        # Fetch only the original first queue item. A partial lexical prefix
+        # never changes that item's identity or acknowledges a synthetic slice.
+        queue = extractor.ready_chunks({"max_units": 1, "max_bytes": budget["max_bytes"]})
         if queue["chunks"]:
-            consumed = []
-            for chunk in queue["chunks"]:
-                if ((budget.get("stop_requested") is not None and budget["stop_requested"]())
-                        or (budget.get("deadline_monotonic") is not None and time.monotonic() >= budget["deadline_monotonic"])):
-                    break
-                self.consume_extractor_chunk(extractor, chunk)
-                consumed.append(chunk)
-            if consumed:
-                extractor.acknowledge_consumed(consumed, consumer_reference={
-                    "owner": "research_core.retained_verifier.v1", "request_sha256": self.binding["request_sha256"],
-                    "last_chunk": {key: consumed[-1][key] for key in ("source_id", "field", "segment", "end")},
-                })
-            return {**self.progress(), "input_units": len(consumed), "input_bytes": sum(len(item["utf8"]) for item in consumed)}
+            return self._input_prefix(extractor, queue["chunks"][0], budget, prefix_completion)
         if queue["required_bytes"]:
             return {**self.progress(), "required_bytes": queue["required_bytes"]}
+        if self._cursor("input_chunk") is not None:
+            _fail("partial verifier input lost its original queued chunk")
         raw = self.db.execute("SELECT state_json FROM rebuild_source_state WHERE singleton=1").fetchone()[0]
         state = _load(raw.encode("utf-8") if isinstance(raw, str) else raw)
         if state["phase"] == "complete":
@@ -291,6 +291,70 @@ class RetainedVerifier:
                 deadline_monotonic=budget.get("deadline_monotonic"), stop_requested=budget.get("stop_requested"))
         result = extractor.step(budget)
         return {**self.progress(), "source_progress": result}
+
+    def _input_prefix(self, extractor, chunk, budget, completion):
+        stopped, deadline = budget.get("stop_requested"), budget.get("deadline_monotonic")
+        def pending():
+            return ((stopped is not None and stopped())
+                    or (deadline is not None and time.monotonic() >= deadline))
+        def result(size=0, acknowledged=False):
+            return {**self.progress(), "input_prefix": True,
+                    "input_units": int(acknowledged), "input_bytes": size}
+        if pending():
+            return result()
+        if (extractor.binding["source"]["project_commit"] != self.binding["source_cut"]
+                or set(chunk) != {"source_id", "field", "segment", "offset", "end", "utf8", "is_last"}
+                or type(chunk["utf8"]) is not bytes or type(chunk["is_last"]) is not bool
+                or chunk["end"] != chunk["offset"] + len(chunk["utf8"])
+                or len(chunk["utf8"]) > 65536):
+            _fail("independent extractor chunk binding differs")
+        identity = {key: chunk[key] for key in ("source_id", "field", "segment", "offset", "end", "is_last")}
+        identity["sha256"] = hashlib.sha256(chunk["utf8"]).hexdigest()
+        prior = self._cursor("input_chunk")
+        if prior is not None and prior != identity:
+            _fail("partial verifier input differs from its queued chunk")
+        # Header authentication retains ordinary deadline interruption. Only
+        # lexical work below, after binding/cursor validation, may finish late.
+        key = self._extracted_header(chunk["source_id"])
+        field = self.db.execute("SELECT field_name FROM rebuild_source_field WHERE source_id=? AND field_no=?",
+                                (chunk["source_id"], chunk["field"])).fetchone()
+        if field is None:
+            _fail("independent extractor field inventory is absent")
+        cursor = self.db.execute("SELECT raw_offset,complete FROM rv_field WHERE source=? AND name=?",
+                                 (_key(key), field[0])).fetchone()
+        offset = cursor[0] if cursor is not None else 0
+        if (cursor is not None and cursor[1]) or not chunk["offset"] <= offset <= chunk["end"]:
+            _fail("partial verifier field cursor differs from its queued chunk")
+        if ((prior is None and offset != chunk["offset"])
+                or (prior is not None and not chunk["offset"] < offset < chunk["end"])):
+            _fail("partial verifier chunk and field cursor disagree")
+        used = 0
+        complete = False
+        for unit in range(budget["max_units"]):
+            # Many bounded pieces may share a transaction, without inheriting
+            # admission for the next piece after target/stop. No next source,
+            # header, queue item or extraction phase runs under this mask.
+            if pending() or used >= budget["max_bytes"]:
+                break
+            if unit == 0 and completion is not None:
+                completion()
+            size = min(_INPUT_PREFIX_BYTES, budget["max_bytes"] - used, chunk["end"] - offset)
+            end = offset + size
+            complete = end == chunk["end"]
+            self.add_field_chunk(key, field[0], offset=offset,
+                body=chunk["utf8"][offset - chunk["offset"]:end - chunk["offset"]],
+                final=chunk["is_last"] and complete)
+            self._set_cursor("input_chunk", None if complete else identity)
+            used += size
+            offset = end
+            if complete:
+                break
+        if complete:
+            extractor.acknowledge_consumed([chunk], consumer_reference={
+                    "owner": "research_core.retained_verifier.v1", "request_sha256": self.binding["request_sha256"],
+                    "last_chunk": {key: chunk[key] for key in ("source_id", "field", "segment", "end")},
+                })
+        return result(used, complete)
 
     def finish_extractor_step(self, extractor, *, max_units=128, deadline_monotonic=None, stop_requested=None):
         """Bounded final membership and raw-journal intake after extraction.

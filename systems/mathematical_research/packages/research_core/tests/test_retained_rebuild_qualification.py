@@ -42,7 +42,9 @@ class _Component:
             raise QualificationError("injected component failure")
         return self.progress()
 
-    def input_step(self, extractor, budget):
+    def input_step(self, extractor, budget, *, prefix_completion=None):
+        if prefix_completion is not None:
+            prefix_completion()
         return {**self._advance("input"), "phase": "derive"}
 
     def derive_step(self, **kwargs):
@@ -166,14 +168,24 @@ class QualificationCompositionTests(unittest.TestCase):
                 yield
             finally:
                 completing[0] = False
+        @contextmanager
+        def input_completion():
+            self.assertEqual(self.owner.status()["phase"], "input")
+            entered.append("input")
+            completing[0] = True
+            try:
+                yield
+            finally:
+                completing[0] = False
         for current, following in zip(PHASES, PHASES[1:]):
             self.assertEqual(self.owner.status()["phase"], current)
             save = self.owner._save
             def checkpoint(state):
-                self.assertEqual(completing[0], current == "graph")
+                self.assertEqual(completing[0], current in {"graph", "input"})
                 save(state)
             with patch.object(self.owner, "_save", side_effect=checkpoint):
-                result = self.owner.step({"max_units": 1, "max_bytes": 65536}, graph_completion=graph_completion)
+                result = self.owner.step({"max_units": 1, "max_bytes": 65536},
+                    graph_completion=graph_completion, input_completion=input_completion)
             self.assertFalse(completing[0])
             self.assertEqual(result["phase"], following)
             self.assertEqual(result["qualification_complete"], following == "complete")
@@ -182,7 +194,7 @@ class QualificationCompositionTests(unittest.TestCase):
         self.assertEqual(set(result["components"]), set(PHASES[:-1]))
         self.assertEqual(len(result["qualification_sha256"]), 64)
         self.assertEqual(self.step(), result)
-        self.assertEqual(entered, ["graph"])
+        self.assertEqual(entered, ["input", "graph"])
 
     def test_failed_unit_rolls_back_component_output_and_composite_cursor(self):
         while self.owner.status()["phase"] != "graph":
@@ -213,7 +225,8 @@ class QualificationCompositionTests(unittest.TestCase):
             rows = list(self.db.execute("SELECT name,done FROM fixture_component ORDER BY name"))
             for options in ({"stop_requested": lambda: True}, {"deadline_monotonic": 1}):
                 completion = Mock(side_effect=AssertionError("unadmitted graph completion"))
-                result = self.owner.step({"max_units": 1, "max_bytes": 65536, **options}, graph_completion=completion)
+                result = self.owner.step({"max_units": 1, "max_bytes": 65536, **options},
+                    graph_completion=completion, input_completion=completion)
                 self.assertTrue(result["stopped"])
                 self.assertEqual(result["checkpoint_sequence"], before["checkpoint_sequence"])
                 self.assertEqual(list(self.db.execute("SELECT name,done FROM fixture_component ORDER BY name")), rows)

@@ -42,11 +42,12 @@ class RetainedCommandTests(unittest.TestCase):
     def test_verification_measurements_surround_actual_commit_and_exception_is_unknown(self):
         from research_core import retained_rebuild_extraction as extraction
         from research_core import retained_rebuild_qualification as qualification
-        for mode in ("complete", "unknown_commit", "graph_elapsed", "input_elapsed", "graph_stop", "input_stop", "graph_sql_error"):
+        for mode in ("complete", "unknown_commit", "graph_elapsed", "input_elapsed", "graph_stop", "input_stop", "graph_sql_error",
+                     "prefix_elapsed", "prefix_stop", "prefix_sql_error"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                 root = Path(directory)
                 failed_commit = mode == "unknown_commit"
-                failed_unit = mode in {"input_elapsed", "input_stop", "graph_sql_error"}
+                failed_unit = mode in {"input_elapsed", "input_stop", "graph_sql_error", "prefix_sql_error"}
                 clock = [100.0]
                 stack.enter_context(patch.object(command.time, "monotonic", side_effect=lambda: clock[0]))
                 original = sqlite3.OperationalError("private commit outcome")
@@ -77,24 +78,25 @@ class RetainedCommandTests(unittest.TestCase):
                     measure_transaction=lambda owner, event: measured.event(owner, event, "verify_input"))
                 layout = SimpleNamespace(work=root, workspace=SimpleNamespace(root=root, root_identity="fixture"),
                     require_disk_headroom=lambda _request: None)
-                def step(_budget, *, graph_completion):
+                def step(_budget, *, graph_completion, input_completion):
                     self.assertTrue(verifier.in_transaction)
-                    context = graph_completion() if mode.startswith("graph_") else nullcontext()
+                    context = (graph_completion() if mode.startswith("graph_") else
+                               input_completion() if mode.startswith("prefix_") else nullcontext())
                     with context:
-                        if mode in {"graph_elapsed", "input_elapsed", "graph_stop", "input_stop", "graph_sql_error"}:
+                        if mode not in {"complete", "unknown_commit"}:
                             if mode.endswith("stop"):
                                 job.stop.requested = True
                             else:
                                 clock[0] = 102.0  # Same one-second target, no sleep.
                             # A real SQLite progress callback distinguishes the
-                            # admitted graph completion from an input call.
+                            # admitted graph/prefix from source authentication.
                             verifier.execute("WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<2500) SELECT sum(x) FROM n").fetchone()
                         verifier.execute("INSERT INTO done VALUES(1)")
-                        if mode == "graph_sql_error":
+                        if mode in {"graph_sql_error", "prefix_sql_error"}:
                             verifier.execute("INSERT INTO absent_fixture_table VALUES(1)")
-                    if mode in {"graph_elapsed", "graph_stop"}:
+                    if mode in {"graph_elapsed", "graph_stop", "prefix_elapsed", "prefix_stop"}:
                         self.assertEqual(verifier.callback(), 1)  # Mask restored.
-                    return {"qualification_complete": mode != "graph_stop", "qualification_sha256": "c" * 64}
+                    return {"qualification_complete": mode not in {"graph_stop", "prefix_stop"}, "qualification_sha256": "c" * 64}
                 qualifier = SimpleNamespace(step=step)
                 for name in ("verify_sealed", "read_bound_manifest", "read_filesystem_capability", "attach", "bridge_for", "NativeIndex"):
                     stack.enter_context(patch.object(command, name, return_value=None))
@@ -112,7 +114,7 @@ class RetainedCommandTests(unittest.TestCase):
                     observed.assert_not_called()
                 elif failed_unit:
                     error_type = {"input_elapsed": RebuildUnitExceeded, "input_stop": StopRequested,
-                                  "graph_sql_error": sqlite3.OperationalError}[mode]
+                                  "graph_sql_error": sqlite3.OperationalError, "prefix_sql_error": sqlite3.OperationalError}[mode]
                     with self.assertRaises(error_type):
                         command._qualify(job, layout)
                     observed.assert_not_called()
@@ -122,7 +124,7 @@ class RetainedCommandTests(unittest.TestCase):
                         self.assertEqual(check.execute("SELECT COUNT(*) FROM done").fetchone()[0], 0)
                     finally:
                         check.close()
-                elif mode == "graph_stop":
+                elif mode in {"graph_stop", "prefix_stop"}:
                     with self.assertRaises(StopRequested):
                         command._qualify(job, layout)
                     observed.assert_called_once()
