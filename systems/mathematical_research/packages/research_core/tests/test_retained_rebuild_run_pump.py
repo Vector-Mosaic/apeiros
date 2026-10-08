@@ -27,7 +27,9 @@ class _PumpFixture(unittest.TestCase):
         from research_core.native_store_profile import declared_schema
         NativeConnection(self.connection)  # Missing admitted library fails this selected gate.
         self.native = NativeConstruction(self.connection)
-        self.native.control({"action": "configure_assembly", "memory_bytes": 256 * 1024 * 1024,
+        # Direct native fixture, not an aggregate request or worst-full-window
+        # proof. Reserve the compact four-input frontier plus its small records.
+        self.native.control({"action": "configure_assembly", "memory_bytes": 512 * 1024 * 1024,
             "cache_bytes": 64 * 1024 * 1024, "packed_target_bytes": 4 * 1024 * 1024,
             "max_batch_bytes": 16 * 1024 * 1024})
         self.connection.execute("BEGIN")

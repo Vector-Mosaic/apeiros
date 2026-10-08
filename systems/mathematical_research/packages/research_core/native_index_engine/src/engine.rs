@@ -131,7 +131,7 @@ impl State {
             },
             15 if args.len() == 1 => {
                 if self.stage.is_some() { return Err("native operation=rebuild_manifest reason=binding_mismatch; ordinary successor pending".into()); }
-                rebuild_manifest::dispatch(db, &self.profile, &args[0])
+                rebuild_manifest::dispatch(db, &self.profile, &args[0], self.bulk_assembly.clone())
             },
             _ => Err("unknown closed native index operation/arity".into()),
         }

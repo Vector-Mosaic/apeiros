@@ -16,6 +16,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
@@ -655,6 +656,14 @@ class RetainedGraphVerifierTests(unittest.TestCase):
         self.assertEqual("\n".join(db.iterdump()), before)
         index.rewrite_response = None
         db.execute("BEGIN")
+        db.execute("CREATE TEMP TRIGGER fail_graph_counter BEFORE UPDATE ON rgv_domain BEGIN SELECT RAISE(ABORT,'fixture graph write'); END")
+        before_error = "\n".join(db.iterdump())
+        with self.assertRaises(GraphVerificationError) as caught:
+            verifier.step(index, max_units=3, limit=3)
+        self.assertIsInstance(caught.exception.__cause__, sqlite3.IntegrityError)
+        self.assertEqual("\n".join(db.iterdump()), before_error)
+        self.assertFalse(verifier.progress()["complete_graph"])
+        db.execute("DROP TRIGGER fail_graph_counter")
         self.finish(verifier, index)
 
     def test_stop_and_expired_deadline_do_no_work_or_probe(self):
@@ -666,6 +675,17 @@ class RetainedGraphVerifierTests(unittest.TestCase):
         self.assertEqual(verifier.step(index, deadline_monotonic=0.0), initial)
         self.assertEqual(index.requests, [])
         self.assertEqual("\n".join(db.iterdump()), before)
+        # The caller's aggregate row budget is not multiplied by the requested
+        # page width. Three returned rows exhaust it in one native response.
+        index = branch_graph()
+        verifier.step(index)  # Fixed root manifest is its own phase boundary.
+        prior = verifier.progress()
+        calls = len(index.requests)
+        after = verifier.step(index, max_units=3, limit=128)
+        self.assertEqual(len(index.requests) - calls, 1)
+        self.assertEqual(index.requests[-1]["limit"], 3)
+        self.assertEqual(after["map_rows_checked"] - prior["map_rows_checked"], 3)
+        self.assertEqual(after["units"] - prior["units"], 1)
 
     def test_stop_is_polled_between_units_within_one_step(self):
         _, verifier = self.database()
@@ -706,6 +726,59 @@ class RetainedGraphVerifierTests(unittest.TestCase):
                 self.assertEqual(after, expected)
                 self.assertEqual(index.requests, baseline_index.requests)
                 self.assertTrue(any(r.get("cursor", 0) > 0 for r in index.requests))
+            finally:
+                db.close()
+        for stop_during_response in (False, True):
+            with self.subTest(stop_during_response=stop_during_response):
+                self._late_response_reopens_exact_prefix(stop_during_response)
+
+    def _late_response_reopens_exact_prefix(self, stop_during_response):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "deadline.sqlite"
+            index = branch_graph()
+            db = sqlite3.connect(path)
+            try:
+                db.execute("BEGIN")
+                verifier = RetainedGraphVerifier(db, deepcopy(BINDING))
+                verifier.step(index)
+                db.commit()
+                before, calls = verifier.progress(), len(index.requests)
+                clock = [100.0]
+                stopped = [False]
+                def late_during_response(_request, _response):
+                    if stop_during_response:
+                        stopped[0] = True
+                    else:
+                        clock[0] = 102.0
+                index.rewrite_response = late_during_response
+                db.execute("BEGIN")
+                with patch("research_core.retained_rebuild_graph_verify.time.monotonic", side_effect=lambda: clock[0]):
+                    after = verifier.step(index, max_units=256, limit=2, deadline_monotonic=101.0,
+                                          stop_requested=lambda: stopped[0])
+                self.assertEqual(len(index.requests), calls + 1)
+                self.assertEqual(after["units"], before["units"] + 1)
+                self.assertEqual(after["map_rows_checked"], before["map_rows_checked"] + 2)
+                self.assertFalse(after["complete_graph"])
+                first = index.requests[-1]
+                key = f"p:{first['root']['id']:020d}"
+                self.assertEqual(db.execute("SELECT cursor FROM rgv_object WHERE key=?", (key,)).fetchone()[0], 2)
+                self.assertEqual(db.execute("SELECT seen FROM rgv_domain WHERE role='temporal_directory'").fetchone()[0], 2)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM rgv_object WHERE priority=1").fetchone()[0], 2)
+                db.commit()
+                saved = "\n".join(db.iterdump())
+                db.close()
+                db = sqlite3.connect(path)
+                db.execute("BEGIN")
+                verifier = RetainedGraphVerifier(db, deepcopy(BINDING))
+                self.assertEqual(verifier.progress(), after)
+                self.assertEqual("\n".join(db.iterdump()), saved)
+                index.rewrite_response = None
+                verifier.step(index, max_units=1, limit=128)
+                self.assertEqual(index.requests[-1]["cursor"], 2)
+                db.rollback()
+                db.execute("BEGIN")
+                self.assertEqual(verifier.progress(), after)
+                self.finish(verifier, index)
             finally:
                 db.close()
 

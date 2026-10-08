@@ -58,6 +58,63 @@ pub fn decode<T: DeserializeOwned>(raw: &[u8]) -> Result<T> {
     serde_json::from_value(crate::strict_json::value(raw)?)
         .map_err(|e| format!("bulk state shape: {e}"))
 }
+
+// Construction checkpoints only. Serving pages/blocks and external run bytes
+// keep their existing formats. A former unframed JSON checkpoint is not v3.
+pub(crate) const CURSOR_MAGIC: &[u8; 8] = b"RHXCUR03";
+pub(crate) const CURSOR_HEADER_BYTES: usize = 24;
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CursorHeader {
+    pub compact_merge: bool,
+    pub payload_bytes: usize,
+    pub reserved_payload_bytes: usize,
+}
+pub(crate) fn cursor_header(prefix: &[u8], total: usize) -> Result<CursorHeader> {
+    if prefix.len() < CURSOR_HEADER_BYTES
+        || total <= CURSOR_HEADER_BYTES
+        || &prefix[..8] != CURSOR_MAGIC
+    {
+        return Err(
+            "construction cursor format differs; unframed checkpoints cannot resume".into(),
+        );
+    }
+    let kind = u64::from_le_bytes(prefix[8..16].try_into().unwrap());
+    let reserved = usize::try_from(u64::from_le_bytes(prefix[16..24].try_into().unwrap()))
+        .map_err(|_| "construction cursor reservation overflow")?;
+    let payload_bytes = total - CURSOR_HEADER_BYTES;
+    if kind > 1 || (kind == 0 && reserved != 0) || (kind == 1 && reserved < payload_bytes) {
+        return Err("construction cursor codec/reservation differs".into());
+    }
+    Ok(CursorHeader {
+        compact_merge: kind == 1,
+        payload_bytes,
+        reserved_payload_bytes: if kind == 1 { reserved } else { payload_bytes },
+    })
+}
+pub(crate) trait CursorState: Serialize + DeserializeOwned {
+    fn compact_merge_bound(&self) -> Result<Option<usize>> {
+        Ok(None)
+    }
+    fn decode_compact_merge(_raw: &[u8]) -> Result<Self> {
+        Err("compact merge cursor cannot be used by this reducer".into())
+    }
+}
+fn encode_cursor<T: CursorState>(state: &T) -> Result<Vec<u8>> {
+    let bound = state.compact_merge_bound()?;
+    let payload = encode(state)?;
+    if bound.is_some_and(|bound| payload.len() > bound) {
+        return Err("compact merge cursor exceeds its native-derived frontier bound".into());
+    }
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(CURSOR_HEADER_BYTES + payload.len())
+        .map_err(|_| "cannot reserve construction cursor frame")?;
+    result.extend_from_slice(CURSOR_MAGIC);
+    result.extend_from_slice(&u64::from(bound.is_some()).to_le_bytes());
+    result.extend_from_slice(&(bound.unwrap_or(0) as u64).to_le_bytes());
+    result.extend_from_slice(&payload);
+    Ok(result)
+}
 pub fn store<T: Serialize, I: BulkIo + ?Sized>(io: &mut I, key: &[u8], value: &T) -> Result<()> {
     io.put_work(key, &encode(value)?)
 }
@@ -159,7 +216,7 @@ pub fn prepare(db: Db, first_page: u64) -> Result<()> {
 
 /// The binding is the complete owner's digest of source/cut, code/native binary,
 /// projection, codec and algorithm parameters. No default binding or reset path.
-pub fn initialize_cursor<T: Serialize>(
+pub fn initialize_cursor<T: CursorState>(
     db: Db,
     scope: &[u8],
     binding: &[u8; 32],
@@ -169,9 +226,14 @@ pub fn initialize_cursor<T: Serialize>(
     if !db.in_transaction() || scope.is_empty() || scope.len() > 128 {
         return Err("bulk cursor initialization requires bound scope and transaction".into());
     }
-    let encoded = encode(state)?;
+    let encoded = encode_cursor(state)?;
     if let Some(assembly) = assembly {
-        crate::bulk_packed::admit_cursor_extent(encoded.len(), assembly)?;
+        crate::bulk_packed::admit_continuation(
+            db,
+            scope,
+            cursor_header(&encoded, encoded.len())?,
+            assembly,
+        )?;
     }
     db.execute_exact(
         "INSERT INTO main.rhx_bulk_cursor(scope,binding,state) VALUES(?,?,?)",
@@ -179,7 +241,7 @@ pub fn initialize_cursor<T: Serialize>(
         1,
     )
 }
-pub fn read_cursor<T: DeserializeOwned>(db: Db, scope: &[u8], binding: &[u8; 32]) -> Result<T> {
+pub fn read_cursor<T: CursorState>(db: Db, scope: &[u8], binding: &[u8; 32]) -> Result<T> {
     let mut q = db.prepare(
         "SELECT binding,state FROM main.rhx_bulk_cursor WHERE scope=?",
         &[Bind::Blob(scope)],
@@ -187,13 +249,28 @@ pub fn read_cursor<T: DeserializeOwned>(db: Db, scope: &[u8], binding: &[u8; 32]
     if !q.step()? || q.blob(0)? != binding {
         return Err("bulk input/software/format binding mismatch or absent cursor".into());
     }
-    let result = decode(&q.blob(1)?)?;
+    let raw = q.blob(1)?;
+    let header = cursor_header(&raw, raw.len())?;
+    let result: T = if header.compact_merge {
+        T::decode_compact_merge(&raw[CURSOR_HEADER_BYTES..])?
+    } else {
+        decode(&raw[CURSOR_HEADER_BYTES..])?
+    };
+    if result.compact_merge_bound()?
+        != header
+            .compact_merge
+            .then_some(header.reserved_payload_bytes)
+    {
+        return Err(
+            "construction cursor reservation differs from its decoded native frontier".into(),
+        );
+    }
     if q.step()? {
         return Err("duplicate bulk cursor".into());
     }
     Ok(result)
 }
-pub fn write_cursor<T: Serialize>(
+pub fn write_cursor<T: CursorState>(
     db: Db,
     scope: &[u8],
     binding: &[u8; 32],
@@ -203,9 +280,14 @@ pub fn write_cursor<T: Serialize>(
     if !db.in_transaction() {
         return Err("bulk checkpoint requires enclosing transaction".into());
     }
-    let encoded = encode(state)?;
+    let encoded = encode_cursor(state)?;
     if let Some(assembly) = assembly {
-        crate::bulk_packed::admit_cursor_extent(encoded.len(), assembly)?;
+        crate::bulk_packed::admit_continuation(
+            db,
+            scope,
+            cursor_header(&encoded, encoded.len())?,
+            assembly,
+        )?;
     }
     db.execute_exact(
         "UPDATE main.rhx_bulk_cursor SET state=? WHERE scope=? AND binding=?",
@@ -426,6 +508,44 @@ struct LeafIngest {
 struct Envelope {
     profile: String,
     state: State,
+}
+// A separate closed struct prevents a compact tag from selecting a generic
+// Value-bearing reducer and claiming the lower typed-string allocation charge.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompactMergeEnvelope {
+    profile: String,
+    state: CompactMergeState,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompactMergeState {
+    kind: CompactMergeKind,
+    cursor: crate::bulk_merge_many::MergeManyCursor,
+}
+#[derive(Deserialize)]
+enum CompactMergeKind {
+    #[serde(rename = "merge_many")]
+    MergeMany,
+}
+impl CursorState for Envelope {
+    fn compact_merge_bound(&self) -> Result<Option<usize>> {
+        match &self.state {
+            State::MergeMany { cursor } => cursor.admitted_cursor_bytes().map(Some),
+            _ => Ok(None),
+        }
+    }
+    fn decode_compact_merge(raw: &[u8]) -> Result<Self> {
+        let value: CompactMergeEnvelope = serde_json::from_slice(raw)
+            .map_err(|_| "compact construction cursor has a different closed shape")?;
+        let CompactMergeKind::MergeMany = value.state.kind;
+        Ok(Self {
+            profile: value.profile,
+            state: State::MergeMany {
+                cursor: value.state.cursor,
+            },
+        })
+    }
 }
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -985,22 +1105,18 @@ pub fn completed(
     configured_profile: &str,
     scope: &[u8],
     binding: &[u8; 32],
+    assembly: Option<&crate::bulk_packed::Shared>,
 ) -> Result<CompletedComponent> {
     if configured_profile.is_empty() || scope.is_empty() || scope.len() > 128 {
         return Err("completed bulk component requires configured bound scope".into());
     }
-    let mut q = db.prepare(
-        "SELECT binding,state FROM main.rhx_bulk_cursor WHERE scope=?",
-        &[Bind::Blob(scope)],
-    )?;
-    if !q.step()? || q.blob(0)? != binding {
-        return Err("completed bulk component binding differs or cursor is absent".into());
+    if let Some(assembly) = assembly {
+        crate::bulk_packed::cursor_charge(db, scope, assembly)?;
     }
-    let envelope: Envelope = decode(&q.blob(1)?)?;
-    if q.step()? || envelope.profile != configured_profile {
+    let envelope: Envelope = read_cursor(db, scope, binding)?;
+    if envelope.profile != configured_profile {
         return Err("completed bulk component profile differs".into());
     }
-    drop(q);
     for sql in [
         "SELECT 1 FROM main.rhx_bulk_output WHERE scope=? LIMIT 1",
         "SELECT 1 FROM main.rhx_bulk_work WHERE scope=? LIMIT 1",

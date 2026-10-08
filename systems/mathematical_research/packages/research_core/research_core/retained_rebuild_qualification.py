@@ -16,6 +16,7 @@ staging evidence; these counters do not establish such a bound by themselves.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import nullcontext
 import hashlib
 from pathlib import Path
 import sqlite3
@@ -437,7 +438,7 @@ class RetainedQualification:
             work["pending_units"] = max(0, work["total_units"] - work["completed_units"])
         return subphase, work
 
-    def step(self, budget):
+    def step(self, budget, *, graph_completion=None):
         """One bounded component call and its successor commit in one transaction."""
         self._guard()
         if not isinstance(budget, Mapping) or set(budget) - {"max_units", "max_bytes", "deadline_monotonic", "stop_requested"}:
@@ -451,6 +452,8 @@ class RetainedQualification:
             _fail("qualification deadline is invalid")
         if stopped is not None and not callable(stopped):
             _fail("qualification stop check must be callable")
+        if graph_completion is not None and not callable(graph_completion):
+            _fail("graph completion context must be callable")
         if (deadline is not None and time.monotonic() >= deadline) or (stopped is not None and stopped()):
             return {**self.status(), "stopped": True}
         state = self._state()
@@ -461,6 +464,17 @@ class RetainedQualification:
             return {**self.status(), "required_bytes": 1024, "pending_unit": "native_graph_page"}
         if state["phase"] == "cas" and byte_limit < 8192:
             return {**self.status(), "required_bytes": 8192, "pending_unit": "cas_directory_page"}
+        # Only this known bounded component may finish an admitted native
+        # response and its scalar checkpoint after the target or requested stop.
+        # The graph owner checks stop/deadline before every next probe/fact.
+        # No policy change reaches source, relation, preservation or CAS work.
+        completion = graph_completion if state["phase"] == "graph" and graph_completion is not None else nullcontext
+        with completion():
+            return self._step_component(state, budget)
+
+    def _step_component(self, state, budget):
+        units, byte_limit = budget["max_units"], budget["max_bytes"]
+        deadline, stopped = budget.get("deadline_monotonic"), budget.get("stop_requested")
         options = {"deadline_monotonic": deadline, "stop_requested": stopped}
         self.db.execute("SAVEPOINT retained_qualification_step")
         try:

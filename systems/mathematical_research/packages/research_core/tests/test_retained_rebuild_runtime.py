@@ -60,7 +60,17 @@ class RetainedRuntimeTests(unittest.TestCase):
 
     def test_sorted_v2_phase_budgets_reserve_shared_memory_and_legal_merge_heads(self):
         self.assertEqual(ALGORITHM_ID, "rhx-retained-bulk-sorted-v2")
-        for memory in (512 * 1024 * 1024, 6 * 1024 ** 3):
+        from research_core.retained_rebuild_run_pump import RunPump, _MAX_WORK_KEY, _OUTPUT
+
+        # Native owns the actual allocation checks. This independent scalar
+        # bound includes full legal windows, not the tiny fixture's short keys.
+        self.assertEqual(_MAX_WORK_KEY, 2_000_256)
+        self.assertEqual({len(RunPump._input_prefix(index)) for index in range(16)}, {11})
+        self.assertEqual(len(_OUTPUT), 2)
+        key, prefix, output = 2_000_256, 11, 2
+        cursor_bound = lambda count: (1024 + (2 * output + 2) + (2 * key + 2)
+            + count * (1024 + (2 * prefix + 2) + 2 * (2 * key + 2)))
+        for memory, expected_fan_in in ((1536 * 1024 * 1024, 2), (6 * 1024 ** 3, 11)):
             request = request_fixture()
             request["resources"].update(workers=4, memory_bytes=memory)
             plan, pool = resource_plan(request), native_configuration(request)
@@ -68,19 +78,32 @@ class RetainedRuntimeTests(unittest.TestCase):
             self.assertLessEqual(plan["native_bytes"] + 3 * plan["sqlite_cache_bytes"]
                                  + plan["run_cache_bytes"] + plan["transport_bytes"], memory)
             self.assertEqual(configuration["memory_bytes"], pool["memory_bytes"])
-            self.assertGreaterEqual(plan["merge_fan_in"], 2)
-            # Native independently validates the exact namespace/key bound.
-            exact = (1028 + 4 * 2_000_256 + 4 * 1024
-                     + plan["merge_fan_in"] * (1030 + 8 * 2_000_256 + 4 * 1024))
-            self.assertLessEqual(exact, plan["max_cursor_bytes"])
-            self.assertLessEqual(4 * plan["max_batch_bytes"] + plan["max_cursor_bytes"],
-                                 plan["native_bytes"] - plan["native_cache_bytes"])
+            self.assertEqual(plan["merge_fan_in"], expected_fan_in)
+            self.assertEqual(plan["max_cursor_bytes"], cursor_bound(expected_fan_in))
+            batch = plan["max_batch_bytes"]
+            window = (prefix + key + 1024 + 4 * (4 * key + 1024) + 512 + 2 * key + 256
+                      + batch + 4 * (batch // 16 + 1) + 2 * key + 4096)
+            reserve = lambda count: (3 * batch + 8 * cursor_bound(count) + count * window
+                                     + output + 1024 + 3 * key + batch)
+            callback = plan["native_bytes"] - plan["native_cache_bytes"]
+            self.assertLessEqual(reserve(expected_fan_in), callback)
+            self.assertGreater(reserve(expected_fan_in + 1), callback)
+            if memory == 6 * 1024 ** 3:
+                self.assertEqual(reserve(11), 2_395_548_295)
+                self.assertEqual(reserve(12), 2_585_466_358)
             self.assertLessEqual(plan["packed_target_bytes"] + 2_000_256 + 8_388_608 + 16, plan["max_batch_bytes"])
             self.assertLessEqual(pool["max_frame_payload"] + 128 + 36, plan["max_batch_bytes"])
-        request["resources"]["memory_bytes"] = 16 * 1024 * 1024
-        self.assertGreater(native_configuration(request)["max_chunk_bytes"], 0)
-        with self.assertRaisesRegex(RebuildContractError, "two legal merge heads"):
-            assembly_configuration(request)
+        # Preparation-only requests can remain smaller. They do not silently
+        # earn permission to start a construction whose worst legal frontier
+        # cannot fit, including the old immutable tiny-v1 512-MiB request.
+        for memory in (16 * 1024 * 1024, 512 * 1024 * 1024, 1024 * 1024 * 1024):
+            request["resources"]["memory_bytes"] = memory
+            self.assertGreater(native_configuration(request)["max_chunk_bytes"], 0)
+            self.assertLess(resource_plan(request)["merge_fan_in"], 2)
+            with self.assertRaisesRegex(RebuildContractError, "two legal merge heads") as caught:
+                assembly_configuration(request)
+            self.assertEqual(caught.exception.rebuild_reason, "resource_budget")
+            self.assertEqual(caught.exception.rebuild_operation, "configure")
 
     def test_manifest_binding_rejects_changed_scalar_or_active_writer(self):
         request = request_fixture()

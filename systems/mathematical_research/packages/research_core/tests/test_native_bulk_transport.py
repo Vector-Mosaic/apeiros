@@ -219,15 +219,18 @@ class NativePackedConstructionTests(unittest.TestCase):
         self.call("rhx_bulk_construct", {"action":"prepare","first_page":1})
         self.connection.commit()
 
-    def open(self, memory=256 * 1024 * 1024):
+    def open(self, memory=512 * 1024 * 1024, *, assembly=None):
         from research_core.native_store import NativeConnection
         if self.connection is not None:
             self.connection.close()
         self.connection = sqlite3.connect(self.database, isolation_level=None)
         NativeConnection(self.connection)
-        self.call("rhx_bulk_control", {"action":"configure_assembly","memory_bytes":memory,
+        configuration = {"action":"configure_assembly","memory_bytes":memory,
             "cache_bytes":64 * 1024 * 1024,"packed_target_bytes":4 * 1024 * 1024,
-            "max_batch_bytes":self.batch_bytes})
+            "max_batch_bytes":type(self).batch_bytes} if assembly is None else dict(assembly)
+        self.batch_bytes = configuration["max_batch_bytes"]
+        self.assembly_configuration = configuration
+        self.call("rhx_bulk_control",configuration)
 
     def call(self, name, request, body=None):
         arguments = (json.dumps(request,separators=(",",":")),)
@@ -328,10 +331,187 @@ class NativePackedConstructionTests(unittest.TestCase):
         self.assertEqual(self.connection.execute("SELECT count(*) FROM rhx_bulk_packed_input").fetchone()[0],0)
         self.assertEqual(self.connection.execute("SELECT count(*) FROM rhx_bulk_packed_state WHERE batch_binding IS NOT NULL").fetchone()[0],0)
         self.assertEqual(self.connection.execute("SELECT output_closed FROM rhx_bulk_streams WHERE stream=?",(b"out/",)).fetchone()[0],1)
+        self._wide_frontier_uses_exact_six_gib_profile()
+
+    def _wide_frontier_uses_exact_six_gib_profile(self):
+        import resource
+        from research_core.retained_rebuild_runtime import assembly_configuration, resource_plan
+
+        memory_bytes = 6 * 1024 ** 3
+        request = {"resources":{"memory_bytes":memory_bytes,"workers":4,"unit_target_ms":1000}}
+        plan = resource_plan(request)
+        configuration = assembly_configuration(request)
+        fan_in = plan["merge_fan_in"]
+        self.assertGreaterEqual(fan_in,8)
+        self.assertLessEqual(fan_in,16)
+        self.assertEqual(configuration["max_batch_bytes"],64 * 1024 * 1024)
+        self.scope = b"packed-six-gib-wide-guard"
+        self.open(assembly=configuration)
+        prefixes = [b"I/" + index.to_bytes(8,"big") + b"/" for index in range(fan_in)]
+        key_bytes = 2_000_256 - len(prefixes[0])
+        expected_hashes = {}
+        expected_run_bytes = 0
+        self.connection.execute("BEGIN")
+        self.initialize(input_prefixes=[list(prefix) for prefix in prefixes],
+            output_prefix=list(b"O/"),duplicate_policy="Reject",max_cursor_bytes=plan["max_cursor_bytes"])
+        for index,prefix in enumerate(prefixes):
+            rows = [(ordinal.to_bytes(2,"big") + b"\xff" * (key_bytes - 2),ordinal.to_bytes(2,"big"))
+                    for ordinal in (index,index + fan_in)]
+            for key,_ in rows:
+                expected_hashes[int.from_bytes(key[:2],"big")] = hashlib.sha256(key).digest()
+            expected_run_bytes += self.admit(prefix,rows)["byte_count"]
+            self.close_stream(prefix,2)
+        del rows, key
+        self.connection.commit()
+
+        # Compare only the small initial cursor and scalar queue metadata. Do not
+        # retain copies of every wide body or later expanded cursor in Python.
+        initial_cursor = self.connection.execute(
+            "SELECT state FROM rhx_bulk_cursor WHERE scope=?",(self.scope,)).fetchone()[0]
+        self.assertLess(len(initial_cursor),128 * 1024)
+
+        def counters():
+            return self.connection.execute(
+                "SELECT stream,next_ordinal,total_records,read_ordinal,read_offset,read_records,"
+                "consumed_records,closed,length(last_key),length(batch_binding) "
+                "FROM rhx_bulk_packed_state WHERE scope=? ORDER BY stream",(self.scope,)).fetchall()
+
+        initial_counters = counters()
+        self.connection.execute("CREATE TEMP TRIGGER reject_wide_cursor BEFORE UPDATE ON main.rhx_bulk_cursor "
+                                "BEGIN SELECT RAISE(ABORT,'guard wide cursor persistence failure'); END")
+        self.connection.execute("BEGIN")
+        # Native diagnostics deliberately exclude arbitrary SQLite prose. Bind
+        # this failure to the trigger code and exact cursor UPDATE instead of
+        # accepting any DatabaseError (which could hide an admission rejection).
+        cursor_query = hashlib.sha256(
+            b"UPDATE main.rhx_bulk_cursor SET state=? WHERE scope=? AND binding=?"
+        ).hexdigest()
+        with self.assertRaises(sqlite3.DatabaseError) as rejected:
+            self.step()
+        self.assertEqual(str(rejected.exception),
+            "native operation=bulk_construct reason=unknown; native SQLite step: "
+            f"code={sqlite3.SQLITE_CONSTRAINT} extended={sqlite3.SQLITE_CONSTRAINT_TRIGGER} "
+            f"query={cursor_query}")
+        self.rollback()
+        self.assertEqual(self.connection.execute(
+            "SELECT state FROM rhx_bulk_cursor WHERE scope=?",(self.scope,)).fetchone()[0],initial_cursor)
+        self.assertEqual(counters(),initial_counters)
+        self.assertEqual(self.connection.execute(
+            "SELECT count(*) FROM rhx_bulk_packed_input WHERE scope=?",(self.scope,)).fetchone()[0],fan_in)
+        self.assertEqual(self.connection.execute(
+            "SELECT count(*) FROM rhx_bulk_packed_output WHERE scope=?",(self.scope,)).fetchone()[0],0)
+        self.connection.execute("DROP TRIGGER reject_wide_cursor")
+        ordinals, observed_hashes = [], {}
+
+        def drain_wide():
+            for (body,) in self.connection.execute(
+                    "SELECT body FROM rhx_bulk_packed_output WHERE scope=? ORDER BY seq",(self.scope,)):
+                offset = 0
+                while offset < len(body):
+                    length,value_length = struct.unpack_from("<QQ",body,offset)
+                    start = offset + 16
+                    end = start + length
+                    self.assertEqual((length,value_length),(key_bytes,2))
+                    self.assertLessEqual(end + value_length,len(body))
+                    ordinal = int.from_bytes(body[start:start + 2],"big")
+                    self.assertNotIn(ordinal,observed_hashes)
+                    self.assertEqual(body.count(b"\xff",start + 2,end),key_bytes - 2)
+                    self.assertEqual(body[end:end + value_length],ordinal.to_bytes(2,"big"))
+                    digest = hashlib.sha256(memoryview(body)[start:end]).digest()
+                    self.assertEqual(digest,expected_hashes[ordinal])
+                    ordinals.append(ordinal)
+                    observed_hashes[ordinal] = digest
+                    offset = end + value_length
+                self.assertEqual(offset,len(body))
+            self.connection.execute("DELETE FROM rhx_bulk_packed_output WHERE scope=?",(self.scope,))
+
+        for _ in range(fan_in):
+            self.connection.execute("BEGIN")
+            result = self.step()
+            drain_wide()
+            self.connection.commit()
+            self.assertFalse(result["state"]["complete"])
+        self.assertEqual(ordinals,list(range(fan_in)))
+        self.assertEqual(result["state"]["input_consumed"],[1] * fan_in)
+        self.assertEqual(result["state"]["rows_written"],fan_in)
+        self.assertEqual(result["state"]["duplicates_collapsed"],0)
+        self.assertEqual(self.connection.execute(
+            "SELECT read_records FROM rhx_bulk_packed_state WHERE scope=? ORDER BY stream",
+            (self.scope,)).fetchall(),[(1,)] * fan_in)
+        frame_length,header = self.connection.execute(
+            "SELECT length(state),substr(state,1,24) FROM rhx_bulk_cursor WHERE scope=?",
+            (self.scope,)).fetchone()
+        magic,kind,reserved = struct.unpack("<8sQQ",header)
+        self.assertEqual((magic,kind),(b"RHXCUR03",1))
+        self.assertGreater(frame_length - 24,64 * 1024 * 1024)
+        self.assertLessEqual(frame_length - 24,reserved)
+
+        # Cold native state, same database, and exactly the original execution
+        # profile: increasing the memory allowance is not the positive case.
+        self.open(assembly=configuration)
+        self.assertEqual(self.assembly_configuration,configuration)
+        cold = self.call("rhx_bulk_control",{"action":"assembly_status"})["assembly"]
+        self.assertEqual((cold["resident_bytes"],cold["authenticated_bytes"]),(0,0))
+        self.assertEqual(cold["memory_bytes"],configuration["memory_bytes"])
+        self.assertEqual(cold["cache_limit_bytes"],configuration["cache_bytes"])
+        self.assertEqual(cold["callback_limit_bytes"],configuration["memory_bytes"] - configuration["cache_bytes"])
+        self.assertEqual(cold["max_batch_bytes"],configuration["max_batch_bytes"])
+        self.assertEqual(cold["packed_target_bytes"],configuration["packed_target_bytes"])
+        inspected = self.construct("inspect")
+        self.assertEqual(inspected["input_consumed"],[1] * fan_in)
+        self.assertEqual(inspected["rows_written"],fan_in)
+        self.assertEqual(self.connection.execute(
+            "SELECT length(state),substr(state,1,24) FROM rhx_bulk_cursor WHERE scope=?",
+            (self.scope,)).fetchone(),(frame_length,header))
+        for _ in range(fan_in + 1):
+            self.connection.execute("BEGIN")
+            result = self.step()
+            drain_wide()
+            self.connection.commit()
+            if result["step"]["completed"]:
+                break
+        else:
+            self.fail("wide loaded merge did not finish within its remaining rows and EOF")
+        self.assertEqual(ordinals,list(range(2 * fan_in)))
+        self.assertEqual(observed_hashes,expected_hashes)
+        self.assertEqual(result["state"]["input_consumed"],[2] * fan_in)
+        self.assertEqual((result["state"]["rows_written"],result["state"]["duplicates_collapsed"]),(2 * fan_in,0))
+        self.assertEqual(self.connection.execute(
+            "SELECT count(*) FROM rhx_bulk_packed_input WHERE scope=?",(self.scope,)).fetchone()[0],0)
+        self.assertEqual(self.connection.execute(
+            "SELECT count(*) FROM rhx_bulk_packed_state WHERE scope=? AND "
+            "closed=1 AND batch_binding IS NULL AND consumed_records=total_records",
+            (self.scope,)).fetchone()[0],fan_in)
+        self.assertEqual(self.connection.execute(
+            "SELECT output_closed FROM rhx_bulk_streams WHERE scope=? AND stream=?",
+            (self.scope,b"O/")).fetchone()[0],1)
+        assembly = self.call("rhx_bulk_control",{"action":"assembly_status"})["assembly"]
+        self.assertEqual(assembly["authenticated_bytes"],expected_run_bytes)
+        # Linux staging reports KiB. This is the process lifetime peak, including
+        # Python, SQLite and native allocations, not a native-only attribution.
+        peak_bytes = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+        self.assertGreater(peak_bytes,0)
+        self.assertLess(peak_bytes,memory_bytes,"loaded process peak exceeded the admitted 6 GiB profile")
 
     def test_packed_binding_cold_body_and_closed_request_reject_tampering(self):
         self.seed_merge()
         before = self.snapshot()
+        saved = self.connection.execute("SELECT state FROM rhx_bulk_cursor").fetchone()[0]
+        magic,kind,reserved = struct.unpack("<8sQQ",saved[:24])
+        self.assertEqual((magic,kind),(b"RHXCUR03",1))
+        for malformed in (struct.pack("<8sQQ",magic,kind,reserved + 1) + saved[24:],saved[24:]):
+            self.connection.execute("BEGIN")
+            self.connection.execute("UPDATE rhx_bulk_cursor SET state=?",(malformed,))
+            with self.assertRaises(sqlite3.DatabaseError):
+                self.construct("inspect")
+            self.rollback()
+            self.assertEqual(self.snapshot(),before)
+        self.connection.execute("BEGIN")
+        self.connection.execute("UPDATE rhx_bulk_packed_input SET max_key_bytes=max_key_bytes+1 WHERE stream=?",(b"a/",))
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.step()
+        self.rollback()
+        self.assertEqual(self.snapshot(),before)
         self.connection.execute("BEGIN")
         self.connection.execute("UPDATE rhx_bulk_packed_input SET first_key=? WHERE stream=?",(b"x",b"a/"))
         with self.assertRaises(sqlite3.DatabaseError):
@@ -379,11 +559,12 @@ class NativePackedConstructionTests(unittest.TestCase):
         self.rollback()
         self.assertEqual(self.snapshot(),before)
         saved = self.connection.execute("SELECT state FROM rhx_bulk_cursor").fetchone()[0]
+        self.assertEqual(struct.unpack("<8sQQ",saved[:24]),(b"RHXCUR03",0,0))
         bound = (64 * 1024 * 1024 - 3 * self.batch_bytes) // 64
-        self.assertLess(len(saved),bound)
-        self.connection.execute("UPDATE rhx_bulk_cursor SET state=?",(saved + b" " * (bound - len(saved)),))
+        self.assertLess(len(saved) - 24,bound)
+        self.connection.execute("UPDATE rhx_bulk_cursor SET state=?",(saved + b" " * (24 + bound - len(saved)),))
         self.construct("inspect")
-        self.connection.execute("UPDATE rhx_bulk_cursor SET state=?",(saved + b" " * (bound + 1 - len(saved)),))
+        self.connection.execute("UPDATE rhx_bulk_cursor SET state=?",(saved + b" " * (24 + bound + 1 - len(saved)),))
         with self.assertRaises(sqlite3.DatabaseError):
             self.construct("inspect")
         self.connection.execute("UPDATE rhx_bulk_cursor SET state=?",(saved,))

@@ -9,7 +9,7 @@ external staging evidence, not a capability flag emitted by this command.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -294,7 +294,20 @@ def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
             job.stop.check()
             layout.require_disk_headroom(job.request)
             deadline = time.monotonic() + job.request["resources"]["unit_target_ms"] / 1000
-            interrupted = lambda: int(job.stop.requested or time.monotonic() >= deadline)
+            graph_finishing = False
+            interrupted = lambda: int(not graph_finishing and (job.stop.requested or time.monotonic() >= deadline))
+
+            @contextmanager
+            def finish_graph_response():
+                # Only the admitted graph response and its scalar checkpoint
+                # may finish after a scheduling target or requested stop. The
+                # graph owner checks both before admitting another probe.
+                nonlocal graph_finishing
+                graph_finishing = True
+                try:
+                    yield
+                finally:
+                    graph_finishing = False
             job.measure_transaction("verification", "begin")
             commit_attempted = False
             try:
@@ -307,7 +320,8 @@ def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
                         manifest=manifest, target_root=layout.workspace.root, hash_step=sha256_step,
                         frozen_extraction=frozen, cas_capability=capability, evaluation=evaluation)
                 status = qualifier.step({"max_units": 256, "max_bytes": min(job.request["resources"]["memory_bytes"] // 8, 64 * 1024 * 1024),
-                    "deadline_monotonic": deadline, "stop_requested": lambda: job.stop.requested})
+                    "deadline_monotonic": deadline, "stop_requested": lambda: job.stop.requested},
+                    graph_completion=finish_graph_response)
                 for connection in (source, job.connection, verifier):
                     connection.set_progress_handler(None, 0)
                 commit_attempted = True

@@ -236,11 +236,19 @@ fn write(db: Db, scope: &[u8], binding: &[u8; 32], closure: &Closure) -> Result<
         1,
     )
 }
-fn completed(db: Db, profile: &str, role: Role, scope: &[u8], binding: &[u8; 32]) -> Result<Part> {
+fn completed(
+    db: Db,
+    profile: &str,
+    role: Role,
+    scope: &[u8],
+    binding: &[u8; 32],
+    assembly: Option<&crate::bulk_packed::Shared>,
+) -> Result<Part> {
     valid_scope(scope)?;
     match role {
         Role::OwnerReduction | Role::TargetReduction | Role::TermReduction => {
-            let result = super::rebuild::completed_dictionary(db, profile, scope, binding)?;
+            let result =
+                super::rebuild::completed_dictionary(db, profile, scope, binding, assembly)?;
             let expected = match role {
                 Role::OwnerReduction => DictionaryKind::Owner,
                 Role::TargetReduction => DictionaryKind::Target,
@@ -266,7 +274,7 @@ fn completed(db: Db, profile: &str, role: Role, scope: &[u8], binding: &[u8; 32]
             use super::rebuild::ReductionCompletion;
             match (
                 role,
-                super::rebuild::completed_reduction(db, profile, scope, binding)?,
+                super::rebuild::completed_reduction(db, profile, scope, binding, assembly)?,
             ) {
                 (Role::SourceClosure, ReductionCompletion::Source { sources }) => {
                     Ok(Part::Source(sources))
@@ -280,11 +288,11 @@ fn completed(db: Db, profile: &str, role: Role, scope: &[u8], binding: &[u8; 32]
                 _ => Err(fail("source/endpoint/reference completion kind differs")),
             }
         }
-        Role::Temporal => match bulk_assembly::completed(db, profile, scope, binding)? {
+        Role::Temporal => match bulk_assembly::completed(db, profile, scope, binding, assembly)? {
             CompletedComponent::Temporal { context, tree } => Ok(Part::Temporal { context, tree }),
             _ => Err(fail("temporal role requires completed temporal cursor")),
         },
-        _ => match bulk_assembly::completed(db, profile, scope, binding)? {
+        _ => match bulk_assembly::completed(db, profile, scope, binding, assembly)? {
             CompletedComponent::Ordinary { root } => Ok(Part::Ordinary(root)),
             _ => Err(fail("ordinary role requires completed ordinary cursor")),
         },
@@ -295,12 +303,13 @@ fn parts(
     profile: &str,
     binding: &[u8; 32],
     closure: &Closure,
+    assembly: Option<&crate::bulk_packed::Shared>,
 ) -> Result<BTreeMap<Role, Part>> {
     if closure.components.keys().copied().collect::<BTreeSet<_>>() != REQUIRED.into_iter().collect()
     {
         return Err(fail("all twenty exact component roles are required"));
     }
-    selected_parts(db, profile, binding, closure, &REQUIRED)
+    selected_parts(db, profile, binding, closure, &REQUIRED, assembly)
 }
 fn selected_parts(
     db: Db,
@@ -308,6 +317,7 @@ fn selected_parts(
     binding: &[u8; 32],
     closure: &Closure,
     roles: &[Role],
+    assembly: Option<&crate::bulk_packed::Shared>,
 ) -> Result<BTreeMap<Role, Part>> {
     let mut scopes = BTreeSet::new();
     let mut result = BTreeMap::new();
@@ -319,7 +329,7 @@ fn selected_parts(
         if !scopes.insert(receipt.scope.clone()) {
             return Err(fail("one component scope cannot stand in for another role"));
         }
-        let part = completed(db, profile, role, &receipt.scope, binding)?;
+        let part = completed(db, profile, role, &receipt.scope, binding, assembly)?;
         if model::digest(&encode(&part)?) != receipt.completion_digest {
             return Err(rejection(
                 "binding_mismatch",
@@ -593,7 +603,12 @@ fn status(closure: &Closure) -> Value {
     })
 }
 
-pub(super) fn dispatch(db: Db, configured_profile: &str, request: &Value) -> Result<Value> {
+pub(super) fn dispatch(
+    db: Db,
+    configured_profile: &str,
+    request: &Value,
+    assembly: Option<crate::bulk_packed::Shared>,
+) -> Result<Value> {
     if configured_profile.is_empty() {
         return Err(fail("projection is not configured"));
     }
@@ -653,7 +668,14 @@ pub(super) fn dispatch(db: Db, configured_profile: &str, request: &Value) -> Res
             {
                 return Err(fail("closed/duplicate/aliased component registration"));
             }
-            let part = completed(db, configured_profile, role, &component_scope, &binding)?;
+            let part = completed(
+                db,
+                configured_profile,
+                role,
+                &component_scope,
+                &binding,
+                assembly.as_ref(),
+            )?;
             closure.components.insert(
                 role,
                 Receipt {
@@ -671,7 +693,13 @@ pub(super) fn dispatch(db: Db, configured_profile: &str, request: &Value) -> Res
             if closure.published || closure.sealed.is_some() {
                 return Err(fail("closure already sealed or published"));
             }
-            let components = parts(db, configured_profile, &binding, &closure)?;
+            let components = parts(
+                db,
+                configured_profile,
+                &binding,
+                &closure,
+                assembly.as_ref(),
+            )?;
             let manifest = assemble(
                 configured_profile,
                 &closure.project_id,
@@ -698,7 +726,13 @@ pub(super) fn dispatch(db: Db, configured_profile: &str, request: &Value) -> Res
             let seal = closure.sealed.as_ref().ok_or_else(|| {
                 fail("seal must be a separate durable operation before publication")
             })?;
-            let components = parts(db, configured_profile, &binding, &closure)?;
+            let components = parts(
+                db,
+                configured_profile,
+                &binding,
+                &closure,
+                assembly.as_ref(),
+            )?;
             let manifest = assemble(
                 configured_profile,
                 &closure.project_id,
@@ -735,6 +769,7 @@ pub(super) fn dispatch(db: Db, configured_profile: &str, request: &Value) -> Res
                 &binding,
                 &closure,
                 &DICTIONARY_ROLES,
+                assembly.as_ref(),
             )?;
             let (context, next_term) = dictionary_context(&components)?;
             let mut identities = BTreeSet::new();

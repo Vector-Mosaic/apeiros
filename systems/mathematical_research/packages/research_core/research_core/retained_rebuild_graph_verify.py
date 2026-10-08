@@ -380,6 +380,7 @@ class RetainedGraphVerifier:
             state["objects_checked"] += 1
             if request["kind"] == "temporal_page":
                 state["temporal_pages_checked"] += 1
+        return len(rows)
 
     def _domains(self, state):
         row = self.db.execute("SELECT role,expected,seen FROM rgv_domain WHERE role>? ORDER BY role LIMIT 1", (state["after"],)).fetchone()
@@ -530,6 +531,7 @@ class RetainedGraphVerifier:
             if not rows or value.get("next_after") != previous:
                 _fail("physical inventory continuation does not advance exactly")
             state["after"] = previous
+        return len(rows)
 
     def step(self, index, *, max_units=1, limit=64, byte_limit=1048576,
              deadline_monotonic=None, stop_requested=None):
@@ -541,7 +543,11 @@ class RetainedGraphVerifier:
         if type(byte_limit) is not int or not 1024 <= byte_limit <= 16 * 1024 * 1024:
             _fail("graph step byte budget is invalid")
         state = self._state()
-        for _ in range(max_units):
+        # One aggregate row/fact budget, not max_units native probes each with
+        # another independent `limit` rows. Empty probes and indexed facts each
+        # consume one slot so a zero-row phase cannot evade the execution bound.
+        remaining = max_units
+        while remaining:
             if state["phase"] == "complete" or stop_requested is not None and stop_requested():
                 break
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
@@ -553,9 +559,10 @@ class RetainedGraphVerifier:
             try:
                 phase = state["phase"]
                 if phase in {"roots", "walk", "inventory"}:
-                    getattr(self, "_" + phase)(index, state, limit, byte_limit)
+                    rows = getattr(self, "_" + phase)(index, state, min(limit, remaining), byte_limit)
                 elif phase in {"domains", "heads", "events", "root_intervals", "coverage", "targets"}:
                     getattr(self, "_" + phase)(state)
+                    rows = None
                 else:
                     _fail("graph checkpoint phase is unsupported")
                 state["units"] += 1
@@ -567,4 +574,7 @@ class RetainedGraphVerifier:
                     raise GraphVerificationError("graph repeats an immutable identity or structural fact") from error
                 raise
             self.db.execute("RELEASE retained_graph_unit")
+            remaining -= max(1, rows or 0)
+            if state["phase"] != phase:
+                break  # Publish the phase boundary before admitting more work.
         return self.progress()

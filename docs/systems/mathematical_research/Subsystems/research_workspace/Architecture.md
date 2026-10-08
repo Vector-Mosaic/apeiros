@@ -158,6 +158,16 @@ software, native binary, format, projection and algorithm parameters. Reject
 incompatible resumes rather than silently reset. A changed binary needs proven
 checkpoint compatibility. Progress logs are observations, not recovery state.
 
+Construction checkpoints use the explicit `RHXCUR03` frame; earlier unframed
+checkpoints are not reinterpreted or migrated in place. Merge frontiers encode
+opaque keys as canonical byte strings and decode directly into closed native
+types, rather than expanding every byte into a generic JSON value. Their native
+frontier bound, remaining packed input windows and the next output buffer share
+one continuation reservation at input admission, checkpoint persistence and
+reopen. Bound maximum-key extents are derived from authenticated native run bytes
+and rechecked on load; they are resource facts, not scientific key restrictions.
+Serving pages, content blocks and scientific values retain their existing format.
+
 [Private operational or separate-project material omitted.]
 
 ### Independent qualification and later use

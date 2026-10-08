@@ -17,11 +17,157 @@ use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-const PROFILE: &str = "rhx-bulk-merge-many-v1";
+const PROFILE: &str = "rhx-bulk-merge-many-v2-compact";
+// Matches Core's bounded execution fan-in, not the number of corpus records.
+const MAX_INPUTS: usize = 16;
+
+/// Construction-only byte ownership: JSON strings contain exactly two lowercase
+/// hex characters per byte. Typed string decoding rejects the former numeric
+/// arrays without allocating one JSON value per key byte.
+pub(crate) mod compact_bytes {
+    use super::MAX_WORK_KEY;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    fn encode(bytes: &[u8]) -> std::result::Result<String, &'static str> {
+        if bytes.len() > MAX_WORK_KEY {
+            return Err("compact merge key exceeds legal work envelope");
+        }
+        let mut encoded = String::new();
+        encoded
+            .try_reserve_exact(bytes.len() * 2)
+            .map_err(|_| "cannot reserve compact merge key encoding")?;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for &byte in bytes {
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 15) as usize] as char);
+        }
+        Ok(encoded)
+    }
+
+    fn decode(encoded: &str) -> std::result::Result<Vec<u8>, &'static str> {
+        if encoded.len() > MAX_WORK_KEY * 2
+            || encoded.len() % 2 != 0
+            || !encoded
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err("compact merge key is not bounded canonical lowercase hex");
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(encoded.len() / 2)
+            .map_err(|_| "cannot reserve compact merge key")?;
+        let nibble = |byte: u8| match byte {
+            b'0'..=b'9' => byte - b'0',
+            _ => byte - b'a' + 10,
+        };
+        for pair in encoded.as_bytes().chunks_exact(2) {
+            bytes.push((nibble(pair[0]) << 4) | nibble(pair[1]));
+        }
+        Ok(bytes)
+    }
+
+    pub fn serialize<S: Serializer>(
+        bytes: &[u8],
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let encoded = encode(bytes).map_err(<S::Error as serde::ser::Error>::custom)?;
+        serializer.serialize_str(&encoded)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        decode(&encoded).map_err(<D::Error as serde::de::Error>::custom)
+    }
+
+    pub mod optional {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            bytes: &Option<Vec<u8>>,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            let encoded = bytes
+                .as_deref()
+                .map(encode)
+                .transpose()
+                .map_err(<S::Error as serde::ser::Error>::custom)?;
+            encoded.serialize(serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Option<Vec<u8>>, D::Error> {
+            Option::<String>::deserialize(deserializer)?
+                .map(|encoded| decode(&encoded))
+                .transpose()
+                .map_err(<D::Error as serde::de::Error>::custom)
+        }
+    }
+}
+
+mod bounded_sequence {
+    use super::MAX_INPUTS;
+    use serde::de::{Error, SeqAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+    use std::{fmt, marker::PhantomData};
+
+    // SeqAccess detects EOF before calling this decoder. If another element is
+    // present, reject it without allocating or decoding any of its contents.
+    struct RejectExtra;
+    impl<'de> Deserialize<'de> for RejectExtra {
+        fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+            Err(D::Error::custom(
+                "compact merge sequence exceeds execution fan-in",
+            ))
+        }
+    }
+
+    struct Bounded<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Bounded<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "a sequence of at most {MAX_INPUTS} merge entries"
+            )
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Vec<T>, A::Error> {
+            if sequence.size_hint().is_some_and(|count| count > MAX_INPUTS) {
+                return Err(A::Error::custom(
+                    "compact merge sequence exceeds execution fan-in",
+                ));
+            }
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(MAX_INPUTS)
+                .map_err(|_| A::Error::custom("cannot reserve bounded merge sequence"))?;
+            while values.len() < MAX_INPUTS {
+                match sequence.next_element()? {
+                    Some(value) => values.push(value),
+                    None => return Ok(values),
+                }
+            }
+            let _ = sequence.next_element::<RejectExtra>()?;
+            Ok(values)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<T>, D::Error> {
+        deserializer.deserialize_seq(Bounded(PhantomData))
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Head {
+    #[serde(with = "compact_bytes")]
     key: Vec<u8>,
     value_digest: [u8; 32],
     value_bytes: usize,
@@ -30,7 +176,9 @@ struct Head {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    #[serde(with = "compact_bytes")]
     prefix: Vec<u8>,
+    #[serde(with = "compact_bytes::optional")]
     last_consumed: Option<Vec<u8>>,
     head: Option<Head>,
     closed_and_empty: bool,
@@ -47,16 +195,20 @@ impl Input {
 #[serde(deny_unknown_fields)]
 pub struct MergeManyCursor {
     profile: String,
+    #[serde(deserialize_with = "bounded_sequence::deserialize")]
     inputs: Vec<Input>,
+    #[serde(with = "compact_bytes")]
     output_prefix: Vec<u8>,
     policy: DuplicatePolicy,
     max_cursor_bytes: usize,
     admitted_cursor_bytes: usize,
     initialized: bool,
+    #[serde(with = "compact_bytes::optional")]
     last_output_key: Option<Vec<u8>>,
     pub complete: bool,
     pub rows_written: u64,
     pub duplicates_collapsed: u64,
+    #[serde(deserialize_with = "bounded_sequence::deserialize")]
     pub waiting: Vec<usize>,
 }
 
@@ -71,17 +223,17 @@ fn plus(a: usize, b: usize) -> Result<usize> {
 
 fn json_bytes(length: usize) -> Result<usize> {
     length
-        .checked_mul(4)
+        .checked_mul(2)
         .and_then(|value| value.checked_add(2))
         .ok_or_else(|| fail("resource envelope overflow"))
 }
 
 /// Conservative upper bound for the serialized cursor, including TWO complete
 /// legal work keys per input (head and last consumed), namespace, digest, counts,
-/// waiting ordinal, and the last output key. A byte-array element costs at most
-/// four JSON bytes. Fixed allowances cover field names, punctuation and maximum
-/// decimal integer widths; no opaque value is serialized. Admission therefore
-/// cannot succeed on short initial keys and fail later on a legal long identity.
+/// waiting ordinal, and the last output key. A compact byte costs exactly two
+/// JSON hex characters. Fixed allowances cover field names, punctuation and
+/// maximum decimal integer widths; no opaque value is serialized. This cursor
+/// envelope does not replace the caller's aggregate callback memory admission.
 fn cursor_bound<'a>(
     prefixes: impl Iterator<Item = &'a [u8]>,
     output_prefix: &[u8],
@@ -111,6 +263,9 @@ fn check_names<'a>(
     output: &'a [u8],
     count: usize,
 ) -> Result<()> {
+    if !(1..=MAX_INPUTS).contains(&count) {
+        return Err(fail("input count is outside admitted execution fan-in"));
+    }
     let mut names = Vec::new();
     names
         .try_reserve_exact(plus(count, 1)?)
@@ -190,6 +345,11 @@ impl MergeManyCursor {
             "duplicates_collapsed": self.duplicates_collapsed,
             "waiting": self.waiting,
         })
+    }
+
+    pub(crate) fn admitted_cursor_bytes(&self) -> Result<usize> {
+        self.check()?;
+        Ok(self.admitted_cursor_bytes)
     }
 
     fn check(&self) -> Result<()> {
@@ -494,6 +654,94 @@ mod tests {
     use crate::{bulk_assembly, pages};
     use std::collections::{BTreeMap, BTreeSet};
 
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CompactBytesFixture {
+        #[serde(with = "compact_bytes")]
+        key: Vec<u8>,
+        #[serde(with = "compact_bytes::optional")]
+        optional: Option<Vec<u8>>,
+    }
+
+    #[test]
+    fn compact_bytes_roundtrip_binary_empty_and_null() {
+        for (fixture, encoded) in [
+            (
+                CompactBytesFixture {
+                    key: vec![0, 1, 15, 16, 127, 128, 255],
+                    optional: Some(vec![0, 255]),
+                },
+                r#"{"key":"00010f107f80ff","optional":"00ff"}"#,
+            ),
+            (
+                CompactBytesFixture {
+                    key: vec![],
+                    optional: Some(vec![]),
+                },
+                r#"{"key":"","optional":""}"#,
+            ),
+            (
+                CompactBytesFixture {
+                    key: vec![],
+                    optional: None,
+                },
+                r#"{"key":"","optional":null}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&fixture).unwrap(), encoded);
+            assert_eq!(
+                serde_json::from_str::<CompactBytesFixture>(encoded).unwrap(),
+                fixture
+            );
+        }
+    }
+
+    #[test]
+    fn compact_bytes_reject_legacy_arrays_noncanonical_and_unbounded_strings() {
+        for encoded in [
+            r#"{"key":[0,255],"optional":null}"#,
+            r#"{"key":"00","optional":[0,255]}"#,
+            r#"{"key":"aF","optional":null}"#,
+            r#"{"key":"0","optional":null}"#,
+            r#"{"key":"0g","optional":null}"#,
+            r#"{"key":"é","optional":null}"#,
+            r#"{"key":null,"optional":null}"#,
+            r#"{"key":0,"optional":null}"#,
+            r#"{"key":"00","optional":true}"#,
+            r#"{"key":"00","optional":"FF"}"#,
+            r#"{"key":"00","optional":"f"}"#,
+            r#"{"key":"00","optional":"gg"}"#,
+            r#"{"key":"00","key":"00","optional":null}"#,
+            r#"{"key":"00","optional":null,"optional":null}"#,
+            r#"{"key":"00","optional":null,"extra":0}"#,
+        ] {
+            assert!(serde_json::from_str::<CompactBytesFixture>(encoded).is_err());
+        }
+        let maximum = CompactBytesFixture {
+            key: vec![255; MAX_WORK_KEY],
+            optional: None,
+        };
+        let encoded = serde_json::to_vec(&maximum).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<CompactBytesFixture>(&encoded).unwrap(),
+            maximum
+        );
+        let oversized = "00".repeat(MAX_WORK_KEY + 1);
+        for document in [
+            format!(r#"{{"key":"{oversized}","optional":null}}"#),
+            format!(r#"{{"key":"","optional":"{oversized}"}}"#),
+        ] {
+            assert!(serde_json::from_str::<CompactBytesFixture>(&document).is_err());
+        }
+        assert!(
+            serde_json::to_vec(&CompactBytesFixture {
+                key: vec![0; MAX_WORK_KEY + 1],
+                optional: None,
+            })
+            .is_err()
+        );
+    }
+
     #[derive(Clone, Default)]
     struct Memory {
         work: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -603,6 +851,97 @@ mod tests {
             }
         }
         panic!("fixture did not finish");
+    }
+
+    #[test]
+    fn cursor_uses_compact_strings_for_every_unbounded_byte_vector() {
+        let mut io = Memory::default();
+        put(&mut io, b"a/", b"a", b"first");
+        put(&mut io, b"a/", b"z", b"last");
+        close(&mut io, b"a/");
+        let mut state = cursor(&[b"a/"], DuplicatePolicy::Reject);
+        assert!(!unit(&mut io, &mut state).unwrap());
+        let document = serde_json::to_value(&state).unwrap();
+        assert_eq!(document["profile"], "rhx-bulk-merge-many-v2-compact");
+        assert_eq!(document["inputs"][0]["prefix"], "612f");
+        assert_eq!(document["inputs"][0]["last_consumed"], "612f61");
+        assert_eq!(document["inputs"][0]["head"]["key"], "612f7a");
+        assert_eq!(document["output_prefix"], "6f75742f");
+        assert_eq!(document["last_output_key"], "61");
+        assert!(document["inputs"][0]["head"]["value_digest"].is_array());
+        let encoded = serde_json::to_vec(&state).unwrap();
+        let restored: MergeManyCursor = serde_json::from_slice(&encoded).unwrap();
+        restored.check().unwrap();
+        assert_eq!(serde_json::to_vec(&restored).unwrap(), encoded);
+        for path in [
+            "/inputs/0/prefix",
+            "/inputs/0/last_consumed",
+            "/inputs/0/head/key",
+            "/output_prefix",
+            "/last_output_key",
+        ] {
+            let mut legacy = document.clone();
+            *legacy.pointer_mut(path).unwrap() = serde_json::json!([97]);
+            assert!(serde_json::from_value::<MergeManyCursor>(legacy).is_err());
+        }
+        let text = String::from_utf8(encoded).unwrap();
+        let repeated_head =
+            text.replacen(r#""key":"612f7a""#, r#""key":"612f7a","key":"612f7a""#, 1);
+        assert_ne!(repeated_head, text);
+        assert!(serde_json::from_str::<MergeManyCursor>(&repeated_head).is_err());
+        let mut unknown = document;
+        unknown["inputs"][0]["head"]["extra"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<MergeManyCursor>(unknown).is_err());
+    }
+
+    #[test]
+    fn cursor_sequences_and_initialization_enforce_execution_fan_in() {
+        let prefixes: Vec<Vec<u8>> = (0..MAX_INPUTS).map(|index| vec![index as u8 + 1]).collect();
+        let mut state = MergeManyCursor::new(
+            prefixes.clone(),
+            b"out/".to_vec(),
+            DuplicatePolicy::Reject,
+            usize::MAX,
+        )
+        .unwrap();
+        state.initialized = true;
+        state.waiting = (0..MAX_INPUTS).collect();
+        let encoded = serde_json::to_vec(&state).unwrap();
+        let restored: MergeManyCursor = serde_json::from_slice(&encoded).unwrap();
+        restored.check().unwrap();
+        assert_eq!(restored.inputs.len(), MAX_INPUTS);
+        assert_eq!(restored.waiting.len(), MAX_INPUTS);
+        let document = serde_json::to_value(&state).unwrap();
+        for field in ["inputs", "waiting"] {
+            let mut excessive = document.clone();
+            // A malformed seventeenth element must report the sequence bound,
+            // not attempt to decode an Input/usize (or materialize its body).
+            excessive[field]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"not_an_entry": [0, 1, 2]}));
+            let encoded = serde_json::to_vec(&excessive).unwrap();
+            assert!(
+                serde_json::from_slice::<MergeManyCursor>(&encoded)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("sequence exceeds execution fan-in")
+            );
+            assert!(serde_json::from_value::<MergeManyCursor>(excessive).is_err());
+        }
+        let mut too_many = prefixes;
+        too_many.push(vec![MAX_INPUTS as u8 + 1]);
+        for prefixes in [vec![], too_many] {
+            assert!(
+                MergeManyCursor::new(
+                    prefixes,
+                    b"out/".to_vec(),
+                    DuplicatePolicy::Reject,
+                    usize::MAX,
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -765,11 +1104,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_inputs_and_large_opaque_value_keep_cursor_bounded() {
-        let mut io = Memory::default();
-        let mut empty = cursor(&[], DuplicatePolicy::Reject);
-        assert!(unit(&mut io, &mut empty).unwrap());
-        reopen(&mut empty);
+    fn large_opaque_value_keeps_cursor_bounded() {
         let mut io = Memory::default();
         put(&mut io, b"a/", b"large", &vec![255; MAX_WORK_VALUE]);
         let mut state = cursor(&[b"a/", b"b/"], DuplicatePolicy::Reject);

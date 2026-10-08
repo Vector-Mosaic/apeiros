@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+from datetime import datetime as real_datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -38,7 +39,8 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
         for identity, shape in expected.items():
             profile = fixture.fixture_profile(identity)
             self.assertEqual((profile["owners"], profile["revisions_per_owner"], profile["question_bytes"]), shape)
-            self.assertEqual(profile["creator_admission"], "bounded_lifecycle" if identity in {"tiny-v1", "lifecycle-v1"} else "scale_cost_pending")
+            self.assertEqual(profile["creator_admission"], "bounded_lifecycle" if identity in {"tiny-v1", "lifecycle-v1"}
+                else "bounded_pilot" if identity == "breadth-small-v1" else "scale_cost_pending")
             self.assertEqual(fixture.fixture_profile_digest(identity), hashlib.sha256(canonical_json_bytes(profile)).hexdigest())
             self.assertEqual(profile["resources"]["workers"], 2 if identity == "tiny-v1" else 4)
             self.assertEqual(profile["resources"]["memory_bytes"], 536870912 if identity == "tiny-v1" else 6442450944)
@@ -56,7 +58,6 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
         arguments = dict(job_id="1" * 32, release_sha="2" * 40, native_sha256="3" * 64,
             filesystem_capability_file=Path("/job/filesystem-capability.json"), filesystem_capability_sha256="4" * 64)
         for identity, digest in (("lifecycle-v1", None), ("lifecycle-v1", "0" * 64),
-                ("breadth-small-v1", fixture.fixture_profile_digest("breadth-small-v1")),
                 ("breadth-medium-v1", fixture.fixture_profile_digest("breadth-medium-v1")),
                 ("skew-v1", fixture.fixture_profile_digest("skew-v1"))):
             with self.subTest(identity=identity, digest=digest), patch.object(fixture, "_prepared_source") as prepared, \
@@ -65,6 +66,26 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
                     fixture_profile_id=identity, fixture_profile_sha256=digest)
             prepared.assert_not_called()
             claim.assert_not_called()
+        with ExitStack() as stack:
+            effects = [stack.enter_context(patch.object(fixture, name)) for name in
+                ("_prepared_source", "_admitted_filesystem", "_claim_fixture_root", "_new_store")]
+            with self.assertRaises(contract.RebuildContractError):
+                fixture.create_fixture(Path("/job/fixture"), **arguments,
+                    fixture_profile_id="tiny-v1")
+            for effect in effects:
+                effect.assert_not_called()
+            effects[0].side_effect = RuntimeError("prepared-source sentinel")
+            with self.assertRaisesRegex(RuntimeError, "prepared-source sentinel"):
+                fixture.create_fixture(Path("/job/fixture"), **arguments,
+                    fixture_profile_id="lifecycle-v1",
+                    fixture_profile_sha256=fixture.fixture_profile_digest("lifecycle-v1"))
+            effects[0].assert_called_once()
+            for effect in effects[1:]:
+                effect.assert_not_called()
+        with patch.object(fixture, "_prepared_source", side_effect=RuntimeError("admitted pilot sentinel")), \
+                self.assertRaisesRegex(RuntimeError, "admitted pilot sentinel"):
+            fixture.create_fixture(Path("/job/fixture"), **arguments, fixture_profile_id="breadth-small-v1",
+                fixture_profile_sha256=fixture.fixture_profile_digest("breadth-small-v1"))
         self.assertEqual(fixture._profile_binding("tiny-v1", None), {})
         digest = fixture.fixture_profile_digest("lifecycle-v1")
         argv = ["--fixture-root", "/job/fixture", "--job-id", "1" * 32, "--release-sha", "2" * 40,
@@ -116,10 +137,17 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
             {"items": [item(key) for key in keys[:2]], "has_more": True, "next_after": keys[1]},
             {"items": [item(keys[2])], "has_more": False, "next_after": None},
         ]
-        read, check = Mock(side_effect=copy.deepcopy(pages)), Mock()
-        fixture._assert_pages(read, keys, max_pages=4, check=check)
+        read, check, progress = Mock(side_effect=copy.deepcopy(pages)), Mock(), Mock()
+        fixture._assert_pages(read, keys, max_pages=4, check=check, progress=progress)
         self.assertEqual([call.args[0] for call in read.call_args_list], [None, ["context", "0", 1], keys[1]])
         self.assertEqual(check.call_count, 3)
+        self.assertEqual([call.args[0] for call in progress.call_args_list],
+            ["oracle_pages", "oracle_pages", "oracle_pages", "oracle_streams"])
+        progress.reset_mock()
+        with self.assertRaises(OSError):
+            fixture._assert_pages(Mock(side_effect=OSError("read failure")), keys, max_pages=4,
+                check=lambda: None, progress=progress)
+        progress.assert_not_called()
         cases = [
             [{"items": [item(keys[0])], "has_more": False, "next_after": None}],
             [{"items": [item(keys[0]), item(keys[0])], "has_more": False, "next_after": None}],
@@ -203,11 +231,14 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
         store = SimpleNamespace(direct_recovery_read_scope=scope, read_owner_content_search_page=owner_page,
             read_owner_content_inventory_page=owner_page, read_owner_content_capture_page=capture_page,
             read_context_revision=revision)
-        check = Mock()
-        fixture.verify_rebuilt_fixture(store, oracle, check=check)
+        check, progress = Mock(), []
+        fixture.verify_rebuilt_fixture(store, oracle, check=check, progress=progress.append)
         self.assertTrue(any(kind == "owner" and after is not None for kind, after in calls))
         self.assertTrue(any(kind == "capture" and after is not None for kind, after in calls))
         self.assertEqual(check.call_count, len(calls) + 5)
+        self.assertEqual(progress.count("oracle_pages"), len(calls))
+        self.assertEqual(progress.count("oracle_streams"), 100)
+        self.assertEqual(progress.count("oracle_retained_reads"), 5)
         with self.assertRaises(ValueError):
             fixture.verify_rebuilt_fixture(store, {**oracle, "fixture_profile_sha256": "0" * 64})
 
@@ -246,7 +277,7 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
         variants.extend(replace(report, **{field: False}) for field in (
             "structural_verification_passed", "semantic_verification_passed", "read_only_tree_verified"))
         root = Path("fixed-fixture-contract").resolve()
-        for observed, profile_id in [(row, "tiny-v1") for row in variants] + [(report, "lifecycle-v1")]:
+        for observed, profile_id in [(row, "lifecycle-v1") for row in variants]:
             with self.subTest(report=observed, profile_id=profile_id), ExitStack() as stack:
                 store = Mock()
                 for name, value in {
@@ -270,10 +301,10 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
                     stack.enter_context(patch.object(fixture, "_late_capture", return_value=(14, "capture.first", 15)))
                     captures = stack.enter_context(patch.object(fixture, "_additional_late_capture",
                         side_effect=[("capture.second", 16), ("capture.third", 17)]))
-                phases = []
+                phases, progress = [], []
                 arguments = dict(job_id="1" * 32, release_sha="7" * 40, native_sha256="8" * 64,
                     filesystem_capability_file=root / "filesystem-capability.json",
-                    filesystem_capability_sha256="a" * 64, phase=phases.append)
+                    filesystem_capability_sha256="a" * 64, phase=phases.append, progress=progress.append)
                 if profile_id != "tiny-v1":
                     arguments.update(fixture_profile_id=profile_id, fixture_profile_sha256=fixture.fixture_profile_digest(profile_id))
                 if observed == report:
@@ -287,6 +318,7 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
                     self.assertEqual(phases[-2:], ["final_source_oracle", "request_publication"])
                     if profile_id == "lifecycle-v1":
                         self.assertEqual(writes.call_count, 5)
+                        self.assertEqual(progress, ["context_saves"] * 5)
                         self.assertEqual(captures.call_count, 2)
                         self.assertEqual([call.args[4]["question"] for call in writes.call_args_list],
                             [fixture.SHORT_QUESTION, "Membership absent at this cut.", fixture.SHORT_QUESTION, fixture.SHORT_QUESTION, ""])
@@ -371,6 +403,93 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
         self.assertEqual(create.call_args.kwargs["filesystem_capability_sha256"], "d" * 64)
         with patch("sys.stderr"), self.assertRaises(SystemExit):
             fixture.main(arguments[:-4])
+        delivered = []
+        def fail_creator(*_args, phase, progress, **_kwargs):
+            phase("source_initialization")
+            phase("literal_history")
+            progress("context_saves")
+            raise RuntimeError("original creator failure")
+        with patch.object(fixture, "create_fixture", side_effect=fail_creator), \
+                patch("research_core.retained_rebuild_job.atomic_snapshot", side_effect=OSError("diagnostic failure")), \
+                patch.object(fixture, "_durable_json", side_effect=lambda path, value: delivered.append((path, copy.deepcopy(value)))):
+            self.assertEqual(fixture.main(arguments), 1)
+        self.assertEqual(delivered[-1][1]["error_type"], "RuntimeError")
+        self.assertEqual(delivered[-1][1]["status"], "failed")
+        self.assertEqual(delivered[-1][1]["phase"], "literal_history")
+        snapshots = []
+        def complete_creator(*_args, phase, **_kwargs):
+            phase("source_initialization")
+            phase("request_publication")
+            return {"request_sha256": "e" * 64}
+        with patch.object(fixture, "create_fixture", side_effect=complete_creator), \
+                patch("research_core.retained_rebuild_job.atomic_snapshot", side_effect=lambda path, value: snapshots.append(copy.deepcopy(value))), \
+                patch.object(fixture, "_durable_json", side_effect=OSError("terminal delivery failed")), \
+                self.assertRaises(OSError):
+            fixture.main(arguments)
+        self.assertTrue(snapshots)
+        self.assertTrue(all(snapshot["status"] == "active" for snapshot in snapshots))
+        with tempfile.TemporaryDirectory(prefix="rh-creator-progress-") as directory:
+            retained = Path(directory) / "fixture-result.json"
+            fixture._durable_json(retained, {"status": "failed"})
+            clock = [10.0]
+            wall = ["2026-10-08T01:00:00.000000+00:00"]
+            with patch.object(fixture.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(fixture, "datetime", wraps=real_datetime) as utc:
+                utc.now.side_effect = lambda _zone: real_datetime.fromisoformat(wall[0])
+                observer = fixture._CreatorProgress(Path(directory), job_id="1" * 32,
+                    release_sha="2" * 40, profile=fixture.fixture_profile("lifecycle-v1"),
+                    binding={"fixture_profile_id": "lifecycle-v1",
+                        "fixture_profile_sha256": fixture.fixture_profile_digest("lifecycle-v1")})
+                observer.publish = Mock(wraps=observer.publish)
+                observer.phase("literal_history")
+                initial = loads_strict_json_object(observer.path.read_bytes())
+                self.assertEqual(initial["observed_at"], "2026-10-08T01:00:00.000000Z")
+                self.assertIsNone(initial["last_advance_at"])
+                wall[0] = "2026-10-08T01:00:01.000000+00:00"
+                observer.advance("context_saves")
+                observer.advance("context_saves")
+                self.assertEqual(observer.publish.call_count, 1)
+                clock[0] = 11.1
+                wall[0] = "2026-10-08T01:00:02.000000+00:00"
+                observer.advance("context_saves")
+                self.assertEqual(observer.publish.call_count, 2)
+                active = loads_strict_json_object(observer.path.read_bytes())
+                self.assertEqual(active["counters"]["context_saves"], {"completed": 3, "total": 5})
+                self.assertEqual(active["counters"]["oracle_streams"]["total"], 100)
+                self.assertEqual(active["counters"]["oracle_pages"]["limit"], 2044)
+                self.assertEqual(active["observed_at"], "2026-10-08T01:00:02.000000Z")
+                self.assertEqual(active["last_advance_at"], active["observed_at"])
+                clock[0] = 12.0
+                wall[0] = "2026-10-08T01:00:03.000000+00:00"
+                observer.phase("bound_backup")
+                clock[0] = 14.0
+                wall[0] = "2026-10-08T01:00:04.000000+00:00"
+                observer.finish("failed")
+                failed = loads_strict_json_object(observer.path.read_bytes())
+                self.assertEqual(failed["status"], "failed")
+                self.assertEqual(failed["phase_seconds"], {"literal_history": 2.0, "bound_backup": 2.0})
+                self.assertEqual(failed["elapsed_seconds"], 4.0)
+                self.assertEqual(failed["observed_at"], "2026-10-08T01:00:04.000000Z")
+                self.assertEqual(failed["last_advance_at"], "2026-10-08T01:00:03.000000Z")
+                self.assertEqual(loads_strict_json_object(retained.read_bytes()), {"status": "failed"})
+                observer.publish.side_effect = OSError("diagnostic delivery failed")
+                observer.finish("failed")
+                self.assertFalse(observer.value["diagnostics_complete"])
+                observer.publish.side_effect = None
+                clock[0] = float("nan")
+                observer.finish("failed")
+                unavailable = loads_strict_json_object(observer.path.read_bytes())
+                self.assertIsNone(unavailable["elapsed_seconds"])
+                self.assertFalse(unavailable["diagnostics_complete"])
+                clock[0] = 15.0
+                utc.now.side_effect = OSError("UTC clock unavailable")
+                observer.finish("failed")
+                unavailable = loads_strict_json_object(observer.path.read_bytes())
+                self.assertIsNone(unavailable["observed_at"])
+                self.assertEqual(unavailable["elapsed_seconds"], 5.0)
+                self.assertEqual(unavailable["status"], "failed")
+                self.assertFalse(unavailable["diagnostics_complete"])
+            retained.chmod(0o600)  # Only this tiny test-owned document.
 
     def test_long_unicode_value_is_present_in_both_real_projection_variants(self):
         reference = {"kind": "context", "identity": fixture.CONTEXT, "revision": 1,

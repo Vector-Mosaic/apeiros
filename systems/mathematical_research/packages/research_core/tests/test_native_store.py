@@ -689,7 +689,8 @@ class NativeStoreColdOpenTests(unittest.TestCase):
                 connection.execute("COMMIT")
             saved = connection.execute("SELECT state FROM rhx_bulk_cursor WHERE scope=?", (scope,)).fetchone()[0]
             self.assertLess(len(saved), 3 * 1024 * 1024)
-            cursor = json.loads(saved)
+            self.assertEqual(saved[:24], b"RHXCUR03" + bytes(16))
+            cursor = json.loads(saved[24:])
             self.assertEqual(cursor["state"]["kind"], "json")
             json_cursor = cursor["state"]["cursor"]
             self.assertIsNone(json_cursor["reference"])
@@ -707,7 +708,7 @@ class NativeStoreColdOpenTests(unittest.TestCase):
             # the owned destination body: a warm rejection must come from the
             # exact TreeRef comparison, not from rehashing that SQL body.
             frontier["count"] += 1
-            changed = json.dumps(cursor, separators=(",", ":")).encode()
+            changed = saved[:24] + json.dumps(cursor, separators=(",", ":")).encode()
             corrupt = body[:-1] + bytes([body[-1] ^ 1])
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("UPDATE rhx_bulk_cursor SET state=? WHERE scope=?", (changed, scope))
@@ -748,7 +749,7 @@ class NativeStoreColdOpenTests(unittest.TestCase):
             connection.execute("BEGIN IMMEDIATE")
             result = builder.reduce(step)
             self.assertFalse(result["step"]["completed"])
-            resumed = json.loads(connection.execute("SELECT state FROM rhx_bulk_cursor WHERE scope=?", (scope,)).fetchone()[0])
+            resumed = json.loads(connection.execute("SELECT state FROM rhx_bulk_cursor WHERE scope=?", (scope,)).fetchone()[0][24:])
             reference = resumed["state"]["cursor"]["reference"]
             self.assertEqual((reference["sha256"], reference["utf8_bytes"]), (digest, total))
             connection.execute("COMMIT")

@@ -150,12 +150,35 @@ def resource_plan(request: Mapping[str, Any]) -> dict[str, int]:
     native = total // 2
     batch = min(64 * 1024 * 1024, max(16 * 1024 * 1024, total // 32))
     cache = native // 4
-    cursor = max(0, min((native - cache) // 2, native - cache - 4 * batch))
-    # Conservative allowance for the native 2,000,256-byte legal key and the
-    # actual bounded namespace grammar. Native independently checks its exact
-    # serialized cursor cost; this is not a smaller accepted scientific key.
-    head = 2 * 1024 * 1024
-    fan_in = max(0, min(16, (cursor - (1028 + 4 * head + 4096)) // (1030 + 8 * head + 4096)))
+    from .retained_rebuild_run_pump import RunPump, _MAX_WORK_KEY, _OUTPUT
+
+    # Match native bulk_merge_many::cursor_bound and the shared write/reopen
+    # bulk_packed::admit_continuation reservation. RHXCUR03 stores bounded keys
+    # as hex strings; the eightfold charge covers the complete compact frontier,
+    # not just the cursor's current serialized length. Use the pump's real fixed
+    # namespaces and the full native legal key envelope, never observed short
+    # keys or a smaller scientific admission bound.
+    key = _MAX_WORK_KEY
+    prefix, output = len(RunPump._input_prefix(0)), len(_OUTPUT)
+    cursor_base = 1024 + (2 * output + 2) + (2 * key + 2)
+    cursor_input = 1024 + (2 * prefix + 2) + 2 * (2 * key + 2)
+    # Each possibly full input needs its namespace/boundary, compact binding
+    # decode, descriptor copies, and immutable body/index/boundary residency.
+    window = (prefix + key + 1024
+              + (4 * (4 * key + 1024) + 512)
+              + (2 * key + 256)
+              + (batch + 4 * (batch // 16 + 1) + 2 * key + 4096))
+    # Reserve the *next* complete output buffer and all boundary key copies on
+    # persistence as well as reopen. Cursor-only admission would overcommit once
+    # the queued windows filled, even though its initial empty cursor fitted.
+    fixed = 3 * batch + output + 1024 + 3 * key + batch
+    fan_in = 0
+    cursor = 0
+    for candidate in range(1, 17):
+        extent = cursor_base + candidate * cursor_input
+        if fixed + 8 * extent + candidate * window > native - cache:
+            break
+        fan_in, cursor = candidate, extent
     return {"native_bytes": native, "sqlite_cache_bytes": total // 24,
             "run_cache_bytes": total // 8, "transport_bytes": total // 4,
             "native_cache_bytes": cache, "max_cursor_bytes": cursor,
@@ -195,7 +218,7 @@ def native_configuration(request: Mapping[str, Any]) -> dict[str, Any]:
 def assembly_configuration(request: Mapping[str, Any]) -> dict[str, Any]:
     plan = resource_plan(request)
     if plan["merge_fan_in"] < 2:
-        raise RebuildContractError("selected aggregate budget cannot reserve two legal merge heads",
+        raise RebuildContractError("selected aggregate budget cannot reserve two legal merge heads and packed continuation windows",
                                    reason="resource_budget", operation="configure")
     return {"action": "configure_assembly", "memory_bytes": plan["native_bytes"],
             "cache_bytes": plan["native_cache_bytes"], "packed_target_bytes": plan["packed_target_bytes"],

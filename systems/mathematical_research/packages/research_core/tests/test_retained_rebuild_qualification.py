@@ -7,6 +7,7 @@ on RH staging; no native runtime, profile or source-auth success is inferred.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 from pathlib import Path
@@ -14,6 +15,7 @@ import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from research_core.json_support import canonical_json_bytes
 from research_core.owner_content_projection import projection_profile_digest
@@ -153,9 +155,26 @@ class QualificationCompositionTests(unittest.TestCase):
         return self.owner.step({"max_units": 1, "max_bytes": 65536})
 
     def test_every_component_must_complete_and_reopen_does_not_restart(self):
+        completing = [False]
+        entered = []
+        @contextmanager
+        def graph_completion():
+            self.assertEqual(self.owner.status()["phase"], "graph")
+            entered.append("graph")
+            completing[0] = True
+            try:
+                yield
+            finally:
+                completing[0] = False
         for current, following in zip(PHASES, PHASES[1:]):
             self.assertEqual(self.owner.status()["phase"], current)
-            result = self.step()
+            save = self.owner._save
+            def checkpoint(state):
+                self.assertEqual(completing[0], current == "graph")
+                save(state)
+            with patch.object(self.owner, "_save", side_effect=checkpoint):
+                result = self.owner.step({"max_units": 1, "max_bytes": 65536}, graph_completion=graph_completion)
+            self.assertFalse(completing[0])
             self.assertEqual(result["phase"], following)
             self.assertEqual(result["qualification_complete"], following == "complete")
             self.reopen()
@@ -163,25 +182,42 @@ class QualificationCompositionTests(unittest.TestCase):
         self.assertEqual(set(result["components"]), set(PHASES[:-1]))
         self.assertEqual(len(result["qualification_sha256"]), 64)
         self.assertEqual(self.step(), result)
+        self.assertEqual(entered, ["graph"])
 
     def test_failed_unit_rolls_back_component_output_and_composite_cursor(self):
         while self.owner.status()["phase"] != "graph":
             self.step()
         before = self.owner.status()
         self.owner.fail = "graph"
+        completing = [False]
+        @contextmanager
+        def graph_completion():
+            completing[0] = True
+            try:
+                yield
+            finally:
+                completing[0] = False
         with self.assertRaisesRegex(QualificationError, "injected"):
-            self.step()
+            self.owner.step({"max_units": 1, "max_bytes": 65536}, graph_completion=graph_completion)
+        self.assertFalse(completing[0])
         self.assertEqual(self.owner.status(), before)
         self.assertIsNone(self.db.execute("SELECT 1 FROM fixture_component WHERE name='graph'").fetchone())
         self.reopen()
         self.assertEqual(self.step()["phase"], "preservation")
 
     def test_stop_and_deadline_do_not_advance_any_component(self):
-        for options in ({"stop_requested": lambda: True}, {"deadline_monotonic": 1}):
-            result = self.owner.step({"max_units": 1, "max_bytes": 65536, **options})
-            self.assertTrue(result["stopped"])
-            self.assertEqual(result["checkpoint_sequence"], 0)
-            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM fixture_component").fetchone()[0], 0)
+        for phase in ("input", "graph"):
+            while self.owner.status()["phase"] != phase:
+                self.step()
+            before = self.owner.status()
+            rows = list(self.db.execute("SELECT name,done FROM fixture_component ORDER BY name"))
+            for options in ({"stop_requested": lambda: True}, {"deadline_monotonic": 1}):
+                completion = Mock(side_effect=AssertionError("unadmitted graph completion"))
+                result = self.owner.step({"max_units": 1, "max_bytes": 65536, **options}, graph_completion=completion)
+                self.assertTrue(result["stopped"])
+                self.assertEqual(result["checkpoint_sequence"], before["checkpoint_sequence"])
+                self.assertEqual(list(self.db.execute("SELECT name,done FROM fixture_component ORDER BY name")), rows)
+                completion.assert_not_called()
 
     def test_artifact_guard_is_required_even_after_completion(self):
         while not self.owner.status()["qualification_complete"]:

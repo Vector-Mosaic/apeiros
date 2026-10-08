@@ -13,10 +13,11 @@ use std::sync::{Arc, Mutex};
 pub const MAX_BATCH: usize = 64 * 1024 * 1024;
 pub type Shared = Arc<Mutex<Assembly>>;
 
-// Admission covers the existing strict JSON Value tree, the typed cursor and
-// encoding scratch. It is deliberately based on the actual saved document, not
-// the reducer's maximum legal serialized cursor or the size of the corpus.
+// Generic cursors retain their strict JSON Value-tree charge. Compact merge
+// cursors reserve their complete bounded frontier once, using direct typed
+// strings rather than a per-byte Value tree. Neither charge scales with corpus.
 const CURSOR_JSON_FACTOR: usize = 64;
+const COMPACT_CURSOR_FACTOR: usize = 8;
 const BINDING_JSON_LIMIT: usize = 8 * MAX_WORK_KEY + 1024;
 
 fn base_workspace(max_batch: usize) -> Result<usize> {
@@ -58,15 +59,163 @@ pub fn cursor_charge(db: Db, scope: &[u8], assembly: &Shared) -> Result<usize> {
     if q.step()? {
         return Err("duplicate packed callback cursor".into());
     }
-    admit_cursor_extent(raw_bytes, assembly)
+    drop(q);
+    // Gate even SQLite's header extraction before it can materialize a corrupt
+    // oversized BLOB. Every supported codec reserves at least this lower bound;
+    // the exact native frontier/header check follows without trusting its claim.
+    let payload = raw_bytes
+        .checked_sub(crate::bulk_assembly::CURSOR_HEADER_BYTES)
+        .filter(|n| *n > 0)
+        .ok_or("packed cursor frame is truncated")?;
+    {
+        let a = assembly.lock().map_err(|_| "packed residency poisoned")?;
+        let minimum = payload
+            .checked_mul(COMPACT_CURSOR_FACTOR)
+            .and_then(|n| base_workspace(a.max_batch_bytes).ok()?.checked_add(n))
+            .ok_or("packed cursor minimum reservation overflow")?;
+        if minimum > a.memory_bytes - a.cache_bytes {
+            return Err("packed cursor extent exceeds callback reservation".into());
+        }
+    }
+    let mut q = db.prepare(
+        "SELECT substr(state,1,24) FROM main.rhx_bulk_cursor WHERE scope=?",
+        &[Bind::Blob(scope)],
+    )?;
+    if !q.step()? {
+        return Err("packed callback cursor disappeared".into());
+    }
+    let header = crate::bulk_assembly::cursor_header(&q.blob(0)?, raw_bytes)?;
+    if q.step()? {
+        return Err("duplicate packed callback cursor".into());
+    }
+    admit_continuation(db, scope, header, assembly)
 }
 
-/// The exact cursor about to be persisted must be reopenable under this same
-/// execution profile. Future-window reservation owns construction scratch;
-/// this is the final persistence check, not a substitute for that admission.
-pub fn admit_cursor_extent(raw_bytes: usize, assembly: &Shared) -> Result<usize> {
-    let a = assembly.lock().map_err(|_| "packed residency poisoned")?;
-    cursor_bytes_charge(raw_bytes, a.max_batch_bytes, a.memory_bytes - a.cache_bytes)
+fn cursor_reservation(
+    header: crate::bulk_assembly::CursorHeader,
+    max_batch: usize,
+    limit: usize,
+) -> Result<usize> {
+    if !header.compact_merge {
+        return cursor_bytes_charge(header.payload_bytes, max_batch, limit);
+    }
+    // The closed MergeMany codec contains bounded scalar lists and hex strings,
+    // not a Value tree per byte. Reserve the entire native-derived legal frontier
+    // once, including decode/encode buffers, typed keys, heap and key copies.
+    let charged = header
+        .reserved_payload_bytes
+        .checked_mul(COMPACT_CURSOR_FACTOR)
+        .ok_or("compact cursor reservation overflow")?;
+    if base_workspace(max_batch)?
+        .checked_add(charged)
+        .is_none_or(|n| n > limit)
+    {
+        return Err("compact cursor frontier exceeds callback reservation".into());
+    }
+    Ok(charged)
+}
+
+fn window_reservation(bytes: usize, records: u64, first: usize, last: usize) -> Result<usize> {
+    let index = usize::try_from(records)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_mul(std::mem::size_of::<u32>()))
+        .ok_or("packed window index reservation overflow")?;
+    bytes
+        .checked_add(index)
+        .and_then(|n| n.checked_add(first))
+        .and_then(|n| n.checked_add(last))
+        .and_then(|n| n.checked_add(4096))
+        .ok_or("packed window reservation overflow".into())
+}
+
+/// One allocation owner for persisted continuation and next callback. Reads
+/// only fixed extents/counters; immutable body authentication remains in load().
+/// Native admission binds max_key_bytes to the verified body, and load rechecks
+/// that independent binding before returning any key to a reducer.
+pub fn admit_continuation(
+    db: Db,
+    scope: &[u8],
+    header: crate::bulk_assembly::CursorHeader,
+    assembly: &Shared,
+) -> Result<usize> {
+    let (batch, limit) = {
+        let a = assembly.lock().map_err(|_| "packed residency poisoned")?;
+        (a.max_batch_bytes, a.memory_bytes - a.cache_bytes)
+    };
+    let mut required = base_workspace(batch)?
+        .checked_add(cursor_reservation(header, batch, limit)?)
+        .ok_or("packed continuation reservation overflow")?;
+    let mut add = |bytes: usize| -> Result<()> {
+        required = required
+            .checked_add(bytes)
+            .ok_or("packed continuation reservation overflow")?;
+        if required > limit {
+            return Err(format!(
+                "packed continuation memory admission required_bytes={required} callback_limit_bytes={limit}"
+            ));
+        }
+        Ok(())
+    };
+    let mut q = db.prepare("SELECT length(s.stream),coalesce(length(s.last_key),0),coalesce(length(s.batch_binding),0),s.batch_binding IS NOT NULL,i.byte_count,i.record_count,length(i.first_key),length(i.last_key),length(i.body),i.max_key_bytes,typeof(i.byte_count) FROM main.rhx_bulk_packed_state s LEFT JOIN main.rhx_bulk_packed_input i ON i.scope=s.scope AND i.stream=s.stream AND i.ordinal=s.read_ordinal WHERE s.scope=? ORDER BY s.stream", &[Bind::Blob(scope)])?;
+    while q.step()? {
+        let number = |index| {
+            q.integer(index)
+                .and_then(|n| usize::try_from(n).map_err(|_| "packed extent overflow".into()))
+        };
+        let prefix = number(0)?;
+        let last = number(1)?;
+        if prefix == 0 || prefix.checked_add(last).is_none_or(|n| n > MAX_WORK_KEY) {
+            return Err("packed continuation namespace/boundary differs".into());
+        }
+        add(prefix + last + 1024)?;
+        if q.integer(3)? == 0 {
+            if q.text(10)? != "null" {
+                return Err("packed unbound input window is present".into());
+            }
+            continue;
+        }
+        if q.text(10)? != "integer" {
+            return Err("packed committed window is absent".into());
+        }
+        let bytes = number(4)?;
+        let records = q.integer(5)?;
+        let first = number(6)?;
+        let last = number(7)?;
+        let maximum = number(9)?;
+        if bytes == 0
+            || bytes > batch
+            || number(8)? != bytes
+            || records == 0
+            || records > (bytes / 16) as u64
+            || first > maximum
+            || last > maximum
+            || prefix.checked_add(maximum).is_none_or(|n| n > MAX_WORK_KEY)
+        {
+            return Err("packed continuation window envelope differs".into());
+        }
+        add(binding_bytes_charge(number(2)?)?)?;
+        add(first + last + 256)?;
+        add(window_reservation(bytes, records, first, last)?)?;
+        if !header.compact_merge {
+            add(future_key_charge(prefix, maximum)?)?;
+        }
+    }
+    let mut q = db.prepare(
+        "SELECT length(stream) FROM main.rhx_bulk_packed_modes WHERE scope=? AND direction=1",
+        &[Bind::Blob(scope)],
+    )?;
+    while q.step()? {
+        let prefix =
+            usize::try_from(q.integer(0)?).map_err(|_| "packed output namespace overflow")?;
+        if prefix == 0 || prefix > MAX_WORK_KEY {
+            return Err("packed output namespace differs".into());
+        }
+        // One complete next output buffer plus first/prior/replacement keys.
+        // This is reserved on persistence too, before that buffer exists.
+        add(prefix + 1024 + 3 * MAX_WORK_KEY + batch)?;
+    }
+    Ok(required)
 }
 
 fn binding_bytes_charge(raw_bytes: usize) -> Result<usize> {
@@ -87,6 +236,9 @@ fn decode_binding(raw: &[u8], limit: usize) -> Result<BatchBinding> {
     let binding: BatchBinding = serde_json::from_slice(raw)
         .map_err(|_| "packed binding has a different closed JSON shape")?;
     binding.check(limit)?;
+    if binding.max_key_bytes.is_none() {
+        return Err("packed binding lacks native maximum-key admission".into());
+    }
     Ok(binding)
 }
 
@@ -134,8 +286,11 @@ struct BatchBinding {
     sha256: String,
     byte_count: usize,
     record_count: u64,
+    #[serde(with = "crate::bulk_merge_many::compact_bytes")]
     first_key: Vec<u8>,
+    #[serde(with = "crate::bulk_merge_many::compact_bytes")]
     last_key: Vec<u8>,
+    max_key_bytes: Option<usize>,
 }
 
 impl BatchBinding {
@@ -152,6 +307,9 @@ impl BatchBinding {
             || self.first_key.len() > MAX_WORK_KEY
             || self.last_key.len() > MAX_WORK_KEY
             || self.first_key > self.last_key
+            || self.max_key_bytes.is_some_and(|n| {
+                n > MAX_WORK_KEY || n < self.first_key.len() || n < self.last_key.len()
+            })
         {
             return Err("packed batch binding exceeds its legal envelope".into());
         }
@@ -328,7 +486,7 @@ impl Assembly {
 }
 
 pub fn prepare(db: Db) -> Result<()> {
-    db.execute("CREATE TABLE IF NOT EXISTS main.rhx_bulk_packed_input(scope BLOB NOT NULL,stream BLOB NOT NULL,ordinal INTEGER NOT NULL,sha256 TEXT NOT NULL,byte_count INTEGER NOT NULL,record_count INTEGER NOT NULL,first_key BLOB NOT NULL,last_key BLOB NOT NULL,body BLOB NOT NULL,PRIMARY KEY(scope,stream,ordinal)) WITHOUT ROWID", &[])?;
+    db.execute("CREATE TABLE IF NOT EXISTS main.rhx_bulk_packed_input(scope BLOB NOT NULL,stream BLOB NOT NULL,ordinal INTEGER NOT NULL,sha256 TEXT NOT NULL,byte_count INTEGER NOT NULL,record_count INTEGER NOT NULL,first_key BLOB NOT NULL,last_key BLOB NOT NULL,body BLOB NOT NULL,max_key_bytes INTEGER NOT NULL,PRIMARY KEY(scope,stream,ordinal)) WITHOUT ROWID", &[])?;
     db.execute("CREATE TABLE IF NOT EXISTS main.rhx_bulk_packed_state(scope BLOB NOT NULL,stream BLOB NOT NULL,next_ordinal INTEGER NOT NULL,total_records INTEGER NOT NULL,read_ordinal INTEGER NOT NULL,read_offset INTEGER NOT NULL,read_records INTEGER NOT NULL,consumed_records INTEGER NOT NULL,last_key BLOB,closed INTEGER NOT NULL,batch_binding BLOB,PRIMARY KEY(scope,stream)) WITHOUT ROWID", &[])?;
     db.execute("CREATE TABLE IF NOT EXISTS main.rhx_bulk_packed_output(seq INTEGER PRIMARY KEY AUTOINCREMENT,scope BLOB NOT NULL,stream BLOB NOT NULL,sha256 TEXT NOT NULL,byte_count INTEGER NOT NULL,record_count INTEGER NOT NULL,first_key BLOB NOT NULL,last_key BLOB NOT NULL,body BLOB NOT NULL)", &[])?;
     db.execute("CREATE INDEX IF NOT EXISTS main.rhx_bulk_packed_output_scope ON rhx_bulk_packed_output(scope,seq)", &[])?;
@@ -417,7 +575,7 @@ pub fn record(raw: &[u8], offset: usize) -> Result<(&[u8], &[u8], usize)> {
     ))
 }
 
-fn verify(raw: Vec<u8>, binding: BatchBinding, limit: usize) -> Result<VerifiedRun> {
+fn verify(raw: Vec<u8>, mut binding: BatchBinding, limit: usize) -> Result<VerifiedRun> {
     binding.check(limit)?;
     if raw.len() != binding.byte_count || crate::model::digest(&raw) != binding.sha256 {
         return Err("packed admitted hash/extent differs".into());
@@ -456,6 +614,13 @@ fn verify(raw: Vec<u8>, binding: BatchBinding, limit: usize) -> Result<VerifiedR
     if count != binding.record_count || last != Some(binding.last_key.as_slice()) {
         return Err("packed admitted count/last boundary differs".into());
     }
+    if binding
+        .max_key_bytes
+        .is_some_and(|expected| expected != max_key_bytes)
+    {
+        return Err("packed native maximum key differs from authenticated body".into());
+    }
+    binding.max_key_bytes = Some(max_key_bytes);
     Ok(VerifiedRun {
         bytes: raw,
         offsets,
@@ -556,6 +721,7 @@ fn dispatch_request(
                 record_count: records,
                 first_key,
                 last_key,
+                max_key_bytes: None,
             };
             binding.check(limit)?;
             Ok(verify(raw.to_vec(), binding, limit)?.binding.metadata())
@@ -579,9 +745,11 @@ fn dispatch_request(
                 record_count: records,
                 first_key: first_key.clone(),
                 last_key: last_key.clone(),
+                max_key_bytes: None,
             };
             binding.check(limit)?;
-            let verified = Arc::new(verify(raw.to_vec(), binding.clone(), limit)?);
+            let verified = Arc::new(verify(raw.to_vec(), binding, limit)?);
+            let binding = &verified.binding;
             if stream
                 .len()
                 .checked_add(verified.max_key_bytes)
@@ -619,7 +787,7 @@ fn dispatch_request(
             }
             db.execute("INSERT INTO main.rhx_bulk_packed_modes(scope,stream,direction,last_key) VALUES(?,?,0,?) ON CONFLICT(scope,stream,direction) DO UPDATE SET last_key=excluded.last_key",&[Bind::Blob(&scope),Bind::Blob(&stream),Bind::Blob(&last_key)])?;
             db.execute_exact(
-                "INSERT INTO main.rhx_bulk_packed_input VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO main.rhx_bulk_packed_input VALUES(?,?,?,?,?,?,?,?,?,?)",
                 &[
                     Bind::Blob(&scope),
                     Bind::Blob(&stream),
@@ -630,10 +798,15 @@ fn dispatch_request(
                     Bind::Blob(&first_key),
                     Bind::Blob(&last_key),
                     Bind::Blob(raw),
+                    Bind::Int(verified.max_key_bytes as u64),
                 ],
                 1,
             )?;
             db.execute_exact("UPDATE main.rhx_bulk_packed_state SET next_ordinal=?,total_records=?,batch_binding=? WHERE scope=? AND stream=? AND next_ordinal=? AND batch_binding IS NULL",&[Bind::Int(ordinal.checked_add(1).ok_or("packed ordinal overflow")?),Bind::Int(total),Bind::Blob(&saved_binding),Bind::Blob(&scope),Bind::Blob(&stream),Bind::Int(ordinal)],1)?;
+            // Feeding a new segment must preserve the same next-callback
+            // envelope as writing a reducer checkpoint. Failure rolls back its
+            // queue row, binding and caller feed cursor together.
+            cursor_charge(db, &scope, assembly)?;
             let mut state = assembly.lock().map_err(|_| "packed residency poisoned")?;
             state.authenticated_bytes = state.authenticated_bytes.saturating_add(raw.len() as u64);
             state.admitted_records = state.admitted_records.saturating_add(records);
@@ -657,6 +830,7 @@ fn dispatch_request(
                 &[Bind::Blob(&scope), Bind::Blob(&stream)],
             )?;
             db.execute_exact("UPDATE main.rhx_bulk_packed_state SET closed=1 WHERE scope=? AND stream=? AND next_ordinal=? AND total_records=? AND closed=0",&[Bind::Blob(&scope),Bind::Blob(&stream),Bind::Int(ordinal),Bind::Int(records)],1)?;
+            cursor_charge(db, &scope, assembly)?;
             Ok(json!({"closed":true,"batches":ordinal,"records":records}))
         }
     }
@@ -691,8 +865,6 @@ pub struct PackedIo {
     shared: Shared,
     inputs: BTreeMap<Vec<u8>, Input>,
     outputs: BTreeMap<Vec<u8>, Output>,
-    workspace: usize,
-    workspace_limit: usize,
     max_batch: usize,
     target: usize,
     output_limit: usize,
@@ -703,25 +875,17 @@ impl PackedIo {
         if !db.in_transaction() || scope.is_empty() || scope.len() > 128 {
             return Err("packed callback requires enclosing transaction and scope".into());
         }
-        let (workspace_limit, max_batch, target) = {
+        let (max_batch, target) = {
             let a = shared.lock().map_err(|_| "packed residency poisoned")?;
-            (
-                a.memory_bytes - a.cache_bytes,
-                a.max_batch_bytes,
-                a.packed_target_bytes,
-            )
+            (a.max_batch_bytes, a.packed_target_bytes)
         };
-        let cursor_bytes = cursor_charge(db, scope, &shared)?;
+        cursor_charge(db, scope, &shared)?;
         let mut io = Self {
             db,
             scope: scope.to_vec(),
             shared,
             inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
-            // Two selected/duplicate values and an independent SQL output copy
-            // are separate from actual cursor decoding/residency admission.
-            workspace: base_workspace(max_batch)? + cursor_bytes,
-            workspace_limit,
             max_batch,
             target,
             output_limit: MAX_BATCH,
@@ -742,7 +906,6 @@ impl PackedIo {
             }
             // Existing boundaries are charged from physical extents before
             // copying. A loaded window separately reserves its future maximum.
-            io.charge(prefix_bytes + last_bytes + 1024)?;
             let prefix = q.blob(0)?;
             named(scope, &prefix)?;
             let last = if q.text(9)? == "null" {
@@ -758,7 +921,7 @@ impl PackedIo {
                 }
                 let raw_bytes = usize::try_from(q.integer(14)?)
                     .map_err(|_| "packed binding extent overflow")?;
-                io.charge(binding_bytes_charge(raw_bytes)?)?;
+                binding_bytes_charge(raw_bytes)?;
                 Some(decode_binding(&q.blob(10)?, max_batch)?)
             };
             if q.integer(8)? > 1 {
@@ -824,7 +987,6 @@ impl PackedIo {
             {
                 return Err("packed output namespace/boundary exceeds legal envelope".into());
             }
-            io.charge(prefix_bytes + 1024 + 2 * MAX_WORK_KEY)?;
             let prefix = q.blob(0)?;
             named(scope, &prefix)?;
             let last = if q.text(2)? == "null" {
@@ -856,19 +1018,6 @@ impl PackedIo {
             );
         }
         Ok(io)
-    }
-    fn charge(&mut self, bytes: usize) -> Result<()> {
-        self.workspace = self
-            .workspace
-            .checked_add(bytes)
-            .ok_or("packed workspace overflow")?;
-        if self.workspace > self.workspace_limit {
-            return Err(format!(
-                "packed callback memory admission required_bytes={} callback_limit_bytes={}",
-                self.workspace, self.workspace_limit
-            ));
-        }
-        Ok(())
     }
     pub fn set_output_limit(&mut self, limit: usize) -> Result<()> {
         check_output_limit(self.target, limit)?;
@@ -908,7 +1057,7 @@ impl PackedIo {
             return Ok(());
         }
         let ordinal = input.ordinal;
-        let mut q=self.db.prepare("SELECT sha256,byte_count,record_count,first_key,last_key,length(sha256),length(first_key),length(last_key),length(body),typeof(body) FROM main.rhx_bulk_packed_input WHERE scope=? AND stream=? AND ordinal=?",&[Bind::Blob(&self.scope),Bind::Blob(prefix),Bind::Int(ordinal)])?;
+        let mut q=self.db.prepare("SELECT sha256,byte_count,record_count,first_key,last_key,length(sha256),length(first_key),length(last_key),length(body),typeof(body),max_key_bytes FROM main.rhx_bulk_packed_input WHERE scope=? AND stream=? AND ordinal=?",&[Bind::Blob(&self.scope),Bind::Blob(prefix),Bind::Int(ordinal)])?;
         if !q.step()? {
             return Err("packed unconsumed batch disappeared".into());
         }
@@ -927,19 +1076,22 @@ impl PackedIo {
             || q.integer(2)? != expected.record_count
             || q.integer(8)? != expected.byte_count as u64
             || q.text(9)? != "blob"
+            || Some(usize::try_from(q.integer(10)?).map_err(|_| "packed maximum key overflow")?)
+                != expected.max_key_bytes
         {
             return Err("packed physical descriptor differs from committed admission".into());
         }
-        // Descriptor copies must be admitted before blob(), even when the run's
-        // immutable body is already resident. The saved independent binding was
-        // itself bounded and validated during constructor admission.
-        self.charge(first_bytes + last_bytes + 256)?;
+        // All window copies were reserved by the shared continuation admission,
+        // including cache hits. Recheck their independent binding before use.
         let binding = BatchBinding {
             sha256: q.text(0)?,
             byte_count: usize::try_from(q.integer(1)?).map_err(|_| "packed extent overflow")?,
             record_count: q.integer(2)?,
             first_key: q.blob(3)?,
             last_key: q.blob(4)?,
+            max_key_bytes: Some(
+                usize::try_from(q.integer(10)?).map_err(|_| "packed maximum key overflow")?,
+            ),
         };
         binding.check(self.max_batch)?;
         if self.inputs.get(prefix).unwrap().binding.as_ref() != Some(&binding) {
@@ -952,19 +1104,12 @@ impl PackedIo {
             .bytes(&binding.sha256);
         // Offset storage is admitted with bytes and boundary keys, including on
         // cache hits: cache eviction cannot make a live callback exceed its share.
-        let bound = binding
-            .byte_count
-            .checked_add(
-                usize::try_from(binding.record_count)
-                    .ok()
-                    .and_then(|n| n.checked_add(1))
-                    .and_then(|n| n.checked_mul(std::mem::size_of::<u32>()))
-                    .ok_or("packed index extent overflow")?,
-            )
-            .and_then(|n| n.checked_add(binding.resident_bytes() + 128))
-            .ok_or("packed resident extent overflow")?;
-        let charged = cached.as_ref().map_or(bound, |run| run.resident_bytes());
-        self.charge(charged)?;
+        let bound = window_reservation(
+            binding.byte_count,
+            binding.record_count,
+            first_bytes,
+            last_bytes,
+        )?;
         let body = match cached {
             Some(run) => {
                 run.check_binding(&binding)?;
@@ -980,9 +1125,6 @@ impl PackedIo {
                 }
                 let raw = bytes.blob(0)?;
                 let body = Arc::new(verify(raw, binding.clone(), self.max_batch)?);
-                if body.resident_bytes() > charged {
-                    self.charge(body.resident_bytes() - charged)?;
-                }
                 let mut state = self
                     .shared
                     .lock()
@@ -994,7 +1136,9 @@ impl PackedIo {
                 body
             }
         };
-        self.charge(future_key_charge(prefix.len(), body.max_key_bytes)?)?;
+        if body.resident_bytes() > bound {
+            return Err("packed allocation exceeds its admitted resident window".into());
+        }
         let input = self.inputs.get_mut(prefix).unwrap();
         body.continuation(input.records, input.offset)?;
         if input.records > 0 {
@@ -1094,7 +1238,7 @@ impl PackedIo {
             self.max_batch,
         )?;
         let prior_capacity = existing.bytes.capacity();
-        self.charge(capacity - prior_capacity)?;
+        // The full per-stream buffer is part of shared continuation admission.
         let output = self
             .outputs
             .get_mut(prefix)
@@ -1128,9 +1272,8 @@ impl PackedIo {
             .records
             .checked_add(1)
             .ok_or("packed output count overflow")?;
-        let excess = output.bytes.capacity().saturating_sub(capacity);
-        if excess > 0 {
-            self.charge(excess)?;
+        if output.bytes.capacity() > self.max_batch {
+            return Err("packed output allocation exceeds admitted buffer".into());
         }
         self.emitted_output_bytes += output_bytes;
         Ok(())
@@ -1203,8 +1346,6 @@ mod tests {
             shared: Arc::new(Mutex::new(assembly)),
             inputs: BTreeMap::new(),
             outputs,
-            workspace: base_workspace(MAX_BATCH).unwrap(),
-            workspace_limit: 4 * MAX_BATCH,
             max_batch: MAX_BATCH,
             target,
             output_limit: MAX_BATCH,
@@ -1226,6 +1367,7 @@ mod tests {
             record_count: rows.len() as u64,
             first_key: rows.first().map_or(&[][..], |row| row.0).to_vec(),
             last_key: rows.last().map_or(&[][..], |row| row.0).to_vec(),
+            max_key_bytes: Some(rows.iter().map(|row| row.0.len()).max().unwrap_or(0)),
         };
         (bytes, binding)
     }
@@ -1255,6 +1397,51 @@ mod tests {
         assert!(binding_bytes_charge(0).is_err());
         assert!(binding_bytes_charge(BINDING_JSON_LIMIT + 1).is_err());
         assert_eq!(binding_bytes_charge(100).unwrap(), 912);
+    }
+
+    #[test]
+    fn compact_cursor_reservation_is_identical_before_and_after_frontier_growth() {
+        let batch = 64 * 1024 * 1024;
+        let callback = 2304 * 1024 * 1024;
+        let bound = 84 * 1024 * 1024;
+        let header = crate::bulk_assembly::CursorHeader {
+            compact_merge: true,
+            payload_bytes: 1024,
+            reserved_payload_bytes: bound,
+        };
+        let charged = cursor_reservation(header, batch, callback).unwrap();
+        assert_eq!(charged, 8 * bound);
+        assert_eq!(
+            cursor_reservation(
+                crate::bulk_assembly::CursorHeader {
+                    payload_bytes: bound,
+                    ..header
+                },
+                batch,
+                callback,
+            )
+            .unwrap(),
+            charged,
+        );
+        assert!(cursor_reservation(header, batch, 3 * batch + charged - 1).is_err());
+        assert!(
+            cursor_reservation(
+                crate::bulk_assembly::CursorHeader {
+                    reserved_payload_bytes: usize::MAX,
+                    ..header
+                },
+                batch,
+                usize::MAX,
+            )
+            .is_err()
+        );
+        let mut frame = b"RHXCUR03".to_vec();
+        frame.extend_from_slice(&1u64.to_le_bytes());
+        frame.extend_from_slice(&(bound as u64).to_le_bytes());
+        assert!(crate::bulk_assembly::cursor_header(&frame, 24 + bound).is_ok());
+        assert!(crate::bulk_assembly::cursor_header(&frame, 25 + bound).is_err());
+        frame[..8].copy_from_slice(b"RHXCUR02");
+        assert!(crate::bulk_assembly::cursor_header(&frame, 24 + bound).is_err());
     }
 
     #[test]
@@ -1307,8 +1494,8 @@ mod tests {
                 encoded.replace("\"record_count\":1", &format!("\"record_count\":{number}"));
             assert!(decode_binding(changed.as_bytes(), MAX_BATCH).is_err());
         }
-        for byte in ["256", "-1", "97.0", "true", "\"97\""] {
-            let changed = encoded.replace("\"first_key\":[97]", &format!("\"first_key\":[{byte}]"));
+        for key in ["[97]", "\"6A\"", "\"6\"", "\"gg\"", "true", "null"] {
+            let changed = encoded.replace("\"first_key\":\"61\"", &format!("\"first_key\":{key}"));
             assert!(decode_binding(changed.as_bytes(), MAX_BATCH).is_err());
         }
         assert!(decode_binding(format!("{encoded} null").as_bytes(), MAX_BATCH).is_err());

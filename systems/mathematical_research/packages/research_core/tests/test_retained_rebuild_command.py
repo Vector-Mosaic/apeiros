@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from research_core.retained_rebuild import _close_component, capabilities
 from research_core import retained_rebuild as command
-from research_core.retained_rebuild_job import StopControl
+from research_core.retained_rebuild_job import RebuildUnitExceeded, StopControl, StopRequested
 from research_core.retained_rebuild_measurements import AttemptMeasurements
 from test_retained_rebuild_job import request_fixture
 
@@ -20,11 +20,19 @@ class RetainedCommandTests(unittest.TestCase):
     def test_verification_measurements_surround_actual_commit_and_exception_is_unknown(self):
         from research_core import retained_rebuild_extraction as extraction
         from research_core import retained_rebuild_qualification as qualification
-        for failed_commit in (False, True):
-            with self.subTest(failed_commit=failed_commit), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+        for mode in ("complete", "unknown_commit", "graph_elapsed", "input_elapsed", "graph_stop", "input_stop", "graph_sql_error"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
                 root = Path(directory)
+                failed_commit = mode == "unknown_commit"
+                failed_unit = mode in {"input_elapsed", "input_stop", "graph_sql_error"}
+                clock = [100.0]
+                stack.enter_context(patch.object(command.time, "monotonic", side_effect=lambda: clock[0]))
                 original = sqlite3.OperationalError("private commit outcome")
                 class Verifier(sqlite3.Connection):
+                    callback = None
+                    def set_progress_handler(self, callback, steps):
+                        self.callback = callback
+                        return super().set_progress_handler(callback, steps)
                     def execute(self, statement, *args):
                         result = super().execute(statement, *args)
                         if statement == "COMMIT" and failed_commit:
@@ -38,6 +46,7 @@ class RetainedCommandTests(unittest.TestCase):
                 target.execute("INSERT INTO rhx_store_profile VALUES(1,'{}')")
                 source = sqlite3.connect(":memory:", isolation_level=None)
                 request = request_fixture()
+                request["resources"]["unit_target_ms"] = 1000
                 measured = AttemptMeasurements(root)
                 job = SimpleNamespace(connection=target, request=request, request_sha256="a" * 64,
                     state={"built": True, "completion": {"target_commit": 18}, "components": {
@@ -46,10 +55,24 @@ class RetainedCommandTests(unittest.TestCase):
                     measure_transaction=lambda owner, event: measured.event(owner, event, "verify_input"))
                 layout = SimpleNamespace(work=root, workspace=SimpleNamespace(root=root, root_identity="fixture"),
                     require_disk_headroom=lambda _request: None)
-                def step(_budget):
+                def step(_budget, *, graph_completion):
                     self.assertTrue(verifier.in_transaction)
-                    verifier.execute("INSERT INTO done VALUES(1)")
-                    return {"qualification_complete": True, "qualification_sha256": "c" * 64}
+                    context = graph_completion() if mode.startswith("graph_") else nullcontext()
+                    with context:
+                        if mode in {"graph_elapsed", "input_elapsed", "graph_stop", "input_stop", "graph_sql_error"}:
+                            if mode.endswith("stop"):
+                                job.stop.requested = True
+                            else:
+                                clock[0] = 102.0  # Same one-second target, no sleep.
+                            # A real SQLite progress callback distinguishes the
+                            # admitted graph completion from an input call.
+                            verifier.execute("WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<2500) SELECT sum(x) FROM n").fetchone()
+                        verifier.execute("INSERT INTO done VALUES(1)")
+                        if mode == "graph_sql_error":
+                            verifier.execute("INSERT INTO absent_fixture_table VALUES(1)")
+                    if mode in {"graph_elapsed", "graph_stop"}:
+                        self.assertEqual(verifier.callback(), 1)  # Mask restored.
+                    return {"qualification_complete": mode != "graph_stop", "qualification_sha256": "c" * 64}
                 qualifier = SimpleNamespace(step=step)
                 for name in ("verify_sealed", "read_bound_manifest", "read_filesystem_capability", "attach", "bridge_for", "NativeIndex"):
                     stack.enter_context(patch.object(command, name, return_value=None))
@@ -65,15 +88,37 @@ class RetainedCommandTests(unittest.TestCase):
                     self.assertIs(caught.exception, original)
                     self.assertFalse(job.checkpoint_verified)
                     observed.assert_not_called()
+                elif failed_unit:
+                    error_type = {"input_elapsed": RebuildUnitExceeded, "input_stop": StopRequested,
+                                  "graph_sql_error": sqlite3.OperationalError}[mode]
+                    with self.assertRaises(error_type):
+                        command._qualify(job, layout)
+                    observed.assert_not_called()
+                    self.assertNotIn("qualified", job.state)
+                    check = sqlite3.connect(root / "verification.sqlite3")
+                    try:
+                        self.assertEqual(check.execute("SELECT COUNT(*) FROM done").fetchone()[0], 0)
+                    finally:
+                        check.close()
+                elif mode == "graph_stop":
+                    with self.assertRaises(StopRequested):
+                        command._qualify(job, layout)
+                    observed.assert_called_once()
+                    self.assertNotIn("qualified", job.state)
+                    check = sqlite3.connect(root / "verification.sqlite3")
+                    try:
+                        self.assertEqual(check.execute("SELECT COUNT(*) FROM done").fetchone()[0], 1)
+                    finally:
+                        check.close()
                 else:
                     command._qualify(job, layout)
                     observed.assert_called_once()
                     self.assertTrue(job.state["qualified"])
                 row = measured.snapshot()["transactions"]["verification"]
                 self.assertEqual(row["calls"], 1)
-                self.assertEqual(row["committed"], int(not failed_commit))
+                self.assertEqual(row["committed"], int(not failed_commit and not failed_unit))
                 self.assertEqual(row["unknown"], int(failed_commit))
-                self.assertEqual(row["rolled_back"], 0)
+                self.assertEqual(row["rolled_back"], int(failed_unit))
 
     def test_shared_stop_survives_nested_handler_handoff_and_prevents_qualification(self):
         stop = StopControl()

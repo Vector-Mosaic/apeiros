@@ -567,6 +567,7 @@ struct Envelope {
     profile: String,
     state: State,
 }
+impl bulk::CursorState for Envelope {}
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Initialization {
@@ -976,7 +977,16 @@ pub(super) enum ReductionCompletion {
     Endpoints { sources: u64 },
     References { blobs: u64 },
 }
-fn completed_envelope(db: Db, profile: &str, scope: &[u8], binding: &[u8; 32]) -> Result<Envelope> {
+fn completed_envelope(
+    db: Db,
+    profile: &str,
+    scope: &[u8],
+    binding: &[u8; 32],
+    assembly: Option<&crate::bulk_packed::Shared>,
+) -> Result<Envelope> {
+    if let Some(assembly) = assembly {
+        crate::bulk_packed::cursor_charge(db, scope, assembly)?;
+    }
     let envelope: Envelope = bulk::read_cursor(db, scope, binding)?;
     if envelope.profile != profile {
         return Err("completed reduction profile differs".into());
@@ -1002,8 +1012,9 @@ pub(super) fn completed_dictionary(
     profile: &str,
     scope: &[u8],
     binding: &[u8; 32],
+    assembly: Option<&crate::bulk_packed::Shared>,
 ) -> Result<DictionaryCompletion> {
-    match completed_envelope(db, profile, scope, binding)?.state {
+    match completed_envelope(db, profile, scope, binding, assembly)?.state {
         State::Dictionary {
             dictionary_kind,
             cursor,
@@ -1020,8 +1031,9 @@ pub(super) fn completed_reduction(
     profile: &str,
     scope: &[u8],
     binding: &[u8; 32],
+    assembly: Option<&crate::bulk_packed::Shared>,
 ) -> Result<ReductionCompletion> {
-    match completed_envelope(db, profile, scope, binding)?.state {
+    match completed_envelope(db, profile, scope, binding, assembly)?.state {
         State::Source { cursor } => Ok(ReductionCompletion::Source {
             sources: cursor.completion().ok_or("source reduction incomplete")?,
         }),
