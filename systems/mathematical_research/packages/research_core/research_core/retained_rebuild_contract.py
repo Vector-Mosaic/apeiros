@@ -101,12 +101,14 @@ _FIXTURE_FRAME_MODULES = frozenset({"retained_rebuild_fixture", "retained_rebuil
 FAILURE_REASONS = (
     "unknown", "invalid_format", "invalid_checksum", "binding_mismatch", "invalid_cursor",
     "unsupported_operation", "resource_budget", "invalid_source", "sqlite_error", "internal_error",
+    "target_not_readonly",
 )
 FAILURE_OPERATIONS = (
     "unknown", "request_validate", "retained_checkpoint", "retained_input", "run_publish", "run_read",
     "frame_decode", "configure", "bulk_control", "bulk_prepare", "bulk_construct", "rebuild_reduce",
     "sha256_step", "read", "apply_delta", "finalize", "abort", "audit_graph", "temporal_guard",
     "import", "statistics", "save_content", "rebuild_manifest", "bulk_inspect_sorted", "bulk_packed",
+    "cas_custody",
 )
 _NATIVE_CAUSE = re.compile(r"\Anative operation=([a-z_]+) reason=([a-z_]+)(?:;|\Z)")
 

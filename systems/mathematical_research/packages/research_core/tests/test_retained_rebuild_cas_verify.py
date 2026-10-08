@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import sys
@@ -15,6 +17,7 @@ from unittest.mock import patch
 from research_core.evidence_store import BlobRecord, DeletionDirective, EvidenceTombstone, cas_relative_path
 from research_core.json_support import canonical_json_bytes
 from research_core import retained_rebuild_cas_verify as cas
+from research_core import retained_rebuild_contract as contract
 from research_core.workspace_recovery import _deletion_fence_payload
 
 
@@ -133,7 +136,7 @@ class CasCoverageTests(unittest.TestCase):
     def run_complete(self):
         for _ in range(1500):
             # Reopen the actual retained verifier for every single bounded unit.
-            with sqlite3.connect(self.db_path) as db:
+            with closing(sqlite3.connect(self.db_path)) as db, db:
                 db.execute("BEGIN")
                 verifier = self.verifier(db)
                 verifier.initialize()
@@ -147,10 +150,62 @@ class CasCoverageTests(unittest.TestCase):
         self.blob(b"abcdef" * 6000)
         self.blob(b"")
         self.seal()
-        progress = self.run_complete()
+        # Existing mode-only protection needs no filesystem-proof fallback.
+        with patch.object(cas.os, "fstatvfs", side_effect=AssertionError("unexpected proof")):
+            progress = self.run_complete()
         self.assertEqual(progress["hashed_files"], 2)
         self.assertEqual(progress["hashed_bytes"], 36000)
         self.assertTrue(progress["namespace_complete"])
+
+        other = CasCoverageTests()
+        other.setUp()
+        try:
+            path = other.blob(b"abcdef" * 6000)
+            other.blob(b"")
+            other.seal()
+            objects = [other.root, *other.root.rglob("*")]
+            expected = set()
+            for item in objects:
+                os.chmod(item, 0o700 if item.is_dir() else 0o600)
+                info = item.stat()
+                expected.add((info.st_dev, info.st_ino))
+            seen = set()
+
+            def readonly_fd(fd):
+                info = os.fstat(fd)
+                seen.add((info.st_dev, info.st_ino))
+                return SimpleNamespace(f_flag=os.ST_RDONLY)
+
+            # This models only the kernel descriptor reply, not an actual RO
+            # mount. Real files, no-follow opens, hashing and cold checkpoints
+            # remain exercised. The retained evaluator supplies mount evidence.
+            with patch.object(cas.os, "fstatvfs", side_effect=readonly_fd):
+                mounted = other.run_complete()
+                self.assertEqual(mounted["hashed_bytes"], 36000)
+                self.assertEqual(mounted["hashed_files"], 2)
+                self.assertTrue(expected <= seen)
+                # Effective RO never substitutes for plain type, single-link
+                # or no-follow custody, even after successful verification.
+                with closing(sqlite3.connect(other.db_path)) as db, db:
+                    verifier = other.verifier(db)
+                    with self.assertRaises(cas.CasVerificationError):
+                        with verifier._open("cas", directory=False):
+                            self.fail("directory admitted as file")
+                    alias = other.parent / "alias"
+                    os.link(path, alias)
+                    with self.assertRaises(cas.CasVerificationError):
+                        with verifier._open(path.relative_to(other.root).as_posix(), directory=False):
+                            self.fail("hardlink admitted")
+                    alias.unlink()
+                    path.unlink()
+                    outside = other.parent / "outside"
+                    outside.write_bytes(b"abcdef" * 6000)
+                    path.symlink_to(outside)
+                    with self.assertRaises(cas.CasVerificationError):
+                        with verifier._open(path.relative_to(other.root).as_posix(), directory=False):
+                            self.fail("symlink admitted")
+        finally:
+            other.tearDown()
 
     def test_missing_expected_extra_and_blocked_objects_fail(self):
         for mode in ("missing", "extra", "blocked"):
@@ -249,16 +304,75 @@ class CasCoverageTests(unittest.TestCase):
 
     def test_resumed_initialize_rejects_changed_root(self):
         self.seal()
-        with sqlite3.connect(self.db_path) as db:
-            db.execute("BEGIN")
-            self.verifier(db).initialize()
         os.chmod(self.root, 0o700)
-        (self.root / "unexpected").touch()
-        os.chmod(self.root, 0o500)
-        with sqlite3.connect(self.db_path) as db:
+        fence = self.root / "deletion_fence.json"
+        os.chmod(fence, 0o600)
+        # A real writable temporary directory is not protected merely because
+        # the verifier opens it O_RDONLY. Rejection occurs before CAS state DDL.
+        with closing(sqlite3.connect(self.db_path)) as db, db:
             db.execute("BEGIN")
-            with self.assertRaisesRegex(cas.CasVerificationError, "root changed"):
+            with self.assertRaises(cas.CasReadOnlyCustodyError) as failed:
                 self.verifier(db).initialize()
+            failure = contract.safe_failure(failed.exception)
+            contract._failure(failure)
+            self.assertEqual(failure["causes"][0]["reason"], "target_not_readonly")
+            self.assertEqual(failure["causes"][0]["operation"], "cas_custody")
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master").fetchall(), [])
+
+        readonly = SimpleNamespace(f_flag=os.ST_RDONLY)
+        with patch.object(cas.os, "fstatvfs", return_value=readonly):
+            with closing(sqlite3.connect(self.db_path)) as db, db:
+                db.execute("BEGIN")
+                self.verifier(db).initialize()
+                before = db.execute("SELECT state FROM rcv_state").fetchone()[0]
+        # Each fresh open must supply its own current proof. Missing/error/RW
+        # replies cannot reuse a former mount claim or advance the checkpoint.
+        cases = (
+            ("fstatvfs", {"return_value": SimpleNamespace(f_flag=0)}),
+            ("fstatvfs", {"new": None}),
+            ("ST_RDONLY", {"new": None}),
+            ("fstatvfs", {"side_effect": OSError(errno.EIO, "private fixture detail", str(fence))}),
+        )
+        for attribute, options in cases:
+            with self.subTest(attribute=attribute, options=tuple(options)):
+                with patch.object(cas.os, attribute, **options):
+                    with closing(sqlite3.connect(self.db_path)) as db, db:
+                        db.execute("BEGIN")
+                        with self.assertRaises(cas.CasReadOnlyCustodyError) as failed:
+                            self.verifier(db).initialize()
+                        failure = contract.safe_failure(failed.exception)
+                        contract._failure(failure)
+                        self.assertEqual(failure["causes"][0]["reason"], "target_not_readonly")
+                        self.assertEqual(failure["causes"][0]["operation"], "cas_custody")
+                        if "side_effect" in options:
+                            self.assertEqual(failure["causes"][1]["errno"], errno.EIO)
+                        self.assertNotIn("private fixture detail", str(failure))
+                        self.assertNotIn(str(fence), str(failure))
+                        self.assertEqual(db.execute("SELECT state FROM rcv_state").fetchone()[0], before)
+
+        root_identity = (self.root.stat().st_dev, self.root.stat().st_ino)
+
+        def root_only_readonly(fd):
+            info = os.fstat(fd)
+            return SimpleNamespace(f_flag=os.ST_RDONLY if (info.st_dev, info.st_ino) == root_identity else 0)
+
+        with patch.object(cas.os, "fstatvfs", side_effect=root_only_readonly):
+            with closing(sqlite3.connect(self.db_path)) as db, db:
+                # Models a nested RW object: the root proof is not sufficient.
+                with self.assertRaises(cas.CasReadOnlyCustodyError):
+                    with self.verifier(db)._open("deletion_fence.json", directory=False):
+                        self.fail("descendant borrowed root protection")
+        with patch.object(cas.os, "fstatvfs", return_value=readonly):
+            with closing(sqlite3.connect(self.db_path)) as db, db:
+                db.execute("BEGIN")
+                self.verifier(db).initialize()
+                self.assertEqual(db.execute("SELECT state FROM rcv_state").fetchone()[0], before)
+        (self.root / "unexpected").touch()
+        with patch.object(cas.os, "fstatvfs", return_value=readonly):
+            with closing(sqlite3.connect(self.db_path)) as db, db:
+                db.execute("BEGIN")
+                with self.assertRaisesRegex(cas.CasVerificationError, "root changed"):
+                    self.verifier(db).initialize()
 
 
 @unittest.skipUnless(sys.platform == "linux", "actual staging filesystem fixture")

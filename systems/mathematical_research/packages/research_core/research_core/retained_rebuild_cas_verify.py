@@ -37,6 +37,13 @@ class CasVerificationError(ValueError):
     """A safe diagnostic, without source contents or private filenames."""
 
 
+class CasReadOnlyCustodyError(CasVerificationError):
+    """The held object has neither mode nor kernel read-only protection."""
+
+    rebuild_reason = "target_not_readonly"
+    rebuild_operation = "cas_custody"
+
+
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _PREFIX = re.compile(r"[0-9a-f]{2}\Z")
 _LEAF = re.compile(r"[0-9a-f]{62}\Z")
@@ -67,10 +74,26 @@ def _pin(info: os.stat_result) -> list[int]:
             info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def _plain(info: os.stat_result, *, directory: bool) -> None:
+def _plain(info: os.stat_result, *, directory: bool, fd: int) -> None:
     right_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
-    if not right_type or info.st_mode & 0o222 or (not directory and info.st_nlink != 1):
+    if not right_type or (not directory and info.st_nlink != 1):
         raise CasVerificationError("target custody is not a sealed plain object")
+    if info.st_mode & 0o222:
+        # A read-only bind mount does not clear backing inode write bits. Prove
+        # effective protection on this exact held object, not its pathname or
+        # an ancestor: a nested writable mount must not inherit root approval.
+        # This is namespace custody, not durable at-rest sealing against an
+        # external writer; coordinator exclusion and all pins still apply.
+        probe = getattr(os, "fstatvfs", None)
+        readonly = getattr(os, "ST_RDONLY", None)
+        if not callable(probe) or type(readonly) is not int or readonly <= 0:
+            raise CasReadOnlyCustodyError("target custody has no read-only descriptor proof")
+        try:
+            flags = probe(fd).f_flag
+        except OSError as exc:
+            raise CasReadOnlyCustodyError("target custody read-only descriptor proof failed") from exc
+        if type(flags) is not int or not flags & readonly:
+            raise CasReadOnlyCustodyError("target custody is not read-only")
 
 
 def validate_filesystem_capability(capability: Mapping[str, Any], expected_sha256: str) -> None:
@@ -399,9 +422,9 @@ class CasCoverageVerifier:
                 os.close(fd)
                 fd = next_fd
                 if index >= len(self.root.parts) - 2:
-                    _plain(os.fstat(fd), directory=is_dir)
+                    _plain(os.fstat(fd), directory=is_dir, fd=fd)
             info = os.fstat(fd)
-            _plain(info, directory=directory)
+            _plain(info, directory=directory, fd=fd)
             yield fd, _pin(info)
         except OSError as exc:
             raise CasVerificationError("target object cannot be opened under sealed custody") from exc
