@@ -82,6 +82,14 @@ def _admit_fixture(request, layout):
     software = fixture._prepared_source(request["software"]["release_sha"], request["software"]["native_sha256"])
     fixture._admitted_filesystem(job / "fixture", job / "filesystem-capability.json",
         request["software"]["filesystem_capability_sha256"], software)
+    return _admit_frozen_oracle(request, layout)
+
+
+def _admit_frozen_oracle(request, layout):
+    """Shared literal-source check; evaluator software admission is separate."""
+    job = layout.root.parent
+    if Path(request["source"]["backup_root"]) != job / "fixture" / "source":
+        raise ValueError("fixture oracle is not attached to the original literal source")
     marker, _ = _read_record(job / "fixture" / "fixture-creation.json", frozen=True)
     expected = {"schema": "research_core.retained_rebuild_fixture_creation.v1", "job_id": request["job_id"],
             "release_sha": request["software"]["release_sha"], "native_sha256": request["software"]["native_sha256"],

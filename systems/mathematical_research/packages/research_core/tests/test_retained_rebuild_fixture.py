@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 
 import retained_rebuild_fixture as fixture
 import retained_rebuild_fixture_qualify as consumer
+import retained_rebuild_fixture_evaluate as evaluator_consumer
 from research_core import retained_rebuild_contract as contract
 from research_core.json_support import canonical_json_bytes, loads_strict_json_object
 from research_core.owner_content_projection import project_root_owner_fields, project_delegated_owner_fields
@@ -241,6 +242,51 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
         self.assertEqual(progress.count("oracle_retained_reads"), 5)
         with self.assertRaises(ValueError):
             fixture.verify_rebuilt_fixture(store, {**oracle, "fixture_profile_sha256": "0" * 64})
+        # The separately versioned consumer invokes that exact oracle; it is
+        # neither a metadata-only check nor a rerun of independent qualification.
+        from research_core.retained_rebuild_job import StopControl, StopRequested
+        snapshots = []
+        job = SimpleNamespace(request=request_fixture(), stop=StopControl(), diagnostics_complete=True,
+            inspection=lambda *_a, **kw: snapshots.append((kw["stage"], copy.deepcopy(job.fixture_oracle_progress))))
+        digest = hashlib.sha256(canonical_json_bytes(oracle)).hexdigest()
+        layout = SimpleNamespace(workspace=object())
+        with patch.object(evaluator_consumer, "_admit_frozen_oracle", return_value=(oracle, digest)) as admission, \
+                patch.object(evaluator_consumer.WorkspaceStore, "open_sealed_read_only", return_value=store) as opened, \
+                patch.object(evaluator_consumer.evaluation, "_qualify") as independent:
+            evaluator_consumer.fixture_oracle(job, layout, {"fixture_oracle_sha256": digest})
+            self.assertEqual(admission.call_count, 2)
+            opened.assert_called_once_with(layout.workspace, expected_project_id=job.request["source"]["project_id"])
+            independent.assert_not_called()
+            progress = job.fixture_oracle_progress
+            self.assertEqual(progress["streams"], {"completed": 100, "total": 100})
+            self.assertEqual(progress["retained_reads"], {"completed": 5, "total": 5})
+            self.assertEqual(progress["pages"]["limit"], 2044)
+            self.assertGreater(progress["pages"]["completed"], 100)
+            self.assertIsNotNone(progress["observed_unix_ns"])
+            self.assertIsNotNone(progress["meaningful_unix_ns"])
+            before = opened.call_count
+            with self.assertRaises(contract.RebuildContractError):
+                evaluator_consumer.fixture_oracle(job, layout, {"fixture_oracle_sha256": "0" * 64})
+            self.assertEqual(opened.call_count, before)
+            checks = [0]
+            def stop_between_pages():
+                checks[0] += 1
+                if checks[0] == 6:
+                    raise StopRequested()
+            job.stop = SimpleNamespace(check=stop_between_pages)
+            with self.assertRaises(StopRequested):
+                evaluator_consumer.fixture_oracle(job, layout, {"fixture_oracle_sha256": digest})
+            self.assertGreater(job.fixture_oracle_progress["pages"]["completed"], 0)
+            self.assertLess(job.fixture_oracle_progress["streams"]["completed"], 100)
+            job.stop, job.diagnostics_complete = StopControl(), True
+            with patch.object(evaluator_consumer.time, "monotonic", side_effect=OSError("clock failure")), \
+                    patch.object(evaluator_consumer.time, "time_ns", return_value=1.25), \
+                    patch.object(store, "read_owner_content_search_page", side_effect=AssertionError("primary oracle failure")), \
+                    self.assertRaisesRegex(AssertionError, "primary oracle failure"):
+                evaluator_consumer.fixture_oracle(job, layout, {"fixture_oracle_sha256": digest})
+            self.assertFalse(job.diagnostics_complete)
+            self.assertIsNone(job.fixture_oracle_progress["elapsed_seconds"])
+            self.assertIsNone(job.fixture_oracle_progress["observed_unix_ns"])
 
     def test_prepared_software_binding_is_exact_and_not_full_corpus_authority(self):
         release, native = "a" * 40, "b" * 64
@@ -346,7 +392,7 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
         contract_path = Path(contract.__file__).resolve()
         reader = {"__name__": "research_core._fixture_contract_readback", "__package__": "research_core"}
         exec(compile(contract_path.read_bytes(), str(contract_path), "exec"), reader)
-        for module in (fixture, consumer):
+        for module in (fixture, consumer, evaluator_consumer):
             for alias in (module.__name__, "__main__", "unrelated_test"):
                 for filename, accepted in ((Path(module.__file__).resolve(), True),
                         (Path(__file__).resolve().parent / "unowned" / Path(module.__file__).name, False)):
@@ -561,6 +607,7 @@ class RetainedFixtureConsumerTests(unittest.TestCase):
         request["resources"] = profile["resources"]
         job = self.layout.root / request["job_id"]
         layout = SimpleNamespace(root=job / "state")
+        request["source"]["backup_root"] = str(job / "fixture/source")
         binding = {"fixture_profile_id": "lifecycle-v1", "fixture_profile_sha256": fixture.fixture_profile_digest("lifecycle-v1")}
         marker = {"schema": "research_core.retained_rebuild_fixture_creation.v1", "job_id": request["job_id"],
             "release_sha": request["software"]["release_sha"], "native_sha256": request["software"]["native_sha256"],
@@ -576,6 +623,13 @@ class RetainedFixtureConsumerTests(unittest.TestCase):
                 return consumer._admit_fixture(selected_request, layout)
 
         self.assertEqual(admit(request, marker, oracle), (oracle, "c" * 64))
+        with patch.object(consumer, "_read_record", side_effect=[(marker, "b" * 64), (oracle, "c" * 64)]), \
+                patch.object(consumer.fixture, "_prepared_source") as prepared:
+            self.assertEqual(consumer._admit_frozen_oracle(request, layout), (oracle, "c" * 64))
+            prepared.assert_not_called()  # The evaluator has its own software admission.
+        with patch.object(consumer, "_read_record") as read, self.assertRaises(ValueError):
+            consumer._admit_frozen_oracle({**request, "source": {**request["source"], "backup_root": "/other"}}, layout)
+        read.assert_not_called()
         legacy_marker = {key: value for key, value in marker.items() if key not in binding}
         legacy_oracle = {key: value for key, value in oracle.items() if key not in binding}
         legacy_request = {**request, "resources": fixture.fixture_profile("tiny-v1")["resources"]}

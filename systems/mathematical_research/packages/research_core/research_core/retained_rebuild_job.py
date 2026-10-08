@@ -24,7 +24,8 @@ from .json_support import canonical_json_bytes, loads_strict_json_object
 from .retained_rebuild_contract import (
     ACTIONS, PHASES, STAGES, WORK_UNITS, PROGRESS_SCHEMA, RESULT_SCHEMA, RebuildContractError,
     request_digest, safe_failure, validate_completion, validate_id, validate_progress, validate_request,
-    unavailable_measurements, validate_result, validate_construction, construction_checkpoint_phase,
+    unavailable_measurements, validate_result, validate_construction, construction_checkpoint_phase, validate_cleanup,
+    validate_qualification, qualification_advanced,
 )
 from .retained_rebuild_measurements import AttemptMeasurements
 from .workspace_paths import _assert_no_reparse_chain
@@ -167,6 +168,10 @@ class RetainedJob:
                       "read_bytes": 0, "written_bytes": 0}
         self._construction: dict[str, Any] | None = None
         self._construction_checkpoint: dict[str, Any] | None = None
+        self._cleanup: dict[str, Any] | None = None
+        self._cleanup_checkpoint: dict[str, Any] | None = None
+        self._qualification: dict[str, Any] | None = None
+        self._qualification_checkpoint: dict[str, Any] | None = None
         self.state = self._load()
         self.stage = self.state["phase"]
         self._work["unit"] = self.state["unit"]
@@ -294,8 +299,12 @@ class RetainedJob:
         It does not turn the target catalog into a cross-database authority.
         """
         from .retained_rebuild_contract import _checkpoint
-        if owner == "target" or unit not in WORK_UNITS:
-            raise RebuildContractError("invalid external checkpoint owner or unit")
+        if owner == "target":
+            raise RebuildContractError("target cannot be an external checkpoint owner",
+                                       reason="invalid_cursor", operation="retained_checkpoint")
+        if unit not in WORK_UNITS:
+            raise RebuildContractError("external checkpoint work unit is outside the closed vocabulary",
+                                       reason="invalid_format", operation="retained_checkpoint")
         candidate = {"owner": owner, "sequence": sequence, "phase": phase,
                      "completed_units": completed_units, "completed_bytes": completed_bytes, "verified": True}
         _checkpoint(candidate)
@@ -329,7 +338,9 @@ class RetainedJob:
             self.emit("stopping" if self.stop.requested else "active", force=True)
 
     def observe(self, work: Mapping[str, Any], *, stage: str | None = None,
-                construction: Mapping[str, Any] | None = None) -> None:
+                construction: Mapping[str, Any] | None = None,
+                cleanup: Mapping[str, Any] | None = None,
+                qualification: Mapping[str, Any] | None = None) -> None:
         """Best effort active-unit facts; never mutate checkpoint or query native."""
         try:
             if stage is not None and stage not in STAGES:
@@ -350,6 +361,8 @@ class RetainedJob:
             if candidate["total_units"] is not None and candidate["completed_units"] > candidate["total_units"]:
                 raise RebuildContractError("active work exceeds known total")
             context = validate_construction(construction)
+            cleanup_context = validate_cleanup(cleanup)
+            qualification_context = validate_qualification(qualification)
             checkpoint = self.checkpoint()
             if context is not None:
                 phase = construction_checkpoint_phase(context["phase"])
@@ -358,8 +371,15 @@ class RetainedJob:
                 if (checkpoint["owner"] != "target" or not checkpoint["verified"]
                         or checkpoint["phase"] != phase or self.state["phase"] != phase):
                     context = None
+            if cleanup_context is not None and (checkpoint["owner"] != "target" or not checkpoint["verified"]
+                    or checkpoint["phase"] != "closure" or self.state["phase"] != "closure"):
+                cleanup_context = None
+            if qualification_context is not None and (checkpoint["owner"] != "verification" or not checkpoint["verified"]
+                    or checkpoint["phase"] != "qualification" or self.state["phase"] != "qualification"):
+                qualification_context = None
             now = time.time_ns()
-            if candidate["completed_units"] > self._work["completed_units"]:
+            if (candidate["completed_units"] > self._work["completed_units"]
+                    or qualification_advanced(self._qualification, qualification_context)):
                 self.meaningful_unix_ns = now
             stage_changed = stage is not None and stage != self.stage
             if stage is not None:
@@ -369,6 +389,10 @@ class RetainedJob:
             self._work = candidate
             self._construction = context
             self._construction_checkpoint = checkpoint if context is not None else None
+            self._cleanup = cleanup_context
+            self._cleanup_checkpoint = checkpoint if cleanup_context is not None else None
+            self._qualification = qualification_context
+            self._qualification_checkpoint = checkpoint if qualification_context is not None else None
             if self.measurements is not None:
                 self.measurements.work(self.stage, candidate)
             self.emit("stopping" if self.stop.requested else "active", force=stage_changed)
@@ -390,11 +414,16 @@ class RetainedJob:
             context = self._construction if (checkpoint["verified"]
                 and checkpoint == self._construction_checkpoint
                 and self.state["phase"] in ("ordinary_build", "temporal_build")) else None
+            cleanup = self._cleanup if (checkpoint["verified"] and checkpoint == self._cleanup_checkpoint
+                and self.state["phase"] == "closure") else None
+            qualification = self._qualification if (checkpoint["verified"] and checkpoint == self._qualification_checkpoint
+                and self.state["phase"] == "qualification") else None
             value = validate_progress({
                 "schema": PROGRESS_SCHEMA, **self._identity(), "status": status,
                 "phase": self.state["phase"], "stage": self.stage, "observation_sequence": sequence,
                 "observed_unix_ns": time.time_ns(), "meaningful_unix_ns": self.meaningful_unix_ns,
-                "checkpoint": checkpoint, "work": self._work, "construction": context,
+                "checkpoint": checkpoint, "work": self._work, "construction": context, "cleanup": cleanup,
+                "qualification": qualification,
                 # This connection does not own extraction/verification units.
                 # Its held read transaction is not replayable builder work.
                 "recovery": {"replay_units": int(self.connection.in_transaction)

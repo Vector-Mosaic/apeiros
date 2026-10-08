@@ -101,7 +101,13 @@ class PublicationStage:
                 state.update(phase="closure", unit="closure_rows", completed_units=cursor["retired_rows"])
                 return state
 
-            job.run_unit(retire)
+            def observe_retirement():
+                saved = job.state["components"]["closure"]
+                job.observe({"unit": "closure_rows", "completed_units": saved["retired_rows"],
+                    "total_units": None, "pending_units": None, "read_bytes": None, "written_bytes": None},
+                    stage="build_cleanup", cleanup={"completed_tables": saved["table"], "total_tables": len(CONSTRUCTION_TABLES)})
+
+            job.run_unit(retire, observation=observe_retirement)
             return False
         job.set_stage("publication")
         # The frozen lookup attachment is a construction input only. The final

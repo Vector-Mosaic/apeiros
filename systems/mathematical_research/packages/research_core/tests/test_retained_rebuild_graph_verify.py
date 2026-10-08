@@ -538,8 +538,21 @@ class RetainedGraphVerifierTests(unittest.TestCase):
         result = self.finish(verifier, index)
         self.assertEqual((result["pages"], result["blobs"], result["objects_checked"]), (13, 2, 15))
         self.assertEqual((result["inventory_blobs"], result["inventory_blob_refs"]), (2, 2))
+        self.assertEqual((result["heads_checked"], result["events_checked"], result["root_records_checked"],
+                          result["targets_checked"], result["domains_checked"]), (1, 0, 1, 1, 15))
+        self.assertEqual(result["domain_totals"], {"heads": 1, "events": 0, "temporal_roots": 1, "targets": 1})
         field_calls = [r for r in index.requests if r.get("digest") == FIELD]
         self.assertEqual(len(field_calls), 1)
+        # Literal decoded presence events exercise the verifier's actual ordered
+        # alternation checks; native event encoding remains outside this fake.
+        _, event_verifier = self.database()
+        event_index = source_graph()
+        event_index.map_page("events", 20, [(bytes([ordinal]),
+            {"type": "map_row", "role": "events", "key": LEXICAL + [ordinal], "value": present}, [])
+            for ordinal, present in ((1, True), (2, False))])
+        checked = self.finish(event_verifier, event_index.finish_inventory())
+        self.assertEqual(checked["events_checked"], 2)
+        self.assertEqual(checked["domain_totals"]["events"], 2)
 
     def test_revision_identity_is_not_narrowed_to_a_sqlite_or_u64_integer(self):
         # Scientific revision naturals are distinct from the bounded cut domain.
@@ -696,12 +709,18 @@ class RetainedGraphVerifierTests(unittest.TestCase):
         self.assertEqual(len(index.requests), 1)
 
     def test_reopen_every_unit_preserves_exact_probe_and_coverage_checkpoint(self):
+        def many_epochs():
+            index = branch_graph()
+            node, rows = index.nodes[("temporal_page", 60)]
+            rows[-1:] = [(epoch(0, 3, 2), []), (epoch(3, 6, 2), [])]
+            return index.finish_inventory()
         _, baseline = self.database()
-        baseline_index = branch_graph()
+        baseline_index = many_epochs()
         expected = self.finish(baseline, baseline_index)
+        self.assertEqual((expected["coverage_epochs_checked"], expected["edges_checked"]), (4, 3))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "graph.sqlite"
-            index = branch_graph()
+            index = many_epochs()
             db = sqlite3.connect(path)
             try:
                 db.execute("BEGIN")
@@ -712,6 +731,10 @@ class RetainedGraphVerifierTests(unittest.TestCase):
                     db.execute("BEGIN")
                     after = verifier.step(index, max_units=1, limit=1, byte_limit=8192)
                     self.assertEqual(after["units"], before["units"] + 1)
+                    if after["phase"] == "walk" and after["last_object"] is not None:
+                        local = after["last_object"]
+                        self.assertLessEqual(local["checked_rows"], local["total_rows"])
+                        self.assertNotIn("id", local)
                     db.commit()
                     db.close()
                     db = sqlite3.connect(path)
@@ -728,6 +751,16 @@ class RetainedGraphVerifierTests(unittest.TestCase):
                 self.assertTrue(any(r.get("cursor", 0) > 0 for r in index.requests))
             finally:
                 db.close()
+        # Absent additive counters on a compatible old continuation remain
+        # unknown through real later work, rather than acquiring a false zero.
+        db, legacy = self.database()
+        state = legacy._state()
+        for key in ("domains_checked", "heads_checked", "events_checked", "root_records_checked", "targets_checked", "coverage_epochs_checked"):
+            del state[key]
+        legacy._save(state)
+        result = self.finish(legacy, source_graph())
+        for key in ("domains_checked", "heads_checked", "root_records_checked", "targets_checked", "coverage_epochs_checked"):
+            self.assertIsNone(result[key])
         for stop_during_response in (False, True):
             with self.subTest(stop_during_response=stop_during_response):
                 self._late_response_reopens_exact_prefix(stop_during_response)

@@ -161,6 +161,13 @@ pub struct Cursor {
     sealing: bool,
     pub events: u64,
     pub rows: u64,
+    // Diagnostic work counters share the authoritative cursor transaction but
+    // never drive construction. An older compatible payload has unknown prior
+    // work, not a fabricated zero; overflow likewise leaves the count unknown.
+    #[serde(default)]
+    repair_epochs_checked: Option<u64>,
+    #[serde(default)]
+    expanded_epochs: Option<u64>,
     pub emitted_pages: u64,
     pub root_runs: u64,
     pub parent_intervals: u64,
@@ -192,6 +199,8 @@ impl Cursor {
             sealing: false,
             events: 0,
             rows: 0,
+            repair_epochs_checked: Some(0),
+            expanded_epochs: Some(0),
             emitted_pages: 0,
             root_runs: 0,
             parent_intervals: 0,
@@ -212,6 +221,15 @@ impl Cursor {
             "phase":self.phase,"complete":self.phase == Phase::Done,
             "height":self.height,"cut":self.cut,
             "events":self.events,"rows":self.rows,"pages":self.emitted_pages,
+            "repair_epochs_checked":self.repair_epochs_checked,
+            "expanded_epochs":self.expanded_epochs,
+            "sealing":self.sealing,"event_input_exhausted":self.exhausted,
+            // These are current local extents/occupancy, not remaining work.
+            // Closing.old excludes same-cut carry rows and is NOT consumed.
+            "closing":self.closing.as_ref().map(|c| serde_json::json!({
+                "physical_rows":c.epoch.physical,"live_rows":c.epoch.live
+            })),
+            "window":self.window.as_ref().map(|w| serde_json::json!({"live_rows":w.live})),
             "root_runs":self.root_runs,"root_runs_checked":self.root_runs_checked,
             "parent_intervals":self.parent_intervals,
             "packing":self.packing.as_ref().map(|p| serde_json::json!({
@@ -490,6 +508,8 @@ fn expand<I: TemporalIo + ?Sized>(io: &mut I, c: &mut Cursor) -> Result<()> {
         w.required_hi = n.required_hi;
     }
     c.window = Some(w);
+    // One adjacent epoch was actually included, not merely a phase transition.
+    c.expanded_epochs = c.expanded_epochs.and_then(|n| n.checked_add(1));
     Ok(())
 }
 
@@ -860,6 +880,9 @@ pub fn step<I: TemporalIo + ?Sized>(io: &mut I, c: &mut Cursor) -> Result<bool> 
                 } else {
                     return Err("bulk dirty frontier missing".into());
                 }
+                // One dirty epoch was assessed. The invalid-epoch branch has
+                // saved its repair window; a valid epoch has been unmarked.
+                c.repair_epochs_checked = c.repair_epochs_checked.and_then(|n| n.checked_add(1));
             } else if c.exhausted {
                 c.sealing = true;
                 c.phase = Phase::SealLevel;
@@ -1378,6 +1401,68 @@ mod tests {
     }
 
     #[test]
+    fn repair_expansion_progress_counts_completed_epochs_and_preserves_unknown_legacy_work() {
+        let mut io = Memory::default();
+        let mut c = Cursor::new(
+            Config {
+                leaf_q: 2,
+                branch_q: 2,
+            },
+            1,
+        )
+        .unwrap();
+        let edge = Bound::Key(Key {
+            term: 1,
+            owner: OwnerId(3),
+        });
+        let left = new_epoch(&mut io, &c, Bound::Minus, edge).unwrap();
+        let mut right = new_epoch(&mut io, &c, edge, Bound::Plus).unwrap();
+        right.live = 3;
+        right.physical = 3;
+        save_epoch(&mut io, &left).unwrap();
+        save_epoch(&mut io, &right).unwrap();
+        mark(&mut io, &left).unwrap();
+        c.phase = Phase::Repair;
+        assert!(!step(&mut io, &mut c).unwrap());
+        assert_eq!(c.phase, Phase::Expand);
+        assert_eq!(c.progress()["repair_epochs_checked"], 1);
+        assert_eq!(c.progress()["expanded_epochs"], 0);
+        assert_eq!(c.progress()["window"], serde_json::json!({"live_rows":0}));
+        let checkpoint = work::encode(&c).unwrap();
+        c = work::decode(&checkpoint).unwrap();
+        io.canceled = true;
+        assert!(!step(&mut io, &mut c).unwrap());
+        assert_eq!(work::encode(&c).unwrap(), checkpoint);
+        io.canceled = false;
+        let right_key = located(&mut io, c.height, edge).unwrap();
+        let body = io.work.remove(&right_key).unwrap();
+        assert!(step(&mut io, &mut c).is_err());
+        assert_eq!(c.expanded_epochs, Some(0));
+        // The caller discards a failed in-memory continuation and restores the
+        // saved cursor with its transaction, rather than adopting partial work.
+        c = work::decode(&checkpoint).unwrap();
+        io.work.insert(right_key, body);
+        assert!(!step(&mut io, &mut c).unwrap());
+        assert_eq!(c.progress()["expanded_epochs"], 1);
+        assert_eq!(c.progress()["window"], serde_json::json!({"live_rows":3}));
+        let checkpoint = work::encode(&c).unwrap();
+        c = work::decode(&checkpoint).unwrap();
+        assert!(!step(&mut io, &mut c).unwrap());
+        assert_eq!(c.phase, Phase::Close);
+        assert_eq!(c.progress()["expanded_epochs"], 1); // transition is not work
+        assert_eq!(c.progress()["repair_epochs_checked"], 1);
+        let mut legacy = serde_json::to_value(&c).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("repair_epochs_checked");
+        legacy.as_object_mut().unwrap().remove("expanded_epochs");
+        let restored: Cursor = work::decode(&work::encode(&legacy).unwrap()).unwrap();
+        assert!(restored.progress()["repair_epochs_checked"].is_null());
+        assert!(restored.progress()["expanded_epochs"].is_null());
+    }
+
+    #[test]
     fn packing_progress_advances_with_durable_carry_rows() {
         let mut io = Memory::default();
         let mut c = Cursor::new(
@@ -1405,15 +1490,39 @@ mod tests {
             .unwrap();
         }
         io.finish_stream(&[b'E', 0]).unwrap();
+        let mut close_rows = 0;
         for _ in 0..256 {
             io.pump();
+            let before = c.progress();
             step(&mut io, &mut c).unwrap();
+            if c.rows > close_rows {
+                assert_eq!(c.rows, close_rows + 1);
+                close_rows = c.rows;
+                let progress = c.progress();
+                assert_eq!(progress["phase"], "Close");
+                assert_eq!(
+                    progress["closing"],
+                    serde_json::json!({"physical_rows":16,"live_rows":16})
+                );
+                assert_eq!(progress["window"], serde_json::json!({"live_rows":16}));
+                assert_eq!(progress["sealing"], false);
+                assert_eq!(progress["event_input_exhausted"], true);
+                assert_eq!(progress["pages"], before["pages"]);
+                // Same-cut entries become carry, not old rows. The public
+                // consumed count must therefore be rows, never old.len().
+                assert!(c.closing.as_ref().unwrap().old.is_empty());
+                c = work::decode(&work::encode(&c).unwrap()).unwrap();
+                assert_eq!(c.progress(), progress);
+            }
             if c.phase == Phase::Pack {
                 break;
             }
         }
         assert_eq!(c.phase, Phase::Pack);
+        assert_eq!(close_rows, 16);
         let initial = c.progress();
+        assert_eq!(initial["repair_epochs_checked"], 1);
+        assert!(initial["closing"].is_null());
         assert_eq!(initial["packing"]["consumed"], 0);
         assert_eq!(initial["packing"]["total"], 16);
         assert_eq!(initial["packing"]["groups_completed"], 0);

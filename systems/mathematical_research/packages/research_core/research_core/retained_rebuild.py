@@ -93,6 +93,14 @@ def _extraction_observation(job: RetainedJob, progress: Mapping[str, Any]) -> No
         phase, stage, unit = "preparation", "preparation_" + suffix, "closure_rows"
         completed = progress[{"receipts": "receipts_checked", "catalog": "catalog_checked", "gram_catalog": "gram_catalog_checked",
                               "outputs": "outputs_checked", "fields": "fields_checked"}[suffix]]
+        if suffix == "outputs":
+            unit, total = "prepared_chunks", progress["prepared_chunks"]
+        elif suffix == "fields":
+            # Source emission owns exactly SEARCH_FIELDS per physical variant;
+            # this phase starts only after that source inventory is complete.
+            from .owner_content_projection import SEARCH_FIELDS
+            unit = "source_fields"
+            total = progress["physical_sources"] * len(SEARCH_FIELDS) if progress["source_complete"] else None
     elif source_phase == "journals":
         phase, stage, unit = "authentication", "source_journal", "journal_rows"
         completed, total = progress["authenticated_journal_prefix"], progress["journal_total"]
@@ -104,7 +112,8 @@ def _extraction_observation(job: RetainedJob, progress: Mapping[str, Any]) -> No
         phase, stage, unit, completed = "preparation", "field_preparation", "prepared_chunks", progress["prepared_chunks"]
     job.component_checkpoint(owner="extraction", sequence=progress["checkpoint_sequence"], phase=phase,
         completed_units=completed, completed_bytes=progress["bytes"], unit=unit)
-    job.observe({"unit": unit, "completed_units": completed, "total_units": total, "pending_units": None,
+    job.observe({"unit": unit, "completed_units": completed, "total_units": total,
+        "pending_units": None if total is None else total - completed,
         "read_bytes": progress["authentication_bytes"] + progress["prepared_raw_bytes"] + progress["capture_bytes_completed"],
         "written_bytes": progress["prepared_folded_bytes"]}, stage=stage)
     if not progress["diagnostics_complete"]:
@@ -236,6 +245,7 @@ def _qualification_observation(job: RetainedJob, status: Mapping[str, Any]) -> N
         ("graph", "coverage"): "verify_graph_coverage",
         ("graph", "inventory:pages"): "verify_graph_pages",
         ("graph", "inventory:blobs"): "verify_graph_blobs",
+        ("graph", "inventory:blob_refs"): "verify_graph_blob_refs",
         ("cas", "inventory"): "verify_cas_inventory",
         ("cas", "hash"): "verify_cas_hash",
         ("cas", "fence"): "verify_cas_fence",
@@ -253,7 +263,15 @@ def _qualification_observation(job: RetainedJob, status: Mapping[str, Any]) -> N
     job.component_checkpoint(owner="verification", sequence=status["checkpoint_sequence"],
         phase="qualified" if status["qualification_complete"] else "qualification",
         completed_units=work["completed_units"], completed_bytes=work["written_bytes"], unit=work["unit"])
-    job.observe(work, stage=stage)
+    # Content-free context is diagnostic only. Projection failure must neither
+    # replace the committed scientific result nor forward the private component.
+    from .retained_rebuild_contract import project_qualification
+    context = None
+    try:
+        context = project_qualification(status["phase"], status.get("components", {}).get(status["phase"], {}))
+    except Exception:
+        job.diagnostics_complete = False
+    job.observe(work, stage=stage, qualification=context)
 
 
 def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,

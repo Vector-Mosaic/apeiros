@@ -10,7 +10,9 @@ readback and never authorize skipping work.
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import math
 from pathlib import Path
 import re
 from typing import Any, Mapping
@@ -55,14 +57,16 @@ CONSTRUCTION_ORDINARY_ROLES = (
 # Diagnostic vocabulary only; the producer uses owner_content_projection's
 # SEARCH_FIELDS for the real ordinal mapping. A guard keeps this enum aligned.
 CONSTRUCTION_FIELDS = ("id", "title", "content", "relationships")
+TEMPORAL_PHASES = ("Begin", "Events", "Repair", "Expand", "Close", "Pack", "SealLevel", "Directory", "Roots", "Done")
 WORK_UNITS = ("bytes", "journal_rows", "source_rows", "field_bytes", "prepared_chunks", "authentication_units",
               "ordinary_pages", "temporal_records", "closure_rows", "verification_rows", "unknown",
               "consumed_source_projections", "authenticated_journal_rows", "derived_selection_spans",
               "compared_relation_rows", "compared_content_items", "observed_timeline_rows", "compared_intervals",
-              "checked_graph_objects", "checked_temporal_edges", "checked_inventory_pages", "checked_inventory_blobs",
+              "checked_graph_objects", "checked_temporal_edges", "checked_inventory_pages", "checked_inventory_blobs", "checked_inventory_blob_refs",
               "compared_scientific_cells", "hashed_cas_files", "compared_fence_bytes", "observed_cas_files",
               "qualified_artifacts", "authenticated_source_units", "replayed_capture_units",
-              "rechecked_cas_objects", "consumed_cas_inventory_records", "consumed_fence_digests")
+              "rechecked_cas_objects", "consumed_cas_inventory_records", "consumed_fence_digests",
+              "joined_lifetimes", "processed_memberships", "source_fields", "temporal_epochs", "checked_graph_rows")
 STAGES = PHASES + (
     "source_journal", "source_authentication", "capture_replay", "source_projection", "field_preparation",
     "preparation_receipts", "preparation_catalog", "preparation_gram_catalog", "preparation_outputs", "preparation_fields",
@@ -76,7 +80,7 @@ STAGES = PHASES + (
     "temporal_leaves", "temporal_events", "temporal_directory", "temporal_roots",
     "verify_input_journals", "verify_input_authentication", "verify_input_captures", "verify_input_fields",
     "verify_timeline_terms", "verify_timeline_targets", "verify_timeline_fragments", "verify_timeline_compare",
-    "verify_graph_walk", "verify_graph_coverage", "verify_graph_pages", "verify_graph_blobs",
+    "verify_graph_walk", "verify_graph_coverage", "verify_graph_pages", "verify_graph_blobs", "verify_graph_blob_refs",
     "verify_cas_inventory", "verify_cas_hash", "verify_cas_fence",
     "verify_cas_closure", "verify_cas_expectations", "verify_cas_directives",
 )
@@ -93,7 +97,7 @@ _SQL_CAUSE = re.compile(
 )
 _TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}\Z")
 _FRAME_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}\Z")
-_FIXTURE_FRAME_MODULES = frozenset({"retained_rebuild_fixture", "retained_rebuild_fixture_qualify"})
+_FIXTURE_FRAME_MODULES = frozenset({"retained_rebuild_fixture", "retained_rebuild_fixture_qualify", "retained_rebuild_fixture_evaluate"})
 FAILURE_REASONS = (
     "unknown", "invalid_format", "invalid_checksum", "binding_mismatch", "invalid_cursor",
     "unsupported_operation", "resource_budget", "invalid_source", "sqlite_error", "internal_error",
@@ -487,11 +491,13 @@ def validate_construction(value: Any) -> dict[str, Any] | None:
     """Closed committed assembly context; absent cursors stay unknown."""
     if value is None:
         return None
+    optional = tuple(name for name in ("input_rows", "joined_lifetimes", "selection", "temporal")
+                     if isinstance(value, Mapping) and name in value)
     row = _object(value, (
         "phase", "ordinary_role", "fields_completed", "fields_total", "current_field",
         "merge_pass", "completed_groups", "groups_total", "temporal_height",
         "history_cut", "history_horizon",
-    ), "construction")
+    ) + optional, "construction")
     if row["phase"] not in CONSTRUCTION_PHASES:
         raise RebuildContractError("invalid construction phase")
     if row["ordinary_role"] is not None and (
@@ -521,7 +527,200 @@ def validate_construction(value: Any) -> dict[str, Any] | None:
     if row["history_cut"] is not None and (row["history_horizon"] is None
             or row["history_cut"] > row["history_horizon"]):
         raise RebuildContractError("historical cursor exceeds known horizon")
+    inputs = row.get("input_rows")
+    if inputs is not None:
+        inputs = _object(inputs, ("completed", "total"), "construction input rows")
+        if row["phase"] not in ("facts", "selection_lifetimes"):
+            raise RebuildContractError("input position outside joined construction")
+        _natural(inputs["completed"], "completed input rows")
+        if inputs["total"] is not None:
+            _natural(inputs["total"], "total input rows")
+            if inputs["completed"] > inputs["total"]:
+                raise RebuildContractError("input position exceeds known stream")
+    if row.get("joined_lifetimes") is not None:
+        if row["phase"] != "facts":
+            raise RebuildContractError("lifetime joins outside fact construction")
+        _natural(row["joined_lifetimes"], "joined lifetimes")
+    selection = row.get("selection")
+    if selection is not None:
+        selection = _object(selection, ("phase", "sources_resolved", "memberships_processed",
+            "old_memberships_remaining", "new_memberships", "catalog_finished"), "selection context")
+        if row["phase"] != "selection_lifetimes" or selection["phase"] not in ("Input", "Resolve", "Finalize", "Done"):
+            raise RebuildContractError("selection context phase differs")
+        for name in ("sources_resolved", "memberships_processed", "old_memberships_remaining", "new_memberships"):
+            _natural(selection[name], name)
+        if type(selection["catalog_finished"]) is not bool:
+            raise RebuildContractError("selection catalog state differs")
+    temporal = row.get("temporal")
+    if temporal is not None:
+        temporal = _object(temporal, ("phase", "rows_processed", "sealing", "event_input_exhausted",
+            "closing", "window", "repair_epochs_checked", "expanded_epochs"), "temporal context")
+        if row["phase"] != "temporal_pages" or temporal["phase"] not in TEMPORAL_PHASES:
+            raise RebuildContractError("temporal context phase differs")
+        _natural(temporal["rows_processed"], "processed physical rows")
+        for name in ("repair_epochs_checked", "expanded_epochs"):
+            if temporal[name] is not None:
+                _natural(temporal[name], name)
+        if any(type(temporal[name]) is not bool for name in ("sealing", "event_input_exhausted")):
+            raise RebuildContractError("temporal context boundary differs")
+        for name, keys in (("closing", ("physical_rows", "live_rows")), ("window", ("live_rows",))):
+            if temporal[name] is not None:
+                extent = _object(temporal[name], keys, "temporal " + name)
+                for key in keys:
+                    _natural(extent[key], key)
+    return copy.deepcopy(dict(row))
+
+
+def validate_cleanup(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    row = _object(value, ("completed_tables", "total_tables"), "cleanup")
+    _natural(row["completed_tables"], "completed cleanup tables")
+    _natural(row["total_tables"], "cleanup table total", positive=True)
+    if row["completed_tables"] > row["total_tables"]:
+        raise RebuildContractError("cleanup table position exceeds total")
     return dict(row)
+
+
+# These are component-local extents, not an overall job denominator. Their
+# names are also the only scalar fields projected from private verifier state.
+QUALIFICATION_NUMBERS = {
+    "graph": ("objects_discovered", "objects_checked", "discovered_pending", "map_rows_checked", "map_rows_total",
+        "temporal_pages_checked", "temporal_pages_total", "domains_checked", "domains_total", "heads_checked", "heads_total",
+        "events_checked", "events_total", "root_records_checked", "root_records_total", "targets_checked", "targets_total",
+        "edges_checked", "incoming_edges", "coverage_epochs_checked"),
+    "preservation": ("tables_complete", "tables_total", "source_rows", "target_rows", "cells", "bytes", "foreign_keys"),
+    "cas": ("expected_files", "expected_bytes", "observed_files", "hashed_files", "hashed_bytes", "directories",
+        "directories_done", "closure_checked", "closure_objects_total", "inventory_records_consumed", "inventory_records_total",
+        "directives_consumed", "directives_total", "current_directive_digests_consumed", "current_directive_digests_total",
+        "fence_offset", "fence_observed_bytes_total"),
+}
+QUALIFICATION_PHASES = {
+    "graph": ("roots", "walk", "domains", "heads", "events", "root_intervals", "coverage", "targets",
+              "inventory:pages", "inventory:blobs", "inventory:blob_refs", "complete"),
+    "preservation": ("source", "target", "done"),
+    "cas": ("directives", "expectations", "fence", "inventory", "hash", "closure", "complete"),
+}
+_QUALIFICATION_ADVANCEMENT = {
+    "graph": ("objects_checked", "map_rows_checked", "temporal_pages_checked", "domains_checked", "heads_checked",
+              "events_checked", "root_records_checked", "targets_checked", "edges_checked", "coverage_epochs_checked"),
+    "preservation": ("tables_complete", "source_rows", "target_rows", "cells", "bytes", "foreign_keys"),
+    "cas": ("observed_files", "hashed_files", "hashed_bytes", "directories_done", "closure_checked",
+            "inventory_records_consumed", "directives_consumed", "current_directive_digests_consumed", "fence_offset"),
+}
+
+
+def validate_qualification(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    component = value.get("component") if isinstance(value, Mapping) else None
+    if component not in QUALIFICATION_NUMBERS:
+        raise RebuildContractError("invalid qualification component")
+    extra = ("last_object", "coverage") if component == "graph" else ("cell",) if component == "preservation" else ()
+    row = _object(value, ("component", "phase") + QUALIFICATION_NUMBERS[component] + extra, "qualification context")
+    if row["phase"] is not None and row["phase"] not in QUALIFICATION_PHASES[component]:
+        raise RebuildContractError("invalid qualification component phase")
+    for key in QUALIFICATION_NUMBERS[component]:
+        if row[key] is not None:
+            _natural(row[key], key)
+    pairs = {
+        "graph": (("objects_checked", "objects_discovered"), ("map_rows_checked", "map_rows_total"),
+            ("temporal_pages_checked", "temporal_pages_total"), ("domains_checked", "domains_total"),
+            ("heads_checked", "heads_total"), ("events_checked", "events_total"),
+            ("root_records_checked", "root_records_total"), ("targets_checked", "targets_total"),
+            ("edges_checked", "incoming_edges")),
+        "preservation": (("tables_complete", "tables_total"),),
+        "cas": (("hashed_files", "expected_files"), ("hashed_bytes", "expected_bytes"),
+            ("directories_done", "directories"), ("closure_checked", "closure_objects_total"),
+            ("inventory_records_consumed", "inventory_records_total"), ("directives_consumed", "directives_total"),
+            ("current_directive_digests_consumed", "current_directive_digests_total"), ("fence_offset", "fence_observed_bytes_total")),
+    }[component]
+    if any(row[done] is not None and row[total] is not None and row[done] > row[total] for done, total in pairs):
+        raise RebuildContractError("qualification work exceeds its local extent")
+    if component == "graph" and row["objects_discovered"] is not None and row["objects_checked"] is not None:
+        if row["discovered_pending"] != row["objects_discovered"] - row["objects_checked"]:
+            raise RebuildContractError("discovered graph frontier differs")
+    local = row.get("last_object") if component == "graph" else row.get("cell")
+    if local is not None:
+        fields = ("kind", "checked_rows", "total_rows", "body_bytes") if component == "graph" else (
+            "column_index", "byte_offset", "cell_bytes", "fk_index")
+        local = _object(local, fields, "qualification local extent")
+        for key in fields:
+            if key == "kind":
+                if local[key] not in ("map_page", "temporal_page", "blob"):
+                    raise RebuildContractError("invalid graph object kind")
+            elif local[key] is not None:
+                _natural(local[key], key)
+        position, extent = ("checked_rows", "total_rows") if component == "graph" else ("byte_offset", "cell_bytes")
+        if local[position] is not None and local[extent] is not None and local[position] > local[extent]:
+            raise RebuildContractError("qualification local position exceeds extent")
+        if component == "graph" and row["phase"] != "walk":
+            raise RebuildContractError("graph object extent outside traversal")
+    coverage = row.get("coverage")
+    if coverage is not None:
+        coverage = _object(coverage, ("start_cut", "checked_until_cut", "end_cut"), "coverage local extent")
+        for key in coverage:
+            _natural(coverage[key], key)
+        if row["phase"] != "coverage" or not coverage["start_cut"] <= coverage["checked_until_cut"] <= coverage["end_cut"]:
+            raise RebuildContractError("coverage position outside its edge lifetime")
+    # Deep copy the small closed projection; caller mutation cannot relabel a
+    # previously observed committed checkpoint.
+    return {**row, **({extra[0]: dict(local) if local is not None else None} if extra else {}),
+            **({"coverage": dict(coverage) if coverage is not None else None} if component == "graph" else {})}
+
+
+def project_qualification(component: str, value: Mapping[str, Any]) -> dict[str, Any] | None:
+    """No queries or private identities: project facts already in owner status."""
+    if component not in QUALIFICATION_NUMBERS:
+        return None
+    phase = value.get("phase")
+    if component == "graph" and phase == "inventory":
+        phase += ":" + value["table"]
+    row = {"component": component, "phase": phase,
+           **{name: value.get(name) for name in QUALIFICATION_NUMBERS[component]}}
+    if component == "graph":
+        row["objects_discovered"] = value.get("objects")
+        discovered, checked = row["objects_discovered"], row["objects_checked"]
+        row["discovered_pending"] = discovered - checked if type(discovered) is int and type(checked) is int else None
+        totals = value.get("domain_totals") or {}
+        row.update(heads_total=totals.get("heads"), events_total=totals.get("events"),
+                   root_records_total=totals.get("temporal_roots"), targets_total=totals.get("targets"),
+                   last_object=value.get("last_object") if phase == "walk" else None, coverage=None)
+        edge = (value.get("coverage") or {}).get("edge")
+        if phase == "coverage" and edge is not None:
+            row["coverage"] = {"start_cut": edge["born"], "checked_until_cut": edge["at"],
+                               "end_cut": min(edge["end"], value["temporal"]["latest_cut"] + 1)}
+        if phase in (None, "roots"):
+            for name in ("map_rows_total", "temporal_pages_total", "domains_total"):
+                row[name] = None  # Roots have not established these extents yet.
+    elif component == "preservation":
+        cursor = value.get("cursor") or {}
+        row["cell"] = {name: cursor.get(name) for name in ("column_index", "byte_offset", "cell_bytes", "fk_index")} \
+            if cursor.get("active_rowid") is not None else None
+    elif component == "cas":
+        # Expectations/directories are still being discovered in these phases.
+        if phase in (None, "directives", "expectations"):
+            row["expected_files"] = row["expected_bytes"] = None
+        if phase not in ("hash", "closure", "complete"):
+            row["closure_objects_total"] = None
+    return validate_qualification(row)
+
+
+def qualification_advanced(before: Any, after: Any) -> bool:
+    """Only completed work/phase transitions, never discovered occupancy."""
+    if before is None or after is None:
+        return False
+    if (before["component"], before["phase"]) != (after["component"], after["phase"]):
+        return True
+    component = after["component"]
+    if any(type(before[name]) is int and type(after[name]) is int and after[name] > before[name]
+           for name in _QUALIFICATION_ADVANCEMENT[component]):
+        return True
+    if component == "graph" and type(after["objects_checked"]) is int and after["objects_checked"] == before["objects_checked"]:
+        prior, current = before["last_object"], after["last_object"]
+        return (prior is not None and current is not None and type(prior["checked_rows"]) is int
+                and type(current["checked_rows"]) is int and current["checked_rows"] > prior["checked_rows"])
+    return False
 
 
 def validate_progress(value: Any) -> dict[str, Any]:
@@ -529,13 +728,21 @@ def validate_progress(value: Any) -> dict[str, Any]:
         "schema", "job_id", "attempt_id", "request_sha256", "action", "status",
         "phase", "stage", "observation_sequence", "observed_unix_ns", "meaningful_unix_ns",
         "checkpoint", "work", "construction", "recovery", "diagnostics_complete", "failure", "measurements",
-    ), "progress")
+    ) + tuple(name for name in ("cleanup", "qualification") if isinstance(value, Mapping) and name in value), "progress")
     if row["schema"] != PROGRESS_SCHEMA or row["status"] not in STATUSES or row["phase"] not in PHASES:
         raise RebuildContractError("invalid progress state")
     if row["stage"] not in STAGES:
         raise RebuildContractError("invalid progress stage")
     _identity(row)
     _checkpoint(row["checkpoint"])
+    qualification = validate_qualification(row.get("qualification"))
+    if qualification is not None and (row["phase"] != "qualification" or row["checkpoint"]["phase"] != "qualification"
+            or row["checkpoint"]["owner"] != "verification" or not row["checkpoint"]["verified"]):
+        raise RebuildContractError("qualification context lacks matching verifier checkpoint")
+    cleanup = validate_cleanup(row.get("cleanup"))
+    if cleanup is not None and (row["phase"] != "closure" or row["checkpoint"]["phase"] != "closure"
+            or row["checkpoint"]["owner"] != "target" or not row["checkpoint"]["verified"]):
+        raise RebuildContractError("cleanup context lacks matching target checkpoint")
     construction = validate_construction(row["construction"])
     if construction is not None:
         expected_phase = construction_checkpoint_phase(construction["phase"])
@@ -615,15 +822,16 @@ def validate_result(value: Any) -> dict[str, Any]:
 EVALUATION_BINDING_SCHEMA = "research_core.retained_rebuild_evaluation.v1"
 EVALUATION_PROGRESS_SCHEMA = "research_core.retained_rebuild_evaluation_progress.v1"
 EVALUATION_RESULT_SCHEMA = "research_core.retained_rebuild_evaluation_result.v1"
-EVALUATION_ACTIONS = ("evaluation-qualify", "evaluation-inspect")
+EVALUATION_ACTIONS = ("evaluation-qualify", "evaluation-inspect", "evaluation-fixture-oracle")
 MAX_EVALUATION_BYTES = 128 * 1024
 
 
 def validate_evaluation_binding(value: Any) -> dict[str, Any]:
+    fixture = ("fixture_oracle_sha256",) if isinstance(value, dict) and value.get("action") == "evaluation-fixture-oracle" else ()
     row = _object(value, ("schema", "evaluation_id", "action", "job_id", "request_sha256",
         "completion_sha256", "index_descriptor_sha256", "native_sha256", "format_id",
         "target_root_identity", "target_file_identity", "evaluator_release_sha",
-        "evaluator_contract_sha256", "filesystem_capability_sha256"), "evaluation binding")
+        "evaluator_contract_sha256", "filesystem_capability_sha256") + fixture, "evaluation binding")
     if row["schema"] != EVALUATION_BINDING_SCHEMA or row["action"] not in EVALUATION_ACTIONS:
         raise RebuildContractError("unsupported evaluation binding")
     for name in ("evaluation_id", "job_id"):
@@ -631,6 +839,8 @@ def validate_evaluation_binding(value: Any) -> dict[str, Any]:
     for name in ("request_sha256", "completion_sha256", "index_descriptor_sha256", "native_sha256",
                  "evaluator_contract_sha256", "filesystem_capability_sha256"):
         _hex(row[name], _HEX64, name)
+    if fixture:
+        _hex(row["fixture_oracle_sha256"], _HEX64, "fixture oracle")
     _hex(row["evaluator_release_sha"], _HEX40, "evaluator release")
     _hex(row["format_id"], _SYMBOL, "native format")
     for name, length in (("target_root_identity", 2), ("target_file_identity", 7)):
@@ -654,10 +864,11 @@ def evaluation_binding_digest(value: Mapping[str, Any]) -> str:
 
 
 def _evaluation_readback(value: Any, *, result: bool) -> dict[str, Any]:
+    fixture = ("fixture_oracle_complete", "fixture_oracle") if isinstance(value, dict) and value.get("action") == "evaluation-fixture-oracle" else ()
     row = _object(value, ("schema", "job_id", "request_sha256", "evaluation_id",
         "evaluation_binding_sha256", "evaluator_release_sha", "attempt_id", "action", "status",
         "completion_sha256", "qualification_complete", "inspection_complete", "stage",
-        "diagnostics_complete", "failure", "core"), "evaluation readback")
+        "diagnostics_complete", "failure", "core") + fixture, "evaluation readback")
     expected = EVALUATION_RESULT_SCHEMA if result else EVALUATION_PROGRESS_SCHEMA
     if row["schema"] != expected or row["action"] not in EVALUATION_ACTIONS:
         raise RebuildContractError("unsupported evaluation readback")
@@ -684,6 +895,34 @@ def _evaluation_readback(value: Any, *, result: bool) -> dict[str, Any]:
                 or result and core["completion_sha256"] != row["completion_sha256"]
                 or row["diagnostics_complete"] and not core["diagnostics_complete"]):
             raise RebuildContractError("evaluation qualification differs from actual Core result")
+    elif fixture:
+        if (row["core"] is not None or row["qualification_complete"] or row["inspection_complete"]
+                or type(row["fixture_oracle_complete"]) is not bool
+                or row["fixture_oracle_complete"] != bool(result and row["status"] == "complete")
+                or row["stage"] not in ("admission", "open_workspace", "tool_oracle", "complete")
+                or row["status"] == "complete" and row["stage"] != "complete"):
+            raise RebuildContractError("fixture oracle claims another evaluation outcome")
+        progress = row["fixture_oracle"]
+        if progress is None:
+            if row["status"] == "complete" or row["stage"] != "admission":
+                raise RebuildContractError("fixture oracle progress is absent")
+        else:
+            progress = _object(progress, ("oracle_sha256", "pages", "streams", "retained_reads",
+                "elapsed_seconds", "observed_unix_ns", "meaningful_unix_ns"), "fixture oracle progress")
+            _hex(progress["oracle_sha256"], _HEX64, "fixture oracle")
+            for name, upper in (("pages", "limit"), ("streams", "total"), ("retained_reads", "total")):
+                counter = _object(progress[name], ("completed", upper), "fixture oracle counter")
+                if (type(counter["completed"]) is not int or type(counter[upper]) is not int
+                        or not 0 <= counter["completed"] <= counter[upper] < 2**53 or counter[upper] == 0
+                        or row["status"] == "complete" and upper == "total" and counter["completed"] != counter[upper]):
+                    raise RebuildContractError("fixture oracle counter differs from its finite bound")
+            elapsed = progress["elapsed_seconds"]
+            if elapsed is not None and (type(elapsed) not in (int, float) or not math.isfinite(elapsed) or not 0 <= elapsed < 2**53):
+                raise RebuildContractError("invalid fixture oracle elapsed time")
+            for name in ("observed_unix_ns", "meaningful_unix_ns"):
+                stamp = progress[name]
+                if stamp is not None and (type(stamp) is not int or not 0 <= stamp < 2**63):
+                    raise RebuildContractError("invalid fixture oracle observation time")
     elif (row["core"] is not None or row["qualification_complete"]
             or row["stage"] not in ("admission", "open_workspace", "read_metadata", "complete")
             or row["inspection_complete"] != bool(result and row["status"] == "complete")

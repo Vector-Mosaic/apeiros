@@ -68,6 +68,13 @@ class RetainedEvaluationTests(unittest.TestCase):
                            ("target_file_identity", [1, 3, 0o100444, 2, 4096, 4, 5]), ("extra", True)):
             with self.subTest(key=key, value=value), self.assertRaises(RebuildContractError):
                 validate_evaluation_binding({**binding, key: value})
+        oracle = {**binding, "action": "evaluation-fixture-oracle", "fixture_oracle_sha256": "1" * 64}
+        self.assertEqual(validate_evaluation_binding(oracle), oracle)
+        for changed in ({**oracle, "fixture_oracle_sha256": "not-a-digest"},
+                {key: value for key, value in oracle.items() if key != "fixture_oracle_sha256"},
+                {**oracle, "action": "evaluation-inspect"}):
+            with self.assertRaises(RebuildContractError):
+                validate_evaluation_binding(changed)
 
     def test_qualifier_resume_binds_evaluator_without_rewriting_build_capability(self):
         from research_core import retained_rebuild_source, retained_rebuild_graph_verify, retained_rebuild_cas_verify
@@ -182,6 +189,48 @@ class RetainedEvaluationTests(unittest.TestCase):
             self.assertEqual(opener.call_count, 1)
             with self.assertRaises(RebuildContractError):
                 validate_evaluation_result({**result, "qualification_complete": True})
+            # Same retained output, later fixed consumer, and distinct outcome;
+            # no audit or builder state update is smuggled into this action.
+            binding.update(action="evaluation-fixture-oracle", fixture_oracle_sha256="2" * 64)
+            oracle_calls = []
+            def fixed_oracle(job, actual_layout, selected_binding):
+                oracle_calls.append(selected_binding["fixture_oracle_sha256"])
+                self.assertIs(actual_layout, layout)
+                job.fixture_oracle_progress = {"oracle_sha256": "2" * 64,
+                    "pages": {"completed": 103, "limit": 2044},
+                    "streams": {"completed": 100, "total": 100},
+                    "retained_reads": {"completed": 5, "total": 5},
+                    "elapsed_seconds": 0.25, "observed_unix_ns": 100, "meaningful_unix_ns": 99}
+                job.inspection("progress", "active", stage="tool_oracle")
+            checked = evaluation.execute("evaluation-fixture-oracle", root / "request.json", root / "state",
+                root / "evaluation", "c" * 32, fixture_oracle=fixed_oracle)
+            self.assertEqual(validate_evaluation_result(checked), checked)
+            self.assertEqual(oracle_calls, ["2" * 64])
+            self.assertTrue(checked["fixture_oracle_complete"])
+            self.assertFalse(checked["inspection_complete"])
+            self.assertFalse(checked["qualification_complete"])
+            self.assertIsNone(checked["core"])
+            qualifier.assert_not_called()
+            self.assertEqual(database.read_bytes(), before)
+            self.assertEqual(original_result.read_bytes(), b"original build result")
+            self.assertEqual(loads_strict_json_object((state / "attempt-results" / ("c" * 32 + ".json")).read_bytes()), checked)
+            for changed in ({**checked, "inspection_complete": True}, {**checked, "qualification_complete": True},
+                    {**checked, "fixture_oracle_complete": False}, {**checked, "fixture_oracle": None},
+                    {**checked, "fixture_oracle": {**checked["fixture_oracle"], "streams": {"completed": 99, "total": 100}}}):
+                with self.assertRaises(RebuildContractError):
+                    validate_evaluation_result(changed)
+            stopped = evaluation.execute("evaluation-fixture-oracle", root / "request.json", root / "state",
+                root / "evaluation", "d" * 32, fixture_oracle=fixed_oracle, stop=stop)
+            self.assertEqual(stopped["status"], "stopped")
+            self.assertFalse(stopped["fixture_oracle_complete"])
+            self.assertEqual(oracle_calls, ["2" * 64])
+            def failed_oracle(*_):
+                raise AssertionError("private fixture mismatch")
+            failed = evaluation.execute("evaluation-fixture-oracle", root / "request.json", root / "state",
+                root / "evaluation", "e" * 32, fixture_oracle=failed_oracle)
+            self.assertEqual(failed["status"], "failed")
+            self.assertFalse(failed["fixture_oracle_complete"])
+            self.assertNotIn("private fixture mismatch", canonical_json_bytes(failed).decode())
 
     def test_admission_failure_has_no_evaluation_or_target_effect(self):
         with patch.object(evaluation, "_admit", side_effect=RebuildContractError("binding mismatch")), \
@@ -191,6 +240,12 @@ class RetainedEvaluationTests(unittest.TestCase):
                 evaluation.execute("evaluation-qualify", Path("request"), Path("state"), Path("evaluation"), "a" * 32)
             target.assert_not_called()
             lease.assert_not_called()
+        with patch.object(evaluation, "_admit") as admitted:
+            for action, callback in (("evaluation-fixture-oracle", None), ("evaluation-inspect", Mock())):
+                with self.assertRaises(RebuildContractError):
+                    evaluation.execute(action, Path("request"), Path("state"), Path("evaluation"), "a" * 32,
+                        fixture_oracle=callback)
+            admitted.assert_not_called()
 
     def test_qualification_uses_separate_workspace_and_bound_result(self):
         request, descriptor, completion, binding = completed_fixture()

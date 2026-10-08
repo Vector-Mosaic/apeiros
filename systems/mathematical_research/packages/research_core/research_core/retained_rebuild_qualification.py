@@ -402,6 +402,17 @@ class RetainedQualification:
             elif subphase == "coverage":
                 work.update(unit="checked_temporal_edges", completed_units=component.get("edges_checked", 0),
                             total_units=component.get("incoming_edges"))
+            elif subphase in ("domains", "heads", "events", "root_intervals", "targets"):
+                count, domain = {
+                    "domains": ("domains_checked", None), "heads": ("heads_checked", "heads"),
+                    "events": ("events_checked", "events"), "root_intervals": ("root_records_checked", "temporal_roots"),
+                    "targets": ("targets_checked", "targets"),
+                }[subphase]
+                # Old checkpoints lacking an additive diagnostic counter remain
+                # unknown, not an invented zero completed against a known total.
+                if type(component.get(count)) is int:
+                    total = component.get("domains_total") if domain is None else (component.get("domain_totals") or {}).get(domain)
+                    work.update(unit="checked_graph_rows", completed_units=component[count], total_units=total)
             elif subphase == "inventory":
                 table = component.get("table", "pages")
                 subphase += ":" + table

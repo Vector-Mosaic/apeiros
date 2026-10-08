@@ -264,6 +264,7 @@ class ConstructionStage:
             "current_field": None, "merge_pass": None, "completed_groups": None,
             "groups_total": None, "temporal_height": None,
             "history_cut": None, "history_horizon": None,
+            "input_rows": None, "joined_lifetimes": None, "selection": None, "temporal": None,
         }
         if phase == "fields" and active.get("field") is not None:
             field_no = active["field"][1]
@@ -288,12 +289,28 @@ class ConstructionStage:
             context["history_horizon"] = self.horizon
             context["history_cut"] = (progress["pending_cut"] if progress["pending_cut"] is not None
                                       else progress["last_cut"])
+            context["selection"] = {"phase": progress["subphase"], **{name: progress[name] for name in (
+                "sources_resolved", "memberships_processed", "old_memberships_remaining", "new_memberships", "catalog_finished")}}
         elif phase == "temporal_union" and progress.get("phase") == "interval_union":
             _require(progress["horizon"] == self.horizon, "diagnostic union horizon differs")
             context["history_horizon"] = self.horizon
         elif phase == "temporal_pages" and progress.get("kind") == "temporal":
             context.update(temporal_height=progress["height"], history_cut=progress["cut"],
                            history_horizon=self.target_cut)
+            # Older native progress may omit the additive local context. Do
+            # not turn missing frontier information into zero work/occupancy.
+            if all(name in progress for name in ("rows", "sealing", "event_input_exhausted", "closing", "window")):
+                context["temporal"] = {"phase": progress["phase"], "rows_processed": progress["rows"],
+                    **{name: progress[name] for name in ("sealing", "event_input_exhausted", "closing", "window")},
+                    **{name: progress.get(name) for name in ("repair_epochs_checked", "expanded_epochs")}}
+        if phase in ("facts", "selection_lifetimes") and progress:
+            name = "facts" if phase == "facts" else "rows"
+            if name in progress:
+                lane = active.get("inputs", {}).get(b"input/".hex()) or {}
+                context["input_rows"] = {"completed": progress[name],
+                    "total": (lane.get("merge") or {}).get("result_records")}
+            if phase == "facts" and "joined_lifetimes" in progress:
+                context["joined_lifetimes"] = progress["joined_lifetimes"]
         # Retained-union's i64 maximum is a revision-domain sentinel, not a
         # historical horizon. Completion never synthesizes a cut at B or B+1.
         return validate_construction(context)
@@ -368,9 +385,9 @@ class ConstructionStage:
         elif state["phase"] in ("source_index", "endpoint") and "sources" in progress:
             unit, completed, total = "source_rows", progress["sources"], self.source_count
         elif progress.get("phase") == "selection_intervals" and progress["subphase"] in ("Resolve", "Finalize"):
-            unit = "source_rows"
-            completed = progress["sources_resolved"] + progress["memberships_processed"]
+            unit, completed = "source_rows", progress["sources_resolved"]
             if progress["subphase"] == "Finalize":
+                unit, completed = "processed_memberships", progress["memberships_processed"]
                 total = completed + progress["old_memberships_remaining"]
         elif "level_rows" in progress:
             completed, total = progress["level_rows"], progress["level_expected"]
@@ -417,13 +434,23 @@ class ConstructionStage:
                 else:
                     # Repair/close have not finished when their event
                     # input is exhausted. Do not display a false 100% there.
-                    unit, completed = "ordinary_pages", progress["pages"]
+                    if progress["phase"] == "Close":
+                        unit, completed = "temporal_records", progress["rows"]
+                    else:
+                        name = {"Repair": "repair_epochs_checked", "Expand": "expanded_epochs"}.get(progress["phase"])
+                        completed = progress.get(name) if name else None
+                        if completed is None:
+                            # Old continuations lack a saved processed-work
+                            # counter; occupancy cannot fill in that history.
+                            unit, completed = "unknown", 0
+                        else:
+                            unit = "temporal_epochs"
         elif "rows" in progress:
             completed, total = progress["rows"], input_total(b"input/")
         elif "facts" in progress:
             # One admitted fact can still join many selected lifetimes. The
             # input count is not a completion denominator for that nested work.
-            completed = progress["facts"] + progress["joined_lifetimes"]
+            unit, completed = "joined_lifetimes", progress["joined_lifetimes"]
         elif "intervals" in progress:
             unit, completed = "temporal_records", progress["intervals"]
             total = input_total(b"input/")

@@ -126,6 +126,9 @@ class RetainedGraphVerifier:
                 "map_rows_total": 0, "map_rows_checked": 0,
                 "temporal_pages_total": 0, "temporal_pages_checked": 0,
                 "inventory_pages": 0, "inventory_blobs": 0, "inventory_blob_refs": 0,
+                "domains_checked": 0, "heads_checked": 0, "events_checked": 0,
+                "root_records_checked": 0, "targets_checked": 0, "coverage_epochs_checked": 0,
+                "domain_totals": None, "last_object": None,
             })))
         elif row[0] != 1 or bytes(row[1]) != _raw(binding):
             _fail("graph checkpoint belongs to another request, target or version")
@@ -139,6 +142,13 @@ class RetainedGraphVerifier:
 
     def _save(self, state):
         self.db.execute("UPDATE rgv_state SET state=? WHERE id=1", (_raw(state),))
+
+    @staticmethod
+    def _checked(state, name):
+        # Additive diagnostic counters do not invent prior work on an older
+        # checkpoint. Overflow/absence stays unknown, never a science failure.
+        value = state.get(name)
+        state[name] = value + 1 if type(value) is int and 0 <= value < (1 << 63) - 1 else None
 
     def progress(self):
         state = self._state()
@@ -215,6 +225,9 @@ class RetainedGraphVerifier:
             state["map_rows_total"] += domain["count"]
             if domain["role"] == "temporal_directory":
                 state["temporal_pages_total"] = domain["count"]
+        state["domain_totals"] = {d["role"]: d["count"] for d in domains
+                                  if d["role"] in {"heads", "events", "temporal_roots", "targets"}}
+        state["domains_total"] = len(domains)
         roots = result.get("roots")
         if type(roots) is not list:
             _fail("native manifest root stream differs")
@@ -331,7 +344,7 @@ class RetainedGraphVerifier:
         found = self.db.execute("SELECT key,request,expected,cursor,total,node FROM rgv_object WHERE done=0 "
                                 "ORDER BY priority,key LIMIT 1").fetchone()
         if found is None:
-            state.update(phase="domains", after="")
+            state.update(phase="domains", after="", last_object=None)
             return
         key, raw_request, raw_expected, cursor, total, previous = found
         request, expected = _load(raw_request), _load(raw_expected)
@@ -376,6 +389,8 @@ class RetainedGraphVerifier:
             self._enqueue(reference, state, identity=identity)
         self.db.execute("UPDATE rgv_object SET cursor=?,total=?,node=?,done=? WHERE key=?",
                         (end, count, _raw(node), int(result["done"]), key))
+        state["last_object"] = {"kind": request["kind"], "checked_rows": end,
+                                "total_rows": count, "body_bytes": node.get("bytes")}
         if result["done"]:
             state["objects_checked"] += 1
             if request["kind"] == "temporal_page":
@@ -390,6 +405,7 @@ class RetainedGraphVerifier:
             _fail("graph domain row cardinality differs from its authenticated root")
         else:
             state["after"] = row[0]
+            self._checked(state, "domains_checked")
 
     def _heads(self, state):
         after = b"" if state["after"] is None else bytes.fromhex(state["after"])
@@ -401,6 +417,7 @@ class RetainedGraphVerifier:
             state.update(phase="events", after=None, event_prefix=None, event_present=None)
         else:
             state["after"] = bytes(rows[0][0]).hex()
+            self._checked(state, "heads_checked")
 
     def _events(self, state):
         after = b"" if state["after"] is None else bytes.fromhex(state["after"])
@@ -413,6 +430,7 @@ class RetainedGraphVerifier:
                 or prefix != state["event_prefix"] and not present):
             _fail("retained presence events repeat or start with absence")
         state.update(after=bytes(row[0]).hex(), event_prefix=prefix, event_present=present)
+        self._checked(state, "events_checked")
 
     def _root_intervals(self, state):
         after = b"" if state["after"] is None else _time(state["after"])
@@ -433,6 +451,7 @@ class RetainedGraphVerifier:
         if pending is None or pending[1] != child:
             state["pending_root"] = [cut, child]
         state["after"] = cut
+        self._checked(state, "root_records_checked")
 
     def _coverage(self, state):
         cursor = state["coverage"]
@@ -479,6 +498,7 @@ class RetainedGraphVerifier:
                 or not edge["root"] and epoch[2] < cursor["q"]):
             _fail("temporal live density violates its interval-local root role")
         edge["at"] = min(_number(epoch[1]), edge["end"], horizon)
+        self._checked(state, "coverage_epochs_checked")
         if edge["at"] == min(edge["end"], horizon):
             cursor["next"] = edge["at"]
             cursor["edge_after"] = [edge["born"], edge["end"], edge["serial"]]
@@ -493,6 +513,7 @@ class RetainedGraphVerifier:
             _fail("temporal target dictionary contains an unused occurrence")
         else:
             state["after"] = row[0]
+            self._checked(state, "targets_checked")
 
     def _inventory(self, index, state, limit, byte_limit):
         table, after = state["table"], state["after"]

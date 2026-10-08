@@ -154,7 +154,7 @@ class RetainedConstructionContractTests(unittest.TestCase):
         self.assertEqual((state["work_units"], state["written_bytes"]), (120_000, 4096))
 
     def _context_readback(self, active, *, phase="fields", normalization=None, collection=None,
-                          ordinary_index=0, fields_done=7):
+                          ordinary_index=0, fields_done=7, target_cut=18):
         """Exercise counter selection only; do not substitute a native builder."""
         snapshots = []
         stage = object.__new__(ConstructionStage)
@@ -164,7 +164,7 @@ class RetainedConstructionContractTests(unittest.TestCase):
         # Deliberately not 4*physical_sources: readback uses the owned count,
         # not a guessed product. No fake source is admitted to the builder.
         stage.field_count = 37
-        stage.horizon, stage.target_cut = 17, 18
+        stage.horizon, stage.target_cut = 17, target_cut
         stage._observe({"active": active, "phase": phase, "normalization": normalization,
                         "collect": collection, "work_units": 900, "read_bytes": 100, "written_bytes": 200,
                         "ordinary_index": ordinary_index, "fields_done": fields_done})
@@ -190,15 +190,26 @@ class RetainedConstructionContractTests(unittest.TestCase):
     def test_nested_selection_work_does_not_claim_finished_at_input_eof(self):
         progress = {"phase": "selection_intervals", "subphase": "Resolve", "rows": 8,
                     "sources_resolved": 210, "memberships_processed": 170, "old_memberships_remaining": 30,
+                    "new_memberships": 12, "catalog_finished": False,
                     "horizon": 17, "last_cut": 10, "pending_cut": 12}
         active = {"progress": progress, "inputs": {b"input/".hex(): {"merge": {"result_records": 8}}}}
         stage, work = self._readback(active, phase="selection_lifetimes")
         self.assertEqual(stage, "selection_lifetimes")
-        self.assertEqual(work["completed_units"], 380)
+        self.assertEqual((work["unit"], work["completed_units"]), ("source_rows", 210))
         self.assertIsNone(work["total_units"])
+        _, _, context = self._context_readback(active, phase="selection_lifetimes")
+        self.assertEqual(context["input_rows"], {"completed": 8, "total": 8})
+        self.assertEqual(context["selection"]["memberships_processed"], 170)
+        self.assertNotIn("source_frontier", context["selection"])
         progress["subphase"] = "Finalize"
         _, work = self._readback(active, phase="selection_lifetimes")
-        self.assertEqual((work["total_units"], work["pending_units"]), (410, 30))
+        self.assertEqual((work["unit"], work["total_units"], work["pending_units"]), ("processed_memberships", 200, 30))
+        active = {"progress": {"facts": 8, "joined_lifetimes": 380},
+                  "inputs": {b"input/".hex(): {"merge": {"result_records": 9}}}}
+        _, work, context = self._context_readback(active, phase="facts")
+        self.assertEqual((work["unit"], work["completed_units"], work["total_units"]), ("joined_lifetimes", 380, None))
+        self.assertEqual(context["input_rows"], {"completed": 8, "total": 9})
+        self.assertEqual(context["joined_lifetimes"], 380)
 
     def test_gram_progress_uses_native_merged_count_after_identical_collapse(self):
         active = {"progress": {"kind": "field", "field": {"phase": "Grams",
@@ -211,7 +222,9 @@ class RetainedConstructionContractTests(unittest.TestCase):
     def test_temporal_directory_and_current_height_have_separate_denominators(self):
         progress = {"kind": "temporal", "phase": "Directory", "events": 200, "height": 1, "cut": 17,
                     "directory": {"complete": False, "level_rows": 11, "level_expected": 50},
-                    "roots": None, "pages": 51}
+                    "roots": None, "pages": 51, "rows": 172, "sealing": False, "event_input_exhausted": True,
+                    "closing": {"physical_rows": 91, "live_rows": 8}, "window": {"live_rows": 13},
+                    "repair_epochs_checked": 42, "expanded_epochs": 9}
         active = {"progress": progress, "inputs": {
             b"E\0".hex(): {"merge": {"result_records": 180}},
             b"E\1".hex(): {"merge": {"result_records": 70}}}}
@@ -225,7 +238,20 @@ class RetainedConstructionContractTests(unittest.TestCase):
         progress["phase"] = "Close"
         _, work = self._readback(active, phase="temporal_pages")
         self.assertEqual((work["unit"], work["completed_units"], work["total_units"]),
-                         ("ordinary_pages", 51, None))
+                         ("temporal_records", 172, None))
+        _, _, context = self._context_readback(active, phase="temporal_pages")
+        self.assertEqual(context["temporal"]["closing"], {"physical_rows": 91, "live_rows": 8})
+        self.assertEqual(context["temporal"]["rows_processed"], 172)
+        self.assertEqual(context["temporal"]["window"], {"live_rows": 13})
+        for phase, counter in (("Repair", 42), ("Expand", 9)):
+            progress["phase"] = phase
+            _, work, context = self._context_readback(active, phase="temporal_pages")
+            self.assertEqual((work["unit"], work["completed_units"], work["total_units"]), ("temporal_epochs", counter, None))
+            self.assertEqual(context["temporal"]["phase"], phase)
+        progress.update(phase="Repair", repair_epochs_checked=None)
+        _, work, context = self._context_readback(active, phase="temporal_pages")
+        self.assertEqual(work["unit"], "unknown")
+        self.assertIsNone(context["temporal"]["repair_epochs_checked"])
 
     def test_temporal_pack_uses_native_carry_extent_and_rejects_missing_counters(self):
         progress = {"kind": "temporal", "phase": "Pack", "events": 200, "height": 1, "cut": 17,
@@ -275,6 +301,7 @@ class RetainedConstructionContractTests(unittest.TestCase):
     def test_construction_context_distinguishes_source_target_and_unknown_history(self):
         progress = {"phase": "selection_intervals", "subphase": "Resolve", "sources_resolved": 3,
             "memberships_processed": 4, "old_memberships_remaining": 0,
+            "new_memberships": 2, "catalog_finished": False,
             "horizon": 17, "last_cut": 9, "pending_cut": 12}
         _, _, context = self._context_readback({"progress": progress}, phase="selection_lifetimes")
         self.assertEqual((context["history_cut"], context["history_horizon"]), (12, 17))
@@ -311,6 +338,10 @@ class RetainedConstructionContractTests(unittest.TestCase):
             {"merge_pass": 0}, {"merge_pass": 0, "completed_groups": 3, "groups_total": 2},
             {"temporal_height": 1}, {"history_cut": 17}, {"history_horizon": (1 << 63) - 1},
             {"phase": "temporal_pages", "history_cut": 19, "history_horizon": 18},
+            {"input_rows": {"completed": 2, "total": 1}}, {"joined_lifetimes": 4},
+            {"phase": "facts", "input_rows": {"completed": True, "total": 4}},
+            {"phase": "facts", "input_rows": {"completed": 2, "total": 1}},
+            {"phase": "facts", "input_rows": {"completed": 2, "total": 4, "source_id": 99}},
         )
         for difference in invalid:
             with self.subTest(difference=difference), self.assertRaises(RebuildContractError):
@@ -360,6 +391,141 @@ class RetainedConstructionContractTests(unittest.TestCase):
                 connection.close()
             # This empty protocol database contains no computed research build
             # or expensive reconstruction; TemporaryDirectory owns its cleanup.
+
+    def test_loaded_temporal_progress_rollback_and_reopen(self):
+        """Finite real dictionaries/intervals, not a rewritten native cursor."""
+        import hashlib
+        import json
+        from research_core.native_store import attach
+        from research_core.native_store_profile import declared_schema
+        from research_core.owner_content_index import _tuple_sort_key
+        from research_core.workspace_schema import _connect_workspace
+
+        binding = [23] * 32
+        budget = {"max_units": 1, "max_millis": 1000, "max_output_bytes": 16 << 20}
+        with tempfile.TemporaryDirectory(prefix="rh-temporal-progress-") as temporary:
+            database = Path(temporary) / "workspace.sqlite3"
+            connection = _connect_workspace(database)
+            try:
+                attach(connection)
+                native = NativeConstruction(connection)
+                connection.execute("BEGIN IMMEDIATE")
+                for statement in declared_schema()["main"]:
+                    connection.execute(statement)
+                native.construct({"action": "prepare", "first_page": 1})
+
+                def ordinary(name, entries):
+                    # These five small input maps are the actual dictionary
+                    # bindings; native writes/authenticates their page roots.
+                    scope = name.encode("ascii")
+                    for key, value in sorted(entries):
+                        connection.execute("INSERT INTO rhx_bulk_work VALUES(?,?,?)", (scope, b"input/" + key,
+                            json.dumps([list(key), list(value)], separators=(",", ":")).encode()))
+                    connection.execute("INSERT INTO rhx_bulk_streams(scope,stream,input_closed) VALUES(?,?,1)",
+                                       (scope, b"input/"))
+                    native.construct({"action": "initialize", "scope": list(scope), "binding": binding,
+                        "initialization": {"kind": "ordinary", "input_prefix": list(b"input/"),
+                                           "output_prefix": list(b"out")}})
+                    for _ in range(100):
+                        result = native.construct({"action": "step", "scope": list(scope),
+                            "binding": binding, "budget": budget})["state"]
+                        # Every dictionary fits one leaf; no branch input or
+                        # invented root is needed. Discard only its terminal
+                        # summary transport after retaining the native root.
+                        self.assertEqual(result["level"], 0)
+                        connection.execute("DELETE FROM rhx_bulk_output WHERE scope=?", (scope,))
+                        if result["complete"]:
+                            self.assertEqual(result["root"]["count"], len(entries))
+                            return result["root"]
+                    self.fail("finite dictionary did not finish")
+
+                # Native temporal one_owner encodes the owner identifier;
+                # project/mission/variant/kind are carried by the term.
+                owners = [_tuple_sort_key((f"context.{number:02}",)) for number in range(1, 17)]
+                digests = [hashlib.sha256(b"rhx.temporal.owner-key.v1\0" + owner).digest() for owner in owners]
+                ids = [number.to_bytes(8, "big") for number in range(1, 17)]
+                term = _tuple_sort_key(("lexical", "project.literal", "mission.literal", "root", "context", "content", "x"))
+                term_id = (1).to_bytes(8, "big")
+                context = {"compact": {"profile": "rhx-temporal-compact-v2",
+                    "owners": {"by_digest": ordinary("owner-digest", list(zip(digests, ids))),
+                               "by_id": ordinary("owner-id", list(zip(ids, digests))), "next_id": 17},
+                    "targets": {"by_digest": None, "by_id": None, "next_id": 2},
+                    "terms_by_id": ordinary("term-id", [(term_id, term)])},
+                    "owner_keys": ordinary("owner-full", list(zip(digests, owners))),
+                    "terms": ordinary("term-key", [(term, term_id)]), "targets": None}
+                scope = b"temporal-progress"
+                control = {"scope": list(scope), "binding": binding}
+                native.construct({**control, "action": "initialize", "initialization": {
+                    "kind": "temporal", "context": context, "config": {"leaf_q": 2, "branch_q": 2}, "latest_cut": 1}})
+                native.construct({**control, "action": "intervals", "finished": True,
+                    "max_output_bytes": budget["max_output_bytes"], "rows": [
+                        {"key": {"term": 1, "owner": number}, "born": 0,
+                         "end": 1 if number <= 8 else (1 << 64) - 1, "value": 1}
+                        for number in range(1, 17)]})
+                # Only the actual native-produced, closed E0 stream is fed
+                # back. SQLite orders these finite physical keys; Python does
+                # not derive events, alter epochs, or infer EOF from absence.
+                events = connection.execute("SELECT key,value FROM rhx_bulk_output WHERE scope=? AND stream=? ORDER BY key",
+                                            (scope, b"E\0")).fetchall()
+                self.assertEqual(len(events), 24)
+                self.assertEqual(connection.execute("SELECT output_closed FROM rhx_bulk_streams WHERE scope=? AND stream=?",
+                                                    (scope, b"E\0")).fetchone()[0], 1)
+                connection.executemany("INSERT INTO rhx_bulk_work VALUES(?,?,?)",
+                                       [(scope, b"E\0" + key, value) for key, value in events])
+                connection.execute("UPDATE rhx_bulk_streams SET input_closed=1 WHERE scope=? AND stream=?", (scope, b"E\0"))
+                connection.execute("DELETE FROM rhx_bulk_output WHERE scope=? AND stream=?", (scope, b"E\0"))
+                connection.execute("COMMIT")
+
+                checked, closed_without_page = set(), False
+                for _ in range(500):
+                    connection.execute("BEGIN IMMEDIATE")
+                    before = native.construct({**control, "action": "inspect"})
+                    after = native.construct({**control, "action": "step", "budget": budget})["state"]
+                    advanced = {name for name in ("repair_epochs_checked", "expanded_epochs")
+                                if after[name] > before[name] and name not in checked}
+                    if advanced:
+                        # Roll back real page/work/cursor mutations, then cold
+                        # reopen and repeat exactly the single admitted unit.
+                        connection.execute("ROLLBACK")
+                        connection.close()
+                        connection = _connect_workspace(database)
+                        attach(connection)
+                        native = NativeConstruction(connection)
+                        connection.execute("BEGIN IMMEDIATE")
+                        self.assertEqual(native.construct({**control, "action": "inspect"}), before)
+                        self.assertEqual(native.construct({**control, "action": "step", "budget": budget})["state"], after)
+                        checked.update(advanced)
+                    if before["phase"] == "Close" and after["rows"] > before["rows"]:
+                        self.assertEqual(after["rows"], before["rows"] + 1)
+                        self.assertEqual(after["pages"], before["pages"])
+                        self.assertIsNotNone(before["closing"])
+                        self.assertGreaterEqual(before["closing"]["physical_rows"], before["closing"]["live_rows"])
+                        closed_without_page = True
+                    connection.execute("COMMIT")
+                    if advanced:
+                        connection.close()
+                        connection = _connect_workspace(database)
+                        attach(connection)
+                        native = NativeConstruction(connection)
+                        connection.execute("BEGIN")
+                        self.assertEqual(native.construct({**control, "action": "inspect"}), after)
+                        connection.execute("COMMIT")
+                    # Exercise the real returned scalars through the existing
+                    # Core selector/closed contract; this is not a whole-job
+                    # readback or scale/recovery-duration qualification.
+                    _, _, observed = self._context_readback({"progress": after}, phase="temporal_pages", target_cut=1)
+                    self.assertEqual(validate_construction(observed)["temporal"]["rows_processed"], after["rows"])
+                    if len(checked) == 2 and closed_without_page and after["rows"] > 16:
+                        break
+                else:
+                    self.fail("finite intervals did not exercise repair, expansion and both closes")
+                self.assertFalse(after["complete"])
+                self.assertEqual(after["height"], 0)
+                self.assertEqual(after["cut"], 1)
+            finally:
+                connection.close()
+            # Tiny synthetic protocol state only: no retained research target
+            # or costly computed build is disposed by this fixture.
 
 
 class RetainedConstructionBatchTests(unittest.TestCase):

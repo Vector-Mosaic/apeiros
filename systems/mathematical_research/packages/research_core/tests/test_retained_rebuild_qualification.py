@@ -241,6 +241,121 @@ class QualificationCompositionTests(unittest.TestCase):
         self.assertIsNone(self.owner.status()["work"]["total_units"])
         self.assertEqual(set(self.owner.status()["work"]), {
             "unit", "completed_units", "total_units", "pending_units", "read_bytes", "written_bytes"})
+        # Exercise every source-defined work variant through the real command,
+        # job and closed file reader. These literal component snapshots test
+        # diagnostic compatibility, not the underlying scientific operations.
+        from research_core.retained_rebuild import _qualification_observation
+        from research_core.retained_rebuild_job import RetainedJob, StopControl
+        from research_core.retained_rebuild_contract import RebuildContractError, safe_failure, validate_progress, project_qualification
+        from research_core.json_support import loads_strict_json_object
+        from test_retained_rebuild_job import request_fixture
+
+        cases = [
+            ("input", {"sources": 3}, "consumed_source_projections"),
+            ("input", {"source_progress": {"phase": "journals", "authenticated_journal_prefix": 3, "journal_total": 4}}, "authenticated_journal_rows"),
+            ("input", {"source_progress": {"phase": "source_authentication", "authentication_units": 3,
+                                          "source_authentication": {"phase": "rows"}}}, "authenticated_source_units"),
+            ("input", {"capture_units_completed": 3, "source_progress": {"phase": "captures", "capture_replay": {"phase": "rows"}}}, "replayed_capture_units"),
+            ("input", {"sources": 3, "source_progress": {"phase": "final_fields"}}, "consumed_source_projections"),
+            ("derive", {"spans": 3}, "derived_selection_spans"),
+            ("relation", {"observed_relation_rows": 3}, "compared_relation_rows"),
+            ("content", {"observed_content_items": 3}, "compared_content_items"),
+            *[("timeline", {"timeline_phase": part, "observed_timeline_rows": 3}, "observed_timeline_rows")
+              for part in ("terms", "targets", "fragments")],
+            ("timeline", {"timeline_phase": "compare", "compared_intervals": 3}, "compared_intervals"),
+            ("timeline", {}, "unknown"),
+            ("graph", {"phase": "walk", "objects_checked": 3}, "checked_graph_objects"),
+            ("graph", {"phase": "walk", "objects": 5, "objects_checked": 3,
+                       "map_rows_checked": 21, "map_rows_total": 100, "temporal_pages_checked": 1, "temporal_pages_total": 2,
+                       "last_object": {"kind": "blob", "checked_rows": 3, "total_rows": 4, "body_bytes": 512}}, "checked_graph_objects"),
+            ("graph", {"phase": "coverage", "edges_checked": 3, "incoming_edges": 4}, "checked_temporal_edges"),
+            ("graph", {"phase": "coverage", "edges_checked": 3, "incoming_edges": 4, "coverage_epochs_checked": 9,
+                       "temporal": {"latest_cut": 17}, "coverage": {"id": 123456,
+                       "edge": {"serial": 789, "born": 2, "at": 12, "end": (1 << 64) - 1}}}, "checked_temporal_edges"),
+            *[("graph", {"phase": "inventory", "table": table, "inventory_" + table: 3, "pages": 4, "blobs": 4},
+               "checked_inventory_" + table) for table in ("pages", "blobs", "blob_refs")],
+            *[("graph", {"phase": phase}, "unknown") for phase in ("roots", "domains", "heads", "events", "root_intervals", "targets")],
+            *[("graph", {"phase": phase, counter: 3, "domains_total": 4,
+                         "domain_totals": {"heads": 4, "events": 4, "temporal_roots": 4, "targets": 4}}, "checked_graph_rows")
+              for phase, counter in (("domains", "domains_checked"), ("heads", "heads_checked"), ("events", "events_checked"),
+                                     ("root_intervals", "root_records_checked"), ("targets", "targets_checked"))],
+            ("preservation", {"phase": "source", "cells": 3}, "compared_scientific_cells"),
+            ("preservation", {"phase": "source", "cells": 3, "bytes": 17, "source_rows": 8, "target_rows": 6,
+                "tables_complete": 2, "tables_total": 10, "foreign_keys": 9,
+                "cursor": {"active_rowid": 123456, "last_rowid": 789, "column_index": 2,
+                           "byte_offset": 17, "cell_bytes": 30, "fk_index": 1}}, "compared_scientific_cells"),
+            ("preservation", {"phase": "target", "cells": 3}, "compared_scientific_cells"),
+            ("cas", {"phase": "hash", "hashed_files": 3, "expected_files": 4}, "hashed_cas_files"),
+            ("cas", {"phase": "hash", "hashed_files": 3, "expected_files": 4, "hashed_bytes": 17, "expected_bytes": 30,
+                     "observed_files": 4, "directories": 3, "directories_done": 3, "closure_objects_total": 7}, "hashed_cas_files"),
+            ("cas", {"phase": "fence", "fence_offset": 3, "fence_observed_bytes_total": 4}, "compared_fence_bytes"),
+            ("cas", {"phase": "inventory", "observed_files": 3, "expected_files": 4}, "observed_cas_files"),
+            ("cas", {"phase": "closure", "closure_checked": 3, "closure_objects_total": 4}, "rechecked_cas_objects"),
+            ("cas", {"phase": "expectations", "inventory_records_consumed": 3, "inventory_records_total": 4}, "consumed_cas_inventory_records"),
+            ("cas", {"phase": "directives", "directives_consumed": 2,
+                     "current_directive_digests_consumed": 3, "current_directive_digests_total": 4}, "consumed_fence_digests"),
+            ("cas", {}, "unknown"),
+            ("complete", {}, "qualified_artifacts"),
+        ]
+        root = Path(self.temporary.name)
+        target = sqlite3.connect(root / "diagnostic-target.sqlite3", isolation_level=None)
+        try:
+            request = request_fixture()
+            target.execute("BEGIN")
+            RetainedJob.initialize(target, request)
+            target.execute("COMMIT")
+            job = RetainedJob(target, request, job_root=root, attempt_id="a" * 32, action="qualify", stop=StopControl())
+            for sequence, (phase, component, expected_unit) in enumerate(cases, 2):
+                with self.subTest(phase=phase, component=component):
+                    state = self.owner._state()
+                    state.update(phase=phase, units=sequence, components={phase: component})
+                    self.owner._save(state)
+                    status = self.owner.status()
+                    self.db.execute("COMMIT")
+                    _qualification_observation(job, status)
+                    job.emit("active", force=True)
+                    observed = validate_progress(loads_strict_json_object((root / "progress.json").read_bytes()))
+                    self.assertTrue(observed["diagnostics_complete"])
+                    self.assertEqual(observed["work"]["unit"], expected_unit)
+                    self.assertEqual(observed["work"], status["work"])
+                    self.assertEqual(observed["qualification"], project_qualification(phase, component))
+                    if phase == "graph" and "coverage" in component:
+                        self.assertEqual(observed["qualification"]["coverage"],
+                                         {"start_cut": 2, "checked_until_cut": 12, "end_cut": 18})
+                    self.assertNotIn("123456", str(observed["qualification"]))
+                    self.assertNotIn("789", str(observed["qualification"]))
+                    self.assertEqual(observed["checkpoint"]["owner"], "verification")
+                    self.assertEqual(observed["checkpoint"]["sequence"], sequence)
+                    self.assertTrue(observed["checkpoint"]["verified"])
+                    if expected_unit == "checked_inventory_blob_refs":
+                        self.assertEqual(observed["stage"], "verify_graph_blob_refs")
+                        self.assertEqual((observed["work"]["completed_units"], observed["work"]["total_units"]), (3, 4))
+                    self.db.execute("BEGIN")
+            # A malformed diagnostic projection cannot replace a committed
+            # qualifier checkpoint or leak its raw private source state.
+            damaged = {"phase": "walk", "objects_checked": 3, "objects": "private-source-identity"}
+            work = self.owner._work("graph", damaged)[1]
+            _qualification_observation(job, {"phase": "graph", "subphase": "walk", "work": work,
+                "checkpoint_sequence": 998, "qualification_complete": False, "components": {"graph": damaged}})
+            job.emit("active", force=True)
+            observed = validate_progress(loads_strict_json_object((root / "progress.json").read_bytes()))
+            self.assertEqual(observed["checkpoint"]["sequence"], 998)
+            self.assertTrue(observed["checkpoint"]["verified"])
+            self.assertFalse(observed["diagnostics_complete"])
+            self.assertIsNone(observed["qualification"])
+            self.assertEqual(observed["work"], work)
+            self.assertNotIn("private-source-identity", str(observed))
+            before = job.checkpoint()
+            with self.assertRaises(RebuildContractError) as caught:
+                job.component_checkpoint(owner="verification", sequence=999, phase="qualification",
+                                         completed_units=1, completed_bytes=None, unit="checked_inventory_private")
+            self.assertEqual(job.checkpoint(), before)
+            failure = safe_failure(caught.exception)
+            self.assertEqual((failure["causes"][0]["reason"], failure["causes"][0]["operation"]),
+                             ("invalid_format", "retained_checkpoint"))
+            self.assertNotIn("checked_inventory_private", str(failure))
+        finally:
+            target.close()
 
     def test_pending_preservation_is_not_skipped_after_reopen(self):
         while self.owner.status()["phase"] != "preservation":

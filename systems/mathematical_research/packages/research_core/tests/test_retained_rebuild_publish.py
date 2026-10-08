@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 from research_core.retained_rebuild_job import RetainedJob, StopControl, StopRequested
 from research_core.retained_rebuild_publish import CONSTRUCTION_TABLES, PublicationStage
+from research_core.json_support import loads_strict_json_object
+from research_core.retained_rebuild_contract import validate_progress
 from test_retained_rebuild_job import request_fixture
 
 
@@ -74,9 +76,18 @@ class RetainedPublicationTests(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM rhx_bulk_work").fetchone()[0], 44)
             self.assertEqual(job.state["components"]["closure"]["retired_rows"], 256)
             self.assertEqual(job.state["components"]["closure"]["table"], 0)
+            job.emit("active", force=True)
+            first = validate_progress(loads_strict_json_object((root / "progress.json").read_bytes()))
+            self.assertEqual(first["cleanup"], {"completed_tables": 0, "total_tables": len(CONSTRUCTION_TABLES)})
+            self.assertEqual((first["work"]["unit"], first["work"]["completed_units"], first["work"]["total_units"]),
+                             ("closure_rows", 256, None))
             self.assertFalse(publication.step())
             self.assertIsNone(connection.execute("SELECT 1 FROM sqlite_master WHERE name='rhx_bulk_work'").fetchone())
             self.assertEqual(job.state["components"]["closure"]["table"], 1)
+            job.emit("active", force=True)
+            second = validate_progress(loads_strict_json_object((root / "progress.json").read_bytes()))
+            self.assertEqual(second["cleanup"]["completed_tables"], 1)
+            self.assertEqual(second["work"]["completed_units"], 300)
             self.assertEqual(connection.execute("SELECT value FROM scientific_rows").fetchone()[0], "unchanged")
             self.assertNotIn("rhx_index_pages", CONSTRUCTION_TABLES)
             self.assertNotIn("rhx_rebuild_job", CONSTRUCTION_TABLES)

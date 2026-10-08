@@ -156,6 +156,7 @@ class EvaluationJob(RetainedJob):
         self.evaluation = evaluation
         self.evaluation_result = None
         self.inspection_stage = "admission"
+        self.fixture_oracle_progress = None
         super().__init__(*args, **kwargs)
 
     def envelope(self, kind, status, *, core=None, stage=None, failure=None):
@@ -166,11 +167,14 @@ class EvaluationJob(RetainedJob):
             "evaluator_release_sha": binding["evaluator_release_sha"], "attempt_id": self.attempt_id,
             "action": binding["action"], "status": status, "completion_sha256": binding["completion_sha256"],
             "qualification_complete": bool(kind == "result" and core is not None and core["qualified"] and status == "complete"),
-            "inspection_complete": bool(kind == "result" and core is None and status == "complete"),
+            "inspection_complete": bool(binding["action"] == "evaluation-inspect" and kind == "result" and status == "complete"),
             "stage": stage or (core.get("stage", self.stage) if core is not None else "admission"),
             "diagnostics_complete": self.diagnostics_complete,
             "failure": core["failure"] if core is not None else (safe_failure(failure) if failure is not None else None),
             "core": core}
+        if binding["action"] == "evaluation-fixture-oracle":
+            value.update(fixture_oracle_complete=bool(kind == "result" and status == "complete"),
+                         fixture_oracle=self.fixture_oracle_progress)
         return (validate_evaluation_result if kind == "result" else validate_evaluation_progress)(value)
 
     def _readback(self, kind, value):
@@ -210,9 +214,14 @@ def _inspect(job, layout, binding):
 
 
 def execute(action: str, request_path: Path, job_root: Path, evaluation_root: Path,
-            attempt_id: str, *, stop: StopControl | None = None):
+            attempt_id: str, *, stop: StopControl | None = None, fixture_oracle=None):
     if action not in EVALUATION_ACTIONS:
         raise RebuildContractError("unsupported evaluation action")
+    # Only the fixed test-owned entry supplies this consumer. The production
+    # CLI cannot select a script, import a test, or turn metadata inspection
+    # into qualification. WC admits the literal fixture before that entry runs.
+    if (action == "evaluation-fixture-oracle") != callable(fixture_oracle):
+        raise RebuildContractError("fixture oracle requires its fixed consumer entry")
     validate_id(attempt_id, "attempt identity")
     request, layout, state, binding, capability = _admit(action, request_path, job_root, evaluation_root)
     stop = StopControl() if stop is None else stop
@@ -244,7 +253,14 @@ def execute(action: str, request_path: Path, job_root: Path, evaluation_root: Pa
                     _bind_files(layout, binding)
                     stop.check()
                     return job.result("complete")
-                _inspect(job, layout, binding)
+                if action == "evaluation-fixture-oracle":
+                    job.inspection("progress", "active", stage="admission")
+                    fixture_oracle(job, layout, binding)
+                    verify_sealed(layout)
+                    _bind_files(layout, binding)
+                    stop.check()
+                else:
+                    _inspect(job, layout, binding)
                 return job.inspection("result", "complete", stage="complete")
             except StopRequested:
                 return (job.result("stopped") if action == "evaluation-qualify"
@@ -263,7 +279,7 @@ def execute(action: str, request_path: Path, job_root: Path, evaluation_root: Pa
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=EVALUATION_ACTIONS)
+    parser.add_argument("action", choices=tuple(action for action in EVALUATION_ACTIONS if action != "evaluation-fixture-oracle"))
     parser.add_argument("--request", type=Path, required=True)
     parser.add_argument("--job-root", type=Path, required=True)
     parser.add_argument("--evaluation-root", type=Path, required=True)

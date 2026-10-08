@@ -17,6 +17,28 @@ from test_retained_rebuild_job import request_fixture
 
 
 class RetainedCommandTests(unittest.TestCase):
+    def test_extraction_closure_uses_owned_totals(self):
+        from research_core.owner_content_projection import SEARCH_FIELDS
+        job = Mock(diagnostics_complete=True)
+        progress = {"phase": "outputs", "source_phase": "complete", "source_complete": True,
+            "source_rows": 91, "physical_sources": 7, "checkpoint_sequence": 51, "bytes": 100,
+            "prepared_chunks": 39, "outputs_checked": 28, "fields_checked": 11,
+            "authentication_bytes": 10, "prepared_raw_bytes": 20, "capture_bytes_completed": 3,
+            "prepared_folded_bytes": 17, "diagnostics_complete": True}
+        command._extraction_observation(job, progress)
+        work = job.observe.call_args.args[0]
+        self.assertEqual((work["unit"], work["completed_units"], work["total_units"], work["pending_units"]),
+                         ("prepared_chunks", 28, 39, 11))
+        progress["phase"] = "fields"
+        command._extraction_observation(job, progress)
+        work = job.observe.call_args.args[0]
+        self.assertEqual((work["unit"], work["completed_units"], work["total_units"]),
+                         ("source_fields", 11, 7 * len(SEARCH_FIELDS)))
+        self.assertNotEqual(work["total_units"], progress["source_rows"] * len(SEARCH_FIELDS))
+        progress["source_complete"] = False
+        command._extraction_observation(job, progress)
+        self.assertIsNone(job.observe.call_args.args[0]["total_units"])
+
     def test_verification_measurements_surround_actual_commit_and_exception_is_unknown(self):
         from research_core import retained_rebuild_extraction as extraction
         from research_core import retained_rebuild_qualification as qualification

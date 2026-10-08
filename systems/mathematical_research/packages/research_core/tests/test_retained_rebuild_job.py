@@ -11,10 +11,11 @@ from unittest.mock import patch
 
 from research_core.json_support import canonical_json_bytes, loads_strict_json_object
 from research_core.retained_rebuild_contract import (
-    REQUEST_SCHEMA, STAGES, WORK_UNITS, MEASUREMENT_OWNERS, MAX_RESULT_BYTES, MAX_PROGRESS_BYTES,
+    REQUEST_SCHEMA, PHASES, STAGES, WORK_UNITS, MEASUREMENT_OWNERS, MAX_RESULT_BYTES, MAX_PROGRESS_BYTES,
     RebuildContractError, request_digest, safe_failure,
     validate_progress, validate_request, validate_result, CONSTRUCTION_PHASES,
     CONSTRUCTION_ORDINARY_ROLES, construction_checkpoint_phase, BULK_RUN_COUNTERS, BULK_NATIVE_COUNTERS,
+    QUALIFICATION_NUMBERS, QUALIFICATION_PHASES, project_qualification,
 )
 from research_core.retained_rebuild_job import RetainedJob, StopControl, StopRequested
 
@@ -188,6 +189,62 @@ class RetainedRebuildJobTests(unittest.TestCase):
         first_meaningful = self.job.meaningful_unix_ns
         self.job.component_checkpoint(sequence=2, **facts)
         self.assertEqual(self.job.meaningful_unix_ns, first_meaningful)
+        # Existing inner completed work can advance while the outer file/cell/
+        # edge count stays fixed. Merely discovering more frontier is not that.
+        cases = [
+            ("graph", {"phase": "coverage", "edges_checked": 4, "incoming_edges": 8, "coverage_epochs_checked": 10},
+             "coverage_epochs_checked", "checked_temporal_edges"),
+            ("preservation", {"phase": "source", "cells": 4, "bytes": 10}, "bytes", "compared_scientific_cells"),
+            ("preservation", {"phase": "target", "cells": 4, "foreign_keys": 10}, "foreign_keys", "compared_scientific_cells"),
+            ("cas", {"phase": "hash", "hashed_files": 4, "expected_files": 8, "hashed_bytes": 10, "expected_bytes": 30},
+             "hashed_bytes", "hashed_cas_files"),
+            ("graph", {"phase": "walk", "objects": 8, "objects_checked": 4,
+                       "last_object": {"kind": "blob", "checked_rows": 10, "total_rows": 30, "body_bytes": 4096}},
+             "last_object", "checked_graph_objects"),
+        ]
+        sequence = 2
+        for component, source, changed, unit in cases:
+            with self.subTest(component=component, changed=changed):
+                sequence += 1
+                self.job.component_checkpoint(sequence=sequence, **{**facts, "unit": unit})
+                work = {"unit": unit, "completed_units": 4, "total_units": None,
+                        "pending_units": None, "read_bytes": None, "written_bytes": None}
+                self.job.observe(work, qualification=project_qualification(component, source))
+                before = self.job.meaningful_unix_ns
+                sequence += 1
+                self.job.component_checkpoint(sequence=sequence, **{**facts, "unit": unit})
+                advanced = copy.deepcopy(source)
+                if changed == "last_object":
+                    advanced[changed]["checked_rows"] += 1
+                else:
+                    advanced[changed] += 1
+                with patch("research_core.retained_rebuild_job.time.time_ns", return_value=before + 100):
+                    self.job.observe(work, qualification=project_qualification(component, advanced))
+                self.assertEqual(self.job.meaningful_unix_ns, before + 100)
+        saved_context = copy.deepcopy(self.job._qualification)
+        source = copy.deepcopy(advanced)
+        source["objects"] += 1
+        self.job.observe(work, qualification=project_qualification("graph", source))
+        self.assertEqual(self.job.meaningful_unix_ns, before + 100)
+        context = project_qualification("graph", source)
+        self.job.observe(work, qualification=context)
+        context["last_object"]["checked_rows"] = 29
+        self.job.emit("active", force=True)
+        observed = validate_progress(loads_strict_json_object((self.root / "progress.json").read_bytes()))
+        self.assertEqual(observed["qualification"]["last_object"], saved_context["last_object"])
+        self.assertIsNone(observed["work"]["total_units"])
+        # Same-checkpoint diagnostic failure preserves the prior truthful frame;
+        # a newer checkpoint without its observer must not inherit that context.
+        with patch("research_core.retained_rebuild_job.time.time_ns", side_effect=RuntimeError("diagnostic clock")):
+            self.job.observe(work, qualification=project_qualification("graph", source))
+        self.job.emit("active", force=True)
+        observed = validate_progress(loads_strict_json_object((self.root / "progress.json").read_bytes()))
+        self.assertFalse(observed["diagnostics_complete"])
+        self.assertIsNotNone(observed["qualification"])
+        self.job.component_checkpoint(sequence=sequence + 1, **{**facts, "unit": unit})
+        self.job.emit("active", force=True)
+        observed = validate_progress(loads_strict_json_object((self.root / "progress.json").read_bytes()))
+        self.assertIsNone(observed["qualification"])
         self.job.checkpoint_verified = False
         result = self.job.result("failed", RuntimeError("private"))
         self.assertFalse(result["checkpoint"]["verified"])
@@ -237,6 +294,7 @@ class RetainedRebuildJobTests(unittest.TestCase):
         self.assertEqual(safe_failure(unknown)["causes"][0]["reason"], "unknown")
 
     def test_attempt_measurements_retain_commit_rollback_and_fresh_resume_baseline(self):
+        self.job.set_stage("field_build")
         self.job.run_unit(self.unit)
         original = ValueError("private failure")
         with self.assertRaises(ValueError):
@@ -248,6 +306,7 @@ class RetainedRebuildJobTests(unittest.TestCase):
         self.assertEqual((row["calls"], row["committed"], row["rolled_back"], row["unknown"]), (2, 1, 1, 0))
         self.assertEqual((row["timed_calls"], row["commit_calls"], row["commit_timed_calls"]), (2, 1, 1))
         self.assertLessEqual(row["commit_elapsed_ns"], row["elapsed_ns"])
+        self.assertIn("field_build", first["measurements"]["stages"])
         prior = retained.read_bytes()
         resumed = RetainedJob(self.connection, request_fixture(), job_root=self.root,
             attempt_id="b" * 32, action="resume", stop=StopControl())
@@ -255,8 +314,21 @@ class RetainedRebuildJobTests(unittest.TestCase):
         fresh = result["measurements"]["transactions"]["target"]
         self.assertEqual(fresh["calls"], 0)
         self.assertEqual(fresh["first_observed_checkpoint"]["checkpoint"]["sequence"], 1)
+        self.assertNotIn("field_build", result["measurements"]["stages"])
         self.assertEqual(retained.read_bytes(), prior)
         self.assertTrue((self.root / "attempt-results" / ("b" * 32 + ".json")).is_file())
+        # Qualification is another attempt, never an extension of a build's
+        # measurement dictionary. This tests measurement lifetime only, not a
+        # sealed target or execution of the scientific qualifier.
+        qualifier = RetainedJob(self.connection, request_fixture(), job_root=self.root,
+            attempt_id="c" * 32, action="qualify", stop=StopControl())
+        self.assertIsNot(qualifier.measurements, self.job.measurements)
+        self.assertEqual(set(qualifier.measurements.value["stages"]), {qualifier.state["phase"]})
+        qualifier.set_stage("verify_graph_walk")
+        separate = qualifier.result("stopped")
+        self.assertEqual(set(separate["measurements"]["stages"]), {qualifier.state["phase"], "verify_graph_walk"})
+        self.assertEqual(separate["measurements"]["transactions"]["target"]["calls"], 0)
+        self.assertEqual(retained.read_bytes(), prior)
 
     def test_measurement_clock_recorder_and_sample_failure_preserve_primary_outcome(self):
         with patch("research_core.retained_rebuild_measurements._clock", side_effect=ValueError("private clock")):
@@ -369,6 +441,35 @@ class RetainedRebuildJobTests(unittest.TestCase):
         missing = {key: value for key, value in first.items() if key != "construction"}
         with self.assertRaises(RebuildContractError):
             validate_progress(missing)
+        # New nested context is owned by the observation, not caller buffers.
+        nested = {**construction_fixture(), "phase": "facts", "current_field": None,
+                  "input_rows": {"completed": 3, "total": 7}, "joined_lifetimes": 91}
+        self.job.observe(newer, construction=nested)
+        nested["input_rows"]["completed"] = 7
+        self.assertEqual(self.job._construction["input_rows"]["completed"], 3)
+        # Cleanup describes a separate closure checkpoint, not construction.
+        def closure(connection, budget):
+            return {**self.unit(connection, budget), "phase": "closure"}
+        self.job.run_unit(closure)
+        cleanup = {"completed_tables": 2, "total_tables": 16}
+        self.job.observe(work, stage="build_cleanup", cleanup=cleanup)
+        self.job.emit("active", force=True)
+        observed = validate_progress(loads_strict_json_object((self.root / "progress.json").read_bytes()))
+        self.assertEqual(observed["cleanup"], cleanup)
+        self.assertIsNone(observed["construction"])
+        # Additive reader accepts old records with no cleanup member.
+        validate_progress({key: value for key, value in observed.items() if key != "cleanup"})
+        self.job.observe(newer, cleanup={"completed_tables": 17, "total_tables": 16})
+        self.assertEqual(self.job._cleanup, cleanup)
+        self.assertFalse(self.job.diagnostics_complete)
+        self.job.run_unit(closure, observation=broken)
+        self.job.emit("active", force=True)
+        self.assertIsNone(loads_strict_json_object((self.root / "progress.json").read_bytes())["cleanup"])
+        for changes in ({"phase": "ordinary_build"}, {"checkpoint": {**observed["checkpoint"], "verified": False}},
+                        {"cleanup": {"completed_tables": True, "total_tables": 16}},
+                        {"cleanup": {**cleanup, "table_name": "private"}}):
+            with self.subTest(changes=changes), self.assertRaises(RebuildContractError):
+                validate_progress({**observed, **changes})
 
     def test_maximal_measurements_and_failure_fit_closed_readback(self):
         self.job.run_unit(self.unit)
@@ -424,6 +525,19 @@ class RetainedRebuildJobTests(unittest.TestCase):
                     "temporal_height": maximum if phase == "temporal_pages" else None,
                     "history_cut": maximum if phase == "temporal_pages" else None,
                     "history_horizon": maximum if phase in ("temporal_pages", "selection_lifetimes", "temporal_union") else None}
+                if phase in ("facts", "selection_lifetimes"):
+                    context["input_rows"] = {"completed": maximum, "total": maximum}
+                if phase == "facts":
+                    context["joined_lifetimes"] = maximum
+                if phase == "selection_lifetimes":
+                    context["selection"] = {"phase": "Resolve", "sources_resolved": maximum,
+                        "memberships_processed": maximum, "old_memberships_remaining": maximum,
+                        "new_memberships": maximum, "catalog_finished": True}
+                if phase == "temporal_pages":
+                    context["temporal"] = {"phase": "Close", "rows_processed": maximum,
+                        "repair_epochs_checked": maximum, "expanded_epochs": maximum,
+                        "sealing": True, "event_input_exhausted": True,
+                        "closing": {"physical_rows": maximum, "live_rows": maximum}, "window": {"live_rows": maximum}}
                 broad_phase = construction_checkpoint_phase(phase)
                 progress.update(phase=broad_phase, construction=context,
                     checkpoint={**progress["checkpoint"], "owner": "target", "phase": broad_phase, "verified": True})
@@ -432,6 +546,52 @@ class RetainedRebuildJobTests(unittest.TestCase):
                 decoded = loads_strict_json_object(raw)
                 self.assertEqual(validate_progress(decoded), progress)
                 self.assertEqual(namespace["validate_progress"](decoded), progress)
+        progress.update(phase="closure", construction=None, cleanup={"completed_tables": maximum, "total_tables": maximum},
+            checkpoint={**progress["checkpoint"], "phase": "closure"})
+        raw = canonical_json_bytes(progress)
+        self.assertLessEqual(len(raw), MAX_PROGRESS_BYTES)
+        self.assertEqual(namespace["validate_progress"](loads_strict_json_object(raw)), progress)
+        # execute dispatches exactly one action and every RetainedJob (including
+        # EvaluationJob) creates fresh AttemptMeasurements. A qualifier cannot
+        # inherit the preceding build/seal stages. Include ALL possible initial
+        # durable PHASES plus every verify_* stage: a conservative superset of
+        # one qualifier attempt, not a lowered counter or omitted diagnostic.
+        # The stronger all-stage stress cases above remain unchanged.
+        qualifier_stages = {name for name in STAGES if name in PHASES or name.startswith("verify_")}
+        qualifier_measure = copy.deepcopy(measure)
+        qualifier_measure["complete"] = False  # Longest boolean encoding too.
+        qualifier_measure["stages"] = {name: copy.deepcopy(measure["stages"][name]) for name in qualifier_stages}
+        for key in ("elapsed_ns", "process_cpu_ns", "process_peak_rss_bytes"):
+            qualifier_measure[key] = maximum
+        qualifier_measure["storage"] = {key: maximum for key in qualifier_measure["storage"]}
+        progress.update(action="qualify", stage=max(qualifier_stages, key=len), measurements=qualifier_measure,
+            diagnostics_complete=False,
+            observation_sequence=maximum, observed_unix_ns=maximum, meaningful_unix_ns=maximum,
+            checkpoint={"owner": "verification", "sequence": maximum, "phase": "qualification",
+                "completed_units": maximum, "completed_bytes": maximum, "verified": True},
+            work={**endpoint, "pending_units": 0, "read_bytes": maximum, "written_bytes": maximum},
+            recovery={"replay_units": None, "unit_target_ms": 30_000, "stop_timeout_seconds": 60})
+        # Every reachable qualifier context retains maximum-width counters,
+        # local extents, and the same full failure detail under the fixed bound.
+        for component, phases in QUALIFICATION_PHASES.items():
+            for phase_name in phases:
+                context = {"component": component, "phase": phase_name,
+                           **{name: maximum for name in QUALIFICATION_NUMBERS[component]}}
+                if component == "graph":
+                    context.update(discovered_pending=0, last_object=None, coverage=None)
+                    if phase_name == "walk":
+                        context["last_object"] = {"kind": "temporal_page", "checked_rows": maximum,
+                                                  "total_rows": maximum, "body_bytes": maximum}
+                    elif phase_name == "coverage":
+                        context["coverage"] = {"start_cut": maximum, "checked_until_cut": maximum, "end_cut": maximum}
+                elif component == "preservation":
+                    context["cell"] = {name: maximum for name in ("column_index", "byte_offset", "cell_bytes", "fk_index")}
+                progress.update(phase="qualification", construction=None, cleanup=None, qualification=context,
+                    checkpoint={**progress["checkpoint"], "owner": "verification", "phase": "qualification", "verified": True})
+                raw = canonical_json_bytes(progress)
+                self.assertLessEqual(len(raw), MAX_PROGRESS_BYTES)
+                self.assertEqual(namespace["validate_progress"](loads_strict_json_object(raw)), progress)
+                self.assertEqual(validate_progress(loads_strict_json_object(raw)), progress)
 
     def test_bulk_measurement_reader_is_bounded_best_effort_and_never_checkpoint_authority(self):
         supplied = {"runs": {name: 7 for name in BULK_RUN_COUNTERS}, "native": None}
