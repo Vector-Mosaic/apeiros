@@ -287,14 +287,7 @@ binds the request and authenticated source closure. Normal cold-open validates
 the fixed scalar predecessor/introduction boundary, while complete independent
 source, timeline, graph, scientific-preservation and CAS checks remain separate.
 
-Construction-only tables are drained in bounded key batches and their exact
-empty schemas dropped before Store publication; the serving pages, scientific
-rows and small retained job/provenance catalog remain. This does not perform a
-whole-target VACUUM or remove the working databases, immutable runs or input.
-Sealing is a separate main-file checkpoint/protection operation. Qualification
-opens the sealed target read-only and keeps its cursor in its own working DB.
-The filesystem continuation capability is a controller-admitted, exact-hash-bound
-fixture result for the selected filesystem and kernel, not a caller assertion.
+[Private operational or separate-project material omitted.]
 
 Build, seal and qualification results are distinct. Failure or interruption
 retains all databases and runs; this command has no capture, activation or
