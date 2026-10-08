@@ -27,6 +27,9 @@ FIELD_BEGIN = 3
 BATCH_STATE = 4
 UNIT_ERROR = 5
 PREPARED_TEXT = 6
+# sqlite_shim.c caps the sum of SHA checkpoint and chunk BLOB arguments.
+_SHA256_ARGUMENT_BYTES = 64 * 1024 * 1024
+_SHA256_STATE_BYTES = 192
 
 
 def _physical_integer(value: Any, bits: int) -> int:
@@ -445,18 +448,34 @@ def sha256_step(connection: sqlite3.Connection, state: bytes | None, chunk: byte
     The native resumable_hash owner validates chaining state and length.  Never
     export this state through public diagnostics or replace it with chunk hashes.
     NULL alone starts a new hash; empty BLOB is not a reset instruction.
+    Transport splits do not commit or publish intermediate states: the caller
+    still owns one logical chunk and its atomic source-cursor checkpoint.
     """
-    if state is not None and (type(state) is not bytes or len(state) != 192):
+    if state is not None and (type(state) is not bytes or len(state) != _SHA256_STATE_BYTES):
         raise RebuildContractError("invalid resumable hash checkpoint extent", reason="invalid_cursor", operation="sha256_step")
     if type(chunk) is not bytes or type(final) is not bool:
         raise RebuildContractError("invalid resumable hash input")
-    raw = connection.execute("SELECT rhx_sha256_step(?,?,?)", (state, chunk, int(final))).fetchone()[0]
-    if (type(raw) is not bytes or len(raw) != 192 or raw[:8] != b"RHXSHA01"
-            or raw[8] not in (0, 1) or raw[9:16] != bytes(7)
-            or hashlib.sha256(raw[:160]).digest() != raw[160:]
-            or bool(raw[8]) != final or not final and raw[128:160] != bytes(32)):
-        raise RebuildContractError("invalid native resumable hash response", reason="invalid_format", operation="sha256_step")
-    expected_length = len(chunk) + (int.from_bytes(state[16:24], "big") if state is not None else 0)
-    if int.from_bytes(raw[16:24], "big") != expected_length:
-        raise RebuildContractError("native resumable hash length differs")
-    return raw, raw[128:160] if final else None
+    if len(chunk) > _SHA256_ARGUMENT_BYTES:
+        raise RebuildContractError("resumable hash chunk exceeds the per-unit transport budget",
+                                   reason="resource_budget", operation="sha256_step")
+    expected_length = int.from_bytes(state[16:24], "big") if state is not None else 0
+    offset = 0
+    with memoryview(chunk) as data:
+        while True:  # Empty chunks still validate/finalize the native state once.
+            allowance = _SHA256_ARGUMENT_BYTES - (len(state) if state is not None else 0)
+            end = min(len(chunk), offset + allowance)
+            transport_final = final and end == len(chunk)
+            raw = connection.execute("SELECT rhx_sha256_step(?,?,?)",
+                                     (state, data[offset:end], int(transport_final))).fetchone()[0]
+            if (type(raw) is not bytes or len(raw) != _SHA256_STATE_BYTES or raw[:8] != b"RHXSHA01"
+                    or raw[8] not in (0, 1) or raw[9:16] != bytes(7)
+                    or hashlib.sha256(raw[:160]).digest() != raw[160:]
+                    or bool(raw[8]) != transport_final
+                    or not transport_final and raw[128:160] != bytes(32)):
+                raise RebuildContractError("invalid native resumable hash response", reason="invalid_format", operation="sha256_step")
+            expected_length += end - offset
+            if int.from_bytes(raw[16:24], "big") != expected_length:
+                raise RebuildContractError("native resumable hash length differs")
+            if end == len(chunk):
+                return raw, raw[128:160] if final else None
+            state, offset = raw, end

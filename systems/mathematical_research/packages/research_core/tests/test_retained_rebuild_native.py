@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
+from pathlib import Path
 import sqlite3
 import struct
+import tempfile
 import time
 import unittest
 
@@ -164,6 +167,68 @@ class RetainedNativeFrameTests(unittest.TestCase):
             sha256_step(connection, b"", b"", False)
         with self.assertRaises(sqlite3.Error):
             sha256_step(connection, state, b"extra", True)
+        empty, empty_digest = sha256_step(connection, None, b"", False)
+        self.assertIsNone(empty_digest)
+        self.assertEqual(sha256_step(connection, empty, b"", False), (empty, None))
+        empty_final, empty_digest = sha256_step(connection, empty, b"", True)
+        self.assertEqual(empty_digest, hashlib.sha256(b"").digest())
+        self.assertEqual(sha256_step(connection, empty_final, b"", True), (empty_final, empty_digest))
+        with self.assertRaises(sqlite3.Error):
+            sha256_step(connection, empty_final, b"", False)
+
+        # The real job permits 64 MiB logical units. Its second unit also
+        # carries a 192-byte checkpoint, exceeding the C shim's aggregate
+        # argument limit unless the bridge splits that unit's SQL transport.
+        # Reuse one buffer; only the tiny durable checkpoint goes to disk.
+        chunk = bytes(range(256)) * (64 * 1024 * 1024 // 256)
+        expected = hashlib.sha256()
+        expected.update(chunk)
+        expected.update(chunk)
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "hash-checkpoint.sqlite3"
+            with closing(sqlite3.connect(database, isolation_level=None)) as first:
+                NativeConnection(first)
+                first.execute("CREATE TABLE fixture_hash_checkpoint(id INTEGER PRIMARY KEY, offset INTEGER, state BLOB)")
+                first.execute("BEGIN")
+                checkpoint, digest = sha256_step(first, None, chunk, False)
+                self.assertIsNone(digest)
+                self.assertTrue(first.in_transaction)
+                self.assertEqual(int.from_bytes(checkpoint[16:24], "big"), len(chunk))
+                first.execute("INSERT INTO fixture_hash_checkpoint VALUES(1,?,?)", (len(chunk), checkpoint))
+                first.execute("COMMIT")
+
+            with closing(sqlite3.connect(database, isolation_level=None)) as second:
+                NativeConnection(second)
+                saved = second.execute("SELECT offset,state FROM fixture_hash_checkpoint WHERE id=1").fetchone()
+                self.assertEqual(saved, (len(chunk), checkpoint))
+                second.execute("BEGIN")
+                rolled_back = sha256_step(second, saved[1], chunk, False)
+                self.assertTrue(second.in_transaction)
+                self.assertIsNone(rolled_back[1])
+                finished = sha256_step(second, rolled_back[0], b"", True)
+                self.assertEqual(finished[1], expected.digest())
+                second.execute("UPDATE fixture_hash_checkpoint SET offset=?,state=? WHERE id=1",
+                               (saved[0] + len(chunk), rolled_back[0]))
+                second.execute("ROLLBACK")
+
+            with closing(sqlite3.connect(database, isolation_level=None)) as third:
+                NativeConnection(third)
+                saved = third.execute("SELECT offset,state FROM fixture_hash_checkpoint WHERE id=1").fetchone()
+                self.assertEqual(saved, (len(chunk), checkpoint))
+                third.execute("BEGIN")
+                replayed = sha256_step(third, saved[1], chunk, True)
+                self.assertEqual(replayed, finished)
+                self.assertTrue(third.in_transaction)
+                self.assertEqual(int.from_bytes(replayed[0][16:24], "big"), 2 * len(chunk))
+                third.execute("UPDATE fixture_hash_checkpoint SET offset=?,state=? WHERE id=1",
+                              (saved[0] + len(chunk), replayed[0]))
+                third.execute("COMMIT")
+
+            with closing(sqlite3.connect(database, isolation_level=None)) as fourth:
+                NativeConnection(fourth)
+                saved = fourth.execute("SELECT offset,state FROM fixture_hash_checkpoint WHERE id=1").fetchone()
+                self.assertEqual(saved, (2 * len(chunk), replayed[0]))
+                self.assertEqual(sha256_step(fourth, saved[1], b"", True), replayed)
 
 
 if __name__ == "__main__":
