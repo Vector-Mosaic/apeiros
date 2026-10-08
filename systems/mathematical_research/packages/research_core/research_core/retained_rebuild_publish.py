@@ -123,6 +123,9 @@ class PublicationStage:
             metadata = dict(source.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone())
 
             def publish(connection, _budget):
+                from .retained_rebuild_execution import completion_execution
+
+                execution = completion_execution(job)
                 cursor = dict(job.state["components"]["closure"])
                 tail = _validated_writer_epoch_tail(connection, project_id=job.request["source"]["project_id"])
                 publish_profile(connection, source_metadata=metadata, source_schema=source_schema,
@@ -141,6 +144,7 @@ class PublicationStage:
                     "format_id": job.request["software"]["format_id"], "projection_digest": job.request["software"]["projection_digest"],
                     "index_descriptor_sha256": hashlib.sha256(canonical_json_bytes(cursor["descriptor"])).hexdigest(),
                     "index_root_digest": cursor["descriptor"]["root_digest"], "database_relative_path": "workspace/workspace.sqlite3",
+                    **({"execution": execution} if execution is not None else {}),
                 })
                 cursor["published"] = True
                 state = dict(job.state)

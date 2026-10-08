@@ -304,6 +304,9 @@ class RetainedQualification:
                 or request["software"]["filesystem_capability_sha256"] != self.binding["filesystem_capability_sha256"]
                 or request["software"]["release_sha"] != self.completion["release_sha"]):
             _fail("persisted request differs from qualification inputs or filesystem admission")
+        if "execution" in self.completion:
+            from .retained_rebuild_execution import verify_completion_execution
+            verify_completion_execution(self.completion, request, self.paths.root.parent)
 
     def _preservation(self, state):
         if not state["introduction_authenticated"] or not state["source_authenticated_sha256"]:

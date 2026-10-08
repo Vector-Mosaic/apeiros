@@ -34,6 +34,9 @@ _OUTPUT = b"O/"
 # Native bulk_assembly's physical queue envelope, not a scientific admission
 # limit. In particular canonical target identities can exceed 256 KiB.
 _MAX_WORK_KEY, _MAX_WORK_VALUE = 2_000_256, 8 * 1024 * 1024
+# Working-set bound for fixed-size (ordinal, run_id) reference lookups, not a
+# per-transaction or scientific row ceiling. A call may consume many pages.
+_COLLECTION_PAGE_ROWS = 256
 
 
 def _require(condition: bool, message: str) -> None:
@@ -242,13 +245,16 @@ class RunPump:
 
     def collect_step(self, cursor: Mapping[str, Any] | None, *, source_scope: bytes,
                      source_stream: bytes, destination_scope: bytes, destination_stream: bytes,
-                     max_rows: int) -> PumpStep:
+                     max_rows: int, should_stop: Callable[[], bool] = lambda: False) -> PumpStep:
         """Append bounded immutable references, including repeated occurrences.
 
         The source must already be closed and drained. The destination remains
         open until the construction owner has enumerated *all* its producers and
         calls close_collection. This operation copies no payload and does not
         turn independently sorted segments into an ordered logical stream.
+        The caller's shared deadline/stop callback limits admission between
+        references. Its returned prefix and the reference writes must commit in
+        the same caller transaction; stopping admission never establishes EOF.
         """
         self._transaction()
         source = self.native_source(source_scope, source_stream)
@@ -272,20 +278,30 @@ class RunPump:
         _require(closed is None or closed[0] == 0, "collection destination is closed")
         _require(self._next_ordinal(destination_scope, destination_stream) == state["next_destination"],
                  "collection destination changed outside its checkpoint")
-        rows = self.connection.execute(
-            "SELECT ordinal,run_id FROM rhx_rebuild_pump_segments WHERE scope=? AND stream=? AND ordinal>=? "
-            "ORDER BY ordinal LIMIT ?", (source_scope, source_stream, state["next_source"], _positive(max_rows))).fetchall()
-        for ordinal, run_id in rows:
-            _require(ordinal == state["next_source"], "collection source has an ordinal gap")
-            reference, _ = self._reference("native", source_scope, source_stream, run_id)
-            self._append(destination_scope, destination_stream, reference)
-            state["next_source"] += 1
-            state["next_destination"] += 1
-        if not rows:
-            _require(state["next_source"] == self._next_ordinal(source_scope, source_stream),
-                     "collection source extent changed")
-            state["done"] = True
-        return PumpStep(state, bool(rows) or state["done"], state["done"], records=len(rows))
+        limit, collected = _positive(max_rows), 0
+        while collected < limit and not should_stop():
+            # Do not materialize the high outer safety-count ceiling before
+            # checking time. Each indexed page contains only fixed-size run
+            # identities; even an early stop retains at most this small page.
+            rows = self.connection.execute(
+                "SELECT ordinal,run_id FROM rhx_rebuild_pump_segments WHERE scope=? AND stream=? AND ordinal>=? "
+                "ORDER BY ordinal LIMIT ?", (source_scope, source_stream, state["next_source"],
+                                            min(limit - collected, _COLLECTION_PAGE_ROWS))).fetchall()
+            if not rows:
+                _require(state["next_source"] == self._next_ordinal(source_scope, source_stream),
+                         "collection source extent changed")
+                state["done"] = True
+                break
+            for ordinal, run_id in rows:
+                if should_stop():
+                    return PumpStep(state, bool(collected), False, records=collected)
+                _require(ordinal == state["next_source"], "collection source has an ordinal gap")
+                reference, _ = self._reference("native", source_scope, source_stream, run_id)
+                self._append(destination_scope, destination_stream, reference)
+                state["next_source"] += 1
+                state["next_destination"] += 1
+                collected += 1
+        return PumpStep(state, bool(collected) or state["done"], state["done"], records=collected)
 
     def close_collection(self, scope: bytes, stream: bytes) -> None:
         """Close the aggregate only after caller's durable producer enumeration.

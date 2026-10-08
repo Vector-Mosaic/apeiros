@@ -665,7 +665,8 @@ class ConstructionStage:
             return True
         stream = streams[saved["index"]]
         result = self.pump.collect_step(saved["cursor"], source_scope=scope, source_stream=stream,
-            destination_scope=destination, destination_stream=stream, max_rows=bounds["max_rows"])
+            destination_scope=destination, destination_stream=stream, max_rows=bounds["max_rows"],
+            should_stop=bounds["should_stop"])
         saved["cursor"] = result.cursor
         self._account(state, result, bounds)
         if result.complete:

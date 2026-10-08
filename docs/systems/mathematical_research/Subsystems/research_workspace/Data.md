@@ -305,6 +305,18 @@ These are implemented source boundaries, not evidence that the new path is
 qualified or deployed; [Testing](Testing.md#retained-native-rebuild-qualification)
 owns the remaining checks.
 
+A compatible Python repair preserves the immutable request and its digest, the
+existing target/source checkpoints and prior attempt evidence. Its root-owned
+`executions/<attempt-id>.json` is separate from worker-writable `state/` and binds
+the actual prepared execution to the admitted saved state. When such a repaired
+execution publishes, the completion's original `release_sha` still identifies
+the request's construction binding; an explicit `execution` object identifies
+the actual publishing attempt, release and admission-binding digest. It must not
+be interpreted as a claim that the original release alone constructed all output.
+Legacy completions without that extension keep their original meaning. Reading
+an extended completion requires the repaired Python contract; preserving the
+unchanged native library alone does not preserve that Python interpretation.
+
 ## Current boundary
 
 Current implementation and deployment evidence lives in [Status](Status.md)

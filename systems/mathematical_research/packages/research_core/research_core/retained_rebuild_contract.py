@@ -24,6 +24,7 @@ CAPABILITY_SCHEMA = "research_core.retained_rebuild_capability.v1"
 PROGRESS_SCHEMA = "research_core.retained_rebuild_progress.v1"
 RESULT_SCHEMA = "research_core.retained_rebuild_result.v1"
 COMPLETION_SCHEMA = "research_core.retained_rebuild_completion.v1"
+EXECUTION_SCHEMA = "research_core.retained_rebuild_execution.v1"
 MEASUREMENT_SCHEMA = "research_core.retained_rebuild_measurements.v1"
 MEASUREMENT_OWNERS = ("target", "extraction", "verification")
 CONTRACT_VERSION = 1
@@ -291,14 +292,75 @@ def safe_failure(error: BaseException) -> dict[str, Any]:
     return result
 
 
+def validate_execution_binding(value: Any) -> dict[str, Any]:
+    """Root-custodied admission for one compatible Python-only repair attempt.
+
+    This is not a replacement request or a self-issued compatibility claim.
+    Runtime custody, prepared source and exact saved work are checked by the
+    execution owner before using this closed record.
+    """
+    row = _object(value, ("schema", "job_id", "request_sha256", "attempt_id", "action",
+        "original_release_sha", "executor", "compatibility", "checkpoint", "target", "qualification"), "execution binding")
+    if row["schema"] != EXECUTION_SCHEMA or row["action"] not in ("resume", "seal"):
+        raise RebuildContractError("unsupported repair execution")
+    validate_id(row["job_id"])
+    validate_id(row["attempt_id"], "execution attempt")
+    _hex(row["request_sha256"], _HEX64, "execution request")
+    _hex(row["original_release_sha"], _HEX40, "original release")
+    executor = _object(row["executor"], ("release_sha", "software_receipt_sha256", "contract_sha256"), "executor")
+    _hex(executor["release_sha"], _HEX40, "executor release")
+    for name in ("software_receipt_sha256", "contract_sha256"):
+        _hex(executor[name], _HEX64, name)
+    compatible = _object(row["compatibility"], ("native_sha256", "format_id", "algorithm_id", "projection_digest",
+        "filesystem_capability_sha256", "contract_version", "recovery_version"), "execution compatibility")
+    for name in ("native_sha256", "projection_digest", "filesystem_capability_sha256"):
+        _hex(compatible[name], _HEX64, name)
+    for name in ("format_id", "algorithm_id"):
+        _hex(compatible[name], _SYMBOL, name)
+    for name, expected in (("contract_version", CONTRACT_VERSION), ("recovery_version", RECOVERY_VERSION)):
+        if type(compatible[name]) is not int or compatible[name] != expected:
+            raise RebuildContractError("execution checkpoint contract differs")
+    checkpoint = _object(row["checkpoint"], ("sequence", "state_sha256"), "execution checkpoint")
+    _natural(checkpoint["sequence"], "execution checkpoint sequence")
+    _hex(checkpoint["state_sha256"], _HEX64, "execution checkpoint digest")
+    target = _object(row["target"], ("state_identity", "workspace_identity", "database_identity"), "execution target")
+    for identity in target.values():
+        if not isinstance(identity, list) or len(identity) != 2:
+            raise RebuildContractError("invalid execution target identity")
+        for number in identity:
+            _natural(number, "execution target identity")
+    qualification = _object(row["qualification"], ("release_sha", "evidence_sha256"), "execution qualification")
+    if qualification["release_sha"] != executor["release_sha"]:
+        raise RebuildContractError("execution qualification names another release")
+    _hex(qualification["evidence_sha256"], _HEX64, "execution qualification evidence")
+    if len(canonical_json_bytes(row)) > MAX_REQUEST_BYTES:
+        raise RebuildContractError("execution envelope too large")
+    return copy.deepcopy(dict(row))
+
+
+def validate_completion_execution(value: Any) -> dict[str, Any]:
+    row = _object(value, ("attempt_id", "release_sha", "binding_sha256"), "completion execution")
+    validate_id(row["attempt_id"], "publishing attempt")
+    _hex(row["release_sha"], _HEX40, "publishing release")
+    _hex(row["binding_sha256"], _HEX64, "publishing execution binding")
+    return dict(row)
+
+
 def validate_completion(value: Any) -> dict[str, Any]:
     """A closed build identity, not an independent qualification certificate."""
-    row = _object(value, (
+    fields = (
         "schema", "job_id", "request_sha256", "source_manifest_sha256",
         "source_database_sha256", "source_commit", "target_commit",
         "release_sha", "native_sha256", "format_id", "projection_digest",
         "index_descriptor_sha256", "index_root_digest", "database_relative_path",
-    ), "completion")
+    )
+    # Exact legacy records remain accepted. The one optional closed extension
+    # records the actual publisher without relabelling the original request.
+    if isinstance(value, Mapping) and "execution" in value:
+        fields += ("execution",)
+    row = _object(value, fields, "completion")
+    if "execution" in row:
+        validate_completion_execution(row["execution"])
     if row["schema"] != COMPLETION_SCHEMA or row["database_relative_path"] != "workspace/workspace.sqlite3":
         raise RebuildContractError("invalid completion schema or artifact path")
     validate_id(row["job_id"])

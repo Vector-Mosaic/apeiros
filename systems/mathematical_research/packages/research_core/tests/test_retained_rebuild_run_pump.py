@@ -161,16 +161,54 @@ class RunPumpTransportTests(_PumpFixture):
         self.emit([(b"a", b"same")])
         self.emit([(b"a", b"same")])
         self.close()
+        database = self.root / "collection.sqlite3"
+        saved_database = sqlite3.connect(database, isolation_level=None)
+        try:
+            self.connection.backup(saved_database)
+        finally:
+            saved_database.close()
+
+        def reopen():
+            # Real file-backed restart, not reuse of an in-memory pump cursor.
+            from research_core.native_store import NativeConnection
+            self.files.invalidate_residency()
+            self.connection.close()
+            self.connection = sqlite3.connect(database, isolation_level=None)
+            self.addCleanup(self.connection.close)
+            NativeConnection(self.connection)
+            self.native = NativeConstruction(self.connection)
+            self.native.control({"action": "configure_assembly", "memory_bytes": 512 * 1024 * 1024,
+                "cache_bytes": 64 * 1024 * 1024, "packed_target_bytes": 4 * 1024 * 1024,
+                "max_batch_bytes": 16 * 1024 * 1024})
+            self.files.bind_residency(self.connection, "collection-reopen", 8 * 1024 * 1024)
+            self.pump = RunPump(self.connection, self.files, self.native,
+                merge_fan_in=4, max_cursor_bytes=96 * 1024 * 1024)
+
+        reopen()
         def collect(cursor):
             return self.pump.collect_step(cursor, source_scope=b"producer", source_stream=b"records/",
                 destination_scope=b"aggregate", destination_stream=b"records/", max_rows=1)
         rolled_back = self.unit(lambda: collect(None), rollback=True)
         self.assertEqual(rolled_back.cursor["next_source"], 1)
+        self.assertEqual(rolled_back.records, 1)
+        self.assertFalse(rolled_back.complete)
+        reopen()
         self.assertIsNone(self.saved())
+        self.assertIsNone(self.connection.execute(
+            "SELECT 1 FROM rhx_rebuild_pump_segments WHERE scope=?", (b"aggregate",)).fetchone())
+        self.assertIsNone(self.connection.execute(
+            "SELECT 1 FROM rhx_rebuild_runs WHERE scope=?", (b"aggregate",)).fetchone())
         first = self.unit(lambda: collect(None))
+        self.assertEqual(first.cursor, rolled_back.cursor)
         self.assertEqual(first.cursor["total_segments"], 2)
-        second = self.unit(lambda: collect(first.cursor))
-        final = self.unit(lambda: collect(second.cursor))
+        reopen()
+        self.assertEqual(self.saved(), first.cursor)
+        second = self.unit(lambda: collect(self.saved()))
+        self.assertEqual(second.records, 1)
+        self.assertEqual(second.cursor["next_source"], 2)
+        self.assertFalse(second.complete)  # Row budget is not an EOF observation.
+        final = self.unit(lambda: collect(self.saved()))
+        self.assertEqual(final.records, 0)
         self.assertTrue(final.complete)
         with self.assertRaisesRegex(RebuildContractError, "not closed"):
             self.pump.native_source(b"aggregate", b"records/")
@@ -182,6 +220,92 @@ class RunPumpTransportTests(_PumpFixture):
         self.assertEqual(rows[0][1], rows[1][1])
         with self.assertRaisesRegex(RebuildContractError, "destination is closed"):
             self.unit(lambda: collect(None))
+
+    def test_collection_deadline_stops_admission_and_bounds_materialized_pages(self):
+        self.emit([(b"a", b"same")])
+        run_id = self.connection.execute("SELECT run_id FROM rhx_rebuild_pump_segments").fetchone()[0]
+        # Repeated logical occurrences of one real immutable segment. The large
+        # row allowance must not materialize the entire catalog in one SELECT.
+        self.connection.executemany("INSERT INTO rhx_rebuild_pump_segments VALUES(?,?,?,?)",
+            ((b"producer", b"records/", ordinal, run_id) for ordinal in range(1, 513)))
+        self.close()
+        paths = set(self.files.root.iterdir())
+        connection = self.connection
+        limits, materialized = [], []
+        clock, deadline = [0], [0]
+        case = self
+
+        class ObservedPage:
+            def __init__(self, cursor):
+                self.cursor = cursor
+
+            def fetchall(self):
+                rows = self.cursor.fetchall()
+                materialized.append(len(rows))
+                case.assertLessEqual(len(rows), 256)
+                return rows
+
+        class ObservedConnection:
+            def __getattr__(self, name):
+                return getattr(connection, name)
+
+            def execute(self, sql, parameters=()):
+                if sql.startswith("SELECT ordinal,run_id FROM rhx_rebuild_pump_segments"):
+                    case.assertLess(clock[0], deadline[0], "collection read after latched deadline")
+                    limits.append(parameters[-1])
+                    case.assertLessEqual(parameters[-1], 256)
+                    return ObservedPage(connection.execute(sql, parameters))
+                return connection.execute(sql, parameters)
+
+        append = self.pump._append
+        def measured_append(*args):
+            self.assertLess(clock[0], deadline[0], "reference admitted after latched deadline")
+            append(*args)
+            clock[0] += 1
+
+        def collect(cursor, max_rows=1_000_000):
+            return self.pump.collect_step(cursor, source_scope=b"producer", source_stream=b"records/",
+                destination_scope=b"aggregate", destination_stream=b"records/", max_rows=max_rows,
+                should_stop=lambda: clock[0] >= deadline[0])
+
+        with patch.object(self.pump, "connection", ObservedConnection()), \
+                patch.object(self.pump, "_append", side_effect=measured_append):
+            stopped = self.unit(lambda: collect(None))
+            self.assertEqual((stopped.records, stopped.progressed, stopped.complete), (0, False, False))
+            self.assertEqual(limits, [])
+            deadline[0] = 263  # Deterministic shared deadline; no sleep or timing race.
+            prefix = self.unit(lambda: collect(self.saved()))
+            self.assertEqual(prefix.records, 263)
+            self.assertEqual(prefix.cursor["next_source"], 263)
+            self.assertEqual(prefix.cursor["next_destination"], 263)
+            self.assertTrue(prefix.progressed)
+            self.assertFalse(prefix.complete)
+            self.assertGreaterEqual(len(limits), 2)
+            self.assertGreater(sum(materialized), prefix.records)  # Prefetched is not processed.
+            deadline[0] = 1_000_000
+            tail = self.unit(lambda: collect(self.saved(), max_rows=250))
+            self.assertEqual(tail.records, 250)
+            self.assertEqual(tail.cursor["next_source"], 513)
+            self.assertFalse(tail.complete)
+            deadline[0] = clock[0]
+            reads_before = len(limits)
+            stopped_tail = self.unit(lambda: collect(self.saved()))
+            self.assertEqual((stopped_tail.records, stopped_tail.complete), (0, False))
+            self.assertEqual(len(limits), reads_before)
+            deadline[0] += 1
+            final = self.unit(lambda: collect(self.saved()))
+            self.assertEqual((final.records, final.complete), (0, True))
+            self.assertEqual(materialized[-1], 0)
+
+        rows = self.connection.execute(
+            "SELECT ordinal,run_id FROM rhx_rebuild_pump_segments WHERE scope=? ORDER BY ordinal",
+            (b"aggregate",)).fetchall()
+        self.assertEqual(rows, [(ordinal, run_id) for ordinal in range(513)])
+        self.assertEqual(self.connection.execute(
+            "SELECT COUNT(*) FROM rhx_rebuild_runs WHERE scope=?", (b"aggregate",)).fetchone()[0], 1)
+        self.assertEqual(self.connection.execute(
+            "SELECT COUNT(*) FROM rhx_rebuild_pump_segments WHERE scope=?", (b"producer",)).fetchone()[0], 513)
+        self.assertEqual(set(self.files.root.iterdir()), paths)
 
     def test_budget_and_stop_do_not_become_eof_and_feed_rollback_replays(self):
         self.emit([(b"a", b"body")])

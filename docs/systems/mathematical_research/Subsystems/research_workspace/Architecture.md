@@ -158,6 +158,24 @@ software, native binary, format, projection and algorithm parameters. Reject
 incompatible resumes rather than silently reset. A changed binary needs proven
 checkpoint compatibility. Progress logs are observations, not recovery state.
 
+Metadata-only reference collection is bounded work too. It passes the same
+admission deadline and stop callback as construction, reads small indexed pages
+of run identities, and commits only the actually appended prefix with its cursor.
+A stopped admission or exhausted row budget is not end-of-stream; collection
+closes only after observing the actual source tail. Batching must not materialize
+the entire outer row allowance before its first deadline check.
+
+A compatible Python repair does not rewrite the original construction request
+or pretend to be its original release. An explicitly admitted, root-owned
+per-attempt execution binding records the repaired implementation and the exact
+retained recovery boundary it may continue. Original source, native bytes,
+physical format, projection, algorithm and recovery semantics remain bound;
+changed checkpoint semantics need their own compatibility decision. Completion
+retains its original request-release identity and records the actual publishing
+executor separately. The repaired Python opening/validation code remains an
+interpretation dependency; this is not a native format transition or permission
+to replace source beneath an active attempt.
+
 Construction checkpoints use the explicit `RHXCUR03` frame; earlier unframed
 checkpoints are not reinterpreted or migrated in place. Merge frontiers encode
 opaque keys as canonical byte strings and decode directly into closed native

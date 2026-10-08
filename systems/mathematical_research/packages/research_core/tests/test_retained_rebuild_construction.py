@@ -627,6 +627,41 @@ class RetainedConstructionBatchTests(unittest.TestCase):
         progress = loads_strict_json_object((self.root / "progress.json").read_bytes())
         self.assertEqual((progress["status"], progress["checkpoint"]["completed_units"]), ("stopping", 1))
 
+    def test_collection_forwards_deadline_and_commits_stopped_prefix(self):
+        from research_core.retained_rebuild_run_pump import PumpStep
+
+        clock, calls = [0.0], []
+        cursor = {"next_source": 3, "next_destination": 3, "total_segments": 8, "done": False}
+        def collect(previous, *, should_stop, max_rows, **_):
+            self.assertIsNone(previous)
+            self.assertEqual(max_rows, 256)
+            self.assertFalse(should_stop())
+            self.assertTrue(self.connection.in_transaction)
+            self.connection.executemany("INSERT INTO ordered_output VALUES(?)", [(1,), (2,), (3,)])
+            clock[0] = 0.95  # Past admission deadline, before the outer SQL deadline.
+            self.assertTrue(should_stop())
+            clock[0] = 0.0
+            self.stop.request()
+            self.assertTrue(should_stop())  # The same callback also carries cancellation.
+            calls.append(1)
+            return PumpStep(dict(cursor), True, False, records=3)
+        self.stage.pump = SimpleNamespace(collect_step=collect)
+        def advance(state, bounds):
+            self.assertFalse(self.stage._collect(state, b"source", (b"records/",), b"destination", bounds))
+        with patch.object(self.stage, "_advance", side_effect=advance), \
+                patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+            self.stage.step()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.job.state["sequence"], self.sequence + 1)
+        self.assertEqual(self.job.state["completed_units"], 3)
+        self.assertEqual(self.job.state["components"]["assembly"]["collect"], {"index": 0, "cursor": cursor})
+        self.assertEqual(self.connection.execute("SELECT ordinal FROM ordered_output ORDER BY ordinal").fetchall(),
+                         [(1,), (2,), (3,)])
+        self.assertFalse(self.connection.in_transaction)
+        progress = loads_strict_json_object((self.root / "progress.json").read_bytes())
+        self.assertEqual((progress["status"], progress["stage"], progress["work"]["completed_units"]),
+                         ("stopping", "run_feed", 3))
+
     def test_large_selected_count_is_not_replaced_by_a_tiny_row_quantum(self):
         self.unit_max_units = 1_000_001
         budgets = []

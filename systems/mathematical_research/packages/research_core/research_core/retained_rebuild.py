@@ -277,11 +277,15 @@ def _qualification_observation(job: RetainedJob, status: Mapping[str, Any]) -> N
 
 def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
              verification_path: Path | None = None, filesystem_capability=None) -> None:
+    from .retained_rebuild_execution import verify_completion_execution
     from .retained_rebuild_extraction import verify_frozen
     from .retained_rebuild_qualification import RetainedQualification
 
     if not job.state["built"]:
         raise RebuildContractError("qualification requires a built artifact")
+    # EvaluationJob writes elsewhere; provenance belongs to the original
+    # retained target, never the evaluator's private work directory.
+    verify_completion_execution(job.state["completion"], job.request, layout.root)
     verify_sealed(layout)
     job.state = {**job.state, "sealed": True}
     completion = job.state["completion"]
@@ -380,18 +384,28 @@ def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
 
 
 def execute(action: str, request_path: Path, job_root: Path, attempt_id: str,
-            *, stop: StopControl | None = None) -> dict[str, Any]:
+            *, stop: StopControl | None = None, execution_binding: Path | None = None) -> dict[str, Any]:
+    from .retained_rebuild_execution import bind_execution, prepare_execution, require_execution_binding
+
     request = read_request(request_path)
-    layout = JobLayout.open(job_root, request, create=action in {"build", "resume"})
+    require_execution_binding(request, execution_binding)
+    # Repair admission never creates a replacement for missing saved work.
+    create = execution_binding is None and action in {"build", "resume"}
+    layout = JobLayout.open(job_root, request, create=create)
     # A composing caller may retain the same requested state across a later
     # read-only check. Nested handler installation never resets this control.
     stop = StopControl() if stop is None else stop
     with held_attempt(layout, request, stop):
+        execution = prepare_execution(request, request_path, layout.root, attempt_id, action, execution_binding)
         layout.require_disk_headroom(request)
-        connection = open_target(layout, request, create=action in {"build", "resume"}, read_only=action == "qualify")
+        connection = open_target(layout, request, create=create, read_only=action == "qualify")
         job = None
         try:
-            job = RetainedJob(connection, request, job_root=layout.root, attempt_id=attempt_id, action=action, stop=stop)
+            admitted_job = RetainedJob(connection, request, job_root=layout.root, attempt_id=attempt_id, action=action, stop=stop)
+            bind_execution(admitted_job, layout, execution)
+            # Admission failure has no result/progress mutation. Constructors
+            # above only read saved work; only this admitted job may emit.
+            job = admitted_job
             if not layout.workspace.database.stat().st_mode & 0o222:
                 verify_sealed(layout)
                 job.state = {**job.state, "sealed": True}
@@ -428,6 +442,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--request", type=Path)
     parser.add_argument("--job-root", type=Path)
     parser.add_argument("--attempt-id")
+    parser.add_argument("--execution-binding", type=Path,
+        help="fixed root-owned per-attempt compatible Python repair admission")
     arguments = parser.parse_args(argv)
     if arguments.action == "capabilities":
         print(canonical_json_bytes(capabilities()).decode())
@@ -435,7 +451,8 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.request is None or arguments.job_root is None or arguments.attempt_id is None:
         parser.error("operation requires --request, --job-root and --attempt-id")
     try:
-        result = execute(arguments.action, arguments.request, arguments.job_root, arguments.attempt_id)
+        result = execute(arguments.action, arguments.request, arguments.job_root, arguments.attempt_id,
+            execution_binding=arguments.execution_binding)
     except BaseException as error:
         # Startup may precede a safely opened job. Still retain bounded useful
         # facts on the supervisor's stderr, never raw traceback/source contents.

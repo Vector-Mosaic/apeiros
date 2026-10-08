@@ -1,7 +1,7 @@
 """Exact local custody, resource partition and input stage for retained jobs.
 
 No capture, transport, activation, compilation or cleanup is performed here.
-The controller supplies an immutable request/software/input closure. This owner
+The root custodian supplies an immutable request/software/input closure. This owner
 checks that binding again before opening its retained, unpublished destination.
 Resource partitions are execution budgets; their scale/stop feasibility must be
 demonstrated through the actual staging lane, not inferred from these numbers.
