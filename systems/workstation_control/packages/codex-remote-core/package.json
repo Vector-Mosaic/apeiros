@@ -11,13 +11,13 @@
       "browser": "./dist/browser.js",
       "default": "./dist/index.js"
     },
-    "./rh-controller": {
-      "types": "./dist/rh-controller.d.ts",
-      "node": "./dist/rh-controller.js"
+    "./rh-observation-client": {
+      "types": "./dist/rh-observation-client.d.ts",
+      "node": "./dist/rh-observation-client.js"
     },
-    "./rh-accounts-controller": {
-      "types": "./dist/rh-accounts-controller.d.ts",
-      "node": "./dist/rh-accounts-controller.js"
+    "./rh-accounts-client": {
+      "types": "./dist/rh-accounts-client.d.ts",
+      "node": "./dist/rh-accounts-client.js"
     },
     "./rh-accounts": {
       "types": "./dist/rh-accounts.d.ts",

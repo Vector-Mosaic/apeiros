@@ -938,35 +938,11 @@ Report construction does not repeat complete Store semantics. The standalone
 public portable verifier still performs full verification; neither report
 grants authority or caches verification across operations.
 
-The schema12 output is a separate protected BackupSet. The coordinated
-prepared-target staging import materializes its independent runtime copy through
-the existing physical-root and principal checks; Workstation Control's ordinary
-`import-backup` lane retains its schema9/10 boundary, distinct from the Core
-primitive's schema12 capability. No test replaces a database or bypasses
-sealed-image admission to obtain observation access. Migration/setup effects
-on that disposable derivative are distinct from the subsequent read-only
-Evidence/source roundtrip. Original encrypted/frozen material and the selected
-staging import are preserved. Source support is not evidence of an actual
-retained-data run; [Testing](Testing.md) records that result separately.
+[Private operational or separate-project material omitted.]
 
 [Private operational or separate-project material omitted.]
 
-The ordinary Workstation recovery transaction selects one exact retained ASR
-generation, authenticates its complete receipt, payload and decoded package
-before effect, then streams a second read directly into the fixed Host command.
-The receipt selects gzip for v2 or GPG for an actually retained encrypted v1
-generation. If the source-nested BackupSet remains, the Host validates the stream
-without duplication and root-protects the old source. If that BackupSet or the
-entire source tree is absent, the Host publishes only one fixed transient
-import, authenticates the absent source path through root-owned ancestors, and
-passes that materialization to the same release owner. Before restore or
-takeover, Core re-verifies the complete portable BackupSet and authenticates its
-canonical binding against the exact installed executing-release archive.
-Successful imported recovery removes its transient bytes through the same fixed
-`.pending` cleanup custody; exact replay handles interruption. The route
-preserves Host selection/binding, provider, service-start, canonical state, the
-retained local generation, and any present source. Installed readback, actual
-fence issuance, and exact-source qualification remain separate evidence.
+[Private operational or separate-project material omitted.]
 
 [Private operational or separate-project material omitted.]
 
@@ -998,8 +974,9 @@ Host state, provider, and canonical state remain unchanged.
 [Private operational or separate-project material omitted.]
 
 Selecting that migrated database for production is a separate stopped
-transaction. Under the existing controller mutex, one fixed transition marker
-binds source and target BackupSets, migration, database identities, selected
+transaction. With exclusive access to the affected database, release and binding,
+one fixed transition marker binds source and target BackupSets, migration,
+database identities, selected
 release, environment, and Mission binding. Native Linux
 `renameat2(RENAME_EXCHANGE)` exchanges the fixed live database and one fixed
 same-filesystem slot without replacement; replay derives progress from the two

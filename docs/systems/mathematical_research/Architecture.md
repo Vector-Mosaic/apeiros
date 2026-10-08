@@ -227,7 +227,8 @@ Mission-write or proof authority, and does not displace the executive's own
 judgment.
 
 The Mission state-transition capability, called the Mission Controller in
-architecture prose, is subordinate to that executive. It validates
+architecture prose, is subordinate to that executive. This is the Core semantic
+transition owner, not the retired remote-administration dispatcher. It validates
 authorization, lifecycle, safety/effect boundaries, invariants, and typed
 owner transitions and routes accepted mutations through the sole
 workspace writer. A selected formal Session/Attempt retains only real provider
@@ -841,7 +842,7 @@ and rollback no longer requires it.
 
 Migration begins with read-only projections and exact dependency tracing. The
 implemented Admission path prepares one exact Decision-derived canonical delta,
-and the separately authorized controller writer may apply it only at the
+and the separately authorized canonical writer may apply it only at the
 inactive checkpoint boundary. There is no incumbent live whole-document
 transaction to preserve or reactivate.
 
@@ -1981,7 +1982,7 @@ without such a delta is not RH progress.
 The active noncanonical runtime may persist proof-neutral Admission Case,
 review, and Decision Evidence through the separate role-scoped plane; it may
 not perform canonical mutation, public disclosure, or proof promotion. The
-exclusive controller writer runs only against an inactive retained Mission and
+exclusive canonical writer runs only against an inactive retained Mission and
 one exact authorizing Decision. Candidate-author/reviewer/admitter separation
 and an exact atomic canonical transition remain mandatory. The local stdio MCP
 and Protocol Runner gain no Strategy or proof authority from this architecture.

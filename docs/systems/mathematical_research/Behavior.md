@@ -509,27 +509,9 @@ independently invalidated while preserving its immutable `admission_ready`
 triage; every Admission record has `canonical_effect=none` and creates no
 Strategy, Mission, or public effect.
 
-The canonical transition is a later external effect. In one clean repository
-worktree, `rh_admission.py write-canonical-result` consumes one exact ignored
-inactive-controller `fetch` readback. It reconstructs and verifies the persisted
-Case, Review, Decision, triage, frozen Candidate, Mission, selected source
-commit, and exact canonical prestate. It then atomically replaces only the RH project's
-`incomplete`/`active_target` pair with a symmetric `proved` or `disproved`
-`admitted_result` bound to that Candidate and Decision. The controller commits
-and pushes that single canonical delta through ordinary Git ownership. A
-rejecting Decision never enters that writer path; the inactive operator-
-mediated boundary remains the intentional exclusive canonical effect boundary.
+[Private operational or separate-project material omitted.]
 
-Once the exact resulting release is installed and the retained Mission is
-fully inactive at its latest durable checkpoint, the Workstation controller's
-`rebind-admitted-result` operation verifies release, binding, Decision,
-predecessor checkpoint, absence of a successor, and source/target canonical
-authority before invoking the Store-owned idempotent rebind. Rebind admits no
-successor and has no provider effect. A later explicit `start` gives the same
-Mission exactly one closeout-only successor. That epoch records the final
-Strategy closeout warranted by the already-canonical result and checkpoints;
-the Host then stops without another successor. Closeout is downstream of
-canonical truth and never evidence for it. Public disclosure remains closed.
+[Private operational or separate-project material omitted.]
 
 [Private operational or separate-project material omitted.]
 

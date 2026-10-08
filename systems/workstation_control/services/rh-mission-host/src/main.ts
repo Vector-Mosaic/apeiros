@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import childProcess from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -8,7 +9,10 @@ import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist
 
 import {
   acquireRuntimeLock,
+  assertSelectedAccountAvailable,
   readMissionHostConfigFromEnvironment,
+  type MissionHostConfig,
+  type RuntimeLock,
 } from './config.js'
 import {
   CheckpointCommittedSourceHandoffBridgeError,
@@ -36,6 +40,7 @@ const SAFE_ERROR_CLASSES = new Set([
   'GoalDelegationParentError',
   'GoalEpochCancelledError',
   'GoalEpochStartEffectUnknownError',
+  'MissionSandboxProbeError',
   'GoalEpochMissionConsistencyError',
   'GoalEpochSharedAuthorityLossError',
   'JsonRpcResponseError',
@@ -185,6 +190,9 @@ function checkpointSourceHandoffLogFields(error: unknown): Record<string, unknow
 }
 
 export function serializeErrorForLog(error: unknown): Record<string, unknown> {
+  if (error instanceof MissionSandboxProbeError) {
+    return { type: 'MissionSandboxProbeError', exit_code: error.exitCode, termination_signal: error.terminationSignal }
+  }
   if (error instanceof AggregateError) {
     return {
       type: 'AggregateError',
@@ -301,6 +309,75 @@ export async function reconcileStoppedEpochAndReleaseLock(
   return result
 }
 
+type StartupConfig = Pick<MissionHostConfig, 'lockPath' | 'releaseSha' | 'codexHome' | 'codexCliPath' | 'repoRoot'>
+
+export class MissionSandboxProbeError extends Error {
+  constructor(readonly exitCode: number | null, readonly terminationSignal: NodeJS.Signals | null) {
+    super('RH Mission sandbox startup probe did not complete successfully')
+  }
+}
+
+export async function probeMissionSandbox(config: StartupConfig): Promise<void> {
+  // This is the former unit ExecStartPre, now inside the Host's runtime lease.
+  const child = childProcess.spawn(config.codexCliPath, [
+    '-c', 'sandbox_mode="read-only"',
+    '-c', 'shell_environment_policy.inherit="none"',
+    '-c', 'shell_environment_policy.set.PATH="/usr/bin:/bin"',
+    'sandbox', '--', '/usr/bin/true',
+  ], {
+    cwd: config.repoRoot,
+    env: { PATH: '/usr/bin:/bin', CODEX_HOME: config.codexHome, HOME: '/example/research-state/rh-mission/home' },
+    stdio: 'inherit',
+  })
+  let interrupted: NodeJS.Signals | null = null
+  const interrupt = (signal: NodeJS.Signals) => {
+    interrupted = signal
+    child.kill(signal)
+  }
+  const onInterrupt = () => interrupt('SIGINT')
+  const onTerminate = () => interrupt('SIGTERM')
+  process.on('SIGINT', onInterrupt)
+  process.on('SIGTERM', onTerminate)
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let failure: Error | undefined
+      child.once('error', (error) => { failure = error })
+      child.once('close', (code, signal) => {
+        if (failure) reject(failure)
+        else if (interrupted !== null || code !== 0 || signal !== null) reject(new MissionSandboxProbeError(code, signal ?? interrupted))
+        else resolve()
+      })
+    })
+  } finally {
+    process.off('SIGINT', onInterrupt)
+    process.off('SIGTERM', onTerminate)
+  }
+}
+
+export async function acquireMissionStartupLock(
+  config: StartupConfig,
+  runSandboxProbe: boolean,
+  checks: {
+    account?: typeof assertSelectedAccountAvailable
+    sandbox?: typeof probeMissionSandbox
+  } = {},
+): Promise<RuntimeLock> {
+  const lock = await acquireRuntimeLock(config.lockPath, config.releaseSha)
+  try {
+    const checkAccount = checks.account ?? assertSelectedAccountAvailable
+    checkAccount(config.codexHome)
+    if (runSandboxProbe) await (checks.sandbox ?? probeMissionSandbox)(config)
+  } catch (error) {
+    try {
+      await lock.release()
+    } catch (releaseError) {
+      throw new AggregateError([error, releaseError], 'RH Mission startup failed and its runtime lock did not release')
+    }
+    throw error
+  }
+  return lock
+}
+
 export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const recovery = parseMissionHostInvocation(process.argv.slice(2))
   const notificationConfiguration = readAgentCommunicationsNotificationConfig(env)
@@ -314,7 +391,7 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
       reason: notificationConfiguration.warning,
     })}\n`)
   }
-  const lock = await acquireRuntimeLock(config.lockPath, config.releaseSha)
+  const lock = await acquireMissionStartupLock(config, recovery === null)
   const bridgeFactory: MissionOwnerBridgeFactory = () => new PythonMissionBridge(config)
   const boundaryFactory: CodexEpochBoundaryFactory = {
     create(goalWorkspaceRoot, callbacks) {
@@ -445,6 +522,7 @@ if (isDirectEntryPoint()) {
       ...jsonRpcErrorFieldsForLog(error),
       error: serializeErrorForLog(error),
     })}\n`)
-    process.exitCode = 1
+    process.exitCode = error instanceof MissionSandboxProbeError && error.exitCode !== null && error.exitCode > 0
+      ? error.exitCode : 1
   })
 }

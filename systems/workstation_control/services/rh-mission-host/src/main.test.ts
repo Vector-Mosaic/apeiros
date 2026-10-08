@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import childProcess from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -11,12 +13,15 @@ import {
 
 import {
   consumePendingCheckpointStop,
+  acquireMissionStartupLock,
   consumePendingForceStop,
   consumePendingSingleEpochCanary,
   errorClassForLog,
   jsonRpcErrorFieldsForLog,
   parseMissionHostInvocation,
   reconcileStoppedEpochAndReleaseLock,
+  probeMissionSandbox,
+  MissionSandboxProbeError,
   serializeErrorForLog,
 } from './main.js'
 import {
@@ -26,6 +31,83 @@ import {
 import { measureMissionLaunchCompatibility } from './launch-compatibility.js'
 import { PINNED_MODEL_CATALOG_RELATIVE_PATH, type MissionHostConfig } from './config.js'
 import { fileURLToPath } from 'node:url'
+
+test('startup owns runtime before account and sandbox checks, and releases on either refusal', async () => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-startup-lock-'))
+  const config = { lockPath: path.join(root, 'runtime.lock'), releaseSha: 'a'.repeat(40),
+    codexHome: path.join(root, 'codex-home'), codexCliPath: '/fixture/codex', repoRoot: root }
+  try {
+    for (const failureAt of [null, 'account', 'sandbox']) {
+      const calls: string[] = []
+      const failure = new Error('injected refusal')
+      const enter = (name: string) => {
+        assert.equal(JSON.parse(fs.readFileSync(config.lockPath, 'utf8')).pid, process.pid)
+        calls.push(name)
+        if (name === failureAt) throw failure
+      }
+      const pending = acquireMissionStartupLock(config, true, {
+        account: () => enter('account'), sandbox: async () => enter('sandbox'),
+      })
+      if (failureAt === null) {
+        const lock = await pending
+        await assert.rejects(acquireMissionStartupLock(config, true, {
+          account: () => assert.fail('second owner reached account'),
+          sandbox: async () => assert.fail('second owner reached native probe'),
+        }), /another RH Mission Host process/)
+        await lock.release()
+      } else {
+        await assert.rejects(pending, (error) => error === failure)
+      }
+      assert.deepEqual(calls, failureAt === 'account' ? ['account'] : ['account', 'sandbox'])
+      assert.equal(fs.existsSync(config.lockPath), false)
+    }
+    const lock = await acquireMissionStartupLock(config, false, {
+      account: () => assert.equal(fs.existsSync(config.lockPath), true),
+      sandbox: async () => assert.fail('stopped reconciliation ran the startup probe'),
+    })
+    await lock.release()
+  } finally {
+    await fs.promises.rm(root, { recursive: true, force: true })
+  }
+})
+
+test('startup sandbox keeps the exact sterile probe and waits for child close after stop', async (t) => {
+  const config = { lockPath: '/fixture/runtime.lock', releaseSha: 'a'.repeat(40),
+    codexHome: '/fixture/codex-home', codexCliPath: '/fixture/pinned-codex', repoRoot: '/fixture/release' }
+  class ProbeChild extends EventEmitter {
+    signals: NodeJS.Signals[] = []
+    kill(signal: NodeJS.Signals) { this.signals.push(signal); return true }
+  }
+  let child = new ProbeChild()
+  const spawned = t.mock.method(childProcess, 'spawn', (() => child) as unknown as typeof childProcess.spawn)
+  for (const outcome of ['success', 'failure', 'stop'] as const) {
+    child = new ProbeChild()
+    const before = process.listeners('SIGTERM')
+    let finished = false
+    const pending = probeMissionSandbox(config).finally(() => { finished = true })
+    const stop = process.listeners('SIGTERM').find((listener) => !before.includes(listener))!
+    if (outcome === 'stop') {
+      stop('SIGTERM')
+      await Promise.resolve()
+      assert.equal(finished, false)
+      assert.deepEqual(child.signals, ['SIGTERM'])
+    }
+    child.emit('close', outcome === 'failure' ? 23 : 0, null)
+    if (outcome === 'success') await pending
+    else await assert.rejects(pending, (error) => {
+      assert.ok(error instanceof MissionSandboxProbeError)
+      assert.deepEqual(serializeErrorForLog(error), { type: 'MissionSandboxProbeError',
+        exit_code: outcome === 'failure' ? 23 : 0, termination_signal: outcome === 'stop' ? 'SIGTERM' : null })
+      return true
+    })
+    assert.deepEqual(process.listeners('SIGTERM'), before)
+  }
+  assert.deepEqual(spawned.mock.calls[0]!.arguments, [config.codexCliPath, [
+    '-c', 'sandbox_mode="read-only"', '-c', 'shell_environment_policy.inherit="none"',
+    '-c', 'shell_environment_policy.set.PATH="/usr/bin:/bin"', 'sandbox', '--', '/usr/bin/true',
+  ], { cwd: config.repoRoot, env: { PATH: '/usr/bin:/bin', CODEX_HOME: config.codexHome,
+    HOME: '/example/research-state/rh-mission/home' }, stdio: 'inherit' }])
+})
 
 test('stopped reconciliation invocation admits only exact owner epoch and root identities', () => {
   const executiveEpochId = `epoch:${'a'.repeat(64)}`

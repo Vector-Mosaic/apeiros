@@ -241,8 +241,8 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
     const exporter = [
       'import json, sys, hashlib, socket', 'from pathlib import Path',
       "sys.path.insert(0, str(Path(sys.argv[1])/'systems'/'workstation_control'/'packages'))",
-      'from rh_mission_host_control.launch_context_inspection import preserve_launch_context, _json_bytes',
-      'from rh_mission_host_control.launch_context_attribution import analyze_launch_context',
+      'from rh_observation.launch_context_inspection import preserve_launch_context, _json_bytes',
+      'from rh_observation.launch_context_attribution import analyze_launch_context',
       'def forbid_network(*args, **kwargs): raise AssertionError("Local fixture exporter cannot use the network")',
       'socket.socket.connect=forbid_network',
       'data=json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))',

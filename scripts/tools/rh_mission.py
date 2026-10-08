@@ -24,7 +24,7 @@ PACKAGE_ROOT = (
     REPO_ROOT / "systems" / "mathematical_research" / "packages" / "research_core"
 )
 WORKSTATION_PACKAGES_ROOT = REPO_ROOT / "systems" / "workstation_control" / "packages"
-for package_root in (PACKAGE_ROOT, WORKSTATION_PACKAGES_ROOT):
+for package_root in (REPO_ROOT, PACKAGE_ROOT, WORKSTATION_PACKAGES_ROOT):
     if str(package_root) not in sys.path:
         sys.path.insert(0, str(package_root))
 
@@ -1154,7 +1154,7 @@ def _run_owner_create_asr0a_backup(
             "inspection_release_sha", "source_backup_id", "source_backup_manifest_sha256", "migration_id",
         }:
             raise ValueError("Existing ASR source is an inspection-only closed binding")
-        from rh_mission_host_control.templates import asr0a_contract as framing
+        from systems.mathematical_research.packages.operational_backup import contract as framing
         framing.validate(existing_source, "ExistingSourceBinding")
     if set(request) != expected_keys:
         raise ValueError("ASR-0A backup owner request has the wrong closed shape")
@@ -2075,7 +2075,7 @@ def _run_owner_inspect_prepared_target(
     options: Mapping[str, str | None],
 ) -> Mapping[str, Any]:
     """Authenticate retained preparation without executing or publishing it."""
-    from rh_mission_host_control.templates import asr0a_contract as framing
+    from systems.mathematical_research.packages.operational_backup import contract as framing
 
     verb = "owner-inspect-prepared-target"
     _require_private_store_root6_invocation(options, verb=verb)

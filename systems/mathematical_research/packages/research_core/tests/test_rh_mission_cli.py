@@ -901,7 +901,7 @@ class RhMissionCliTests(unittest.TestCase):
                 )
 
             if inspect_prepared:
-                from rh_mission_host_control.templates import asr0a_contract as framing
+                from systems.mathematical_research.packages.operational_backup import contract as framing
                 selected = {key: first[key] for key in framing.PREPARED_REQUEST_FIELDS if key != "inspection_release_sha"}
                 selected["inspection_release_sha"] = target_release_sha
                 inspect_path = fixture.root / "prepared-target-inspect.json"
@@ -1171,22 +1171,13 @@ class RhMissionCliTests(unittest.TestCase):
                 self.assertEqual(TOOL._sqlite_file_sha256(exchange_database), (
                     target.manifest.sqlite_sha256, target.manifest.sqlite_length,
                 ))
-                # Host configuration/rollback coverage remains at its existing
-                # controller tests. Native Linux runs use the actual exchange;
-                # the portable fixture's synthetic swap proves no OS atomicity.
-                if os.name == "posix":
-                    from rh_mission_host_control.templates import remote_dispatcher as remote
-
-                    remote._rename_exchange(
-                        fixture.paths.database, exchange_database,
-                        expected_source=remote._database_identity(fixture.paths.database),
-                        expected_destination=remote._database_identity(exchange_database),
-                    )
-                else:
-                    temporary_source = exchange_database.parent / ".fixture-source"
-                    os.replace(fixture.paths.database, temporary_source)
-                    os.replace(exchange_database, fixture.paths.database)
-                    os.replace(temporary_source, exchange_database)
+                # Simulate the operator's stopped file exchange for the Core
+                # runtime-open check. This fixture proves no OS atomicity or
+                # Host configuration behavior on any platform.
+                temporary_source = exchange_database.parent / ".fixture-source"
+                os.replace(fixture.paths.database, temporary_source)
+                os.replace(exchange_database, fixture.paths.database)
+                os.replace(temporary_source, exchange_database)
                 self.assertEqual(TOOL._sqlite_file_sha256(exchange_database), live_before)
                 self.assertEqual(retained_identity(), retained_before)
                 runtime_release_sha = successor_sha
@@ -4724,13 +4715,8 @@ class RhMissionCliTests(unittest.TestCase):
                 opened.assert_not_called()
 
     def test_host_bridge_stage_timings_are_private_and_leave_semantic_data_unchanged(self) -> None:
-        from rh_mission_host_control.templates import remote_dispatcher as remote
-
         owner_data = {"preserved": "exact scientific result"}
         closed_keys = {"schema_version", "tool_id", "status", "verb", "summary", "data", "warnings", "errors"}
-        # Exercise the actual unchanged dispatcher consumer, including its
-        # closed usage selector handshake, rather than another envelope fixture.
-        self.assertTrue(remote._host_bridge_uses_response_file(TOOL._usage_contract()))
         for opt_in in (None, False, True):
             for failed in (False, True):
                 with self.subTest(opt_in=opt_in, failed=failed):
@@ -4753,13 +4739,8 @@ class RhMissionCliTests(unittest.TestCase):
                         self.assertEqual(stage["failed_calls"], int(failed))
                     if failed:
                         self.assertEqual(result["errors"][0]["code"], "fixture_owner_failure")
-                        if not opt_in:
-                            with self.assertRaises(remote.ControlFailure):
-                                remote._host_bridge_result(result)
                     else:
                         self.assertEqual(result["data"], owner_data)
-                        if not opt_in:
-                            self.assertEqual(remote._host_bridge_result(result), owner_data)
 
         for invalid in (None, 0, 1, "true", {}, []):
             with self.subTest(invalid=invalid), patch.object(TOOL.MissionInterface, "open") as opened:

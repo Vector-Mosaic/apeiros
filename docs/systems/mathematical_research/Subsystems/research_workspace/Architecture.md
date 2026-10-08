@@ -258,7 +258,8 @@ Attempt records preserve their original policy on read or reconciliation.
 Deterministic controllers, recovery code, and numerical compute workers do not
 receive a model designation.
 
-The deterministic Mission Controller is subordinate. It validates a
+The deterministic Mission Controller is subordinate. This names the Core
+semantic transition owner, not a remote-administration dispatcher. It validates a
 Codex-authored request against durable state and the effective envelope and
 routes accepted typed transitions through the sole workspace writer. It
 enforces idempotency, lifecycle, Mission accounting, holds, and Mission-state
@@ -511,7 +512,7 @@ than serializing their complete inventory into every root digest.
 
 No active noncanonical runtime component writes canonical mathematics. The
 separate source-side Admission route prepares and validates one exact
-Decision-bound delta for the exclusive external controller writer to apply
+Decision-bound delta for the exclusive external canonical writer to apply
 atomically or not at all while the retained Mission is inactive.
 
 ## Identity and data invariants
@@ -2191,7 +2192,7 @@ Case, Review, and Decision persist as immutable reserved Evidence through the
 existing Raw Capture/CAS and command/journal owners. Persistence stops before
 canonical mutation, Mission closeout or rebind, Context invalidation, derived
 regeneration, or disclosure; only a valid reject has the exact-A1 resolution
-effect above. The exclusive external controller writer may
+effect above. The exclusive external canonical writer may
 apply only the exact authorizing Decision's symmetric project delta atomically
 at the inactive checkpoint boundary; the canonical result, never closeout,
 then warrants Strategy reaction. The retained schema-9
@@ -2199,8 +2200,7 @@ then warrants Strategy reaction. The retained schema-9
 `admission_canonical_transaction`, and `hold_resolution` surfaces are not
 reactivated for this route.
 
-A rejecting Decision never enters the canonical writer. Keeping that effect
-behind the inactive operator-mediated controller boundary is intentional.
+[Private operational or separate-project material omitted.]
 
 A purported complete proof or disproof enters preservation-first A1 protection
 atomically with the Candidate write. Broad exploration pivots immediately to

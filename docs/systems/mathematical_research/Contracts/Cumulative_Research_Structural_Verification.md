@@ -58,21 +58,11 @@ explicit historical audit/bootstrap from routine unrelated-history growth.
 
 ## Staging execution boundary
 
-An assignment must cover the exact candidate, selection and effects. Read the owning
-[RH staging runbook](../../workstation_control/Operations/remote-host_RH_Staging.md)
-before operating its controls. This document does not grant Runner setup authority.
-If the assignment supplies `provider_configuration_path`, set the owning
-helper's `remote-host_CLOUD_SECRETS_ENV_FILE` override to that path. Never open or
-display its raw contents or credentials; use only the helper's redacted outputs.
+[Private operational or separate-project material omitted.]
 
 [Private operational or separate-project material omitted.]
 
-Use supported `scripts/tools/rh_staging.py` operations under the actual task's
-authority. Structural verification grants no autonomous research, provider calls,
-production reads/imports/migration/binding/deployment, new infrastructure,
-arbitrary remote shell, root bypass or controller update. An unavailable route
-constrains its dependent check, not all independent work, and does not permit
-production substitution or prohibited local execution.
+[Private operational or separate-project material omitted.]
 
 Build/export, installation and verification are separate operations. Select
 checks through the verification owner without rebuilding an unchanged artifact
@@ -96,7 +86,7 @@ and production introduction remain distinct from structural correctness.
 
 ## Output and procedural status
 
-Use the existing controller result and competent Status/Testing owner for useful
+Use the actual native command result and competent Status/Testing owner for useful
 evidence. Report exact source and relevant outcomes without secrets, raw private
 scientific captures or unrelated logs. No parallel result ledger, fixed worker
 output schema, extra review round or duplicate proof archive is required. If
