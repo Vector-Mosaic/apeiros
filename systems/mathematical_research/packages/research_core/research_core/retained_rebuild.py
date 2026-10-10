@@ -20,7 +20,7 @@ from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from .native_store import FORMAT_ID, NativeIndex, attach, bridge_for
-from .retained_rebuild_contract import ACTIONS, CAPABILITY_SCHEMA, CONTRACT_VERSION, RECOVERY_VERSION, RebuildContractError, safe_failure
+from .retained_rebuild_contract import ACTIONS, CAPABILITY_SCHEMA, CONTRACT_VERSION, RECOVERY_VERSION, RebuildContractError, safe_failure, is_sqlite_interrupt
 from .retained_rebuild_job import RetainedJob, RebuildUnitExceeded, StopControl, StopRequested
 from .retained_rebuild_native import NativeBulk, NativeConstruction, sha256_step
 from .retained_rebuild_publish import PublicationStage, seal_target, verify_sealed
@@ -318,7 +318,14 @@ def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
             layout.require_disk_headroom(job.request)
             deadline = time.monotonic() + job.request["resources"]["unit_target_ms"] / 1000
             bounded_finishing = False
-            interrupted = lambda: int(not bounded_finishing and (job.stop.requested or time.monotonic() >= deadline))
+            expired = False
+
+            def interrupted():
+                nonlocal expired
+                if bounded_finishing:
+                    return 0
+                expired = time.monotonic() >= deadline
+                return int(job.stop.requested or expired)
 
             @contextmanager
             def finish_bounded_response():
@@ -362,17 +369,21 @@ def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
                         connection.set_progress_handler(None, 0)
                     except Exception:
                         job.diagnostics_complete = False
+                        job.checkpoint_verified = False
                 try:
                     if verifier.in_transaction:
                         verifier.execute("ROLLBACK")
                         job.measure_transaction("verification", "rolled_back")
+                    if verifier.in_transaction:
+                        raise RebuildContractError("verification rollback did not end transaction")
                 except Exception:
                     job.checkpoint_verified = False
                     job.diagnostics_complete = False
-                if isinstance(error, sqlite3.OperationalError) and getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                if job.checkpoint_verified and is_sqlite_interrupt(error):
                     if job.stop.requested:
                         raise StopRequested() from error
-                    raise RebuildUnitExceeded("qualification unit exceeded selected execution target") from error
+                    if expired:
+                        raise RebuildUnitExceeded("qualification unit exceeded selected execution target") from error
                 raise
             finally:
                 job.measure_transaction("verification", "end")

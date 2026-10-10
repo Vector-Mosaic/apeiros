@@ -12,12 +12,12 @@ from unittest.mock import patch
 from research_core.json_support import canonical_json_bytes, loads_strict_json_object
 from research_core.retained_rebuild_contract import (
     REQUEST_SCHEMA, PHASES, STAGES, WORK_UNITS, MEASUREMENT_OWNERS, MAX_RESULT_BYTES, MAX_PROGRESS_BYTES,
-    RebuildContractError, request_digest, safe_failure,
+    RebuildContractError, request_digest, safe_failure, is_sqlite_interrupt,
     validate_progress, validate_request, validate_result, CONSTRUCTION_PHASES,
     CONSTRUCTION_ORDINARY_ROLES, construction_checkpoint_phase, BULK_RUN_COUNTERS, BULK_NATIVE_COUNTERS,
     QUALIFICATION_NUMBERS, QUALIFICATION_PHASES, project_qualification,
 )
-from research_core.retained_rebuild_job import RetainedJob, StopControl, StopRequested
+from research_core.retained_rebuild_job import RetainedJob, RebuildUnitExceeded, StopControl, StopRequested
 
 
 def request_fixture() -> dict:
@@ -75,6 +75,136 @@ class RetainedRebuildJobTests(unittest.TestCase):
         connection.execute("INSERT INTO built_output VALUES (?,?)", (ordinal, b"output"))
         state.update(completed_units=ordinal, completed_bytes=ordinal * 6)
         return state
+
+    @staticmethod
+    def native_sql_error(code=9):
+        error = sqlite3.OperationalError(
+            "native operation=rebuild_reduce reason=unknown; "
+            f"native SQLite step: code={code} extended={code} query=" + "b" * 64)
+        error.sqlite_errorcode = sqlite3.SQLITE_ERROR
+        return error
+
+    def test_interrupt_recognition_uses_only_exact_immediate_cause(self):
+        native = self.native_sql_error()
+        self.assertTrue(is_sqlite_interrupt(native))
+        direct = sqlite3.OperationalError("interrupted")
+        direct.sqlite_errorcode = sqlite3.SQLITE_INTERRUPT
+        self.assertTrue(is_sqlite_interrupt(direct))
+        for message in ("interrupted", "prefix " + str(native), str(native) + " suffix",
+                        str(native).replace("rebuild_reduce", "unrecognized"),
+                        str(native).replace("reason=unknown", "reason=unrecognized"),
+                        str(native).replace("extended=9", "extended=10")):
+            error = sqlite3.OperationalError(message)
+            error.sqlite_errorcode = sqlite3.SQLITE_ERROR
+            error.__context__ = native
+            with self.subTest(message=message):
+                self.assertFalse(is_sqlite_interrupt(error))
+        self.assertFalse(is_sqlite_interrupt(RuntimeError(str(native))))
+        self.assertFalse(is_sqlite_interrupt(self.native_sql_error(11)))
+        native.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+        self.assertFalse(is_sqlite_interrupt(native))
+
+    def test_native_interrupt_stop_rolls_back_and_resumes_saved_prefix(self):
+        self.job.run_unit(self.unit)
+        before = self.job.checkpoint()
+        original = self.native_sql_error()
+
+        def interrupted(connection, budget):
+            self.unit(connection, budget)
+            self.stop.request()
+            raise original
+
+        with self.assertRaises(StopRequested) as caught:
+            self.job.run_unit(interrupted)
+        self.assertIs(caught.exception.__cause__, original)
+        self.assertEqual(self.job.checkpoint(), before)
+        self.assertFalse(self.connection.in_transaction)
+        self.assertEqual(self.connection.execute("SELECT key FROM built_output").fetchall(), [(1,)])
+        stopped = self.job.result("stopped")
+        self.assertTrue(stopped["checkpoint"]["verified"])
+        self.assertIsNone(stopped["failure"])
+        self.assertEqual(self.connection.execute("SELECT 1").fetchone()[0], 1)
+        terminal = (self.root / "result.json").read_bytes()
+        self.stop = StopControl()
+        self.job = RetainedJob(self.connection, request_fixture(), job_root=self.root,
+            attempt_id="b" * 32, action="resume", stop=self.stop)
+        self.job.run_unit(self.unit)
+        self.assertEqual(self.connection.execute("SELECT key FROM built_output ORDER BY key").fetchall(), [(1,), (2,)])
+        self.assertEqual((self.root / "result.json").read_bytes(), terminal)
+        self.assertTrue(self.job.diagnostics_complete)
+
+    def test_native_interrupt_owned_deadline_is_unit_failure_not_stop(self):
+        self.job.run_unit(self.unit)
+        before = self.job.checkpoint()
+        original = self.native_sql_error()
+        clock = [100.0]
+        connection = self.connection
+
+        class CaptureHandler:
+            handler = None
+            def __getattr__(self, name):
+                return getattr(connection, name)
+            def set_progress_handler(self, callback, steps):
+                self.handler = callback
+                return connection.set_progress_handler(callback, steps)
+
+        wrapped = CaptureHandler()
+        self.job.connection = wrapped
+
+        def interrupted(conn, budget):
+            self.unit(conn, budget)
+            clock[0] = budget["deadline_monotonic"] + 1
+            self.assertEqual(wrapped.handler(), 1)
+            raise original
+
+        with patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(RebuildUnitExceeded) as caught:
+                self.job.run_unit(interrupted)
+        self.assertIs(caught.exception.__cause__, original)
+        self.assertEqual(self.job.checkpoint(), before)
+        self.assertFalse(self.stop.requested)
+        self.assertFalse(self.connection.in_transaction)
+        self.assertEqual(self.connection.execute("SELECT COUNT(*) FROM built_output").fetchone()[0], 1)
+
+    def test_interrupt_requires_owned_intent_and_verified_recovery(self):
+        for mode in ("unrequested", "other_error", "reload_failure", "rollback_failure"):
+            with self.subTest(mode=mode):
+                self.stop = StopControl()
+                self.job = self.open_job()
+                before = self.job.checkpoint()
+                original = self.native_sql_error(11 if mode == "other_error" else 9)
+
+                def interrupted(connection, budget):
+                    self.unit(connection, budget)
+                    if mode != "unrequested":
+                        self.stop.request()
+                    raise original
+
+                connection = self.connection
+                class FailedRollback:
+                    def __getattr__(self, name):
+                        return getattr(connection, name)
+                    def execute(self, sql, *args):
+                        if sql == "ROLLBACK":
+                            raise sqlite3.DatabaseError("rollback unavailable")
+                        return connection.execute(sql, *args)
+
+                if mode == "rollback_failure":
+                    self.job.connection = FailedRollback()
+                with patch.object(self.job, "_load", side_effect=(
+                        sqlite3.DatabaseError("reload unavailable") if mode == "reload_failure"
+                        else self.job._load)):
+                    with self.assertRaises(sqlite3.OperationalError) as caught:
+                        self.job.run_unit(interrupted)
+                self.assertIs(caught.exception, original)
+                if mode in {"reload_failure", "rollback_failure"}:
+                    self.assertFalse(self.job.checkpoint_verified)
+                    self.assertFalse(self.job.diagnostics_complete)
+                else:
+                    self.assertEqual(self.job.checkpoint(), before)
+                if self.connection.in_transaction:
+                    self.connection.execute("ROLLBACK")
+                self.assertEqual(self.connection.execute("SELECT COUNT(*) FROM built_output").fetchone()[0], 0)
 
     def test_output_and_checkpoint_survive_reopen_without_repeating_units(self) -> None:
         self.job.run_unit(self.unit)

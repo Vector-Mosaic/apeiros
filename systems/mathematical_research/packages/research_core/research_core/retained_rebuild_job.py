@@ -25,7 +25,7 @@ from .retained_rebuild_contract import (
     ACTIONS, PHASES, STAGES, WORK_UNITS, PROGRESS_SCHEMA, RESULT_SCHEMA, RebuildContractError,
     request_digest, safe_failure, validate_completion, validate_id, validate_progress, validate_request,
     unavailable_measurements, validate_result, validate_construction, construction_checkpoint_phase, validate_cleanup,
-    validate_qualification, qualification_advanced,
+    validate_qualification, qualification_advanced, is_sqlite_interrupt,
 )
 from .retained_rebuild_measurements import AttemptMeasurements
 from .workspace_paths import _assert_no_reparse_chain
@@ -518,7 +518,7 @@ class RetainedJob:
                 # A fresh reopen must establish the outcome before a retry.
                 self.diagnostics_complete = False
                 self.checkpoint_verified = False
-            if isinstance(error, sqlite3.OperationalError) and getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+            if self.checkpoint_verified and is_sqlite_interrupt(error):
                 if self.stop.requested:
                     raise StopRequested() from error
                 if expired:

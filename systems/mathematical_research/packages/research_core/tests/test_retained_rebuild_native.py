@@ -12,13 +12,62 @@ import time
 import unittest
 
 from research_core.native_store import NativeConnection
-from research_core.retained_rebuild_contract import RebuildContractError
+from research_core.retained_rebuild_contract import RebuildContractError, is_sqlite_interrupt, safe_failure
 from research_core.retained_rebuild_native import (
-    FIELD_CHUNK, PREPARED_CHUNK, FoldCursor, FrameCodec, NativeBulk, sha256_step,
+    FIELD_CHUNK, PREPARED_CHUNK, FoldCursor, FrameCodec, NativeBulk, NativeConstruction, sha256_step,
 )
 
 
 class RetainedNativeFrameTests(unittest.TestCase):
+    def test_loaded_nested_sqlite_interrupt_keeps_native_cause(self) -> None:
+        connection = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(connection.close)
+        NativeConnection(connection)  # Missing/mismatched admitted library fails this gate.
+        native = NativeConstruction(connection)
+        connection.execute("CREATE TABLE fixture_committed_marker(n INTEGER)")
+        connection.execute("INSERT INTO fixture_committed_marker VALUES(1)")
+        connection.execute("BEGIN IMMEDIATE")
+        armed = False
+        fired = False
+
+        def trace(statement: str) -> None:
+            nonlocal armed
+            # Arm only inside the native reduction, not its outer SELECT.
+            if "CREATE TABLE main.rhx_rebuild_fields" in statement:
+                armed = True
+
+        def interrupt() -> int:
+            nonlocal fired
+            if armed and not fired:
+                # One delivery preserves the shim's native-wrapped error;
+                # another delivery could replace it with outer SQLITE_INTERRUPT.
+                fired = True
+                return 1
+            return 0
+
+        connection.set_trace_callback(trace)
+        connection.set_progress_handler(interrupt, 1)
+        try:
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                native.reduce({"action": "prepare"})
+        finally:
+            connection.set_progress_handler(None, 0)
+            connection.set_trace_callback(None)
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+
+        self.assertTrue(fired)
+        self.assertEqual(caught.exception.sqlite_errorcode, sqlite3.SQLITE_ERROR)
+        failure = safe_failure(caught.exception)
+        self.assertEqual(failure["category"], "native_sqlite_error")
+        self.assertEqual((failure["sqlite_code"], failure["sqlite_extended_code"]), (9, 9))
+        self.assertTrue(is_sqlite_interrupt(caught.exception))
+        self.assertFalse(connection.in_transaction)
+        self.assertEqual(connection.execute("SELECT n FROM fixture_committed_marker").fetchall(), [(1,)])
+        self.assertIsNone(connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='rhx_rebuild_fields'"
+        ).fetchone())
+
     def test_fixed_binary_frame_binds_identity_extent_and_continuation(self) -> None:
         codec = FrameCodec("a" * 64, "b" * 64, 4096)
         raw = codec.field_chunk(unit=7, source=9, field=2, segment=0,

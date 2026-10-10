@@ -15,6 +15,7 @@ import hashlib
 import math
 from pathlib import Path
 import re
+import sqlite3
 from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes, loads_strict_json_object
@@ -112,6 +113,30 @@ FAILURE_OPERATIONS = (
     "cas_custody",
 )
 _NATIVE_CAUSE = re.compile(r"\Anative operation=([a-z_]+) reason=([a-z_]+)(?:;|\Z)")
+
+
+def is_sqlite_interrupt(error: BaseException) -> bool:
+    """Recognize the immediate SQLite/native cause, not diagnostic history.
+
+    SQLite scalar extensions surface their inner error as outer SQLITE_ERROR.
+    Only the closed native boundary encoding can recover that inner interrupt.
+    Callers must separately establish their stop/deadline intent and successful
+    rollback/recovery before translating it into a cooperative outcome.
+    """
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, "sqlite_errorcode", None)
+    if code == sqlite3.SQLITE_INTERRUPT:
+        return True
+    if code != sqlite3.SQLITE_ERROR:
+        return False
+    message = str(error)
+    native = _NATIVE_CAUSE.match(message)
+    if (native is None or native.group(1) not in FAILURE_OPERATIONS
+            or native.group(2) not in FAILURE_REASONS):
+        return False
+    cause = _SQL_CAUSE.fullmatch(message[native.end():].removeprefix(" "))
+    return cause is not None and int(cause.group(2)) == 9 and int(cause.group(3)) == 9
 
 
 class RebuildContractError(ValueError):
