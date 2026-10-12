@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import sqlite3
@@ -9,9 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from research_core.json_support import canonical_json_bytes
 from research_core.retained_rebuild_contract import RebuildContractError
 from research_core.retained_rebuild_native import NativeConstruction
-from research_core.retained_rebuild_run_pump import RunPump, _checked_records
+from research_core.retained_rebuild_run_pump import PumpStep, RunPump, _checked_records
 from research_core.retained_rebuild_runs import RUN_DDL, RunFiles
 
 
@@ -416,6 +418,52 @@ class RunPumpFrozenFieldTests(_PumpFixture):
 
 
 class NativeRunPumpMergeTests(_PumpFixture):
+    def test_merge_dispatch_refreshes_deadline_and_preserves_feed_cursors(self):
+        self.emit([(b"a", b"first")])
+        self.emit([(b"b", b"second")])
+        self.close()
+        options = dict(source=self.pump.native_source(b"producer", b"records/"),
+            binding=b"b" * 32, pump_id=b"deadline-merge", duplicate_policy="Reject",
+            max_bytes=4096, max_rows=1, max_millis=450, should_stop=lambda: False,
+            max_output_bytes=self.files.max_segment_bytes)
+        cursor = self.unit(lambda: self.pump.merge_step(None, **options)).cursor
+        self.assertEqual(cursor["current"]["feed_cursors"], [None, None])
+        # Exercise dispatch admission after a time-consuming prelude. Feed's
+        # zero-work initial cursors remain its owned results even if no native
+        # step is admitted; this is scheduling coverage, not native throughput.
+        for deadline, dispatch_time, expected_millis in (
+                (11.0, 10.75, 125), (11.0, 11.0, None), (None, 10.75, 450)):
+            with self.subTest(deadline=deadline, dispatch_time=dispatch_time):
+                clock, feeds = [10.0], []
+
+                def feed(sequence, previous, **bounds):
+                    self.assertIsNone(previous)
+                    value = {"identity": hashlib.sha256(canonical_json_bytes(sequence)
+                        + bounds["scope"] + b"\0" + bounds["prefix"]).hexdigest(),
+                        "ordinal": 0, "done": False, "completed_records": 0, "completed_bytes": 0}
+                    feeds.append(value)
+                    clock[0] = dispatch_time
+                    return PumpStep(value, False, False)
+
+                report = {"state": cursor["current"]["progress"], "step": {"units": 0}}
+                with patch.object(self.pump, "feed", side_effect=feed), \
+                        patch.object(self.native, "construct", return_value=report) as native, \
+                        patch("research_core.retained_rebuild_run_pump.time.monotonic", side_effect=lambda: clock[0]):
+                    result = self.unit(lambda: self.pump.merge_step(cursor,
+                        deadline_monotonic=deadline, **options))
+                self.assertEqual(len(feeds), 2)
+                self.assertEqual(result.cursor["current"]["feed_cursors"], feeds)
+                self.assertEqual(self.saved(), result.cursor)
+                self.assertEqual(cursor["current"]["feed_cursors"], [None, None])
+                self.assertFalse(result.complete)
+                if expected_millis is None:
+                    native.assert_not_called()
+                else:
+                    native.assert_called_once()
+                    budget = native.call_args.args[0]["budget"]
+                    self.assertEqual(budget, {"max_units": 1, "max_millis": expected_millis,
+                        "max_output_bytes": self.files.max_segment_bytes})
+
     def merge(self, policy="Reject", *, rollback_first=False, max_output_bytes=None):
         source = self.pump.native_source(b"producer", b"records/")
         cursor = None

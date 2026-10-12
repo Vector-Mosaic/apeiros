@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 from pathlib import Path
 import sqlite3
+import sys
 import time
 from typing import Any, Mapping
 
@@ -64,7 +66,7 @@ def _require(condition: bool, message: str) -> None:
 
 
 class _BatchFull(Exception):
-    """A legal next transport record needs a fresh transaction byte budget."""
+    """The next action needs a fresh transaction time or byte budget."""
 
 
 def _digest(value: str | bytes) -> bytes:
@@ -115,8 +117,9 @@ class ConstructionStage:
     """One resumable target writer, consuming a held FrozenExtraction.
 
     The caller attaches that frozen database as read-only/immutable under the
-    fixed alias ``rebuild_source`` before construction. ``step`` performs one
-    bounded target transaction. ``completed_manifest`` returns only the native
+    fixed alias ``rebuild_source`` before construction. ``step`` performs a
+    bounded target transaction, with at most one reduced transaction after a
+    verified deadline rollback. ``completed_manifest`` returns only the native
     descriptor read from successful durable native publication; it does not set
     the job's built, sealed or qualified flags.
     """
@@ -179,6 +182,8 @@ class ConstructionStage:
         return state
 
     def step(self) -> bool:
+        from .retained_rebuild_job import RebuildUnitExceeded
+
         self.frozen.validate_open()
         self.layout.require_disk_headroom(self.job.request)
         state = self._validate_state(self.job.state["components"].get("assembly"))
@@ -188,8 +193,13 @@ class ConstructionStage:
             self._observe(state)
         except Exception:
             self.job.diagnostics_complete = False
+        saved = copy.deepcopy(self.job.state)
+        initial_assembly = copy.deepcopy(state)
+        operation_returned = False
+        reduced = False
 
         def unit(connection: sqlite3.Connection, budget: Mapping[str, int | float]) -> Mapping[str, Any]:
+            nonlocal operation_returned
             _require(connection is self.connection, "construction checkpoint connection changed")
             # One deadline belongs to the real BEGIN/output/checkpoint owner.
             # Reserve 10% (at most 100ms) for the final scalar checkpoint/COMMIT;
@@ -198,7 +208,7 @@ class ConstructionStage:
             # The caller owns the safety-count ceiling. Useful native work is
             # scheduled by this shared deadline and byte envelope, not a second
             # small per-record quantum in the orchestration layer.
-            row_limit = budget["max_units"]
+            row_limit = 1 if reduced else budget["max_units"]
             byte_limit = min(budget["max_bytes"], self.files.max_segment_bytes)
             first_rows = state["work_units"]
             first_bytes = state["read_bytes"] + state["written_bytes"]
@@ -214,7 +224,8 @@ class ConstructionStage:
                     break
                 bounds = {"max_bytes": remaining_bytes, "byte_limit": byte_limit,
                           "max_rows": remaining_rows,
-                          "max_millis": max(1, min(5000, remaining_ms // 2)),
+                          "max_millis": 1 if reduced else max(1, min(5000, remaining_ms // 2)),
+                          "deadline_monotonic": deadline,
                           "should_stop": lambda: self.job.stop.requested or time.monotonic() >= deadline}
                 before_rows = state["work_units"]
                 try:
@@ -232,26 +243,68 @@ class ConstructionStage:
             successor.update(phase=construction_checkpoint_phase(state["phase"]),
                 unit="closure_rows", completed_units=state["work_units"],
                 completed_bytes=state["written_bytes"])
+            operation_returned = True
             return successor
 
         # The job invokes this best-effort observer after committing and before
         # normal readback emission, so generic checkpoint work cannot hide the
         # selected native stage's actual progress behind the output cadence.
-        try:
-            self.job.run_unit(unit, observation=lambda: self._observe(self.job.state["components"]["assembly"]))
-        except BaseException:
-            # Process residency is never recovery authority. An uncertain
-            # COMMIT or rollback invalidates both cached immutable bytes and
-            # native assembly cursors; preserve the original failure even if
-            # best-effort invalidation also fails.
-            for invalidate in (lambda: self.files.invalidate_residency(),
-                               lambda: self.native.control({"action": "discard_assembly"})):
-                try:
-                    invalidate()
-                except BaseException:
-                    self.job.diagnostics_complete = False
-            raise
+        for reduced in (False, True):
+            # A rolled-back closure contains speculative cursors. Reconstruct it
+            # from the owner's recovered state, never from the failed call.
+            state = self._validate_state(self.job.state["components"].get("assembly"))
+            operation_returned = False
+            try:
+                self.job.run_unit(unit, observation=lambda: self._observe(self.job.state["components"]["assembly"]))
+            except BaseException as error:
+                # Process residency is never recovery authority. Preserve the
+                # primary error even if either invalidation also fails.
+                invalidated = True
+                for invalidate in (lambda: self.files.invalidate_residency(),
+                                   lambda: self.native.control({"action": "discard_assembly"})):
+                    try:
+                        invalidate()
+                    except BaseException:
+                        invalidated = False
+                        self.job.diagnostics_complete = False
+                if reduced:
+                    self._deadline_event("stopped" if self.job.stop.requested else "failed")
+                if (reduced or type(error) is not RebuildUnitExceeded or operation_returned
+                        or not invalidated or not self.job.checkpoint_verified
+                        or self.connection.in_transaction or self.job.state != saved):
+                    raise
+                self.job.stop.check()
+                deadline_error = error
+                self._deadline_event("reduced")
+                continue
+            if reduced:
+                self.job.stop.check()
+                if self._work_state(initial_assembly) == self._work_state(
+                        self.job.state["components"]["assembly"]):
+                    # A sequence-only checkpoint must not hide an indivisible
+                    # action that cannot fit even the floor. No retry loop.
+                    self._deadline_event("nonadvancing")
+                    raise deadline_error
+                self._deadline_event("committed")
+            break
         return self.job.state["components"]["assembly"]["phase"] == "complete"
+
+    @staticmethod
+    def _work_state(state: Mapping[str, Any]) -> dict[str, Any]:
+        value = copy.deepcopy(state)
+        if value["active"] is not None:
+            value["active"].pop("readback_input", None)
+        return value
+
+    def _deadline_event(self, outcome: str) -> None:
+        """Small attempt-log evidence; never an alternative recovery cursor."""
+        try:
+            print(json.dumps({"event": "construction_deadline", "outcome": outcome,
+                "attempt_id": self.job.attempt_id, "checkpoint": self.job.state["sequence"],
+                "max_actions": 1, "max_units": 1, "max_millis": 1}, sort_keys=True),
+                file=sys.stderr, flush=True)
+        except Exception:
+            self.job.diagnostics_complete = False
 
     def _context(self, state: Mapping[str, Any]) -> dict[str, Any]:
         """Read only the durable assembly's bounded scalars, never source IDs."""
@@ -578,7 +631,15 @@ class ConstructionStage:
 
     @staticmethod
     def _budget(bounds: Mapping[str, Any]) -> dict[str, int]:
-        return {"max_units": bounds["max_rows"], "max_millis": bounds["max_millis"],
+        # Prelude work (drain/normalization/SQL) consumes the same outer deadline.
+        # Refresh immediately at native dispatch, not only before _advance.
+        millis = bounds["max_millis"]
+        if "deadline_monotonic" in bounds:
+            remaining = int((bounds["deadline_monotonic"] - time.monotonic()) * 1000)
+            if remaining <= 0 or bounds["should_stop"]():
+                raise _BatchFull
+            millis = min(millis, max(1, remaining // 2))
+        return {"max_units": bounds["max_rows"], "max_millis": millis,
                 # One bounded native output queue can remain pending across
                 # COMMIT. Do not turn a reduced transport remainder into a new
                 # single-native-record limit; later drain uses that remainder.
@@ -616,6 +677,7 @@ class ConstructionStage:
                 duplicate_policy=duplicate_policy(bytes.fromhex(lane["stream"])),
                 max_bytes=bounds["max_bytes"], max_rows=bounds["max_rows"],
                 max_millis=bounds["max_millis"], should_stop=bounds["should_stop"],
+                deadline_monotonic=bounds.get("deadline_monotonic"),
                 max_output_bytes=bounds["byte_limit"])
             lane["merge"] = result.cursor
             self._account(state, result, bounds)

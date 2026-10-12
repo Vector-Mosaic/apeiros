@@ -7,6 +7,7 @@ No result here establishes corpus or lifecycle qualification.
 """
 from __future__ import annotations
 
+import copy
 import unittest
 from pathlib import Path
 import sqlite3
@@ -16,13 +17,13 @@ from unittest.mock import patch
 
 from research_core.retained_rebuild_construction import (
     COMPLETED_ROLES, ORDINARY_ROLES, ConstructionStage, _ORDINARY_INPUT, _scope,
-    duplicate_policy, feedback_stream,
+    duplicate_policy, feedback_stream, _BatchFull,
 )
 from research_core.retained_rebuild_contract import (
     RebuildContractError, CONSTRUCTION_PHASES, CONSTRUCTION_FIELDS, validate_construction,
 )
 from research_core.retained_rebuild_native import NativeConstruction
-from research_core.retained_rebuild_job import RetainedJob, StopControl
+from research_core.retained_rebuild_job import RetainedJob, RebuildUnitExceeded, StopControl, StopRequested
 from research_core import retained_rebuild_job as job_module
 from research_core.json_support import loads_strict_json_object
 from test_retained_rebuild_job import request_fixture
@@ -577,6 +578,305 @@ class RetainedConstructionBatchTests(unittest.TestCase):
         self.connection.execute("INSERT INTO ordered_output VALUES(?)", (ordinal,))
         state["work_units"] += rows
         state["written_bytes"] += size
+
+    def _expire_sql_unit(self, clock, bounds):
+        """Trigger the real owning SQLite handler, not a synthetic retry signal."""
+        clock[0] = bounds["deadline_monotonic"] + 1.0
+        self.connection.execute(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000) "
+            "SELECT sum(x) FROM n"
+        ).fetchone()
+        self.fail("the selected SQLite execution deadline did not interrupt")
+
+    def test_owned_deadline_retries_one_fresh_action_without_reducing_later_throughput(self):
+        clock, budgets = [0.0], []
+
+        def advance(state, bounds):
+            budgets.append(dict(bounds))
+            if len(budgets) == 1:
+                self._append(state, rows=17, size=31)
+                state["normalization_sequence"] = 7
+                self._expire_sql_unit(clock, bounds)
+            self.assertEqual((state["work_units"], state["written_bytes"],
+                              state["normalization_sequence"]), (0, 0, 0))
+            self.assertEqual(self.connection.execute("SELECT count(*) FROM ordered_output").fetchone()[0], 0)
+            self.assertEqual(self.invalidations, ["files", {"action": "discard_assembly"}])
+            self.assertEqual(bounds["max_rows"], 1)
+            self.assertEqual(self.stage._budget(bounds),
+                             {"max_units": 1, "max_millis": 1, "max_output_bytes": 1024})
+            self._append(state)
+
+        with patch.object(self.stage, "_advance", side_effect=advance), \
+                patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+            self.assertFalse(self.stage.step())
+        self.assertEqual(len(budgets), 2)
+        self.assertEqual(budgets[0]["max_rows"], 256)
+        self.assertEqual(self.job.state["sequence"], self.sequence + 1)
+        self.assertEqual(self.connection.execute("SELECT ordinal FROM ordered_output").fetchall(), [(1,)])
+        measured = self.job.measurement_snapshot()["transactions"]["target"]
+        self.assertEqual((measured["rolled_back"], measured["unknown"]), (1, 0))
+
+        def next_healthy(state, bounds):
+            self.assertEqual(bounds["max_rows"], 256)
+            self.assertGreater(self.stage._budget(bounds)["max_millis"], 1)
+            self._append(state)
+            state["phase"] = "json"
+
+        with patch.object(self.stage, "_advance", side_effect=next_healthy), \
+                patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+            self.stage.step()
+        self.assertEqual(self.connection.execute("SELECT ordinal FROM ordered_output ORDER BY ordinal").fetchall(),
+                         [(1,), (2,)])
+
+    def test_reduced_deadline_failure_has_no_third_attempt(self):
+        clock, budgets = [0.0], []
+
+        def advance(state, bounds):
+            budgets.append(dict(bounds))
+            self._append(state)
+            self._expire_sql_unit(clock, bounds)
+
+        with patch.object(self.stage, "_advance", side_effect=advance), \
+                patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(RebuildUnitExceeded) as caught:
+                self.stage.step()
+        self.assertIsInstance(caught.exception.__cause__, sqlite3.OperationalError)
+        self.assertEqual([item["max_rows"] for item in budgets], [256, 1])
+        self.assertEqual(self.job.state["sequence"], self.sequence)
+        self.assertEqual(self.connection.execute("SELECT count(*) FROM ordered_output").fetchone()[0], 0)
+        self.assertEqual(self.invalidations, ["files", {"action": "discard_assembly"}] * 2)
+        measured = self.job.measurement_snapshot()["transactions"]["target"]
+        self.assertEqual((measured["rolled_back"], measured["unknown"]), (2, 0))
+
+    def test_reduced_noop_and_diagnostic_only_change_do_not_enable_unbounded_retry(self):
+        for diagnostic_only in (False, True):
+            with self.subTest(diagnostic_only=diagnostic_only):
+                clock, calls = [0.0], []
+                before = self.job.state["sequence"]
+
+                def advance(state, bounds):
+                    calls.append(1)
+                    if len(calls) == 1:
+                        self._append(state)
+                        self._expire_sql_unit(clock, bounds)
+                    if diagnostic_only:
+                        # Only displayed transport selection changes; native
+                        # work, cursors and construction state have not advanced.
+                        state["active"] = {"readback_input": None}
+
+                if diagnostic_only:
+                    state = copy.deepcopy(self.job.state)
+                    state["components"]["assembly"]["active"] = {"readback_input": "prepared"}
+                    self.job.run_unit(lambda _connection, _budget: state)
+                    before = self.job.state["sequence"]
+                with patch.object(self.stage, "_advance", side_effect=advance), \
+                        patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+                    with self.assertRaises(RebuildUnitExceeded):
+                        self.stage.step()
+                self.assertEqual(len(calls), 2)
+                # The bounded no-op transaction can commit a sequence; it
+                # cannot be presented as useful recovery or retried endlessly.
+                self.assertEqual(self.job.state["sequence"], before + 1)
+                self.assertEqual(self.connection.execute("SELECT count(*) FROM ordered_output").fetchone()[0], 0)
+
+    def test_reduced_zero_row_phase_transition_is_useful_progress(self):
+        clock, calls = [0.0], []
+
+        def advance(state, bounds):
+            calls.append(1)
+            if len(calls) == 1:
+                self._expire_sql_unit(clock, bounds)
+            state["phase"] = "json"
+
+        with patch.object(self.stage, "_advance", side_effect=advance), \
+                patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+            self.assertFalse(self.stage.step())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.job.state["components"]["assembly"]["phase"], "json")
+        self.assertEqual(self.job.state["completed_units"], 0)
+
+    def test_each_failed_residency_invalidation_prevents_deadline_retry(self):
+        for failed in ("files", "native"):
+            with self.subTest(failed=failed):
+                clock, calls = [0.0], []
+                invalidations = []
+
+                def invalidate(name):
+                    invalidations.append(name)
+                    if name == failed:
+                        raise RuntimeError("fixture invalidation unavailable")
+
+                def advance(state, bounds):
+                    calls.append(1)
+                    self._append(state)
+                    self._expire_sql_unit(clock, bounds)
+
+                with patch.object(self.stage.files, "invalidate_residency", side_effect=lambda: invalidate("files")), \
+                        patch.object(self.stage.native, "control", side_effect=lambda _request: invalidate("native")), \
+                        patch.object(self.stage, "_advance", side_effect=advance), \
+                        patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+                    with self.assertRaises(RebuildUnitExceeded) as caught:
+                        self.stage.step()
+                self.assertIsInstance(caught.exception.__cause__, sqlite3.OperationalError)
+                self.assertEqual(calls, [1])
+                self.assertEqual(invalidations, ["files", "native"])
+                self.assertEqual(self.job.state["sequence"], self.sequence)
+                self.assertFalse(self.job.diagnostics_complete)
+
+    def test_full_recovered_state_mismatch_prevents_retry_despite_equal_counters(self):
+        clock, calls = [0.0], []
+        load = self.job._load
+
+        def changed_load():
+            state = load()
+            state["components"]["assembly"]["normalization_sequence"] += 1
+            return state
+
+        def advance(state, bounds):
+            calls.append(1)
+            self._append(state)
+            self._expire_sql_unit(clock, bounds)
+
+        with patch.object(self.job, "_load", side_effect=changed_load), \
+                patch.object(self.stage, "_advance", side_effect=advance), \
+                patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(RebuildUnitExceeded):
+                self.stage.step()
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.job.state["sequence"], self.sequence)
+        self.assertEqual(self.job.state["completed_units"], 0)
+        self.assertTrue(self.job.checkpoint_verified)
+
+    def test_failed_recovery_is_not_promoted_to_deadline_retry(self):
+        clock, calls = [0.0], []
+
+        def advance(state, bounds):
+            calls.append(1)
+            self._append(state)
+            self._expire_sql_unit(clock, bounds)
+
+        with patch.object(self.job, "_load", side_effect=sqlite3.DatabaseError("fixture reload unavailable")), \
+                patch.object(self.stage, "_advance", side_effect=advance), \
+                patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.stage.step()
+        self.assertEqual(calls, [1])
+        self.assertFalse(self.job.checkpoint_verified)
+
+    def test_error_after_operation_return_is_not_a_retryable_work_deadline(self):
+        original = RebuildUnitExceeded("fixture unknown transaction outcome")
+        calls = []
+
+        def owner(operation, **_options):
+            calls.append(1)
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                operation(self.connection, {"max_units": 1, "max_bytes": 1024,
+                    "unit_target_ms": 1000, "deadline_monotonic": 1.0})
+            finally:
+                self.connection.execute("ROLLBACK")
+            # Full recovered state and counters happen to match, but the
+            # component already returned. Its checkpoint/COMMIT owner failed.
+            raise original
+
+        with patch.object(self.job, "run_unit", side_effect=owner), \
+                patch.object(self.stage, "_advance", side_effect=lambda state, _bounds: self._append(state)), \
+                patch("research_core.retained_rebuild_job.time.monotonic", return_value=0.0):
+            with self.assertRaises(RebuildUnitExceeded) as caught:
+                self.stage.step()
+        self.assertIs(caught.exception, original)
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.job.state["sequence"], self.sequence)
+
+    def test_stop_during_reduced_noop_keeps_clean_stop_semantics(self):
+        clock, calls = [0.0], []
+
+        def advance(state, bounds):
+            calls.append(1)
+            if len(calls) == 1:
+                self._expire_sql_unit(clock, bounds)
+            self.stop.request()
+
+        with patch.object(self.stage, "_advance", side_effect=advance), \
+                patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(StopRequested):
+                self.stage.step()
+        self.assertEqual(calls, [1, 1])
+        self.assertEqual(self.job.state["sequence"], self.sequence + 1)
+        self.assertFalse(self.connection.in_transaction)
+
+    def test_owned_stop_interrupt_is_never_retried_as_deadline_recovery(self):
+        clock, calls = [0.0], []
+
+        def advance(state, bounds):
+            calls.append(1)
+            self._append(state)
+            self.stop.request()
+            self._expire_sql_unit(clock, bounds)
+
+        with patch.object(self.stage, "_advance", side_effect=advance), \
+                patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(StopRequested) as caught:
+                self.stage.step()
+        self.assertIsInstance(caught.exception.__cause__, sqlite3.OperationalError)
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.job.state["sequence"], self.sequence)
+        self.assertEqual(self.connection.execute("SELECT count(*) FROM ordered_output").fetchone()[0], 0)
+
+    def test_active_transaction_excludes_synthetic_deadline_recovery(self):
+        original = RebuildUnitExceeded("fixture owner did not resolve transaction")
+        calls = []
+
+        def unresolved_owner(_operation, **_options):
+            calls.append(1)
+            self.connection.execute("BEGIN IMMEDIATE")
+            raise original
+
+        try:
+            with patch.object(self.job, "run_unit", side_effect=unresolved_owner):
+                with self.assertRaises(RebuildUnitExceeded) as caught:
+                    self.stage.step()
+            self.assertIs(caught.exception, original)
+            self.assertEqual(calls, [1])
+            self.assertTrue(self.connection.in_transaction)
+        finally:
+            if self.connection.in_transaction:
+                self.connection.execute("ROLLBACK")
+
+    def test_native_budget_is_refreshed_after_drive_prelude_and_expiry_yields(self):
+        clock, dispatched = [0.0], []
+        bounds = {"max_bytes": 1024, "byte_limit": 1024, "max_rows": 256,
+                  "max_millis": 450, "deadline_monotonic": 0.9,
+                  "should_stop": lambda: clock[0] >= 0.9}
+        state = {"active": {"scope": b"fixture".hex(), "complete": False,
+            "needed": None, "kind": "construct", "leaf_complete": True}, "work_units": 0}
+        self.stage.binding = bytes(32)
+
+        def native(request):
+            dispatched.append(request["budget"])
+            return {"input_needed": None, "state": {}, "step": {"completed": False, "units": 1}}
+
+        def prelude(_state, _scope, _bounds):
+            clock[0] = 0.8
+            return False
+
+        with patch.object(self.stage, "_drain_packed", side_effect=prelude), \
+                patch.object(self.stage, "_normalize", return_value=False), \
+                patch.object(self.stage.native, "construct", side_effect=native, create=True), \
+                patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+            self.stage._drive(state, bounds)
+        self.assertEqual(len(dispatched), 1)
+        self.assertGreater(dispatched[0]["max_millis"], 0)
+        self.assertLessEqual(dispatched[0]["max_millis"], 100)
+        self.assertEqual(dispatched[0]["max_output_bytes"], 1024)
+
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                clock[0] = 0.9 if not stopped else 0.0
+                candidate = {**bounds, "should_stop": lambda: stopped or clock[0] >= 0.9}
+                with patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+                    with self.assertRaises(_BatchFull):
+                        self.stage._budget(candidate)
 
     def test_batch_shares_deadline_and_aggregate_rows_then_commits_once(self):
         clock, budgets = [0.0], []

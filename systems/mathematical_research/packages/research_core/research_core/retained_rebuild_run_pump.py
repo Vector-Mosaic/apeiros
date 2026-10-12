@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import sqlite3
+import time
 from typing import Any, Callable, Mapping
 
 from .json_support import canonical_json_bytes
@@ -592,7 +593,8 @@ class RunPump:
     def merge_step(self, cursor: Mapping[str, Any] | None, *, source: Mapping[str, Any],
                    binding: bytes, pump_id: bytes, duplicate_policy: str, max_bytes: int,
                    max_rows: int, max_millis: int, should_stop: Callable[[], bool],
-                   max_output_bytes: int | None = None) -> PumpStep:
+                   max_output_bytes: int | None = None,
+                   deadline_monotonic: float | None = None) -> PumpStep:
         """One bounded action of a native grouped fan-in reduction.
 
         ``cursor['result']`` is an ordered chain only after complete=True. The
@@ -695,6 +697,16 @@ class RunPump:
             if fed.progressed or fed.required_bytes or should_stop():
                 return PumpStep(state, fed.progressed, False, fed.required_bytes, fed.records, fed.bytes,
                                 read_bytes=fed.read_bytes, written_bytes=fed.written_bytes)
+        # Source/drain/feed work spends the caller's same transaction deadline.
+        # Preserve its returned cursors when admission stops; an exception here
+        # would prevent the caller from saving those valid prefixes.
+        if should_stop():
+            return PumpStep(state, False, False)
+        if deadline_monotonic is not None:
+            remaining = int((deadline_monotonic - time.monotonic()) * 1000)
+            if remaining <= 0:
+                return PumpStep(state, False, False)
+            max_millis = min(max_millis, max(1, remaining // 2))
         report = self.native.construct({"action": "step", "scope": list(scope), "binding": list(binding),
             "budget": {"max_units": max_rows, "max_millis": max_millis,
                        "max_output_bytes": output_limit}})
