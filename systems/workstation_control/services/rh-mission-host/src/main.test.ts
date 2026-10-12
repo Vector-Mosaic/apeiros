@@ -29,6 +29,7 @@ import {
   MissionBridgeError,
 } from './mission-bridge.js'
 import { measureMissionLaunchCompatibility } from './launch-compatibility.js'
+import { ScientificContentValidationError } from './mission-host.js'
 import { PINNED_MODEL_CATALOG_RELATIVE_PATH, type MissionHostConfig } from './config.js'
 import { fileURLToPath } from 'node:url'
 
@@ -193,6 +194,81 @@ test('fatal containment aggregate logs retain original typed failure and safe ow
     assert.deepEqual(nested[0]?.owner_error_codes, ['workspace_error'])
     assert.doesNotMatch(JSON.stringify(serialized), /PRIVATE_/)
   }
+})
+
+test('ordinary containment cause chains retain safe validator and owner facts without authored content', () => {
+  const validation = new ScientificContentValidationError('treatment.account')
+  const wrapped = new GoalEpochMissionConsistencyError('PRIVATE_CONTAINMENT_MESSAGE', {
+    cause: new Error('PRIVATE_READBACK_MESSAGE', { cause: validation }),
+  })
+  assert.deepEqual(serializeErrorForLog(wrapped), {
+    type: 'Error',
+    error_class: 'GoalEpochMissionConsistencyError',
+    cause: {
+      type: 'Error',
+      cause: { type: 'ScientificContentValidationError', validation_field: 'treatment.account' },
+    },
+  })
+  assert.equal(errorClassForLog(validation), 'ScientificContentValidationError')
+  const bridge = new MissionBridgeError('PRIVATE_BRIDGE_MESSAGE', 1, [
+    { code: 'workspace_error', message: 'PRIVATE_OWNER_BODY' },
+  ])
+  const serialized = serializeErrorForLog(new Error('PRIVATE_WRAPPER_MESSAGE', { cause: bridge }))
+  assert.deepEqual((serialized.cause as Record<string, unknown>).owner_error_codes, ['workspace_error'])
+  assert.doesNotMatch(JSON.stringify([serializeErrorForLog(wrapped), serialized]), /PRIVATE_/)
+})
+
+test('error cause diagnostics reject raw fields, non-errors and accessors', () => {
+  const validation = new ScientificContentValidationError('treatment.account')
+  Object.defineProperty(validation, 'field', { value: 'PRIVATE_AUTHORED_VALUE' })
+  assert.deepEqual(serializeErrorForLog(validation), {
+    type: 'ScientificContentValidationError', validation_field: null,
+  })
+  assert.deepEqual(serializeErrorForLog(new Error('PRIVATE_MESSAGE', { cause: 'PRIVATE_CAUSE' })), {
+    type: 'Error', cause: { type: 'UnknownError' },
+  })
+  const accessor = new Error('PRIVATE_MESSAGE')
+  Object.defineProperty(accessor, 'cause', { get() { throw new Error('PRIVATE_GETTER') } })
+  assert.deepEqual(serializeErrorForLog(accessor), { type: 'Error', cause_unavailable: 'accessor' })
+})
+
+test('cause diagnostics are cycle-safe without treating repeated sibling errors as cycles', () => {
+  const cyclic = new Error('PRIVATE_CYCLE')
+  cyclic.cause = cyclic
+  assert.deepEqual(serializeErrorForLog(cyclic), {
+    type: 'Error', cause: { type: 'Error', truncated: 'cycle' },
+  })
+  const aggregate = new AggregateError([], 'PRIVATE_AGGREGATE')
+  aggregate.errors.push(aggregate)
+  assert.deepEqual(serializeErrorForLog(aggregate), {
+    type: 'AggregateError', cause_count: 1, causes: [{ type: 'Error', truncated: 'cycle' }],
+  })
+  const shared = new Error('PRIVATE_SHARED')
+  assert.deepEqual(serializeErrorForLog(new AggregateError([shared, shared])), {
+    type: 'AggregateError', cause_count: 2, causes: [{ type: 'Error' }, { type: 'Error' }],
+  })
+})
+
+test('cause diagnostics bound deep and wide trees and mark omitted branches', () => {
+  let deep = new Error('PRIVATE_LEAF')
+  for (let index = 0; index < 100; index += 1) deep = new Error('PRIVATE_WRAPPER', { cause: deep })
+  const serializedDeep = serializeErrorForLog(deep)
+  let cursor = serializedDeep
+  let depth = 0
+  while (cursor.cause !== undefined) {
+    cursor = cursor.cause as Record<string, unknown>
+    depth += 1
+  }
+  assert.equal(depth, 8)
+  assert.deepEqual(cursor, { type: 'Error', truncated: 'depth_limit' })
+  const wide = new AggregateError(Array.from({ length: 100 }, () => new Error('PRIVATE_MEMBER')))
+  wide.cause = new Error('PRIVATE_AGGREGATE_CAUSE')
+  const serializedWide = serializeErrorForLog(wide)
+  assert.equal(serializedWide.cause_count, 100)
+  assert.equal((serializedWide.causes as unknown[]).length, 31)
+  assert.equal(serializedWide.causes_omitted, 69)
+  assert.equal(serializedWide.cause_omitted, true)
+  assert.doesNotMatch(JSON.stringify([serializedDeep, serializedWide]), /PRIVATE_/)
 })
 
 test('committed checkpoint handoff failures retain safe operational facts without private content', () => {

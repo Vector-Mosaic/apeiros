@@ -63,6 +63,7 @@ import {
   requireMissionHostSnapshot,
   JsonMissionHostStateStore,
   MissionHost,
+  ScientificContentValidationError,
   prospectiveGoalWorkspacePath,
   type CheckpointStopIntentConsumer,
   type CodexEpochBoundary,
@@ -6417,6 +6418,93 @@ test('scientific treatments retain complete inline bodies and reject obsolete or
       entry.content_ref = { orientation_path: path }
       assert.throws(() => requireMissionHostSnapshot(malformed, harness.config), Error, path)
     }
+  } finally { await cleanup(harness) }
+})
+
+test('scientific authored text preserves whitespace across root deeper and source-change projections', async () => {
+  const harness = await createHarness([])
+  try {
+    const raw = scientificSnapshotForTest(await harness.bridge.hostSnapshot())
+    const science = (raw.executive_orientation as JsonObject).scientific_context as JsonObject
+    const exposed = science.treatments as JsonObject[]
+    const change = (science.source_changes as JsonObject[])[0]!
+    const qualification = change.qualification as JsonObject
+    const authored = (value: unknown): string => `\n \t${String(value)}\r\n `
+    for (const field of ['purpose', 'question']) science[field] = authored(science[field])
+    for (const value of [
+      ...exposed.map((item) => item.content),
+      ...Object.values(qualification.treatments as JsonObject),
+    ]) {
+      const treatment = value as JsonObject
+      for (const field of ['question', 'account']) treatment[field] = authored(treatment[field])
+      treatment.qualifications = (treatment.qualifications as unknown[]).map(authored)
+    }
+    const source = ((exposed[0]!.content as JsonObject).sources as JsonObject[])[0]!
+    source.why = authored(source.why)
+    source.dependency = {
+      observed_current_reference: structuredClone(change.current_reference),
+      change_that_matters: authored('The normalized domain changed.'),
+      dependent_judgment: authored('The surviving conclusion keeps its qualified domain.'),
+    }
+    for (const value of [science, exposed[1]!.context_qualifications, qualification.context_qualifications]) {
+      const metadata = value as JsonObject
+      for (const field of ['known_omissions', 'restricted_uses', 'restrictions']) {
+        metadata[field] = (metadata[field] as unknown[]).map(authored)
+      }
+    }
+    const before = JSON.stringify(science)
+    assert.equal(JSON.stringify(requireMissionHostSnapshot(raw, harness.config)
+      .executive_orientation.scientific_context), before)
+    assert.equal(JSON.stringify(science), before)
+
+    for (const mutate of [
+      (copy: JsonObject) => { (copy.binding as JsonObject).context_id = ' mission-science' },
+      (copy: JsonObject) => { (copy.treatments as JsonObject[])[0]!.treatment_id = 'endpoint-to-consumer\n' },
+      (copy: JsonObject) => { (copy.root_reference as JsonObject).identity = ' mission-science' },
+    ]) {
+      const malformed = structuredClone(raw)
+      mutate((malformed.executive_orientation as JsonObject).scientific_context as JsonObject)
+      assert.throws(() => requireMissionHostSnapshot(malformed, harness.config))
+    }
+  } finally { await cleanup(harness) }
+})
+
+test('scientific authored text uses Python owner nonblank semantics without trimming content', async () => {
+  const harness = await createHarness([])
+  try {
+    const raw = scientificSnapshotForTest(await harness.bridge.hostSnapshot())
+    const science = (raw.executive_orientation as JsonObject).scientific_context as JsonObject
+    const treatment = (science.treatments as JsonObject[])[0]!.content as JsonObject
+    // Python str.strip() whitespace includes C0 separators and NEL, but not BOM.
+    const ownerWhitespace = '\u0009\u000A\u000B\u000C\u000D\u001C\u001D\u001E\u001F\u0020\u0085\u00A0\u1680' +
+      '\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000'
+    for (const value of ['', ownerWhitespace, ...ownerWhitespace, null, 42]) {
+      treatment.account = value
+      assert.throws(() => requireMissionHostSnapshot(raw, harness.config), (error: unknown) => {
+        assert.ok(error instanceof ScientificContentValidationError)
+        assert.equal(error.field, 'treatment.account')
+        assert.equal(error.message, 'Scientific content must be a nonblank string')
+        return true
+      })
+    }
+    for (const value of [`${ownerWhitespace}Authored account.${ownerWhitespace}`, '\uFEFF', '\u200B']) {
+      treatment.account = value
+      const validated = requireMissionHostSnapshot(raw, harness.config).executive_orientation.scientific_context as JsonObject
+      assert.equal(((validated.treatments as JsonObject[])[0]!.content as JsonObject).account, value)
+    }
+    treatment.qualifications = ['\u0085\u001C']
+    assert.throws(() => requireMissionHostSnapshot(raw, harness.config), (error: unknown) => {
+      assert.ok(error instanceof ScientificContentValidationError)
+      assert.equal(error.field, 'treatment.qualifications')
+      return true
+    })
+    treatment.qualifications = []
+    science.known_omissions = ['\u001F\u0085']
+    assert.throws(() => requireMissionHostSnapshot(raw, harness.config), (error: unknown) => {
+      assert.ok(error instanceof ScientificContentValidationError)
+      assert.equal(error.field, 'context.known_omissions')
+      return true
+    })
   } finally { await cleanup(harness) }
 })
 
@@ -13074,6 +13162,51 @@ for (const priorFailure of ['mission_consistency_failure', 'usageLimited', 'oper
     }
   })
 }
+
+test('stopped reconciliation preserves checkpointed scientific authored whitespace without launching a successor', async () => {
+  const harness = await createHarness([{ kind: 'recovery', stoppedStatus: 'paused', goalAbsent: true }])
+  try {
+    const expected = await seedStoppedBoundEpoch(harness)
+    const checkpoint = harness.bridge.seedCheckpoint(expected.rootThreadId, 'continue', expected.executiveEpochId)
+    harness.store.state.activeGoal!.phase = 'checkpointed'
+    harness.store.state.activeGoal!.failureReason = null
+    const observationId = 'retained.checkpointed-capture'
+    const childThreadId = `${expected.rootThreadId}.child.retained`
+    harness.store.state.captureRecoveryRequired = [{
+      status: 'capture_recovery_required', observationId, ownerCode: 'invalid_invocation',
+      executiveEpochId: expected.executiveEpochId,
+      nativeLineage: { materialKind: 'output', rootThreadId: expected.rootThreadId,
+        parentThreadId: expected.rootThreadId, childThreadId },
+      plaintextReference: { kind: 'codex_native_material', observationId, rootThreadId: expected.rootThreadId,
+        parentThreadId: expected.rootThreadId, childThreadId },
+      recovery: { operation: 'interpret_material', inputRoute: 'capture_scopes[].adopted_root_material', channel: 'native_output' },
+    }]
+    const retainedNotices = structuredClone(harness.store.state.captureRecoveryRequired)
+    harness.bridge.snapshotTransform = (snapshot) => {
+      const raw = scientificSnapshotForTest(snapshot)
+      const science = (raw.executive_orientation as JsonObject).scientific_context as JsonObject
+      ;((science.treatments as JsonObject[])[0]!.content as JsonObject).account = '\n Retained scientific account.\r\n'
+      return raw
+    }
+    const before = await harness.bridge.hostSnapshot()
+    const ownerBefore = await harness.bridge.reconstruct()
+    const result = await createHost(harness).reconcileStoppedEpoch(expected)
+    assert.deepEqual(result, { ...expected, state: 'checkpointed', checkpointId: checkpoint.ownerId, failureReason: null })
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.store.state.captureRecoveryRequired, retainedNotices)
+    assert.deepEqual(await harness.bridge.reconstruct(), ownerBefore)
+    assert.deepEqual(await harness.bridge.hostSnapshot(), before)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.deepEqual(harness.bridge.semantics, [])
+    assert.equal(harness.bridge.authorizations.length, 1)
+    assert.deepEqual(harness.boundaryFactory.requests, [])
+    assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [{
+      threadId: expected.rootThreadId, reason: 'owner_checkpoint',
+    }])
+  } finally { await cleanup(harness) }
+})
 
 for (const wrongIdentity of ['executiveEpochId', 'rootThreadId', 'persistedRoot'] as const) {
   test(`stopped reconciliation rejects mismatched ${wrongIdentity} before effects`, async () => {

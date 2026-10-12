@@ -437,6 +437,37 @@ function requiredText(value: unknown, label: string): string {
   return value
 }
 
+export type ScientificContentField =
+  | 'treatment.question'
+  | 'treatment.account'
+  | 'treatment.qualifications'
+  | 'source.why'
+  | 'dependency.change_that_matters'
+  | 'dependency.dependent_judgment'
+  | 'context.purpose'
+  | 'context.question'
+  | 'context.known_omissions'
+  | 'context.restricted_uses'
+  | 'context.restrictions'
+
+export class ScientificContentValidationError extends Error {
+  constructor(readonly field: ScientificContentField) {
+    super('Scientific content must be a nonblank string')
+    this.name = 'ScientificContentValidationError'
+  }
+}
+
+function requireScientificContent(value: unknown, field: ScientificContentField): string {
+  // Context's Python owner accepts nonblank authored text without normalizing it.
+  // Match str.strip() whitespace, not JS trim(): U+0085 and U+001C-001F are
+  // whitespace to the owner, while U+FEFF is content. Identity checks stay strict.
+  if (typeof value !== 'string' ||
+    !/[^\u0009-\u000D\u001C-\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/u.test(value)) {
+    throw new ScientificContentValidationError(field)
+  }
+  return value
+}
+
 function formalAttemptRequest(value: unknown): FormalAttemptRequest {
   if (
     !isRecord(value) ||
@@ -2166,16 +2197,18 @@ function requireScientificSelection(value: unknown, reference: JsonObject): Json
 
 function requireScientificTreatment(value: unknown): JsonObject {
   const treatment = closedRecord(value, ['question', 'account', 'qualifications', 'sources'], 'Scientific treatment')
-  requiredText(treatment.question, 'Scientific treatment question')
-  requiredText(treatment.account, 'Scientific treatment account')
-  if (!Array.isArray(treatment.qualifications) || treatment.qualifications.some((item) => typeof item !== 'string' || item.trim().length === 0) ||
-    !Array.isArray(treatment.sources)) throw new Error('Scientific treatment collections are invalid')
+  requireScientificContent(treatment.question, 'treatment.question')
+  requireScientificContent(treatment.account, 'treatment.account')
+  if (!Array.isArray(treatment.qualifications) || !Array.isArray(treatment.sources)) {
+    throw new Error('Scientific treatment collections are invalid')
+  }
+  for (const item of treatment.qualifications) requireScientificContent(item, 'treatment.qualifications')
   const sources = new Set<string>()
   for (const value of treatment.sources) {
     const source = closedRecord(value, ['reference', 'selection', 'roles', 'why', 'dependency'], 'Scientific source')
     const reference = requireOwnerReference(source.reference, 'Scientific source reference')
     requireScientificSelection(source.selection, reference)
-    requiredText(source.why, 'Scientific source use')
+    requireScientificContent(source.why, 'source.why')
     if (!Array.isArray(source.roles) || source.roles.length === 0 || new Set(source.roles).size !== source.roles.length ||
       source.roles.some((role) => !['history', 'recognition', 'reliance'].includes(String(role))) ||
       stableIdentityJson(source.roles) !== stableIdentityJson([...source.roles].sort())) throw new Error('Scientific source roles are invalid')
@@ -2188,8 +2221,8 @@ function requireScientificTreatment(value: unknown): JsonObject {
       if (!source.roles.includes('reliance') || observed.kind !== reference.kind || observed.identity !== reference.identity) {
         throw new Error('Scientific concurrency guard must preserve a relied-on source identity')
       }
-      requiredText(dependency.change_that_matters, 'Scientific dependency change')
-      requiredText(dependency.dependent_judgment, 'Scientific dependent judgment')
+      requireScientificContent(dependency.change_that_matters, 'dependency.change_that_matters')
+      requireScientificContent(dependency.dependent_judgment, 'dependency.dependent_judgment')
     }
   }
   return treatment
@@ -2197,10 +2230,11 @@ function requireScientificTreatment(value: unknown): JsonObject {
 
 function requireContextQualificationMetadata(value: unknown): JsonObject {
   const metadata = closedRecord(value, ['known_omissions', 'restricted_uses', 'restrictions', 'independence_treatment'], 'Context qualification metadata')
-  for (const field of ['known_omissions', 'restricted_uses', 'restrictions']) {
-    if (!Array.isArray(metadata[field]) || metadata[field].some((item: unknown) => typeof item !== 'string' || item.trim().length === 0)) {
+  for (const field of ['known_omissions', 'restricted_uses', 'restrictions'] as const) {
+    if (!Array.isArray(metadata[field])) {
       throw new Error('Context qualification metadata collection is invalid')
     }
+    for (const item of metadata[field]) requireScientificContent(item, `context.${field}`)
   }
   if (!isRecord(metadata.independence_treatment) || Object.keys(metadata.independence_treatment).length === 0) {
     throw new Error('Context independence treatment is invalid')
@@ -2258,8 +2292,8 @@ function requireScientificContext(orientation: JsonObject, mission: JsonObject):
       science.unavailable.length === 0) throw new Error('Unavailable scientific root has inconsistent content')
   } else {
     if (root === null) throw new Error('Readable scientific Context has no exact root')
-    requiredText(science.purpose, 'Scientific Context purpose')
-    requiredText(science.question, 'Scientific Context question')
+    requireScientificContent(science.purpose, 'context.purpose')
+    requireScientificContent(science.question, 'context.question')
     requireContextQualificationMetadata(Object.fromEntries(
       ['known_omissions', 'restricted_uses', 'restrictions', 'independence_treatment'].map((field) => [field, science[field]]),
     ))
