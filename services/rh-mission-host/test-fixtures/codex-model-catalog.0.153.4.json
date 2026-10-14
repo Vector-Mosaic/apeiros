@@ -23,6 +23,7 @@
         "instructions_variables": {}
       },
       "tool_mode": "code_mode_only",
+      "use_responses_lite": true,
       "experimental_supported_tools": [],
       "truncation_policy": { "mode": "tokens", "limit": 9223372036854775807 }
     }

@@ -324,7 +324,7 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
       if (requests === 0) {
         providerPhase = 'provider_model'
         assert.equal(body.model, config.expectedModel)
-        // The pinned Astra catalog selects Responses Lite: the actual tool
+        // The synthetic catalog explicitly selects Responses Lite: the actual tool
         // catalog travels as additional_tools input, not top-level tools.
         providerPhase = 'provider_catalog'
         const tools = body.input?.filter((item: any) => item.type === 'additional_tools')
