@@ -114,3 +114,10 @@ private research fixtures, and historical remote-qualification job catalogs.
 Reusable SQL migrations, integrity checks, replay, checkpoint capture and
 recovery primitives remain in the core. The omission does not claim that a
 private production database can be imported into this public checkout.
+
+Recovery tests that bind repository identity use the checkout's Git commit.
+When testing an extracted source archive, set
+`MATHEMATICAL_RESEARCH_TEST_SOURCE_BUNDLE` to the absolute path of that exact
+uncompressed `git archive` tar file. The tests reuse the public installer's
+archive and source-byte verification; private deployment request files are not
+required.

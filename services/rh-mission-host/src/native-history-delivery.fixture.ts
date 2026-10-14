@@ -176,6 +176,34 @@ type NativeHistoryInput = {
   allocateWorkspace: (prospectivePath?: string) => Promise<string>; nativePath: string;
 }
 
+function sanitizedStartupText(value: string, input: NativeHistoryInput): JsonObject {
+  const scrubbed = scrubObservationText(value)
+  let text = scrubbed.text
+  let redactions = scrubbed.redactionCount
+  const paths = [
+    [input.nativePath, '[fixture-native]'],
+    [path.dirname(input.nativePath), '[fixture-native-dir]'],
+    [input.sourceRepoRoot, '[fixture-source]'],
+    [input.config.repoRoot, '[fixture-repo]'],
+    [input.config.codexHome, '[fixture-codex-home]'],
+    [input.config.missionWorkspaceRoot, '[fixture-mission]'],
+    [input.config.goalsRoot, '[fixture-goals]'],
+    [input.config.runtimeDir, '[fixture-runtime]'],
+    [path.dirname(input.config.codexHome), '[fixture-root]'],
+  ].sort((left, right) => right[0]!.length - left[0]!.length)
+  for (const [pathValue, label] of paths) {
+    const parts = text.split(pathValue!)
+    redactions += parts.length - 1
+    text = parts.join(label!)
+  }
+  text = text.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, ' ')
+  const characters = Array.from(text, character =>
+    character.length === 1 && /[\uD800-\uDFFF]/.test(character) ? '\uFFFD' : character)
+  return { message: characters.slice(0, 1024).join(''), original_characters: characters.length,
+    truncated: characters.length > 1024, redactions }
+}
+
 function nativeStartErrorDiagnostic(error: unknown, input: NativeHistoryInput): JsonObject | null {
   const pending: unknown[] = [error]
   for (let seen = 0; pending.length && seen < 8; seen++) {
@@ -183,36 +211,8 @@ function nativeStartErrorDiagnostic(error: unknown, input: NativeHistoryInput): 
     if (!(item instanceof Error)) continue
     const rpc = item as Error & { jsonRpcMethod?: unknown; jsonRpcCode?: unknown }
     if (item.name === 'JsonRpcResponseError' && rpc.jsonRpcMethod === 'thread/start' && rpc.jsonRpcCode === -32603) {
-      // Only this original startup error scalar is admitted: never requests,
-      // provider bodies, stderr or session records. Reuse observation scrubbing
-      // before publishing, and replace only known disposable fixture paths.
-      const scrubbed = scrubObservationText(item.message)
-      let text = scrubbed.text
-      let redactions = scrubbed.redactionCount
-      const paths = [
-        [input.nativePath, '[fixture-native]'],
-        [path.dirname(input.nativePath), '[fixture-native-dir]'],
-        [input.sourceRepoRoot, '[fixture-source]'],
-        [input.config.repoRoot, '[fixture-repo]'],
-        [input.config.codexHome, '[fixture-codex-home]'],
-        [input.config.missionWorkspaceRoot, '[fixture-mission]'],
-        [input.config.goalsRoot, '[fixture-goals]'],
-        [input.config.runtimeDir, '[fixture-runtime]'],
-        [path.dirname(input.config.codexHome), '[fixture-root]'],
-      ].sort((left, right) => right[0]!.length - left[0]!.length)
-      for (const [value, label] of paths) {
-        const parts = text.split(value!)
-        redactions += parts.length - 1
-        text = parts.join(label!)
-      }
-      text = text.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
-        .replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, ' ')
-      const characters = Array.from(text, character =>
-        character.length === 1 && /[\uD800-\uDFFF]/.test(character) ? '\uFFFD' : character)
-      // original_characters is the SANITIZED pre-truncation scalar count.
-      // redactions counts credential spans plus fixed fixture-path substitutions.
-      return { method: 'thread/start', code: -32603, message: characters.slice(0, 1024).join(''),
-        original_characters: characters.length, truncated: characters.length > 1024, redactions }
+      // Only the original startup error scalar; never requests or session records.
+      return { method: 'thread/start', code: -32603, ...sanitizedStartupText(item.message, input) }
     }
     if (item instanceof AggregateError) pending.unshift(...item.errors.slice(0, 4))
     else if (item.cause !== undefined) pending.unshift(item.cause)
@@ -515,6 +515,10 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
     process.env.CODEX_HOME = config.codexHome
     const bridge = new PythonMissionBridge(config)
     let rejectedRequestPhase: FailurePhase | null = null
+    let nativeInitialized = false
+    let startupStderr = ''
+    let startupStderrTruncated = false
+    let initializeFailure = ''
     const factory: CodexEpochBoundaryFactory = { create(workspace, callbacks) {
       return new CodexAppServerBoundary(nativePath, workspace, {
         restartOnUnexpectedExit: false,
@@ -555,6 +559,20 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
         preflightDynamicToolCall: callbacks.preflightDynamicToolCall,
         onGoalEpochDiagnostic: callbacks.onGoalEpochDiagnostic,
         onExecutionObservation(event) {
+          if (!nativeInitialized && event.source_method === 'core/native_process/stderr') {
+            // This fixture has no credentials and no provider turn before initialize.
+            // Retain only the first bounded startup diagnostic, emitted only on failure.
+            for (const content of event.contents) {
+              const remaining = Math.max(0, 4096 - startupStderr.length)
+              startupStderr += content.text.slice(0, remaining)
+              startupStderrTruncated ||= content.text.length > remaining
+            }
+          }
+          if (event.source_method === 'initialize') {
+            if (event.phase === 'processed') nativeInitialized = true
+            if (event.phase === 'rejected') initializeFailure = event.contents
+              .map(content => content.text).join('\n').slice(0, 4096)
+          }
           if (event.phase === 'received' && event.source_method === 'turn/completed'
             && event.identity.turn_id === probeTurnId) {
             probeTurnCompleted = true
@@ -597,6 +615,13 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
       if (failure) throw failure
       const diagnostic = nativeStartErrorDiagnostic(error, { ...input, nativePath })
       if (diagnostic) process.stdout.write(`${START_ERROR_RECEIPT}${JSON.stringify(diagnostic)}\n`)
+      if (!nativeInitialized && (startupStderr || initializeFailure)) {
+        process.stdout.write(`${START_ERROR_RECEIPT}${JSON.stringify({ method: 'initialize',
+          stderr: sanitizedStartupText(startupStderr, { ...input, nativePath }),
+          stderr_capture_truncated: startupStderrTruncated,
+          failure: sanitizedStartupText(initializeFailure, { ...input, nativePath }),
+        })}\n`)
+      }
       throw closedFailure(rejectedRequestPhase ?? progress.phase, error)
     }
     if (failure) throw failure

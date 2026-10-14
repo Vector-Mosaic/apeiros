@@ -627,8 +627,8 @@ function writeDeterministicFormalMissionBridge(scriptPath: string): void {
     '    def succeed(request):',
     "        output = Path(request.execution_spec.output_directory) / 'formal-result.txt'",
     "        output.write_bytes(b'Deterministic formal fixture result.\\n')",
-    "        scratch = Path(request.execution_spec.scratch_directory) / 'app-server-events.jsonl'",
-    "        scratch.write_bytes(b'{\"event\":\"provider trace\",\"credential\":\"' + b's' + b'k-' + b'x' * 24 + b'\"}\\n')",
+    "        scratch = Path(request.execution_spec.scratch_directory) / 'opaque-output.zip'",
+    "        scratch.write_bytes(b'PK\\x03\\x04deterministic opaque fixture bytes')",
     '        backend.observations[request.attempt_id] = ProviderObservation(',
     "            provider_id='codex_exec', provider_ref=f'fake:{request.attempt_id}',",
     "            state=ProviderState.SUCCEEDED, detail_code='fake_succeeded', exit_code=0,",
@@ -639,9 +639,9 @@ function writeDeterministicFormalMissionBridge(scriptPath: string): void {
     "                    custody_root='output', relative_path='formal-result.txt',",
     '                ),',
     '                OutputArtifact(',
-    "                    name='app-server-events.jsonl', path=str(scratch), sha256=sha256_file(scratch),",
-    "                    size_bytes=scratch.stat().st_size, media_type='application/x-ndjson', encoding='utf-8',",
-    "                    custody_root='scratch', relative_path='app-server-events.jsonl',",
+    "                    name='opaque-output.zip', path=str(scratch), sha256=sha256_file(scratch),",
+    "                    size_bytes=scratch.stat().st_size, media_type='application/zip', encoding=None,",
+    "                    custody_root='scratch', relative_path='opaque-output.zip',",
     '                ),',
     '            ),',
     '        )',
@@ -3611,7 +3611,7 @@ class ScriptedBoundary {
       assert.equal(artifacts[0]?.role, 'accepted_output')
       assert.equal(artifacts[0]?.logical_name, 'output/formal-result.txt')
       assert.equal(artifacts[1]?.role, 'evidence_only')
-      assert.equal(artifacts[1]?.logical_name, 'scratch/app-server-events.jsonl')
+      assert.equal(artifacts[1]?.logical_name, 'scratch/opaque-output.zip')
       const artifactHandle = `capture-artifact:${captureId}#0`
       const artifactCall = await this.requireSuccessfulToolCall(
         this.toolCall(
@@ -3640,7 +3640,7 @@ class ScriptedBoundary {
             operation: 'retrieve',
             input: {
               mode: 'read',
-              purpose: 'Confirm the operational sibling stays exact-local.',
+              purpose: 'Confirm the opaque archive sibling stays exact-local.',
               ids: [`capture-artifact:${captureId}#1`],
             },
           },
@@ -8383,7 +8383,7 @@ test('explicit Host start reopens one reconsideration epoch after a failed termi
     const instructions = resolvedInstructionsForTest(harness.boundaryFactory.requests[0]!)
     assertHistoricalAdvisoryMaterialityContract(instructions)
     assert.doesNotMatch(instructions, /Recovery-first task|Before commissioning mathematically new work/)
-    assert.match(instructions, /Exact source and history retrieval remains available when the mathematics needs it/)
+    assert.match(instructions, /use the root console for exact source and retained-history retrieval/)
     assert.match(instructions, /retain valid results, and continue independent work/)
     assert.match(instructions, /Diagnose the affected uncertainty/)
     assert.doesNotMatch(instructions, /checkpoint, and pause/)

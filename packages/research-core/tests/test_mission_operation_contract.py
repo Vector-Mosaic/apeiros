@@ -1041,7 +1041,11 @@ class MissionOperationContractTests(unittest.TestCase):
                 branch["properties"]["mode"]["const"]  # type: ignore[index]
                 for branch in schema["oneOf"]  # type: ignore[union-attr]
             }
-        self.assertEqual(retrieve_modes(root_retrieve), {"read", "search", "inventory", "checkpoint", "changes_since_checkpoint", "hooks", "captures", "proof_attention", "publication_result"})
+        self.assertEqual(retrieve_modes(root_retrieve), {
+            "read", "search", "inventory", "checkpoint", "changes_since_checkpoint",
+            "hooks", "captures", "proof_attention", "publication_result",
+            "history_inventory", "history_search", "history_read", "history_traverse",
+        })
         self.assertEqual(
             retrieve_modes(shared_retrieve),
             {
@@ -1226,7 +1230,9 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(projection["allowed_operations"], list(MISSION_OPERATION_ORDER))
         self.assertEqual(
             [variant["properties"]["mode"]["const"] for variant in guides[RETRIEVE]["input_schema"]["oneOf"]],
-            ["publication_result", "read", "search", "inventory", "checkpoint", "changes_since_checkpoint", "hooks", "captures", "proof_attention"],
+            ["publication_result", "read", "search", "inventory", "checkpoint",
+             "changes_since_checkpoint", "hooks", "captures", "proof_attention",
+             "history_inventory", "history_search", "history_read", "history_traverse"],
         )
 
         def descriptions(value):
