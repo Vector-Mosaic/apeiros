@@ -11,5 +11,5 @@ records observable execution, handles cancellation, and reconciles interrupted
 Goals without silently relaunching them.
 
 This package wraps the pinned Codex CLI with the narrow dynamic-tool inheritance
-patch documented in [the runtime recipe](../../ops/native-codex/README.md).
+patch documented in [the runtime recipe](../../docs/native-runtime.md).
 It retains Codex's Linux sandbox. The Host supplies the pinned runtime configuration.

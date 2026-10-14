@@ -20,7 +20,7 @@ failure, not a reason to run without containment.
 The current runtime is deliberately pinned to Codex `0.153.4`, provider
 `openai`, model `gpt-6-astra`, reasoning effort `ultra`. Model access depends on the
 operator's own account. There is no silent model or provider fallback.
-Build and install the [native runtime](../../ops/native-codex/README.md) into
+Build and install the [native runtime](../../docs/native-runtime.md) into
 `services/rh-mission-host/runtime`. Launch requires that release's `codex`,
 `codex-code-mode-host` and verified `runtime-identity.json`; a global stock CLI
 is not a fallback. The startup probe checks the actual sandbox while holding

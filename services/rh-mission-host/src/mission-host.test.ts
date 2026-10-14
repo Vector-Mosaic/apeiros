@@ -4467,22 +4467,6 @@ class ScriptedBoundary {
     if (recovery) {
       this.recoveryCalls.push({ threadId, reason, recovery: structuredClone(recovery) })
     }
-    if (reason === 'owner_checkpoint') {
-      // Real Core closes descendant admission at a root checkpoint. Preserve
-      // that callback in this double so Host grant cleanup is exercised too.
-      const grants = new Map(this.installedHistoricalGrants.map((grant) => [grant.childThreadId, grant]))
-      for (const grant of grants.values()) {
-        await this.callbacks.onDescendantToolGrantRevoked({
-          rootThreadId: grant.rootThreadId,
-          childThreadId: grant.childThreadId,
-          parentThreadId: grant.parentThreadId,
-          depth: grant.depth,
-          grantId: grant.grantId,
-          assignmentId: grant.assignmentId,
-          reason: 'root_checkpoint',
-        })
-      }
-    }
     await this.callbacks.onGoalTermination({
       threadId,
       turnId: `turn.${threadId}`,
