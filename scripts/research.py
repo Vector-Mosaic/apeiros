@@ -27,6 +27,7 @@ CONFIG = "installation.json"
 PROJECT = "project.riemann_hypothesis"
 CATALOG = "services/rh-mission-host/assets/codex-model-catalog.0.153.4.json"
 ENTRY = "services/rh-mission-host/dist/main.js"
+NATIVE_RUNTIME = "services/rh-mission-host/runtime"
 BUNDLED_EXAMPLES = {
     "finite-free-localization": Path("examples/finite-free-localization/mission.json"),
 }
@@ -90,6 +91,11 @@ def installed_release(*, example: str | None = None) -> dict:
     from research_core.mission_attempt_runtime import installed_release_source_digest
     record = json.loads((ROOT / RECORD).read_text(encoding="utf-8"))
     installed_release_source_digest(ROOT, record["release_sha"])
+    native = json.loads(run([sys.executable, str(ROOT / "ops/native-codex/install_runtime.py"),
+                             "verify", "--runtime", str(ROOT / NATIVE_RUNTIME),
+                             "--identity-sha256", record["native_runtime_identity_sha256"]]))
+    if native["status"] != "verified":
+        raise ValueError("installed native runtime identity is not verified")
     return record
 
 
@@ -128,6 +134,10 @@ def prepare(args: argparse.Namespace) -> None:
         raise ValueError("release is already prepared; do not mutate an installed release")
     digest, size = source_bundle_identity(absolute(args.source_bundle), args.release_sha)
     node, pnpm, codex = (str(absolute(value)) for value in (args.node, args.pnpm, args.codex))
+    if Path(codex) != ROOT / NATIVE_RUNTIME / "codex":
+        raise ValueError("--codex must select this release's verified patched runtime")
+    native = json.loads(run([sys.executable, str(ROOT / "ops/native-codex/install_runtime.py"),
+                             "verify", "--runtime", str(ROOT / NATIVE_RUNTIME)]))
     versions = {"node_version": run([node, "--version"]), "pnpm_version": run([pnpm, "--version"]),
                 "codex_version": run([codex, "--version"])}
     if versions["codex_version"] != "codex-cli 0.153.4":
@@ -144,6 +154,7 @@ def prepare(args: argparse.Namespace) -> None:
     exclusive_json(ROOT / RECORD, {
         "schema_version": "wc.rh_mission_host_release.v1", "release_sha": args.release_sha,
         "bundle_sha256": digest, "bundle_size": size,
+        "native_runtime_identity_sha256": native["identity_sha256"],
         "service_package": "@workstation-control/rh-mission-host", **versions,
     }, 0o644)
     print(json.dumps({"status": "prepared", "release_sha": args.release_sha,
@@ -211,6 +222,8 @@ def initialize(args: argparse.Namespace) -> None:
               "runtime_dir": str(state / "runtime"), "lock_path": str(state / "runtime.lock"),
               "codex_home": str(codex_home), "python": str(absolute(args.python)),
               "node": str(absolute(args.node)), "codex": str(absolute(args.codex))}
+    if Path(config["codex"]) != ROOT / NATIVE_RUNTIME / "codex":
+        raise ValueError("--codex must select the verified runtime installed with this release")
     if args.example is not None:
         config["example"] = args.example
     for name in ("python", "node", "codex"):
@@ -244,6 +257,8 @@ def load(args: argparse.Namespace) -> dict:
             or config.get("owner_uid") != os.getuid() or config.get("release_root") != str(ROOT)
             or config.get("release_sha") != record["release_sha"] or config.get("project_id") != PROJECT):
         raise ValueError("installation binding differs from this account or exact release")
+    if config.get("codex") != str(ROOT / NATIVE_RUNTIME / "codex"):
+        raise ValueError("installation native runtime differs from the selected release")
     for key, suffix in (("workspace_root", "workspace"), ("goals_root", "goals"), ("runtime_dir", "runtime"),
                         ("lock_path", "runtime.lock")):
         if config.get(key) != str(state / suffix):

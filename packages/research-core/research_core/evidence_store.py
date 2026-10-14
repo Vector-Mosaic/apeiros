@@ -24,6 +24,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterable, Mapping, Sequence
 
 from .json_support import canonical_json_bytes
+from .operation_timing import operation_timing_stage
 from .observability import (
     NOOP_WORKSPACE_OBSERVER,
     EventKind,
@@ -67,29 +68,6 @@ ARCHIVE_MAGIC = (
     b"Rar!\x1a\x07",
     b"\x1f\x8b",
 )
-SECRET_MARKERS = (
-    b"-----begin " b"private key-----",
-    b"-----begin " b"rsa private key-----",
-    b"-----begin " b"openssh private key-----",
-    b"authorization: bearer ",
-    b"api_key=",
-    b"api-token=",
-    b"secret_access_key=",
-)
-SECRET_PATTERNS = (
-    re.compile(rb"-----begin(?: [a-z0-9_-]+)* private key-----", re.IGNORECASE),
-    re.compile(rb"-----begin " rb"pgp private key block-----", re.IGNORECASE),
-    re.compile(rb"(?:akia|asia)[0-9a-z]{16}", re.IGNORECASE),
-    re.compile(rb"(?:aws_)?secret_access_key\s*[:=]", re.IGNORECASE),
-    re.compile(rb"(?:azure_)?client_secret\s*[:=]", re.IGNORECASE),
-    re.compile(
-        rb"(?:accountkey|cloudflare_api_token|hcloud_token)\s*[:=]", re.IGNORECASE
-    ),
-    re.compile(rb"railway_api_token\s*[:=]", re.IGNORECASE),
-    re.compile(rb'"(?:private_key|private_key_id|client_secret)"\s*:', re.IGNORECASE),
-    re.compile(rb"gh[pousr]_[0-9a-z]{20,}", re.IGNORECASE),
-    re.compile(rb"sk-[0-9a-z_-]{20,}", re.IGNORECASE),
-)
 
 # Quarantine metadata crosses the durable custody boundary.  Keep it to one
 # non-sensitive classification code instead of accepting payload excerpts,
@@ -101,22 +79,6 @@ _STAGED_BLOB_ISSUANCE_KEY = os.urandom(32)
 _CLOSURE_MANIFEST_ISSUANCE_KEY = os.urandom(32)
 _SECURITY_DISPOSITION_ISSUANCE_KEY = os.urandom(32)
 _EVIDENCE_READ_HANDLE_ISSUANCE_KEY = os.urandom(32)
-
-
-def _secret_views(data: bytes) -> tuple[bytes, ...]:
-    """Return fail-closed byte views for ASCII and common UTF-16 encodings."""
-
-    lowered = data.lower()
-    without_nuls = lowered.replace(b"\x00", b"")
-    return (lowered,) if without_nuls == lowered else (lowered, without_nuls)
-
-
-def _contains_secret_like(data: bytes) -> bool:
-    return any(
-        any(marker in view for marker in SECRET_MARKERS)
-        or any(pattern.search(view) for pattern in SECRET_PATTERNS)
-        for view in _secret_views(data)
-    )
 
 
 CLOSURE_MEMBER_KINDS = frozenset(
@@ -1946,9 +1908,6 @@ class EvidenceCAS:
         digest = hashlib.sha256()
         length = 0
         prefix = bytearray()
-        secret_tail = b""
-        secret_found = False
-        secret_window_size = 4096
         try:
             descriptor = os.open(payload, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "wb") as output:
@@ -1963,10 +1922,6 @@ class EvidenceCAS:
                     length += len(chunk)
                     if len(prefix) < 4096:
                         prefix.extend(chunk[: 4096 - len(prefix)])
-                    secret_window = secret_tail + chunk
-                    if _contains_secret_like(secret_window):
-                        secret_found = True
-                    secret_tail = secret_window[-secret_window_size:]
                     digest.update(chunk)
                     output.write(chunk)
                 output.flush()
@@ -1977,15 +1932,9 @@ class EvidenceCAS:
                 or bytes(prefix).startswith(b"\xfd7zXZ\x00")
                 or bytes(prefix)[257:262] == b"ustar"
             )
-            has_secret = secret_found or _contains_secret_like(bytes(prefix))
             if is_archive:
                 raise EvidenceStoreError(
                     "archive_payload_forbidden", "archive signature is forbidden"
-                )
-            if has_secret and quarantine_reason is None:
-                raise EvidenceStoreError(
-                    "secret_payload_requires_quarantine",
-                    "secret-like bytes require explicit quarantine",
                 )
             _fsync_directory(stage_directory)
             staged = _issue_staged_blob(
@@ -2169,7 +2118,7 @@ class EvidenceCAS:
         expected_length: int,
         output: BinaryIO | None = None,
         fault_hook: Callable[[str, Path], None] | None = None,
-    ) -> tuple[bytes, bool]:
+    ) -> bytes:
         before = cls._lstat_exact_source(path)
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -2182,8 +2131,6 @@ class EvidenceCAS:
         digest = hashlib.sha256()
         length = 0
         prefix = bytearray()
-        secret_tail = b""
-        secret_found = False
         try:
             with os.fdopen(descriptor, "rb") as stream:
                 descriptor = -1
@@ -2212,10 +2159,6 @@ class EvidenceCAS:
                         output.write(chunk)
                     if len(prefix) < 4096:
                         prefix.extend(chunk[: 4096 - len(prefix)])
-                    secret_window = secret_tail + chunk
-                    if _contains_secret_like(secret_window):
-                        secret_found = True
-                    secret_tail = secret_window[-4096:]
                 opened_after = os.fstat(stream.fileno())
         except OSError as exc:
             if output is not None and _is_capacity_error(exc):
@@ -2249,7 +2192,7 @@ class EvidenceCAS:
                 "exact_file_digest_mismatch",
                 "The exact source digest differs from its binding.",
             )
-        return bytes(prefix), secret_found
+        return bytes(prefix)
 
     def verify_exact_file_source(
         self,
@@ -2288,12 +2231,13 @@ class EvidenceCAS:
         original_name: str,
         media_type: str = "application/octet-stream",
     ) -> str | None:
-        """Return the closed custody class required for one exact sealed file.
+        """Return the archive custody class required for one exact sealed file.
 
         This is a read-only preflight for a caller that must preserve every
         output while keeping ordinary material readable.  The later custody
         operation reopens and rehashes the file, so a mutation between this
-        classification and capture still fails closed.
+        classification and capture still fails closed. Research text does not
+        acquire a security disposition from lexical resemblance to credentials.
         """
 
         self.initialize()
@@ -2316,7 +2260,7 @@ class EvidenceCAS:
             bool(suffixes & ARCHIVE_SUFFIXES)
             or media_type.lower() in ARCHIVE_MEDIA_TYPES
         )
-        prefix, secret_found = self._stream_exact_source(
+        prefix = self._stream_exact_source(
             path,
             expected_sha256=digest_binding,
             expected_length=expected_length,
@@ -2327,12 +2271,7 @@ class EvidenceCAS:
             or prefix.startswith(b"\xfd7zXZ\x00")
             or prefix[257:262] == b"ustar"
         )
-        if (
-            declared_archive
-            or archive_signature
-            or secret_found
-            or _contains_secret_like(prefix)
-        ):
+        if declared_archive or archive_signature:
             return QUARANTINE_REASON_OPAQUE_RESTRICTED
         return None
 
@@ -2391,7 +2330,7 @@ class EvidenceCAS:
             try:
                 with os.fdopen(output_descriptor, "wb") as output_stream:
                     output_descriptor = -1
-                    prefix, secret_found = self._stream_exact_source(
+                    prefix = self._stream_exact_source(
                         path,
                         expected_sha256=digest_binding,
                         expected_length=expected_length,
@@ -2409,16 +2348,10 @@ class EvidenceCAS:
                 or prefix.startswith(b"\xfd7zXZ\x00")
                 or prefix[257:262] == b"ustar"
             )
-            has_secret = secret_found or _contains_secret_like(prefix)
             if is_archive and quarantine_reason is None:
                 raise EvidenceStoreError(
                     "archive_payload_forbidden",
                     "archive-shaped exact files require opaque quarantine custody",
-                )
-            if has_secret and quarantine_reason is None:
-                raise EvidenceStoreError(
-                    "secret_payload_requires_quarantine",
-                    "secret-like bytes require explicit quarantine",
                 )
             _fsync_directory(stage_directory)
             staged = _issue_staged_blob(
@@ -2486,24 +2419,6 @@ class EvidenceCAS:
                 "existing digest path does not contain the exact expected bytes",
             )
 
-    def _contains_secret_like_file(self, path: Path) -> bool:
-        tail = b""
-        try:
-            with path.open("rb") as stream:
-                while True:
-                    chunk = stream.read(1024 * 1024)
-                    if not chunk:
-                        return False
-                    window = tail + chunk
-                    if _contains_secret_like(window):
-                        return True
-                    tail = window[-4096:]
-        except OSError as exc:
-            raise EvidenceStoreError(
-                "blob_missing",
-                f"unable to classify CAS object: {exc}",
-            ) from exc
-
     def install(
         self,
         staged: StagedBlob,
@@ -2524,14 +2439,6 @@ class EvidenceCAS:
                 "staged_blob_missing", "staged Evidence payload is absent"
             )
         self._verify_exact(payload, staged.sha256, staged.length)
-        if (
-            self._contains_secret_like_file(payload)
-            and staged.quarantine_reason is None
-        ):
-            raise EvidenceStoreError(
-                "secret_payload_requires_quarantine",
-                "secret-like staged bytes require explicit quarantine at install",
-            )
         destination = self.path_for_digest(staged.sha256)
         destination.parent.mkdir(parents=True, exist_ok=True)
         _ensure_no_symlink(destination.parent, self.root)
@@ -2629,6 +2536,7 @@ class EvidenceCAS:
             )
         return installed
 
+    @operation_timing_stage("capture_cas")
     def ingest_bytes(self, data: bytes, **kwargs: Any) -> InstalledBlob:
         return self.install(self.stage_bytes(data, **kwargs))
 
@@ -2647,11 +2555,6 @@ class EvidenceCAS:
             self._verify_exact(path, record.sha256, record.length)
         except IntegrityFreeze as exc:
             raise EvidenceStoreError("blob_corrupt", str(exc)) from exc
-        if record.quarantine_state == "clear" and self._contains_secret_like_file(path):
-            raise EvidenceStoreError(
-                "secret_payload_requires_quarantine",
-                "secret-like CAS bytes cannot be treated as clear Evidence",
-            )
         self._observe_event(
             EventKind.CAS_VERIFIED,
             {
@@ -2721,13 +2624,12 @@ class EvidenceCAS:
     ) -> bytes:
         """Verify one full physical byte snapshot and return its selected range.
 
-        Hashing, secret classification and returned bytes share one descriptor.
-        Every call reads and materializes the whole Blob. The canonical whole-
-        buffer classifier recognizes unbounded whitespace and NUL-stripped
-        patterns; a fixed streaming overlap cannot preserve that behavior.
-        No bytes escape before integrity and classification succeed. Only the
-        Store's authorized readers consume this private physical primitive;
-        it conveys no authorization or reusable verification capability.
+        Hashing and returned bytes share one descriptor. Every call reads and
+        materializes the whole Blob; no bytes escape before integrity succeeds.
+        Only the Store's authorized readers consume this private physical
+        primitive and enforce explicit quarantine/security dispositions. It
+        conveys no authorization or reusable verification capability and does
+        not classify research text by resemblance to credentials.
         """
         if type(record) is not BlobRecord:
             raise TypeError("physical CAS reads require one exact BlobRecord")
@@ -2782,15 +2684,9 @@ class EvidenceCAS:
         after = boundary()
         if not unchanged(opened, opened_after) or not unchanged(opened_after, after):
             raise EvidenceStoreError("blob_corrupt", "CAS object changed while its bytes were read.")
-        # Complete integrity has precedence over classification, including a
-        # secret in corrupt bytes outside the selected range.
+        # Complete integrity covers bytes outside the selected range too.
         if len(raw) != record.length or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), record.sha256):
             raise EvidenceStoreError("blob_corrupt", "CAS object differs from its committed bytes.")
-        if record.quarantine_state == "clear" and _contains_secret_like(raw):
-            raise EvidenceStoreError(
-                "secret_payload_requires_quarantine",
-                "secret-like CAS bytes cannot be treated as clear Evidence",
-            )
         self._observe_event(EventKind.CAS_VERIFIED, {
             "digest_sha256": record.sha256, "byte_count": record.length, "status": "passed",
         })

@@ -24,3 +24,9 @@ Historical setup directions assume an isolated operator environment. This
 archive grants no login, permission or deployment authority. Avoid running
 old instructions against an existing system. Refer to the main branch for
 the maintained edition. Example papers remain under their own terms.
+
+The native dependency patch changes two OpenAI Codex files to pass tool
+definitions to children. See `ops/native-codex/UPSTREAM.LICENSE` and
+`ops/native-codex/UPSTREAM.NOTICE` for its upstream source at
+[the pinned revision](https://github.com/openai/codex/tree/3d2ee51ca2d5db578f328aa75e20aa22c0197c9a).
+The upstream runtime is a separate dependency.

@@ -11,6 +11,7 @@ import re
 import signal
 import sqlite3
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -31,6 +32,9 @@ from research_core.json_support import (
 from research_core.evidence_store import (
     IntegrityFreeze,
 )
+from research_core.operation_timing import (  # noqa: E402
+    capture_operation_timing, operation_timing_stage,
+)
 from research_core.mission_operation_contract import (  # noqa: E402
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
     MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
@@ -46,9 +50,6 @@ from research_core.mission_operation_contract import (  # noqa: E402
     validate_admission_review_request,
     validate_candidate_a1_review_grant_request,
     validate_candidate_a1_review_request,
-    validate_historical_read_grant_request,
-    validate_historical_read_request,
-    validate_research_read_grant_request,
     validate_research_read_request,
     validate_research_read_result,
     validate_semantic_request,
@@ -74,6 +75,7 @@ from research_core.mission_attempt_runtime import (  # noqa: E402
 )
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.validator import _schema_violations  # noqa: E402
+from research_core.workspace_paths import WorkspacePaths, attest_current_principal  # noqa: E402
 from research_core.workspace_schema import (
     IdentityKind,
     TypedWorkspaceId,
@@ -84,6 +86,7 @@ from research_core.workspace_store import (  # noqa: E402
     CommandConflictError,
     MISSION_FENCE_DIAGNOSTIC_STAGES,
     MissionFenceStaleCommandError,
+    OwnerContentStorageMaintenanceError,
     StaleCommandError,
     StaleWriterError,
     WorkspaceIntegrityError,  # noqa: F401 - exported through this loaded tool module in tests
@@ -143,6 +146,10 @@ _MUTATING_COMMANDS = frozenset(
 )
 
 _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
+    "validate_semantic_request": {
+        "owner_method": "validate_semantic_request",
+        "payload_keys": {"request"},
+    },
     "authorize_executive_epoch": {
         "owner_method": "authorize_executive_epoch_from_owner",
         "payload_keys": {"expected_cut"},
@@ -173,39 +180,10 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
             "executiveEpochId",
         },
     },
-    "issue_research_read_grant": {
-        "owner_method": "issue_research_read_grant",
-        "payload_keys": {"request", "binding"},
-        "binding_keys": {"rootThreadId", "executiveEpochId", "childThreadId", "parentThreadId", "depth"},
-    },
     "execute_research_read": {
         "owner_method": "execute_research_read",
-        "payload_keys": {"request", "grant", "binding", "research_query_context"},
-        "binding_keys": {"rootThreadId", "executiveEpochId", "callerThreadId", "parentThreadId", "depth", "turnId", "grantId", "assignmentId"},
-    },
-    "issue_historical_read_grant": {
-        "owner_method": "issue_historical_read_grant",
-        "payload_keys": {"request", "binding"},
-        "binding_keys": {
-            "rootThreadId",
-            "executiveEpochId",
-            "childThreadId",
-            "parentThreadId",
-            "depth",
-        },
-    },
-    "execute_delegated_read": {
-        "owner_method": "execute_delegated_read",
-        "payload_keys": {"request", "grant", "binding"},
-        "binding_keys": {
-            "rootThreadId",
-            "executiveEpochId",
-            "callerThreadId",
-            "parentThreadId",
-            "depth",
-            "turnId",
-            "grantId",
-        },
+        "payload_keys": {"request", "binding", "research_query_context"},
+        "binding_keys": {"rootThreadId", "executiveEpochId", "callerThreadId", "parentThreadId", "depth"},
     },
     "issue_candidate_a1_review_grant": {
         "owner_method": "issue_candidate_a1_review_grant",
@@ -391,6 +369,10 @@ def _usage_contract() -> dict[str, Any]:
             {
                 "name": "owner-revise-scientific-context",
                 "side_effects": "append only an exact patch to the already-bound scientific Context under stopped owner authority; no Mission binding, Strategy, canonical, Epoch, provider or service effect",
+            },
+            {
+                "name": "owner-maintain-owner-content-storage",
+                "side_effects": "initialize current-index reference lifetime and delete obsolete schema12/root6 index blocks atomically, then optionally compact SQLite under exact stopped owner custody; preserves scientific records and logical cuts; no service or provider effect",
             },
             {
                 "name": "owner-reauthorize-mission",
@@ -602,6 +584,8 @@ def _parser() -> argparse.ArgumentParser:
     scientific_binding.add_argument("--request", required=True)
     scientific_revision = subparsers.add_parser("owner-revise-scientific-context")
     scientific_revision.add_argument("--request", required=True)
+    content_storage = subparsers.add_parser("owner-maintain-owner-content-storage")
+    content_storage.add_argument("--request", required=True)
     reauthorization = subparsers.add_parser("owner-reauthorize-mission")
     reauthorization.add_argument("--request", required=True)
     bridge = subparsers.add_parser("host-bridge")
@@ -938,6 +922,50 @@ def _run_owner_model_migration(
     )
 
 
+def _run_owner_content_storage_maintenance(
+    arguments: argparse.Namespace, options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    workspace_root, project_id, mission_id = _require_workspace_options(options)
+    request = _read_request(arguments.request)
+    if set(request) != {
+        "schema_version", "project_id", "mission_id", "workspace_root", "target_release_sha",
+        "expected_project_commit", "expected_root_digest", "expected_canonical_authority_digest", "compact",
+    } or request["schema_version"] != "mathematical_research.owner_content_storage_maintenance_request.v1":
+        raise ValueError("owner content storage maintenance request has the wrong closed shape")
+    root = Path(workspace_root)
+    requested_root = Path(_require_exact_text(request["workspace_root"], location="request.workspace_root"))
+    release = _require_exact_text(request["target_release_sha"], location="request.target_release_sha")
+    if (request["project_id"] != project_id
+        or request["mission_id"] != mission_id
+        or not root.is_absolute() or not requested_root.is_absolute()
+        or requested_root.resolve(strict=True) != root.resolve(strict=True)
+        or _FULL_GIT_COMMIT.fullmatch(release) is None or _read_owner_release_commit() != release):
+        raise ValueError("owner content storage maintenance differs from its selected owner")
+    commit = request["expected_project_commit"]
+    if type(commit) is not int or commit < 1 or type(request["compact"]) is not bool:
+        raise ValueError("owner content storage maintenance requires an exact positive project commit and Boolean compaction selector")
+    for name in ("expected_root_digest", "expected_canonical_authority_digest"):
+        if not isinstance(request[name], str) or re.fullmatch(r"[0-9a-f]{64}", request[name]) is None:
+            raise ValueError(f"request.{name} must be one lowercase SHA-256")
+    # The stopped Host retains a suspended Goal's active Store writer. Reissue
+    # only that same OS principal's existing capability; do not release/reclaim
+    # it or open a Mission. The Store preserves custody and the exact logical
+    # cut under its checkpoint-source lock throughout physical maintenance.
+    store = WorkspaceStore(WorkspacePaths.from_root(root), project_id)
+    metadata = store.read_metadata()
+    retained_writer_lease = (
+        store.reissue_writer_lease(attest_current_principal())
+        if metadata["current_writer_epoch"] is not None else None
+    )
+    return store.maintain_owner_content_storage(
+        expected_project_commit=commit,
+        expected_root_digest=request["expected_root_digest"],
+        expected_canonical_authority_digest=request["expected_canonical_authority_digest"],
+        compact=request["compact"],
+        retained_writer_lease=retained_writer_lease,
+    ).to_mapping()
+
+
 def _run_owner_scientific_context_revision(
     arguments: argparse.Namespace, options: Mapping[str, str | None],
 ) -> Mapping[str, Any]:
@@ -1156,8 +1184,6 @@ def _validate_host_binding(
         for key in ("rootThreadId", "executiveEpochId"):
             _require_host_text(value[key], location=f"payload.binding.{key}")
     elif action in {
-        "issue_historical_read_grant",
-        "issue_research_read_grant",
         "issue_candidate_a1_review_grant",
         "issue_admission_review_grant",
         "issue_admission_decision_grant",
@@ -1175,8 +1201,6 @@ def _validate_host_binding(
                 "Delegated grants require one authenticated direct child.",
             )
     elif action in {
-        "execute_delegated_read",
-        "execute_research_read",
         "execute_candidate_a1_review",
         "execute_admission_review",
         "execute_admission_decision",
@@ -1189,17 +1213,20 @@ def _validate_host_binding(
             "turnId",
         ):
             _require_host_text(value[key], location=f"payload.binding.{key}")
-        if action in {"execute_delegated_read", "execute_research_read"}:
-            _require_host_text(
-                value["grantId"], location="payload.binding.grantId"
-            )
-        if action == "execute_research_read":
-            _require_host_text(value["assignmentId"], location="payload.binding.assignmentId")
         if value["depth"] != 1:
             raise MissionInterfaceError(
                 "mission_host_bridge_binding_mismatch",
                 "Delegated specialist calls require one authenticated direct child.",
             )
+    elif action == "execute_research_read":
+        for key in ("rootThreadId", "executiveEpochId", "callerThreadId", "parentThreadId"):
+            _require_host_text(value[key], location=f"payload.binding.{key}")
+        depth = value["depth"]
+        if (type(depth) is not int or depth < 1
+            or value["callerThreadId"] in {value["rootThreadId"], value["parentThreadId"]}
+            or (depth == 1 and value["parentThreadId"] != value["rootThreadId"])
+            or (depth > 1 and value["parentThreadId"] == value["rootThreadId"])):
+            raise MissionInterfaceError("mission_host_bridge_binding_mismatch", "Research read caller lineage is inconsistent.")
     elif action == "capture_native_material_observation":
         for key in ("rootThreadId", "executiveEpochId"):
             _require_host_text(value[key], location=f"payload.binding.{key}")
@@ -1445,7 +1472,16 @@ def _parse_host_bridge_request(
     project_id: str,
     mission_id: str,
 ) -> tuple[str, Mapping[str, Any]]:
-    request = _require_closed_mapping(value, _HOST_BRIDGE_KEYS, location="request")
+    request_keys = _HOST_BRIDGE_KEYS | (
+        {"include_owner_stage_timings"}
+        if isinstance(value, Mapping) and "include_owner_stage_timings" in value else set()
+    )
+    request = _require_closed_mapping(value, request_keys, location="request")
+    if type(request.get("include_owner_stage_timings", False)) is not bool:
+        raise MissionInterfaceError(
+            "mission_host_bridge_request_invalid",
+            "request.include_owner_stage_timings must be a boolean.",
+        )
     if request["schema_version"] != MISSION_HOST_BRIDGE_REQUEST_SCHEMA_VERSION:
         raise MissionInterfaceError(
             "mission_host_bridge_request_invalid",
@@ -1512,6 +1548,8 @@ def _parse_host_bridge_request(
             reconciliation["failure_reason"],
             location="payload.reconciliation.failure_reason",
         )
+    elif action == "validate_semantic_request":
+        payload["request"] = deep_thaw(validate_semantic_request(payload["request"]))
     elif action == "execute_semantic_operation":
         causal = _validate_host_binding(
             payload["binding"], action=action
@@ -1536,24 +1574,6 @@ def _parse_host_bridge_request(
         payload["request"] = deep_thaw(
             validate_admission_case_request(payload["request"])
         )
-        payload["binding"] = deep_thaw(causal)
-    elif action in {"issue_historical_read_grant", "issue_research_read_grant"}:
-        causal = _validate_host_binding(payload["binding"], action=action)
-        validator = (validate_research_read_grant_request if action == "issue_research_read_grant"
-                     else validate_historical_read_grant_request)
-        payload["request"] = deep_thaw(
-            validator(payload["request"])
-        )
-        if payload["request"]["child_thread_id"] != causal["childThreadId"]:
-            raise MissionInterfaceError(
-                "mission_host_bridge_binding_mismatch",
-                "Read grant target differs from the authenticated direct child.",
-            )
-        if causal["parentThreadId"] != causal["rootThreadId"]:
-            raise MissionInterfaceError(
-                "mission_host_bridge_binding_mismatch",
-                "Read grant target is not a direct child of the root executive.",
-            )
         payload["binding"] = deep_thaw(causal)
     elif action == "issue_candidate_a1_review_grant":
         causal = _validate_host_binding(payload["binding"], action=action)
@@ -1593,33 +1613,17 @@ def _parse_host_bridge_request(
                 "Admission actor is not a direct child of the root executive.",
             )
         payload["binding"] = deep_thaw(causal)
-    elif action in {"execute_delegated_read", "execute_research_read"}:
+    elif action == "execute_research_read":
         causal = _validate_host_binding(payload["binding"], action=action)
-        if causal["parentThreadId"] != causal["rootThreadId"]:
-            raise MissionInterfaceError(
-                "mission_host_bridge_binding_mismatch",
-                "Read caller is not a direct child of the root executive.",
-            )
-        validator = (validate_research_read_request if action == "execute_research_read"
-                     else validate_historical_read_request)
-        payload["request"] = deep_thaw(
-            validator(payload["request"])
-        )
-        if not isinstance(payload["grant"], Mapping):
-            raise MissionInterfaceError(
-                "mission_host_bridge_request_invalid",
-                "payload.grant must be the exact owner-issued grant envelope.",
-            )
-        payload["grant"] = deep_thaw(payload["grant"])
+        payload["request"] = deep_thaw(validate_research_read_request(payload["request"]))
         payload["binding"] = deep_thaw(causal)
-        if action == "execute_research_read":
-            query_context = payload["research_query_context"]
-            if (not isinstance(query_context, Mapping)
-                or set(query_context) != {"cursor_mac_key"}
-                or not isinstance(query_context["cursor_mac_key"], str)
-                or _SHA256.fullmatch(query_context["cursor_mac_key"]) is None):
-                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Private research query context has an invalid closed shape.")
-            payload["research_query_context"] = deep_thaw(query_context)
+        query_context = payload["research_query_context"]
+        if (not isinstance(query_context, Mapping)
+            or set(query_context) != {"cursor_mac_key"}
+            or not isinstance(query_context["cursor_mac_key"], str)
+            or _SHA256.fullmatch(query_context["cursor_mac_key"]) is None):
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Private research query context has an invalid closed shape.")
+        payload["research_query_context"] = deep_thaw(query_context)
     elif action == "execute_candidate_a1_review":
         causal = _validate_host_binding(payload["binding"], action=action)
         if causal["parentThreadId"] != causal["rootThreadId"]:
@@ -1753,7 +1757,7 @@ def _dispatch_host_bridge_attempt(
             canonical_repo_root=source["repo_root"],
         )
     else:
-        with mission_fence_diagnostic_stage(
+        with operation_timing_stage("owner_open"), mission_fence_diagnostic_stage(
             "owner_open" if action == "fence_mission" else None
         ):
             interface = MissionInterface.open(
@@ -1771,7 +1775,7 @@ def _dispatch_host_bridge_attempt(
             )
     binding = attempt_payload.get("binding")
     if isinstance(binding, Mapping) and action != "capture_native_material_observation":
-        with mission_fence_diagnostic_stage(
+        with operation_timing_stage("host_binding"), mission_fence_diagnostic_stage(
             "host_binding" if action == "fence_mission" else None
         ):
             _validate_current_epoch_causality(
@@ -1869,25 +1873,12 @@ def _dispatch_host_bridge_attempt(
         }
         if "root_query_context" in attempt_payload:
             owner_options["root_query_context"] = attempt_payload["root_query_context"]
-        result = method(attempt_payload["request"], **owner_options)
+        with operation_timing_stage("semantic_dispatch"):
+            result = method(attempt_payload["request"], **owner_options)
     elif action == "open_complete_claim_admission_case":
         result = method(
             attempt_payload["request"],
             executive_epoch_id=binding["executiveEpochId"],
-        )
-    elif action in {"issue_historical_read_grant", "issue_research_read_grant"}:
-        owner_binding = {
-            "project_id": project_id,
-            "mission_id": mission_id,
-            "executive_epoch_id": binding["executiveEpochId"],
-            "root_thread_id": binding["rootThreadId"],
-            "actual_child_thread_id": binding["childThreadId"],
-            "actual_parent_thread_id": binding["parentThreadId"],
-            "actual_depth": binding["depth"],
-        }
-        result = method(
-            attempt_payload["request"],
-            binding=owner_binding,
         )
     elif action == "issue_candidate_a1_review_grant":
         owner_binding = {
@@ -1920,26 +1911,18 @@ def _dispatch_host_bridge_attempt(
             attempt_payload["request"],
             binding=owner_binding,
         )
-    elif action in {"execute_delegated_read", "execute_research_read"}:
+    elif action == "execute_research_read":
         owner_binding = {
-            "project_id": project_id,
-            "mission_id": mission_id,
+            "project_id": project_id, "mission_id": mission_id,
             "executive_epoch_id": binding["executiveEpochId"],
             "root_thread_id": binding["rootThreadId"],
             "actual_child_thread_id": binding["callerThreadId"],
             "actual_parent_thread_id": binding["parentThreadId"],
             "actual_depth": binding["depth"],
-            "expected_grant_id": binding["grantId"],
         }
-        options = {}
-        if action == "execute_research_read":
-            owner_binding["expected_assignment_id"] = binding["assignmentId"]
-            options["research_query_context"] = attempt_payload["research_query_context"]
         result = method(
-            attempt_payload["request"],
-            grant=attempt_payload["grant"],
-            binding=owner_binding,
-            **options,
+            attempt_payload["request"], binding=owner_binding,
+            research_query_context=attempt_payload["research_query_context"],
         )
     elif action == "execute_candidate_a1_review":
         owner_binding = {
@@ -2009,7 +1992,7 @@ def _dispatch_host_bridge_attempt(
             "mission_host_bridge_result_invalid",
             f"MissionInterface.{method_name} returned no result object.",
         )
-    if action in {"execute_semantic_operation", "execute_delegated_read"}:
+    if action == "execute_semantic_operation":
         return deep_thaw(
             validate_semantic_result(attempt_payload["request"]["operation"], result)
         )
@@ -2089,12 +2072,46 @@ def _run_host_bridge(
     options: Mapping[str, str | None],
     *,
     warnings: list[dict[str, Any]] | None = None,
+    owner_stage_timings: dict[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     workspace_root, project_id, mission_id = _require_workspace_options(options)
     raw = _read_request(arguments.request)
     action, payload = _parse_host_bridge_request(
         raw, project_id=project_id, mission_id=mission_id
     )
+    # Controller readers use the original closed result. Only a Host explicitly
+    # requesting private timing metadata receives the optional envelope field.
+    timing_scope = (
+        capture_operation_timing()
+        if raw.get("include_owner_stage_timings", False) and owner_stage_timings is not None
+        else nullcontext(None)
+    )
+    with timing_scope as timings:
+        try:
+            with operation_timing_stage("bridge_dispatch"):
+                return _run_validated_host_bridge(
+                    workspace_root=workspace_root, project_id=project_id, mission_id=mission_id,
+                    action=action, payload=payload, warnings=warnings,
+                )
+        finally:
+            if timings is not None and owner_stage_timings is not None:
+                owner_stage_timings.update(timings.snapshot())
+
+
+def _run_validated_host_bridge(
+    *,
+    workspace_root: str,
+    project_id: str,
+    mission_id: str,
+    action: str,
+    payload: Mapping[str, Any],
+    warnings: list[dict[str, Any]] | None,
+) -> Mapping[str, Any]:
+    if action == "validate_semantic_request":
+        # Pure schema/cross-field validation above deliberately precedes opening
+        # a workspace facade, acquiring a writer or checking mutable Mission state.
+        # Execution still performs its normal validation at the ordered effect.
+        return {"valid": True}
     semantic_request = payload.get("request")
     capture_observer = (
         CaptureWorkspaceObserver()
@@ -2181,9 +2198,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     output_format = "json" if "--json" in raw else "text"
     response_path: Path | None = None
     result_warnings: list[dict[str, Any]] = []
+    owner_stage_timings: dict[str, Any] = {}
 
     def emit(payload: Mapping[str, Any]) -> None:
-        _emit(payload, output_format, response_path=response_path)
+        # Private bridge metadata is separate from the scientific result. Readers
+        # may observe it, but the Host never adds it to an agent's answer bytes.
+        emitted = dict(payload)
+        if verb == "host-bridge" and owner_stage_timings:
+            emitted["owner_stage_timings"] = owner_stage_timings
+        _emit(emitted, output_format, response_path=response_path)
 
     try:
         cleaned, options = _extract_global_options(raw)
@@ -2213,15 +2236,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_model_migration(arguments, options)
         elif verb == "owner-revise-scientific-context":
             data = _run_owner_scientific_context_revision(arguments, options)
+        elif verb == "owner-maintain-owner-content-storage":
+            data = _run_owner_content_storage_maintenance(arguments, options)
         elif verb == "owner-bind-scientific-context":
             data = _run_owner_scientific_context_binding(arguments, options)
         elif verb == "owner-reauthorize-mission":
             data = _run_owner_mission_reauthorization(arguments, options)
         elif verb == "host-bridge":
             data = _run_host_bridge(
-                arguments,
-                options,
-                warnings=result_warnings,
+                arguments, options, warnings=result_warnings,
+                owner_stage_timings=owner_stage_timings,
             )
         else:
             data = _run_domain_command(arguments, options)
@@ -2234,6 +2258,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         emit(payload)
         return 0
+    except OwnerContentStorageMaintenanceError as exc:
+        # Only the typed physical progress is public. The original exception
+        # may contain private SQLite data and is never serialized or printed.
+        emit(_result(
+            status="error", verb=verb,
+            summary="Owner content storage maintenance did not complete; inspect whether reclamation committed before compaction failed.",
+            data=exc.report.to_mapping(),
+            errors=[{"code": exc.code, "message": "Inspect the exact physical progress before a same-cut resume; no automatic retry occurred."}],
+        ))
+        return 1
     except CheckpointCommittedSourceHandoffError as exc:
         checkpoint = deep_thaw(exc.checkpoint)
         payload = _result(

@@ -36,6 +36,7 @@ from .mission_frontier import (
     read_strategy_revision,
 )
 from .json_support import canonical_json_bytes
+from .mission_operation_contract import ROOT_RETRIEVE_MODES
 from .research_model import deep_thaw
 from .workspace_schema import IdentityKind, TypedWorkspaceId
 from .workspace_store import (
@@ -223,15 +224,10 @@ _ROLES = {
     "revival_conditions": "revival_ground",
     "owner_refs": "strategy_owner_ref",
 }
-ROOT_RETRIEVAL_MODES = (
-    "read",
-    "search",
-    "inventory",
-    "checkpoint",
-    "changes_since_checkpoint",
-    "hooks",
-    "captures",
-    "proof_attention",
+# Preserve the orientation's discovery subset; committed command lookup remains
+# the existing explicit reconciliation route.
+ROOT_RETRIEVAL_MODES = tuple(
+    mode for mode in ROOT_RETRIEVE_MODES if mode != "publication_result"
 )
 
 
@@ -1371,6 +1367,14 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
         continuity["checkpoint_attention"]["retrieve_call"] = None
     recommended = []
     if not closeout:
+        # A discovery entry, not a claim that any output exists or requires
+        # promotion. Pending means already saved, not queued for preservation.
+        # No checkpoint filter: earlier failed work may remain unincorporated.
+        recommended.append(_call(
+            "captures",
+            "Discover saved unincorporated outputs, including failed-epoch contributions, before choosing what to build on; inspect their meaning rather than treating them as established results.",
+            view="all", pending_state="current_pending", capture_kinds=["output"], page_size=25,
+        ))
         if mission_strategy_roots_changed:
             recommended.append(
                 continuity["mission_strategy_changes_since_checkpoint"]["retrieve_call"]

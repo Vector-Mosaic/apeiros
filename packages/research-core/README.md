@@ -6,6 +6,23 @@ operational control, recovery, and exact settlement. It does not decide whether
 a mathematical claim is true, publish a result, or silently promote work into
 the canonical mathematical record.
 
+Every active Mission worker, including helpers and specialist reviewers, can
+read the same current and historical research. Read access does not grant
+Strategy writes or admission authority. The executive can follow retained
+Strategy revisions, their exact sources and predecessor relationships when
+continuing a mission. Captured worker output remains available before an
+executive incorporates it into a scientific conclusion.
+
+The SQLite content index uses lossless page encoding and reclaims obsolete
+physical index blocks while retaining logical research history. The explicit
+`owner-maintain-owner-content-storage` CLI operation binds the selected
+workspace, project, Mission, release and expected Store cut; it preserves a
+stopped writer's custody and never starts research. Optional numeric operation
+timings support diagnosis without exposing research text.
+
+This release keeps the established Python/SQLite engine. The separate native
+Rust index and retained-corpus rebuild investigation is not included or required.
+
 Formal execution is an optional, explicit Host operational action. It is not a
 tenth Mission semantic operation and is never an automatic scheduler. Its
 current lifecycle is:

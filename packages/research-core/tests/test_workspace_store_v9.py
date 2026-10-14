@@ -374,7 +374,7 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
             for migration in load_migrations()[:8]
         }
         self.assertEqual(actual, _LEGACY_MIGRATION_DIGESTS)
-        self.assertEqual(APPLICATION_VERSION, "research-workspace-mission-runtime-v1")
+        self.assertEqual(APPLICATION_VERSION, "research-workspace-mission-runtime-v3")
         self.assertEqual(
             LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
             "research-workspace-mission-runtime-v1",

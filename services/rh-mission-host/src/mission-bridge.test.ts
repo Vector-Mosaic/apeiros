@@ -137,6 +137,80 @@ function bridgeFixture(prefix: string): { root: string; config: MissionBridgeCon
   }
 }
 
+test('Python bridge preflights through the pure owner route and keeps diagnostics out of scientific results', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-preflight-')
+  const actions: string[] = []
+  const scientific = { schema_version: 'fixture.semantic', exact: 'unchanged mathematical bytes' }
+  const timings = { semantic_dispatch: { calls: 1, failed_calls: 0,
+    wall_inclusive_seconds: 2.5, cpu_inclusive_seconds: 1.75 },
+    ...Object.fromEntries([
+      'index_event_preimages', 'index_page_pack', 'index_page_persist', 'index_lifetime_edges',
+    ].map((stage) => [stage, { calls: 2, failed_calls: 0,
+      wall_inclusive_seconds: 0.125, cpu_inclusive_seconds: 0.1 }])) }
+  let diagnostic: unknown = timings
+  let ownerFailed = false
+  const timingRequests: boolean[] = []
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    const input = JSON.parse(fs.readFileSync(args[args.indexOf('--request') + 1]!, 'utf8'))
+    actions.push(input.action)
+    assert.deepEqual(Object.keys(input).sort(), ['action', 'binding',
+      ...(Object.hasOwn(input, 'include_owner_stage_timings') ? ['include_owner_stage_timings'] : []),
+      'payload', 'schema_version'])
+    if (Object.hasOwn(input, 'include_owner_stage_timings')) assert.equal(input.include_owner_stage_timings, true)
+    timingRequests.push(input.include_owner_stage_timings === true)
+    assert.equal(Object.hasOwn(input.payload, 'include_owner_stage_timings'), false)
+    const data = input.action === 'validate_semantic_request' ? { valid: true } : scientific
+    writeResponse(args, { ...ownerEnvelope(data),
+      ...(input.include_owner_stage_timings ? { owner_stage_timings: diagnostic } : {}),
+      ...(ownerFailed ? { status: 'error', errors: [{ code: 'fixture_owner_failure', message: 'Owner failure unchanged.' }] } : {}) })
+    return { exitCode: ownerFailed ? 1 : 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+  try {
+    await bridge.validateSemanticRequest({ operation: 'record_context', input: {} })
+    const observed: unknown[] = []
+    const binding = { rootThreadId: 'root', executiveEpochId: 'epoch' }
+    assert.deepEqual(await bridge.executeSemanticOperation({}, binding), scientific)
+    assert.deepEqual(timingRequests, [false, false])
+    assert.deepEqual(await bridge.executeSemanticOperation({}, binding, undefined, undefined, undefined,
+      (value) => { observed.push(value) }), scientific)
+    assert.equal(timingRequests.at(-1), true)
+    assert.deepEqual([...observed], [timings])
+    for (const invalid of [
+      { arbitrary_scientific_text: 'must not pass as diagnostics' },
+      { semantic_dispatch: { ...timings.semantic_dispatch, calls: '1' } },
+      { semantic_dispatch: { ...timings.semantic_dispatch, calls: 0 } },
+      { semantic_dispatch: { ...timings.semantic_dispatch, failed_calls: 2 } },
+      { semantic_dispatch: { ...timings.semantic_dispatch, wall_inclusive_seconds: -1 } },
+      { semantic_dispatch: { ...timings.semantic_dispatch, cpu_inclusive_seconds: null } },
+      { semantic_dispatch: { ...timings.semantic_dispatch, arbitrary: 'source text' } },
+    ]) {
+      diagnostic = invalid
+      assert.deepEqual(await bridge.executeSemanticOperation({}, binding, undefined, undefined, undefined,
+        (value) => { observed.push(value) }), scientific)
+      assert.deepEqual([...observed], [timings])
+    }
+    diagnostic = timings
+    assert.deepEqual(await bridge.executeSemanticOperation({}, binding, undefined, undefined, undefined,
+      () => { throw new Error('observation unavailable') }), scientific)
+    assert.deepEqual(await bridge.captureNativeMaterialObservation({}, binding, undefined,
+      (value) => { observed.push(value) }), scientific)
+    assert.equal(timingRequests.at(-1), true)
+    assert.deepEqual([...observed], [timings, timings])
+    ownerFailed = true
+    await assert.rejects(bridge.executeSemanticOperation({}, binding),
+      (error: unknown) => error instanceof MissionBridgeError && error.exitCode === 1 &&
+        error.ownerErrors.some((item) => (item as JsonObject).code === 'fixture_owner_failure'))
+    assert.equal(timingRequests.at(-1), false)
+    await assert.rejects(bridge.executeSemanticOperation({}, binding, undefined, undefined, undefined,
+      (value) => { observed.push(value) }),
+      (error: unknown) => error instanceof MissionBridgeError && error.exitCode === 1 &&
+        error.ownerErrors.some((item) => (item as JsonObject).code === 'fixture_owner_failure'))
+    assert.equal(timingRequests.at(-1), true)
+    assert.deepEqual([...observed], [timings, timings, timings])
+    assert.equal(actions[0], 'validate_semantic_request')
+  } finally { fs.rmSync(fixture.root, { recursive: true, force: true }) }
+})
+
 test('Python bridge reconciles only exact stale bridge files before its first invocation', async () => {
   const fixture = bridgeFixture('rh-mission-bridge-stale-files-')
   const staleRequestPath = path.join(
@@ -386,41 +460,6 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
   assert.throws(() => bridge.executeSemanticOperation(request, { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' },
     undefined, { cursor_mac_key: 'SECRET_INVALID_KEY' }), /^Error: Private root query signing context is invalid$/)
 
-  const grantRequest = {
-    child_thread_id: 'thread.history',
-    assignment_mode: 'historical_opportunity_scout',
-    assignment: 'Search retained history for one overlooked composable route.',
-    context: { id: 'context:history-scout', revision: 1 },
-    source_families: ['branches', 'evidence'],
-    raw_body_policy: 'metadata_only',
-  }
-  capturedRequest = undefined
-  await bridge.issueHistoricalReadGrant(grantRequest, {
-    rootThreadId: 'thread.root',
-    executiveEpochId: 'epoch.root',
-    childThreadId: 'thread.history',
-    parentThreadId: 'thread.root',
-    depth: 1,
-  })
-  assert.deepEqual(capturedRequest, {
-    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
-    action: 'issue_historical_read_grant',
-    binding: {
-      project_id: 'project.rh',
-      mission_id: 'mission.rh',
-    },
-    payload: {
-      request: grantRequest,
-      binding: {
-        rootThreadId: 'thread.root',
-        executiveEpochId: 'epoch.root',
-        childThreadId: 'thread.history',
-        parentThreadId: 'thread.root',
-        depth: 1,
-      },
-    },
-  })
-
   const candidateA1GrantRequest = {
     child_thread_id: 'thread.a1-review',
     assignment: 'Independently reconstruct the exact frozen complete-target claim.',
@@ -454,42 +493,6 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
         childThreadId: 'thread.a1-review',
         parentThreadId: 'thread.root',
         depth: 1,
-      },
-    },
-  })
-
-  const grant = {
-    grant_id: 'grant.history.1',
-    assignment_id: 'assignment.history.1',
-  }
-  capturedRequest = undefined
-  await bridge.executeDelegatedRead(request, grant, {
-    rootThreadId: 'thread.root',
-    executiveEpochId: 'epoch.root',
-    callerThreadId: 'thread.history',
-    parentThreadId: 'thread.root',
-    depth: 1,
-    turnId: 'turn.history.1',
-    grantId: 'grant.history.1',
-  })
-  assert.deepEqual(capturedRequest, {
-    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
-    action: 'execute_delegated_read',
-    binding: {
-      project_id: 'project.rh',
-      mission_id: 'mission.rh',
-    },
-    payload: {
-      request,
-      grant,
-      binding: {
-        rootThreadId: 'thread.root',
-        executiveEpochId: 'epoch.root',
-        callerThreadId: 'thread.history',
-        parentThreadId: 'thread.root',
-        depth: 1,
-        turnId: 'turn.history.1',
-        grantId: 'grant.history.1',
       },
     },
   })
@@ -816,55 +819,7 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
   assert.deepEqual(fs.readdirSync(runtimeDir), [])
 })
 
-test('Python bridge issues research reads through the exact direct-child grant action', async () => {
-  const fixture = bridgeFixture('rh-mission-bridge-research-grant-')
-  const request = {
-    child_thread_id: 'thread.research',
-    assignment: 'Investigate one ordinary mathematical branch using its declared sources.',
-    source_families: ['branches', 'evidence', 'missions', 'sessions'],
-    raw_body_policy: 'metadata_only',
-  }
-  const binding = {
-    rootThreadId: 'thread.root',
-    executiveEpochId: 'epoch.root',
-    childThreadId: 'thread.research',
-    parentThreadId: 'thread.root',
-    depth: 1,
-  }
-  const grant = {
-    schema_version: 'mathematical_research.research_read_grant.v1',
-    project_id: fixture.config.projectId,
-    mission_id: fixture.config.missionId,
-    executive_epoch_id: binding.executiveEpochId,
-    root_thread_id: binding.rootThreadId,
-    child_thread_id: binding.childThreadId,
-    parent_thread_id: binding.parentThreadId,
-    direct_depth: 1,
-    grant_id: 'd'.repeat(64),
-    assignment_id: 'assignment.research.1',
-    assignment: request.assignment,
-    source_families: request.source_families,
-    raw_body_policy: request.raw_body_policy,
-    allowed_modes: ['usage', 'retrieve'],
-  }
-  let capturedRequest: unknown
-  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
-    capturedRequest = JSON.parse(fs.readFileSync(args[args.indexOf('--request') + 1], 'utf8'))
-    writeResponse(args, ownerEnvelope(grant))
-    return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
-  })
-
-  assert.deepEqual(await bridge.issueResearchReadGrant(request, binding), grant)
-  assert.deepEqual(capturedRequest, {
-    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
-    action: 'issue_research_read_grant',
-    binding: { project_id: fixture.config.projectId, mission_id: fixture.config.missionId },
-    payload: { request, binding },
-  })
-  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
-})
-
-test('Python bridge keeps research query custody separate from the exact assignment and read request', async () => {
+test('Python bridge carries shared research reads without grants and keeps query custody private', async () => {
   const fixture = bridgeFixture('rh-mission-bridge-research-read-')
   const request = {
     mode: 'retrieve',
@@ -877,43 +832,25 @@ test('Python bridge keeps research query custody separate from the exact assignm
       cursor: 'opaque.research.cursor',
     },
   }
-  const grant = {
-    schema_version: 'mathematical_research.research_read_grant.v1',
-    project_id: fixture.config.projectId,
-    mission_id: fixture.config.missionId,
-    executive_epoch_id: 'epoch.root',
-    root_thread_id: 'thread.root',
-    child_thread_id: 'thread.research',
-    parent_thread_id: 'thread.root',
-    direct_depth: 1,
-    grant_id: 'd'.repeat(64),
-    assignment_id: 'assignment.research.1',
-    assignment: 'Investigate the current branch obstruction.',
-    source_families: ['evidence'],
-    raw_body_policy: 'metadata_only',
-    allowed_modes: ['usage', 'retrieve'],
-  }
   const binding = {
     rootThreadId: 'thread.root',
     executiveEpochId: 'epoch.root',
-    callerThreadId: 'thread.research',
-    parentThreadId: 'thread.root',
-    depth: 1,
-    turnId: 'turn.research.2',
-    grantId: grant.grant_id,
-    assignmentId: grant.assignment_id,
+    callerThreadId: 'thread.helper',
+    parentThreadId: 'thread.research',
+    depth: 2,
   }
   const context = { cursor_mac_key: 'c'.repeat(64) }
   const result = {
-    schema_version: 'mathematical_research.research_read_result.v1',
-    grant_id: grant.grant_id,
-    assignment_id: grant.assignment_id,
+    schema_version: 'mathematical_research.research_read_result.v2',
+    project_id: fixture.config.projectId,
+    mission_id: fixture.config.missionId,
+    executive_epoch_id: binding.executiveEpochId,
+    child_thread_id: binding.callerThreadId,
     mode: request.mode,
     project_commit_cut: 7,
     result: { items: [], next_cursor: null },
   }
   const originalRequest = structuredClone(request)
-  const originalGrant = structuredClone(grant)
   let capturedRequest: unknown
   const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
     capturedRequest = JSON.parse(fs.readFileSync(args[args.indexOf('--request') + 1], 'utf8'))
@@ -921,26 +858,24 @@ test('Python bridge keeps research query custody separate from the exact assignm
     return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
   })
 
-  assert.deepEqual(await bridge.executeResearchRead(request, grant, binding, undefined, context), result)
+  assert.deepEqual(await bridge.executeResearchRead(request, binding, undefined, context), result)
   assert.deepEqual(capturedRequest, {
     schema_version: 'mathematical_research.mission_host_bridge_request.v1',
     action: 'execute_research_read',
     binding: { project_id: fixture.config.projectId, mission_id: fixture.config.missionId },
-    payload: { request, grant, binding, research_query_context: context },
+    payload: { request, binding, research_query_context: context },
   })
   assert.deepEqual(request, originalRequest)
-  assert.deepEqual(grant, originalGrant)
   assert.equal(JSON.stringify(request).includes(context.cursor_mac_key), false)
-  assert.equal(JSON.stringify(grant).includes(context.cursor_mac_key), false)
   assert.equal(JSON.stringify(result).includes(context.cursor_mac_key), false)
   assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
 })
 
-test('Python bridge preserves an owner rejection of the exact research assignment binding', async () => {
-  const fixture = bridgeFixture('rh-mission-bridge-research-assignment-')
+test('Python bridge preserves an owner rejection of a stale shared-research epoch binding', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-research-epoch-')
   const ownerError = {
-    code: 'research_read_grant_invalid',
-    message: 'Research grant differs from its exact live caller/assignment binding.',
+    code: 'research_read_binding_invalid',
+    message: 'Shared research read does not name the live Mission epoch.',
   }
   let capturedBinding: unknown
   const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
@@ -955,19 +890,15 @@ test('Python bridge preserves an owner rejection of the exact research assignmen
   })
   const binding = {
     rootThreadId: 'thread.root',
-    executiveEpochId: 'epoch.root',
+    executiveEpochId: 'epoch.previous',
     callerThreadId: 'thread.research',
     parentThreadId: 'thread.root',
     depth: 1,
-    turnId: 'turn.research.2',
-    grantId: 'd'.repeat(64),
-    assignmentId: 'assignment.research.other',
   }
 
   await assert.rejects(
     () => bridge.executeResearchRead(
       { mode: 'usage' },
-      { grant_id: binding.grantId, assignment_id: 'assignment.research.1' },
       binding,
       undefined,
       { cursor_mac_key: 'c'.repeat(64) },

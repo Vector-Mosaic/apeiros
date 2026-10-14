@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -188,6 +188,7 @@ class RhMissionCliTests(unittest.TestCase):
                 "owner-migrate-model-policy",
                 "owner-bind-scientific-context",
                 "owner-revise-scientific-context",
+                "owner-maintain-owner-content-storage",
                 "owner-reauthorize-mission",
                 "host-bridge",
                 "orient",
@@ -209,6 +210,9 @@ class RhMissionCliTests(unittest.TestCase):
         self.assertEqual(
             payload["host_bridge"]["actions"],
             {
+                "validate_semantic_request": {
+                    "owner_method": "validate_semantic_request"
+                },
                 "authorize_executive_epoch": {
                     "owner_method": "authorize_executive_epoch_from_owner"
                 },
@@ -221,17 +225,8 @@ class RhMissionCliTests(unittest.TestCase):
                 "execute_semantic_operation": {
                     "owner_method": "execute_semantic_operation"
                 },
-                "issue_research_read_grant": {
-                    "owner_method": "issue_research_read_grant"
-                },
                 "execute_research_read": {
                     "owner_method": "execute_research_read"
-                },
-                "issue_historical_read_grant": {
-                    "owner_method": "issue_historical_read_grant"
-                },
-                "execute_delegated_read": {
-                    "owner_method": "execute_delegated_read"
                 },
                 "issue_candidate_a1_review_grant": {
                     "owner_method": "issue_candidate_a1_review_grant"
@@ -2074,161 +2069,19 @@ class RhMissionCliTests(unittest.TestCase):
             ],
         )
 
-    def test_host_bridge_issues_and_executes_exact_delegated_historical_reads(
-        self,
-    ) -> None:
+    def test_host_bridge_executes_shared_research_reads_for_workers_and_helpers(self) -> None:
         epoch, epoch_handle = _epoch_projection()
-        grant_request = {
-            "child_thread_id": "thread.history",
-            "assignment_mode": "historical_opportunity_scout",
-            "assignment": "Search prior branches for a missing compatible estimate.",
-            "context": {"id": "context:history-search", "revision": 1},
-            "source_families": ["branches", "evidence"],
-            "raw_body_policy": "metadata_only",
-        }
-        grant_binding = {
-            "rootThreadId": "thread.root",
-            "executiveEpochId": epoch_handle,
-            "childThreadId": "thread.history",
-            "parentThreadId": "thread.root",
-            "depth": 1,
-        }
-        grant = {
-            "schema_version": "mathematical_research.historical_read_grant.v1",
-            "grant_id": "a" * 64,
-            "assignment_id": "b" * 64,
-        }
-        delegated_requests = (
-            _request(
-                "retrieve",
-                {
-                    "mode": "history_inventory",
-                    "purpose": "Page the granted fixed-cut retained history.",
-                    "page_size": 25,
-                },
-            ),
-            _request(
-                "retrieve",
-                {
-                    "mode": "history_search",
-                    "purpose": "Search the granted fixed-cut retained history.",
-                    "query": "retained bridge",
-                    "fields": ["content"],
-                },
-            ),
-            _request(
-                "retrieve",
-                {
-                    "mode": "history_read",
-                    "purpose": "Read one exact granted historical owner.",
-                    "ids": ["branch:branch.history@1"],
-                    "include_raw_bodies": False,
-                },
-            ),
-            _request(
-                "retrieve",
-                {
-                    "mode": "history_traverse",
-                    "purpose": "Traverse one exact granted historical edge.",
-                    "ids": ["branch:branch.history@1"],
-                    "relationship_kinds": ["revision_predecessor"],
-                },
-            ),
+        query_context = {"cursor_mac_key": "ce" * 32}
+        calls: list[dict[str, object]] = []
+        selections = (
+            {"mode": "history_inventory", "purpose": "Find retained sources.", "page_size": 1},
+            {"mode": "history_search", "purpose": "Find retained sources.",
+             "query": "retained bridge", "fields": ["content"]},
+            {"mode": "history_read", "purpose": "Read exact retained sources.",
+             "ids": ["branch:branch.history@1"], "include_raw_bodies": True},
+            {"mode": "history_traverse", "purpose": "Follow exact retained relationships.",
+             "ids": ["branch:branch.history@1"], "relationship_kinds": ["revision_predecessor"]},
         )
-        delegated_binding = {
-            "rootThreadId": "thread.root",
-            "executiveEpochId": epoch_handle,
-            "callerThreadId": "thread.history",
-            "parentThreadId": "thread.root",
-            "depth": 1,
-            "turnId": "turn.history.1",
-            "grantId": "a" * 64,
-        }
-        grant_owner_binding = {
-            "project_id": "project.rh",
-            "mission_id": "mission.1",
-            "executive_epoch_id": epoch_handle,
-            "root_thread_id": "thread.root",
-            "actual_child_thread_id": "thread.history",
-            "actual_parent_thread_id": "thread.root",
-            "actual_depth": 1,
-        }
-        delegated_owner_binding = {
-            **grant_owner_binding,
-            "actual_child_thread_id": "thread.history",
-            "expected_grant_id": "a" * 64,
-        }
-        delegated_result = {
-            "schema_version": TOOL.MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
-            "operation": "retrieve",
-            "status": "completed",
-            "result": {
-                "view": "historical",
-                "purpose": "Orient the bounded historical assignment.",
-                "mode": "history_inventory",
-                "project_commit_cut": 7,
-                "source_families": ["branches", "evidence"],
-                "raw_body_policy": "metadata_only",
-                "coverage": {
-                    "meaning": "All authorized retained items at the fixed cut.",
-                    "omissions": [],
-                    "limits": ["No raw capture bodies were authorized."],
-                },
-                "orientation": {
-                    "schema_version": "mathematical_research.historical_orientation.v2",
-                    "mission_purpose": "Advance the parent mathematical question.",
-                    "proof_boundary": "Only exact independent reconstruction establishes proof.",
-                    "context_id": "context:history-search",
-                    "context_revision": 1,
-                    "context_purpose": "Test one bounded historical opportunity.",
-                    "question": "Which retained route now composes?",
-                    "bottleneck_or_search_lens": (
-                        "Search prior branches for a missing compatible estimate."
-                    ),
-                    "assignment_mode": "historical_opportunity_scout",
-                    "assignment": (
-                        "Search prior branches for a missing compatible estimate."
-                    ),
-                    "source_families": ["branches", "evidence"],
-                    "indispensable_ground": [
-                        {
-                            "id": "branch:active-route",
-                            "revision": 1,
-                            "why": "Defines the current missing estimate.",
-                        }
-                    ],
-                    "current_owner_references": [
-                        {
-                            "id": "branch:active-route",
-                            "revision": 1,
-                            "retrieval": "exact owner revision",
-                            "provenance": "current Context ground",
-                        }
-                    ],
-                    "known_omissions": [],
-                    "restricted_uses": [],
-                    "restrictions": [],
-                    "invalidation_conditions": [],
-                    "coverage_limits": ["No raw capture bodies were authorized."],
-                    "assignment_ground": [
-                        {
-                            "id": "branch:active-route@1",
-                            "kind": "branch",
-                            "title": "Active route",
-                            "readable_content": "Current route boundary.",
-                            "completeness": "structured_view",
-                        }
-                    ],
-                    "retrieval_routes": [
-                        "history_inventory: page the authorized retained handles at the fixed cut"
-                    ],
-                },
-                "items": [],
-                "next_cursor": None,
-            },
-            "error": None,
-        }
-        calls: list[tuple[str, object]] = []
 
         class Facade:
             @staticmethod
@@ -2236,129 +2089,80 @@ class RhMissionCliTests(unittest.TestCase):
                 return epoch
 
             @staticmethod
-            def issue_historical_read_grant(
-                request: object, *, binding: object
+            def execute_research_read(
+                request: object, *, binding: object, research_query_context: object
             ) -> dict[str, object]:
-                calls.append(("grant", {"request": request, "binding": binding}))
-                return grant
-
-            @staticmethod
-            def execute_delegated_read(
-                request: object, *, grant: object, binding: object
-            ) -> dict[str, object]:
-                calls.append(
-                    (
-                        "read",
-                        {"request": request, "grant": grant, "binding": binding},
-                    )
-                )
-                response = json.loads(json.dumps(delegated_result))
-                response["result"]["mode"] = request["input"]["mode"]
-                return response
-
-        exit_code, result = self._run_bridge(
-            _bridge_request(
-                "issue_historical_read_grant",
-                {"request": grant_request, "binding": grant_binding},
-            ),
-            Facade(),
-        )
-        self.assertEqual(exit_code, 0, result)
-        self.assertEqual(result["data"], grant)
-
-        for delegated_request in delegated_requests:
-            with self.subTest(mode=delegated_request["input"]["mode"]):
-                self.assertEqual(
-                    TOOL.deep_thaw(
-                        TOOL.validate_historical_read_request(delegated_request)
-                    ),
-                    delegated_request,
-                )
-                with self.assertRaises(TOOL.MissionOperationContractError):
-                    TOOL.validate_semantic_request(delegated_request)
-                exit_code, result = self._run_bridge(
-                    _bridge_request(
-                        "execute_delegated_read",
-                        {
-                            "request": delegated_request,
-                            "grant": grant,
-                            "binding": delegated_binding,
-                        },
-                    ),
-                    Facade(),
-                )
-                self.assertEqual(exit_code, 0, result)
-                self.assertEqual(
-                    result["data"]["result"]["mode"],
-                    delegated_request["input"]["mode"],
-                )
-        self.assertEqual(
-            calls,
-            [
-                (
-                    "grant",
-                    {"request": grant_request, "binding": grant_owner_binding},
-                ),
-                *(
-                    (
-                        "read",
-                        {
-                            "request": delegated_request,
-                            "grant": grant,
-                            "binding": delegated_owner_binding,
-                        },
-                    )
-                    for delegated_request in delegated_requests
-                ),
-            ],
-        )
-
-        missing_grant_identity = json.loads(
-            json.dumps(
-                {
-                    "request": delegated_requests[0],
-                    "grant": grant,
-                    "binding": delegated_binding,
+                calls.append({"request": request, "binding": binding,
+                              "research_query_context": research_query_context})
+                return {
+                    "schema_version": "mathematical_research.research_read_result.v2",
+                    "project_id": "project.rh", "mission_id": "mission.1",
+                    "executive_epoch_id": epoch_handle,
+                    "child_thread_id": binding["actual_child_thread_id"],
+                    "mode": "retrieve", "project_commit_cut": 7,
+                    "result": {
+                        "view": "historical", "purpose": request["selection"]["purpose"],
+                        "mode": request["selection"]["mode"], "project_commit_cut": 7,
+                        "source_families": ["branches", "evidence"],
+                        "coverage": {"meaning": "Retained items at this query cut.",
+                                     "omissions": [], "limits": []},
+                        "orientation": None,
+                        "items": [], "next_cursor": None,
+                    },
                 }
-            )
-        )
-        del missing_grant_identity["binding"]["grantId"]
-        exit_code, result = self._run_bridge(
-            _bridge_request("execute_delegated_read", missing_grant_identity),
-            Facade(),
-        )
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(
-            result["errors"][0]["code"], "mission_host_bridge_request_invalid"
-        )
 
-        wrong_child = json.loads(
-            json.dumps({"request": grant_request, "binding": grant_binding})
-        )
-        wrong_child["binding"]["childThreadId"] = "thread.sibling"
-        exit_code, result = self._run_bridge(
-            _bridge_request("issue_historical_read_grant", wrong_child),
-            Facade(),
-        )
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(
-            result["errors"][0]["code"], "mission_host_bridge_binding_mismatch"
-        )
+        for child, parent, depth in (
+            ("thread.research", "thread.root", 1),
+            ("thread.helper", "thread.research", 2),
+            ("thread.a1-review", "thread.root", 1),
+        ):
+            causal = {
+                "rootThreadId": "thread.root", "executiveEpochId": epoch_handle,
+                "callerThreadId": child, "parentThreadId": parent,
+                "depth": depth,
+            }
+            owner_binding = {
+                "project_id": "project.rh", "mission_id": "mission.1",
+                "executive_epoch_id": epoch_handle, "root_thread_id": "thread.root",
+                "actual_child_thread_id": child, "actual_parent_thread_id": parent,
+                "actual_depth": depth,
+            }
+            for selection in selections:
+                request = {"mode": "retrieve", "selection": selection}
+                with self.subTest(child=child, mode=selection["mode"]):
+                    exit_code, result = self._run_bridge(
+                        _bridge_request("execute_research_read", {
+                            "request": request, "binding": causal,
+                            "research_query_context": query_context,
+                        }), Facade(),
+                    )
+                    self.assertEqual(exit_code, 0, result)
+                    self.assertEqual(result["data"]["result"]["mode"], selection["mode"])
+                    self.assertEqual(calls[-1], {"request": request, "binding": owner_binding,
+                                                "research_query_context": query_context})
+                    self.assertNotIn("grant_id", result["data"])
+                    self.assertNotIn("assignment_id", result["data"])
 
-        write_request = _strategy_request()
-        exit_code, result = self._run_bridge(
-            _bridge_request(
-                "execute_delegated_read",
-                {
-                    "request": write_request,
-                    "grant": grant,
-                    "binding": delegated_binding,
-                },
-            ),
-            Facade(),
-        )
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(result["errors"][0]["code"], "mission_operation_not_allowed")
+        for changed in ({"rootThreadId": "thread.other"}, {"depth": 0}):
+            with self.subTest(invalid_binding=changed):
+                exit_code, result = self._run_bridge(
+                    _bridge_request("execute_research_read", {
+                        "request": {"mode": "retrieve", "selection": selections[0]},
+                        "binding": {**causal, **changed},
+                        "research_query_context": query_context,
+                    }), Facade(),
+                )
+                self.assertEqual(exit_code, 1, result)
+
+        for invalid in ({"mode": "record_strategy"}, _strategy_request()):
+            with self.subTest(write_request=invalid):
+                exit_code, result = self._run_bridge(
+                    _bridge_request("execute_research_read", {
+                        "request": invalid, "binding": causal,
+                        "research_query_context": query_context,
+                    }), Facade(),
+                )
+                self.assertEqual(exit_code, 1, result)
 
     def test_host_bridge_issues_and_executes_exact_candidate_a1_review(self) -> None:
         epoch, epoch_handle = _epoch_projection()
@@ -3089,6 +2893,62 @@ class RhMissionCliTests(unittest.TestCase):
             "C:\\rh-mission\\workspace", "project.rh", "mission.1"
         )
 
+    def test_host_bridge_pure_preflight_uses_semantic_owner_without_opening_workspace(self) -> None:
+        from research_core.mission_operation_contract import project_model_usage
+        valid = _strategy_request()
+        evidence = TOOL.deep_thaw(project_model_usage(for_operation="interpret_material"))["examples"][0]["call"]["input"]
+        evidence["expected_head"] = None
+        invalid = _request("interpret_material", evidence)
+        with tempfile.TemporaryDirectory() as temporary:
+            request_path = Path(temporary) / "preflight.json"
+            arguments = SimpleNamespace(request=str(request_path.resolve()))
+            options = {"workspace_root": str(Path(temporary) / "absent-workspace"),
+                       "project_id": "project.rh", "mission_id": "mission.1"}
+            with patch.object(TOOL.MissionInterface, "open", side_effect=AssertionError("preflight opened Store")) as opened:
+                request_path.write_text(json.dumps(_bridge_request("validate_semantic_request", {"request": valid})), encoding="utf-8")
+                self.assertEqual(TOOL._run_host_bridge(arguments, options), {"valid": True})
+                request_path.write_text(json.dumps(_bridge_request("validate_semantic_request", {"request": invalid})), encoding="utf-8")
+                with self.assertRaises(TOOL.MissionOperationContractError) as rejected:
+                    TOOL._run_host_bridge(arguments, options)
+                self.assertIn("must be supplied together", str(rejected.exception))
+                opened.assert_not_called()
+
+    def test_host_bridge_stage_timings_are_private_and_leave_semantic_data_unchanged(self) -> None:
+        owner_data = {"preserved": "exact scientific result"}
+        closed_keys = {"schema_version", "tool_id", "status", "verb", "summary", "data", "warnings", "errors"}
+        for opt_in in (None, False, True):
+            for failed in (False, True):
+                with self.subTest(opt_in=opt_in, failed=failed):
+                    request = _bridge_request("reconstruct", {})
+                    if opt_in is not None:
+                        request["include_owner_stage_timings"] = opt_in
+                    error = TOOL.MissionInterfaceError("fixture_owner_failure", "Owner failure unchanged.")
+                    reconstruct = Mock(side_effect=error if failed else None, return_value=owner_data)
+                    with patch.object(TOOL, "capture_operation_timing", wraps=TOOL.capture_operation_timing) as capture:
+                        code, result = self._run_bridge(request, SimpleNamespace(reconstruct=reconstruct))
+                    self.assertEqual(code, 1 if failed else 0)
+                    self.assertEqual(result["status"], "error" if failed else "ok")
+                    self.assertEqual(capture.call_count, int(opt_in is True))
+                    self.assertEqual(set(result), closed_keys | ({"owner_stage_timings"} if opt_in else set()))
+                    self.assertNotIn("owner_stage_timings", result["data"])
+                    if opt_in:
+                        stage = result["owner_stage_timings"]["bridge_dispatch"]
+                        self.assertEqual(set(stage), {"calls", "failed_calls", "wall_inclusive_seconds", "cpu_inclusive_seconds"})
+                        self.assertEqual(stage["calls"], 1)
+                        self.assertEqual(stage["failed_calls"], int(failed))
+                    if failed:
+                        self.assertEqual(result["errors"][0]["code"], "fixture_owner_failure")
+                    else:
+                        self.assertEqual(result["data"], owner_data)
+
+        for invalid in (None, 0, 1, "true", {}, []):
+            with self.subTest(invalid=invalid), patch.object(TOOL.MissionInterface, "open") as opened:
+                request = {**_bridge_request("reconstruct", {}), "include_owner_stage_timings": invalid}
+                with self.assertRaises(TOOL.MissionInterfaceError) as rejected:
+                    TOOL._parse_host_bridge_request(request, project_id="project.rh", mission_id="mission.1")
+                self.assertEqual(rejected.exception.code, "mission_host_bridge_request_invalid")
+                opened.assert_not_called()
+
     def test_host_bridge_rejects_shape_identity_and_epoch_mismatches(self) -> None:
         epoch, epoch_handle = _epoch_projection()
         facade = SimpleNamespace(
@@ -3607,6 +3467,104 @@ class RhMissionCliTests(unittest.TestCase):
             payload["errors"][0]["missing_owner_primitives"],
             ["execute_semantic_operation"],
         )
+
+
+class OwnerContentStorageMaintenanceAdapterTests(unittest.TestCase):
+    """Explicit installation selectors with a fake Store; no database conversion."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.release = "a" * 40
+        self.request = {
+            "schema_version": "mathematical_research.owner_content_storage_maintenance_request.v1",
+            "project_id": "project.public-fixture", "mission_id": "mission.public-fixture",
+            "workspace_root": str(self.root), "target_release_sha": self.release,
+            "expected_project_commit": 7, "expected_root_digest": "b" * 64,
+            "expected_canonical_authority_digest": "c" * 64, "compact": True,
+        }
+        self.report = {"phase": "complete", "converted_rows": 9, "committed_batches": 1}
+        self.store = Mock()
+        self.store.read_metadata.return_value = {"current_writer_epoch": None}
+        self.store.maintain_owner_content_storage.return_value.to_mapping.return_value = self.report
+        self.constructor = self.enterContext(patch.object(TOOL, "WorkspaceStore", return_value=self.store))
+        self.enterContext(patch.object(TOOL, "_read_request", side_effect=lambda _: dict(self.request)))
+        self.enterContext(patch.object(TOOL, "_read_owner_release_commit", return_value=self.release))
+        self.enterContext(patch.object(TOOL.MissionInterface, "open", side_effect=AssertionError("must not open the Mission")))
+        self.principal = object()
+        self.attest = self.enterContext(patch.object(TOOL, "attest_current_principal", return_value=self.principal))
+
+    def invoke(self):
+        output, error = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(error):
+            exit_code = TOOL.main([
+                "owner-maintain-owner-content-storage", "--request", str(self.root / "maintenance-request.json"),
+                "--workspace-root", str(self.root), "--project-id", "project.public-fixture",
+                "--mission-id", "mission.public-fixture", "--format", "json",
+            ])
+        self.assertEqual(error.getvalue(), "")
+        return exit_code, json.loads(output.getvalue())
+
+    def test_exact_selected_owner_forwards_only_store_maintenance_arguments(self):
+        exit_code, result = self.invoke()
+        self.assertEqual((exit_code, result["status"], result["data"]), (0, "ok", self.report))
+        self.constructor.assert_called_once()
+        self.assertEqual(self.constructor.call_args.args[1], "project.public-fixture")
+        self.store.maintain_owner_content_storage.assert_called_once_with(
+            expected_project_commit=7, expected_root_digest="b" * 64,
+            expected_canonical_authority_digest="c" * 64, compact=True, retained_writer_lease=None,
+        )
+        self.attest.assert_not_called()
+        self.store.reissue_writer_lease.assert_not_called()
+        self.assertNotIn("owner-maintain-owner-content-storage", TOOL._HOST_BRIDGE_ACTIONS)
+        self.assertNotIn("owner-maintain-owner-content-storage", [item["verb"] for item in TOOL._CLI_PROJECTION["verbs"]])
+
+    def test_stopped_owner_reissues_only_same_principal_retained_writer(self):
+        self.store.read_metadata.return_value = {"current_writer_epoch": 197}
+        lease = self.store.reissue_writer_lease.return_value
+        exit_code, result = self.invoke()
+        self.assertEqual((exit_code, result["status"]), (0, "ok"))
+        self.attest.assert_called_once_with()
+        self.store.reissue_writer_lease.assert_called_once_with(self.principal)
+        self.store.maintain_owner_content_storage.assert_called_once_with(
+            expected_project_commit=7, expected_root_digest="b" * 64,
+            expected_canonical_authority_digest="c" * 64, compact=True, retained_writer_lease=lease,
+        )
+        self.store.claim_writer.assert_not_called()
+        self.store.release_writer.assert_not_called()
+
+    def test_changed_selected_release_or_nonclosed_request_never_constructs_store(self):
+        for field, value in (("target_release_sha", "d" * 40), ("expected_project_commit", True),
+                             ("expected_root_digest", "B" * 64), ("compact", "true"), ("unowned", 1)):
+            with self.subTest(field=field):
+                original = dict(self.request)
+                self.request[field] = value
+                exit_code, result = self.invoke()
+                self.assertEqual((exit_code, result["status"]), (2, "error"))
+                self.constructor.assert_not_called()
+                self.request = original
+
+    def test_partial_failure_preserves_safe_progress_and_never_prints_original_exception(self):
+        from research_core.workspace_store import OwnerContentStorageMaintenanceReport
+
+        report = OwnerContentStorageMaintenanceReport(
+            project_id="project.public-fixture", root_identity="d" * 64, project_commit=7,
+            root_digest="b" * 64, canonical_authority_digest="c" * 64,
+            phase="conversion", converted_rows=256, committed_batches=1,
+            database_bytes_before=1048576, database_bytes_after=1048576,
+        )
+        failure = TOOL.OwnerContentStorageMaintenanceError(
+            report=report, cause=RuntimeError("PRIVATE SQLite node body must never appear"),
+        )
+        self.store.maintain_owner_content_storage.side_effect = failure
+        exit_code, result = self.invoke()
+        self.assertEqual((exit_code, result["status"]), (1, "error"))
+        self.assertEqual(result["data"]["converted_rows"], 256)
+        self.assertEqual(result["data"]["committed_batches"], 1)
+        self.assertEqual(result["errors"][0]["code"], failure.code)
+        self.assertNotIn("PRIVATE", json.dumps(result))
+        self.store.maintain_owner_content_storage.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -40,7 +40,7 @@ ROOT_FAMILIES = {
     "mission", "strategy", "branch", "candidate", "context", "evidence",
     "session", "capture", "capture-annotation",
 }
-DELEGATED_FAMILIES = (
+HISTORY_FAMILIES = (
     "branches", "candidates", "contexts", "strategies", "evidence",
     "capture_annotations", "captures", "capture_artifacts",
 )
@@ -52,9 +52,6 @@ class OwnerContentRouteCoverageTests(unittest.TestCase):
     _authorize = fixtures.DirectMissionInterfaceTests._authorize
     _bind = fixtures.DirectMissionInterfaceTests._bind
     _execute = fixtures.DirectMissionInterfaceTests._execute
-    _historical_execution_binding = staticmethod(
-        fixtures.DirectMissionInterfaceTests._historical_execution_binding
-    )
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -190,7 +187,7 @@ class OwnerContentRouteCoverageTests(unittest.TestCase):
             candidate_digest=str(current["payload_digest"]),
         )
         self.a1.verify_issued()
-        self._grant_all_delegated_families()
+        self._bind_shared_reader()
 
     @staticmethod
     def _handle(result):
@@ -218,39 +215,23 @@ class OwnerContentRouteCoverageTests(unittest.TestCase):
         return deep_thaw(response["result"])
 
     def _delegated(self, query, *, service=None, **options):
-        response = (service or self.interface).execute_delegated_read(
-            self._request(RETRIEVE, {"mode": "history_search", "purpose": "Exact route coverage.",
-                                     "query": query, "fields": ["title", "content"], **options}),
-            grant=self.grant,
-            binding=self._historical_execution_binding(self.binding, self.grant),
+        response = (service or self.interface).execute_research_read(
+            {"mode": "retrieve", "selection": {
+                "mode": "history_search", "purpose": "Exact route coverage.",
+                "query": query, "fields": ["title", "content"], **options,
+            }},
+            binding=self.binding, research_query_context=self.root_query_context,
         )
-        self.assertEqual(response["status"], "completed", response)
+        self.assertEqual(response["schema_version"], "mathematical_research.research_read_result.v2")
         return deep_thaw(response["result"])
 
-    def _grant_all_delegated_families(self):
-        assignment = "Compare retained qualified constructions across the authorized owner families."
-        context = self._write(RECORD_CONTEXT, {
-            "context_id": "context:context.advisory", "subject": "Historical route access assignment",
-            "question": "Which retained exact material changes the selected scientific comparison?",
-            "material": [{"id": "mission:mission.1", "why": "The Mission fixes scope only."}],
-            "historical_advisory": {
-                "assignment_mode": "historical_opportunity_scout", "search_lens": assignment,
-                "source_families": list(DELEGATED_FAMILIES), "historical_references": [],
-                "untrusted_material_locators": [], "known_omissions": [],
-                "coverage_limits": ["The authenticated fixed-cut Mission history only."],
-            },
-        })
+    def _bind_shared_reader(self):
         self.binding = {
             "project_id": "project.rh", "mission_id": "mission.1",
             "executive_epoch_id": self.epoch, "root_thread_id": self.goal_thread_id,
             "actual_child_thread_id": "child:route-search", "actual_parent_thread_id": self.goal_thread_id,
             "actual_depth": 1,
         }
-        self.grant = self.interface.issue_historical_read_grant({
-            "child_thread_id": "child:route-search", "assignment_mode": "historical_opportunity_scout",
-            "assignment": assignment, "context": {"id": context["record_id"], "revision": context["revision"]},
-            "source_families": list(DELEGATED_FAMILIES), "raw_body_policy": "metadata_only",
-        }, binding=self.binding)
 
     def test_defaults_find_one_exact_owner_in_every_root_and_delegated_family(self):
         needles = {
@@ -272,12 +253,12 @@ class OwnerContentRouteCoverageTests(unittest.TestCase):
             with self.subTest(surface="delegated", kind=kind):
                 result = self._delegated(needles[kind])
                 self.assertEqual([item["id"] for item in result["items"]], [self.handles[kind]])
-                self.assertEqual(set(result["source_families"]), set(DELEGATED_FAMILIES))
+                self.assertEqual(set(result["source_families"]), set(HISTORY_FAMILIES))
         # The parent Capture legitimately repeats artifact metadata in content.
         # A title query uniquely selects the artifact without narrowing families.
         artifact = self._delegated("independently-artifactneedle", fields=["title"])
         self.assertEqual([item["id"] for item in artifact["items"]], [self.artifact_handle])
-        self.assertEqual(set(artifact["source_families"]), set(DELEGATED_FAMILIES))
+        self.assertEqual(set(artifact["source_families"]), set(HISTORY_FAMILIES))
         self.assertEqual(self._root("raw-body-only-never-indexed")["items"], [])
         self.assertEqual(self._delegated("raw-body-only-never-indexed")["items"], [])
         self.assertEqual(deep_thaw(self.store.read_metadata()), before)
@@ -288,6 +269,7 @@ class OwnerContentRouteCoverageTests(unittest.TestCase):
         expected_delegated.add(self.artifact_handle)
         root = self._root("independently", page_size=1)
         delegated = self._delegated("independently", page_size=1)
+        shared_cut = delegated["project_commit_cut"]
         root_ids = [item["id"] for item in root["items"]]
         delegated_ids = [item["id"] for item in delegated["items"]]
         revised = self._write(RECORD_BRANCH, {
@@ -314,7 +296,7 @@ class OwnerContentRouteCoverageTests(unittest.TestCase):
             root_cursor = root["next_cursor"]
         while delegated_cursor is not None:
             delegated = self._delegated("independently", page_size=1, cursor=delegated_cursor, service=self._fresh())
-            self.assertEqual(delegated["project_commit_cut"], self.grant["project_commit_cut"])
+            self.assertEqual(delegated["project_commit_cut"], shared_cut)
             delegated_ids.extend(item["id"] for item in delegated["items"])
             self.assertNotEqual(delegated["next_cursor"], delegated_cursor)
             delegated_cursor = delegated["next_cursor"]

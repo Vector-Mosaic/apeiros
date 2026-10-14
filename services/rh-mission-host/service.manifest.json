@@ -4,7 +4,7 @@
   "id": "svc.workstation_control.rh_mission_host",
   "name": "rh-mission-host",
   "type": "node_worker",
-  "description": "Headless Linux lifecycle supervisor for one persistent RH Mission executive, the exact nine-operation Mathematical Research semantic console, an exact-child same-owner historical-read alias with a root-only operational grant action, a separate explicit formal-Attempt operational action, and an optional credentialless Agent Communications outbox producer with durable restart reconciliation and no repository research ceilings.",
+  "description": "Headless Linux lifecycle supervisor for one persistent RH Mission executive, the exact nine-operation Mathematical Research semantic console, shared scientific read/search access for every Mission worker, a separate explicit formal-Attempt operational action, and an optional credentialless notification outbox with durable restart reconciliation.",
   "commands": {
     "build": {
       "cmd": "pnpm run build",
@@ -36,7 +36,6 @@
     "codex_boundary": "@workstation-control/codex-thread-core",
     "codex_boundary_process_model": "fresh_app_server_per_epoch",
     "mission_semantic_surface": "exact_nine_operations",
-    "historical_advisory_surface": "root_grant_action_plus_exact_child_usage_orient_retrieve_alias",
     "formal_attempt_surface": "separate_explicit_nonsemantic_host_action",
     "formal_attempt_recovery": "reconcile_exact_durable_attempt_without_relaunch",
     "formal_attempt_unknown": "factual_nonsettlement",
@@ -51,6 +50,8 @@
       "workstation_control.rh_mission_host_state.v7"
     ],
     "host_state_write_schema": "workstation_control.rh_mission_host_state.v7",
-    "owner_attention": "optional_credentialless_atomic_agent_communications_outbox; dormant_without_provisioned_ingress"
+    "owner_attention": "optional_credentialless_atomic_agent_communications_outbox; dormant_without_provisioned_ingress",
+    "research_read_surface": "all_mission_workers_shared_read_and_page_without_read_grants",
+    "native_codex": "rh-native-codex-build.v1"
   }
 }

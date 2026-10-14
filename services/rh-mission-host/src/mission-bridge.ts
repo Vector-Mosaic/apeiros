@@ -14,6 +14,33 @@ const MISSION_BRIDGE_RUNTIME_FILE =
   /^mission-bridge-(?:request|response)\.[1-9]\d*\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/
 
 export type JsonObject = Record<string, unknown>
+const OWNER_TIMING_STAGES = new Set([
+  'bridge_dispatch', 'owner_open', 'host_binding', 'capture_cas',
+  'semantic_dispatch', 'transaction', 'current_boundary',
+  'scientific_validation', 'interpreted_evidence_validation', 'exact_source',
+  'context_prepare', 'index_prepare', 'capture_projection', 'index_update',
+  'index_event_preimages', 'index_page_pack', 'index_page_persist', 'index_lifetime_edges',
+  'page_retirement', 'publication_readback', 'history_checkpoint',
+  'history_page', 'history_origin', 'history_materialize',
+])
+export type OwnerOperationStageTimings = Record<string, {
+  calls: number; failed_calls: number; wall_inclusive_seconds: number; cpu_inclusive_seconds: number
+}>
+export type OwnerOperationTimingObserver = (timings: OwnerOperationStageTimings) => void
+
+/** Private bridge metadata only; scientific payload and public observation schema stay unchanged. */
+function validatedOwnerStageTimings(value: unknown): OwnerOperationStageTimings | null {
+  if (!isRecord(value) || Object.keys(value).some((stage) => !OWNER_TIMING_STAGES.has(stage))) return null
+  const keys = ['calls', 'cpu_inclusive_seconds', 'failed_calls', 'wall_inclusive_seconds']
+  for (const row of Object.values(value)) {
+    if (!isRecord(row) || Object.keys(row).sort().join(',') !== keys.join(',')) return null
+    if (Object.values(row).some((item) => typeof item !== 'number' || !Number.isFinite(item) ||
+      item < 0 || item > Number.MAX_SAFE_INTEGER)) return null
+    if (!Number.isSafeInteger(row.calls) || Number(row.calls) < 1 ||
+      !Number.isSafeInteger(row.failed_calls) || Number(row.failed_calls) > Number(row.calls)) return null
+  }
+  return structuredClone(value) as OwnerOperationStageTimings
+}
 
 export interface MissionBridgeConfig {
   repoRoot: string
@@ -118,34 +145,16 @@ export type CheckpointSourceFailureWarningObserver = (
   warning: CheckpointSourceFailureWarning,
 ) => unknown
 
-export interface HistoricalReadGrantBinding extends ExecutiveEpochBinding {
-  childThreadId: string
-  parentThreadId: string
-  depth: number
-}
-
-export interface ResearchReadGrantBinding extends ExecutiveEpochBinding {
-  childThreadId: string
-  parentThreadId: string
-  depth: number
-}
-
 export interface CandidateA1ReviewGrantBinding extends ExecutiveEpochBinding {
   childThreadId: string
   parentThreadId: string
   depth: number
 }
 
-export interface DelegatedReadBinding extends ExecutiveEpochBinding {
+export interface ResearchReadBinding extends ExecutiveEpochBinding {
   callerThreadId: string
   parentThreadId: string
   depth: number
-  turnId: string
-  grantId: string
-}
-
-export interface ResearchReadBinding extends DelegatedReadBinding {
-  assignmentId: string
 }
 
 export interface CandidateA1ReviewBinding extends ExecutiveEpochBinding {
@@ -249,26 +258,17 @@ export interface MissionOwnerBridge {
   authorizeExecutiveEpoch(expectedCut: MissionAuthorizationCut, signal?: AbortSignal): Promise<JsonObject>
   validateSuspendedEpochCut(input: SuspendedEpochCutInput, signal?: AbortSignal): Promise<JsonObject>
   bindExecutiveEpoch(input: BindExecutiveEpochInput, signal?: AbortSignal): Promise<JsonObject>
+  validateSemanticRequest(request: unknown, signal?: AbortSignal): Promise<void>
   executeSemanticOperation(
     request: unknown,
     binding: SemanticOperationBinding,
     signal?: AbortSignal,
     rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
     warningObserver?: CheckpointSourceFailureWarningObserver,
-  ): Promise<JsonObject>
-  issueHistoricalReadGrant(
-    request: unknown,
-    binding: HistoricalReadGrantBinding,
-    signal?: AbortSignal,
-  ): Promise<JsonObject>
-  issueResearchReadGrant(
-    request: unknown,
-    binding: ResearchReadGrantBinding,
-    signal?: AbortSignal,
+    timingObserver?: OwnerOperationTimingObserver,
   ): Promise<JsonObject>
   executeResearchRead(
     request: unknown,
-    grant: JsonObject,
     binding: ResearchReadBinding,
     signal: AbortSignal | undefined,
     researchQueryContext: Readonly<{ cursor_mac_key: string }>,
@@ -276,12 +276,6 @@ export interface MissionOwnerBridge {
   issueCandidateA1ReviewGrant(
     request: unknown,
     binding: CandidateA1ReviewGrantBinding,
-    signal?: AbortSignal,
-  ): Promise<JsonObject>
-  executeDelegatedRead(
-    request: unknown,
-    grant: JsonObject,
-    binding: DelegatedReadBinding,
     signal?: AbortSignal,
   ): Promise<JsonObject>
   executeCandidateA1Review(
@@ -326,6 +320,7 @@ export interface MissionOwnerBridge {
     observation: unknown,
     binding: ExecutiveEpochBinding,
     signal?: AbortSignal,
+    timingObserver?: OwnerOperationTimingObserver,
   ): Promise<JsonObject>
   fenceMission(context: GoalStopContext, binding: ExecutiveEpochBinding, signal?: AbortSignal): Promise<JsonObject>
   recordDirectFailedExecutiveEpoch(
@@ -540,7 +535,7 @@ function assertClosedToolResult(
     )
   }
   const expectedKeys = ['data', 'errors', 'schema_version', 'status', 'summary', 'tool_id', 'verb', 'warnings']
-  const actualKeys = Object.keys(value).sort()
+  const actualKeys = Object.keys(value).filter((key) => key !== 'owner_stage_timings').sort()
   if (
     actualKeys.length !== expectedKeys.length ||
     actualKeys.some((key, index) => key !== expectedKeys[index]) ||
@@ -839,6 +834,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     payload: JsonObject,
     callerSignal?: AbortSignal,
     warningObserver?: CheckpointSourceFailureWarningObserver,
+    timingObserver?: OwnerOperationTimingObserver,
   ): Promise<JsonObject> {
     if (callerSignal?.aborted) {
       return Promise.reject(new MissionBridgeCancelledError(callerSignal.reason))
@@ -872,6 +868,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       forceController.signal,
       warningObserver,
       runtimeReady,
+      timingObserver,
     ).finally(() => {
       callerSignal?.removeEventListener('abort', relayAbort)
       this.activeInvocations.delete(invocation)
@@ -888,6 +885,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     forceSignal: AbortSignal,
     warningObserver?: CheckpointSourceFailureWarningObserver,
     runtimeReady: Promise<void> = Promise.resolve(),
+    timingObserver?: OwnerOperationTimingObserver,
   ): Promise<JsonObject> {
     let preserveCheckpointOutcome = false
     const checkpointInvocation = exactCheckpointInvocation(action, payload)
@@ -899,6 +897,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         mission_id: this.config.missionId,
       },
       payload,
+      ...(timingObserver ? { include_owner_stage_timings: true } : {}),
     }
     const encoded = `${JSON.stringify(request)}\n`
     await runtimeReady
@@ -1021,6 +1020,15 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       try {
         parsed = JSON.parse(await fs.promises.readFile(responsePath, 'utf8'))
         assertClosedToolResult(parsed, result)
+        // Optional diagnostics never weaken the scientific envelope and never
+        // replace its result. Invalid/unavailable timing metadata is omitted.
+        if (timingObserver && Object.hasOwn(parsed, 'owner_stage_timings')) {
+          try {
+            const timings = validatedOwnerStageTimings(parsed.owner_stage_timings)
+            if (timings !== null) timingObserver(timings)
+          }
+          catch { /* Diagnostic delivery does not own scientific success. */ }
+        }
         warning = checkpointSourceFailureWarning(parsed, result, action, payload)
         committedCheckpoint = checkpointCommittedSourceHandoffFailure(
           parsed,
@@ -1177,12 +1185,20 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     }, signal)
   }
 
+  async validateSemanticRequest(request: unknown, signal?: AbortSignal): Promise<void> {
+    const result = await this.invoke('validate_semantic_request', { request }, signal)
+    if (Object.keys(result).length !== 1 || result.valid !== true) {
+      throw new Error('Mission input validation returned an invalid result')
+    }
+  }
+
   executeSemanticOperation(
     request: unknown,
     binding: SemanticOperationBinding,
     signal?: AbortSignal,
     rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
     warningObserver?: CheckpointSourceFailureWarningObserver,
+    timingObserver?: OwnerOperationTimingObserver,
   ): Promise<JsonObject> {
     if (rootQueryContext !== undefined && !/^[0-9a-f]{64}$/.test(rootQueryContext.cursor_mac_key)) {
       throw new Error('Private root query signing context is invalid')
@@ -1194,24 +1210,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         executiveEpochId: binding.executiveEpochId,
       },
       ...(rootQueryContext === undefined ? {} : { root_query_context: rootQueryContext }),
-    }, signal, warningObserver)
-  }
-
-  issueHistoricalReadGrant(
-    request: unknown,
-    binding: HistoricalReadGrantBinding,
-    signal?: AbortSignal,
-  ): Promise<JsonObject> {
-    return this.invoke('issue_historical_read_grant', {
-      request,
-      binding: {
-        rootThreadId: binding.rootThreadId,
-        executiveEpochId: binding.executiveEpochId,
-        childThreadId: binding.childThreadId,
-        parentThreadId: binding.parentThreadId,
-        depth: binding.depth,
-      },
-    }, signal)
+    }, signal, warningObserver, timingObserver)
   }
 
   issueCandidateA1ReviewGrant(
@@ -1231,33 +1230,14 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     }, signal)
   }
 
-  issueResearchReadGrant(
-    request: unknown,
-    binding: ResearchReadGrantBinding,
-    signal?: AbortSignal,
-  ): Promise<JsonObject> {
-    return this.invoke('issue_research_read_grant', {
-      request,
-      binding: {
-        rootThreadId: binding.rootThreadId,
-        executiveEpochId: binding.executiveEpochId,
-        childThreadId: binding.childThreadId,
-        parentThreadId: binding.parentThreadId,
-        depth: binding.depth,
-      },
-    }, signal)
-  }
-
   executeResearchRead(
     request: unknown,
-    grant: JsonObject,
     binding: ResearchReadBinding,
     signal: AbortSignal | undefined,
     researchQueryContext: Readonly<{ cursor_mac_key: string }>,
   ): Promise<JsonObject> {
     return this.invoke('execute_research_read', {
       request,
-      grant,
       research_query_context: { cursor_mac_key: researchQueryContext.cursor_mac_key },
       binding: {
         rootThreadId: binding.rootThreadId,
@@ -1265,30 +1245,6 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         callerThreadId: binding.callerThreadId,
         parentThreadId: binding.parentThreadId,
         depth: binding.depth,
-        turnId: binding.turnId,
-        grantId: binding.grantId,
-        assignmentId: binding.assignmentId,
-      },
-    }, signal)
-  }
-
-  executeDelegatedRead(
-    request: unknown,
-    grant: JsonObject,
-    binding: DelegatedReadBinding,
-    signal?: AbortSignal,
-  ): Promise<JsonObject> {
-    return this.invoke('execute_delegated_read', {
-      request,
-      grant,
-      binding: {
-        rootThreadId: binding.rootThreadId,
-        executiveEpochId: binding.executiveEpochId,
-        callerThreadId: binding.callerThreadId,
-        parentThreadId: binding.parentThreadId,
-        depth: binding.depth,
-        turnId: binding.turnId,
-        grantId: binding.grantId,
       },
     }, signal)
   }
@@ -1430,6 +1386,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     observation: unknown,
     binding: ExecutiveEpochBinding,
     signal?: AbortSignal,
+    timingObserver?: OwnerOperationTimingObserver,
   ): Promise<JsonObject> {
     return this.invoke('capture_native_material_observation', {
       observation,
@@ -1437,7 +1394,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         rootThreadId: binding.rootThreadId,
         executiveEpochId: binding.executiveEpochId,
       },
-    }, signal)
+    }, signal, undefined, timingObserver)
   }
 
   fenceMission(

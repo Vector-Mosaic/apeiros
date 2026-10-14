@@ -48,7 +48,6 @@ from .workspace_recovery import (
     _COMMITTED_BLOB_CAS_INVENTORY,
 )
 from .workspace_schema import (
-    APPLICATION_VERSION,
     SCHEMA_VERSION,
     SchemaVerification,
     WorkspaceSchemaError,
@@ -61,6 +60,7 @@ from .workspace_schema import (
     connection_profile,
     _expected_schema_object_digest_for_version,
     _offline_migration_capability,
+    is_supported_application_version,
     load_migrations,
     migration_set_digest,
     open_snapshot_connection,
@@ -1246,8 +1246,9 @@ def _inspect_database(
                     or str(metadata_row["project_id"]) != source_store.project_id
                     or str(metadata_row["root_identity"])
                     != source_store.root_identity
-                    or str(metadata_row["application_version"])
-                    != APPLICATION_VERSION
+                    or not is_supported_application_version(
+                        str(metadata_row["application_version"])
+                    )
                     or str(metadata_row["lifecycle"])
                     != source_store.writer_lifecycle
                     or str(metadata_row["lifecycle"])

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import childProcess from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -11,12 +13,15 @@ import {
 
 import {
   consumePendingCheckpointStop,
+  acquireMissionStartupLock,
   consumePendingForceStop,
   consumePendingSingleEpochCanary,
   errorClassForLog,
   jsonRpcErrorFieldsForLog,
   parseMissionHostInvocation,
   reconcileStoppedEpochAndReleaseLock,
+  probeMissionSandbox,
+  MissionSandboxProbeError,
   serializeErrorForLog,
 } from './main.js'
 import {
@@ -24,8 +29,84 @@ import {
   MissionBridgeError,
 } from './mission-bridge.js'
 import { measureMissionLaunchCompatibility } from './launch-compatibility.js'
+import { ScientificContentValidationError } from './mission-host.js'
 import { type MissionHostConfig } from './config.js'
 import { fileURLToPath } from 'node:url'
+
+test('startup owns runtime before the sandbox check, and releases on refusal', async () => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-startup-lock-'))
+  const config = { lockPath: path.join(root, 'runtime.lock'), releaseSha: 'a'.repeat(40),
+    codexHome: path.join(root, 'codex-home'), codexCliPath: '/fixture/codex', repoRoot: root }
+  try {
+    for (const failureAt of [null, 'sandbox']) {
+      const calls: string[] = []
+      const failure = new Error('injected refusal')
+      const enter = (name: string) => {
+        assert.equal(JSON.parse(fs.readFileSync(config.lockPath, 'utf8')).pid, process.pid)
+        calls.push(name)
+        if (name === failureAt) throw failure
+      }
+      const pending = acquireMissionStartupLock(config, true, {
+        sandbox: async () => enter('sandbox'),
+      })
+      if (failureAt === null) {
+        const lock = await pending
+        await assert.rejects(acquireMissionStartupLock(config, true, {
+          sandbox: async () => assert.fail('second owner reached native probe'),
+        }), /another RH Mission Host process/)
+        await lock.release()
+      } else {
+        await assert.rejects(pending, (error) => error === failure)
+      }
+      assert.deepEqual(calls, ['sandbox'])
+      assert.equal(fs.existsSync(config.lockPath), false)
+    }
+    const lock = await acquireMissionStartupLock(config, false, {
+      sandbox: async () => assert.fail('stopped reconciliation ran the startup probe'),
+    })
+    await lock.release()
+  } finally {
+    await fs.promises.rm(root, { recursive: true, force: true })
+  }
+})
+
+test('startup sandbox keeps the exact sterile probe and waits for child close after stop', async (t) => {
+  const config = { lockPath: '/fixture/runtime.lock', releaseSha: 'a'.repeat(40),
+    codexHome: '/fixture/codex-home', codexCliPath: '/fixture/pinned-codex', repoRoot: '/fixture/release' }
+  class ProbeChild extends EventEmitter {
+    signals: NodeJS.Signals[] = []
+    kill(signal: NodeJS.Signals) { this.signals.push(signal); return true }
+  }
+  let child = new ProbeChild()
+  const spawned = t.mock.method(childProcess, 'spawn', (() => child) as unknown as typeof childProcess.spawn)
+  for (const outcome of ['success', 'failure', 'stop'] as const) {
+    child = new ProbeChild()
+    const before = process.listeners('SIGTERM')
+    let finished = false
+    const pending = probeMissionSandbox(config).finally(() => { finished = true })
+    const stop = process.listeners('SIGTERM').find((listener) => !before.includes(listener))!
+    if (outcome === 'stop') {
+      stop('SIGTERM')
+      await Promise.resolve()
+      assert.equal(finished, false)
+      assert.deepEqual(child.signals, ['SIGTERM'])
+    }
+    child.emit('close', outcome === 'failure' ? 23 : 0, null)
+    if (outcome === 'success') await pending
+    else await assert.rejects(pending, (error) => {
+      assert.ok(error instanceof MissionSandboxProbeError)
+      assert.deepEqual(serializeErrorForLog(error), { type: 'MissionSandboxProbeError',
+        exit_code: outcome === 'failure' ? 23 : 0, termination_signal: outcome === 'stop' ? 'SIGTERM' : null })
+      return true
+    })
+    assert.deepEqual(process.listeners('SIGTERM'), before)
+  }
+  assert.deepEqual(spawned.mock.calls[0]!.arguments, [config.codexCliPath, [
+    '-c', 'sandbox_mode="read-only"', '-c', 'shell_environment_policy.inherit="none"',
+    '-c', 'shell_environment_policy.set.PATH="/usr/bin:/bin"', 'sandbox', '--', '/usr/bin/true',
+  ], { cwd: config.repoRoot, env: { PATH: '/usr/bin:/bin', CODEX_HOME: config.codexHome,
+    HOME: config.codexHome }, stdio: 'inherit' }])
+})
 
 test('stopped reconciliation invocation admits only exact owner epoch and root identities', () => {
   const executiveEpochId = `epoch:${'a'.repeat(64)}`
@@ -111,6 +192,81 @@ test('fatal containment aggregate logs retain original typed failure and safe ow
     assert.deepEqual(nested[0]?.owner_error_codes, ['workspace_error'])
     assert.doesNotMatch(JSON.stringify(serialized), /PRIVATE_/)
   }
+})
+
+test('ordinary containment cause chains retain safe validator and owner facts without authored content', () => {
+  const validation = new ScientificContentValidationError('treatment.account')
+  const wrapped = new GoalEpochMissionConsistencyError('PRIVATE_CONTAINMENT_MESSAGE', {
+    cause: new Error('PRIVATE_READBACK_MESSAGE', { cause: validation }),
+  })
+  assert.deepEqual(serializeErrorForLog(wrapped), {
+    type: 'Error',
+    error_class: 'GoalEpochMissionConsistencyError',
+    cause: {
+      type: 'Error',
+      cause: { type: 'ScientificContentValidationError', validation_field: 'treatment.account' },
+    },
+  })
+  assert.equal(errorClassForLog(validation), 'ScientificContentValidationError')
+  const bridge = new MissionBridgeError('PRIVATE_BRIDGE_MESSAGE', 1, [
+    { code: 'workspace_error', message: 'PRIVATE_OWNER_BODY' },
+  ])
+  const serialized = serializeErrorForLog(new Error('PRIVATE_WRAPPER_MESSAGE', { cause: bridge }))
+  assert.deepEqual((serialized.cause as Record<string, unknown>).owner_error_codes, ['workspace_error'])
+  assert.doesNotMatch(JSON.stringify([serializeErrorForLog(wrapped), serialized]), /PRIVATE_/)
+})
+
+test('error cause diagnostics reject raw fields, non-errors and accessors', () => {
+  const validation = new ScientificContentValidationError('treatment.account')
+  Object.defineProperty(validation, 'field', { value: 'PRIVATE_AUTHORED_VALUE' })
+  assert.deepEqual(serializeErrorForLog(validation), {
+    type: 'ScientificContentValidationError', validation_field: null,
+  })
+  assert.deepEqual(serializeErrorForLog(new Error('PRIVATE_MESSAGE', { cause: 'PRIVATE_CAUSE' })), {
+    type: 'Error', cause: { type: 'UnknownError' },
+  })
+  const accessor = new Error('PRIVATE_MESSAGE')
+  Object.defineProperty(accessor, 'cause', { get() { throw new Error('PRIVATE_GETTER') } })
+  assert.deepEqual(serializeErrorForLog(accessor), { type: 'Error', cause_unavailable: 'accessor' })
+})
+
+test('cause diagnostics are cycle-safe without treating repeated sibling errors as cycles', () => {
+  const cyclic = new Error('PRIVATE_CYCLE')
+  cyclic.cause = cyclic
+  assert.deepEqual(serializeErrorForLog(cyclic), {
+    type: 'Error', cause: { type: 'Error', truncated: 'cycle' },
+  })
+  const aggregate = new AggregateError([], 'PRIVATE_AGGREGATE')
+  aggregate.errors.push(aggregate)
+  assert.deepEqual(serializeErrorForLog(aggregate), {
+    type: 'AggregateError', cause_count: 1, causes: [{ type: 'Error', truncated: 'cycle' }],
+  })
+  const shared = new Error('PRIVATE_SHARED')
+  assert.deepEqual(serializeErrorForLog(new AggregateError([shared, shared])), {
+    type: 'AggregateError', cause_count: 2, causes: [{ type: 'Error' }, { type: 'Error' }],
+  })
+})
+
+test('cause diagnostics bound deep and wide trees and mark omitted branches', () => {
+  let deep = new Error('PRIVATE_LEAF')
+  for (let index = 0; index < 100; index += 1) deep = new Error('PRIVATE_WRAPPER', { cause: deep })
+  const serializedDeep = serializeErrorForLog(deep)
+  let cursor = serializedDeep
+  let depth = 0
+  while (cursor.cause !== undefined) {
+    cursor = cursor.cause as Record<string, unknown>
+    depth += 1
+  }
+  assert.equal(depth, 8)
+  assert.deepEqual(cursor, { type: 'Error', truncated: 'depth_limit' })
+  const wide = new AggregateError(Array.from({ length: 100 }, () => new Error('PRIVATE_MEMBER')))
+  wide.cause = new Error('PRIVATE_AGGREGATE_CAUSE')
+  const serializedWide = serializeErrorForLog(wide)
+  assert.equal(serializedWide.cause_count, 100)
+  assert.equal((serializedWide.causes as unknown[]).length, 31)
+  assert.equal(serializedWide.causes_omitted, 69)
+  assert.equal(serializedWide.cause_omitted, true)
+  assert.doesNotMatch(JSON.stringify([serializedDeep, serializedWide]), /PRIVATE_/)
 })
 
 test('committed checkpoint handoff failures retain safe operational facts without private content', () => {

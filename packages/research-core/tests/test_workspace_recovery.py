@@ -842,6 +842,85 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         )
         return epoch_id
 
+    def test_checkpoint_copy_backup_retains_bytes_without_claiming_full_audits(self) -> None:
+        import research_core.workspace_recovery as recovery_module
+
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        handoff = self.publish_checkpoint_source(lease, checkpoint)
+        self.assertIsNotNone(handoff.successor_lease)
+        self.assertIsNotNone(handoff.source)
+        assert handoff.successor_lease is not None and handoff.source is not None
+        self.addCleanup(self.release_writer, handoff.successor_lease)
+        claim_id = self.checkpoint_source_claim_id(handoff.source)
+        claimed = self.store.claim_checkpoint_source_for_pending(
+            mission_id=self.mission_id, claim_id=claim_id,
+        )
+        release_root, release_sha = self.installed_release_fixture()
+        with (
+            patch.object(recovery_module, "_store_binding", side_effect=AssertionError("routine copy ran complete Store audit")),
+            patch.object(WorkspaceStore, "verify_integrity", side_effect=AssertionError("routine copy audited history/index")),
+            patch.object(recovery_module, "_sqlite_integrity", side_effect=AssertionError("routine copy repeated SQLite audit")),
+        ):
+            backup, created = create_installed_current_backup(
+                store=self.store, cas=self.cas, backup_id=claim_id,
+                mission_id=self.mission_id, project_id=self.project_id,
+                installed_release_root=release_root, executing_release_sha=release_sha,
+                checkpoint_source=claimed,
+            )
+            inspected, readback = inspect_installed_current_backup(
+                store=self.store, backup_id=claim_id, mission_id=self.mission_id,
+                project_id=self.project_id, installed_release_root=release_root,
+                executing_release_sha=release_sha,
+                expected_manifest_sha256=created.manifest_sha256,
+            )
+            moved = self.portable_copy(backup, "portable-checkpoint-copy")
+            _, portable = recovery_module.inspect_portable_backup_set(
+                moved, expected_manifest_sha256=created.manifest_sha256,
+            )
+        self.assertEqual(inspected, backup)
+        self.assertEqual(readback, created)
+        self.assertEqual(backup.manifest.integrity_result, "checkpoint_copy_verified")
+        self.assertEqual(backup.manifest.restore_test.sqlite_integrity, "not_run")
+        self.assertEqual(backup.manifest.sqlite_sha256, claimed.database_sha256)
+        self.assertEqual(backup.manifest.sqlite_length, claimed.byte_length)
+        self.assertFalse(portable.structural_verification_passed)
+        self.assertFalse(portable.semantic_verification_passed)
+        self.assertTrue(portable.read_only_tree_verified)
+        # An explicitly requested full verifier can establish its own result,
+        # but does not rewrite the immutable copy-only receipt or promote later
+        # pinned inspection into a claim that this audit already belonged to it.
+        audited = verify_portable_backup_set(moved)
+        self.assertTrue(audited.structural_verification_passed)
+        self.assertTrue(audited.semantic_verification_passed)
+        _, unchanged = recovery_module.inspect_portable_backup_set(
+            moved, expected_manifest_sha256=created.manifest_sha256,
+        )
+        self.assertEqual(unchanged, portable)
+        # Explicit recovery is still a trust transition, not pinned inspection
+        # of previously copied bytes. Preserve its full-verifier delegation.
+        moved_backup, _ = recovery_module.inspect_portable_backup_set(
+            moved, expected_manifest_sha256=created.manifest_sha256,
+        )
+        with patch.object(recovery_module, "_verify_portable_backup_for_trust_transition",
+                          return_value=moved_backup) as recovery_verifier:
+            self.assertEqual(recovery_module._verify_portable_restore_source(
+                moved_backup, verified_source=None), moved_backup)
+        recovery_verifier.assert_called_once_with(moved_backup)
+
+        self.unlock_fixture_tree(moved)
+        database = moved / "workspace.sqlite3"
+        os.chmod(database, stat.S_IMODE(database.stat().st_mode) | stat.S_IWUSR)
+        with database.open("r+b") as stream:
+            stream.seek(-1, 2)
+            changed = bytes([stream.read(1)[0] ^ 1])
+            stream.seek(-1, 2)
+            stream.write(changed)
+        _protect_closed_tree(moved, deny_delete=False)
+        with self.assertRaises(RecoveryError):
+            recovery_module.inspect_portable_backup_set(
+                moved, expected_manifest_sha256=created.manifest_sha256,
+            )
+
     def advance_live_branch(self, lease, epoch_id: str) -> int:
         branch = self.store.get_head(
             TypedWorkspaceId(IdentityKind.BRANCH, "branch.recovery")
@@ -1988,8 +2067,8 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             self.assertEqual(imported.canonical_effect, "none")
             self.assertTrue(imported.source_material_unchanged)
             self.assertTrue(imported.cas_verification_passed)
-            self.assertTrue(imported.structural_verification_passed)
-            self.assertTrue(imported.semantic_verification_passed)
+            self.assertFalse(imported.structural_verification_passed)
+            self.assertFalse(imported.semantic_verification_passed)
             json.dumps(imported.to_payload())
 
             target_paths = WorkspacePaths.from_root(target)

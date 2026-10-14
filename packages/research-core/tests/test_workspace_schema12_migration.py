@@ -32,14 +32,17 @@ from research_core.workspace_recovery import (  # noqa: E402
 )
 from research_core.workspace_schema import (  # noqa: E402
     APPLICATION_VERSION,
+    LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
     WorkspaceSchemaError,
     _connect_workspace,
     _iter_statements,
     canonical_payload,
     is_current_store_generation,
     is_direct_mission_generation,
+    is_supported_application_version,
     load_migrations,
     open_snapshot_connection,
+    owner_content_compressed_storage,
     registered_schema_contract,
     verify_schema,
     verify_schema_contract,
@@ -49,6 +52,7 @@ from research_core import migration_executor as migration_executor_module  # noq
 from research_core import owner_content_access as content_access_module  # noqa: E402
 from research_core.workspace_store import WorkspaceStore  # noqa: E402
 import test_workspace_recovery as recovery_fixture  # noqa: E402
+import test_workspace_store_successor_writes as successor_fixture  # noqa: E402
 from test_workspace_schema10_migration import initialize_schema9_fixture  # noqa: E402
 
 
@@ -109,12 +113,30 @@ def initialize_schema10_fixture(paths, *, project_id, canonical_snapshot, actor,
 
 class Schema12ContractTests(unittest.TestCase):
     def test_generation_selection_keeps_exact_retained_contracts(self):
+        from research_core.workspace_schema import (
+            PREVIOUS_MISSION_RUNTIME_APPLICATION_VERSION, owner_content_current_root_storage,
+        )
+        self.assertEqual(APPLICATION_VERSION, "research-workspace-mission-runtime-v3")
+        for value in (LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
+                      PREVIOUS_MISSION_RUNTIME_APPLICATION_VERSION, APPLICATION_VERSION):
+            self.assertTrue(is_supported_application_version(value))
+        self.assertFalse(owner_content_compressed_storage(LEGACY_MISSION_RUNTIME_APPLICATION_VERSION))
+        self.assertTrue(owner_content_compressed_storage(PREVIOUS_MISSION_RUNTIME_APPLICATION_VERSION))
+        self.assertTrue(owner_content_compressed_storage(APPLICATION_VERSION))
+        self.assertFalse(owner_content_current_root_storage(PREVIOUS_MISSION_RUNTIME_APPLICATION_VERSION))
+        self.assertTrue(owner_content_current_root_storage(APPLICATION_VERSION))
+        for unsupported in ("", "research-workspace-mission-runtime-v4"):
+            self.assertFalse(is_supported_application_version(unsupported))
+            with self.assertRaises(WorkspaceSchemaError):
+                owner_content_compressed_storage(unsupported)
         self.assertTrue(is_current_store_generation(12, 6, "mission_runtime"))
         for schema, root in ((9, 5), (10, 6)):
             self.assertFalse(is_current_store_generation(schema, root, "mission_runtime"))
             self.assertTrue(is_direct_mission_generation(schema, root, "mission_runtime"))
         for schema, root in ((9, 6), (10, 5), (11, 6), (12, 5), (13, 6)):
             self.assertFalse(is_direct_mission_generation(schema, root, "mission_runtime"))
+        # Atomic lifetime conversion and retained-writer recovery are covered by
+        # test_owner_content_lifetime, replacing obsolete partial-batch behavior.
 
     def test_schema10_migration_bytes_and_contract_remain_distinct(self):
         self.assertEqual(
@@ -349,6 +371,98 @@ class Schema12MigrationTests(unittest.TestCase):
                             bindings.schema_contract_digest,
                             canonical_payload(expected_contract).sha256,
                         )
+
+                    # Query the real migrated index in this inspection connection;
+                    # sealed backup custody is not an active Store. Earlier logical
+                    # cuts use its authenticated introduction root, not invented
+                    # pre-migration physical index pages.
+                    genesis_cut = int(connection.execute(
+                        "SELECT commit_no FROM project_commit WHERE command_id=?",
+                        ("recovery.direct-genesis",),
+                    ).fetchone()[0])
+                    old_cut = source.manifest.store.project_commit_id
+                    indexed_cut = migrated.manifest.store.project_commit_id
+                    self.assertLess(genesis_cut, old_cut)
+                    indexed_bindings = {
+                        cut: store_module._owner_content_binding_at_cut(
+                            connection, project_id=fixture.project_id,
+                            source_project_commit=cut,
+                        )
+                        for cut in (genesis_cut, old_cut, indexed_cut)
+                    }
+                    for cut, binding in indexed_bindings.items():
+                        self.assertEqual(binding["source_project_commit"], cut)
+                        self.assertEqual(
+                            binding["descriptor_authentication_commit"], indexed_cut,
+                        )
+                        self.assertEqual(binding["owner_content_index"], descriptor)
+                        self.assertEqual(binding["prebootstrap_source"], cut < indexed_cut)
+
+                    def changes_page(cut, *, baseline=0, after=None, page_size=25):
+                        # Migration/audit already established the serving root.
+                        # The query must not reconstruct exhaustive recovery facts.
+                        with patch.object(
+                            store_module, "_validated_journal_index",
+                            side_effect=AssertionError("exhaustive journal query"),
+                        ), patch.object(
+                            store_module, "_direct_recovery_facts_from_connection",
+                            side_effect=AssertionError("exhaustive recovery query"),
+                        ):
+                            return content_access_module.indexed_changes_page(
+                                connection, project_id=fixture.project_id,
+                                mission_id=fixture.mission_id,
+                                descriptor=indexed_bindings[cut]["owner_content_index"],
+                                baseline_project_commit=baseline,
+                                source_project_commit=cut,
+                                kinds=("branch", "candidate", "mission", "strategy"),
+                                relations=("new", "advanced", "retired"),
+                                after=after, page_size=page_size,
+                            )
+
+                    def new_owner(kind, identity):
+                        handle = f"{kind}:{identity}"
+                        return {
+                            "kind": kind, "id": handle, "before_handle": None,
+                            "current_handle": f"{handle}@1", "changes": ["new"],
+                        }
+
+                    genesis_changes = [
+                        new_owner("branch", "branch.recovery"),
+                        new_owner("mission", fixture.mission_id),
+                        new_owner("strategy", "strategy.recovery"),
+                    ]
+                    candidate_change = new_owner("candidate", "candidate.recovery-closure")
+                    old_changes = [genesis_changes[0], candidate_change, *genesis_changes[1:]]
+                    self.assertEqual(changes_page(genesis_cut), {
+                        "items": genesis_changes, "next_after": None, "has_more": False,
+                    })
+                    self.assertEqual(changes_page(old_cut, baseline=genesis_cut), {
+                        "items": [candidate_change], "next_after": None, "has_more": False,
+                    })
+
+                    # Page the retained pre-introduction cut, interleaving a read
+                    # at the newer migrated cut. The migration itself contributes
+                    # no scientific change and cannot shift the earlier pages.
+                    page = changes_page(old_cut, page_size=1)
+                    self.assertEqual(page["items"], old_changes[:1])
+                    self.assertEqual(page["next_after"], ["branch", "branch.recovery"])
+                    self.assertTrue(page["has_more"])
+                    self.assertEqual(changes_page(indexed_cut), {
+                        "items": old_changes, "next_after": None, "has_more": False,
+                    })
+                    self.assertEqual(changes_page(indexed_cut, baseline=old_cut), {
+                        "items": [], "next_after": None, "has_more": False,
+                    })
+                    observed_changes = list(page["items"])
+                    for expected_change in old_changes[1:]:
+                        self.assertTrue(page["has_more"])
+                        self.assertIsNotNone(page["next_after"])
+                        page = changes_page(old_cut, after=page["next_after"], page_size=1)
+                        self.assertEqual(page["items"], [expected_change])
+                        observed_changes.extend(page["items"])
+                    self.assertEqual(observed_changes, old_changes)
+                    self.assertFalse(page["has_more"])
+                    self.assertIsNone(page["next_after"])
 
     def test_fault_before_commit_restores_exact_source_and_after_commit_replays(self):
         fixture = self._fixture()

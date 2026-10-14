@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from .json_support import canonical_json_bytes, loads_strict_json, loads_strict_json_object
+from .operation_timing import operation_timing_stage
 from .owner_content_projection import (
     CHECKPOINT_PRESENCE_FIELDS,
     PROJECTION_FIELDS,
@@ -221,7 +222,7 @@ def _tuple_sort_key(key: tuple[Any, ...]) -> bytes:
 
 
 class _SortedEntries:
-    """One explicit bootstrap/audit's private disk-backed, bounded-cache sort.
+    """One explicit bulk operation's private disk-backed, bounded-cache scratch.
 
     Values are validated before insertion. Exact-key duplicates retain the
     first value under the existing mapping-equality rule; conflicting values
@@ -398,13 +399,15 @@ def entries_for_presence(
             yield directory, posting
 
 
-def _page_engine(connection, profile_digest, integrity_error):
+def _page_engine(connection, profile_digest, integrity_error, *, compressed_storage=False,
+                 current_root_storage=False):
     # Lazy import: the physical codec shares this module's logical primitives.
     from .owner_content_pages import OccurrenceIndex, PageObjectStore
     store = PageObjectStore(connection, profile_sha256=profile_digest,
         integrity_error=integrity_error, table="owner_content_index_node",
         digest_column="node_digest", kind_column="node_kind", body_column="node_json",
-        domain=_DOMAIN)
+        domain=_DOMAIN, compressed_storage=compressed_storage,
+        current_root_storage=current_root_storage)
     return OccurrenceIndex(store, page_bytes=4096, compact_page_keys=True,
                            cache_items_limit=1024, cache_bytes_limit=8 * 1024 * 1024)
 
@@ -449,10 +452,14 @@ class OwnerContentIndex:
         self, connection: sqlite3.Connection, profile_digest: str,
         descriptor: Mapping[str, Any] | None = None,
         *, integrity_error: Callable[[str], Exception] = ValueError,
+        compressed_storage: bool = False,
+        current_root_storage: bool = False,
     ) -> None:
         self.connection = connection
         self.profile_digest, self.integrity_error = profile_digest, integrity_error
-        self._engine = _page_engine(connection, profile_digest, integrity_error)
+        self._engine = _page_engine(connection, profile_digest, integrity_error,
+                                    compressed_storage=compressed_storage,
+                                    current_root_storage=current_root_storage)
         self._root = None
         if descriptor is not None:
             try:
@@ -497,12 +504,40 @@ class OwnerContentIndex:
         if self.connection.execute("SELECT 1 FROM owner_content_index_node LIMIT 1").fetchone() is not None:
             raise self.integrity_error("owner content bootstrap requires empty index storage")
         self._root = self._engine.build(inventory)
+        if self._engine.packed.current_root_storage:
+            self._engine.initialize_live_root(self._root)
         return self.descriptor
 
-    def apply_delta(self, delta) -> dict[str, Any]:
+    def apply_delta(self, delta, *, update_lifetime: bool = True) -> dict[str, Any]:
         self._require_writer()
-        self._root = self._engine.replace_source(self._required_root(), delta)
+        if type(update_lifetime) is not bool:
+            raise TypeError("update_lifetime must be boolean")
+        previous = self._required_root()
+        with self.operation():
+            with operation_timing_stage("index_update"):
+                self._root = self._engine.replace_source(previous, delta)
+                if previous != self._root:
+                    self._engine.prepare_lifetime_reuse()
+                else:
+                    # An authenticated replay can stage equal objects without
+                    # changing the root. Do not retain that arena until COMMIT.
+                    self._engine._pending.clear()
+            if update_lifetime:
+                with operation_timing_stage("page_retirement"):
+                    self._engine.replace_live_root(previous, self._root)
         return self.descriptor
+
+    @operation_timing_stage("page_retirement")
+    def retire_previous_root(self, previous_descriptor: Mapping[str, Any]) -> None:
+        """Store finalization after publishing the successor journal and head."""
+        self._require_writer()
+        previous = validate_descriptor(previous_descriptor, self.profile_digest)["root"]
+        self._engine.replace_live_root(previous, self._required_root())
+
+    def initialize_current_root_storage(self) -> Mapping[str, int]:
+        """Stopped Store-owned physical conversion, without rebuilding the index."""
+        self._require_writer()
+        return self._engine.initialize_live_root(self._required_root())
 
     def audit_sources(self, inventory, components=None) -> int:
         """Full independent source/graph audit, without a duplicate first traversal."""
@@ -513,6 +548,20 @@ class OwnerContentIndex:
 
     def posting(self, directory: DirectoryKey, key: PostingKey) -> Posting | None:
         return self._engine.posting(self._required_root(), directory, key)
+
+    def posting_at_or_before(self, directory: DirectoryKey, key: PostingKey) -> Posting | None:
+        """Inclusive authenticated predecessor in one nonlexical inventory."""
+        _validate_directory_key(directory)
+        if directory[0] != "owner_inventory":
+            raise ValueError("historical predecessor requires an owner inventory")
+        key = self._engine._page_key(key)
+        with self._engine.operation():
+            ordinary = self._engine._roots(self._required_root())["ordinary"]
+            subtree = self._engine._get(ordinary, (), directory)
+            if subtree is None:
+                return None
+            found = self._engine._seek(subtree, directory, key, reverse=True)
+            return None if found is None else self._engine._posting(directory, *found)
 
     def search_field(
         self, *, directory_prefix: DirectoryKey, query: str,

@@ -16,8 +16,9 @@ research episodes from that effort. RH remains unresolved.
 A Codex research executive chooses questions, delegates investigations,
 interprets results and changes strategy. The system gives that work a durable
 home: source material, mathematical claims, assumptions, failed approaches and
-corrections survive individual agent conversations. A successor can retrieve
-the supporting records and continue the research.
+corrections survive individual agent conversations. Researchers, helpers and
+reviewers can consult the same research history. A fresh executive reviews the
+work under the current Strategy before choosing the next direction.
 
 The engineering problem grew directly out of that research. An argument can
 fail while a useful lemma survives. A promising result may depend on an
@@ -62,8 +63,8 @@ complete RH argument or a general research success rate.
 | Component | Responsibility |
 | --- | --- |
 | [Research core](packages/research-core/README.md) | Python/SQLite research workspace, exact revisions and dependencies, evidence custody, checkpoints, recovery and canonical admission. |
-| [Mission Host](services/rh-mission-host/README.md) | TypeScript executive lifecycle, scoped tools and delegated grants, capture, stop and restart reconciliation. |
-| [Codex boundary](packages/codex-thread-core/README.md) | Transport and execution through the official Codex App Server, including native delegation and observable execution. |
+| [Mission Host](services/rh-mission-host/README.md) | TypeScript executive lifecycle, shared research reads, role-bound submissions, capture, stop and restart reconciliation. |
+| [Codex boundary](packages/codex-thread-core/README.md) | Codex App Server transport, native delegation, inherited research tools and completed-output custody. |
 | [Attempt adapter](packages/research-attempt-adapter/README.md) | Optional formal execution with immutable inputs, journal-before-effect dispatch, cancellation and sealed outputs. |
 
 The executive uses nine research operations: `orient`, `retrieve`,
@@ -96,11 +97,15 @@ later, Node.js 22 or later, and pnpm 10.14.0. The supported deployment separates
 root-owned immutable release from a dedicated unprivileged runtime account and
 its mutable research state.
 
-Live execution requires the official `@openai/codex@0.153.4` CLI and your own
-authenticated account with access to `gpt-6-astra` at `ultra` reasoning effort.
-The runtime has no silent model or provider fallback. The setup imports model
-metadata from your own Codex installation; provider prompts and login state are
-not distributed here.
+Live execution uses **Codex 0.153.4 with the included dynamic-tool inheritance
+patch**, so newly delegated workers receive the research tools they need. The
+[native runtime guide](docs/native-runtime.md) covers the pinned source, portable
+build and installation tools in `ops/native-codex`, and verification of the
+resulting binaries. An unmodified CLI is not a substitute for this dependency.
+You need your own authenticated account with access to `gpt-6-astra` at `ultra`
+reasoning effort. There is no silent model or provider fallback. Model metadata
+comes from your own Codex installation; provider prompts and login state are not
+distributed here.
 
 No server, account access or private research data is supplied. Use independent
 runtime directories and an isolated Codex home. Read the [security and deployment

@@ -1,7 +1,8 @@
 # Standalone Linux setup
 
 This installs the actual Python research owner and TypeScript Mission Host. The
-Host launches the pinned official Codex runtime. Initialization creates a fresh
+Host launches the pinned Codex runtime with the shared-tool inheritance repair.
+Initialization creates a fresh
 public RH workspace; it does not import the author's research or connect to any
 of the author's infrastructure. Starting a Mission uses your own Codex account
 and its available model usage.
@@ -18,12 +19,12 @@ the examples do not change machine-wide resource settings.
 - Linux with working native Codex sandbox support. Retain the sandbox and network
   proxy; do not disable either to bypass a failed launch.
 - Python 3.12 or newer, Node.js 22 or newer, Git, and pnpm 10.14.0.
-- The official `@openai/codex@0.153.4` executable. Use an installation-specific
-  package prefix, not a replacement for a shared global Codex installation.
-  Select its **native executable** for `CODEX`, not the npm JavaScript launcher.
-  The Host gives the sandbox read access to that exact resolved executable so
-  Codex can launch shell commands, including when installed outside standard
-  system paths. Its parent directory and sibling files receive no extra access.
+- The verified native Codex 0.153.4 runtime described in
+  [native-runtime.md](native-runtime.md). It includes the small shared-tool
+  inheritance repair required by nested research workers, its unchanged official
+  code-mode companion, build receipt and upstream notices. A stock executable
+  with the same version string is insufficient. Install it inside this release's
+  `services/rh-mission-host/runtime/`; no global installation is replaced.
 - Your own account with access to `gpt-6-astra` and `ultra` reasoning. This version
   has no model/provider fallback.
 - A dedicated authenticated `CODEX_HOME`, mode `0700`, owned by the runtime
@@ -101,7 +102,7 @@ STAGING=/absolute/path/to/empty-build-parent
 NODE=/absolute/path/to/node
 PNPM=/absolute/path/to/pnpm
 PYTHON=/absolute/path/to/python3.12
-CODEX=/absolute/path/to/codex
+NATIVE_ARTIFACT=/absolute/path/to/verified-native-runtime-directory
 MODEL_CACHE=/absolute/path/to/your/models_cache.json
 ```
 
@@ -120,13 +121,19 @@ BUILD_PYTHON="$STAGING/build-venv/bin/python"
 "$BUILD_PYTHON" -m pip install -r requirements-dev.txt
 "$PNPM" install --frozen-lockfile
 "$PNPM" run build
+mkdir -p services/rh-mission-host/runtime
+"$BUILD_PYTHON" ops/native-codex/install_runtime.py install \
+  --source "$NATIVE_ARTIFACT" \
+  --destination "$PWD/services/rh-mission-host/runtime"
+CODEX="$PWD/services/rh-mission-host/runtime/codex"
 "$BUILD_PYTHON" -B scripts/research.py prepare-release \
   --release-sha "$REV" --source-bundle "$STAGING/$REV.tar" \
   --model-cache "$MODEL_CACHE" --node "$NODE" --pnpm "$PNPM" --codex "$CODEX"
 ```
 
 The preparation command checks the archive's commit and exact source file bytes,
-records the actual archive SHA-256/size and installed tool versions, generates
+records the actual archive SHA-256/size, installed tool versions and verified
+native-runtime identity, generates
 the scientific tool projection from Python's owner contract, and imports the
 selected model catalog. It does not start a provider. The generated release
 record's bundle digest identifies the source archive; build artifacts and the
@@ -169,6 +176,7 @@ with mode `0700`. Its parent must exist and belong to the intended installation.
 RELEASE=/opt/mathematical-research/releases/REPLACE_WITH_EXACT_40_CHARACTER_COMMIT
 STATE=/var/lib/mathematical-research/installation
 CODEX_HOME=/var/lib/mathematical-research/codex-home
+CODEX="$RELEASE/services/rh-mission-host/runtime/codex"
 "$PYTHON" -B "$RELEASE/scripts/research.py" init \
   --state-root "$STATE" --codex-home "$CODEX_HOME" \
   --python "$PYTHON" --node "$NODE" --codex "$CODEX"
@@ -179,6 +187,11 @@ exact installed release identity. It creates the real SQLite/CAS research
 workspace and a non-secret `installation.json`. It does not authenticate a
 provider, launch a Goal, admit a mathematical result or authorize disclosure.
 An existing or partially initialized state root is never silently replaced.
+
+For a separate trial or a later release, choose a new installation root and
+follow the same preparation procedure. These commands do not migrate an older
+installation or take ownership of an existing Mission. Preserve its state and
+use its own lifecycle commands before planning any migration.
 
 For the [finite-free localization example](../examples/finite-free-localization/README.md),
 add `--example finite-free-localization` to `init`. This selects the bundled

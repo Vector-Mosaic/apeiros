@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 import sys
@@ -571,6 +572,25 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             ),
             "7" * 64,
         )
+
+    def test_installed_release_source_identity_accepts_exact_native_receipt_extension(self) -> None:
+        facts = self._controller_runtime()
+        record_path = facts.release_root / ".mathematical-research-release.json"
+        record = json.loads(record_path.read_bytes())
+        record["native_runtime_identity_sha256"] = "d" * 64
+        record_path.write_bytes(canonical_json_bytes(record))
+        self.assertEqual(installed_release_source_digest(facts.release_root, facts.release_commit), "7" * 64)
+        for invalid in (None, "", "D" * 64, "d" * 63, 123):
+            with self.subTest(invalid=invalid):
+                record["native_runtime_identity_sha256"] = invalid
+                record_path.write_bytes(canonical_json_bytes(record))
+                with self.assertRaises(FormalAttemptBridgeError):
+                    installed_release_source_digest(facts.release_root, facts.release_commit)
+        record["native_runtime_identity_sha256"] = "d" * 64
+        record["unrecognized_runtime_field"] = "not admitted"
+        record_path.write_bytes(canonical_json_bytes(record))
+        with self.assertRaises(FormalAttemptBridgeError):
+            installed_release_source_digest(facts.release_root, facts.release_commit)
 
     def test_installed_release_source_reverification_rejects_changed_record(
         self,

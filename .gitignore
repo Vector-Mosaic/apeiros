@@ -9,6 +9,7 @@ __pycache__/
 .runtime/
 .research/
 .qualification/
+services/rh-mission-host/runtime/
 .mathematical-research-release.json
 .mathematical-research-model-projection.json
 *.log

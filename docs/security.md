@@ -21,9 +21,13 @@ machine or authorize changes to other users' services and packages.
 The operator, OS, installed source, Host and Python owners are trusted control
 surfaces. The model works through scoped tools and scratch directories; it does
 not receive the same authority as those processes. The Host binds semantic
-writes to the current Mission and executive. Child research, historical inquiry,
-Candidate triage and Admission use distinct identity-bound grants. A tool name
-or instruction copied into research material does not confer a grant.
+writes to the current Mission and executive. All active Mission workers,
+including helpers and reviewers, can read the shared current and historical
+research. These reads remain bound to the worker's Mission lineage. Assignments
+and identity checks constrain review targets, submissions and other effects;
+they do not narrow the shared reader. Reading a record does not grant permission
+to change it, admit a claim or act as another participant. A tool name or
+instruction copied into research material confers no authority.
 
 The provider process uses the operator's dedicated `CODEX_HOME` for
 authentication. The model's filesystem profile denies that protected root,
@@ -39,6 +43,13 @@ Native Codex Linux sandboxing remains enabled. A missing or incompatible sandbox
 is an installation failure, not permission to remove the boundary. The pinned
 provider/model policy has no silent fallback. Model availability depends on the
 operator's account; a source checkout alone does not grant access.
+
+The [pinned native runtime](native-runtime.md) is Codex 0.153.4 with the included
+dynamic-tool inheritance patch. Its portable recipe and installer bind the
+upstream source, patch and resulting binaries. The patch makes research tools
+available to newly delegated workers; it does not bypass the Host's caller,
+submission or filesystem checks. Installing it does not supply an account or
+authorize reuse of another installation's authentication.
 
 ## Network and disclosure
 

@@ -115,11 +115,26 @@ class SourceProjection:
         object.__setattr__(self, "inventory_metadata", deep_freeze(self.inventory_metadata))
 
 
-def _index(connection: sqlite3.Connection, descriptor: Mapping[str, Any] | None = None):
+def _index(connection: sqlite3.Connection, descriptor: Mapping[str, Any] | None = None,
+           *, compressed_storage: bool | None = None,
+           current_root_storage: bool | None = None):
     from .owner_content_index import OwnerContentIndex
+    from .workspace_schema import owner_content_compressed_storage, owner_content_current_root_storage
     from .workspace_store import WorkspaceIntegrityError
+    if compressed_storage is None or current_root_storage is None:
+        metadata = connection.execute(
+            "SELECT application_version FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if metadata is None:
+            _integrity("owner-content storage lacks its Store generation")
+        if compressed_storage is None:
+            compressed_storage = owner_content_compressed_storage(str(metadata[0]))
+        if current_root_storage is None:
+            current_root_storage = owner_content_current_root_storage(str(metadata[0]))
     return OwnerContentIndex(connection, PROFILE_DIGEST, descriptor,
-                             integrity_error=WorkspaceIntegrityError)
+                             integrity_error=WorkspaceIntegrityError,
+                             compressed_storage=compressed_storage,
+                             current_root_storage=current_root_storage)
 
 
 def _source_common(source: SourceProjection, revision_scope: str) -> dict[str, Any]:
@@ -204,6 +219,8 @@ class OwnerContentDelta:
 def apply_owner_content_delta(
     connection: sqlite3.Connection, *, descriptor: Mapping[str, Any],
     delta: OwnerContentDelta,
+    update_lifetime: bool = True,
+    index: Any = None,
 ) -> Mapping[str, Any]:
     if not connection.in_transaction:
         _integrity("owner-content maintenance requires the Store writer transaction")
@@ -211,18 +228,25 @@ def apply_owner_content_delta(
         _integrity("owner-content maintenance has no authenticated prior descriptor")
     if delta.pending_capture_projection:
         _integrity("owner-content transaction has not completed its root Capture projection")
-    index = _index(connection, descriptor)
-    return index.apply_delta(delta)
+    if index is None:
+        index = _index(connection, descriptor)
+    elif (index.connection is not connection or index.profile_digest != PROFILE_DIGEST
+          or index.descriptor != descriptor):
+        _integrity("owner-content update view differs from the exact transaction and descriptor")
+    return index.apply_delta(delta, update_lifetime=update_lifetime)
 
 
 def bootstrap_owner_content_index(
     connection: sqlite3.Connection, *, project_id: str, source_project_commit: int,
     retained_sources: Iterable[SourceProjection], current_sources: Iterable[SourceProjection],
+    compressed_storage: bool | None = None,
+    current_root_storage: bool | None = None,
 ) -> Mapping[str, Any]:
     """Explicit migration-only full derivation; ordinary queries never call it."""
     if not connection.in_transaction:
         _integrity("owner-content bootstrap requires the migration transaction")
-    index = _index(connection)
+    index = _index(connection, compressed_storage=compressed_storage,
+                   current_root_storage=current_root_storage)
 
     def inventory():
         for scope, sources in (("retained_history", retained_sources), ("current_at_cut", current_sources)):
@@ -237,6 +261,8 @@ def bootstrap_owner_content_index(
 def verify_owner_content_relation(
     connection: sqlite3.Connection, *, descriptor: Mapping[str, Any],
     retained_sources: Iterable[SourceProjection], current_sources: Iterable[SourceProjection],
+    compressed_storage: bool | None = None,
+    current_root_storage: bool | None = None,
 ) -> None:
     """Explicit complete audit independently rederives owner/index membership.
 
@@ -245,7 +271,8 @@ def verify_owner_content_relation(
     """
     if not isinstance(descriptor, Mapping):
         _integrity("owner-content audit has no authenticated descriptor")
-    actual = _index(connection, descriptor)
+    actual = _index(connection, descriptor, compressed_storage=compressed_storage,
+                    current_root_storage=current_root_storage)
     # Expected facts come only from independently authenticated source owners.
     # The single audit checks complete graph/inverses AND source equality;
     # do not expand the same lexical corpus into Postings first or traverse it twice.
@@ -261,14 +288,14 @@ def query_index_candidates(
     revision_scope: str, after: Sequence[Any] | None = None, page_size: int = 25,
     authenticated_source: Callable[[Mapping[str, Any]], SourceProjection] | None = None,
     head_at_cut: Callable[[Mapping[str, Any], int], bool] | None = None,
-    prebootstrap_current: bool = False,
+    historical_current: bool = False,
     root_capture_projection: Callable[[Mapping[str, Any], int, int], Mapping[str, Any]] | None = None,
 ) -> Mapping[str, Any]:
     """Merge authenticated positional streams without materializing all matches.
 
     The descriptor authenticates completeness of candidates, never the source's
     mathematical validity. Re-read/authenticate only matched sources and verify
-    actual substring before returning. A bootstrap historical-current query also
+    actual substring before returning. A historical-current query also
     requires exact head-at-cut selection; current postings never substitute for
     that earlier state. Every cursor resumes from the last *returned* owner key.
     """
@@ -288,14 +315,14 @@ def query_index_candidates(
         raise ValueError("search source cut must be nonnegative")
     if revision_scope not in {"retained_history", "current_at_cut"}:
         raise ValueError("search revision scope is unsupported")
-    if prebootstrap_current and (revision_scope != "current_at_cut" or head_at_cut is None):
-        raise ValueError("pre-bootstrap current search requires exact historical head selection")
+    if historical_current and (revision_scope != "current_at_cut" or head_at_cut is None):
+        raise ValueError("historical current search requires exact historical head selection")
     after_key = None if after is None else tuple(after)
     if after_key is not None and (len(after_key) != 3 or not all(isinstance(x, str) for x in after_key[:2]) or type(after_key[2]) is not int):
         raise ValueError("search continuation must be one exact ordered posting key")
     index = _index(connection, descriptor)
     with index.operation(), ExitStack() as operations:
-        scope = "retained_history" if prebootstrap_current else revision_scope
+        scope = "retained_history" if historical_current else revision_scope
         heap: list[Any] = []
         streams: list[Iterator[Any]] = []
         for kind in selected_kinds:
@@ -347,7 +374,7 @@ def query_index_candidates(
             expected_handle = f"{key[0]}:{key[1]}" + ("" if key[0] in {"capture", "capture-artifact"} else f"@{key[2]}")
             if posting.reference != expected_handle:
                 _integrity("owner-content posting handle differs from its exact source key")
-            if prebootstrap_current:
+            if historical_current:
                 if variant == "root" and reference["kind"] == "capture":
                     # A Capture has one immutable custody identity but several
                     # historical root-metadata occurrences. Select its last exact
@@ -418,6 +445,103 @@ def query_index_candidates(
         return {"items": result, "next_after": None, "has_more": False}
 
 
+def query_capture_descriptor_page(
+    connection: sqlite3.Connection, *, project_id: str, mission_id: str,
+    descriptor: Mapping[str, Any], source_project_commit: int,
+    descriptor_authentication_commit: int, after: Sequence[Any] | None,
+    page_size: int, examination_limit: int,
+    prepare_descriptor: Callable[[Mapping[str, Any], int], Mapping[str, Any]],
+    matches: Callable[[Mapping[str, Any]], bool],
+) -> Mapping[str, Any]:
+    """Page existing sealed Capture metadata without reconstructing Mission history.
+
+    Current inventory supplies immutable Capture identities. A later projection
+    never substitutes for the selected occurrence at the scientific cut. Only
+    matching returned sources are re-read; every candidate descriptor is already
+    authenticated by the serving index. The bounded examination window can yield
+    an empty, nonterminal page and never claims absence beyond that window.
+    """
+    from .owner_content_index import inventory_directory_key
+
+    if type(page_size) is not int or not 1 <= page_size <= 1000:
+        raise ValueError("Capture descriptor page size must be 1..1000")
+    if type(examination_limit) is not int or not 1 <= examination_limit <= 1000:
+        raise ValueError("Capture descriptor examination limit must be 1..1000")
+    after_key = None if after is None else tuple(after)
+    if after_key is not None and (
+        len(after_key) != 3 or after_key[0] != "capture"
+        or not isinstance(after_key[1], str) or not after_key[1]
+        or type(after_key[2]) is not int or after_key[2] != source_project_commit
+    ):
+        raise ValueError("Capture descriptor continuation has an invalid identity/cut")
+    directory = inventory_directory_key(project_id, mission_id, "current_at_cut", "root", "capture")
+    seek = None if after_key is None else ("capture", after_key[1], descriptor_authentication_commit)
+    index = _index(connection, descriptor)
+    items: list[Mapping[str, Any]] = []
+    last_key = after_key
+    with index.operation(), closing(index.postings(directory, after=seek)) as stream:
+        for examined, current in enumerate(stream):
+            if examined == examination_limit:
+                return {"items": items, "next_after": list(last_key), "has_more": True}
+            identity = current.key[1]
+            reference = {"kind": "capture", "identity": identity, "revision": 0,
+                         "payload_sha256": current.payload_digest}
+            origin = current.source_origin_commit
+            if (
+                current.key[0] != "capture" or current.key[2] != current.origin_commit
+                or current.origin_commit > descriptor_authentication_commit
+                or current.reference != f"capture:{identity}"
+                or dict(current.metadata.get("reference", {})) != reference
+                or type(origin) is not int or not 0 < origin <= current.origin_commit
+            ):
+                _integrity("Capture inventory lost its exact immutable source binding")
+            next_key = ("capture", identity, source_project_commit)
+            if origin > source_project_commit:
+                last_key = next_key
+                continue
+            posting = current
+            if posting.origin_commit > source_project_commit:
+                posting = current_inventory_posting_at_cut(
+                    index, project_id=project_id, mission_id=mission_id,
+                    kind="capture", identity=identity, cut=source_project_commit,
+                )
+                if posting is None or (
+                    posting.reference != current.reference or posting.payload_digest != current.payload_digest
+                    or posting.source_origin_commit != origin
+                    or dict(posting.metadata.get("reference", {})) != reference
+                ):
+                    _integrity("Capture inventory lost its selected historical occurrence")
+            selected = posting.metadata.get("capture_descriptor")
+            if not isinstance(selected, Mapping):
+                _integrity("Capture inventory has no authenticated descriptor")
+            try:
+                project_root_capture_fields(selected)
+            except (TypeError, ValueError, KeyError):
+                _integrity("Capture inventory has an invalid descriptor")
+            if selected["id"] != current.reference:
+                _integrity("Capture descriptor changed its exact source identity")
+            item = prepare_descriptor(selected, origin)
+            if not matches(item):
+                last_key = next_key
+                continue
+            if len(items) == page_size:
+                return {"items": items, "next_after": list(last_key), "has_more": True}
+            source = read_authenticated_source(
+                connection, project_id=project_id, reference=reference,
+                indexed_origin_commit=origin,
+            )
+            if (
+                source.project_id != project_id or source.mission_id != mission_id
+                or source.reference != reference or source.origin_commit != origin
+                or source.document.get("capture_kind") != selected["capture_kind"]
+                or source.document.get("executive_epoch_id") != selected["origin_epoch_id"]
+            ):
+                _integrity("Capture descriptor differs from exact source custody")
+            items.append(item)
+            last_key = next_key
+    return {"items": items, "next_after": None, "has_more": False}
+
+
 def _mission_id(document: Mapping[str, Any], kind: str) -> str | None:
     mission = document.get("mission_id")
     if mission is None and kind == "candidate" and isinstance(document.get("author"), Mapping):
@@ -425,6 +549,30 @@ def _mission_id(document: Mapping[str, Any], kind: str) -> str | None:
     if mission is None and kind == "evidence" and isinstance(document.get("subject"), Mapping):
         mission = document["subject"].get("mission_id")
     return mission if isinstance(mission, str) and mission else None
+
+
+def is_retained_strategy_document(document: Mapping[str, Any], *, identity: str, mission_id: str) -> bool:
+    """Recognize only the already-supported predecessor/placeholder formats.
+
+    This is a format predicate for authenticated rows, not a custody check or a
+    modern Strategy parser. A copied physical row may have a later revision than
+    the predecessor payload's original semantic revision.
+    """
+    keys = {"strategy_id", "mission_id", "revision"}
+    shape = (
+        set(document) == keys | {"placeholder"} and document.get("placeholder") is True
+    ) or (
+        set(document) == keys | {
+            "branch_id", "is_current", "lifecycle", "branch_revision",
+            "attention_state", "decision_capsule", "decision_capsule_sha256",
+        }
+        and isinstance(document.get("decision_capsule"), Mapping)
+    )
+    return (
+        shape and document.get("strategy_id") == identity
+        and document.get("mission_id") == mission_id
+        and type(document.get("revision")) is int and document["revision"] > 0
+    )
 
 
 def owner_source_projection(
@@ -453,25 +601,7 @@ def owner_source_projection(
             # remain exact historical sources, not Mission-wide Strategies. This
             # recognizes only those retained shapes; it does not revive their
             # writer or interpret their decisions as modern formal requests.
-            legacy_keys = {"strategy_id", "mission_id", "revision"}
-            legacy_shape = (
-                set(document) == legacy_keys | {"placeholder"}
-                and document.get("placeholder") is True
-            ) or (
-                set(document) == legacy_keys | {
-                    "branch_id", "is_current", "lifecycle", "branch_revision",
-                    "attention_state", "decision_capsule", "decision_capsule_sha256",
-                }
-                and isinstance(document.get("decision_capsule"), Mapping)
-            )
-            legacy = (
-                legacy_shape and document.get("strategy_id") == identity
-                and document.get("mission_id") == mission
-                and type(document.get("revision")) is int
-                # Predecessor complete-poststate copies advance the physical
-                # typed row without reauthoring the semantic payload revision.
-                and document["revision"] > 0
-            )
+            legacy = is_retained_strategy_document(document, identity=identity, mission_id=mission)
             formal = [] if legacy else _formal_request_projection(PersistedStrategyRevision(
                 record=_strategy_record(document), revision=revision,
                 predecessor_revision=row["predecessor_revision"],
@@ -852,13 +982,180 @@ def with_capture_projection_changes(
         delta.removed_retained, False)
 
 
+def selected_inventory_posting_at_cut(
+    index: Any, *, project_id: str, mission_id: str, kind: str,
+    identity: str, cut: int,
+) -> Any:
+    """Seek one selected occurrence, retaining its retirement information.
+
+    Capture projection revisions are their exact change commits. Other owner
+    revisions have separate creation/selection commits (especially Evidence),
+    so walk backwards only within this owner's indexed revisions until its
+    selected head at the requested cut is found. No source bodies are loaded.
+    """
+    from .owner_content_index import inventory_directory_key
+
+    directory = inventory_directory_key(project_id, mission_id, "retained_history", "root", kind)
+    bound = cut if kind == "capture" else (1 << 63) - 1
+    while bound >= 0:
+        posting = index.posting_at_or_before(directory, (kind, identity, bound))
+        if posting is None or tuple(posting.key[:2]) != (kind, identity):
+            return None
+        if kind == "capture":
+            if posting.key[2] != posting.origin_commit or posting.origin_commit > cut:
+                _integrity("historical Capture occurrence differs from its projection cut")
+            return posting
+        selected = posting.metadata.get("selected_at_commit")
+        if posting.origin_commit <= cut and selected is not None and selected <= cut:
+            return posting
+        bound = posting.key[2] - 1
+    return None
+
+
+def current_inventory_posting_at_cut(
+    index: Any, *, project_id: str, mission_id: str, kind: str,
+    identity: str, cut: int,
+) -> Any:
+    """Return the selected occurrence only while its head still exists."""
+    posting = selected_inventory_posting_at_cut(
+        index, project_id=project_id, mission_id=mission_id, kind=kind,
+        identity=identity, cut=cut,
+    )
+    if posting is None:
+        return None
+    retired = posting.metadata.get("retired_at_commit")
+    return None if retired is not None and retired <= cut else posting
+
+
+def indexed_changes_page(
+    connection: sqlite3.Connection, *, project_id: str, mission_id: str,
+    descriptor: Mapping[str, Any], baseline_project_commit: int,
+    source_project_commit: int, kinds: Sequence[str], relations: Sequence[str],
+    after: Sequence[str] | None = None, page_size: int = 25,
+    examination_limit: int = 256,
+) -> Mapping[str, Any]:
+    """Compare retained identity descriptors without rebuilding journal history.
+
+    Retained inventory includes retired owners; a current-head inventory does
+    not. Selection commits, rather than source creation, own Evidence changes.
+    Each page bounds examined identities as well as returned matches, and its
+    continuation skips all revisions of the last examined identity.
+    """
+    from .owner_content_index import inventory_directory_key
+
+    requested_kinds = tuple(sorted(set(kinds)))
+    requested_relations = set(relations)
+    if (not requested_kinds or any(kind not in PROJECTION_FIELDS["root"] for kind in requested_kinds)
+            or not requested_relations or not requested_relations <= {"new", "advanced", "retired"}):
+        raise ValueError("indexed changes require supported kinds and relations")
+    if (type(baseline_project_commit) is not int or type(source_project_commit) is not int
+            or not 0 <= baseline_project_commit <= source_project_commit):
+        raise ValueError("indexed changes require ordered nonnegative cuts")
+    if (type(page_size) is not int or not 1 <= page_size <= 1000
+            or type(examination_limit) is not int or not 1 <= examination_limit <= 1000):
+        raise ValueError("indexed changes page bounds must be between 1 and 1000")
+    after_key = None if after is None else tuple(after)
+    if after_key is not None and (len(after_key) != 2 or after_key[0] not in requested_kinds
+            or not all(isinstance(value, str) and value for value in after_key)):
+        raise ValueError("indexed changes continuation must name one selected identity")
+    if baseline_project_commit == source_project_commit:
+        return {"items": [], "next_after": None, "has_more": False}
+    index = _index(connection, descriptor)
+    items: list[Mapping[str, Any]] = []
+    examined = 0
+    last_examined = after_key
+
+    def next_identity():
+        for kind in requested_kinds:
+            if last_examined is not None and kind < last_examined[0]:
+                continue
+            # Immutable delegated Capture inventory has one source per capture,
+            # unlike root inventory's later descriptor projection occurrences.
+            variant = "delegated" if kind == "capture" else "root"
+            directory = inventory_directory_key(project_id, mission_id, "retained_history", variant, kind)
+            seek = ((kind, last_examined[1], (1 << 63) - 1)
+                    if last_examined is not None and kind == last_examined[0] else None)
+            with closing(index.postings(directory, after=seek)) as stream:
+                posting = next(stream, None)
+            if posting is not None:
+                return posting
+        return None
+
+    def checked(posting):
+        kind, identity, revision = posting.key
+        reference = dict(posting.metadata.get("reference", {}))
+        expected = {"kind": kind, "identity": identity, "revision": revision,
+                    "payload_sha256": posting.payload_digest}
+        handle = f"{kind}:{identity}" + ("" if kind == "capture" else f"@{revision}")
+        selected = posting.metadata.get("selected_at_commit")
+        retired = posting.metadata.get("retired_at_commit")
+        if reference != expected or posting.reference != handle or any(
+            value is not None and (type(value) is not int or value < posting.origin_commit)
+            for value in (selected, retired)
+        ):
+            _integrity("indexed change descriptor differs from its exact source")
+        return selected, retired
+
+    with index.operation():
+        while True:
+            candidate = next_identity()
+            if candidate is None:
+                return {"items": items, "next_after": None, "has_more": False}
+            if examined == examination_limit or len(items) == page_size:
+                return {"items": items, "next_after": list(last_examined), "has_more": True}
+            kind, identity = candidate.key[:2]
+            last_examined = (kind, identity)
+            examined += 1
+            if kind == "capture":
+                checked(candidate)
+                origin = candidate.source_origin_commit if candidate.source_origin_commit is not None else candidate.origin_commit
+                if baseline_project_commit < origin <= source_project_commit and "new" in requested_relations:
+                    items.append({"kind": kind, "id": candidate.reference,
+                                  "before_handle": None, "current_handle": candidate.reference,
+                                  "changes": ["new"]})
+                continue
+            selected = selected_inventory_posting_at_cut(
+                index, project_id=project_id, mission_id=mission_id, kind=kind,
+                identity=identity, cut=source_project_commit,
+            )
+            if selected is None:
+                continue
+            selected_at, retired_at = checked(selected)
+            directory = inventory_directory_key(project_id, mission_id, "retained_history", "root", kind)
+            first = index.posting(directory, (kind, identity, 1))
+            if first is None:
+                _integrity("indexed change identity lacks its first retained revision")
+            first_selected_at, _ = checked(first)
+            changes = []
+            if first_selected_at is not None and baseline_project_commit < first_selected_at <= source_project_commit:
+                changes.append("new")
+            if selected.key[2] > 1 and baseline_project_commit < selected_at <= source_project_commit:
+                changes.append("advanced")
+            if retired_at is not None and baseline_project_commit < retired_at <= source_project_commit:
+                changes.append("retired")
+            if not requested_relations.intersection(changes):
+                continue
+            before = selected_inventory_posting_at_cut(
+                index, project_id=project_id, mission_id=mission_id, kind=kind,
+                identity=identity, cut=baseline_project_commit,
+            )
+            before_retired = None if before is None else checked(before)[1]
+            items.append({"kind": kind, "id": f"{kind}:{identity}",
+                          "before_handle": (None if before is None or (
+                              before_retired is not None and before_retired <= baseline_project_commit)
+                              else before.reference),
+                          "current_handle": (None if retired_at is not None and retired_at <= source_project_commit
+                                             else selected.reference),
+                          "changes": changes})
+
+
 def source_is_current_at_cut(
     connection: sqlite3.Connection, *, project_id: str, mission_id: str,
     reference: Mapping[str, Any], cut: int, descriptor: Mapping[str, Any],
 ) -> bool:
-    """Select historical heads using bootstrap-authenticated selection facts.
+    """Select historical heads using retained authenticated selection facts.
 
-    Historical source creation is not Evidence selection. Bootstrap metadata
+    Historical source creation is not Evidence selection. Retained metadata
     records the latter from the existing exact journal; no query reconstructs
     all-owner history. A next exact owner revision is sought through an
     authenticated path, not inferred absent from a SQL candidate list.
@@ -870,7 +1167,7 @@ def source_is_current_at_cut(
     index = _index(connection, descriptor)
     posting = index.posting(directory, (kind, identity, revision))
     if posting is None or dict(posting.metadata.get("reference", {})) != dict(reference):
-        _integrity("historical current selection lost its exact bootstrap source")
+        _integrity("historical current selection lost its exact retained source")
     if posting.origin_commit > cut:
         return False
     if kind in {"capture", "capture-artifact"}:

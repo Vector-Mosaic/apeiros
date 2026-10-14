@@ -25,6 +25,10 @@ const SERVICE_ENTRYPOINT_RELATIVE_PATH =
   'services/rh-mission-host/dist/main.js'
 export const PINNED_MODEL_CATALOG_RELATIVE_PATH =
   `services/rh-mission-host/assets/codex-model-catalog.${PINNED_CODEX_CLI_VERSION}.json`
+export const RELEASE_CODEX_CLI_RELATIVE_PATH =
+  'services/rh-mission-host/runtime/codex'
+const NATIVE_CODEX_PATCH_RELATIVE_PATH =
+  'ops/native-codex/inherit_dynamic_tools.patch'
 const REQUIRED_OPERATIONS = [
   'orient',
   'retrieve',
@@ -36,27 +40,7 @@ const REQUIRED_OPERATIONS = [
   'record_strategy',
   'checkpoint',
 ] as const
-const HISTORICAL_READ_OPERATIONS = ['orient', 'retrieve'] as const
 const CLOSEOUT_OPERATIONS = ['record_strategy', 'checkpoint'] as const
-const HISTORICAL_ASSIGNMENT_MODES = [
-  'historical_opportunity_scout',
-  'lifecycle_historian',
-] as const
-const HISTORICAL_SOURCE_FAMILIES = [
-  'branches',
-  'candidates',
-  'strategies',
-  'contexts',
-  'evidence',
-  'capture_annotations',
-  'captures',
-  'capture_artifacts',
-] as const
-const HISTORICAL_RAW_BODY_POLICIES = [
-  'metadata_only',
-  'allow_untrusted_material',
-] as const
-const RESEARCH_SOURCE_FAMILIES = [...HISTORICAL_SOURCE_FAMILIES, 'missions', 'sessions'] as const
 const RESEARCH_READ_MODES = ['usage', 'retrieve'] as const
 const RESEARCH_READ_USAGE_TOPICS = ['reads', 'sources', 'continuations', 'authority'] as const
 const RESEARCH_READ_SELECTION_MODES = [
@@ -75,7 +59,7 @@ const DEFAULT_RUNTIME_ROOT = '/var/lib/mathematical-research/runtime'
 const DEFAULT_CODEX_HOME = '/var/lib/mathematical-research/codex-home'
 const DEFAULT_RUNTIME_LOCK_PATH = '/var/lib/mathematical-research/runtime.lock'
 const DEFAULT_PYTHON_PATH = '/usr/bin/python3'
-const DEFAULT_CODEX_CLI_PATH = '/usr/bin/codex'
+
 const DEFAULT_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '..',
@@ -109,9 +93,6 @@ export interface MissionHostConfig {
   missionModelProjectionPath: string
   missionModelProjection: MissionModelProjection
   closeoutMissionModelProjection: MissionModelProjection
-  historicalReadModelProjection: MissionModelProjection
-  historicalReadGrantInputSchema: Record<string, unknown>
-  researchReadGrantInputSchema: Record<string, unknown>
   researchReadRequestSchema: Record<string, unknown>
   candidateA1ReviewGrantInputSchema: Record<string, unknown>
   candidateA1ReviewRequestSchema: Record<string, unknown>
@@ -249,6 +230,50 @@ function readJsonFile(filePath: string, label: string): unknown {
   }
 }
 
+function validateReleaseCodexRuntime(repoRoot: string, codexCliPath: string): void {
+  const runtimeDirectory = path.dirname(codexCliPath)
+  const receiptPath = path.join(runtimeDirectory, 'runtime-identity.json')
+  requireRootOwnedImmutablePath(receiptPath, 'file', 'RH release-native Codex receipt')
+  const receipt = readJsonFile(receiptPath, 'RH release-native Codex receipt')
+  const binaryNames = ['codex', 'codex-code-mode-host']
+  if (
+    !isRecord(receipt) ||
+    receipt.schema !== 'rh-native-codex-build.v1' ||
+    receipt.status !== 'passed' ||
+    receipt.build_passed !== true ||
+    receipt.upstream_version !== PINNED_CODEX_CLI_VERSION ||
+    receipt.version_output !== `codex-cli ${PINNED_CODEX_CLI_VERSION}` ||
+    typeof receipt.source_ref !== 'string' || !RELEASE_SHA.test(receipt.source_ref) ||
+    !Array.isArray(receipt.binary_names) || canonicalJson(receipt.binary_names) !== canonicalJson(binaryNames) ||
+    !isRecord(receipt.binaries) ||
+    !isRecord(receipt.regression) ||
+    receipt.regression.passed !== 1 || receipt.regression.failed !== 0 || receipt.regression.ignored !== 0
+  ) {
+    throw new Error('RH release-native Codex receipt does not identify the completed pinned runtime')
+  }
+  const patchPath = path.join(repoRoot, ...NATIVE_CODEX_PATCH_RELATIVE_PATH.split('/'))
+  requireRootOwnedImmutablePath(patchPath, 'file', 'RH release-native Codex patch')
+  if (receipt.patch_sha256 !== createHash('sha256').update(fs.readFileSync(patchPath)).digest('hex')) {
+    throw new Error('RH release-native Codex receipt differs from the release patch')
+  }
+  // The product sealer/controller bind the exact upstream recipe and all binary
+  // bytes. Startup checks the immutable installed closure without rehashing large
+  // executables during every config read or launch inspection.
+  for (const name of binaryNames) {
+    const identity = receipt.binaries[name]
+    const stat = requireRootOwnedImmutablePath(path.join(runtimeDirectory, name), 'file', `RH release-native ${name}`)
+    if (
+      !isRecord(identity) ||
+      typeof identity.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(identity.sha256) ||
+      !Number.isSafeInteger(identity.size_bytes) || Number(identity.size_bytes) <= 0 ||
+      stat.size !== identity.size_bytes ||
+      (process.platform !== 'win32' && (stat.mode & 0o111) === 0)
+    ) {
+      throw new Error(`RH release-native ${name} differs from its immutable installed closure`)
+    }
+  }
+}
+
 function parseMissionModelProjection(
   value: unknown,
   requiredOperations: readonly string[],
@@ -376,104 +401,10 @@ function requireEnumSchema(
   }
 }
 
-function validateHistoricalReadGrantInputSchema(value: unknown): Record<string, unknown> {
-  if (!isRecord(value)) {
-    throw new Error('RH Mission historical-read grant input schema must be an object')
-  }
-  requireExactKeys(
-    value,
-    ['additionalProperties', 'properties', 'required', 'type'],
-    'RH Mission historical-read grant input schema',
-  )
-  const properties = value.properties
-  if (
-    value.type !== 'object' ||
-    value.additionalProperties !== false ||
-    !isRecord(properties) ||
-    canonicalJson(value.required) !== canonicalJson([
-      'child_thread_id',
-      'assignment_mode',
-      'assignment',
-      'context',
-      'source_families',
-      'raw_body_policy',
-    ])
-  ) {
-    throw new Error('RH Mission historical-read grant input schema differs from the pinned owner contract')
-  }
-  requireExactKeys(
-    properties,
-    ['assignment', 'assignment_mode', 'child_thread_id', 'context', 'raw_body_policy', 'source_families'],
-    'RH Mission historical-read grant input properties',
-  )
-  for (const key of ['child_thread_id', 'assignment'] as const) {
-    const schema = properties[key]
-    if (!isRecord(schema) || schema.type !== 'string' || schema.minLength !== 1) {
-      throw new Error(`RH Mission historical-read grant ${key} schema differs from the pinned owner contract`)
-    }
-  }
-  requireEnumSchema(properties.assignment_mode, HISTORICAL_ASSIGNMENT_MODES, 'historical assignment mode')
-  requireEnumSchema(properties.raw_body_policy, HISTORICAL_RAW_BODY_POLICIES, 'historical raw-body policy')
-  const context = properties.context
-  if (!isRecord(context) || context.type !== 'object' || context.additionalProperties !== false) {
-    throw new Error('RH Mission historical-read grant Context schema differs from the pinned owner contract')
-  }
-  const contextProperties = context.properties
-  if (
-    !isRecord(contextProperties) ||
-    canonicalJson(context.required) !== canonicalJson(['id', 'revision'])
-  ) {
-    throw new Error('RH Mission historical-read grant Context schema differs from the pinned owner contract')
-  }
-  requireExactKeys(contextProperties, ['id', 'revision'], 'RH Mission historical-read grant Context properties')
-  const contextId = contextProperties.id
-  const contextRevision = contextProperties.revision
-  if (
-    !isRecord(contextId) ||
-    contextId.type !== 'string' ||
-    typeof contextId.pattern !== 'string' ||
-    !isRecord(contextRevision) ||
-    contextRevision.type !== 'integer' ||
-    contextRevision.minimum !== 1
-  ) {
-    throw new Error('RH Mission historical-read grant Context schema differs from the pinned owner contract')
-  }
-  const sourceFamilies = properties.source_families
-  if (
-    !isRecord(sourceFamilies) ||
-    sourceFamilies.type !== 'array' ||
-    sourceFamilies.minItems !== 1 ||
-    sourceFamilies.uniqueItems !== true ||
-    !isRecord(sourceFamilies.items)
-  ) {
-    throw new Error('RH Mission historical-read source-family schema differs from the pinned owner contract')
-  }
-  requireEnumSchema(sourceFamilies.items, HISTORICAL_SOURCE_FAMILIES, 'historical source families')
-  return value
-}
-
 function requireTextSchema(value: unknown, label: string): void {
   if (!isRecord(value) || value.type !== 'string' || value.minLength !== 1) {
     throw new Error(`${label} differs from the pinned owner contract`)
   }
-}
-
-function validateResearchReadGrantInputSchema(value: unknown): Record<string, unknown> {
-  const properties = requireClosedObjectSchema(
-    value,
-    ['assignment', 'child_thread_id', 'raw_body_policy', 'source_families'],
-    ['child_thread_id', 'assignment', 'source_families', 'raw_body_policy'],
-    'RH Mission research-read grant input schema',
-  )
-  requireTextSchema(properties.child_thread_id, 'research-read child_thread_id schema')
-  requireTextSchema(properties.assignment, 'research-read assignment schema')
-  requireEnumSchema(properties.raw_body_policy, HISTORICAL_RAW_BODY_POLICIES, 'research raw-body policy')
-  requireEnumSchema(
-    requireOwnerArraySchema(properties.source_families, 1, 'research source-family array'),
-    RESEARCH_SOURCE_FAMILIES,
-    'research source families',
-  )
-  return value as Record<string, unknown>
 }
 
 function validateResearchReadRequestSchema(value: unknown): Record<string, unknown> {
@@ -941,9 +872,6 @@ function validateAdmissionRequestSchema(value: unknown): Record<string, unknown>
 function loadMissionModelProjection(projectionPath: string): Readonly<{
   root: MissionModelProjection
   closeoutRoot: MissionModelProjection
-  historicalRead: MissionModelProjection
-  historicalReadGrantInputSchema: Record<string, unknown>
-  researchReadGrantInputSchema: Record<string, unknown>
   researchReadRequestSchema: Record<string, unknown>
   candidateA1ReviewGrantInputSchema: Record<string, unknown>
   candidateA1ReviewRequestSchema: Record<string, unknown>
@@ -962,7 +890,6 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
       'admission_tool',
       'candidate_a1_review_tool',
       'closeout_root_tool',
-      'historical_read_tool',
       'research_read_tool',
       'root_tool',
       'schema_version',
@@ -971,7 +898,6 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
   )
   const rootTool = value.root_tool
   const closeoutRootTool = value.closeout_root_tool
-  const historicalReadTool = value.historical_read_tool
   const researchReadTool = value.research_read_tool
   const candidateA1ReviewTool = value.candidate_a1_review_tool
   const admissionTool = value.admission_tool
@@ -979,7 +905,6 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
     value.schema_version !== HOST_MODEL_PROJECTION_SCHEMA_VERSION ||
     !isRecord(rootTool) ||
     !isRecord(closeoutRootTool) ||
-    !isRecord(historicalReadTool) ||
     !isRecord(researchReadTool) ||
     !isRecord(candidateA1ReviewTool) ||
     !isRecord(admissionTool)
@@ -993,18 +918,13 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
     'RH Mission closeout-root-tool projection',
   )
   requireExactKeys(
-    historicalReadTool,
-    ['grant_input_schema', 'model_projection', 'name'],
-    'RH Mission historical-read-tool projection',
-  )
-  requireExactKeys(
     candidateA1ReviewTool,
     ['grant_input_schema', 'grant_tool_name', 'name', 'page_tool_name', 'request_schema'],
     'RH Mission Candidate A1 review-tool projection',
   )
   requireExactKeys(
     researchReadTool,
-    ['grant_input_schema', 'grant_tool_name', 'name', 'page_tool_name', 'request_schema'],
+    ['name', 'page_tool_name', 'request_schema'],
     'RH Mission research-read-tool projection',
   )
   requireExactKeys(
@@ -1023,9 +943,7 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
   if (
     rootTool.name !== 'rh_mission' ||
     closeoutRootTool.name !== 'rh_mission' ||
-    historicalReadTool.name !== 'rh_mission_history' ||
     researchReadTool.name !== 'rh_mission_research_read' ||
-    researchReadTool.grant_tool_name !== 'rh_mission_research_read_grant' ||
     researchReadTool.page_tool_name !== 'rh_mission_research_read_page' ||
     candidateA1ReviewTool.name !== 'rh_mission_a1_review' ||
     candidateA1ReviewTool.grant_tool_name !== 'rh_mission_a1_review_grant' ||
@@ -1052,17 +970,6 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
       'RH Mission closeout root model projection',
       'closeout',
     ),
-    historicalRead: parseMissionModelProjection(
-      historicalReadTool.model_projection,
-      HISTORICAL_READ_OPERATIONS,
-      'rh_mission_history',
-      'RH Mission historical-read model projection',
-      null,
-    ),
-    historicalReadGrantInputSchema: validateHistoricalReadGrantInputSchema(
-      historicalReadTool.grant_input_schema,
-    ),
-    researchReadGrantInputSchema: validateResearchReadGrantInputSchema(researchReadTool.grant_input_schema),
     researchReadRequestSchema: validateResearchReadRequestSchema(researchReadTool.request_schema),
     candidateA1ReviewGrantInputSchema: validateCandidateA1ReviewGrantInputSchema(
       candidateA1ReviewTool.grant_input_schema,
@@ -1196,7 +1103,8 @@ export function readMissionHostConfig(
     'RH Mission global runtime lock',
   )
   const pythonPath = requireAbsolutePath(overrides.pythonPath ?? DEFAULT_PYTHON_PATH, 'Python executable')
-  const codexCliPath = requireAbsolutePath(overrides.codexCliPath ?? DEFAULT_CODEX_CLI_PATH, 'Codex executable')
+  const releaseCodexCliPath = path.join(repoRoot, ...RELEASE_CODEX_CLI_RELATIVE_PATH.split('/'))
+  const codexCliPath = requireAbsolutePath(overrides.codexCliPath ?? releaseCodexCliPath, 'Codex executable')
   const releaseSha = overrides.releaseSha ?? path.basename(repoRoot)
   if (!RELEASE_SHA.test(releaseSha)) {
     throw new Error('RH Mission release identity must be one exact commit')
@@ -1215,6 +1123,9 @@ export function readMissionHostConfig(
   requireExisting(codexHome, 'directory', 'RH Mission Codex home')
   requireExisting(pythonPath, 'file', 'Python executable')
   requireExisting(codexCliPath, 'file', 'Codex executable')
+  if (pathKey(codexCliPath) === pathKey(releaseCodexCliPath)) {
+    validateReleaseCodexRuntime(repoRoot, codexCliPath)
+  }
   requireRootOwnedImmutablePath(missionScriptPath, 'file', 'RH Mission bridge')
   requireRootOwnedImmutablePath(serviceEntrypointPath, 'file', 'RH Mission Host entrypoint')
   requireRootOwnedImmutablePath(missionSeedPath, 'file', 'RH autonomous Mission genesis seed')
@@ -1254,9 +1165,6 @@ export function readMissionHostConfig(
     missionModelProjectionPath,
     missionModelProjection: modelProjections.root,
     closeoutMissionModelProjection: modelProjections.closeoutRoot,
-    historicalReadModelProjection: modelProjections.historicalRead,
-    historicalReadGrantInputSchema: modelProjections.historicalReadGrantInputSchema,
-    researchReadGrantInputSchema: modelProjections.researchReadGrantInputSchema,
     researchReadRequestSchema: modelProjections.researchReadRequestSchema,
     candidateA1ReviewGrantInputSchema: modelProjections.candidateA1ReviewGrantInputSchema,
     candidateA1ReviewRequestSchema: modelProjections.candidateA1ReviewRequestSchema,
@@ -1299,20 +1207,21 @@ export function readMissionHostConfigFromEnvironment(
   > = {},
 ): MissionHostConfig {
   const missionId = requiredEnvironmentValue(env, 'RH_MISSION_HOST_MISSION_ID')
+  const repoRoot = requiredEnvironmentValue(env, 'RH_MISSION_HOST_REPO_ROOT')
+  const expectedCodexCliPath = launchPathOverrides.codexCliPath
+    ?? path.join(repoRoot, ...RELEASE_CODEX_CLI_RELATIVE_PATH.split('/'))
   const suppliedPythonPath = requiredEnvironmentValue(env, 'RH_MISSION_HOST_PYTHON_PATH')
   const suppliedCodexCliPath = requiredEnvironmentValue(env, 'RH_MISSION_HOST_CODEX_CLI_PATH')
   const suppliedCodexHome = requiredEnvironmentValue(env, 'CODEX_HOME')
   if (launchPathOverrides.pythonPath !== undefined) {
     assertSamePath(suppliedPythonPath, launchPathOverrides.pythonPath, 'RH_MISSION_HOST_PYTHON_PATH')
   }
-  if (launchPathOverrides.codexCliPath !== undefined) {
-    assertSamePath(suppliedCodexCliPath, launchPathOverrides.codexCliPath, 'RH_MISSION_HOST_CODEX_CLI_PATH')
-  }
+  assertSamePath(suppliedCodexCliPath, expectedCodexCliPath, 'RH_MISSION_HOST_CODEX_CLI_PATH')
   if (launchPathOverrides.codexHome !== undefined) {
     assertSamePath(suppliedCodexHome, launchPathOverrides.codexHome, 'CODEX_HOME')
   }
   const config = readMissionHostConfig(missionId, {
-    repoRoot: requiredEnvironmentValue(env, 'RH_MISSION_HOST_REPO_ROOT'),
+    repoRoot,
     releaseSha: requiredEnvironmentValue(env, 'RH_MISSION_HOST_RELEASE_COMMIT'),
     missionWorkspaceRoot: requiredEnvironmentValue(env, 'RH_MISSION_HOST_WORKSPACE_ROOT'),
     goalsRoot: requiredEnvironmentValue(env, 'RH_MISSION_HOST_GOALS_ROOT'),

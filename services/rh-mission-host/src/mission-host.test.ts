@@ -13,6 +13,8 @@ import {
   GoalEpochSharedAuthorityLossError,
   resolveGoalEpochInstructions,
   type BoundedGoalEpochRequest,
+  type CodexExecutionObservation,
+  type DynamicToolCall,
   type GoalEpochDescendantToolGrantBinding,
   type GoalEpochDescendantToolGrantInput,
   type GoalEpochDiagnosticEvent,
@@ -23,7 +25,10 @@ import {
 import { PINNED_MODEL_CATALOG_RELATIVE_PATH, type MissionHostConfig } from './config.js'
 import { consumePendingForceStop } from './main.js'
 import { MissionExecutionObserver } from './execution-observer.js'
-import { readRhObservationRows } from './observation-store.js'
+import { GoalBlockedContext } from './goal-blocked-context.js'
+import { nativeHistorySetupFailure, runNativeHistoryDelivery } from './native-history-delivery.fixture.js'
+import { projectNativeObservation } from '../../../packages/codex-thread-core/dist/native-observation.js'
+import { readRhObservationRows, readRhObservationContent } from './observation-store.js'
 import {
   CheckpointCommittedSourceHandoffBridgeError,
   CheckpointDispositionUnverifiedBridgeError,
@@ -41,24 +46,24 @@ import {
   type ExecutiveEpochBinding,
   type FormalAttemptRequest,
   type GoalStopContext,
-  type HistoricalReadGrantBinding,
-  type DelegatedReadBinding,
-  type ResearchReadGrantBinding,
   type ResearchReadBinding,
   type JsonObject,
   type MissionAuthorizationCut,
   type MissionOwnerBridge,
+  type OwnerOperationTimingObserver,
   type SemanticOperationBinding,
   type SuspendedEpochCutInput,
 } from './mission-bridge.js'
 import {
   HOST_STATE_SCHEMA_VERSION,
   inspectMissionGoalLaunch,
+  isIndependentMissionRead,
   constructHostContinuity,
   constructMissionGoalRequest,
   requireMissionHostSnapshot,
   JsonMissionHostStateStore,
   MissionHost,
+  ScientificContentValidationError,
   prospectiveGoalWorkspacePath,
   type CheckpointStopIntentConsumer,
   type CodexEpochBoundary,
@@ -80,6 +85,397 @@ const SOURCE_REPO_ROOT = path.resolve(
 )
 const RH_INSTRUCTION_RELATIVE_PATH = path.join('docs', 'instructions')
 const immutableCatalogFixtures = new Set<string>()
+
+test('native code mode receives exact historical arguments through real Host Core and owner pagination', {
+  skip: process.env.RH_HISTORY_NATIVE_CODEX ? false : 'requires an explicit isolated native Codex fixture runtime',
+}, async () => {
+  const harness = await createHarness([]).catch(error => { throw nativeHistorySetupFailure(error) })
+  try {
+    const result = await runNativeHistoryDelivery({
+      config: harness.config,
+      sourceRepoRoot: SOURCE_REPO_ROOT, stateStore: harness.store,
+      allocateWorkspace: harness.allocateWorkspace, nativePath: process.env.RH_HISTORY_NATIVE_CODEX!,
+    })
+    assert.equal(result.status, 'passed')
+    process.stdout.write(`${JSON.stringify({ native_history_delivery: result })}\n`)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('RH read scheduling keeps root science queries independent and custody effects ordered', () => {
+  const selections: JsonObject[] = [
+    { mode: 'read', purpose: 'Read an existing result.', ids: ['evidence:existing@1'] },
+    { mode: 'search', purpose: 'Find relevant research.', query: 'covering' },
+    { mode: 'inventory', purpose: 'Discover retained research.', kinds: ['strategy'] },
+    { mode: 'checkpoint', purpose: 'Read the previous checkpoint.', section: 'summary' },
+    { mode: 'changes_since_checkpoint', purpose: 'Find newly committed work.', page_size: 25 },
+    { mode: 'hooks', purpose: 'Follow unresolved questions.', hook_classes: ['unresolved'] },
+    { mode: 'proof_attention', purpose: 'Read current proof status.' },
+    { mode: 'history_inventory', purpose: 'Review the scientific progression.', revision_scope: 'retained_history' },
+    { mode: 'history_search', purpose: 'Find prior failures.', query: 'covering', fields: ['content'] },
+    { mode: 'history_read', purpose: 'Read the prior argument.', ids: ['evidence:existing@1'], include_raw_bodies: true },
+    { mode: 'history_traverse', purpose: 'Follow prior argument sources.', ids: ['evidence:existing@1'], relationship_kinds: ['owner_reference'] },
+    { mode: 'captures', purpose: 'Find committed worker outputs.' },
+    { mode: 'publication_result', command_id: 'possibly-still-pending-publication' },
+  ]
+  const projection: MissionHostConfig['missionModelProjection'] = {
+    inputSchema: {}, semanticRequestSchemaVersion: 'mathematical_research.mission_semantic_request.v1',
+    usageIndex: {}, operationGuides: { orient: {}, checkpoint: {}, record_context: {}, retrieve: {} },
+  }
+  const context = rootGoalOperationContext('root', new AbortController().signal)
+  const call = (argumentsValue: unknown, tool = 'rh_mission'): DynamicToolCall => ({
+    threadId: 'root', turnId: context.turnId!, callId: 'call', tool, namespace: null, arguments: argumentsValue,
+  })
+  const classify = (argumentsValue: unknown, tool = 'rh_mission') =>
+    isIndependentMissionRead(call(argumentsValue, tool), context, projection)
+  assert.equal(classify({ operation: 'usage', input: {} }), true)
+  assert.equal(classify({ operation: 'usage', input: { for_operation: 'record_context' } }), true)
+  assert.equal(classify({ operation: 'orient', input: {} }), true)
+  for (const input of selections) assert.equal(classify({ operation: 'retrieve', input }), true, String(input.mode))
+  assert.equal(classify({ handle: 'result.existing', offset: 0 }, 'rh_mission_page'), true)
+  for (const argumentsValue of [
+    { operation: 'checkpoint', input: {} }, { operation: 'record_context', input: {} },
+    { operation: 'new_operation', input: {} }, { operation: 'orient', input: { extra: true } },
+    { operation: 'usage', input: { for_operation: 'unknown' } },
+    { operation: 'usage', input: {}, caller_authored_authority: true },
+    { operation: 'retrieve', input: { mode: 'unknown', purpose: 'Not an admitted mode.' } },
+    null,
+  ]) assert.equal(classify(argumentsValue), false, JSON.stringify(argumentsValue))
+  // A malformed selector still invokes the ordinary read owner, which owns its
+  // rejection; classifying it must not create a second validation engine.
+  assert.equal(classify({ operation: 'retrieve', input: { mode: 'read', ids: [] } }), true)
+  for (const tool of ['rh_formal_attempt', 'rh_mission_admission_grant', 'rh_mission_a1_review_grant',
+    'rh_mission_research_read', 'unknown']) assert.equal(classify({ operation: 'usage', input: {} }, tool), false)
+  assert.equal(classify({ handle: 'result.existing', offset: -1 }, 'rh_mission_page'), false)
+  assert.equal(classify({ handle: 'result.existing', offset: 0, extra: true }, 'rh_mission_page'), false)
+  assert.equal(isIndependentMissionRead(call({ operation: 'usage', input: {} }),
+    { ...context, status: 'active', callerThreadId: 'child', parentThreadId: 'root', depth: 1 }, projection), false)
+  assert.equal(isIndependentMissionRead({ ...call({ operation: 'usage', input: {} }), threadId: 'foreign' }, context, projection), false)
+  assert.equal(isIndependentMissionRead(call({ operation: 'retrieve', input: selections[0] }), context,
+    { ...projection, operationGuides: { checkpoint: {}, record_strategy: {} } }), false)
+  const cancelled = new AbortController(); cancelled.abort()
+  assert.equal(isIndependentMissionRead(call({ operation: 'usage', input: {} }),
+    { ...context, signal: cancelled.signal }, projection), false)
+})
+
+test('Mission Host preflights owner-effect input without duplicating read validation or dispatching writes', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const originalCreate = harness.boundaryFactory.create.bind(harness.boundaryFactory)
+  let checked = false
+  harness.boundaryFactory.create = (workspace, callbacks) => {
+    const invoke = callbacks.onDynamicToolCall
+    callbacks.onDynamicToolCall = async (call, context) => {
+      if (!checked) {
+        checked = true
+        const preflight = callbacks.preflightDynamicToolCall!
+        for (const argumentsValue of [
+          { operation: 'usage', input: {} }, { operation: 'orient', input: {} },
+          { operation: 'retrieve', input: { mode: 'captures', purpose: 'Committed captures only.' } },
+          { operation: 'retrieve', input: { mode: 'publication_result', command_id: 'pending' } },
+        ]) assert.equal(await preflight({ ...call, arguments: argumentsValue }, context), null)
+        assert.equal(harness.bridge.validatedRequests.length, 0)
+        assert.equal((await preflight({ ...call, arguments: { operation: 'record_context' } }, context))?.success, false)
+        assert.equal(harness.bridge.validatedRequests.length, 0)
+        const semanticsBefore = harness.bridge.semantics.length
+        const argumentsValue = { operation: 'record_context', input: { title: 'Pure shape fixture' } }
+        assert.equal(await preflight({ ...call, arguments: argumentsValue }, context), null)
+        assert.equal(harness.bridge.validatedRequests.length, 1)
+        assert.equal(harness.bridge.semantics.length, semanticsBefore)
+        harness.bridge.validateSemanticRequest = async () => {
+          throw new MissionBridgeError('invalid scientific continuation pairing', 2, [{
+            code: 'mission_operation_request_invalid',
+            message: 'scientific_continuation and its exact expected_head must be supplied together',
+          }])
+        }
+        const rejected = await preflight({ ...call, arguments: argumentsValue }, context)
+        assert.equal(rejected?.success, false)
+        assert.match(JSON.stringify(rejected), /mission_operation_request_invalid/)
+        assert.equal(harness.bridge.semantics.length, semanticsBefore)
+        const exposureLocation = '$.input.scientific_continuation.exposure_required[0].context_id'
+        harness.bridge.validateSemanticRequest = async () => {
+          throw new MissionBridgeError('invalid exposure identity', 2, [{
+            code: 'mission_operation_request_invalid', property: 'request_shape', failure_scope: 'call',
+            correction: 'revise_request', location: exposureLocation,
+            message: 'Use the bare Context identity without the context: selector prefix; only updates[].context_id uses that prefixed selector.',
+          }])
+        }
+        const exposureRejected = await preflight({ ...call, arguments: {
+          operation: 'interpret_material', input: { scientific_continuation: {
+            exposure_required: [{ context_id: 'context:context.rh.mission-wide.6', treatment_id: 'qualified-transition' }],
+          } },
+        } }, context)
+        assert.equal(exposureRejected?.success, false)
+        const payload = JSON.parse((exposureRejected!.contentItems[0] as { text: string }).text)
+        assert.equal(payload.correction.location, exposureLocation)
+        assert.equal(payload.correction.owner_directive.correction, 'revise_request')
+        assert.equal(payload.correction.owner_directive.property, 'request_shape')
+        assert.match(payload.error.owner_errors[0].message, /bare Context identity/)
+        assert.doesNotMatch(JSON.stringify(payload.correction), /wait_for_or_repair_capture_owner/)
+        assert.equal(harness.bridge.semantics.length, semanticsBefore)
+      }
+      return invoke(call, context)
+    }
+    return originalCreate(workspace, callbacks)
+  }
+  try {
+    assert.equal((await createHost(harness).run()).status, 'stopped_semantically')
+    assert.equal(checked, true)
+  } finally { await cleanup(harness) }
+})
+
+test('Mission Host wires independent read scheduling without changing owner dispatch', async () => {
+  const harness = await createHarness([{ kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' }, { kind: 'semantic_stop' }])
+  const classifications: { operation: unknown; independent: boolean }[] = []
+  const predecessor = (rootThreadId: string, executiveEpochId: string): MissionHostState['captureRecoveryRequired'][number] => {
+    const observationId = `retained.${rootThreadId}.${executiveEpochId}`
+    const childThreadId = `${rootThreadId}.child.retained`
+    return {
+      status: 'capture_recovery_required', observationId, ownerCode: 'invalid_invocation', executiveEpochId,
+      nativeLineage: { materialKind: 'output', rootThreadId, parentThreadId: rootThreadId, childThreadId },
+      plaintextReference: { kind: 'codex_native_material', observationId, rootThreadId,
+        parentThreadId: rootThreadId, childThreadId },
+      recovery: { operation: 'interpret_material', inputRoute: 'capture_scopes[].adopted_root_material', channel: 'native_output' },
+    }
+  }
+  // Either identity mismatch makes a notice predecessor material. Merely sharing
+  // the root or the epoch must not turn it into a current-Goal recovery offer.
+  const predecessors = [predecessor('thread.predecessor', 'epoch.predecessor'),
+    predecessor('thread.0', 'epoch.predecessor'), predecessor('thread.predecessor', 'epoch.0')]
+  harness.store.state.captureRecoveryRequired = structuredClone(predecessors)
+  const science = 'Exact historical argument: finite-source bound only; the uniform critical bound is unproved. é🙂'
+  harness.bridge.largeReadContent = science
+  const execute = harness.bridge.executeSemanticOperation.bind(harness.bridge)
+  harness.bridge.executeSemanticOperation = async (...args) => {
+    const result = await execute(...args)
+    const request = args[0]
+    if (!isRecordForTest(request) || request.operation !== 'retrieve') return result
+    const input = request.input as JsonObject
+    if (input.purpose === 'Exercise rejected retrieval.') {
+      return { schema_version: 'mathematical_research.mission_semantic_result.v1',
+        operation: 'retrieve', status: 'rejected', result: null,
+        error: { code: 'mission_operation_request_invalid', message: 'The selected historical source is invalid.',
+          location: '$.input.ids', property: 'request_shape', failure_scope: 'call', correction: 'revise_request' } }
+    }
+    // Match the real owner envelope rather than weakening the production
+    // success predicate to fit this otherwise deliberately small fake.
+    const semantic = { schema_version: 'mathematical_research.mission_semantic_result.v1', error: null, ...result }
+    if (input.purpose === 'Collide capture_recovery_required.') return { ...semantic, capture_recovery_required: [] }
+    if (input.purpose === 'Collide predecessor_capture_recovery.') return { ...semantic, predecessor_capture_recovery: {} }
+    return semantic
+  }
+  let retainedAfterCapture: MissionHostState['captureRecoveryRequired'] = []
+  let readDispatched = false
+  const originalCreate = harness.boundaryFactory.create.bind(harness.boundaryFactory)
+  harness.boundaryFactory.create = (workspace, callbacks) => {
+    const invoke = callbacks.onDynamicToolCall
+    callbacks.onDynamicToolCall = async (call, context) => {
+      classifications.push({ operation: (call.arguments as JsonObject).operation,
+        independent: callbacks.isIndependentDynamicToolRead(call, context) })
+      const result = await invoke(call, context)
+      if (!readDispatched && (call.arguments as JsonObject).operation === 'usage') {
+        // Interface discovery is not a completed retrieval and must retain
+        // every notice in full.
+        readDispatched = true
+        const help = JSON.parse(result.contentItems[0]?.text ?? '{}') as JsonObject
+        assert.equal(help.predecessor_capture_recovery, undefined)
+        assert.equal((help.capture_recovery_required as unknown[]).length, predecessors.length)
+        harness.bridge.captureFailuresRemaining = 1
+        const material = { materialKind: 'output' as const, content: 'Current worker answer requiring preservation.',
+          rootThreadId: context.rootThreadId, parentThreadId: context.rootThreadId,
+          childThreadId: `${context.rootThreadId}.child.current` }
+        const current = await callbacks.onNativeMaterialObserved({ observationId: nativeObservationIdForTest(material), ...material }, context)
+        assert.ok(current?.status === 'capture_recovery_required')
+        assert.equal(current.executiveEpochId, 'epoch.0')
+        assert.equal(current.nativeLineage.rootThreadId, 'thread.0')
+        retainedAfterCapture = structuredClone(harness.store.state.captureRecoveryRequired)
+        const read = await callbacks.onDynamicToolCall({ ...call, callId: `${call.callId}.read`,
+          arguments: { operation: 'retrieve', input: {
+            mode: 'read', purpose: 'Exercise ordinary existing-record dispatch.', ids: ['strategy:strategy.current@1'],
+          } },
+        }, context)
+        assert.equal(read.success, true)
+        const projected = JSON.parse(read.contentItems[0]?.text ?? '{}') as JsonObject
+        assert.deepEqual(projected.result, { readable_content: science })
+        const currentDetails = projected.capture_recovery_required as JsonObject[]
+        assert.equal(currentDetails.length, 1)
+        assert.equal(currentDetails[0]?.observation_id, current.observationId)
+        assert.equal(currentDetails[0]?.executive_epoch_id, current.executiveEpochId)
+        assert.deepEqual(currentDetails[0]?.native_lineage, { material_kind: 'output', root_thread_id: 'thread.0',
+          parent_thread_id: 'thread.0', child_thread_id: 'thread.0.child.current' })
+        const summary = projected.predecessor_capture_recovery as JsonObject
+        assert.equal(summary.status, 'unresolved')
+        assert.equal(summary.count, predecessors.length)
+        assert.match(String(summary.meaning), /not available mathematical support or permission/)
+        assert.deepEqual(summary.detail_call, { tool: 'rh_mission', arguments: { operation: 'usage', input: {} } })
+        const assertFullNotices = (payload: JsonObject) => {
+          assert.equal(payload.predecessor_capture_recovery, undefined)
+          const notices = payload.capture_recovery_required as JsonObject[]
+          assert.deepEqual(notices.map((notice) => notice.observation_id), retainedAfterCapture.map((notice) => notice.observationId))
+          assert.deepEqual(notices.slice(0, predecessors.length), help.capture_recovery_required)
+          assert.deepEqual(notices.find((notice) => notice.observation_id === current.observationId), currentDetails[0])
+        }
+        // The advertised full-details route is local, usable as returned, and
+        // must not add a bridge request or mutate/acknowledge stored notices.
+        const detailCall = summary.detail_call as { tool: string; arguments: JsonObject }
+        const bridgeCalls = harness.bridge.rootQueryContexts.length
+        const details = await callbacks.onDynamicToolCall({ ...call, callId: `${call.callId}.details`, ...detailCall }, context)
+        assert.equal(details.success, true)
+        assertFullNotices(JSON.parse(details.contentItems[0]?.text ?? '{}') as JsonObject)
+        assert.equal(harness.bridge.rootQueryContexts.length, bridgeCalls)
+        for (const [suffix, argumentsValue] of [
+          ['targeted-help', { operation: 'usage', input: { for_operation: 'retrieve' } }],
+          ['orient', { operation: 'orient', input: {} }],
+        ] as const) {
+          const full = await callbacks.onDynamicToolCall({ ...call, callId: `${call.callId}.${suffix}`, arguments: argumentsValue }, context)
+          assert.equal(full.success, true)
+          const fullPayload = JSON.parse(full.contentItems[0]?.text ?? '{}') as JsonObject
+          if (suffix === 'targeted-help') assert.equal(fullPayload.operation, 'retrieve')
+          assertFullNotices(fullPayload)
+        }
+        for (const purpose of ['Exercise rejected retrieval.', 'Collide capture_recovery_required.', 'Collide predecessor_capture_recovery.']) {
+          const failed = await callbacks.onDynamicToolCall({ ...call, callId: `${call.callId}.${purpose}`,
+            arguments: { operation: 'retrieve', input: { mode: 'read', purpose, ids: ['strategy:strategy.current@1'] } },
+          }, context)
+          assert.equal(failed.success, false)
+          const failure = JSON.parse(failed.contentItems[0]?.text ?? '{}') as JsonObject
+          assertFullNotices(failure)
+          if (purpose === 'Exercise rejected retrieval.') {
+            assert.match(JSON.stringify(failure), /mission_operation_request_invalid/)
+            assert.match(JSON.stringify(failure), /revise_request/)
+          } else {
+            assert.match(JSON.stringify(failure), /collides with Host capture recovery projection/)
+          }
+        }
+        assert.deepEqual(harness.store.state.captureRecoveryRequired, retainedAfterCapture)
+      }
+      return result
+    }
+    return originalCreate(workspace, callbacks)
+  }
+  try {
+    const result = await createHost(harness).run()
+    assert.ok(classifications.some((entry) => entry.operation === 'usage' && entry.independent))
+    assert.ok(classifications.some((entry) => entry.operation === 'retrieve' && entry.independent))
+    assert.ok(classifications.some((entry) => entry.operation === 'checkpoint' && !entry.independent))
+    assert.ok(classifications.filter((entry) => !['usage', 'retrieve', 'orient'].includes(String(entry.operation)))
+      .every((entry) => !entry.independent))
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'retrieve').length, 4)
+    assert.equal(classifications.filter((entry) => entry.operation === 'checkpoint').length, 2)
+    assert.equal(harness.bridge.authorizations.length, 2)
+    const startup = instructionJson(String(harness.boundaryFactory.requests[0]?.initialContextText), 'host_continuity')
+    assert.equal((startup.capture_recovery_required as unknown[]).length, predecessors.length)
+    assert.equal(startup.predecessor_capture_recovery, undefined)
+    assert.deepEqual(harness.store.state.captureRecoveryRequired, retainedAfterCapture)
+  } finally { await cleanup(harness) }
+})
+
+function blockedDiagnostic(overrides: Partial<GoalEpochDiagnosticEvent> = {}): GoalEpochDiagnosticEvent {
+  return {
+    sequence: 1, kind: 'goal_status_transition', rootThreadId: 'root', activeTurnId: 'turn', turnId: 'turn',
+    priorGoalStatus: 'active', newGoalStatus: 'blocked', transitionSource: 'app_server_notification',
+    transitionCategory: 'thread/goal/updated', appServerEventCategory: null, errorCategory: null,
+    errorSubtype: null, errorClass: null, errorCode: null, errorWillRetry: null,
+    errorAssociatedWithRootTurn: null, sameTurnActivityAfterError: null, sameTurnActivityAfterBlocked: null,
+    compactionEventCategory: null, blockedRecoveredWithoutHostIntervention: null,
+    rootTurnTerminalStatus: null, hostTurnInterruptRequested: false, ...overrides,
+  }
+}
+
+test('blocked Goal context correlates exact turns before and after terminal without inventing a cause', () => {
+  const rows: Record<string, unknown>[] = []
+  const context = new GoalBlockedContext('incarnation', (row) => rows.push(row))
+  const statement = { content_id: 'a'.repeat(64), revision: 5 }
+  context.statement('root', 'epoch', 'turn', statement)
+  context.diagnostic(blockedDiagnostic(), 'epoch')
+  assert.equal(rows[0].context_status, 'statement_reference_admitted')
+  assert.equal(rows[0].statement_revision, 5)
+  assert.equal(rows[0].native_reason_status, 'not_supplied_by_supported_goal_state')
+  context.diagnostic(blockedDiagnostic(), 'epoch')
+  assert.equal(rows.length, 1)
+  context.diagnostic(blockedDiagnostic({ sequence: 2, newGoalStatus: 'active' }), 'epoch')
+  assert.equal(rows.length, 1) // Recovery does not erase the recorded block.
+  context.diagnostic(blockedDiagnostic({ sequence: 3, turnId: 'second', activeTurnId: 'second' }), 'epoch')
+  assert.equal(rows.at(-1)?.context_status, 'awaiting_statement')
+  context.diagnostic(blockedDiagnostic({ sequence: 4, kind: 'root_turn_terminal', turnId: 'second', rootTurnTerminalStatus: 'completed' }), 'epoch')
+  assert.equal(rows.at(-1)?.context_status, 'no_completed_statement_observed')
+  const beforeForeign = rows.length
+  context.statement('foreign', 'epoch', 'second', statement)
+  context.statement('root', 'foreign-epoch', 'second', statement)
+  context.statement('root', 'epoch', 'different-turn', statement)
+  assert.equal(rows.length, beforeForeign)
+  context.statement('root', 'epoch', 'second', { ...statement, revision: 6 })
+  assert.equal(rows.at(-1)?.blocked_diagnostic_sequence, 3)
+  assert.equal(rows.at(-1)?.statement_revision, 6)
+  context.diagnostic(blockedDiagnostic({ sequence: 5, turnId: null, activeTurnId: 'second', transitionSource: 'readback' }), 'epoch')
+  assert.equal(rows.at(-1)?.turn_association, 'active_turn_at_readback')
+  context.diagnostic(blockedDiagnostic({ sequence: 6, turnId: null, activeTurnId: null }), 'epoch')
+  assert.equal(rows.at(-1)?.context_status, 'turn_identity_unavailable')
+  assert.equal(rows.at(-1)?.statement_content_id, null)
+  context.diagnostic(blockedDiagnostic({ sequence: 7, turnId: 'dropped' }), 'epoch')
+  context.statement('root', 'epoch', 'dropped', null)
+  assert.equal(rows.at(-1)?.context_status, 'statement_admission_failed')
+})
+
+test('blocked Goal statement selectors read sanitized primary assistant text without claiming publication', async (t) => {
+  const runtimeDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-blocked-context-'))
+  const journal: string[] = []
+  for (const sink of [process.stdout, process.stderr]) t.mock.method(sink, 'write', (chunk: string | Uint8Array) => {
+    journal.push(String(chunk)); return true
+  })
+  const observer = new MissionExecutionObserver({ runtimeDir, missionId: 'fixture-mission', releaseSha: 'a'.repeat(40) },
+    { limits: { diskReserveBytes: 0, flushMilliseconds: 60_000 } })
+  t.after(async () => { await observer.close(); await fs.promises.rm(runtimeDir, { recursive: true, force: true }) })
+  const blockedRows = () => journal.flatMap((line) => line.trim().split('\n')).map((line) => JSON.parse(line))
+    .filter((row) => row.event === 'rh_mission.goal_blocked_context')
+  let receipt = 0
+  const send = (item: Record<string, unknown>, thread = 'root', turn = 'turn') => {
+    for (const row of projectNativeObservation({ method: 'item/completed', params: { threadId: thread, turnId: turn, item } },
+      { rootThreadId: 'root', parentThreadId: null, depth: 0, receiptId: `receipt-${++receipt}`, receivedAt: new Date().toISOString() })) {
+      const position = observer.observe({ ...row, phase: 'received', caused_by: null }, 'epoch')
+      assert.deepEqual(Object.keys(position).sort(), ['incarnation', 'sequence'])
+    }
+  }
+  observer.observeGoalDiagnostic(blockedDiagnostic(), 'epoch')
+  send({ id: 'comment', type: 'agentMessage', phase: 'commentary', text: 'Not a final statement' })
+  send({ id: 'plan', type: 'plan', text: 'Not the assistant answer' })
+  send({ id: 'worker', type: 'agentMessage', phase: 'final_answer', text: 'Foreign worker answer' }, 'worker')
+  send({ id: 'other', type: 'agentMessage', phase: 'final_answer', text: 'Foreign turn answer' }, 'root', 'other')
+  send({ id: 'question', type: 'agentMessage', phase: 'final_answer', questions: [{ title: 'Not an answer', options: [] }] })
+  assert.equal(blockedRows().filter((row) => row.context_status === 'statement_reference_admitted').length, 0)
+  const credential = 'fixture_' + '34cd'.repeat(10)
+  send({ id: 'answer', type: 'agentMessage', phase: 'final_answer', text: `Blocked by a failed save.\nAuthorization: Bearer ${credential}\n` })
+  const reference = blockedRows().at(-1)!
+  assert.equal(reference.context_status, 'statement_reference_admitted')
+  assert.equal(reference.observation_incarnation, observer.incarnation)
+  assert.equal(journal.join('').includes('Blocked by a failed save'), false)
+  assert.equal(journal.join('').includes(credential), false)
+  await observer.flush()
+  const rows = (await readRhObservationRows(runtimeDir, observer.incarnation, 0, 100)).observations
+  const handles = rows.find((row) => row.sequence === reference.statement_revision)!.content
+    .filter((handle) => handle.content_id === reference.statement_content_id)
+  assert.ok(handles.length > 0)
+  const content = (await Promise.all(handles.map((handle) => readRhObservationContent(runtimeDir, handle)))).map((part) => part.text).join('')
+  assert.ok(content.includes('Blocked by a failed save'))
+  assert.equal(content.includes(credential), false)
+  // Native messages without a phase are usable context, not an inferred finality or cause.
+  send({ id: 'unlabeled', type: 'agentMessage', text: 'A separate visible explanation' })
+  assert.equal(blockedRows().at(-1)?.context_status, 'statement_reference_admitted')
+  t.mock.method(observer.store, 'admit', () => false)
+  send({ id: 'not-admitted', type: 'agentMessage', phase: 'final_answer', text: 'Must not claim this was saved' })
+  assert.equal(blockedRows().at(-1)?.context_status, 'statement_admission_failed')
+  assert.equal(blockedRows().at(-1)?.statement_content_id, null)
+})
+
+test('blocked Goal correlation eviction is explicit and leaves lifecycle control untouched', () => {
+  const rows: Record<string, unknown>[] = []
+  const context = new GoalBlockedContext('incarnation', (row) => rows.push(row))
+  context.diagnostic(blockedDiagnostic(), 'epoch')
+  for (let i = 0; i < 128; i++) context.statement('root', 'epoch', `later-${i}`, { content_id: 'b'.repeat(64), revision: i + 1 })
+  assert.ok(rows.some((row) => row.blocked_diagnostic_sequence === 1 && row.context_status === 'correlation_window_evicted'))
+})
 const nativeLstatSync = fs.lstatSync
 
 // Compute runs unprivileged. Model only the deployed UID for exact disposable
@@ -298,12 +694,8 @@ type EpochScenario =
   | Readonly<{ kind: 'usage_limited'; captureRecovery?: boolean }>
   | Readonly<{ kind: 'model_contract_violation' }>
   | Readonly<{ kind: 'mission_fence' }>
-  | Readonly<{ kind: 'historical_advisory' }>
   | Readonly<{ kind: 'historical_advisory_historian' }>
-  | Readonly<{ kind: 'historical_advisory_race' }>
-  | Readonly<{ kind: 'historical_grant_mismatch' }>
-  | Readonly<{ kind: 'research_read'; rejectGrant?: boolean; rejectResult?: boolean }>
-  | Readonly<{ kind: 'research_read_mixed_role' }>
+  | Readonly<{ kind: 'research_read'; rejectResult?: boolean }>
   | Readonly<{ kind: 'large_read' }>
   | Readonly<{ kind: 'large_read_tamper' }>
   | Readonly<{ kind: 'large_read_unconsumed_usage_limited' }>
@@ -416,7 +808,8 @@ function assertHistoricalAdvisoryMaterialityContract(instructions: string): void
   assert.match(guide, /What that history says could change the decision, not merely add background or confidence/)
   assert.match(guide, /Only the affected decision waits for a valid answer/)
   assert.match(guide, /A failed assignment is not an answer/)
-  assert.match(guide, /Do not turn this trigger into a general opening gate or checkpoint prerequisite/)
+  assert.match(guide, /Do not turn this specialist trigger into a general opening gate or checkpoint prerequisite/)
+  assert.match(guide, /neither exempts nor replaces the executive's own startup progression review/)
 }
 
 function rootGoalOperationContext(
@@ -649,6 +1042,10 @@ class MemoryStateStore implements MissionHostStateStore {
 }
 
 class FakeOwnerBridge implements MissionOwnerBridge {
+  readonly validatedRequests: unknown[] = []
+  async validateSemanticRequest(request: unknown): Promise<void> {
+    this.validatedRequests.push(request)
+  }
   snapshotTransform: ((snapshot: JsonObject) => JsonObject) | null = null
   readonly rootQueryContexts: Array<Readonly<{ cursor_mac_key: string }> | undefined> = []
   hostSnapshotCalls = 0
@@ -810,22 +1207,8 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   readonly bindings: BindExecutiveEpochInput[] = []
   readonly bindingSignals: AbortSignal[] = []
   readonly semantics: Array<{ request: unknown; binding: SemanticOperationBinding }> = []
-  readonly historicalGrantRequests: Array<{
-    request: unknown
-    binding: HistoricalReadGrantBinding
-  }> = []
-  readonly delegatedReads: Array<{
-    request: unknown
-    grant: JsonObject
-    binding: DelegatedReadBinding
-  }> = []
-  readonly researchGrantRequests: Array<{
-    request: unknown
-    binding: ResearchReadGrantBinding
-  }> = []
   readonly researchReads: Array<{
     request: unknown
-    grant: JsonObject
     binding: ResearchReadBinding
     researchQueryContext: Readonly<{ cursor_mac_key: string }> | undefined
   }> = []
@@ -877,8 +1260,6 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   nativeMaterialIdOverride: string | null = null
   nativeMaterialRevision = 1
   largeReadContent: string | null = null
-  historicalGrantEnvelopeMutator: ((envelope: JsonObject) => JsonObject) | null = null
-  researchGrantEnvelopeMutator: ((envelope: JsonObject) => JsonObject) | null = null
   researchReadResultMutator: ((result: JsonObject) => JsonObject) | null = null
   candidateA1ReviewGrantEnvelopeMutator: ((envelope: JsonObject) => JsonObject) | null = null
   blockCheckpointResponse = false
@@ -1359,6 +1740,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     signal?: AbortSignal,
     rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
     warningObserver?: CheckpointSourceFailureWarningObserver,
+    _timingObserver?: OwnerOperationTimingObserver,
   ): Promise<JsonObject> {
     this.rootQueryContexts.push(rootQueryContext)
     if (
@@ -1709,93 +2091,8 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     return { status: 'completed', operation, result: { accepted: true } }
   }
 
-  async issueHistoricalReadGrant(
-    request: unknown,
-    binding: HistoricalReadGrantBinding,
-  ): Promise<JsonObject> {
-    assert.equal(isRecordForTest(request), true)
-    const grantRequest = request as JsonObject
-    assert.equal(isRecordForTest(grantRequest.context), true)
-    this.historicalGrantRequests.push({
-      request: structuredClone(request),
-      binding: structuredClone(binding),
-    })
-    const envelope: JsonObject = {
-      schema_version: 'mathematical_research.historical_read_grant.v1',
-      grant_id: 'f'.repeat(64),
-      project_id: 'project.riemann_hypothesis',
-      mission_id: 'mission.rh.public.1',
-      executive_epoch_id: binding.executiveEpochId,
-      root_thread_id: binding.rootThreadId,
-      child_thread_id: binding.childThreadId,
-      parent_thread_id: binding.parentThreadId,
-      direct_depth: 1,
-      assignment_id: `historical-assignment:${'e'.repeat(64)}`,
-      assignment_mode: grantRequest.assignment_mode,
-      assignment: grantRequest.assignment,
-      context: {
-        ...(grantRequest.context as JsonObject),
-        payload_sha256: 'd'.repeat(64),
-      },
-      allowed_operations: ['orient', 'retrieve'],
-      source_families: [...(grantRequest.source_families as string[])].sort(),
-      raw_body_policy: grantRequest.raw_body_policy,
-      project_commit_cut: this.nextProjectCommit(),
-    }
-    return this.historicalGrantEnvelopeMutator?.(envelope) ?? envelope
-  }
-
-  async executeDelegatedRead(
-    request: unknown,
-    grant: JsonObject,
-    binding: DelegatedReadBinding,
-  ): Promise<JsonObject> {
-    this.delegatedReads.push({
-      request: structuredClone(request),
-      grant: structuredClone(grant),
-      binding: structuredClone(binding),
-    })
-    const operation = isRecordForTest(request) ? String(request.operation) : 'unknown'
-    return {
-      status: 'completed',
-      operation,
-      result: operation !== 'retrieve' || this.largeReadContent === null
-        ? { accepted: true }
-        : { readable_content: this.largeReadContent },
-    }
-  }
-
-  async issueResearchReadGrant(
-    request: unknown,
-    binding: ResearchReadGrantBinding,
-  ): Promise<JsonObject> {
-    assert.ok(isRecordForTest(request))
-    this.researchGrantRequests.push({
-      request: structuredClone(request),
-      binding: structuredClone(binding),
-    })
-    const envelope: JsonObject = {
-      schema_version: 'mathematical_research.research_read_grant.v1',
-      grant_id: '7'.repeat(64),
-      project_id: 'project.riemann_hypothesis',
-      mission_id: 'mission.rh.public.1',
-      executive_epoch_id: binding.executiveEpochId,
-      root_thread_id: binding.rootThreadId,
-      child_thread_id: binding.childThreadId,
-      parent_thread_id: binding.parentThreadId,
-      direct_depth: 1,
-      assignment_id: `research-assignment:${'8'.repeat(64)}`,
-      assignment: request.assignment,
-      allowed_modes: ['usage', 'retrieve'],
-      source_families: [...(request.source_families as string[])].sort(),
-      raw_body_policy: request.raw_body_policy,
-    }
-    return this.researchGrantEnvelopeMutator?.(envelope) ?? envelope
-  }
-
   async executeResearchRead(
     request: unknown,
-    grant: JsonObject,
     binding: ResearchReadBinding,
     _signal?: AbortSignal,
     researchQueryContext?: Readonly<{ cursor_mac_key: string }>,
@@ -1803,16 +2100,16 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     assert.ok(isRecordForTest(request))
     this.researchReads.push({
       request: structuredClone(request),
-      grant: structuredClone(grant),
       binding: structuredClone(binding),
       researchQueryContext: structuredClone(researchQueryContext),
     })
     const result: JsonObject = {
-      schema_version: 'mathematical_research.research_read_result.v1',
-      grant_id: grant.grant_id,
-      assignment_id: grant.assignment_id,
+      schema_version: 'mathematical_research.research_read_result.v2',
+      project_id: 'project.riemann_hypothesis',
+      mission_id: 'mission.rh.public.1',
+      executive_epoch_id: binding.executiveEpochId,
+      child_thread_id: binding.callerThreadId,
       mode: request.mode,
-      // Independent observations may advance; no grant freezes this cut.
       project_commit_cut: 40 + this.researchReads.length,
       result: request.mode === 'retrieve' && this.largeReadContent !== null
         ? { readable_content: this.largeReadContent }
@@ -2223,7 +2520,7 @@ class ScriptedBoundary {
     activeTurnId: string
   }> = []
   readonly directChildThreadIds = new Set<string>()
-  readonly installedHistoricalGrants: GoalEpochDescendantToolGrantBinding[] = []
+  readonly installedSpecialistGrants: GoalEpochDescendantToolGrantBinding[] = []
   workspacePresentAtStop: boolean | null = null
   stopFailuresRemaining = 0
 
@@ -2267,7 +2564,7 @@ class ScriptedBoundary {
     childThreadId: string
   }): any {
     if (input.rootThreadId !== this.threadId || !this.directChildThreadIds.has(input.childThreadId)) {
-      throw new Error('test historical-read grant target is not one exact direct child')
+      throw new Error('test specialist assignment target is not one exact direct child')
     }
     return {
       rootThreadId: this.threadId,
@@ -2283,38 +2580,14 @@ class ScriptedBoundary {
     input: GoalEpochDescendantToolGrantInput,
   ): GoalEpochDescendantToolGrantBinding {
     const target = this.resolveDirectChildToolGrantTarget(input)
-    if (this.scenario.kind === 'research_read_mixed_role') {
-      // Core owns role eligibility. This fixture supplies only its rejected
-      // install outcome so the Host's grant rollback can be exercised.
-      const prior = this.installedHistoricalGrants.find(({ childThreadId }) => childThreadId === input.childThreadId)
-      if (prior && JSON.stringify(prior.allowedToolNames) !== JSON.stringify(input.allowedToolNames)) {
-        throw new Error('simulated Core rejection of a mixed-role grant')
-      }
-    }
     const binding: GoalEpochDescendantToolGrantBinding = {
       ...target,
       grantId: input.grantId,
       assignmentId: input.assignmentId,
       allowedToolNames: [...input.allowedToolNames],
     }
-    this.installedHistoricalGrants.push(binding)
+    this.installedSpecialistGrants.push(binding)
     return binding
-  }
-
-  async revokeLatestHistoricalGrant(
-    reason: 'child_turn_completed' | 'goal_suspended' = 'child_turn_completed',
-  ): Promise<void> {
-    const installed = this.installedHistoricalGrants.at(-1)
-    assert.ok(installed)
-    await this.callbacks.onDescendantToolGrantRevoked({
-      rootThreadId: installed.rootThreadId,
-      childThreadId: installed.childThreadId,
-      parentThreadId: installed.parentThreadId,
-      depth: installed.depth,
-      grantId: installed.grantId,
-      assignmentId: installed.assignmentId,
-      reason,
-    })
   }
 
   async findMaterializedGoalEpoch(): Promise<{ threadId: string } | null> {
@@ -2483,317 +2756,95 @@ class ScriptedBoundary {
       throw new Error('simulated Mission fence')
     }
     if (this.scenario.kind === 'research_read') {
-      const childThreadId = `${this.threadId}.child.research`
-      this.directChildThreadIds.add(childThreadId)
-      const grantRequest = {
-        child_thread_id: childThreadId,
-        assignment: 'Investigate the exact scientific source and report qualified mathematics.',
-        source_families: ['evidence', 'missions', 'sessions'],
-        raw_body_policy: 'metadata_only',
-      }
       const deny = async (call: any, context = this.rootOperationContext()): Promise<void> => {
         const result = await this.callbacks.onDynamicToolCall(call, context)
         assert.equal(result.success, false)
       }
-      await deny(this.toolCall('rh_mission_research_read_grant', {
-        ...grantRequest, child_thread_id: `${childThreadId}.unknown`,
-      }, 'research-unknown-child'))
-      await deny(this.toolCall('rh_mission_research_read_grant', {
-        ...grantRequest, source_families: ['host_files'],
-      }, 'research-unknown-family'))
-      await deny(this.toolCall('rh_mission_research_read_grant', {
-        ...grantRequest, context: { id: 'context:not-a-research-grant-prerequisite', revision: 1 },
-      }, 'research-grant-extra-context'))
-
-      const granted = await this.callbacks.onDynamicToolCall(
-        this.toolCall('rh_mission_research_read_grant', grantRequest, 'research-grant'),
-        this.rootOperationContext(),
-      )
-      if (this.scenario.rejectGrant) {
-        assert.equal(granted.success, false)
-        assert.equal(this.installedHistoricalGrants.length, 0)
-        await this.recordContinuation('closeout', 'research-rejected-grant-closeout')
-        await this.requireSuccessfulToolCall(
-          this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
-        )
-        return
-      }
-      assert.equal(granted.success, true)
-      const grantText = granted.contentItems.map(({ text }: { text: string }) => text).join('\n')
-      assert.doesNotMatch(grantText, /grant_id|assignment_id|[a-f0-9]{64}/i)
-      assert.deepEqual(JSON.parse(granted.contentItems[0]?.text ?? '{}'), {
-        status: 'completed',
-        mode: 'research_read_grant',
-        result: {
-          child_thread_id: childThreadId,
-          allowed_modes: ['usage', 'retrieve'],
-          source_families: ['evidence', 'missions', 'sessions'],
-          raw_body_policy: 'metadata_only',
-        },
-      })
-      const installed = this.installedHistoricalGrants.at(-1)
-      assert.ok(installed)
-      assert.deepEqual(installed.allowedToolNames, [
-        'rh_mission_research_read', 'rh_mission_research_read_page',
-      ])
-      const childContext: GoalEpochOperationContext = {
-        signal: this.operationController.signal,
-        rootThreadId: this.threadId,
-        callerThreadId: childThreadId,
-        parentThreadId: this.threadId,
-        depth: 1,
-        turnId: `turn.${childThreadId}`,
-        status: 'active',
-        grantId: installed.grantId,
-        assignmentId: installed.assignmentId,
-      }
-      const childCall = (tool: string, args: JsonObject, suffix: string) =>
-        this.callbacks.onDynamicToolCall(this.toolCallFor(childThreadId, tool, args, suffix), childContext)
-      const usage = await childCall('rh_mission_research_read', {
-        mode: 'usage', topics: ['reads', 'authority'],
-      }, 'research-usage')
-      if (this.scenario.rejectResult) {
-        assert.equal(usage.success, false)
-        await this.recordContinuation('closeout', 'research-rejected-result-closeout')
-        await this.requireSuccessfulToolCall(
-          this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
-        )
-        return
-      }
-      assert.equal(usage.success, true)
-      const usagePayload = JSON.parse(usage.contentItems[0]?.text ?? '{}') as JsonObject
-      assert.equal(usagePayload.mode, 'usage')
-      assert.equal(usagePayload.project_commit_cut, 41)
-      assert.equal(Object.hasOwn(usagePayload, 'status'), false)
-      await this.requireSuccessfulToolCall(
-        this.toolCall('rh_mission_research_read_grant', grantRequest, 'research-active-grant-replay'),
-      )
-      const retrieve = await childCall('rh_mission_research_read', {
-        mode: 'retrieve',
-        selection: {
-          mode: 'read',
-          purpose: 'Recover exact assigned scientific source.',
-          ids: ['evidence:research-input@1'],
-        },
-      }, 'research-retrieve')
-      assert.equal(retrieve.success, true)
-      const firstPage = JSON.parse(retrieve.contentItems[0]?.text ?? '{}') as JsonObject
-      assert.equal(firstPage.transport, 'host_private_json_pages')
-      assert.match(String(firstPage.handle), /^delegated-result\./)
-      assert.equal(firstPage.complete, false)
-      assert.match(String(firstPage.content), /"project_commit_cut":42/)
-
-      await deny(this.toolCall('rh_mission_research_read', { mode: 'usage' }, 'research-root'))
-      for (const [tool, args] of [
-        ['rh_mission', { operation: 'record_strategy', input: {} }],
-        ['rh_mission_history', { operation: 'usage', input: {} }],
-        ['rh_mission_a1_review', { mode: 'usage' }],
-        ['rh_formal_attempt', {}],
-        ['rh_mission_research_read_grant', grantRequest],
-        ['rh_mission_research_read', { mode: 'record_strategy', input: {} }],
-        ['rh_mission_research_read', { mode: 'usage', operation: 'record_strategy' }],
-      ] as Array<[string, JsonObject]>) {
-        await deny(this.toolCallFor(childThreadId, tool, args, `research-denied-${tool}`), childContext)
-      }
-      for (const [label, context] of [
-        ['sibling', { ...childContext, callerThreadId: `${this.threadId}.child.sibling`,
-          turnId: `turn.${this.threadId}.child.sibling` }],
-        ['leaf', { ...childContext, callerThreadId: `${childThreadId}.leaf`,
-          parentThreadId: childThreadId, depth: 2, turnId: `turn.${childThreadId}.leaf` }],
-        ['assignment', { ...childContext, assignmentId: 'research-assignment:other' }],
-        ['grant', { ...childContext, grantId: '6'.repeat(64) }],
-        ['ungranted', { ...childContext, grantId: null, assignmentId: null }],
-      ] as Array<[string, GoalEpochOperationContext]>) {
-        await deny(this.toolCallFor(context.callerThreadId, 'rh_mission_research_read',
-          { mode: 'usage' }, `research-denied-${label}`), context)
-        await deny(this.toolCallFor(context.callerThreadId, 'rh_mission_research_read_page',
-          { handle: firstPage.handle, offset: firstPage.next_offset }, `research-page-denied-${label}`), context)
-      }
-      const restoreCustody = this.mutateDelegatedPageCustody?.(String(firstPage.handle))
-      if (restoreCustody) {
-        try {
-          await deny(this.toolCallFor(childThreadId, 'rh_mission_research_read_page',
-            { handle: firstPage.handle, offset: firstPage.next_offset }, 'research-page-wrong-epoch'), childContext)
-        } finally {
-          restoreCustody()
+      // Core provides authenticated descendant identity, not a role/read grant.
+      // Every existing role takes exactly the same Host path, including helpers.
+      for (const role of [
+        'researcher', 'helper', 'historical-opportunity-scout', 'lifecycle-historian',
+        'a1-reviewer', 'admission-reviewer', 'admission-admitter',
+      ]) {
+        const childThreadId = `${this.threadId}.child.${role}`
+        const childContext: GoalEpochOperationContext = {
+          signal: this.operationController.signal,
+          rootThreadId: this.threadId,
+          callerThreadId: childThreadId,
+          parentThreadId: role === 'helper' ? `${this.threadId}.child.researcher` : this.threadId,
+          depth: role === 'helper' ? 2 : 1,
+          turnId: `turn.${childThreadId}`,
+          status: 'active',
+          grantId: null,
+          assignmentId: null,
         }
-      }
-      const page = await childCall('rh_mission_research_read_page',
-        { handle: firstPage.handle, offset: firstPage.next_offset }, 'research-page')
-      assert.equal(page.success, true)
-      const pagePath = path.join(this.runtimeDir, '.rh-mission-owner-results', `${String(firstPage.handle)}.json`)
-      assert.equal(fs.existsSync(pagePath), true)
-      await this.revokeLatestHistoricalGrant()
-      assert.equal(fs.existsSync(pagePath), false)
-      await deny(this.toolCallFor(childThreadId, 'rh_mission_research_read',
-        { mode: 'usage' }, 'research-after-revoke'), childContext)
-      await deny(this.toolCallFor(childThreadId, 'rh_mission_research_read_page',
-        { handle: firstPage.handle, offset: firstPage.next_offset }, 'research-page-after-revoke'), childContext)
-      await this.requireSuccessfulToolCall(
-        this.toolCall('rh_mission_research_read_grant', grantRequest, 'research-regrant'),
-      )
-      const freshUsage = await childCall('rh_mission_research_read', { mode: 'usage' }, 'research-after-regrant')
-      assert.equal(freshUsage.success, true)
-      assert.equal((JSON.parse(freshUsage.contentItems[0]?.text ?? '{}') as JsonObject).project_commit_cut, 43)
-      await deny(this.toolCallFor(childThreadId, 'rh_mission_research_read_page',
-        { handle: firstPage.handle, offset: firstPage.next_offset }, 'research-old-page-after-regrant'), childContext)
-      await this.recordContinuation('closeout', 'research-closeout')
-      await this.requireSuccessfulToolCall(
-        this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
-      )
-      return
-    }
-    if (this.scenario.kind === 'research_read_mixed_role') {
-      const researcher = `${this.threadId}.child.research`
-      const historian = `${this.threadId}.child.history`
-      this.directChildThreadIds.add(researcher)
-      this.directChildThreadIds.add(historian)
-      const researchRequest = {
-        child_thread_id: researcher,
-        assignment: 'Investigate the assigned scientific source.',
-        source_families: ['evidence'],
-        raw_body_policy: 'metadata_only',
-      }
-      const historyRequest = {
-        child_thread_id: historian,
-        assignment_mode: 'lifecycle_historian',
-        assignment: 'Recover the exact lineage for a named scientific decision.',
-        context: { id: 'context:history-scope', revision: 1 },
-        source_families: ['evidence'],
-        raw_body_policy: 'metadata_only',
-      }
-      await this.requireSuccessfulToolCall(
-        this.toolCall('rh_mission_research_read_grant', researchRequest, 'research-role-grant'),
-      )
-      const historyOnResearch = await this.callbacks.onDynamicToolCall(
-        this.toolCall('rh_mission_history_grant', { ...historyRequest, child_thread_id: researcher }, 'history-on-research'),
-        this.rootOperationContext(),
-      )
-      assert.equal(historyOnResearch.success, false)
-      await this.requireSuccessfulToolCall(
-        this.toolCall('rh_mission_history_grant', historyRequest, 'history-role-grant'),
-      )
-      const researchOnHistory = await this.callbacks.onDynamicToolCall(
-        this.toolCall('rh_mission_research_read_grant', { ...researchRequest, child_thread_id: historian }, 'research-on-history'),
-        this.rootOperationContext(),
-      )
-      assert.equal(researchOnHistory.success, false)
-      assert.equal(this.installedHistoricalGrants.length, 2)
-      for (const installed of this.installedHistoricalGrants) {
-        const isResearch = installed.childThreadId === researcher
-        const afterRejection = await this.callbacks.onDynamicToolCall(
-          this.toolCallFor(installed.childThreadId,
-            isResearch ? 'rh_mission_research_read' : 'rh_mission_history',
-            isResearch ? { mode: 'usage' } : { operation: 'usage', input: {} },
-            'original-role-after-rejected-install'),
-          {
-            signal: this.operationController.signal, rootThreadId: this.threadId,
-            callerThreadId: installed.childThreadId, parentThreadId: this.threadId, depth: 1,
-            turnId: `turn.${installed.childThreadId}`, status: 'active',
-            grantId: installed.grantId, assignmentId: installed.assignmentId,
+        const childCall = (tool: string, args: JsonObject, suffix: string) =>
+          this.callbacks.onDynamicToolCall(this.toolCallFor(childThreadId, tool, args, suffix), childContext)
+        const usage = await childCall('rh_mission_research_read', {
+          mode: 'usage', topics: ['reads', 'authority'],
+        }, 'shared-usage')
+        if (this.scenario.rejectResult) {
+          assert.equal(usage.success, false)
+          break
+        }
+        assert.equal(usage.success, true)
+        const usagePayload = JSON.parse(usage.contentItems[0]?.text ?? '{}') as JsonObject
+        assert.equal(usagePayload.mode, 'usage')
+        assert.equal(usagePayload.child_thread_id, childThreadId)
+        assert.equal(Object.hasOwn(usagePayload, 'grant_id'), false)
+        assert.equal(Object.hasOwn(usagePayload, 'assignment_id'), false)
+        const retrieve = await childCall('rh_mission_research_read', {
+          mode: 'retrieve',
+          selection: {
+            mode: 'read',
+            purpose: 'Read relevant shared research, not merely the assigned review packet.',
+            ids: ['evidence:research-input-outside-review-packet@1'],
           },
-        )
-        assert.equal(afterRejection.success, true)
+        }, 'shared-retrieve')
+        assert.equal(retrieve.success, true)
+        const firstPage = JSON.parse(retrieve.contentItems[0]?.text ?? '{}') as JsonObject
+        assert.equal(firstPage.transport, 'host_private_json_pages')
+        assert.match(String(firstPage.handle), /^delegated-result\./)
+        assert.equal(firstPage.complete, false)
+
+        // Same research is readable by siblings, but one caller's transport
+        // cursor is not another caller's page or a page from another epoch.
+        const siblingThreadId = `${this.threadId}.child.sibling`
+        await deny(this.toolCallFor(siblingThreadId, 'rh_mission_research_read_page',
+          { handle: firstPage.handle, offset: firstPage.next_offset }, 'other-caller-page'), {
+          ...childContext, callerThreadId: siblingThreadId, turnId: `turn.${siblingThreadId}`,
+        })
+        const restoreCustody = this.mutateDelegatedPageCustody?.(String(firstPage.handle))
+        if (restoreCustody) {
+          try {
+            await deny(this.toolCallFor(childThreadId, 'rh_mission_research_read_page',
+              { handle: firstPage.handle, offset: firstPage.next_offset }, 'other-epoch-page'), childContext)
+          } finally {
+            restoreCustody()
+          }
+        }
+        const page = await childCall('rh_mission_research_read_page',
+          { handle: firstPage.handle, offset: firstPage.next_offset }, 'shared-page')
+        assert.equal(page.success, true)
+        for (const [tool, args] of [
+          ['rh_mission', { operation: 'record_strategy', input: {} }],
+          ['rh_mission_a1_review', { mode: 'submit', findings: [] }],
+          ['rh_mission_admission', { mode: 'submit', disposition: 'authorize_exact_delta' }],
+          ['rh_formal_attempt', {}],
+          ['rh_mission_research_read', { mode: 'record_strategy', input: {} }],
+          ['rh_mission_research_read', { mode: 'usage', operation: 'record_strategy' }],
+        ] as Array<[string, JsonObject]>) {
+          await deny(this.toolCallFor(childThreadId, tool, args, `denied-${tool}`), childContext)
+        }
+        await deny(this.toolCallFor(childThreadId, 'rh_mission_research_read',
+          { mode: 'usage' }, 'inactive-read'), { ...childContext, status: 'complete' })
       }
-      await this.recordContinuation('closeout', 'research-mixed-role-closeout')
-      await this.requireSuccessfulToolCall(
-        this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
-      )
-      return
-    }
-    if (this.scenario.kind === 'historical_grant_mismatch') {
-      const childThreadId = `${this.threadId}.child.history-mismatch`
-      this.directChildThreadIds.add(childThreadId)
-      const rejected = await this.callbacks.onDynamicToolCall(
-        this.toolCall(
-          'rh_mission_history_grant',
-          {
-            child_thread_id: childThreadId,
-            assignment_mode: 'lifecycle_historian',
-            assignment: 'Test whether exact prior work changes this decision.',
-            context: { id: 'context:history-mismatch', revision: 1 },
-            source_families: ['strategies'],
-            raw_body_policy: 'metadata_only',
-          },
-          'history-grant-mismatch',
-        ),
-        this.rootOperationContext(),
-      )
-      assert.equal(rejected.success, false)
-      assert.equal(this.installedHistoricalGrants.length, 0)
-      const deniedRead = await this.callbacks.onDynamicToolCall(
-        this.toolCallFor(
-          childThreadId,
-          'rh_mission_history',
-          { operation: 'orient', input: {} },
-          'history-after-mismatched-grant',
-        ),
-        {
-          signal: this.operationController.signal,
-          rootThreadId: this.threadId,
-          callerThreadId: childThreadId,
-          parentThreadId: this.threadId,
-          depth: 1,
-          turnId: `turn.${childThreadId}`,
-          status: 'active',
-          grantId: 'f'.repeat(64),
-          assignmentId: `historical-assignment:${'e'.repeat(64)}`,
-        },
-      )
-      assert.equal(deniedRead.success, false)
-      await this.recordContinuation('closeout', 'history-mismatch-strategy')
-      await this.requireSuccessfulToolCall(
-        this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
-      )
-      return
-    }
-    if (this.scenario.kind === 'historical_advisory_race') {
-      const childThreadId = `${this.threadId}.child.history-race`
-      this.directChildThreadIds.add(childThreadId)
-      await this.requireSuccessfulToolCall(
-        this.toolCall(
-          'rh_mission_history_grant',
-          {
-            child_thread_id: childThreadId,
-            assignment_mode: 'historical_opportunity_scout',
-            assignment: 'Search retained history for one overlooked composable route.',
-            context: { id: 'context:history-race', revision: 1 },
-            source_families: ['branches'],
-            raw_body_policy: 'metadata_only',
-          },
-          'history-race-grant',
-        ),
-      )
-      const installed = this.installedHistoricalGrants.at(-1)
-      assert.ok(installed)
-      const projected = await this.callbacks.onDynamicToolCall(
-        this.toolCallFor(
-          childThreadId,
-          'rh_mission_history',
-          {
-            operation: 'retrieve',
-            input: {
-              mode: 'search',
-              purpose: 'Return one large historical result for the revoke race.',
-              query: 'large retained branch',
-            },
-          },
-          'history-race-retrieve',
-        ),
-        {
-          signal: this.operationController.signal,
-          rootThreadId: this.threadId,
-          callerThreadId: childThreadId,
-          parentThreadId: this.threadId,
-          depth: 1,
-          turnId: `turn.${childThreadId}`,
-          status: 'active',
-          grantId: installed.grantId,
-          assignmentId: installed.assignmentId,
-        },
-      )
-      assert.equal(projected.success, false)
-      await this.recordContinuation('closeout', 'history-race-strategy')
+      assert.equal(this.installedSpecialistGrants.length, 0)
+      await deny(this.toolCall('rh_mission_research_read', { mode: 'usage' }, 'root-shared-read'))
+      for (const tool of ['rh_mission_research_read_grant', 'rh_mission_history_grant', 'rh_mission_history']) {
+        await deny(this.toolCall(tool, {}, 'retired-read-tool'))
+      }
+      await this.recordContinuation('closeout', 'shared-read-closeout')
       await this.requireSuccessfulToolCall(
         this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
       )
@@ -2844,7 +2895,7 @@ class ScriptedBoundary {
       )
       const grantText = grantResult.contentItems.map(({ text }: { text: string }) => text).join('\n')
       assert.doesNotMatch(grantText, /grant_id|assignment_id|candidate-a1-review-assignment/i)
-      const installed = this.installedHistoricalGrants.at(-1)
+      const installed = this.installedSpecialistGrants.at(-1)
       assert.ok(installed)
       assert.deepEqual(installed.allowedToolNames, [
         'rh_mission_a1_review',
@@ -2889,16 +2940,15 @@ class ScriptedBoundary {
         { ...childContext, callerThreadId: siblingThreadId, turnId: `turn.${siblingThreadId}` },
       )
       assert.equal(siblingDenied.success, false)
-      const historyAliasDenied = await this.callbacks.onDynamicToolCall(
-        this.toolCallFor(
-          childThreadId,
-          'rh_mission_history',
-          { operation: 'usage', input: {} },
-          'a1-review-history-alias',
-        ),
+      const sharedRead = await this.callbacks.onDynamicToolCall(
+        this.toolCallFor(childThreadId, 'rh_mission_research_read', {
+          mode: 'retrieve',
+          selection: { mode: 'read', purpose: 'Check additional research outside the original review packet.',
+            ids: ['evidence:additional-review-source@1'] },
+        }, 'a1-review-additional-source'),
         childContext,
       )
-      assert.equal(historyAliasDenied.success, false)
+      assert.equal(sharedRead.success, true)
 
       const submission = await childCall({
         mode: 'submit',
@@ -2971,7 +3021,7 @@ class ScriptedBoundary {
         )
         const projected = result.contentItems.map(({ text }: { text: string }) => text).join('\n')
         assert.doesNotMatch(projected, /grant_id|assignment_id/i)
-        const installed = this.installedHistoricalGrants.at(-1)
+        const installed = this.installedSpecialistGrants.at(-1)
         assert.ok(installed)
         assert.equal(installed.childThreadId, childThreadId)
         assert.deepEqual(installed.allowedToolNames, [
@@ -3131,22 +3181,6 @@ class ScriptedBoundary {
       assert.equal(assignmentCustody?.status, 'captured')
       this.nativeMaterialCustodyOutcomes.push(structuredClone(assignmentCustody!))
 
-      await this.requireSuccessfulToolCall(
-        this.toolCall(
-          'rh_mission_history_grant',
-          {
-            child_thread_id: childThreadId,
-            assignment_mode: 'lifecycle_historian',
-            assignment: 'Determine whether the exact retained lineage changes Strategy decision strategy:historian-pending.',
-            context: { id: 'context:history-historian', revision: 1 },
-            source_families: ['strategies', 'candidates'],
-            raw_body_policy: 'metadata_only',
-          },
-          'historian-grant',
-        ),
-      )
-      const installed = this.installedHistoricalGrants.at(-1)
-      assert.ok(installed)
       const childContext: GoalEpochOperationContext = {
         signal: this.operationController.signal,
         rootThreadId: this.threadId,
@@ -3155,24 +3189,23 @@ class ScriptedBoundary {
         depth: 1,
         turnId: `turn.${childThreadId}`,
         status: 'active',
-        grantId: installed.grantId,
-        assignmentId: installed.assignmentId,
+        grantId: null,
+        assignmentId: null,
       }
       const childCall = (
-        operation: 'usage' | 'orient' | 'retrieve',
+        operation: 'usage' | 'retrieve',
         input: Record<string, unknown>,
         suffix: string,
       ): Promise<any> => this.callbacks.onDynamicToolCall(
         this.toolCallFor(
           childThreadId,
-          'rh_mission_history',
-          { operation, input },
+          'rh_mission_research_read',
+          operation === 'usage' ? { mode: 'usage' } : { mode: 'retrieve', selection: input },
           suffix,
         ),
         childContext,
       )
       assert.equal((await childCall('usage', {}, 'historian-usage')).success, true)
-      assert.equal((await childCall('orient', {}, 'historian-orient')).success, true)
       assert.equal((await childCall(
         'retrieve',
         {
@@ -3196,16 +3229,6 @@ class ScriptedBoundary {
       }, this.rootOperationContext())
       assert.equal(outputCustody?.status, 'captured')
       this.nativeMaterialCustodyOutcomes.push(structuredClone(outputCustody!))
-      await this.callbacks.onDescendantToolGrantRevoked?.({
-        rootThreadId: this.threadId,
-        childThreadId,
-        parentThreadId: this.threadId,
-        depth: 1,
-        grantId: installed.grantId,
-        assignmentId: installed.assignmentId,
-        reason: 'child_turn_completed',
-      })
-
       await this.requireSuccessfulToolCall(
         this.toolCall(
           'rh_mission',
@@ -3250,245 +3273,6 @@ class ScriptedBoundary {
           'historian-strategy',
         ),
       )
-      await this.requireSuccessfulToolCall(
-        this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
-      )
-      return
-    }
-    if (this.scenario.kind === 'historical_advisory') {
-      const childThreadId = `${this.threadId}.child.history`
-      this.directChildThreadIds.add(childThreadId)
-      const exactGrantRequest = {
-        child_thread_id: childThreadId,
-        assignment_mode: 'historical_opportunity_scout',
-        assignment: 'Search retained history for one overlooked composable route.',
-        context: { id: 'context:history-scout', revision: 1 },
-        source_families: ['branches', 'evidence'],
-        raw_body_policy: 'metadata_only',
-      }
-      const unknownGrant = await this.callbacks.onDynamicToolCall(
-        this.toolCall(
-          'rh_mission_history_grant',
-          { ...exactGrantRequest, child_thread_id: `${this.threadId}.child.unknown` },
-          'history-grant-unknown-child',
-        ),
-        this.rootOperationContext(),
-      )
-      assert.equal(unknownGrant.success, false)
-
-      const grantResult = await this.requireSuccessfulToolCall(
-        this.toolCall(
-          'rh_mission_history_grant',
-          exactGrantRequest,
-          'history-grant',
-        ),
-      )
-      const grantText = grantResult.contentItems.map(({ text }: { text: string }) => text).join('\n')
-      assert.doesNotMatch(grantText, /grant_id|assignment_id|[a-f0-9]{64}/i)
-      const installed = this.installedHistoricalGrants.at(-1)
-      assert.ok(installed)
-      assert.deepEqual(installed.allowedToolNames, [
-        'rh_mission_history',
-        'rh_mission_history_page',
-      ])
-      const childContext: GoalEpochOperationContext = {
-        signal: this.operationController.signal,
-        rootThreadId: this.threadId,
-        callerThreadId: childThreadId,
-        parentThreadId: this.threadId,
-        depth: 1,
-        turnId: `turn.${childThreadId}`,
-        status: 'active',
-        grantId: installed.grantId,
-        assignmentId: installed.assignmentId,
-      }
-      const childCall = (
-        tool: string,
-        argumentsValue: Record<string, unknown>,
-        suffix: string,
-        context: GoalEpochOperationContext = childContext,
-      ): Promise<any> => this.callbacks.onDynamicToolCall(
-        this.toolCallFor(childThreadId, tool, argumentsValue, suffix),
-        context,
-      )
-
-      const usage = await childCall(
-        'rh_mission_history',
-        { operation: 'usage', input: {} },
-        'history-usage',
-      )
-      assert.equal(usage.success, true)
-      const usagePayload = JSON.parse(usage.contentItems[0]?.text ?? '{}') as JsonObject
-      assert.equal(usagePayload.tool, 'rh_mission_history')
-      assert.deepEqual(
-        (usagePayload.operations as JsonObject[]).map(({ operation }) => operation),
-        ['orient', 'retrieve'],
-      )
-      const orient = await childCall(
-        'rh_mission_history',
-        { operation: 'orient', input: {} },
-        'history-orient',
-      )
-      assert.equal(orient.success, true)
-      const retrieve = await childCall(
-        'rh_mission_history',
-        {
-          operation: 'retrieve',
-          input: {
-            mode: 'search',
-            purpose: 'Find one exact historical composition candidate.',
-            query: 'complementary residue',
-          },
-        },
-        'history-retrieve',
-      )
-      assert.equal(retrieve.success, true)
-      const firstPage = JSON.parse(retrieve.contentItems[0]?.text ?? '{}') as JsonObject
-      assert.equal(firstPage.transport, 'host_private_json_pages')
-      assert.match(String(firstPage.handle), /^delegated-result\./)
-
-      const deny = async (
-        call: any,
-        context: GoalEpochOperationContext,
-      ): Promise<void> => {
-        const denied = await this.callbacks.onDynamicToolCall(call, context)
-        assert.equal(denied.success, false)
-      }
-      await deny(
-        this.toolCall('rh_mission_history', { operation: 'usage', input: {} }, 'root-history'),
-        this.rootOperationContext(),
-      )
-      await deny(
-        this.toolCallFor(childThreadId, 'rh_mission', { operation: 'usage', input: {} }, 'child-full'),
-        childContext,
-      )
-      await deny(
-        this.toolCallFor(childThreadId, 'rh_formal_attempt', {}, 'child-formal'),
-        childContext,
-      )
-      await deny(
-        this.toolCallFor(childThreadId, 'rh_mission_history_grant', exactGrantRequest, 'child-grant'),
-        childContext,
-      )
-      await deny(
-        this.toolCallFor(
-          childThreadId,
-          'rh_mission_history',
-          { operation: 'record_strategy', input: {} },
-          'child-write',
-        ),
-        childContext,
-      )
-      const siblingThreadId = `${this.threadId}.child.sibling`
-      await deny(
-        this.toolCallFor(
-          siblingThreadId,
-          'rh_mission_history',
-          { operation: 'orient', input: {} },
-          'sibling-history',
-        ),
-        { ...childContext, callerThreadId: siblingThreadId, turnId: `turn.${siblingThreadId}` },
-      )
-      const leafThreadId = `${childThreadId}.leaf`
-      await deny(
-        this.toolCallFor(
-          leafThreadId,
-          'rh_mission_history',
-          { operation: 'orient', input: {} },
-          'leaf-history',
-        ),
-        {
-          ...childContext,
-          callerThreadId: leafThreadId,
-          parentThreadId: childThreadId,
-          depth: 2,
-          turnId: `turn.${leafThreadId}`,
-        },
-      )
-      const ungrantedThreadId = `${this.threadId}.child.ungranted`
-      await deny(
-        this.toolCallFor(
-          ungrantedThreadId,
-          'rh_mission_history',
-          { operation: 'orient', input: {} },
-          'ungranted-history',
-        ),
-        {
-          ...childContext,
-          callerThreadId: ungrantedThreadId,
-          turnId: `turn.${ungrantedThreadId}`,
-          grantId: null,
-          assignmentId: null,
-        },
-      )
-      await deny(
-        this.toolCallFor(
-          siblingThreadId,
-          'rh_mission_history_page',
-          { handle: firstPage.handle, offset: firstPage.next_offset },
-          'sibling-history-page',
-        ),
-        { ...childContext, callerThreadId: siblingThreadId, turnId: `turn.${siblingThreadId}` },
-      )
-      await deny(
-        this.toolCallFor(
-          childThreadId,
-          'rh_mission_history_page',
-          { handle: firstPage.handle, offset: firstPage.next_offset },
-          'same-caller-wrong-grant-page',
-        ),
-        { ...childContext, grantId: 'a'.repeat(64) },
-      )
-      const restoreDelegatedPageCustody = this.mutateDelegatedPageCustody?.(
-        String(firstPage.handle),
-      )
-      if (restoreDelegatedPageCustody) {
-        try {
-          await deny(
-            this.toolCallFor(
-              childThreadId,
-              'rh_mission_history_page',
-              { handle: firstPage.handle, offset: firstPage.next_offset },
-              'same-caller-wrong-epoch-page',
-            ),
-            childContext,
-          )
-        } finally {
-          restoreDelegatedPageCustody()
-        }
-      }
-      const page = await childCall(
-        'rh_mission_history_page',
-        { handle: firstPage.handle, offset: firstPage.next_offset },
-        'history-page',
-      )
-      assert.equal(page.success, true)
-      const delegatedPagePath = path.join(
-        this.runtimeDir,
-        '.rh-mission-owner-results',
-        `${String(firstPage.handle)}.json`,
-      )
-      assert.equal(fs.existsSync(delegatedPagePath), true)
-      await this.callbacks.onDescendantToolGrantRevoked?.({
-        rootThreadId: this.threadId,
-        childThreadId,
-        parentThreadId: this.threadId,
-        depth: 1,
-        grantId: installed.grantId,
-        assignmentId: installed.assignmentId,
-        reason: 'child_turn_completed',
-      })
-      assert.equal(fs.existsSync(delegatedPagePath), false)
-      await deny(
-        this.toolCallFor(
-          childThreadId,
-          'rh_mission_history',
-          { operation: 'orient', input: {} },
-          'history-after-revoke',
-        ),
-        childContext,
-      )
-      await this.recordContinuation('closeout', 'history-strategy')
       await this.requireSuccessfulToolCall(
         this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
       )
@@ -5154,103 +4938,6 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
         checkpoint: operationGuides.checkpoint!,
       },
     },
-    historicalReadModelProjection: {
-      inputSchema: {
-        type: 'object',
-        properties: {
-          operation: { enum: ['usage', 'orient', 'retrieve'] },
-          input: { type: 'object' },
-        },
-        required: ['operation', 'input'],
-        additionalProperties: false,
-      },
-      semanticRequestSchemaVersion: 'mathematical_research.mission_semantic_request.v1',
-      usageIndex: {
-        schema_version: 'mathematical_research.mission_model_usage.v1',
-        tool: 'rh_mission_history',
-        status: 'ok',
-        semantic_operation_count: 2,
-        operations: ['orient', 'retrieve'].map((operation) => ({ operation })),
-      },
-      operationGuides: {
-        orient: operationGuides.orient!,
-        retrieve: operationGuides.retrieve!,
-      },
-    },
-    historicalReadGrantInputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        child_thread_id: { type: 'string', minLength: 1 },
-        assignment_mode: {
-          type: 'string',
-          enum: ['historical_opportunity_scout', 'lifecycle_historian'],
-        },
-        assignment: { type: 'string', minLength: 1 },
-        context: {
-          type: 'object',
-          additionalProperties: false,
-          properties: {
-            id: { type: 'string', pattern: '^context:[A-Za-z0-9][A-Za-z0-9._:-]*$' },
-            revision: { type: 'integer', minimum: 1 },
-          },
-          required: ['id', 'revision'],
-        },
-        source_families: {
-          type: 'array',
-          items: {
-            type: 'string',
-            enum: [
-              'branches',
-              'candidates',
-              'strategies',
-              'contexts',
-              'evidence',
-              'capture_annotations',
-              'captures',
-              'capture_artifacts',
-            ],
-          },
-          minItems: 1,
-          uniqueItems: true,
-        },
-        raw_body_policy: {
-          type: 'string',
-          enum: ['metadata_only', 'allow_untrusted_material'],
-        },
-      },
-      required: [
-        'child_thread_id',
-        'assignment_mode',
-        'assignment',
-        'context',
-        'source_families',
-        'raw_body_policy',
-      ],
-    },
-    researchReadGrantInputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        child_thread_id: { type: 'string', minLength: 1 },
-        assignment: { type: 'string', minLength: 1 },
-        source_families: {
-          type: 'array',
-          items: {
-            type: 'string',
-            enum: ['branches', 'candidates', 'strategies', 'contexts', 'evidence',
-              'capture_annotations', 'captures', 'capture_artifacts', 'missions', 'sessions'],
-          },
-          minItems: 1,
-          uniqueItems: true,
-        },
-        raw_body_policy: {
-          type: 'string',
-          enum: ['metadata_only', 'allow_untrusted_material'],
-        },
-      },
-      required: ['child_thread_id', 'assignment', 'source_families', 'raw_body_policy'],
-    },
     researchReadRequestSchema: {
       oneOf: [
         {
@@ -5535,6 +5222,9 @@ class FailingNotificationSink implements MissionNotificationSink {
 
 async function cleanup(harness: Harness): Promise<void> {
   immutableCatalogFixtures.delete(harness.config.modelCatalogPath)
+  // A harness may contain instruction copies from a sealed installed release.
+  // Relax only this exact disposable tree, after its consumers have stopped.
+  if (fs.existsSync(harness.root)) await makeFixtureTreeWritable(harness.root)
   await fs.promises.rm(harness.root, { recursive: true, force: true })
 }
 
@@ -5658,6 +5348,13 @@ for (const openingKind of ['initial', 'failed_recovery', 'historical_pause', 'hi
       if (openingKind !== 'canonical_closeout') {
         assert.match(resolved.developerInstructions, /Ordinary research may write only `continue`/)
         assert.match(resolved.developerInstructions, /research request does not authorize it to repair source, test, publish, install, or administer runtime/)
+        assert.match(resolved.developerInstructions, /full scientific (?:history|progression)/)
+        assert.match(resolved.developerInstructions, /manageable pieces/)
+        assert.match(resolved.developerInstructions, /genuinely resumed Goal/)
+        assert.match(inspection.request.dynamicTools!.find(({ name }) => name === 'rh_mission')!.description,
+          /history_inventory, history_search, history_read and history_traverse/)
+      } else {
+        assert.doesNotMatch(resolved.developerInstructions, /full scientific (?:history|progression)/)
       }
       const result = await createHost(harness).run()
       assert.equal(result.status, 'stopped_semantically')
@@ -5900,6 +5597,12 @@ test('the initial request preserves independent science, Strategy, scoped correc
     const inspected = inspectMissionGoalLaunch(harness.config, raw, workspace)
     const requestJson = JSON.stringify(constructed.request)
     assert.deepEqual(inspected.request, constructed.request)
+    const resolved = resolveGoalEpochInstructions(constructed.request, [harness.config.repoRoot])
+    assert.match(resolved.developerInstructions, /full scientific (?:history|progression)/)
+    assert.match(resolved.developerInstructions, /manageable pieces/)
+    assert.match(resolved.developerInstructions, /genuinely resumed Goal/)
+    assert.match(constructed.request.dynamicTools.find(({ name }) => name === 'rh_mission')!.description,
+      /history_inventory, history_search, history_read and history_traverse/)
     const initial = instructionJson(String(constructed.request.initialContextText), 'executive_orientation')
     assert.deepEqual(initial, expectedOrientation)
     assert.deepEqual(initial.current_strategy, expectedOrientation.current_strategy)
@@ -5979,6 +5682,93 @@ test('scientific treatments retain complete inline bodies and reject obsolete or
   } finally { await cleanup(harness) }
 })
 
+test('scientific authored text preserves whitespace across root deeper and source-change projections', async () => {
+  const harness = await createHarness([])
+  try {
+    const raw = scientificSnapshotForTest(await harness.bridge.hostSnapshot())
+    const science = (raw.executive_orientation as JsonObject).scientific_context as JsonObject
+    const exposed = science.treatments as JsonObject[]
+    const change = (science.source_changes as JsonObject[])[0]!
+    const qualification = change.qualification as JsonObject
+    const authored = (value: unknown): string => `\n \t${String(value)}\r\n `
+    for (const field of ['purpose', 'question']) science[field] = authored(science[field])
+    for (const value of [
+      ...exposed.map((item) => item.content),
+      ...Object.values(qualification.treatments as JsonObject),
+    ]) {
+      const treatment = value as JsonObject
+      for (const field of ['question', 'account']) treatment[field] = authored(treatment[field])
+      treatment.qualifications = (treatment.qualifications as unknown[]).map(authored)
+    }
+    const source = ((exposed[0]!.content as JsonObject).sources as JsonObject[])[0]!
+    source.why = authored(source.why)
+    source.dependency = {
+      observed_current_reference: structuredClone(change.current_reference),
+      change_that_matters: authored('The normalized domain changed.'),
+      dependent_judgment: authored('The surviving conclusion keeps its qualified domain.'),
+    }
+    for (const value of [science, exposed[1]!.context_qualifications, qualification.context_qualifications]) {
+      const metadata = value as JsonObject
+      for (const field of ['known_omissions', 'restricted_uses', 'restrictions']) {
+        metadata[field] = (metadata[field] as unknown[]).map(authored)
+      }
+    }
+    const before = JSON.stringify(science)
+    assert.equal(JSON.stringify(requireMissionHostSnapshot(raw, harness.config)
+      .executive_orientation.scientific_context), before)
+    assert.equal(JSON.stringify(science), before)
+
+    for (const mutate of [
+      (copy: JsonObject) => { (copy.binding as JsonObject).context_id = ' mission-science' },
+      (copy: JsonObject) => { (copy.treatments as JsonObject[])[0]!.treatment_id = 'endpoint-to-consumer\n' },
+      (copy: JsonObject) => { (copy.root_reference as JsonObject).identity = ' mission-science' },
+    ]) {
+      const malformed = structuredClone(raw)
+      mutate((malformed.executive_orientation as JsonObject).scientific_context as JsonObject)
+      assert.throws(() => requireMissionHostSnapshot(malformed, harness.config))
+    }
+  } finally { await cleanup(harness) }
+})
+
+test('scientific authored text uses Python owner nonblank semantics without trimming content', async () => {
+  const harness = await createHarness([])
+  try {
+    const raw = scientificSnapshotForTest(await harness.bridge.hostSnapshot())
+    const science = (raw.executive_orientation as JsonObject).scientific_context as JsonObject
+    const treatment = (science.treatments as JsonObject[])[0]!.content as JsonObject
+    // Python str.strip() whitespace includes C0 separators and NEL, but not BOM.
+    const ownerWhitespace = '\u0009\u000A\u000B\u000C\u000D\u001C\u001D\u001E\u001F\u0020\u0085\u00A0\u1680' +
+      '\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000'
+    for (const value of ['', ownerWhitespace, ...ownerWhitespace, null, 42]) {
+      treatment.account = value
+      assert.throws(() => requireMissionHostSnapshot(raw, harness.config), (error: unknown) => {
+        assert.ok(error instanceof ScientificContentValidationError)
+        assert.equal(error.field, 'treatment.account')
+        assert.equal(error.message, 'Scientific content must be a nonblank string')
+        return true
+      })
+    }
+    for (const value of [`${ownerWhitespace}Authored account.${ownerWhitespace}`, '\uFEFF', '\u200B']) {
+      treatment.account = value
+      const validated = requireMissionHostSnapshot(raw, harness.config).executive_orientation.scientific_context as JsonObject
+      assert.equal(((validated.treatments as JsonObject[])[0]!.content as JsonObject).account, value)
+    }
+    treatment.qualifications = ['\u0085\u001C']
+    assert.throws(() => requireMissionHostSnapshot(raw, harness.config), (error: unknown) => {
+      assert.ok(error instanceof ScientificContentValidationError)
+      assert.equal(error.field, 'treatment.qualifications')
+      return true
+    })
+    treatment.qualifications = []
+    science.known_omissions = ['\u001F\u0085']
+    assert.throws(() => requireMissionHostSnapshot(raw, harness.config), (error: unknown) => {
+      assert.ok(error instanceof ScientificContentValidationError)
+      assert.equal(error.field, 'context.known_omissions')
+      return true
+    })
+  } finally { await cleanup(harness) }
+})
+
 test('ordinary successor requests retain the independent scientific projection without Strategy citations', async () => {
   const harness = await createHarness([
     { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
@@ -5995,6 +5785,10 @@ test('ordinary successor requests retain the independent scientific projection w
       assert.deepEqual(orientation.scientific_context, expected)
       assert.equal(Object.hasOwn(orientation, 'strategy_ground'), false)
       assert.equal((orientation.mission as JsonObject).scientific_context_id, 'mission-science')
+      const instructions = resolvedInstructionsForTest(request)
+      assert.match(instructions, /full scientific (?:history|progression)/)
+      assert.match(instructions, /manageable pieces/)
+      assert.doesNotMatch(String(request.initialContextText), /full scientific (?:history|progression)/)
     }
     assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
   } finally { await cleanup(harness) }
@@ -6590,8 +6384,6 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     const result = await createHost(harness).run()
 
     assert.equal(result.status, 'stopped_semantically')
-    assert.equal(harness.bridge.historicalGrantRequests.length, 0)
-    assert.equal(harness.bridge.delegatedReads.length, 0)
     assert.equal(harness.bridge.nativeMaterial.length, 2)
     assert.deepEqual(Object.keys(harness.bridge.nativeMaterial[0] as Record<string, unknown>).sort(), [
       'childThreadId',
@@ -6666,9 +6458,9 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /noncanonical research epoch/)
     assert.match(prompt, /sole writer of noncanonical Mission research state/)
     assert.match(prompt, /Ordinary research may write only `continue`/)
-    assert.match(prompt, /ordinary branch-read grant/)
+    assert.match(prompt, /every Mission worker has rh_mission_research_read/)
     assert.match(prompt, /rh_mission_research_read and rh_mission_research_read_page/)
-    assert.match(prompt, /Grants are mutually exclusive per child/)
+    assert.doesNotMatch(prompt, /ordinary branch-read grant|Grants are mutually exclusive per child/)
     assert.match(prompt, /no record for every thought|require a record for every thought/)
     assert.match(prompt, /Native assignment and output capture must retain attributable custody at both delegation levels/)
     assert.match(prompt, /complete_target_claim/)
@@ -6676,6 +6468,9 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /authorize_exact_delta/)
     assert.match(prompt, /Neither lane grants canonical writing or public communication/)
     assert.match(prompt, /research request does not authorize it to repair source, test, publish, install, or administer runtime/)
+    assert.match(prompt, /functions\.wait.*exact running cell ID/)
+    assert.match(prompt, /final answer can cancel pending turn-bound reply delivery even if the Goal stays active/)
+    assert.match(prompt, /absent search result is not proof that a pending publication failed/)
     assertHistoricalAdvisoryMaterialityContract(prompt)
     assert.deepEqual((request.nativeAgentRoles as Array<{ name: string }>).map(({ name }) => name),
       ['rh_researcher', 'rh_helper', 'rh_historical', 'rh_restricted_review', 'default', 'worker', 'explorer'])
@@ -6720,9 +6515,6 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
       (successorRequest.dynamicTools as Array<{ name: string }>).map(({ name }) => name),
       [
         'rh_mission',
-        'rh_mission_history_grant',
-        'rh_mission_history',
-        'rh_mission_research_read_grant',
         'rh_mission_research_read',
         'rh_mission_a1_review_grant',
         'rh_mission_a1_review',
@@ -6731,7 +6523,6 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
         'rh_mission_admission',
         'rh_formal_attempt',
         'rh_mission_page',
-        'rh_mission_history_page',
         'rh_mission_research_read_page',
         'rh_mission_a1_review_page',
         'rh_mission_admission_page',
@@ -6744,7 +6535,13 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.ok(missionTool)
     assert.match(missionTool.description, /Safe first call/)
     assert.match(missionTool.description, /Usage has no effect/)
-    assert.match(missionTool.description, /other nine operations execute immediately/)
+    assert.match(missionTool.description, /other operations perform real work, not previews/)
+    assert.match(missionTool.description, /may wait for earlier owner work/)
+    assert.match(missionTool.description, /functions\.wait with that exact cell ID until completion/)
+    assert.match(missionTool.description, /yield is neither cancellation nor completion/)
+    assert.match(missionTool.description, /active Goal does not preserve turn-bound replies after the turn ends/)
+    assert.match(missionTool.description, /reconcile the exact publication identity before retrying/)
+    assert.match(missionTool.description, /search absence is not terminal failure/)
     assert.match(missionTool.description, /current Strategy is active direction/)
     assert.match(missionTool.description, /checkpoint is a terminal owner handoff/i)
     assert.match(missionTool.description, /orient refreshes Mission, independent scientific Context, complete current Strategy, proof attention and formal attention/)
@@ -6812,7 +6609,7 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
 
 test('explicit checkpoint-stop intent exits after the committed checkpoint without starting a successor', async () => {
   const harness = await createHarness([
-    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue', transientBlockedSameTurnBeforeCheckpoint: true },
     { kind: 'semantic_stop' },
   ])
   let pending = true
@@ -6844,6 +6641,121 @@ test('explicit checkpoint-stop intent exits after the committed checkpoint witho
     assert.deepEqual(harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs, [
       'owner_checkpoint',
     ])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('maintenance stop consumes a failed epoch without a successor or a fabricated checkpoint', async () => {
+  const harness = await createHarness([
+    { kind: 'blocked_without_checkpoint' },
+    { kind: 'semantic_stop' },
+  ])
+  let pending = true
+  let consumeCalls = 0
+  const consume = async (): Promise<boolean> => {
+    consumeCalls += 1
+    if (!pending) return false
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(fs.existsSync(harness.allocatedWorkspaces[0]!), false)
+    pending = false
+    return true
+  }
+  try {
+    const result = await createHost(harness, null, consume).run()
+    const terminal = (await harness.bridge.reconstruct()).latest_executive_epoch as JsonObject
+
+    assert.equal(result.status, 'operator_stopped_after_failed_epoch')
+    assert.equal(pending, false)
+    assert.equal(consumeCalls, 1)
+    assert.equal(terminal.state, 'failed_before_checkpoint')
+    assert.equal(terminal.checkpoint_ref, null)
+    assert.equal((terminal.reconciliation as JsonObject).failure_reason, 'boundary_failure')
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs, [])
+
+    // Once consumed, the same marker does not prohibit a later explicit start.
+    const restarted = await createHost(harness, null, consume).run()
+    assert.equal(restarted.status, 'stopped_semantically')
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('restart consumes maintenance stop after a retained failed epoch before successor admission', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  harness.bridge.seedFailure('thread.predecessor', 'boundary_failure', 'epoch.predecessor')
+  let consumeCalls = 0
+  try {
+    const result = await createHost(harness, null, async () => {
+      consumeCalls += 1
+      return true
+    }).run()
+
+    assert.equal(result.status, 'operator_stopped_after_failed_epoch')
+    assert.equal(consumeCalls, 1)
+    assert.deepEqual(harness.bridge.authorizations, [])
+    assert.deepEqual(harness.boundaryFactory.requests, [])
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(((await harness.bridge.reconstruct()).latest_executive_epoch as JsonObject).state, 'failed_before_checkpoint')
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('maintenance stop survives suspension until the same resumed epoch reaches its terminal', async () => {
+  const harness = await createHarness([
+    { kind: 'usage_limited' },
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  let pending = true
+  let consumeCalls = 0
+  const consume = async (): Promise<boolean> => {
+    consumeCalls += 1
+    if (!pending) return false
+    pending = false
+    return true
+  }
+  try {
+    assert.equal((await createHost(harness, null, consume).run()).status, 'usage_limited')
+    const suspended = structuredClone(harness.store.state.activeGoal)
+    assert.equal(suspended?.phase, 'suspended')
+    assert.equal(pending, true)
+    assert.equal(consumeCalls, 0)
+
+    assert.equal((await createHost(harness, null, consume).run()).status, 'operator_stopped_after_checkpoint')
+    assert.equal(pending, false)
+    assert.equal(consumeCalls, 1)
+    assert.equal(harness.boundaryFactory.resumeRequests[0]?.threadId, suspended?.threadId)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('maintenance stop remains pending if failed-epoch boundary cleanup fails', async () => {
+  const harness = await createHarness([{ kind: 'blocked_without_checkpoint' }, { kind: 'semantic_stop' }])
+  let consumeCalls = 0
+  harness.boundaryFactory.onCreate = (boundary) => {
+    const stop = boundary.stop.bind(boundary)
+    boundary.stop = async () => {
+      await stop()
+      throw new Error('simulated failed-epoch boundary cleanup failure')
+    }
+  }
+  try {
+    await assert.rejects(createHost(harness, null, async () => {
+      consumeCalls += 1
+      return true
+    }).run())
+    assert.equal(consumeCalls, 0)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(((await harness.bridge.reconstruct()).latest_executive_epoch as JsonObject).state, 'failed_before_checkpoint')
   } finally {
     await cleanup(harness)
   }
@@ -7810,9 +7722,6 @@ test('formal execution is one explicit operational tool outside the nine semanti
     }>
     assert.deepEqual(tools.map(({ name }) => name), [
       'rh_mission',
-      'rh_mission_history_grant',
-      'rh_mission_history',
-      'rh_mission_research_read_grant',
       'rh_mission_research_read',
       'rh_mission_a1_review_grant',
       'rh_mission_a1_review',
@@ -7821,7 +7730,6 @@ test('formal execution is one explicit operational tool outside the nine semanti
       'rh_mission_admission',
       'rh_formal_attempt',
       'rh_mission_page',
-      'rh_mission_history_page',
       'rh_mission_research_read_page',
       'rh_mission_a1_review_page',
       'rh_mission_admission_page',
@@ -8748,7 +8656,7 @@ test('Candidate A1 review stays exact-child proof-neutral ephemeral and bridge-s
       },
     }])
     const boundary = harness.boundaryFactory.boundaries[0]
-    assert.deepEqual(boundary?.installedHistoricalGrants[0], {
+    assert.deepEqual(boundary?.installedSpecialistGrants[0], {
       rootThreadId: 'thread.0',
       childThreadId: 'thread.0.child.a1-review',
       parentThreadId: 'thread.0',
@@ -8949,77 +8857,43 @@ test('binding-mismatched Candidate A1 review grant never reaches Core or reviewe
 
     assert.equal(result.status, 'stopped_semantically')
     assert.equal(harness.bridge.candidateA1ReviewGrantRequests.length, 1)
-    assert.equal(harness.boundaryFactory.boundaries[0]?.installedHistoricalGrants.length, 0)
+    assert.equal(harness.boundaryFactory.boundaries[0]?.installedSpecialistGrants.length, 0)
     assert.equal(harness.bridge.candidateA1Reviews.length, 0)
   } finally {
     await cleanup(harness)
   }
 })
 
-test('ordinary research grant binds read calls and pages to one child and refreshes cursor custody after revocation', async () => {
+test('all Mission worker roles read and page shared research without read grants while writes remain separate', async () => {
   const harness = await createHarness([{ kind: 'research_read' }])
-  harness.bridge.largeReadContent = 'ordinary research source:' + 'x'.repeat(5 * 1024 * 1024)
+  harness.bridge.largeReadContent = 'shared research outside any review packet:' + 'x'.repeat(5 * 1024 * 1024)
   const host = createHost(harness)
   harness.boundaryFactory.mutateDelegatedPageCustody = (handle) => {
-    const pages = (host as unknown as { pagedToolResults: Map<string, { executiveEpochId: string }> }).pagedToolResults
-    const page = pages.get(handle)
-    assert.ok(page)
-    const epoch = page.executiveEpochId
-    page.executiveEpochId = 'epoch.unrelated'
-    return () => { page.executiveEpochId = epoch }
+    const pages = (host as unknown as {
+      pagedToolResults: Map<string, { executiveEpochId: string }>
+    }).pagedToolResults
+    const result = pages.get(handle)
+    assert.ok(result)
+    const retainedEpochId = result.executiveEpochId
+    result.executiveEpochId = 'epoch.other'
+    return () => { result.executiveEpochId = retainedEpochId }
   }
   try {
-    const result = await host.run()
-    assert.equal(result.status, 'stopped_semantically')
-    assert.equal(harness.bridge.researchGrantRequests.length, 3)
-    const expectedGrantRequest = {
-      request: {
-        child_thread_id: 'thread.0.child.research',
-        assignment: 'Investigate the exact scientific source and report qualified mathematics.',
-        source_families: ['evidence', 'missions', 'sessions'],
-        raw_body_policy: 'metadata_only',
-      },
-      binding: {
-        rootThreadId: 'thread.0', executiveEpochId: 'epoch.0',
-        childThreadId: 'thread.0.child.research', parentThreadId: 'thread.0', depth: 1,
-      },
-    }
-    assert.deepEqual(harness.bridge.researchGrantRequests, [expectedGrantRequest, expectedGrantRequest, expectedGrantRequest])
-    const grants = harness.boundaryFactory.boundaries[0]!.installedHistoricalGrants
-    assert.equal(grants.length, 3)
-    assert.deepEqual(grants[0], {
-      rootThreadId: 'thread.0', childThreadId: 'thread.0.child.research', parentThreadId: 'thread.0',
-      depth: 1, status: 'active', activeTurnId: 'turn.thread.0.child.research',
-      grantId: '7'.repeat(64), assignmentId: `research-assignment:${'8'.repeat(64)}`,
-      allowedToolNames: ['rh_mission_research_read', 'rh_mission_research_read_page'],
-    })
-    assert.deepEqual(grants[1], grants[0])
-    assert.deepEqual(grants[2], grants[0])
-    assert.deepEqual(harness.bridge.researchReads.map(({ request }) => request), [
-      { mode: 'usage', topics: ['reads', 'authority'] },
-      { mode: 'retrieve', selection: {
-        mode: 'read', purpose: 'Recover exact assigned scientific source.', ids: ['evidence:research-input@1'],
-      } },
-      { mode: 'usage' },
-    ])
-    for (const read of harness.bridge.researchReads) {
-      assert.deepEqual(read.binding, {
-        rootThreadId: 'thread.0', executiveEpochId: 'epoch.0', callerThreadId: 'thread.0.child.research',
-        parentThreadId: 'thread.0', depth: 1, turnId: 'turn.thread.0.child.research',
-        grantId: '7'.repeat(64), assignmentId: `research-assignment:${'8'.repeat(64)}`,
-      })
-      assert.deepEqual(Object.keys(read.grant).sort(), [
-        'schema_version', 'grant_id', 'project_id', 'mission_id', 'executive_epoch_id', 'root_thread_id',
-        'child_thread_id', 'parent_thread_id', 'direct_depth', 'assignment_id', 'assignment',
-        'allowed_modes', 'source_families', 'raw_body_policy',
-      ].sort())
+    assert.equal((await host.run()).status, 'stopped_semantically')
+    assert.equal(harness.boundaryFactory.boundaries[0]?.installedSpecialistGrants.length, 0)
+    const reads = harness.bridge.researchReads
+    assert.equal(reads.length, 14)
+    assert.equal(new Set(reads.map(({ binding }) => binding.callerThreadId)).size, 7)
+    assert.equal(reads.filter(({ binding }) => binding.depth === 2).length, 2)
+    for (const read of reads) {
+      assert.equal(read.binding.rootThreadId, 'thread.0')
+      assert.equal(read.binding.executiveEpochId, 'epoch.0')
+      assert.deepEqual(Object.keys(read.binding).sort(),
+        ['rootThreadId', 'executiveEpochId', 'callerThreadId', 'parentThreadId', 'depth'].sort())
       assert.match(read.researchQueryContext?.cursor_mac_key ?? '', /^[a-f0-9]{64}$/)
     }
-    const keys = harness.bridge.researchReads.map(({ researchQueryContext }) => researchQueryContext!.cursor_mac_key)
-    assert.equal(keys[0], keys[1])
-    assert.notEqual(keys[1], keys[2])
-    assert.equal(harness.bridge.historicalGrantRequests.length, 0)
-    assert.equal(harness.bridge.delegatedReads.length, 0)
+    assert.deepEqual(reads.map(({ request }) => (request as JsonObject).mode),
+      Array.from({ length: 7 }, () => ['usage', 'retrieve']).flat())
     assert.deepEqual(harness.bridge.semantics.map(({ request }) => (request as JsonObject).operation),
       ['record_strategy', 'checkpoint'])
     assert.deepEqual(harness.bridge.fences, [])
@@ -9030,63 +8904,15 @@ test('ordinary research grant binds read calls and pages to one child and refres
   }
 })
 
-test('rejected native mixed-role installs leave only the two original Host grant families usable', async () => {
-  const harness = await createHarness([{ kind: 'research_read_mixed_role' }])
-  harness.bridge.historicalGrantEnvelopeMutator = (envelope) => ({
-    ...envelope,
-    grant_id: String(envelope.child_thread_id).endsWith('.research') ? 'a'.repeat(64) : 'f'.repeat(64),
-  })
-  harness.bridge.researchGrantEnvelopeMutator = (envelope) => ({
-    ...envelope,
-    grant_id: String(envelope.child_thread_id).endsWith('.history') ? '9'.repeat(64) : '7'.repeat(64),
-  })
-  const host = createHost(harness)
-  try {
-    const result = await host.run()
-    assert.equal(result.status, 'stopped_semantically')
-    assert.equal(harness.bridge.researchGrantRequests.length, 2)
-    assert.equal(harness.bridge.historicalGrantRequests.length, 2)
-    assert.equal(harness.bridge.researchReads.length, 1)
-    assert.equal(harness.bridge.researchReads[0]?.binding.callerThreadId, 'thread.0.child.research')
-    assert.equal(harness.boundaryFactory.boundaries[0]?.installedHistoricalGrants.length, 2)
-    assert.deepEqual(harness.bridge.fences, [])
-    const active = host as unknown as { researchReadGrants: Map<string, unknown>; historicalReadGrants: Map<string, unknown> }
-    assert.equal(active.researchReadGrants.size, 0)
-    assert.equal(active.historicalReadGrants.size, 0)
-  } finally {
-    await cleanup(harness)
-  }
-})
-
 for (const [label, mutation] of [
-  ['wrong child', { child_thread_id: 'thread.0.child.other' }],
+  ['wrong child', { child_thread_id: 'thread.other' }],
   ['wrong Mission', { mission_id: 'mission.other' }],
-  ['writer mode', { allowed_modes: ['usage', 'retrieve', 'record_strategy'] }],
-  ['fixed cut from a different grant family', { project_commit_cut: 17 }],
-] as Array<[string, JsonObject]>) {
-  test(`ordinary research grant rejects ${label} before installing descendant authority`, async () => {
-    const harness = await createHarness([{ kind: 'research_read', rejectGrant: true }])
-    harness.bridge.researchGrantEnvelopeMutator = (envelope) => ({ ...envelope, ...mutation })
-    try {
-      assert.equal((await createHost(harness).run()).status, 'stopped_semantically')
-      assert.equal(harness.bridge.researchGrantRequests.length, 1)
-      assert.equal(harness.boundaryFactory.boundaries[0]?.installedHistoricalGrants.length, 0)
-      assert.equal(harness.bridge.researchReads.length, 0)
-      assert.deepEqual(harness.bridge.fences, [])
-    } finally {
-      await cleanup(harness)
-    }
-  })
-}
-
-for (const [label, mutation] of [
-  ['wrong grant', { grant_id: '6'.repeat(64) }],
-  ['wrong assignment', { assignment_id: 'research-assignment:other' }],
+  ['wrong epoch', { executive_epoch_id: 'epoch.other' }],
   ['wrong mode', { mode: 'retrieve' }],
   ['invalid read cut', { project_commit_cut: -1 }],
   ['foreign status field', { status: 'completed' }],
 ] as Array<[string, JsonObject]>) {
-  test(`ordinary research result rejects ${label} without fencing the executive`, async () => {
+  test(`shared research result rejects ${label} without fencing the executive`, async () => {
     const harness = await createHarness([{ kind: 'research_read', rejectResult: true }])
     harness.bridge.researchReadResultMutator = (result) => ({ ...result, ...mutation })
     try {
@@ -9101,165 +8927,24 @@ for (const [label, mutation] of [
   })
 }
 
-test('historical advisory grant stays exact-child read-only ephemeral and bridge-scoped', async () => {
-  const harness = await createHarness([{ kind: 'historical_advisory' }])
-  harness.bridge.largeReadContent = 'delegated historical result:' + 'x'.repeat(5 * 1024 * 1024)
-  const host = createHost(harness)
-  harness.boundaryFactory.mutateDelegatedPageCustody = (handle) => {
-    const pages = (host as unknown as {
-      pagedToolResults: Map<string, { executiveEpochId: string }>
-    }).pagedToolResults
-    const result = pages.get(handle)
-    assert.ok(result)
-    const retainedEpochId = result.executiveEpochId
-    result.executiveEpochId = 'epoch.other'
-    return () => {
-      result.executiveEpochId = retainedEpochId
-    }
-  }
-  try {
-    const result = await host.run()
-
-    assert.equal(result.status, 'stopped_semantically')
-    assert.equal(harness.bridge.historicalGrantRequests.length, 1)
-    assert.deepEqual(harness.bridge.historicalGrantRequests[0], {
-      request: {
-        child_thread_id: 'thread.0.child.history',
-        assignment_mode: 'historical_opportunity_scout',
-        assignment: 'Search retained history for one overlooked composable route.',
-        context: { id: 'context:history-scout', revision: 1 },
-        source_families: ['branches', 'evidence'],
-        raw_body_policy: 'metadata_only',
-      },
-      binding: {
-        rootThreadId: 'thread.0',
-        executiveEpochId: 'epoch.0',
-        childThreadId: 'thread.0.child.history',
-        parentThreadId: 'thread.0',
-        depth: 1,
-      },
-    })
-    const boundary = harness.boundaryFactory.boundaries[0]
-    assert.equal(boundary?.installedHistoricalGrants.length, 1)
-    assert.deepEqual(boundary?.installedHistoricalGrants[0], {
-      rootThreadId: 'thread.0',
-      childThreadId: 'thread.0.child.history',
-      parentThreadId: 'thread.0',
-      depth: 1,
-      status: 'active',
-      activeTurnId: 'turn.thread.0.child.history',
-      grantId: 'f'.repeat(64),
-      assignmentId: `historical-assignment:${'e'.repeat(64)}`,
-      allowedToolNames: ['rh_mission_history', 'rh_mission_history_page'],
-    })
-    assert.deepEqual(
-      harness.bridge.delegatedReads.map(({ request }) => request),
-      [
-        {
-          schema_version: 'mathematical_research.mission_semantic_request.v1',
-          operation: 'orient',
-          input: {},
-        },
-        {
-          schema_version: 'mathematical_research.mission_semantic_request.v1',
-          operation: 'retrieve',
-          input: {
-            mode: 'search',
-            purpose: 'Find one exact historical composition candidate.',
-            query: 'complementary residue',
-          },
-        },
-      ],
-    )
-    assert.equal(
-      harness.bridge.delegatedReads.every(({ binding }) =>
-        binding.rootThreadId === 'thread.0' &&
-        binding.executiveEpochId === 'epoch.0' &&
-        binding.callerThreadId === 'thread.0.child.history' &&
-        binding.parentThreadId === 'thread.0' &&
-        binding.depth === 1 &&
-        binding.turnId === 'turn.thread.0.child.history' &&
-        binding.grantId === 'f'.repeat(64)),
-      true,
-    )
-    assert.equal(
-      harness.bridge.delegatedReads.every(({ grant }) =>
-        grant.grant_id === 'f'.repeat(64) &&
-        grant.assignment_id === `historical-assignment:${'e'.repeat(64)}`),
-      true,
-    )
-    assert.deepEqual(
-      harness.bridge.semantics.map(({ request }) => (request as JsonObject).operation),
-      ['record_strategy', 'checkpoint'],
-    )
-    assert.deepEqual(Object.keys(harness.store.state).sort(), [
-      'activeGoal',
-      'captureRecoveryRequired',
-      'missionId',
-      'schemaVersion',
-      'updatedAt',
-    ])
-    assert.doesNotMatch(JSON.stringify(harness.store.saves), /historical_read_grant|grant_id|assignment_id/)
-    assert.equal(
-      fs.existsSync(path.join(harness.config.runtimeDir, '.rh-mission-owner-results')),
-      false,
-    )
-  } finally {
-    await cleanup(harness)
-  }
-})
-
-test('named-decision Lifecycle Historian uses the positive Host grant-read-capture-integration route', async () => {
+test('named-decision Lifecycle Historian uses the positive Host shared-read-capture-integration route', async () => {
   const harness = await createHarness([{ kind: 'historical_advisory_historian' }])
   try {
     const result = await createHost(harness).run()
 
     assert.equal(result.status, 'stopped_semantically')
-    assert.equal(harness.bridge.historicalGrantRequests.length, 1)
-    assert.deepEqual(harness.bridge.historicalGrantRequests[0]?.request, {
-      child_thread_id: 'thread.0.child.historian',
-      assignment_mode: 'lifecycle_historian',
-      assignment: 'Determine whether the exact retained lineage changes Strategy decision strategy:historian-pending.',
-      context: { id: 'context:history-historian', revision: 1 },
-      source_families: ['strategies', 'candidates'],
-      raw_body_policy: 'metadata_only',
-    })
     const boundary = harness.boundaryFactory.boundaries[0]
-    assert.deepEqual(
-      boundary?.installedHistoricalGrants[0] && {
-        rootThreadId: boundary.installedHistoricalGrants[0].rootThreadId,
-        childThreadId: boundary.installedHistoricalGrants[0].childThreadId,
-        parentThreadId: boundary.installedHistoricalGrants[0].parentThreadId,
-        depth: boundary.installedHistoricalGrants[0].depth,
-      },
-      {
-        rootThreadId: 'thread.0',
-        childThreadId: 'thread.0.child.historian',
-        parentThreadId: 'thread.0',
-        depth: 1,
-      },
-    )
-    assert.deepEqual(boundary?.installedHistoricalGrants[0]?.allowedToolNames, [
-      'rh_mission_history',
-      'rh_mission_history_page',
-    ])
-    assert.deepEqual(
-      harness.bridge.delegatedReads.map(({ request }) =>
-        (request as JsonObject).operation),
-      ['orient', 'retrieve'],
-    )
-    assert.equal(
-      harness.bridge.delegatedReads.every(({ binding }) =>
-        binding.rootThreadId === 'thread.0' &&
-        binding.executiveEpochId === 'epoch.0' &&
-        binding.callerThreadId === 'thread.0.child.historian' &&
-        binding.parentThreadId === 'thread.0' &&
-        binding.depth === 1 &&
-        binding.grantId === 'f'.repeat(64)),
-      true,
-    )
-    const historicalRetrieve = harness.bridge.delegatedReads[1]?.request as JsonObject
-    assert.deepEqual(historicalRetrieve.input, {
+    assert.equal(boundary?.installedSpecialistGrants.length, 0)
+    assert.deepEqual(harness.bridge.researchReads.map(({ request }) => (request as JsonObject).mode),
+      ['usage', 'retrieve'])
+    assert.equal(harness.bridge.researchReads.every(({ binding }) =>
+      binding.rootThreadId === 'thread.0' &&
+      binding.executiveEpochId === 'epoch.0' &&
+      binding.callerThreadId === 'thread.0.child.historian' &&
+      binding.parentThreadId === 'thread.0' &&
+      binding.depth === 1), true)
+    const historicalRetrieve = harness.bridge.researchReads[1]?.request as JsonObject
+    assert.deepEqual(historicalRetrieve.selection, {
       mode: 'read',
       purpose: 'Read the exact retained Strategy revision for the named pending decision.',
       ids: ['strategy:historian-prior@2'],
@@ -9308,88 +8993,6 @@ test('named-decision Lifecycle Historian uses the positive Host grant-read-captu
   }
 })
 
-test('binding-mismatched owner historical grant never reaches Core or delegated dispatch', async () => {
-  const harness = await createHarness([{ kind: 'historical_grant_mismatch' }])
-  harness.bridge.historicalGrantEnvelopeMutator = (envelope) => ({
-    ...envelope,
-    executive_epoch_id: 'epoch.other',
-  })
-  try {
-    const result = await createHost(harness).run()
-
-    assert.equal(result.status, 'stopped_semantically')
-    assert.equal(harness.bridge.historicalGrantRequests.length, 1)
-    assert.equal(
-      harness.boundaryFactory.boundaries[0]?.installedHistoricalGrants.length,
-      0,
-    )
-    assert.equal(harness.bridge.delegatedReads.length, 0)
-  } finally {
-    await cleanup(harness)
-  }
-})
-
-test('late delegated projection after grant suspension removes its newly written page', async () => {
-  const harness = await createHarness([
-    { kind: 'historical_advisory_race' },
-    { kind: 'semantic_stop' },
-  ])
-  harness.bridge.largeReadContent = 'late delegated historical result:' + 'x'.repeat(5 * 1024 * 1024)
-  const host = createHost(harness)
-  const filePromises = fs.promises as unknown as {
-    writeFile: (...argumentsValue: any[]) => Promise<void>
-  }
-  const originalWriteFile = filePromises.writeFile.bind(fs.promises)
-  let releaseLateWrite!: () => void
-  const lateWriteMayReturn = new Promise<void>((resolve) => {
-    releaseLateWrite = resolve
-  })
-  let observeDelegatedWrite!: () => void
-  const delegatedWriteObserved = new Promise<void>((resolve) => {
-    observeDelegatedWrite = resolve
-  })
-  let intercepted = false
-  filePromises.writeFile = async (...argumentsValue: any[]): Promise<void> => {
-    await originalWriteFile(...argumentsValue)
-    const filePath = String(argumentsValue[0])
-    if (!intercepted && path.basename(filePath).startsWith('delegated-result.')) {
-      intercepted = true
-      observeDelegatedWrite()
-      await lateWriteMayReturn
-    }
-  }
-  try {
-    const running = host.run()
-    await delegatedWriteObserved
-    const boundary = harness.boundaryFactory.boundaries[0]
-    assert.ok(boundary)
-    await boundary.revokeLatestHistoricalGrant('goal_suspended')
-    releaseLateWrite()
-
-    const result = await running
-
-    assert.equal(result.status, 'stopped_semantically')
-    assert.equal(harness.bridge.delegatedReads.length, 1)
-    assert.deepEqual(
-      harness.bridge.semantics.map(({ request }) => (request as JsonObject).operation),
-      ['record_strategy', 'checkpoint'],
-    )
-    assert.equal(
-      (host as unknown as { pagedToolResults: Map<string, unknown> }).pagedToolResults.size,
-      0,
-    )
-    const transportDirectory = path.join(
-      harness.config.runtimeDir,
-      '.rh-mission-owner-results',
-    )
-    assert.equal(fs.existsSync(transportDirectory), false)
-  } finally {
-    releaseLateWrite()
-    filePromises.writeFile = originalWriteFile
-    await cleanup(harness)
-  }
-})
-
 test('ordinary owner reads larger than four MiB remain fully available through Host-private pages', async () => {
   const harness = await createHarness([{ kind: 'large_read' }])
   // Transport fixture only: exact source ownership/scopes are established by
@@ -9427,9 +9030,6 @@ test('ordinary owner reads larger than four MiB remain fully available through H
       (harness.boundaryFactory.requests[0]?.dynamicTools as Array<{ name: string }>).map(({ name }) => name),
       [
         'rh_mission',
-        'rh_mission_history_grant',
-        'rh_mission_history',
-        'rh_mission_research_read_grant',
         'rh_mission_research_read',
         'rh_mission_a1_review_grant',
         'rh_mission_a1_review',
@@ -9438,7 +9038,6 @@ test('ordinary owner reads larger than four MiB remain fully available through H
         'rh_mission_admission',
         'rh_formal_attempt',
         'rh_mission_page',
-        'rh_mission_history_page',
         'rh_mission_research_read_page',
         'rh_mission_a1_review_page',
         'rh_mission_admission_page',
@@ -11349,6 +10948,63 @@ test('unavailable observation publication preserves Host material custody and ch
   }
 })
 
+test('private bridge timings reach the Host activity reader without changing scientific answers', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const observer = new MissionExecutionObserver(harness.config, { limits: { diskReserveBytes: 0 } })
+  const execute = harness.bridge.executeSemanticOperation.bind(harness.bridge)
+  const stage = { semantic_dispatch: { calls: 1, failed_calls: 0,
+    wall_inclusive_seconds: 3.5, cpu_inclusive_seconds: 2.25 },
+    ...Object.fromEntries([
+      'index_event_preimages', 'index_page_pack', 'index_page_persist', 'index_lifetime_edges',
+    ].map((name) => [name, { calls: 3, failed_calls: 0,
+      wall_inclusive_seconds: 0.25, cpu_inclusive_seconds: 0.2 }])) }
+  let compared = 0
+  harness.bridge.executeSemanticOperation = async (request, binding, signal, query, warning, timing) => {
+    const original = await execute(request, binding, signal, query, warning)
+    if ((request as JsonObject).operation === 'checkpoint') return original
+    const bridge = new PythonMissionBridge(harness.config, async (_executable, args) => {
+      const responsePath = args[args.indexOf('--response') + 1]!
+      fs.writeFileSync(responsePath, JSON.stringify({ schema_version: 'tool_result.v1',
+        tool_id: 'tool.mathematical_research.rh_mission', verb: 'host-bridge', status: 'ok',
+        summary: 'fixture scientific result', data: original, errors: [], warnings: [],
+        owner_stage_timings: stage }), { flag: 'wx', mode: 0o600 })
+      return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+    })
+    const delivered = await bridge.executeSemanticOperation(request, binding, signal, query, warning, timing)
+    assert.deepEqual(delivered, original)
+    assert.equal(Object.hasOwn(delivered, 'owner_stage_timings'), false)
+    compared += 1
+    return delivered
+  }
+  try {
+    assert.equal((await createHost(harness, null, undefined, undefined, observer).run()).status, 'stopped_semantically')
+    await observer.flush()
+    const { observations: rows } = await readRhObservationRows(harness.config.runtimeDir, observer.incarnation)
+    const measured = rows.filter((row) => row.source_method === 'rh_mission/owner_operation_timing')
+    assert.ok(compared > 0)
+    assert.equal(measured.length, compared)
+    for (const row of measured) {
+      if (row.kind !== 'tool') assert.fail('owner stage observation must be a tool row')
+      assert.equal(Object.hasOwn(row.details, 'owner_stage_timings'), false)
+      assert.equal(row.identity.epoch_id, 'epoch.0')
+      assert.equal(row.identity.root_thread_id, 'thread.0')
+      assert.ok(row.identity.operation_id)
+      assert.equal(row.content.length, 1)
+      const handle = row.content[0]!
+      assert.equal(handle.field, 'result')
+      assert.equal(handle.update_mode, 'snapshot')
+      assert.equal(handle.complete, true)
+      assert.equal(handle.start_byte, 0)
+      const readback = await readRhObservationContent(harness.config.runtimeDir, handle)
+      assert.equal(readback.has_more, false)
+      assert.equal(readback.next_offset, handle.end_byte)
+      assert.equal(Buffer.byteLength(readback.text, 'utf8'), handle.total_bytes)
+      assert.equal(createHash('sha256').update(readback.text, 'utf8').digest('hex'), handle.sha256)
+      assert.deepEqual(JSON.parse(readback.text), { owner_stage_timings: stage })
+    }
+  } finally { await observer.close(); await cleanup(harness) }
+})
+
 test('execution observations retain the exact Host epoch after native ownership is released', async () => {
   const harness = await createHarness([{ kind: 'semantic_stop' }])
   const observer = new MissionExecutionObserver(harness.config, { limits: { diskReserveBytes: 0 } })
@@ -11514,6 +11170,177 @@ test('blocked idle Goal failure stays local when unchanged Strategy continues to
       harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),
       ['boundary_failure'],
     )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+for (const sameTurn of [true, false]) {
+  test(`Epoch monitor diagnostic preserves blocked cause and ${sameTurn ? 'same-turn native error' : 'excludes unrelated native error'} before containment`, async () => {
+    const harness = await createHarness([
+      { kind: 'blocked_without_checkpoint' }, { kind: 'semantic_stop' },
+    ])
+    const stderr: string[] = []
+    mock.method(process.stderr, 'write', ((chunk: unknown) => {
+      stderr.push(String(chunk))
+      return true
+    }) as typeof process.stderr.write)
+    const observations: Array<{ event: CodexExecutionObservation; epoch: string | null }> = []
+    const observer = { observe: (event: CodexExecutionObservation, epoch: string | null) => {
+      observations.push({ event, epoch })
+      return { incarnation: 'diagnostic-fixture', sequence: observations.length }
+    } } as unknown as MissionExecutionObserver
+    let diagnosedBeforeContainment = false
+    harness.boundaryFactory.onCreate = (boundary) => {
+      if (harness.boundaryFactory.boundaries.length !== 1) return
+      const read = boundary.readGoalEpochState.bind(boundary)
+      boundary.readGoalEpochState = async () => {
+        const diagnostic: GoalEpochDiagnosticEvent = {
+          sequence: 1, kind: 'app_server_error', rootThreadId: 'thread.0',
+          activeTurnId: 'turn.thread.0', turnId: sameTurn ? 'turn.thread.0' : 'turn.unrelated',
+          priorGoalStatus: null, newGoalStatus: null, transitionSource: null,
+          transitionCategory: null, appServerEventCategory: 'error',
+          errorCategory: 'app_server_turn_error', errorSubtype: 'responseStreamDisconnected',
+          errorClass: 'TurnError', errorCode: 503, errorWillRetry: false,
+          errorAssociatedWithRootTurn: sameTurn, sameTurnActivityAfterError: null,
+          sameTurnActivityAfterBlocked: null, compactionEventCategory: null,
+          blockedRecoveredWithoutHostIntervention: null, rootTurnTerminalStatus: null,
+          hostTurnInterruptRequested: false,
+        }
+        const callbacks = harness.boundaryFactory.callbackSets[0]!
+        callbacks.onGoalEpochDiagnostic(diagnostic)
+        callbacks.onGoalEpochDiagnostic({ ...diagnostic, sequence: 2, kind: 'root_turn_terminal',
+          turnId: 'turn.thread.0', appServerEventCategory: 'turn/completed',
+          errorCategory: null, errorSubtype: null, errorClass: null, errorCode: null,
+          errorWillRetry: null, errorAssociatedWithRootTurn: null, rootTurnTerminalStatus: 'completed' })
+        return read()
+      }
+      const stop = boundary.stopBoundedGoalEpoch.bind(boundary)
+      boundary.stopBoundedGoalEpoch = async (...args: Parameters<typeof stop>) => {
+        diagnosedBeforeContainment = observations.some(({ event }) => event.source_method === 'host/epoch-monitor')
+        return stop(...args)
+      }
+    }
+    try {
+      assert.equal((await createHost(harness, null, undefined, undefined, observer).run()).status, 'stopped_semantically')
+      assert.equal(diagnosedBeforeContainment, true)
+      assert.deepEqual(harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason), ['boundary_failure'])
+      assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+      assert.deepEqual(harness.boundaryFactory.boundaries[0]!.stopCalls, [{ threadId: 'thread.0', reason: 'boundary_failure' }])
+      const rows = stderr.join('').trim().split('\n').map((line) => JSON.parse(line))
+        .filter((row) => row.event === 'rh_mission.epoch_failure_diagnostic')
+      assert.equal(rows.length, 1)
+      const row = rows[0]!
+      assert.equal(row.executive_epoch_id, 'epoch.0')
+      assert.equal(row.root_thread_id, 'thread.0')
+      assert.equal(row.condition, 'goal_blocked_without_active_turn')
+      assert.equal(row.phase, 'goal_status_evaluation')
+      assert.equal(row.goal_status, 'blocked')
+      assert.equal(row.active_turn_id, null)
+      assert.equal(row.last_root_turn_id, 'turn.thread.0')
+      assert.equal(row.last_root_turn_status, 'completed')
+      assert.equal(row.native_error_subtype, sameTurn ? 'responseStreamDisconnected' : null)
+      assert.equal(row.native_error_code, sameTurn ? 503 : null)
+      assert.equal(row.native_error_will_retry, sameTurn ? false : null)
+      assert.equal(row.native_error_turn_id, sameTurn ? 'turn.thread.0' : null)
+      assert.equal(row.error_class, 'Error')
+      assert.equal(Object.hasOwn(row, 'blocked_reason'), false)
+      const retained = observations.filter(({ event }) => event.source_method === 'host/epoch-monitor')
+      assert.equal(retained.length, 1)
+      assert.equal(retained[0]!.epoch, 'epoch.0')
+      assert.equal((retained[0]!.event.details as { code?: string }).code, 'goal_blocked_without_active_turn')
+      assert.deepEqual(JSON.parse(retained[0]!.event.contents[0]!.text), row)
+    } finally {
+      await cleanup(harness)
+    }
+  })
+}
+
+test('Epoch monitor diagnostic retains boundary read exception class without its sensitive body', async () => {
+  const harness = await createHarness([
+    { kind: 'blocked_without_checkpoint' }, { kind: 'semantic_stop' },
+  ])
+  const stderr: string[] = []
+  mock.method(process.stderr, 'write', ((chunk: unknown) => {
+    stderr.push(String(chunk))
+    return true
+  }) as typeof process.stderr.write)
+  const observations: CodexExecutionObservation[] = []
+  const observer = { observe: (event: CodexExecutionObservation) => {
+    observations.push(event)
+    return { incarnation: 'diagnostic-fixture', sequence: observations.length }
+  } } as unknown as MissionExecutionObserver
+  const failure = new GoalEpochMissionConsistencyError('sensitive-secret exception body', undefined, {
+    code: 'sensitive-secret arbitrary code', actual: 'sensitive-secret provider data',
+  })
+  Object.defineProperty(failure, 'message', { get: () => { throw new Error('diagnostics must not read message') } })
+  harness.boundaryFactory.onCreate = (boundary) => {
+    if (harness.boundaryFactory.boundaries.length === 1) {
+      boundary.readGoalEpochState = async () => {
+        const diagnostic: GoalEpochDiagnosticEvent = {
+          sequence: 1, kind: 'app_server_error', rootThreadId: 'thread.0',
+          activeTurnId: 'turn.previous', turnId: 'turn.previous',
+          priorGoalStatus: null, newGoalStatus: null, transitionSource: null,
+          transitionCategory: null, appServerEventCategory: 'error',
+          errorCategory: 'app_server_turn_error', errorSubtype: 'responseStreamDisconnected',
+          errorClass: 'TurnError', errorCode: 503, errorWillRetry: false,
+          errorAssociatedWithRootTurn: true, sameTurnActivityAfterError: null,
+          sameTurnActivityAfterBlocked: null, compactionEventCategory: null,
+          blockedRecoveredWithoutHostIntervention: null, rootTurnTerminalStatus: null,
+          hostTurnInterruptRequested: false,
+        }
+        const callbacks = harness.boundaryFactory.callbackSets[0]!
+        callbacks.onGoalEpochDiagnostic(diagnostic)
+        callbacks.onGoalEpochDiagnostic({ ...diagnostic, sequence: 2, kind: 'root_turn_terminal',
+          appServerEventCategory: 'turn/completed', errorCategory: null, errorSubtype: null,
+          errorClass: null, errorCode: null, errorWillRetry: null, errorAssociatedWithRootTurn: null,
+          rootTurnTerminalStatus: 'completed' })
+        throw failure
+      }
+    }
+  }
+  try {
+    assert.equal((await createHost(harness, null, undefined, undefined, observer).run()).status, 'stopped_semantically')
+    assert.deepEqual(harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason), ['boundary_failure'])
+    const rows = stderr.join('').trim().split('\n').map((line) => JSON.parse(line))
+      .filter((row) => row.event === 'rh_mission.epoch_failure_diagnostic')
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0]!.condition, 'epoch_monitor_error')
+    assert.equal(rows[0]!.phase, 'goal_state_read')
+    assert.equal(rows[0]!.goal_status, null)
+    assert.equal(rows[0]!.error_class, 'GoalEpochMissionConsistencyError')
+    assert.equal(rows[0]!.active_turn_id, null)
+    assert.equal(rows[0]!.last_root_turn_id, 'turn.previous')
+    assert.equal(rows[0]!.last_root_turn_status, 'completed')
+    assert.equal(rows[0]!.native_error_subtype, null)
+    assert.equal(rows[0]!.native_error_code, null)
+    assert.equal(rows[0]!.native_error_will_retry, null)
+    assert.equal(rows[0]!.native_error_turn_id, null)
+    const retained = observations.filter((event) => event.source_method === 'host/epoch-monitor')
+    assert.equal(retained.length, 1)
+    assert.equal(retained[0]!.identity.turn_id, null)
+    assert.doesNotMatch(stderr.join('') + JSON.stringify(observations), /sensitive-secret|provider data|diagnostics must not read message/)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('Epoch monitor diagnostic sink failures cannot change containment or successor behavior', async () => {
+  const harness = await createHarness([
+    { kind: 'blocked_without_checkpoint' }, { kind: 'semantic_stop' },
+  ])
+  let observationAttempts = 0
+  const observer = { observe: () => {
+    observationAttempts += 1
+    throw new Error('unavailable observation sink')
+  } } as unknown as MissionExecutionObserver
+  mock.method(process.stderr, 'write', (() => { throw new Error('unavailable journal sink') }) as typeof process.stderr.write)
+  try {
+    assert.equal((await createHost(harness, null, undefined, undefined, observer).run()).status, 'stopped_semantically')
+    assert.equal(observationAttempts, 1)
+    assert.deepEqual(harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason), ['boundary_failure'])
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]!.stopCalls, [{ threadId: 'thread.0', reason: 'boundary_failure' }])
   } finally {
     await cleanup(harness)
   }
@@ -11954,24 +11781,16 @@ test('real Python owner and Host preserve fatal history through explicit reautho
     }), binding)
     assert.equal(recordedContext.status, 'completed')
     const childThreadId = `${rootThreadId}.history`
-    const oldGrant = await bridge.issueHistoricalReadGrant({
-      child_thread_id: childThreadId, assignment_mode: 'historical_opportunity_scout',
-      assignment: 'Review retained branches.',
-      context: { id: 'context:context.reauthorization-history', revision: 1 },
-      source_families: ['branches'], raw_body_policy: 'metadata_only',
-    }, { ...binding, childThreadId, parentThreadId: rootThreadId, depth: 1 })
     const childBinding = {
-      ...binding, callerThreadId: childThreadId, parentThreadId: rootThreadId,
-      depth: 1 as const, turnId: 'turn.real-incident-history', grantId: String(oldGrant.grant_id),
+      ...binding, callerThreadId: childThreadId, parentThreadId: rootThreadId, depth: 1,
     }
-    const historicalInventory = await bridge.executeDelegatedRead(
-      semanticRequest('retrieve', {
-        mode: 'history_inventory',
-        purpose: 'Review retained branches.',
-        page_size: 25,
-      }), oldGrant, childBinding,
-    )
-    assert.equal(historicalInventory.status, 'completed')
+    const readRequest = {
+      mode: 'retrieve',
+      selection: { mode: 'history_inventory', purpose: 'Review retained branches.', page_size: 25 },
+    }
+    const historicalInventory = await bridge.executeResearchRead(readRequest, childBinding,
+      undefined, { cursor_mac_key: 'a'.repeat(64) })
+    assert.equal(historicalInventory.schema_version, 'mathematical_research.research_read_result.v2')
     assert.equal((historicalInventory.result as JsonObject).mode, 'history_inventory')
     harness.store.state = {
       ...freshState(config),
@@ -12101,17 +11920,10 @@ test('real Python owner and Host preserve fatal history through explicit reautho
     })
     const freshChild = `${active.threadId}.history`
     const freshBinding = { rootThreadId: active.threadId, executiveEpochId: active.executiveEpochId }
-    const freshGrant = await bridge.issueHistoricalReadGrant({
-      child_thread_id: freshChild, assignment_mode: 'historical_opportunity_scout',
-      assignment: 'Review retained branches.',
-      context: { id: 'context:context.reauthorization-history', revision: 1 },
-      source_families: ['branches'], raw_body_policy: 'metadata_only',
-    }, { ...freshBinding, childThreadId: freshChild, parentThreadId: active.threadId, depth: 1 })
-    assert.notEqual(freshGrant.grant_id, oldGrant.grant_id)
-    assert.equal((await bridge.executeDelegatedRead(semanticRequest('orient'), freshGrant, {
-      ...freshBinding, callerThreadId: freshChild, parentThreadId: active.threadId,
-      depth: 1, turnId: 'turn.real-successor-history', grantId: String(freshGrant.grant_id),
-    })).status, 'completed')
+    assert.equal((await bridge.executeResearchRead(readRequest, {
+      ...freshBinding, callerThreadId: freshChild, parentThreadId: active.threadId, depth: 1,
+    }, undefined, { cursor_mac_key: 'b'.repeat(64) })).schema_version,
+    'mathematical_research.research_read_result.v2')
     const historical = snapshot()
     assert.deepEqual(historical.incident, beforeGrant.incident)
     assert.deepEqual(historical.checkpoint, predecessor)
@@ -12133,8 +11945,8 @@ test('real Python owner and Host preserve fatal history through explicit reautho
     await assert.rejects(bridge.executeSemanticOperation(semanticRequest('orient'), {
       rootThreadId, executiveEpochId: active.executiveEpochId,
     }), MissionBridgeError)
-    await assert.rejects(bridge.executeDelegatedRead(
-      semanticRequest('orient'), oldGrant, childBinding,
+    await assert.rejects(bridge.executeResearchRead(
+      readRequest, childBinding, undefined, { cursor_mac_key: 'a'.repeat(64) },
     ), MissionBridgeError)
     await assert.rejects(bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId, workspaceRoot }), MissionBridgeError)
     assert.deepEqual(snapshot(), beforeReplay)
@@ -12226,6 +12038,51 @@ for (const priorFailure of ['mission_consistency_failure', 'usageLimited', 'oper
     }
   })
 }
+
+test('stopped reconciliation preserves checkpointed scientific authored whitespace without launching a successor', async () => {
+  const harness = await createHarness([{ kind: 'recovery', stoppedStatus: 'paused', goalAbsent: true }])
+  try {
+    const expected = await seedStoppedBoundEpoch(harness)
+    const checkpoint = harness.bridge.seedCheckpoint(expected.rootThreadId, 'continue', expected.executiveEpochId)
+    harness.store.state.activeGoal!.phase = 'checkpointed'
+    harness.store.state.activeGoal!.failureReason = null
+    const observationId = 'retained.checkpointed-capture'
+    const childThreadId = `${expected.rootThreadId}.child.retained`
+    harness.store.state.captureRecoveryRequired = [{
+      status: 'capture_recovery_required', observationId, ownerCode: 'invalid_invocation',
+      executiveEpochId: expected.executiveEpochId,
+      nativeLineage: { materialKind: 'output', rootThreadId: expected.rootThreadId,
+        parentThreadId: expected.rootThreadId, childThreadId },
+      plaintextReference: { kind: 'codex_native_material', observationId, rootThreadId: expected.rootThreadId,
+        parentThreadId: expected.rootThreadId, childThreadId },
+      recovery: { operation: 'interpret_material', inputRoute: 'capture_scopes[].adopted_root_material', channel: 'native_output' },
+    }]
+    const retainedNotices = structuredClone(harness.store.state.captureRecoveryRequired)
+    harness.bridge.snapshotTransform = (snapshot) => {
+      const raw = scientificSnapshotForTest(snapshot)
+      const science = (raw.executive_orientation as JsonObject).scientific_context as JsonObject
+      ;((science.treatments as JsonObject[])[0]!.content as JsonObject).account = '\n Retained scientific account.\r\n'
+      return raw
+    }
+    const before = await harness.bridge.hostSnapshot()
+    const ownerBefore = await harness.bridge.reconstruct()
+    const result = await createHost(harness).reconcileStoppedEpoch(expected)
+    assert.deepEqual(result, { ...expected, state: 'checkpointed', checkpointId: checkpoint.ownerId, failureReason: null })
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.store.state.captureRecoveryRequired, retainedNotices)
+    assert.deepEqual(await harness.bridge.reconstruct(), ownerBefore)
+    assert.deepEqual(await harness.bridge.hostSnapshot(), before)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.deepEqual(harness.bridge.semantics, [])
+    assert.equal(harness.bridge.authorizations.length, 1)
+    assert.deepEqual(harness.boundaryFactory.requests, [])
+    assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [{
+      threadId: expected.rootThreadId, reason: 'owner_checkpoint',
+    }])
+  } finally { await cleanup(harness) }
+})
 
 for (const wrongIdentity of ['executiveEpochId', 'rootThreadId', 'persistedRoot'] as const) {
   test(`stopped reconciliation rejects mismatched ${wrongIdentity} before effects`, async () => {
@@ -12843,8 +12700,6 @@ test('distributed synthetic Recognition composes A plus B plus existing C into o
     const candidateRecordIndex = semanticRequests.findIndex(({ operation }) =>
       operation === 'record_candidate')
     assert.ok(knownExactReadIndex >= 0 && knownExactReadIndex < candidateRecordIndex)
-    assert.equal(harness.bridge.historicalGrantRequests.length, 0)
-    assert.equal(harness.bridge.delegatedReads.length, 0)
     const candidateNotifications = notifications.notifications.filter(
       ({ title }) => title === 'RH Candidate A1 requires review',
     )

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import childProcess from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -9,6 +10,8 @@ import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist
 import {
   acquireRuntimeLock,
   readMissionHostConfigFromEnvironment,
+  type MissionHostConfig,
+  type RuntimeLock,
 } from './config.js'
 import {
   CheckpointCommittedSourceHandoffBridgeError,
@@ -19,6 +22,7 @@ import { MissionExecutionObserver, observeMissionProcessSource } from './executi
 import { createLogger } from '../../../packages/codex-thread-core/dist/logger.js'
 import {
   MissionHost,
+  ScientificContentValidationError,
   type CodexEpochBoundaryFactory,
   type MissionOwnerBridgeFactory,
 } from './mission-host.js'
@@ -36,6 +40,8 @@ const SAFE_ERROR_CLASSES = new Set([
   'GoalDelegationParentError',
   'GoalEpochCancelledError',
   'GoalEpochStartEffectUnknownError',
+  'MissionSandboxProbeError',
+  'ScientificContentValidationError',
   'GoalEpochMissionConsistencyError',
   'GoalEpochSharedAuthorityLossError',
   'JsonRpcResponseError',
@@ -58,6 +64,21 @@ const SAFE_JSON_RPC_METHODS = new Set([
 const FORCE_STOP_PENDING_FILE = 'force-stop.pending'
 const CHECKPOINT_STOP_PENDING_FILE = 'checkpoint-stop.pending'
 const SINGLE_EPOCH_CANARY_PENDING_FILE = 'single-epoch-canary.pending'
+const MAX_LOGGED_ERROR_NODES = 32
+const MAX_LOGGED_ERROR_DEPTH = 8
+const SAFE_SCIENTIFIC_CONTENT_FIELDS = new Set([
+  'treatment.question',
+  'treatment.account',
+  'treatment.qualifications',
+  'source.why',
+  'dependency.change_that_matters',
+  'dependency.dependent_judgment',
+  'context.purpose',
+  'context.question',
+  'context.known_omissions',
+  'context.restricted_uses',
+  'context.restrictions',
+])
 
 type PendingForceStopReconciler = Pick<MissionHost, 'reconcilePendingExplicitForceStop'>
 
@@ -150,10 +171,11 @@ function stderrTailLogFields(value: string): Record<string, unknown> {
 }
 
 function checkpointSourceHandoffLogFields(error: unknown): Record<string, unknown> {
+  const cause = error instanceof Error ? Object.getOwnPropertyDescriptor(error, 'cause')?.value : undefined
   const failure = error instanceof CheckpointCommittedSourceHandoffBridgeError
     ? error
-    : error instanceof Error && error.cause instanceof CheckpointCommittedSourceHandoffBridgeError
-      ? error.cause
+    : cause instanceof CheckpointCommittedSourceHandoffBridgeError
+      ? cause
       : null
   if (failure === null) return {}
   const checkpointId = failure.checkpoint.checkpoint_id
@@ -185,11 +207,63 @@ function checkpointSourceHandoffLogFields(error: unknown): Record<string, unknow
 }
 
 export function serializeErrorForLog(error: unknown): Record<string, unknown> {
+  return serializeErrorNodeForLog(error, { ancestors: new Set<Error>(), remaining: MAX_LOGGED_ERROR_NODES }, 0)
+}
+
+type ErrorLogTraversal = { ancestors: Set<Error>; remaining: number }
+
+function serializeErrorNodeForLog(
+  error: unknown,
+  traversal: ErrorLogTraversal,
+  depth: number,
+): Record<string, unknown> {
+  const type = error instanceof Error ? 'Error' : 'UnknownError'
+  if (traversal.remaining === 0) return { type, truncated: 'node_limit' }
+  traversal.remaining -= 1
+  if (depth >= MAX_LOGGED_ERROR_DEPTH) return { type, truncated: 'depth_limit' }
+  if (error instanceof Error && traversal.ancestors.has(error)) return { type, truncated: 'cycle' }
+  if (error instanceof Error) traversal.ancestors.add(error)
+  try {
+    const fields = serializeErrorFieldsForLog(error, traversal, depth)
+    // Error causes may carry owner/protocol bodies. Apply the same closed
+    // projection at every level; never include messages, stacks or raw values.
+    const cause = error instanceof Error ? Object.getOwnPropertyDescriptor(error, 'cause') : undefined
+    if (cause !== undefined) {
+      if (!('value' in cause)) fields.cause_unavailable = 'accessor'
+      else if (traversal.remaining === 0) fields.cause_omitted = true
+      else fields.cause = serializeErrorNodeForLog(cause.value, traversal, depth + 1)
+    }
+    return fields
+  } finally {
+    if (error instanceof Error) traversal.ancestors.delete(error)
+  }
+}
+
+function serializeErrorFieldsForLog(
+  error: unknown,
+  traversal: ErrorLogTraversal,
+  depth: number,
+): Record<string, unknown> {
+  if (error instanceof ScientificContentValidationError) {
+    return {
+      type: 'ScientificContentValidationError',
+      validation_field: SAFE_SCIENTIFIC_CONTENT_FIELDS.has(error.field) ? error.field : null,
+    }
+  }
+  if (error instanceof MissionSandboxProbeError) {
+    return { type: 'MissionSandboxProbeError', exit_code: error.exitCode, termination_signal: error.terminationSignal }
+  }
   if (error instanceof AggregateError) {
+    const causes: Record<string, unknown>[] = []
+    for (const item of error.errors) {
+      if (traversal.remaining === 0) break
+      causes.push(serializeErrorNodeForLog(item, traversal, depth + 1))
+    }
     return {
       type: 'AggregateError',
       cause_count: error.errors.length,
-      causes: error.errors.map((item) => serializeErrorForLog(item)),
+      causes,
+      ...(causes.length < error.errors.length ? { causes_omitted: error.errors.length - causes.length } : {}),
     }
   }
   if (error instanceof MissionBridgeError) {
@@ -301,6 +375,72 @@ export async function reconcileStoppedEpochAndReleaseLock(
   return result
 }
 
+type StartupConfig = Pick<MissionHostConfig, 'lockPath' | 'releaseSha' | 'codexHome' | 'codexCliPath' | 'repoRoot'>
+
+export class MissionSandboxProbeError extends Error {
+  constructor(readonly exitCode: number | null, readonly terminationSignal: NodeJS.Signals | null) {
+    super('RH Mission sandbox startup probe did not complete successfully')
+  }
+}
+
+export async function probeMissionSandbox(config: StartupConfig): Promise<void> {
+  // Verify the actual installed sandbox while holding the Host's runtime lease.
+  const child = childProcess.spawn(config.codexCliPath, [
+    '-c', 'sandbox_mode="read-only"',
+    '-c', 'shell_environment_policy.inherit="none"',
+    '-c', 'shell_environment_policy.set.PATH="/usr/bin:/bin"',
+    'sandbox', '--', '/usr/bin/true',
+  ], {
+    cwd: config.repoRoot,
+    env: { PATH: '/usr/bin:/bin', CODEX_HOME: config.codexHome, HOME: config.codexHome },
+    stdio: 'inherit',
+  })
+  let interrupted: NodeJS.Signals | null = null
+  const interrupt = (signal: NodeJS.Signals) => {
+    interrupted = signal
+    child.kill(signal)
+  }
+  const onInterrupt = () => interrupt('SIGINT')
+  const onTerminate = () => interrupt('SIGTERM')
+  process.on('SIGINT', onInterrupt)
+  process.on('SIGTERM', onTerminate)
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let failure: Error | undefined
+      child.once('error', (error) => { failure = error })
+      child.once('close', (code, signal) => {
+        if (failure) reject(failure)
+        else if (interrupted !== null || code !== 0 || signal !== null) reject(new MissionSandboxProbeError(code, signal ?? interrupted))
+        else resolve()
+      })
+    })
+  } finally {
+    process.off('SIGINT', onInterrupt)
+    process.off('SIGTERM', onTerminate)
+  }
+}
+
+export async function acquireMissionStartupLock(
+  config: StartupConfig,
+  runSandboxProbe: boolean,
+  checks: {
+    sandbox?: typeof probeMissionSandbox
+  } = {},
+): Promise<RuntimeLock> {
+  const lock = await acquireRuntimeLock(config.lockPath, config.releaseSha)
+  try {
+    if (runSandboxProbe) await (checks.sandbox ?? probeMissionSandbox)(config)
+  } catch (error) {
+    try {
+      await lock.release()
+    } catch (releaseError) {
+      throw new AggregateError([error, releaseError], 'RH Mission startup failed and its runtime lock did not release')
+    }
+    throw error
+  }
+  return lock
+}
+
 export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   if (process.platform !== 'linux' || process.getuid?.() === 0) {
     throw new Error('RH Mission Host must run on Linux as a dedicated unprivileged account')
@@ -317,7 +457,7 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
       reason: notificationConfiguration.warning,
     })}\n`)
   }
-  const lock = await acquireRuntimeLock(config.lockPath, config.releaseSha)
+  const lock = await acquireMissionStartupLock(config, recovery === null)
   const bridgeFactory: MissionOwnerBridgeFactory = () => new PythonMissionBridge(config)
   const boundaryFactory: CodexEpochBoundaryFactory = {
     create(goalWorkspaceRoot, callbacks) {
@@ -340,6 +480,8 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
         trustedMcpServerIds: config.trustedMcpServerIds,
         trustedAppIds: config.trustedAppIds,
         dynamicToolHandler: callbacks.onDynamicToolCall,
+        isIndependentDynamicToolRead: callbacks.isIndependentDynamicToolRead,
+        preflightDynamicToolCall: callbacks.preflightDynamicToolCall,
         onGoalEpochDiagnostic: callbacks.onGoalEpochDiagnostic,
         onExecutionObservation: callbacks.onExecutionObservation,
         onNativeMaterialObserved: callbacks.onNativeMaterialObserved,
@@ -449,6 +591,7 @@ if (isDirectEntryPoint()) {
       ...jsonRpcErrorFieldsForLog(error),
       error: serializeErrorForLog(error),
     })}\n`)
-    process.exitCode = 1
+    process.exitCode = error instanceof MissionSandboxProbeError && error.exitCode !== null && error.exitCode > 0
+      ? error.exitCode : 1
   })
 }

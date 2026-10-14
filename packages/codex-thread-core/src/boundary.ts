@@ -513,6 +513,13 @@ export type CodexAppServerBoundaryOptions = {
     call: DynamicToolCall,
     context: GoalEpochOperationContext,
   ) => Promise<DynamicToolCallResult>
+  /** The semantic owner may identify reads independent of pending owner effects. */
+  isIndependentDynamicToolRead?: (call: DynamicToolCall, context: GoalEpochOperationContext) => boolean
+  /** Pure owner input validation only. A rejection has no effect; state checks still run at execution. */
+  preflightDynamicToolCall?: (
+    call: DynamicToolCall,
+    context: GoalEpochOperationContext,
+  ) => Promise<DynamicToolCallResult | null>
   onGoalTermination?: (context: GoalEpochStopContext) => Promise<void>
   onMissionFence?: (context: GoalEpochStopContext) => Promise<void>
   onNativeMaterialObserved?: (
@@ -561,6 +568,8 @@ type DescendantRuntime = {
   depth: number
   activeTurnId: string | null
   status: GoalEpochDescendantStatus
+  /** Cancels work when this caller's actual native turn ends; grants do not own reads. */
+  dynamicOperationController: AbortController
   toolGrant: DescendantToolGrantRuntime | null
   /** First granted family survives revocation for this registered child's lifetime. */
   toolGrantFamily: DescendantToolGrantFamily | null
@@ -581,6 +590,10 @@ type PendingNativeAgentMessage = Readonly<{
   receiverThreadId: string
   observation: RuntimeObservationContext | null
 }>
+
+// Admission/lifecycle stays ordered, while completion can await owner work.
+// Keeping the latter explicit also lets shutdown drain responses, not just RPCs.
+type RuntimeMessageWork = { completions: Promise<unknown>[] }
 
 type GoalRuntime = {
   threadId: string
@@ -628,6 +641,7 @@ type GoalEpochDiagnosticEventInput = Readonly<
 type CachedDynamicToolCall = {
   fingerprint: string
   result: Promise<DynamicToolCallResult>
+  timings: { owner_queue_wait_ms?: number; owner_execution_ms?: number }
 }
 
 type ThreadBinding = {
@@ -648,34 +662,23 @@ type CodexCliInvocation = {
 
 const REMOTE_CONTROL_DISABLED_ENV_VAR = 'CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED'
 const DYNAMIC_TOOL_NAME = /^[A-Za-z0-9_-]+$/
-const DESCENDANT_HISTORY_TOOL_NAMES = [
-  'rh_mission_history',
-  'rh_mission_history_page',
-] as const
 const DESCENDANT_CANDIDATE_A1_REVIEW_TOOL_NAMES = [
   'rh_mission_a1_review',
   'rh_mission_a1_review_page',
 ] as const
-const DESCENDANT_RESEARCH_READ_TOOL_NAMES = [
+const SHARED_RESEARCH_READ_TOOL_NAMES = [
   'rh_mission_research_read',
   'rh_mission_research_read_page',
 ] as const
+const SHARED_RESEARCH_READ_TOOL_NAME_SET: ReadonlySet<string> = new Set(SHARED_RESEARCH_READ_TOOL_NAMES)
 const DESCENDANT_ADMISSION_TOOL_NAMES = [
   'rh_mission_admission',
   'rh_mission_admission_page',
 ] as const
 const DESCENDANT_TOOL_FAMILIES = [
   {
-    family: 'historical_read',
-    toolNames: DESCENDANT_HISTORY_TOOL_NAMES,
-  },
-  {
     family: 'candidate_a1_review',
     toolNames: DESCENDANT_CANDIDATE_A1_REVIEW_TOOL_NAMES,
-  },
-  {
-    family: 'research_read',
-    toolNames: DESCENDANT_RESEARCH_READ_TOOL_NAMES,
   },
   {
     family: 'admission',
@@ -684,9 +687,7 @@ const DESCENDANT_TOOL_FAMILIES = [
 ] as const
 type DescendantToolGrantFamily = (typeof DESCENDANT_TOOL_FAMILIES)[number]['family']
 const DESCENDANT_TOOL_FAMILY_ROLES: Record<DescendantToolGrantFamily, string> = {
-  historical_read: 'rh_historical',
   candidate_a1_review: 'rh_restricted_review',
-  research_read: 'rh_researcher',
   admission: 'rh_restricted_review',
 }
 const DESCENDANT_TOOL_FAMILY_BY_NAME = new Map<string, DescendantToolGrantFamily>(
@@ -694,14 +695,17 @@ const DESCENDANT_TOOL_FAMILY_BY_NAME = new Map<string, DescendantToolGrantFamily
     toolNames.map((name) => [name, family] as const),
   ),
 )
-const DESCENDANT_TOOL_NAME_SET = new Set<string>(DESCENDANT_TOOL_FAMILY_BY_NAME.keys())
+const DESCENDANT_TOOL_NAME_SET = new Set<string>([
+  ...SHARED_RESEARCH_READ_TOOL_NAMES,
+  ...DESCENDANT_TOOL_FAMILY_BY_NAME.keys(),
+])
 
 function normalizeDescendantToolGrantSelection(
   input: readonly string[],
 ): Readonly<{ family: DescendantToolGrantFamily; allowedToolNames: readonly string[] }> {
   const invalidSelection = (): never => {
     throw new Error(
-      'descendant tool grant must select a duplicate-free historical read-tool subset or Candidate A1 review-tool subset or research read-tool subset or Admission tool subset',
+      'descendant tool grant must select a duplicate-free Candidate A1 review-tool subset or Admission tool subset',
     )
   }
   if (input.length === 0 || new Set(input).size !== input.length) {
@@ -724,9 +728,7 @@ function normalizeDescendantToolGrantSelection(
 
 function descendantToolGrantLabel(family: DescendantToolGrantFamily): string {
   const labels: Record<DescendantToolGrantFamily, string> = {
-    historical_read: 'historical read',
     candidate_a1_review: 'Candidate A1 review',
-    research_read: 'research read',
     admission: 'Admission',
   }
   return labels[family]
@@ -1397,7 +1399,9 @@ function nativeAgentRoleThreadConfig(
   roles: readonly GoalEpochNativeAgentRole[],
 ): Record<string, string> {
   return Object.fromEntries(roles.flatMap(({ name, description, configFile }) => {
-    const key = 'agents.' + quotedTomlKeySegment(name)
+    // App Server overrides are literal dotted paths, not TOML source keys.
+    // Normalization already restricts role names to one unquoted segment.
+    const key = 'agents.' + name
     return [[key + '.description', description], [key + '.config_file', configFile]]
   }))
 }
@@ -1870,7 +1874,7 @@ function stderrLogFields(value: unknown): Record<string, unknown> {
   }
 }
 
-function boundaryErrorLogFields(error: unknown): Record<string, unknown> {
+export function boundaryErrorLogFields(error: unknown): Record<string, unknown> {
   if (error instanceof GoalDelegationDepthError) {
     return { error_class: 'GoalDelegationDepthError' }
   }
@@ -2026,12 +2030,15 @@ export class CodexAppServerBoundary
   private stopped = false
   private intentionalTerminationReason: string | null = null
   private fatalBoundaryError: string | null = null
+  private fatalContainmentStarted = false
   // Background containment can settle before its owner starts waiting. Keep the
   // completion barrier fulfilled and deliver retained failures through the API.
   private fatalFencePromise: Promise<void> = Promise.resolve()
   private fatalFenceError: Error | null = null
   private restartTimer: NodeJS.Timeout | null = null
   private messageQueue: Promise<void> = Promise.resolve()
+  private ownerEffectQueue: Promise<void> = Promise.resolve()
+  private readonly pendingRuntimeMessages = new Set<Promise<void>>()
   private readonly observationSourceId = randomUUID()
   private observationReceiptSequence = 0
   private observationNativeProcessSequence = 0
@@ -2221,9 +2228,10 @@ export class CodexAppServerBoundary
     for (const runtime of [...this.activeGoals.values()]) {
       await this.closeAdmission(runtime, 'boundary_process_exit')
       this.cancelRuntimeOperations(runtime, 'Codex App Server process closed')
-      await this.messageQueue
+      const materials = [...runtime.pendingMaterials.values()]
+      await this.drainRuntimeMessages()
       try {
-        await Promise.all([...runtime.pendingMaterials.values()])
+        await Promise.all(materials)
       } catch (error) {
         errors.push(error)
       }
@@ -2265,25 +2273,51 @@ export class CodexAppServerBoundary
   }
 
   protected enqueueRuntimeMessage(message: any): Promise<void> {
+    // A cancelled child cannot wait behind its own pending read for the normal
+    // serialized lifecycle handler. Only native terminal identity ends this
+    // operation lifetime here; state/custody handling stays in the queue.
+    const terminalThreadId = message?.params?.threadId
+    const terminalChild = typeof terminalThreadId === 'string'
+      ? this.findBinding(terminalThreadId)?.descendant : null
+    if (terminalChild) {
+      const status = typeof message?.params?.status === 'string'
+        ? message.params.status : message?.params?.status?.type
+      const endedTurn = message?.method === 'turn/completed' &&
+        extractTurnId(message.params) === terminalChild.activeTurnId
+      const endedThread = message?.method === 'thread/archived' ||
+        (message?.method === 'thread/status/changed' && ['archived', 'failed', 'interrupted'].includes(status))
+      if (endedTurn || endedThread) {
+        terminalChild.dynamicOperationController.abort(new Error('native descendant terminated'))
+      }
+    }
     const observation = this.receiveRuntimeObservation(message)
-    const next = this.messageQueue.then(async () => {
+    const work: RuntimeMessageWork = { completions: [] }
+    const admitted = this.messageQueue.then(async () => {
       this.projectRuntimeObservation(observation)
-      try {
-        if (message?.id !== undefined && typeof message?.method === 'string') {
-          await this.handleServerRequest(message, observation)
-        } else {
-          await this.handleNotification(message, observation)
-          this.emit('notification', message)
-        }
-        if (observation && !observation.rejected) {
-          this.emitRuntimeObservationOutcome(observation, 'processed')
-        }
-      } catch (error) {
-        this.rejectRuntimeObservation(observation, error)
-        throw error
+      if (message?.id !== undefined && typeof message?.method === 'string') {
+        await this.handleServerRequest(message, observation, work)
+      } else {
+        await this.handleNotification(message, observation, work)
       }
     })
-    this.messageQueue = next.catch((error) => {
+    // A failed admission must not strand later lifecycle messages. The full
+    // completion below remains the single error/containment reporting owner.
+    this.messageQueue = admitted.catch(() => undefined)
+    const next = admitted.then(async () => {
+      const completed = await Promise.allSettled(work.completions)
+      const failed = completed.find((result) => result.status === 'rejected')
+      if (failed?.status === 'rejected') throw failed.reason
+      if (message?.id === undefined) this.emit('notification', message)
+      if (observation && !observation.rejected) {
+        this.emitRuntimeObservationOutcome(observation, 'processed')
+      }
+    }).catch((error) => {
+      this.rejectRuntimeObservation(observation, error)
+      throw error
+    })
+    this.pendingRuntimeMessages.add(next)
+    void next.then(() => this.pendingRuntimeMessages.delete(next), (error) => {
+      this.pendingRuntimeMessages.delete(next)
       this.logger.error('bridge.boundary.message_failed', boundaryErrorLogFields(error))
       if (error instanceof GoalEpochSharedAuthorityLossError) {
         this.triggerFatalContainment('shared_authority_loss', error, observation)
@@ -2296,6 +2330,23 @@ export class CodexAppServerBoundary
       }
     })
     return next
+  }
+
+  private enqueueOwnerEffect<T>(operation: () => Promise<T>): Promise<T> {
+    const pending = this.ownerEffectQueue.then(operation)
+    this.ownerEffectQueue = pending.then(() => undefined, () => undefined)
+    return pending
+  }
+
+  private async drainRuntimeMessages(): Promise<void> {
+    for (;;) {
+      const admitted = this.messageQueue
+      await admitted
+      // Each completion already reports its failure through the queue's normal
+      // error owner. Containment must still settle every response and clean up.
+      await Promise.allSettled([...this.pendingRuntimeMessages])
+      if (admitted === this.messageQueue && this.pendingRuntimeMessages.size === 0) return
+    }
   }
 
   private emitExecutionObservation(event: CodexExecutionObservation): RhObservationPosition | null {
@@ -2670,6 +2721,7 @@ export class CodexAppServerBoundary
       depth,
       activeTurnId: null,
       status: 'pending',
+      dynamicOperationController: new AbortController(),
       toolGrant: null,
       toolGrantFamily: null,
       nativeAgentRole: undefined,
@@ -2677,6 +2729,86 @@ export class CodexAppServerBoundary
     parent.runtime.descendants.set(threadId, descendant)
     this.observeWorkerState({ rootThreadId: parent.rootThreadId, runtime: parent.runtime, descendant }, 'registered')
     return { rootThreadId: parent.rootThreadId, runtime: parent.runtime, descendant }
+  }
+
+  private registerNativeDescendant(thread: any): ThreadBinding | null {
+    const spawnSource = thread?.source?.subAgent?.thread_spawn
+    const sourceParent = spawnSource?.parent_thread_id
+    const parentThreadId = thread?.parentThreadId ?? sourceParent
+    if (typeof thread?.id !== 'string' || typeof parentThreadId !== 'string') return null
+    if (typeof sourceParent === 'string' && sourceParent !== parentThreadId) {
+      if (this.findBinding(thread.id) || this.findBinding(parentThreadId) || this.findBinding(sourceParent)) {
+        throw new GoalEpochMissionConsistencyError('native child source disagrees with its Goal parent')
+      }
+      return null
+    }
+    const binding = this.registerDescendant(thread.id, parentThreadId)
+    if (binding?.descendant && typeof sourceParent === 'string') {
+      const sourceRole = spawnSource.agent_role ?? null
+      const projectedRole = thread.agentRole === undefined ? sourceRole : thread.agentRole
+      if (
+        (sourceRole !== null && (typeof sourceRole !== 'string' || !sourceRole || sourceRole.trim() !== sourceRole)) ||
+        projectedRole !== sourceRole
+      ) {
+        throw new GoalEpochMissionConsistencyError('native child source disagrees with its agent role')
+      }
+      const priorRole = binding.descendant.nativeAgentRole
+      if (priorRole !== undefined && priorRole !== sourceRole) {
+        throw new GoalEpochMissionConsistencyError('native child identity changed its agent role')
+      }
+      binding.descendant.nativeAgentRole = sourceRole
+    }
+    return binding
+  }
+
+  private async reconcileNativeDescendant(
+    threadId: string,
+    includeActiveTurn = false,
+  ): Promise<ThreadBinding | null> {
+    // Native child attachment need not emit thread/started, and its first turn
+    // can precede the parent's completed-spawn item. Recover lineage from the
+    // same App Server, never from the model's tool arguments or role label.
+    const threads: any[] = []
+    const seen = new Set<string>()
+    let cursor = threadId
+    let anchor: ThreadBinding | null = null
+    for (let depth = 0; depth < GOAL_DELEGATION_MAX_DEPTH; depth += 1) {
+      if (seen.has(cursor)) return null
+      seen.add(cursor)
+      let response: any
+      try {
+        response = await this.request('thread/read', {
+          threadId: cursor,
+          includeTurns: includeActiveTurn && cursor === threadId,
+        })
+      } catch {
+        return null
+      }
+      const thread = extractThreadResult(response)?.thread
+      if (thread?.id !== cursor) return null
+      const sourceParent = thread?.source?.subAgent?.thread_spawn?.parent_thread_id
+      const parentThreadId = thread?.parentThreadId ?? sourceParent
+      if (typeof parentThreadId !== 'string' || !parentThreadId || parentThreadId === cursor) return null
+      threads.push(thread)
+      anchor = this.findBinding(parentThreadId)
+      if (anchor) break
+      cursor = parentThreadId
+    }
+    if (!anchor || anchor.runtime.stopping) return null
+    for (const thread of [...threads].reverse()) {
+      const registered = this.registerNativeDescendant(thread)
+      if (!registered || registered.rootThreadId !== anchor.rootThreadId) return null
+    }
+    const binding = this.findBinding(threadId)
+    if (includeActiveTurn && binding?.descendant) {
+      const activeTurnId = latestActiveTurnId(threads[0])
+      if (activeTurnId && binding.descendant.status === 'pending') {
+        binding.descendant.activeTurnId = activeTurnId
+        binding.descendant.status = 'active'
+        this.observeWorkerState(binding, 'status', 'active')
+      }
+    }
+    return binding
   }
 
   installDescendantToolGrant(
@@ -2696,7 +2828,7 @@ export class CodexAppServerBoundary
       input.allowedToolNames.some((name) => typeof name !== 'string')
     ) {
       throw new Error(
-        'descendant tool grant must select a duplicate-free historical read-tool subset or Candidate A1 review-tool subset or research read-tool subset or Admission tool subset',
+        'descendant tool grant must select a duplicate-free Candidate A1 review-tool subset or Admission tool subset',
       )
     }
     const { family, allowedToolNames } = normalizeDescendantToolGrantSelection(
@@ -2793,9 +2925,10 @@ export class CodexAppServerBoundary
     binding: ThreadBinding,
     turnId: string | null,
     signal: AbortSignal,
+    includeToolGrant = true,
   ): GoalEpochOperationContext {
     const descendant = binding.descendant
-    const grant = descendant?.toolGrant ?? null
+    const grant = includeToolGrant ? descendant?.toolGrant ?? null : null
     return {
       signal,
       rootThreadId: binding.rootThreadId,
@@ -2809,12 +2942,15 @@ export class CodexAppServerBoundary
     }
   }
 
-  private async revokeDescendantToolGrant(
+  private async retireDescendantOperations(
     binding: ThreadBinding,
     reason: GoalEpochDescendantToolGrantRevocationReason,
   ): Promise<void> {
     const descendant = binding.descendant
     const grant = descendant?.toolGrant
+    if (descendant && !descendant.dynamicOperationController.signal.aborted) {
+      descendant.dynamicOperationController.abort(new Error(`descendant turn ended: ${reason}`))
+    }
     if (!descendant || !grant) {
       return
     }
@@ -2843,13 +2979,13 @@ export class CodexAppServerBoundary
     }
   }
 
-  private async revokeAllDescendantToolGrants(
+  private async retireAllDescendantOperations(
     runtime: GoalRuntime,
     reason: GoalEpochDescendantToolGrantRevocationReason,
   ): Promise<void> {
     await Promise.all(
       [...runtime.descendants.values()].map((descendant) =>
-        this.revokeDescendantToolGrant(
+        this.retireDescendantOperations(
           { rootThreadId: runtime.threadId, runtime, descendant },
           reason,
         ),
@@ -2880,6 +3016,7 @@ export class CodexAppServerBoundary
     }
     const observation = { observationId, ...input }
     runtime.materials.set(observationId, observation)
+    const queuedAt = performance.now()
     const custodyIdentity = { root_thread_id: input.rootThreadId, thread_id: input.childThreadId,
       parent_thread_id: input.parentThreadId, turn_id: null, item_id: null, operation_id: observationId }
     const custodyReceipt = this.options.onExecutionObservation ? this.emitExecutionObservation({
@@ -2890,27 +3027,32 @@ export class CodexAppServerBoundary
     }) : null
     const operationSignal = runtime.materialOperationController.signal
     const materialBinding = this.findBinding(input.childThreadId) ?? this.findBinding(runtime.threadId)
+    const context: GoalEpochOperationContext = materialBinding
+      ? this.operationContext(materialBinding,
+          materialBinding.descendant?.activeTurnId ?? runtime.activeTurnId, operationSignal)
+      : { signal: operationSignal, rootThreadId: runtime.threadId, callerThreadId: runtime.threadId,
+          parentThreadId: null, depth: 0, turnId: runtime.activeTurnId, status: 'root',
+          grantId: null, assignmentId: null }
     const delivery = this.options.onNativeMaterialObserved
-      ? this.options.onNativeMaterialObserved(
-          observation,
-          materialBinding
-            ? this.operationContext(
-                materialBinding,
-                materialBinding.descendant?.activeTurnId ?? runtime.activeTurnId,
-                operationSignal,
-              )
-            : {
-                signal: operationSignal,
-                rootThreadId: runtime.threadId,
-                callerThreadId: runtime.threadId,
-                parentThreadId: null,
-                depth: 0,
-                turnId: runtime.activeTurnId,
-                status: 'root',
-                grantId: null,
-                assignmentId: null,
-              },
-        ).then((outcome) => {
+      ? this.enqueueOwnerEffect(async () => {
+        const ownerTimings: { owner_queue_wait_ms: number; owner_execution_ms?: number } = {
+          owner_queue_wait_ms: Math.max(0, performance.now() - queuedAt),
+        }
+        const publishTimings = (): void => {
+          this.emitExecutionObservation({ identity: custodyIdentity, received_at: new Date().toISOString(),
+            source_time: null, source_method: 'core/owner_operation_timing', phase: 'processed', caused_by: custodyReceipt,
+            kind: 'lifecycle', summary: 'Native material owner timing snapshot',
+            details: { stage: 'native_material_custody' }, contents: [{
+              content_key: `${this.observationSourceId}:${observationId}:owner-timings`, field: 'result',
+              text: JSON.stringify(ownerTimings), update_mode: 'snapshot', complete: true,
+            }] })
+        }
+        let executionStarted: number | undefined
+        try {
+          if (operationSignal.aborted) throw cancellationError(operationSignal, 'native material custody')
+          executionStarted = performance.now()
+          const outcome = await this.options.onNativeMaterialObserved!(observation, context)
+          ownerTimings.owner_execution_ms = Math.max(0, performance.now() - executionStarted)
           if (outcome && outcome.observationId !== observationId) {
             throw new GoalEpochMissionConsistencyError(
               'native material custody outcome differs from its observation identity',
@@ -2920,6 +3062,7 @@ export class CodexAppServerBoundary
                 containment: true },
             )
           }
+          publishTimings()
           this.emitExecutionObservation({ identity: custodyIdentity, received_at: new Date().toISOString(),
             source_time: null, source_method: 'core/native_material/custody', phase: 'processed', caused_by: custodyReceipt,
             kind: 'lifecycle', summary: 'Native material custody returned',
@@ -2934,7 +3077,11 @@ export class CodexAppServerBoundary
               text: JSON.stringify(outcome.captureRef), update_mode: 'snapshot', complete: true }],
           })
           return outcome
-        }).catch((error) => {
+        } catch (error) {
+          if (executionStarted !== undefined) {
+            ownerTimings.owner_execution_ms = Math.max(0, performance.now() - executionStarted)
+          }
+          publishTimings()
           this.emitExecutionObservation({ identity: custodyIdentity, received_at: new Date().toISOString(),
             source_time: null, source_method: 'core/native_material/custody', phase: 'rejected', caused_by: custodyReceipt,
             kind: 'error', summary: 'Native material custody failed', details: { code: 'native_material_custody_failed' },
@@ -2945,9 +3092,18 @@ export class CodexAppServerBoundary
             runtime.materials.delete(observationId)
           }
           if (!operationSignal.aborted) {
+            // Proven loss must close admission before this effect releases the
+            // next queued owner operation. The outer message still reports the
+            // failure, but may not discover it only after another write starts.
+            if (error instanceof GoalEpochSharedAuthorityLossError) {
+              this.triggerFatalContainment('shared_authority_loss', error)
+            } else if (error instanceof GoalEpochMissionConsistencyError) {
+              this.triggerFatalContainment('mission_consistency_failure', error)
+            }
             throw error
           }
-        })
+        }
+      })
       : Promise.resolve(undefined)
     runtime.pendingMaterials.set(observationId, delivery)
     void delivery.then(
@@ -2981,6 +3137,7 @@ export class CodexAppServerBoundary
   private async preserveNativeAgentMessage(
     runtime: GoalRuntime,
     message: PendingNativeAgentMessage,
+    work: RuntimeMessageWork,
   ): Promise<boolean> {
     const authorThreadId = this.threadIdForAgentPath(runtime, message.decoded.author)
     const recipientThreadId = this.threadIdForAgentPath(runtime, message.decoded.recipient)
@@ -3003,13 +3160,13 @@ export class CodexAppServerBoundary
     if (message.decoded.kind !== 'FINAL_ANSWER' || !author?.admittedForMaterial) {
       return true
     }
-    await this.observeMaterial(runtime, {
+    work.completions.push(this.observeMaterial(runtime, {
       materialKind: 'output',
       content: message.decoded.content,
       rootThreadId: runtime.threadId,
       parentThreadId: author.parentThreadId,
       childThreadId: author.threadId,
-    })
+    }))
     return true
   }
 
@@ -3024,17 +3181,17 @@ export class CodexAppServerBoundary
     return { message, senderThreadId, receiverThreadId: recipientThreadId }
   }
 
-  private async drainPendingNativeAgentMessages(runtime: GoalRuntime): Promise<void> {
+  private async drainPendingNativeAgentMessages(runtime: GoalRuntime, work: RuntimeMessageWork): Promise<void> {
     while (runtime.pendingAgentMessages.length > 0) {
       const message = runtime.pendingAgentMessages[0]!
-      if (!(await this.preserveNativeAgentMessage(runtime, message))) {
+      if (!(await this.preserveNativeAgentMessage(runtime, message, work))) {
         return
       }
       runtime.pendingAgentMessages.shift()
     }
   }
 
-  private async handleSubAgentActivityItem(message: any, binding: ThreadBinding): Promise<boolean> {
+  private async handleSubAgentActivityItem(message: any, binding: ThreadBinding, work: RuntimeMessageWork): Promise<boolean> {
     const item = message?.params?.item
     const parentThreadId = message?.params?.threadId
     if (
@@ -3056,6 +3213,9 @@ export class CodexAppServerBoundary
     if (!child?.descendant || child.rootThreadId !== binding.rootThreadId) {
       return true
     }
+    if (item.kind === 'started' && child.descendant.nativeAgentRole === undefined) {
+      await this.reconcileNativeDescendant(child.descendant.threadId)
+    }
     const parent = this.findBinding(child.descendant.parentThreadId)
     const parentAgentPath = parent?.descendant === null
       ? '/root'
@@ -3073,13 +3233,13 @@ export class CodexAppServerBoundary
     if (item.kind === 'interrupted') {
       child.descendant.status = 'interrupted'
       child.descendant.activeTurnId = null
-      await this.revokeDescendantToolGrant(child, 'child_turn_interrupted')
+      await this.retireDescendantOperations(child, 'child_turn_interrupted')
     }
-    await this.drainPendingNativeAgentMessages(binding.runtime)
+    await this.drainPendingNativeAgentMessages(binding.runtime, work)
     return true
   }
 
-  private async handleRawAgentMessage(message: any, binding: ThreadBinding, observation: RuntimeObservationContext | null): Promise<void> {
+  private async handleRawAgentMessage(message: any, binding: ThreadBinding, observation: RuntimeObservationContext | null, work: RuntimeMessageWork): Promise<void> {
     const item = message?.params?.item
     if (
       binding.descendant &&
@@ -3095,13 +3255,13 @@ export class CodexAppServerBoundary
     ) {
       const content = item.content.map((part: { text: string }) => part.text).join('\n')
       if (content) {
-        await this.observeMaterial(binding.runtime, {
+        work.completions.push(this.observeMaterial(binding.runtime, {
           materialKind: 'output',
           content,
           rootThreadId: binding.rootThreadId,
           parentThreadId: binding.descendant.parentThreadId,
           childThreadId: binding.descendant.threadId,
-        })
+        }))
       }
       return
     }
@@ -3112,14 +3272,14 @@ export class CodexAppServerBoundary
       receiverThreadId: message.params.threadId,
       observation,
     }
-    if (!(await this.preserveNativeAgentMessage(binding.runtime, agentMessage)) && decoded.kind === 'FINAL_ANSWER') {
+    if (!(await this.preserveNativeAgentMessage(binding.runtime, agentMessage, work)) && decoded.kind === 'FINAL_ANSWER') {
       binding.runtime.pendingAgentMessages.push(agentMessage)
     }
   }
 
-  private async handleCollaborationItem(message: any, binding: ThreadBinding, observation: RuntimeObservationContext | null = null): Promise<void> {
+  private async handleCollaborationItem(message: any, binding: ThreadBinding, observation: RuntimeObservationContext | null, work: RuntimeMessageWork): Promise<void> {
     const item = message?.params?.item
-    if (await this.handleSubAgentActivityItem(message, binding)) {
+    if (await this.handleSubAgentActivityItem(message, binding, work)) {
       return
     }
     if (!item || item.type !== 'collabAgentToolCall') {
@@ -3174,13 +3334,16 @@ export class CodexAppServerBoundary
       if (!child?.descendant) {
         return
       }
-      await this.observeMaterial(binding.runtime, {
+      if (child.descendant.nativeAgentRole === undefined) {
+        await this.reconcileNativeDescendant(child.descendant.threadId)
+      }
+      work.completions.push(this.observeMaterial(binding.runtime, {
         materialKind: 'assignment',
         content: item.prompt,
         rootThreadId: binding.rootThreadId,
         parentThreadId: child.descendant.parentThreadId,
         childThreadId: receiverThreadIds[0],
-      })
+      }))
       return
     }
     if (item.tool === 'sendInput' && typeof item.prompt === 'string') {
@@ -3211,13 +3374,13 @@ export class CodexAppServerBoundary
           return
         }
         if (child.descendant.parentThreadId !== senderThreadId) continue
-        await this.observeMaterial(binding.runtime, {
+        work.completions.push(this.observeMaterial(binding.runtime, {
           materialKind: 'assignment',
           content: item.prompt,
           rootThreadId: binding.rootThreadId,
           parentThreadId: child.descendant.parentThreadId,
           childThreadId,
-        })
+        }))
       }
       return
     }
@@ -3252,13 +3415,13 @@ export class CodexAppServerBoundary
         if (state?.status !== 'completed' || typeof state.message !== 'string' || !state.message) {
           continue
         }
-        await this.observeMaterial(binding.runtime, {
+        work.completions.push(this.observeMaterial(binding.runtime, {
           materialKind: 'output',
           content: state.message,
           rootThreadId: binding.rootThreadId,
           parentThreadId: child.descendant.parentThreadId,
           childThreadId,
-        })
+        }))
       }
     }
   }
@@ -3455,7 +3618,7 @@ export class CodexAppServerBoundary
     })
   }
 
-  protected async handleNotification(message: any, observation: RuntimeObservationContext | null = null): Promise<void> {
+  protected async handleNotification(message: any, observation: RuntimeObservationContext | null, work: RuntimeMessageWork): Promise<void> {
     const method = typeof message?.method === 'string' ? message.method : null
     if (!method || this.activeGoals.size === 0) {
       return
@@ -3483,34 +3646,7 @@ export class CodexAppServerBoundary
       return
     }
     if (method === 'thread/started') {
-      const thread = message?.params?.thread
-      const spawnSource = thread?.source?.subAgent?.thread_spawn
-      const sourceParent = spawnSource?.parent_thread_id
-      const parentThreadId = thread?.parentThreadId ?? sourceParent
-      if (typeof thread?.id === 'string' && typeof parentThreadId === 'string') {
-        if (typeof sourceParent === 'string' && sourceParent !== parentThreadId) {
-          if (this.findBinding(thread.id) || this.findBinding(parentThreadId) || this.findBinding(sourceParent)) {
-            throw new GoalEpochMissionConsistencyError('native child source disagrees with its Goal parent')
-          }
-          return
-        }
-        const binding = this.registerDescendant(thread.id, parentThreadId)
-        if (binding?.descendant && typeof sourceParent === 'string') {
-          const sourceRole = spawnSource.agent_role ?? null
-          const projectedRole = thread.agentRole === undefined ? sourceRole : thread.agentRole
-          if (
-            (sourceRole !== null && (typeof sourceRole !== 'string' || !sourceRole || sourceRole.trim() !== sourceRole)) ||
-            projectedRole !== sourceRole
-          ) {
-            throw new GoalEpochMissionConsistencyError('native child source disagrees with its agent role')
-          }
-          const priorRole = binding.descendant.nativeAgentRole
-          if (priorRole !== undefined && priorRole !== sourceRole) {
-            throw new GoalEpochMissionConsistencyError('native child identity changed its agent role')
-          }
-          binding.descendant.nativeAgentRole = sourceRole
-        }
-      }
+      this.registerNativeDescendant(message?.params?.thread)
       return
     }
     if (method === 'turn/started') {
@@ -3519,11 +3655,18 @@ export class CodexAppServerBoundary
       if (typeof threadId !== 'string' || !turnId) {
         return
       }
-      const binding = this.findBinding(threadId)
+      let binding = this.findBinding(threadId)
+      if (!binding || (binding.descendant && binding.descendant.nativeAgentRole === undefined)) {
+        binding = await this.reconcileNativeDescendant(threadId) ?? binding
+      }
       if (!binding) {
         return
       }
       if (binding.descendant) {
+        if (binding.descendant.activeTurnId !== turnId) {
+          binding.descendant.dynamicOperationController.abort(new Error('descendant native turn changed'))
+          binding.descendant.dynamicOperationController = new AbortController()
+        }
         binding.descendant.activeTurnId = turnId
         binding.descendant.status = 'active'
       } else {
@@ -3545,6 +3688,9 @@ export class CodexAppServerBoundary
       if (!binding) {
         return
       }
+      const endedTurnId = extractTurnId(message?.params)
+      const activeTurnId = binding.descendant ? binding.descendant.activeTurnId : binding.runtime.activeTurnId
+      if (endedTurnId !== activeTurnId) return
       const status = message?.params?.turn?.status
       if (binding.descendant) {
         binding.descendant.activeTurnId = null
@@ -3554,7 +3700,7 @@ export class CodexAppServerBoundary
             : status === 'interrupted'
               ? 'interrupted'
               : 'complete'
-        await this.revokeDescendantToolGrant(
+        await this.retireDescendantOperations(
           binding,
           binding.descendant.status === 'failed'
             ? 'child_turn_failed'
@@ -3606,7 +3752,19 @@ export class CodexAppServerBoundary
       if (!binding) {
         return
       }
-      await this.handleCollaborationItem(message, binding, observation)
+      const item = message?.params?.item
+      if (method === 'item/completed' && item?.type === 'agentMessage' &&
+          item.phase === 'final_answer' && typeof item.text === 'string' && item.text.length > 0 &&
+          binding.descendant?.admittedForMaterial) {
+        // Stable completed output is available on both fresh and resumed native
+        // sessions. Its custody survives the child's turn end; it is not a read.
+        work.completions.push(this.observeMaterial(binding.runtime, {
+          materialKind: 'output', content: item.text, rootThreadId: binding.rootThreadId,
+          parentThreadId: binding.descendant.parentThreadId,
+          childThreadId: binding.descendant.threadId,
+        }))
+      }
+      await this.handleCollaborationItem(message, binding, observation, work)
       return
     }
     if (method === 'rawResponseItem/completed') {
@@ -3615,7 +3773,7 @@ export class CodexAppServerBoundary
       if (!binding) {
         return
       }
-      await this.handleRawAgentMessage(message, binding, observation)
+      await this.handleRawAgentMessage(message, binding, observation, work)
       return
     }
     if (method === 'thread/status/changed' || method === 'thread/archived') {
@@ -3628,7 +3786,7 @@ export class CodexAppServerBoundary
         if (method === 'thread/archived') {
           binding.descendant.status = 'archived'
           binding.descendant.activeTurnId = null
-          await this.revokeDescendantToolGrant(binding, 'child_archived')
+          await this.retireDescendantOperations(binding, 'child_archived')
         } else if (
           message?.params?.status === 'active' ||
           message?.params?.status?.type === 'active'
@@ -3642,15 +3800,15 @@ export class CodexAppServerBoundary
           if (statusType === 'archived') {
             binding.descendant.status = 'archived'
             binding.descendant.activeTurnId = null
-            await this.revokeDescendantToolGrant(binding, 'child_archived')
+            await this.retireDescendantOperations(binding, 'child_archived')
           } else if (statusType === 'failed') {
             binding.descendant.status = 'failed'
             binding.descendant.activeTurnId = null
-            await this.revokeDescendantToolGrant(binding, 'child_turn_failed')
+            await this.retireDescendantOperations(binding, 'child_turn_failed')
           } else if (statusType === 'interrupted') {
             binding.descendant.status = 'interrupted'
             binding.descendant.activeTurnId = null
-            await this.revokeDescendantToolGrant(binding, 'child_turn_interrupted')
+            await this.retireDescendantOperations(binding, 'child_turn_interrupted')
           }
         }
       } else {
@@ -3663,7 +3821,7 @@ export class CodexAppServerBoundary
     }
   }
 
-  protected async handleServerRequest(message: any, observation: RuntimeObservationContext | null = null): Promise<void> {
+  protected async handleServerRequest(message: any, observation: RuntimeObservationContext | null, work: RuntimeMessageWork): Promise<void> {
     if (message?.method !== 'item/tool/call') {
       const error = new Error('unsupported server request')
       this.rejectRuntimeObservation(observation, error, { code: 'unsupported_server_request', containment: true })
@@ -3687,10 +3845,16 @@ export class CodexAppServerBoundary
       })
       return
     }
-    const binding = this.findBinding(call.threadId)
+    let binding = this.findBinding(call.threadId)
+    if (!binding || (binding.descendant?.status === 'pending' && binding.descendant.activeTurnId === null)) {
+      binding = await this.reconcileNativeDescendant(call.threadId, true) ?? binding
+    }
     const dynamicToolHandler = this.options.dynamicToolHandler
     const descendant = binding?.descendant ?? null
-    const delegatedGrant = descendant?.toolGrant ?? null
+    const sharedResearchRead = SHARED_RESEARCH_READ_TOOL_NAME_SET.has(call.tool)
+    // Shared research is a worker capability, not an assignment permission.
+    // A specialist's independent submission grant must not bind or revoke reads.
+    const delegatedGrant = sharedResearchRead ? null : descendant?.toolGrant ?? null
     const rootAuthorized = Boolean(
       binding &&
       !descendant &&
@@ -3703,14 +3867,20 @@ export class CodexAppServerBoundary
     const descendantAuthorized = Boolean(
       binding &&
       descendant &&
-      delegatedGrant &&
       !binding.runtime.stopping &&
-      descendant.depth === 1 &&
-      descendant.parentThreadId === binding.rootThreadId &&
+      descendant.depth >= 1 &&
+      descendant.depth <= GOAL_DELEGATION_MAX_DEPTH &&
       descendant.status === 'active' &&
       descendant.activeTurnId === call.turnId &&
-      DESCENDANT_TOOL_NAME_SET.has(call.tool) &&
-      delegatedGrant.allowedToolNames.has(call.tool) &&
+      (
+        sharedResearchRead ||
+        (
+          delegatedGrant &&
+          descendant.depth === 1 &&
+          descendant.parentThreadId === binding.rootThreadId &&
+          delegatedGrant.allowedToolNames.has(call.tool)
+        )
+      ) &&
       binding.runtime.toolNames.has(call.tool) &&
       dynamicToolHandler,
     )
@@ -3734,6 +3904,8 @@ export class CodexAppServerBoundary
       assignmentId: delegatedGrant?.assignmentId ?? null,
     })
     const cached = this.dynamicToolCalls.get(key)
+    const admittedAt = performance.now()
+    const timings: CachedDynamicToolCall['timings'] = cached?.timings ?? {}
     if (cached && cached.fingerprint !== fingerprint) {
       this.rejectRuntimeObservation(observation, new Error('dynamic tool call id changed on replay'), {
         code: 'dynamic_tool_replay_identity', actual: call.callId, containment: !descendant,
@@ -3751,93 +3923,186 @@ export class CodexAppServerBoundary
       })
       return
     }
-    const operationSignal =
-      delegatedGrant?.controller.signal ?? binding.runtime.dynamicOperationController.signal
-    const resultPromise: Promise<DynamicToolCallResult> =
-      cached?.result ??
-      dynamicToolHandler!(
-          call,
-          this.operationContext(binding, call.turnId, operationSignal),
-        )
-        .then(coerceDynamicToolResult)
-        .catch((error): DynamicToolCallResult => {
-          if (!descendant && !operationSignal.aborted) {
-            this.rejectRuntimeObservation(observation, error, { code: 'dynamic_tool_handler_failed', containment: true })
-            this.triggerFatalContainment('unknown_effect', error, observation)
-          }
-          return {
-            success: false,
-            contentItems: [
-              {
-                type: 'inputText' as const,
-                text: error instanceof Error ? error.message : String(error),
-              },
-            ],
-          }
-        })
-    if (!cached) {
-      this.dynamicToolCalls.set(key, { fingerprint, result: resultPromise })
+    const operationSignal = sharedResearchRead && descendant
+      ? AbortSignal.any([
+          descendant.dynamicOperationController.signal,
+          binding.runtime.dynamicOperationController.signal,
+        ])
+      : delegatedGrant?.controller.signal ?? binding.runtime.dynamicOperationController.signal
+    const admittedBinding = binding
+    const context = this.operationContext(binding, call.turnId, operationSignal, !sharedResearchRead)
+    let independentRead = sharedResearchRead
+    if (!independentRead) {
+      try { independentRead = this.options.isIndependentDynamicToolRead?.(call, context) === true }
+      catch { /* Unknown classification keeps the ordinary ordered owner route. */ }
     }
-    let result = await resultPromise
-    if (
-      descendant &&
-      (
-        descendant.toolGrant !== delegatedGrant ||
-        descendant.status !== 'active' ||
-        descendant.activeTurnId !== call.turnId ||
-        binding.runtime.stopping
-      )
-    ) {
-      result = {
-        success: false,
-        contentItems: [{
-          type: 'inputText',
-          text: `descendant ${descendantToolGrantLabel(delegatedGrant!.family)} grant is no longer active`,
-        }],
+    const callerEnded = (): boolean => operationSignal.aborted || admittedBinding.runtime.stopping ||
+      this.activeGoals.get(admittedBinding.rootThreadId) !== admittedBinding.runtime ||
+      (descendant !== null
+        ? descendant.status !== 'active' || descendant.activeTurnId !== call.turnId ||
+          (!sharedResearchRead && descendant.toolGrant !== delegatedGrant)
+        : !admittedBinding.runtime.acceptingTools || admittedBinding.runtime.activeTurnId !== call.turnId)
+    const inactiveResult = (): DynamicToolCallResult => ({
+      success: false,
+      contentItems: [{ type: 'inputText', text: sharedResearchRead
+        ? 'descendant shared research read caller is no longer active'
+        : descendant ? `descendant ${descendantToolGrantLabel(delegatedGrant!.family)} grant is no longer active`
+          : 'dynamic tool caller is no longer active' }],
+    })
+    const invoke = async (): Promise<DynamicToolCallResult> => {
+      // An admitted effect can wait behind earlier effects. Never execute it
+      // after its actual caller/Goal lifetime has ended in the meantime.
+      if (callerEnded()) return inactiveResult()
+      const executionStarted = performance.now()
+      try {
+        return coerceDynamicToolResult(await dynamicToolHandler!(call, context))
+      } catch (error) {
+        if (error instanceof GoalEpochSharedAuthorityLossError || error instanceof GoalEpochMissionConsistencyError) {
+          // A read has no unknown write effect, but an owner can still report
+          // proven shared loss. Preserve that typed meaning in either lane.
+          this.rejectRuntimeObservation(observation, error, { code: 'dynamic_tool_handler_failed', containment: true })
+          this.triggerFatalContainment(error instanceof GoalEpochSharedAuthorityLossError
+            ? 'shared_authority_loss' : 'mission_consistency_failure', error, observation)
+        } else if (!descendant && !independentRead && !operationSignal.aborted) {
+          this.rejectRuntimeObservation(observation, error, { code: 'dynamic_tool_handler_failed', containment: true })
+          this.triggerFatalContainment('unknown_effect', error, observation)
+        }
+        return {
+          success: false,
+          contentItems: [{ type: 'inputText', text: error instanceof Error ? error.message : String(error) }],
+        }
+      } finally {
+        timings.owner_execution_ms = Math.max(0, performance.now() - executionStarted)
       }
     }
-    const terminalRuntime =
-      !descendant &&
-      result.terminalHandoff === 'owner_checkpoint' &&
-      this.activeGoals.get(binding.rootThreadId) === binding.runtime
-        ? binding.runtime
-        : null
-    if (terminalRuntime) {
-      // This runs while the checkpoint request still owns the serialized message
-      // queue. It closes later tool/material admission before the success response
-      // can let the root issue fresh native collaboration work.
-      await this.closeAdmission(terminalRuntime, 'root_checkpoint')
-    }
-    try {
-      this.emitExecutionObservation({ phase: 'processed', kind: 'tool', source_method: 'core/dynamic_tool/response',
-        received_at: new Date().toISOString(), source_time: null, caused_by: observation?.receipt ?? null,
-        identity: { root_thread_id: binding.rootThreadId, thread_id: call.threadId,
-          parent_thread_id: descendant?.parentThreadId ?? null, turn_id: call.turnId, item_id: null, operation_id: call.callId },
-        summary: 'Owner tool response supplied',
-        details: { tool_name: call.tool, server: call.namespace ?? null, status: 'returned', success: result.success, output_mode: 'completion_only' },
-        contents: result.contentItems.flatMap((content, index) => content.type === 'inputText' ? [{
-          content_key: `${this.observationSourceId}:${call.threadId}:${call.callId}:result:${index}`,
-          field: 'result' as const, text: content.text, update_mode: 'snapshot' as const, complete: true,
-        }] : []),
-      })
-      this.respondToServerRequest(message.id, {
-        success: result.success,
-        contentItems: result.contentItems,
-      })
-    } finally {
+    const respond = async (ownerResult: DynamicToolCallResult): Promise<void> => {
+      let result = ownerResult
+      if ((descendant || independentRead) && callerEnded()) result = inactiveResult()
+      const terminalRuntime =
+        !descendant &&
+        result.terminalHandoff === 'owner_checkpoint' &&
+        !admittedBinding.runtime.stopping &&
+        this.activeGoals.get(admittedBinding.rootThreadId) === admittedBinding.runtime
+          ? admittedBinding.runtime
+          : null
       if (terminalRuntime) {
-        // Do not await containment here: stop drains this same serialized queue.
-        this.scheduleStop(binding.rootThreadId, 'owner_checkpoint')
+        // This still owns the ordered effect lane. Close later admission before
+        // the success response or a later queued effect can start more work.
+        await this.closeAdmission(terminalRuntime, 'root_checkpoint')
+      }
+      try {
+        if (!cached && Object.keys(timings).length > 0) {
+          this.emitExecutionObservation({ phase: 'processed', kind: 'tool', source_method: 'core/owner_operation_timing',
+            received_at: new Date().toISOString(), source_time: null, caused_by: observation?.receipt ?? null,
+            identity: { root_thread_id: admittedBinding.rootThreadId, thread_id: call.threadId,
+              parent_thread_id: descendant?.parentThreadId ?? null, turn_id: call.turnId,
+              item_id: null, operation_id: call.callId },
+            summary: 'Owner tool timing snapshot', details: { tool_name: call.tool },
+            contents: [{ content_key: `${this.observationSourceId}:${call.threadId}:${call.callId}:owner-timings`,
+              field: 'result', text: JSON.stringify(timings), update_mode: 'snapshot', complete: true }],
+          })
+        }
+        this.emitExecutionObservation({ phase: 'processed', kind: 'tool', source_method: 'core/dynamic_tool/response',
+          received_at: new Date().toISOString(), source_time: null, caused_by: observation?.receipt ?? null,
+          identity: { root_thread_id: admittedBinding.rootThreadId, thread_id: call.threadId,
+            parent_thread_id: descendant?.parentThreadId ?? null, turn_id: call.turnId, item_id: null, operation_id: call.callId },
+          summary: 'Owner tool response supplied',
+          details: { tool_name: call.tool, server: call.namespace ?? null, status: 'returned', success: result.success, output_mode: 'completion_only' },
+          contents: result.contentItems.flatMap((content, index) => content.type === 'inputText' ? [{
+            content_key: `${this.observationSourceId}:${call.threadId}:${call.callId}:result:${index}`,
+            field: 'result' as const, text: content.text, update_mode: 'snapshot' as const, complete: true,
+          }] : []),
+        })
+        this.respondToServerRequest(message.id, { success: result.success, contentItems: result.contentItems })
+      } finally {
+        if (terminalRuntime) {
+          // Do not await containment here: stop drains this response completion.
+          this.scheduleStop(admittedBinding.rootThreadId, 'owner_checkpoint')
+        }
       }
     }
+    if (cached) {
+      work.completions.push(cached.result.then(respond))
+      return
+    }
+    // Reserve the identity during admission, before either lane starts. Two
+    // simultaneous duplicate reads must never invoke the owner twice.
+    const result = deferred<DynamicToolCallResult>()
+    this.dynamicToolCalls.set(key, { fingerprint, result: result.promise, timings })
+    void result.promise.catch(() => undefined)
+    const execute = async (): Promise<void> => {
+      try {
+        timings.owner_queue_wait_ms ??= independentRead ? 0 : Math.max(0, performance.now() - admittedAt)
+        const value = await invoke()
+        await respond(value)
+        result.resolve(value)
+      } catch (error) {
+        result.reject(error instanceof Error ? error : new Error(String(error)))
+        throw error
+      }
+    }
+    if (independentRead || !this.options.preflightDynamicToolCall) {
+      work.completions.push(independentRead ? execute() : this.enqueueOwnerEffect(execute))
+      return
+    }
+    // Reserve the effect's FIFO position now, not when asynchronous pure
+    // validation finishes. A later, faster validation must not overtake it.
+    // Invalid input may answer immediately while its reserved slot becomes a
+    // no-op; it must not wait for unrelated custody merely to report its shape.
+    const preflight = (async (): Promise<DynamicToolCallResult | null> => {
+      try {
+        if (callerEnded()) return inactiveResult()
+        const rejection = await this.options.preflightDynamicToolCall!(call, context)
+        if (rejection === null) return null
+        const checked = coerceDynamicToolResult(rejection)
+        if (checked.success || checked.terminalHandoff !== undefined) {
+          throw new Error('pure dynamic tool validation may only reject a request')
+        }
+        return checked
+      } catch (error) {
+        // Pure validation cannot have an unknown write effect. A transport or
+        // validator failure rejects this call without executing or replaying it.
+        return { success: false, contentItems: [{ type: 'inputText',
+          text: error instanceof Error ? error.message : String(error) }] }
+      }
+    })()
+    const completion = deferred<void>()
+    const fail = (error: unknown): void => {
+      const failure = error instanceof Error ? error : new Error(String(error))
+      result.reject(failure)
+      completion.reject(failure)
+    }
+    const queued = this.enqueueOwnerEffect(async () => {
+      const dequeuedAt = performance.now()
+      if (await preflight !== null) return
+      timings.owner_queue_wait_ms = Math.max(0, dequeuedAt - admittedAt)
+      await execute()
+      completion.resolve()
+    })
+    void queued.catch(fail)
+    void preflight.then(async (rejection) => {
+      if (rejection === null) return
+      const value = callerEnded() ? inactiveResult() : rejection
+      await respond(value)
+      result.resolve(value)
+      completion.resolve()
+    }).catch(fail)
+    work.completions.push(completion.promise)
   }
 
   private triggerFatalContainment(reason: GoalEpochStopReason, error: unknown, observation: RuntimeObservationContext | null = null): void {
-    if (this.fatalBoundaryError) {
+    if (this.fatalBoundaryError || this.fatalContainmentStarted) {
       return
     }
+    this.fatalContainmentStarted = true
     const message = error instanceof Error ? error.message : String(error)
     const goals = [...this.activeGoals.keys()]
+    // Admission closes synchronously for every affected Goal. Remote cleanup
+    // below is sequential, but no later queued write may start during it.
+    for (const runtime of this.activeGoals.values()) {
+      runtime.acceptingTools = false
+      runtime.stopping = true
+    }
     this.observeBoundaryLifecycle('containment', 'started', observation?.scope.rootThreadId ?? null, observation?.receipt ?? null)
     this.logger.error('bridge.boundary.fatal_condition', {
       reason,
@@ -5194,7 +5459,7 @@ export class CodexAppServerBoundary
     }
     runtime.stopping = true
     runtime.acceptingTools = false
-    await this.revokeAllDescendantToolGrants(runtime, 'goal_stopped')
+    await this.retireAllDescendantOperations(runtime, 'goal_stopped')
     runtime.rejectFirstTurn(new Error('bounded Goal stopped before its first turn: ' + reason))
     const ownerCheckpoint = reason === 'owner_checkpoint'
     const explicitForceStop = reason === 'explicit_force_stop'
@@ -5220,7 +5485,7 @@ export class CodexAppServerBoundary
       } else if (ownerCheckpoint) {
         await this.drainRuntimeMessagesAndMaterials(runtime!)
       } else {
-        await this.messageQueue
+        await this.drainRuntimeMessages()
         await Promise.all([...runtime!.pendingMaterials.values()])
       }
       let callbackError: unknown = null
@@ -5309,8 +5574,8 @@ export class CodexAppServerBoundary
     }
     runtime.acceptingTools = false
     runtime.stopping = true
-    await this.revokeAllDescendantToolGrants(runtime, 'goal_finalized')
-    await this.messageQueue
+    await this.retireAllDescendantOperations(runtime, 'goal_finalized')
+    await this.drainRuntimeMessages()
     if (runtime.stopPromise || this.activeGoals.get(threadId) !== runtime) {
       throw new Error('bounded Goal entered containment during successful finalization')
     }
@@ -5356,13 +5621,17 @@ export class CodexAppServerBoundary
   ): Promise<void> {
     runtime.acceptingTools = false
     runtime.stopping = true
-    await this.revokeAllDescendantToolGrants(runtime, reason)
+    await this.retireAllDescendantOperations(runtime, reason)
   }
 
   private async drainRuntimeMessagesAndMaterials(runtime: GoalRuntime): Promise<void> {
     for (;;) {
       const queued = this.messageQueue
-      await queued
+      // Retain the actual in-flight custody promises: they remove themselves
+      // when settled, but a failed drain must still surface to its caller.
+      const materials = [...runtime.pendingMaterials.values()]
+      await this.drainRuntimeMessages()
+      await Promise.all(materials)
       await Promise.all([...runtime.pendingMaterials.values()])
       if (queued === this.messageQueue && runtime.pendingMaterials.size === 0) {
         return
@@ -5388,7 +5657,7 @@ export class CodexAppServerBoundary
     if (runtime) {
       runtime.acceptingTools = false
       runtime.stopping = true
-      await this.revokeAllDescendantToolGrants(runtime, 'runtime_removed')
+      await this.retireAllDescendantOperations(runtime, 'runtime_removed')
       this.observeWorkerState({ rootThreadId: threadId, runtime, descendant: null }, 'status', 'removed')
       for (const descendant of runtime.descendants.values()) {
         this.observeWorkerState({ rootThreadId: threadId, runtime, descendant }, 'status', 'removed')

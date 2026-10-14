@@ -30,20 +30,28 @@ current bet. A technique can remain useful after its branch loses priority.
 Conversely, a successor must be able to question the inherited Strategy without
 discarding valid results.
 
-The [orientation implementation](../packages/research-core/research_core/executive_orientation.py#L1271)
+The [orientation implementation](../packages/research-core/research_core/executive_orientation.py)
 returns current Strategy and Mission-bound scientific Context as separate
-fields. [Compact checkpoints](../packages/research-core/research_core/mission_executive.py#L575)
+fields. [Compact checkpoints](../packages/research-core/research_core/mission_executive.py)
 bind exact Mission and Strategy revisions, the state cut, executive identity,
 predecessor and unresolved attention. Fuller material remains available through
 deliberate retrieval; the checkpoint does not copy the entire research archive.
 
+A successor needs more than the latest suggested next step. Before committing a
+new direction, a fresh executive reviews how the Strategy developed: what was
+tried, what failed, what remains unfinished and which results survived the
+corrections. That work can span several checkpoints. The instructions call for
+reading it in manageable pieces, while a resumed Goal keeps its suspended
+context rather than repeating a fresh executive's review.
+
 This choice requires the executive to maintain useful scientific meaning and
 retrieve the right supporting material. It does not promise constant context
 cost or automatic recognition of every historical connection. The executive is
-also the single research-state writer: workers can investigate in parallel,
-while their results pass through a coherent integration point. That trades
-independent worker edits for explicit responsibility for the current research
-position.
+also the single research-state writer. Researchers, helpers and reviewers can
+all consult the same history without asking for a separate read grant. Eligible
+reads proceed concurrently while mutations stay ordered, and worker results
+pass through a coherent integration point. That trades independent worker edits
+for explicit responsibility for the current research position.
 
 **Observed behavior:** in the [live finite-free example](../examples/finite-free-localization/validation.md#live-execution),
 the first executive recorded a repaired claim with its additional assumption.
@@ -70,9 +78,17 @@ review and decision path controls changes to the canonical mathematical record.
 [Raw capture and Evidence](../packages/research-core/research_core/mission_evidence.py)
 have separate preparation and commit operations. Evidence revisions bind an
 expected prior head and exact source references. The
-[canonical writer](../packages/research-core/research_core/canonical_admission.py#L398)
+[canonical writer](../packages/research-core/research_core/canonical_admission.py)
 applies an exact Admission Decision-derived change; an ordinary interpretation
 or Candidate write does not perform that operation.
+
+That distinction starts at the execution boundary: completed worker answers are
+captured as output, including after a resumed native session, and remain in
+custody after the worker's turn ends. The executive can interpret them later.
+The storage design follows the same principle. Lossless page encoding and
+reclamation of obsolete physical index blocks reduce storage overhead while
+retaining logical research history; neither operation decides that an old
+finding is no longer worth keeping.
 
 The tradeoff is additional structure and authoring work. The executive has to
 state the useful conclusion, preserve its conditions and reconsider affected
@@ -109,12 +125,21 @@ failure.
 The repair (`7f138bca204fb753cc70713df37fa13575fe320a`)
 added read access to the exact resolved executable. It preserved the denial of
 the protected Codex home and did not grant the executable's containing
-directory. The [permission renderer](../packages/codex-thread-core/src/boundary.ts#L1517)
-and [focused checks](../packages/codex-thread-core/src/boundary.test.ts#L870)
+directory. The [permission renderer](../packages/codex-thread-core/src/boundary.ts)
+and [focused checks](../packages/codex-thread-core/src/boundary.test.ts)
 make that boundary inspectable. The subsequent live run executed the shell
 successfully and completed the two-executive example. Its
 [validation record](../examples/finite-free-localization/validation.md#live-execution)
 keeps the failed attempt and the successful repair distinct.
+
+Tool availability has a similar practical requirement: a delegated worker needs
+the shared research tools in its actual runtime, not just instructions saying
+they exist. The current source therefore carries a small dynamic-tool
+inheritance patch against Codex 0.153.4. The [native runtime guide](native-runtime.md)
+and portable build/install tools make that dependency explicit and reproducible
+without distributing anyone's account or private runtime. The earlier live
+examples retain their original validation scope; they do not qualify this
+updated runtime by themselves.
 
 Recovery likewise uses durable owner and execution identities. A process being
 gone does not establish that its last effect never happened. The Host has

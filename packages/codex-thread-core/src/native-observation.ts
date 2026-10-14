@@ -61,6 +61,8 @@ export interface CoreObservationContent {
   text: string
   update_mode: 'append' | 'snapshot'
   complete: boolean
+  /** The assistant item's own visible text, not question options or a plan. */
+  primary_assistant_text?: true
   /** Documented structured data already passed the shared value sanitizer. */
   sanitized?: true
 }
@@ -291,8 +293,9 @@ export function projectNativeObservation(message: unknown, scope: CoreObservatio
       case 'agentMessage': {
         const phase = item.phase === 'commentary' ? 'commentary' : item.phase === 'final_answer' ? 'final' : null
         const text = string(item.text)
-        const messageContents = complete && text === null
-          ? content('message', '', true, '', 'append') : content('message', item.text, complete)
+        const messageContents: CoreObservationContent[] = complete && text === null
+          ? content('message', '', true, '', 'append')
+          : content('message', item.text, complete).map((part) => ({ ...part, primary_assistant_text: true as const }))
         const questions = nativeAgentQuestionContent(item.questions)
         for (const part of questions.parts) messageContents.push(...content('message', part.text, complete, part.part))
         if (questions.unavailable > 0) coverage('native_agent_question_content_unavailable', questions.unavailable)

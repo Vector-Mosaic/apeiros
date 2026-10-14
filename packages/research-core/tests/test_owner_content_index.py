@@ -7,8 +7,8 @@ import sys
 import unittest
 from contextlib import closing
 from itertools import chain, pairwise
-from dataclasses import replace
-from enum import Enum
+from dataclasses import dataclass, replace
+from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from unittest import mock
@@ -20,6 +20,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 from research_core import owner_content_index as index_module  # noqa: E402
 from research_core import owner_content_pages as pages_module  # noqa: E402
+from research_core import json_support as json_module  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 
 
@@ -29,6 +30,47 @@ MISSION = "mission.index-fixture"
 
 
 _native_json_bytes = pages_module._native_json_bytes
+
+
+def _full_key_compact_profile(engine, kind, item):
+    """Frozen pre-reuse profile arithmetic, independent measurement control."""
+    leaf = kind == "range-cell"
+    if not isinstance(item, dict) or set(item) != ({"key", "value"} if leaf else engine._SUMMARY):
+        raise engine.integrity_error("owner content pages: compact input shape differs")
+    keys = [engine._page_key(item["key"])] if leaf else [engine._page_key(item[name]) for name in ("first", "last")]
+    suffix_sizes, prefix_sizes = [], None
+    for key in keys:
+        lengths = [len(pages_module.canonical_json_bytes(part)) for part in key]
+        suffix, total = [0] * (len(key) + 1), sum(lengths)
+        for width in range(len(key) + 1):
+            suffix[width] = 2 + total + max(0, len(key) - width - 1)
+            if width < len(key):
+                total -= lengths[width]
+        suffix_sizes.append(suffix)
+        if prefix_sizes is None:
+            prefix_sizes, total = [2], 0
+            for width, length in enumerate(lengths, 1):
+                total += length
+                prefix_sizes.append(2 + total + width - 1)
+    static = (3 + len(pages_module.canonical_json_bytes(item["value"])) if leaf else
+              8 + sum(len(pages_module.canonical_json_bytes(item[name])) for name in engine._CHILD_FIELDS if name not in {"first", "last"}))
+    costs = [static + sum(sizes[width] for sizes in suffix_sizes)
+             for width in range(min(map(len, keys)) + 1)]
+    prefix = keys[0]
+    for key in keys[1:]:
+        prefix = engine._common_key_prefix(prefix, key)
+    return SimpleNamespace(prefix=prefix, prefix_sizes=prefix_sizes, costs=costs)
+
+
+def _unfused_event_targets(engine, root, targets):
+    """Frozen pre-fusion route; all other packing/validation stays current."""
+    scope = engine._scope("events")
+    with pages_module.operation_timing_stage("index_event_preimages"):
+        preimages = engine._get_many(root, scope, targets)
+    changes = {key: (preimages[key], after) for key, after in targets.items()
+               if preimages[key] != after}
+    return engine._edit(root, scope, changes)
+
 
 class IndexIntegrityError(ValueError):
     pass
@@ -306,6 +348,50 @@ class OwnerContentIndexTests(unittest.TestCase):
 
     def _native_json_guards(self):
         """Native encoding preserves bytes; provenance never broadens its input."""
+        for value in (None, False, True, 0, 2 ** 80, -0.0, 1.25, "Σ"):
+            with mock.patch.object(json_module, "is_dataclass",
+                    side_effect=AssertionError("builtin scalar entered domain normalization")):
+                self.assertIs(json_module.json_compatible(value), value)
+
+        class DomainKind(Enum):
+            LABEL = "Σ"
+
+        class Number(IntEnum):
+            ONE = 1
+
+        class Text(StrEnum):
+            LABEL = "Σ"
+
+        @dataclass
+        class DomainRecord:
+            label: object
+            members: object
+
+        @dataclass
+        class TaggedInt(int):
+            tag: int
+
+        class NumberSubclass(int):
+            pass
+
+        class TextSubclass(str):
+            pass
+
+        domain_pairs = (
+            (DomainKind.LABEL, "Σ"), (Number.ONE, 1), (Text.LABEL, "Σ"),
+            (TaggedInt(7), {"tag": 7}), ({"β", "α"}, ["α", "β"]),
+            (frozenset({2, 10}), [10, 2]),
+            (DomainRecord(DomainKind.LABEL, frozenset({2, 10})),
+             {"label": "Σ", "members": [10, 2]}),
+        )
+        for value, expected in domain_pairs:
+            actual = json_module.json_compatible(value)
+            self.assertIs(type(actual), type(expected))
+            self.assertEqual(actual, expected)
+            self.assertEqual(canonical_json_bytes(value), _native_json_bytes(expected))
+        for value in (NumberSubclass(7), TextSubclass("Σ")):
+            self.assertIs(json_module.json_compatible(value), value)
+
         texts = ('null', 'true', 'false', '0', '-0.0', '1.25', '1e-100',
                  '1208925819614629174706193', '""', '[]', '{}',
                  r'"Stra\u00dfe \u0130 \u03a3 \ud83d\ude00 \u0000 \\ \""',
@@ -353,6 +439,44 @@ class OwnerContentIndexTests(unittest.TestCase):
                     self.assertTrue(engine._object(root["digest"], root["kind"]).native_json)
                     self.assertEqual(_native_json_bytes(observed), expected)
 
+            # Reuse only the normalized representation for encoding; pending
+            # domain values and the original canonical full-body route agree.
+            engine = pages_module.PageTree(packed, compact_page_keys=True)
+            cases = [value for value, _expected in domain_pairs] + [domain,
+                {True: ("Σ", -0.0, 2 ** 80)}, NumberSubclass(7), TextSubclass("Σ")]
+            for value in cases:
+                with self.subTest(sealed_domain=type(value).__name__), engine._operation():
+                    items = [{"key": ["sealed-domain", 1], "value": {"inline": {"chunk": value}}}]
+                    root = engine._seal(engine._OVERFLOW, "range-cell", items)
+                    pending = engine._pending[root["digest"]]
+                    body, raw, references = pending
+                    self.assertIs(body["entries"][0][1]["inline"]["chunk"], value)
+                    self.assertEqual(raw, canonical_json_bytes(body))
+                    self.assertEqual(root["digest"], hashlib.sha256(raw).hexdigest())
+                    self.assertFalse(engine._object(root["digest"], root["kind"]).native_json)
+                    original_write = engine._write
+                    def full_body(kind, references=(), *, _normalized_page=None, **payload):
+                        return original_write(kind, references, **payload)
+                    with mock.patch.object(engine, "_write", new=full_body):
+                        self.assertEqual(engine._seal(engine._OVERFLOW, "range-cell", items), root)
+                    self.assertEqual(engine._pending[root["digest"]][1:], pending[1:])
+                    engine._pending[root["digest"]] = (body, b"different staged bytes", references)
+                    with self.assertRaisesRegex(IndexIntegrityError, "staged object collision"):
+                        engine._seal(engine._OVERFLOW, "range-cell", items)
+                    engine._pending[root["digest"]] = pending
+            for invalid in (float("nan"), float("inf"), "\ud800"):
+                with engine._operation(), self.assertRaises((ValueError, UnicodeEncodeError)):
+                    engine._seal(engine._OVERFLOW, "range-cell",
+                        [{"key": ["invalid"], "value": {"inline": {"chunk": invalid}}}])
+            with engine._operation():
+                items = [{"key": ["metadata"], "value": {"inline": {"chunk": "Σ"}}}]
+                payload, used, normalized = engine._compact_payload("range-cell", items)
+                digest = engine._write("range-cell", _normalized_page=normalized,
+                    metadata=domain, used_bytes=used, **payload)
+                body, raw, _references = engine._pending[digest]
+                self.assertIs(body["metadata"], domain)
+                self.assertEqual(raw, canonical_json_bytes(body))
+
             value = {"qualification": "Straße Σ", "count": 2 ** 80, "present": True}
 
             digest = packed._store("native-guard", value=value)
@@ -386,6 +510,7 @@ class OwnerContentIndexTests(unittest.TestCase):
             compact = pages_module.PageTree(packed, page_bytes=1024, compact_page_keys=True)
             scope = compact._OVERFLOW  # Generic value leaves need no source links.
             keys = [(), ("a",), ("a", ""), ("a", "Straße", 2), ("a", "İ", 0),
+                    ("a", "quoted\"\\\n", 7),
                     ("a", "İ", 2 ** 80 + 17), ("a\0", "Σ", 1)]
             keys += [(PROJECT, MISSION, "root", "capture", "content", "abc",
                       "raw-capture:" + f"{ordinal:048x}", ordinal * 7) for ordinal in range(96)]
@@ -406,6 +531,31 @@ class OwnerContentIndexTests(unittest.TestCase):
                 retained.append((result, entries))
             root = retained[-1][0]
             self.assertGreaterEqual(root["height"], 2)
+            # A batch preserves every point lookup, including absent keys,
+            # while visiting shared path prefixes only once. Count structural
+            # visits, not elapsed-time thresholds or warm-cache luck.
+            lookup_keys = [key for key, _value in values] + [("missing",), ("zzzz",)]
+            with compact._operation(), mock.patch.object(compact, "_node", wraps=compact._node) as nodes:
+                point_values = {key: compact._get(root, scope, key) for key in lookup_keys}
+                point_visits = nodes.call_count
+            with compact._operation(), mock.patch.object(compact, "_node", wraps=compact._node) as nodes:
+                batch_values = compact._get_many(root, scope, lookup_keys)
+                batch_visits = nodes.call_count
+            self.assertEqual(batch_values, point_values)
+            self.assertLess(batch_visits, point_visits)
+            self.assertIsNone(batch_values[("missing",)])
+            with compact._operation():
+                fault_child = compact._node(root, scope)["children"][-1]["digest"]
+            connection.execute("SAVEPOINT batched_read_fault")
+            try:
+                connection.execute("DELETE FROM packed_posting_experiment WHERE digest=?", (fault_child,))
+                with compact._operation(), self.assertRaises(IndexIntegrityError):
+                    compact._get_many(root, scope, [lookup_keys[-1]])
+            finally:
+                connection.execute("ROLLBACK TO batched_read_fault")
+                connection.execute("RELEASE batched_read_fault")
+            with compact._operation(), self.assertRaises(IndexIntegrityError):
+                compact._get_many(root, ("wrong-scope",), [lookup_keys[0]])
             with compact._operation():
                 unchanged = compact._commit(compact._finish(scope, compact._update(root, scope,
                     {values[10][0]: (values[10][1], values[10][1])})))
@@ -441,6 +591,39 @@ class OwnerContentIndexTests(unittest.TestCase):
             # including every prefix/suffix split and both row types.
             leaf_items = [{"key": list(key), "value": compact._encode(value)} for key, value in values]
             original_canonical = canonical_json_bytes
+            def profile_rows(kind, items, *, reuse):
+                previous_key_lengths, scalar_calls = [], 0
+                def encoded(value):
+                    nonlocal scalar_calls
+                    scalar_calls += int(type(value) in (str, int))
+                    return original_canonical(value)
+                with mock.patch.object(pages_module, "canonical_json_bytes", new=encoded):
+                    profiles = [(compact._compact_profile(kind, item,
+                        previous_key_lengths=previous_key_lengths) if reuse else
+                        _full_key_compact_profile(compact, kind, item)) for item in items]
+                return [vars(profile) for profile in profiles], scalar_calls
+
+            def equal_profiles(kind, items):
+                reference, full_calls = profile_rows(kind, items, reuse=False)
+                reused, reused_calls = profile_rows(kind, items, reuse=True)
+                self.assertEqual(reused, reference)
+                self.assertLess(reused_calls, full_calls)
+
+            # Same arithmetic in either direction and across empty/short keys;
+            # only actual typed-equal scalar prefixes can avoid serialization.
+            equal_profiles("range-cell", leaf_items)
+            equal_profiles("range-cell", list(reversed(leaf_items)))
+            previous_key_lengths = []
+            compact._compact_profile("range-cell", {"key": ["same", 1], "value": {"inline": 0}},
+                                     previous_key_lengths=previous_key_lengths)
+            for invalid in (["same", True], ["same", 1.0], ["same", -1], ["same", None]):
+                with self.assertRaisesRegex(IndexIntegrityError, "components"):
+                    compact._compact_profile("range-cell", {"key": invalid, "value": {"inline": 0}},
+                                             previous_key_lengths=previous_key_lengths)
+            with self.assertRaises(UnicodeEncodeError):
+                compact._compact_profile("range-cell", {"key": ["same", "\ud800"], "value": {"inline": 0}},
+                                         previous_key_lengths=previous_key_lengths)
+
             def no_whole_page_encode(value):
                 if isinstance(value, list) or (isinstance(value, dict) and set(value) & {"entries", "children", "key_prefix"}):
                     raise AssertionError("packing re-encoded a complete candidate page")
@@ -449,16 +632,22 @@ class OwnerContentIndexTests(unittest.TestCase):
                 groups = list(compact._page_groups(leaf_items, "range-cell", prepared=True))
             for group, state in groups:
                 with mock.patch.object(compact, "_compact_profile", side_effect=AssertionError("reprofiled finalized page")):
-                    payload, used = compact._compact_payload("range-cell", group, prepared=state)
+                    payload, used, normalized = compact._compact_payload("range-cell", group, prepared=state)
                     with compact._operation():
                         compact._seal(scope, "range-cell", group, prepared=state)
                 self.assertEqual(used, len(canonical_json_bytes(payload)))
+                self.assertEqual(_native_json_bytes(normalized), canonical_json_bytes(payload))
                 self.assertLessEqual(used, compact.page_bytes)
                 with self.assertRaisesRegex(IndexIntegrityError, "size accounting"):
                     compact._compact_payload("range-cell", group,
                         prepared=SimpleNamespace(**{**vars(state), "size": state.size + 1}))
             with compact._operation():
                 logical = compact._node(root, scope, children=False)
+                equal_profiles("range-branch", logical["children"])
+                with self.assertRaisesRegex(IndexIntegrityError, "components"):
+                    compact._compact_profile("range-branch",
+                        {**logical["children"][0], "last": ["same", True]},
+                        previous_key_lengths=previous_key_lengths)
                 self.assertEqual(compact._compact_payload(root["kind"], logical["children"])[0],
                     {key: packed._load(root["digest"], root["kind"])[key] for key in ("key_prefix", "children")})
                 record = compact._object(root["digest"], root["kind"])
@@ -602,10 +791,27 @@ class OwnerContentIndexTests(unittest.TestCase):
                     self.assertEqual(stored_bytes(prepared_db), stored_bytes(unprepared_db))
 
                 direct_seal = parity[1]._seal
+                full_profile_engine = parity[1]
+                def recomputed_profile(kind, item, *, previous_key_lengths=None, membership_lengths=None):
+                    return _full_key_compact_profile(full_profile_engine, kind, item)
                 def unprepared_seal(selected_scope, kind, items, *, prepared=None):
                     return direct_seal(selected_scope, kind, items)
 
-                with mock.patch.object(parity[1], "_seal", new=unprepared_seal):
+                point_update = parity[1]._update
+                def unbatched_fences_update(selected_root, selected_scope, changes):
+                    if not changes or selected_root["kind"] == "range-cell":
+                        return point_update(selected_root, selected_scope, changes)
+                    children = parity[1]._node(selected_root, selected_scope)["children"]
+                    batches = [{} for _child in children]
+                    for key, change in changes.items():
+                        batches[parity[1]._route(children, key)][key] = change
+                    pages = [page for child, batch in zip(children, batches)
+                             for page in unbatched_fences_update(child, selected_scope, batch)]
+                    return parity[1]._pack(selected_scope, "range-branch", parity[1]._rebalance(selected_scope, pages))
+
+                with (mock.patch.object(parity[1], "_seal", new=unprepared_seal),
+                      mock.patch.object(parity[1], "_compact_profile", new=recomputed_profile),
+                      mock.patch.object(parity[1], "_update", new=unbatched_fences_update)):
                     for entries in ([], values[:1], values):
                         roots = [make(engine, entries) for engine in parity]
                         equal_physical(roots)
@@ -623,7 +829,12 @@ class OwnerContentIndexTests(unittest.TestCase):
                 occurrences = [pages_module.OccurrenceIndex(parity_packed[0]),
                                pages_module.OccurrenceIndex(parity_packed[1], compact_page_keys=True)]
                 direct_seal = occurrences[1]._seal
-                with mock.patch.object(occurrences[1], "_seal", new=unprepared_seal):
+                full_profile_engine = occurrences[1]
+                def point_preimages(selected_root, selected_scope, keys):
+                    return {key: occurrences[1]._get(selected_root, selected_scope, key) for key in keys}
+                with (mock.patch.object(occurrences[1], "_seal", new=unprepared_seal),
+                      mock.patch.object(occurrences[1], "_compact_profile", new=recomputed_profile),
+                      mock.patch.object(occurrences[1], "_get_many", new=point_preimages)):
                     roots = [engine.build(initial) for engine in occurrences]
                     equal_physical(roots)
                     roots = [engine.replace_source(selected_root, OwnerContentDelta(
@@ -687,10 +898,136 @@ class OwnerContentIndexTests(unittest.TestCase):
                 "combined_cache_charge_and_overbudget_refusal": 1, "page_close_and_continuation": 1,
                 "growth_height": root["height"], "growth_memberships": len(values)}
 
+    def _compact_logical_size_guards(self):
+        """Exact old full encoding remains the cache-charge oracle."""
+        with closing(sqlite3.connect(":memory:")) as connection:
+            packed = _PageObjectFixture(connection)
+            engine = pages_module.PageTree(packed, page_bytes=512, compact_page_keys=True)
+            scope = engine._OVERFLOW
+            cases = [[], [((), {"chunk": "empty key"})],
+                [(("Straße\n\\\"Σ", 2 ** 80), {"chunk": "İ\t", "negative": -123})],
+                [((number,), {"chunk": "no common prefix", "ordinal": number}) for number in range(12)],
+                [(("prefix",), {"chunk": "empty suffix"}),
+                 (("prefix", 0), {"chunk": "nonempty suffix"})],
+                [(("shared\n\\\"Σ", 2 ** 80, number),
+                  {"chunk": "Straße İ ζ\t", "nested": [None, True, -number, {"x": "a\\b"}]})
+                 for number in range(96)]]
+            checked_kinds = set()
+            for entries in cases:
+                # Constructed pending bodies can still hold domain mappings.
+                # They must not reach arithmetic based on persisted raw size.
+                with engine._operation(), mock.patch.object(engine, "_compact_logical_size",
+                        side_effect=AssertionError("pending body entered decoded accounting")):
+                    root = engine._tree(scope, entries)
+                    engine._node(root, scope)
+                    engine._commit(root)
+                original_rows = connection.execute(
+                    "SELECT digest,kind,body FROM packed_posting_experiment ORDER BY digest").fetchall()
+                observations = []
+                for byte_limit in (2 * 1024 * 1024, 400):
+                    for full_encoding in (True, False):
+                        packed.node_reads = 0
+                        reader = pages_module.PageTree(packed, page_bytes=512, compact_page_keys=True,
+                            cache_items_limit=3, cache_bytes_limit=byte_limit)
+                        original_size = reader._compact_logical_size
+                        charges = []
+                        def size(body, logical, physical_size, *, encode_size):
+                            actual = original_size(body, logical, physical_size, encode_size=encode_size)
+                            expected = len(encode_size(logical))
+                            self.assertEqual(actual, expected)
+                            self.assertEqual(physical_size, len(encode_size(body)))
+                            checked_kinds.add(body["kind"])
+                            charges.append(actual)
+                            return expected if full_encoding else actual
+                        with reader._operation(), mock.patch.object(reader, "_compact_logical_size", new=size):
+                            self.assertEqual(list(reader._items(root, scope)), entries)
+                            for key, (record, _charge) in reader._cache.items():
+                                if key[0] == "object" and record.logical_body is not None:
+                                    self.assertEqual(record.cache_size, len(canonical_json_bytes(record.body))
+                                        + len(canonical_json_bytes(record.logical_body)) + reader._VALIDATION_FLAG_BYTES)
+                        observations.append((packed.node_reads, charges, reader.peak_cache_items, reader.peak_cache_bytes))
+                        self.assertGreater(packed.node_reads, 0)
+                        self.assertEqual((reader._cache, reader._pending, reader._depth), ({}, {}, 0))
+                        self.assertLessEqual(reader.peak_cache_bytes, byte_limit)
+                    # Every load, charge and eviction-driving peak agrees with
+                    # full encoding, including an over-budget expanded view.
+                    reference, candidate = observations[-2:]
+                    self.assertEqual(reference, candidate)
+                self.assertEqual(connection.execute(
+                    "SELECT digest,kind,body FROM packed_posting_experiment ORDER BY digest").fetchall(), original_rows)
+            self.assertEqual(checked_kinds, {"range-cell", "range-branch"})
+
     def test_compact_page_key_codec_guards(self):
         self._native_json_guards()
         self._compact_page_guards()
+        self._compact_logical_size_guards()
         self._production_page_owner_guards()
+        self._physical_storage_codec_guards()
+
+    def _physical_storage_codec_guards(self):
+        from research_core.owner_content_storage import decode_page_bytes, encode_page_bytes
+
+        arguments = dict(profile_sha256=PROFILE, integrity_error=IndexIntegrityError,
+            table="storage_fixture", digest_column="digest", kind_column="kind",
+            body_column="body", domain="storage-fixture")
+        body = {"domain": "storage-fixture", "profile": PROFILE, "kind": "range-source",
+                "value": {"qualification": "Straße: finite result only; " * 100}}
+        raw = canonical_json_bytes(body)
+        digest = hashlib.sha256(raw).hexdigest()
+        packed = encode_page_bytes(raw, compressed=True)
+        self.assertIsInstance(packed, bytes)
+        self.assertLess(len(packed), len(raw))
+        self.assertEqual(decode_page_bytes(packed), raw)
+        self.assertEqual(decode_page_bytes(raw.decode("utf-8")), raw)
+        self.assertEqual(encode_page_bytes(b"{}", compressed=True), "{}")
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute("CREATE TABLE storage_fixture (digest TEXT PRIMARY KEY, kind TEXT, body TEXT)")
+            legacy = pages_module.PageObjectStore(connection, **arguments)
+            compressed = pages_module.PageObjectStore(connection, **arguments, compressed_storage=True)
+            legacy._persist(digest, "range-source", raw)
+            # An identical plaintext object remains shared rather than being
+            # rewritten merely because the new writer can compress it.
+            compressed._persist(digest, "range-source", raw)
+            self.assertEqual(compressed.nodes_written, 0)
+            self.assertEqual(compressed._load_record(digest, "range-source"), (body, len(raw)))
+            self.assertEqual(connection.execute("SELECT typeof(body) FROM storage_fixture").fetchone()[0], "text")
+            connection.execute("UPDATE storage_fixture SET body=?", (packed,))
+            compressed._persist(digest, "range-source", raw)
+            self.assertEqual(compressed.nodes_written, 0)
+            self.assertEqual(compressed._load_record(digest, "range-source"), (body, len(raw)))
+            with self.assertRaisesRegex(IndexIntegrityError, "invalid object storage"):
+                legacy._load_record(digest, "range-source")
+            # Authentication and cache accounting still use the uncompressed
+            # canonical bytes, never the shorter storage frame.
+            engine = pages_module.OccurrenceIndex(compressed)
+            with engine.operation():
+                self.assertEqual(engine._load(digest, "range-source"), body)
+                self.assertGreaterEqual(engine._cache_bytes, len(raw))
+            self.assertEqual(engine._cache_bytes, 0)
+            header, stream = packed[:8], packed[16:]
+            for malformed in (b"unknown", b"X" + packed[1:], packed[:-1], packed + b"tail",
+                              header + (len(raw) - 1).to_bytes(8, "big") + stream,
+                              header + (len(raw) + 1).to_bytes(8, "big") + stream,
+                              header + bytes(8) + stream):
+                connection.execute("UPDATE storage_fixture SET body=?", (malformed,))
+                with self.assertRaisesRegex(IndexIntegrityError, "invalid object storage"):
+                    compressed._load_record(digest, "range-source")
+            noncanonical = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            connection.execute("UPDATE storage_fixture SET body=?",
+                               (encode_page_bytes(noncanonical, compressed=True),))
+            with self.assertRaisesRegex(IndexIntegrityError, "authentication failed"):
+                compressed._load_record(digest, "range-source")
+            connection.execute("DELETE FROM storage_fixture")
+            with connection:
+                plain_root = pages_module.OccurrenceIndex(legacy).empty_root(persist=True)
+            rows = connection.execute("SELECT digest,kind,body FROM storage_fixture ORDER BY digest").fetchall()
+            connection.execute("DELETE FROM storage_fixture")
+            with connection:
+                compressed_root = pages_module.OccurrenceIndex(compressed).empty_root(persist=True)
+            self.assertEqual(plain_root, compressed_root)
+            self.assertEqual([(d, k, decode_page_bytes(v)) for d, k, v in rows],
+                             [(d, k, decode_page_bytes(v)) for d, k, v in connection.execute(
+                                 "SELECT digest,kind,body FROM storage_fixture ORDER BY digest")])
 
     def _production_page_owner_guards(self):
         """The extracted owner receives schema/profile/error; it creates none."""
@@ -741,8 +1078,88 @@ class OwnerContentIndexTests(unittest.TestCase):
             connection.rollback()
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM production_page_fixture").fetchone()[0], 0)
 
+    def _event_fusion_guards(self):
+        with closing(sqlite3.connect(":memory:")) as connection:
+            packed = _PageObjectFixture(connection)
+            def view():
+                return pages_module.OccurrenceIndex(packed, page_bytes=256)
+            experiment = view()
+            scope = experiment._scope("events")
+            values = [((ordinal,), {"present": True}) for ordinal in range(128)]
+            connection.execute("BEGIN")
+            with experiment._operation():
+                root = experiment._commit(experiment._tree(scope, values))
+            connection.commit()
+            def rows():
+                return connection.execute("SELECT digest,kind,body FROM packed_posting_experiment ORDER BY digest").fetchall()
+            original_rows = rows()
+            self.assertGreaterEqual(root["height"], 2)
+            cases = ({}, {(0,): {"present": True}, (256,): None},
+                {(0,): {"present": False}, (40,): {"present": True}, (100,): None, (256,): {"present": True}},
+                {key: None for key, _value in values})
+            for targets in cases:
+                results = []
+                for fused in (False, True):
+                    connection.execute("BEGIN")
+                    engine = view()
+                    with engine._operation():
+                        after = (engine._replace_event_targets(root, targets) if fused else
+                                 _unfused_event_targets(engine, root, targets))
+                        engine._commit(after)
+                    results.append((after, rows()))
+                    if not targets or targets == cases[1]:
+                        self.assertIs(after, root)
+                        self.assertEqual(rows(), original_rows)
+                    connection.rollback()
+                    self.assertEqual(rows(), original_rows)
+                self.assertEqual(*results)
+            # The ordinary expected-old guard still applies if an upstream
+            # reader supplies an inconsistent value after authenticating it.
+            engine = view()
+            many = engine._get_many
+            def wrong_preimage(tree, selected_scope, keys):
+                found = many(tree, selected_scope, keys)
+                if (0,) in found:
+                    found[(0,)] = {"present": False}
+                return found
+            connection.execute("BEGIN")
+            with self.assertRaisesRegex(IndexIntegrityError, "preimage differs"):
+                with engine._operation(), mock.patch.object(engine, "_get_many", new=wrong_preimage):
+                    engine._replace_event_targets(root, {(0,): None})
+            self.assertEqual((engine._depth, engine._cache, engine._pending), (0, {}, {}))
+            connection.rollback()
+            self.assertEqual(rows(), original_rows)
+            # Corrupt a late routed leaf and, separately, a non-routed sibling
+            # in that same late branch. Earlier changed leaves may already be
+            # staged; failure must clear operation state and caller rollback
+            # must restore every stored byte.
+            with experiment._operation():
+                parent = root
+                while parent["height"] > 1:
+                    parent = experiment._node(parent, scope, children=False)["children"][-1]
+                siblings = experiment._node(parent, scope, children=False)["children"]
+            self.assertGreaterEqual(len(siblings), 2)
+            damaged = siblings[-1]
+            for target in (damaged, siblings[-2]):
+                connection.execute("BEGIN")
+                connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (damaged["digest"],))
+                engine, packed_calls = view(), []
+                pack = engine._pack
+                def record_pack(selected_scope, kind, items):
+                    packed_calls.append(kind)
+                    return pack(selected_scope, kind, items)
+                targets = {(0,): {"present": False}, tuple(target["first"]): {"present": True}}
+                with self.assertRaises(IndexIntegrityError):
+                    with engine._operation(), mock.patch.object(engine, "_pack", new=record_pack):
+                        engine._replace_event_targets(root, targets)
+                self.assertTrue(packed_calls)
+                self.assertEqual((engine._depth, engine._cache, engine._pending), (0, {}, {}))
+                connection.rollback()
+                self.assertEqual(rows(), original_rows)
+
     def test_occurrence_index_source_updates_and_fault_guards(self):
         """Exercise selected-index updates and faults without prototype comparisons."""
+        self._event_fusion_guards()
         from research_core import owner_content_access as access_module
         from research_core.owner_content_access import OwnerContentDelta, SourceProjection, capture_source_projections, source_entries
 
@@ -801,8 +1218,10 @@ class OwnerContentIndexTests(unittest.TestCase):
                             if variant in item.fields and text.casefold() in item.fields[variant]["content"].casefold())
             prefix = ("lexical", PROJECT, MISSION, selected, variant, "context", "content")
             reader, found, cursor = _OccurrenceSearchFixture(experiment, root), [], None
+            pages = 0
             while True:
                 page, more = reader.page(prefix, text, 1, after=cursor)
+                pages += 1
                 found.extend(posting.key for posting in page)
                 if not more:
                     break
@@ -810,6 +1229,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self.assertNotEqual(cursor, page[-1].key)
                 cursor = page[-1].key
             self.assertEqual(found, wanted)
+            return pages, len(found)
 
         with closing(sqlite3.connect(":memory:")) as connection:
             packed = _PageObjectFixture(connection)
@@ -819,25 +1239,25 @@ class OwnerContentIndexTests(unittest.TestCase):
             bootstrap_buffers = dict(experiment.bootstrap_buffers)
             roots = [root]
             for removals, additions, source_delta in deltas:
-                # Observe the existing source updates, not another
-                # replay. Recursive _get calls are not new probes.
-                original_get, get_depth, probes = experiment._get, 0, {}
+                # Observe one outer batch, not recursive path partitions.
+                # Every negative preimage from the old point route survives.
+                original_get_many, get_depth, probes = experiment._get_many, 0, {}
 
-                def ordered_event_get(tree, scope, key):
+                def ordered_event_get_many(tree, scope, keys):
                     nonlocal get_depth
                     outer = get_depth == 0
                     get_depth += 1
                     try:
-                        value = original_get(tree, scope, key)
+                        found = original_get_many(tree, scope, keys)
                     finally:
                         get_depth -= 1
                     if outer and scope == experiment._scope("events"):
-                        identity = key[:4] + key[6:]
-                        probes.setdefault(identity, []).append(key)
-                        # These three updates add fresh retained keys;
-                        # negative preimages must still be read.
-                        self.assertIsNone(value)
-                    return value
+                        self.assertEqual(set(found), set(keys))
+                        for key in keys:
+                            identity = key[:4] + key[6:]
+                            probes.setdefault(identity, []).append(key)
+                            self.assertIsNone(found[key])
+                    return found
 
                 identities = {directory[1:3] + directory[4:] + posting.key[1:]
                               for directory, posting in additions
@@ -847,7 +1267,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                     if directory[0] == "lexical"
                     and (directory[1], directory[2], directory[4], directory[5], posting.key[1]) == identity[:-1]})
                     for identity in identities}
-                with (mock.patch.object(experiment, "_get", new=ordered_event_get),
+                with (mock.patch.object(experiment, "_get_many", new=ordered_event_get_many),
                       mock.patch.object(access_module, "source_entries", side_effect=AssertionError("expanded source update")),
                       mock.patch.object(index_module, "entries_for_fields", side_effect=AssertionError("lexical Posting update")),
                       mock.patch.object(experiment, "_logical_scopes", side_effect=AssertionError("Posting reconstruction update"))):
@@ -1546,7 +1966,194 @@ class OwnerContentIndexTests(unittest.TestCase):
         )
         return digest
 
+    def _inline_occurrence_position_runs_preserve_legacy_roots(self):
+        from research_core.owner_content_access import OwnerContentDelta
+
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute("CREATE TABLE owner_content_index_node ("
+                               "node_digest TEXT PRIMARY KEY, node_kind TEXT, node_json TEXT)")
+            with mock.patch.object(self, "connection", connection):
+                original = self._source("evidence.inline-runs", "a" * 300 + "needle",
+                                        variant=("root", "delegated"))
+                irregular = self._source("evidence.inline-irregular",
+                    "".join("z" + "q" * gap for gap in range(1, 14)), variant=("root", "delegated"))
+                initial = tuple((scope, source) for scope in ("current_at_cut", "retained_history")
+                                for source in (original, irregular))
+
+                def legacy_payload(engine, positions, **_options):
+                    value = engine._position_payload(positions)
+                    return {"positions": positions} if value is None else value[0]
+
+                # Use the former real writer's threshold, not fabricated roots,
+                # to retain absolute vectors alongside newly compact revisions.
+                with mock.patch.object(pages_module.OccurrenceIndex, "_occurrence_position_payload",
+                                       new=legacy_payload):
+                    old = self._publish(initial)
+                old_rows = self._rows()
+
+                def payload(descriptor, source, gram, variant="root"):
+                    view = self._view(descriptor)
+                    engine = view._engine
+                    owner = (PROJECT, MISSION, variant, "evidence", source.identity)
+                    with view.operation():
+                        roots = engine._roots(descriptor["root"])
+                        binding = engine._get(roots["occurrences"], engine._scope("occurrences"),
+                                              owner + (source.revision,))
+                        return engine._get(binding["map"], engine._map_scope(owner), ("content", gram))
+
+                self.assertEqual(payload(old, original, "a"), {"positions": list(range(300))})
+                engine = self._view(old)._engine
+                self.assertIsNone(engine._position_payload(list(range(300))))
+                compact = engine._occurrence_position_payload(list(range(300)))
+                self.assertEqual(compact, {"first": 0, "count": 300, "gaps": [[1, 299]]})
+                self.assertLess(len(canonical_json_bytes(compact)),
+                                len(canonical_json_bytes({"positions": list(range(300))})))
+                # Native serialization skips only normalization of values the
+                # lexical derivation already creates as strict integer lists.
+                for positions in ([], [0], [9, 10], list(range(8)), list(range(95, 115)),
+                                  list(range(990, 1110, 3)), [0, 1, 3, 6, 10, 15, 21, 28],
+                                  [10 ** 20 + ordinal * 101 for ordinal in range(12)]):
+                    exact = {"positions": positions}
+                    raw = canonical_json_bytes(exact)
+                    self.assertEqual(pages_module._native_json_bytes(exact), raw)
+                    self.assertEqual(engine._run_length_position_payload(positions, raw),
+                        engine._run_length_position_payload(positions, raw,
+                                                           serialize=pages_module._native_json_bytes))
+                for first, runs in ((0, []), (9, [[1, 3]]),
+                                    (99, [[1, 2], [10, 3], [101, 4]])):
+                    expected, cursor = [first], first
+                    for gap, count in runs:
+                        expected.extend(cursor + gap * ordinal for ordinal in range(1, count + 1))
+                        cursor += gap * count
+                    encoded = {"first": first, "count": len(expected), "gaps": runs}
+                    self.assertEqual(engine._expand_position_runs(first, runs), expected)
+                    self.assertEqual(engine._vector_positions(encoded,
+                        self._prefix() + ("a",), expected[-1] + 1), expected)
+                # Invalid/ill-typed runs are refused before the range path.
+                with mock.patch.object(engine, "_expand_position_runs",
+                                       side_effect=AssertionError("invalid run reached expansion")):
+                    for runs in ([[0, 1]], [[-1, 1]], [[True, 1]], [[1.0, 1]],
+                                 [[1, True]], [[1, 0]], [[1, 1], [1, 1]]):
+                        with self.assertRaises(IndexIntegrityError):
+                            engine._vector_positions({"first": 0, "count": 2, "gaps": runs},
+                                                     self._prefix() + ("a",), 100)
+                with mock.patch.object(engine, "_run_length_position_payload",
+                                       side_effect=AssertionError("tiny vector derived runs")):
+                    self.assertEqual(engine._occurrence_position_payload([1, 4]), {"positions": [1, 4]})
+                with mock.patch.object(pages_module, "_same_json", wraps=pages_module._same_json) as same:
+                    previous = {"positions": [1, 5]}
+                    self.assertEqual(engine._occurrence_position_payload([1, 4], previous=previous),
+                                     {"positions": [1, 4]})
+                    self.assertEqual(same.call_args_list.count(mock.call(previous, {"positions": [1, 4]})), 1)
+                ill_typed = {"positions": [True, 4]}
+                self.assertIsNot(engine._occurrence_position_payload([1, 4], previous=ill_typed), ill_typed)
+                tiny_old = {"first": 1, "count": 2, "gaps": [[3, 1]]}
+                self.assertIs(engine._occurrence_position_payload([1, 4], previous=tiny_old,
+                    directory=self._prefix() + ("a",), previous_field_length=5), tiny_old)
+                self.assertEqual(engine._occurrence_position_payload([0, 1, 3, 6, 10, 15, 21, 28]),
+                                 {"positions": [0, 1, 3, 6, 10, 15, 21, 28]})
+
+                # First touch must not opportunistically reencode equal old
+                # maps: an exact replay retains its root and adds no objects.
+                connection.execute("BEGIN")
+                replay = self._view(old)
+                self.assertEqual(replay.apply_delta(OwnerContentDelta(
+                    added_current=(original, irregular), added_retained=(original, irregular))), old)
+                self.assertEqual(replay.nodes_written, 0)
+                self.assertEqual(self._rows(), old_rows)
+                connection.commit()
+
+                shifted = self._source(original.identity, "x" + original.fields["root"]["content"],
+                                       revision=2, variant=("root", "delegated"))
+                connection.execute("BEGIN")
+                new = self._view(old).apply_delta(OwnerContentDelta(
+                    removed_current=(original,), added_current=(shifted,), added_retained=(shifted,)))
+                connection.commit()
+                for variant in ("root", "delegated"):
+                    self.assertEqual(payload(old, original, "a", variant), {"positions": list(range(300))})
+                    self.assertEqual(payload(new, shifted, "a", variant),
+                                     {"first": 1, "count": 300, "gaps": [[1, 299]]})
+                    self.assertIn("positions", payload(new, irregular, "z", variant))
+                    for descriptor, retained, current in (
+                        (old, (original, irregular), (original, irregular)),
+                        (new, (original, irregular, shifted), (irregular, shifted)),
+                    ):
+                        for scope, sources in (("retained_history", retained), ("current_at_cut", current)):
+                            for query in ("a", "aaa", "xaaa", "needle", "zqq", "not-present"):
+                                expected = tuple(sorted(("evidence", source.identity, source.revision)
+                                    for source in sources if query.casefold() in source.fields[variant]["content"].casefold()))
+                                self.assertEqual(self._keys(descriptor, query, scope=scope, variant=variant), expected)
+                self.assertTrue(all(self._rows()[digest] == row for digest, row in old_rows.items()))
+                self._audit(old, initial)
+                self._audit(new, tuple(("retained_history", source) for source in (original, irregular, shifted))
+                            + tuple(("current_at_cut", source) for source in (irregular, shifted)))
+
+        # Exercise the bootstrap chooser too; an isolated fresh index already
+        # supports this representation without reencoding any retained pages.
+        with closing(sqlite3.connect(":memory:")) as fresh_connection:
+            fresh_connection.execute("CREATE TABLE owner_content_index_node ("
+                                     "node_digest TEXT PRIMARY KEY, node_kind TEXT, node_json TEXT)")
+            with mock.patch.object(self, "connection", fresh_connection):
+                fresh = self._publish(initial)
+                self.assertEqual(payload(fresh, original, "a"),
+                                 {"first": 0, "count": 300, "gaps": [[1, 299]]})
+                self._audit(fresh, initial)
+
+    def _shorter_field_compares_compact_preimage_at_its_original_extent(self):
+        from research_core.owner_content_access import OwnerContentDelta
+
+        old_positions = tuple(range(0, 701, 100))
+        new_positions = (0, 1, 3, 6, 10, 15, 21, 28)
+        old_text = "".join("b" if offset in old_positions else "q" for offset in range(703))
+        new_text = "".join("b" if offset in new_positions else "q" for offset in range(31))
+        old = self._source("evidence.shorter-field", old_text, variant=("root", "delegated"))
+        new = self._source(old.identity, new_text, revision=2, variant=("root", "delegated"))
+        original = self._publish(tuple((scope, old) for scope in ("current_at_cut", "retained_history")))
+        view = self._view(original)
+        engine = view._engine
+        compact = {"first": 0, "count": 8, "gaps": [[100, 7]]}
+        owner = (PROJECT, MISSION, "root", "evidence", old.identity)
+        with view.operation():
+            roots = engine._roots(original["root"])
+            binding = engine._get(roots["occurrences"], engine._scope("occurrences"), owner + (1,))
+            self.assertEqual(engine._get(binding["map"], engine._map_scope(owner), ("content", "b")), compact)
+        # Keep equal compact facts without rewriting and reject malformed old
+        # vectors using their real extent, rather than skipping validation.
+        self.assertIs(engine._occurrence_position_payload(list(old_positions), previous=compact,
+            directory=self._prefix() + ("b",), previous_field_length=len(old_text)), compact)
+        with self.assertRaisesRegex(IndexIntegrityError, "compact positions exceed their field"):
+            engine._occurrence_position_payload(list(new_positions),
+                previous={"first": 0, "count": 8, "gaps": [[101, 7]]},
+                directory=self._prefix() + ("b",), previous_field_length=len(old_text))
+        # This real update uses the old occurrence as the new revision's map
+        # anchor. Both vectors are valid; only their offsets/field sizes differ.
+        self.connection.execute("BEGIN")
+        updated = view.apply_delta(OwnerContentDelta(
+            removed_current=(old,), added_current=(new,), added_retained=(new,)))
+        self.connection.commit()
+        for variant in ("root", "delegated"):
+            for descriptor, scope, source, positions, length in (
+                (original, "current_at_cut", old, old_positions, len(old_text)),
+                (updated, "retained_history", old, old_positions, len(old_text)),
+                (updated, "retained_history", new, new_positions, len(new_text)),
+                (updated, "current_at_cut", new, new_positions, len(new_text)),
+            ):
+                posting = self._view(descriptor).posting(
+                    self._prefix(scope=scope, variant=variant) + ("b",),
+                    ("evidence", source.identity, source.revision))
+                self.assertEqual((posting.positions, posting.field_length), (positions, length))
+            self.assertEqual(self._keys(updated, "b", scope="current_at_cut", variant=variant),
+                             (("evidence", new.identity, 2),))
+            self.assertEqual(self._keys(updated, "b", scope="retained_history", variant=variant),
+                             (("evidence", old.identity, 1), ("evidence", new.identity, 2)))
+
     def test_current_replacement_preserves_retained_memberships_and_every_old_root(self):
+        self._inline_occurrence_position_runs_preserve_legacy_roots()
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute("CREATE TABLE owner_content_index_node ("
+                               "node_digest TEXT PRIMARY KEY, node_kind TEXT, node_json TEXT)")
+            with mock.patch.object(self, "connection", connection):
+                self._shorter_field_compares_compact_preimage_at_its_original_extent()
         from research_core.owner_content_access import OwnerContentDelta
         identities = ("evidence.program", "evidence.sibling", "evidence.retired", "evidence.history")
         old = tuple(self._source(identity, "old lemma", variant=("root", "delegated"))

@@ -4,26 +4,25 @@
  */
 export const RH_OBSERVATION_SCHEMA_VERSION = 'rh_observation.v1' as const
 
-/** Reviewed display codes from the owning Python controller. Never display its raw stderr/message. */
-export const RH_CONTROLLER_CODE_MESSAGES = {
-  invalid_argument: 'The controller rejected the requested identity or selector.',
-  invalid_observation_selector: 'The observation selector does not match the controller contract.',
+/** Reviewed display codes from the owning Python observation reader. Never display its raw stderr/message. */
+export const RH_OBSERVATION_CODE_MESSAGES = {
+  invalid_argument: 'The observation reader rejected the requested identity or selector.',
+  invalid_observation_selector: 'The observation selector does not match the observation contract.',
   invalid_remote_result: 'The remote observation result failed its identity or data contract.',
-  remote_command_failed: 'The remote controller failed without a usable structured result.',
-  connection_config_missing: 'The dedicated RH controller connection is not configured.',
-  invalid_ssh_host: 'The configured RH controller host is invalid.',
-  invalid_ssh_user: 'The configured RH controller account is invalid.',
-  invalid_ssh_port: 'The configured RH controller port is invalid.',
-  ssh_identity_missing: 'The dedicated RH controller credential is unavailable.',
-  known_hosts_missing: 'The pinned RH controller host identity is unavailable.',
+  remote_command_failed: 'The remote observation process failed without a usable structured result.',
+  connection_config_missing: 'The dedicated RH administrator SSH connection is not configured.',
+  invalid_ssh_host: 'The configured RH administrator SSH host is invalid.',
+  invalid_ssh_user: 'The configured RH administrator SSH account is invalid.',
+  invalid_ssh_port: 'The configured RH administrator SSH port is invalid.',
+  ssh_identity_missing: 'The dedicated RH administrator SSH credential is unavailable.',
+  known_hosts_missing: 'The pinned RH administrator SSH host identity is unavailable.',
   ssh_launch_failed: 'The local RH connection process could not start.',
-  controller_operation_busy: 'Another protected controller operation is still active.',
   service_not_inactive: 'The selected RH Mission service is still active; historical diagnosis cannot begin.',
-  systemd_status_failed: 'The controller could not read the selected service state.',
+  systemd_status_failed: 'The observation reader could not read the selected service state.',
   systemd_status_invalid: 'The selected service state is incomplete or malformed.',
-  mission_binding_missing: 'The RH controller has no retained Mission binding.',
-  mission_binding_mismatch: 'The requested Mission differs from the controller-bound Mission.',
-  mission_binding_invalid: 'The controller Mission binding failed its data or path contract.',
+  mission_binding_missing: 'The RH application has no retained Mission binding.',
+  mission_binding_mismatch: 'The requested Mission differs from the bound Mission.',
+  mission_binding_invalid: 'The Mission binding failed its data or path contract.',
   mission_state_invalid: 'The retained Mission Host state failed its contract.',
   observation_module_invalid: 'The installed observation component failed its custody check.',
   observation_contract_invalid: 'The observation result failed its canonical contract.',
@@ -57,10 +56,10 @@ export const RH_CONTROLLER_CODE_MESSAGES = {
   diagnostic_source_unverified: 'The retained diagnostic source identity could not be verified.',
   diagnostic_source_mismatch: 'The diagnostic root does not match its retained Executive Epoch.',
 } as const
-export type RhControllerDiagnosticCode = keyof typeof RH_CONTROLLER_CODE_MESSAGES
+export type RhObservationDiagnosticCode = keyof typeof RH_OBSERVATION_CODE_MESSAGES
 
-export function isRhControllerDiagnosticCode(value: unknown): value is RhControllerDiagnosticCode {
-  return typeof value === 'string' && Object.hasOwn(RH_CONTROLLER_CODE_MESSAGES, value)
+export function isRhObservationDiagnosticCode(value: unknown): value is RhObservationDiagnosticCode {
+  return typeof value === 'string' && Object.hasOwn(RH_OBSERVATION_CODE_MESSAGES, value)
 }
 
 export interface RhObservationSelection {

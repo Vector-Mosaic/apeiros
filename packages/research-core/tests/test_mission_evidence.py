@@ -54,6 +54,7 @@ from research_core.mission_executive import (  # noqa: E402
 )
 from research_core.workspace_store import (  # noqa: E402
     IdentityKind,
+    RawCaptureArtifactUnavailableError,
     StaleCommandError,
     TypedWorkspaceId,
 )
@@ -199,6 +200,76 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             root_identity=self.store.paths.root_identity,
             canonical_authority_digest=authority_digest,
         )
+
+    def test_native_assignment_and_output_preserve_incident_text_through_custody_and_readback(
+        self,
+    ) -> None:
+        authority = self._open_direct_epoch()
+        assignment_id = "native-assignment.incident-research"
+        provenance = {
+            "kind": "native_host_observation",
+            "root_thread_id": "goal-thread:direct-native-evidence-test",
+            "parent_thread_id": "goal-thread:direct-native-evidence-test",
+            "child_thread_id": "goal-child.incident-research",
+        }
+        texts = {
+            "assignment": (
+                "Use matched-zero-same-disk-norm-and-positive-energy-2026-10-02\n"
+                "and inner-disk-bounded-analytic-hardy-norm-comparison-2026-10-02.\r\n"
+                "Keep the full signed residual distinct from its first term.\n"
+            ),
+            "output": (
+                "evidence:nested-disk-matched-zero-gamma-vector-gram-2026-10-02@1\n"
+                "D_p < 0 only on this slice; it does not lower-bound the complete residual.\n"
+                "The γ coefficients and the remaining qualification are unchanged.\n"
+            ),
+        }
+        for kind, text in texts.items():
+            with self.subTest(kind=kind):
+                payload = text.encode("utf-8")
+                capture = prepare_raw_capture(
+                    self.store,
+                    mission_id="mission.1",
+                    executive_epoch_id=authority.executive_epoch_id,
+                    capture_kind=kind,
+                    observation_id=f"native-observation.incident-{kind}",
+                    assignment_id=assignment_id,
+                    provenance=provenance,
+                    completion={"lifecycle": "completed"} if kind == "output" else None,
+                    artifacts=(RawCaptureArtifactInput(
+                        role=kind,
+                        logical_name=f"{kind}.txt",
+                        content_bytes=payload,
+                        media_type="text/plain",
+                        encoding="utf-8",
+                    ),),
+                )
+                first = commit_raw_capture(
+                    self.store, cas=self.cas, record=capture, lease=self.lease,
+                    actor="native-capture-boundary",
+                )
+                replay = commit_raw_capture(
+                    self.store, cas=self.cas, record=capture, lease=self.lease,
+                    actor="native-capture-boundary",
+                )
+                self.assertTrue(replay.replayed)
+                self.assertEqual(first.project_commit, replay.project_commit)
+                readback = read_raw_capture(self.store, capture_id=capture.capture_id)
+                self.assertEqual(readback.assignment_id, assignment_id)
+                self.assertEqual(readback.executive_epoch_id, authority.executive_epoch_id)
+                self.assertEqual(dict(readback.provenance), provenance)
+                descriptor, returned = self.store.read_raw_capture_artifact_bytes(
+                    cas=self.cas, mission_id="mission.1", capture_id=capture.capture_id,
+                    artifact_ordinal=0,
+                )
+                self.assertEqual(descriptor["blob_sha256"], hashlib.sha256(payload).hexdigest())
+                self.assertEqual(returned, payload)
+                with closing(sqlite3.connect(self.store.paths.database)) as connection:
+                    meanings = connection.execute(
+                        "SELECT COUNT(*) FROM evidence_capture_source WHERE capture_id = ?",
+                        (capture.capture_id,),
+                    ).fetchone()[0]
+                self.assertEqual(meanings, 0)
 
     def test_successor_capture_preserves_empty_binary_multi_artifact_and_late_output(
         self,
@@ -409,6 +480,12 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             ).fetchone()[0]
         self.assertEqual(automatic_meanings, 0)
         self.assertEqual(opaque_quarantine, "quarantined")
+        with self.assertRaises(RawCaptureArtifactUnavailableError) as restricted:
+            self.store.read_raw_capture_artifact_bytes(
+                cas=self.cas, mission_id="mission.1", capture_id=capture.capture_id,
+                artifact_ordinal=2,
+            )
+        self.assertEqual(restricted.exception.disposition, "quarantined")
 
     def test_file_backed_capture_preserves_distinct_aliases_of_one_exact_blob(
         self,

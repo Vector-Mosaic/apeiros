@@ -214,7 +214,7 @@ class EvidenceStoreTests(unittest.TestCase):
                 self.assertEqual(actual, payload[offset:offset + limit])
                 self.assertEqual(counts["opens"], 1)
                 self.assertEqual(counts["bytes"], len(payload))
-                # Canonical classification still needs the whole immutable
+                # This physical reader still materializes the whole immutable
                 # buffer. Bounded returned pages are not bounded allocation.
                 self.assertEqual(counts["read_sizes"], [len(payload) + 1])
             # A small prefix page may not hide corruption in the final chunk.
@@ -226,43 +226,76 @@ class EvidenceStoreTests(unittest.TestCase):
                 cas._read_verified_record_range(installed.record, offset_bytes=0, max_bytes=7)
             self.assertEqual(corrupt.exception.code, "blob_corrupt")
 
-    def test_verified_record_bytes_preserves_secret_scanner_and_integrity_precedence(self) -> None:
+    def test_ordinary_research_preserves_exact_bytes_without_lexical_rejection(self) -> None:
         boundary = 1024 * 1024
-        secret_payloads = (
-            b"x" * (boundary - 10) + b"-----BEGIN " b"PRIVATE KEY-----\nfixture",
-            ("x" * (boundary // 2 - 8) + "-----BEGIN " "PRIVATE KEY-----\nfixture").encode("utf-16-le"),
-            ("x" * (boundary // 2 - 8) + "-----BEGIN " "PRIVATE KEY-----\nfixture").encode("utf-16-be"),
-            # These cross more than the existing file scanner's overlap.
-            # A fixed raw-byte tail cannot preserve whole-buffer semantics.
-            b"client_secret" + b" " * (boundary + 4097) + b"=fixture",
-            b"api" + b"\x00" * (boundary + 4097) + b"_key=fixture",
-            b"-----BEGIN" + b" synthetic" * (boundary // 10 + 500) + b" PRIVATE KEY-----",
+        incident_text = (
+            "matched-zero-same-disk-norm-and-positive-energy-2026-10-02\n"
+            "inner-disk-bounded-analytic-hardy-norm-comparison-2026-10-02\n"
+            "evidence:nested-disk-matched-zero-gamma-vector-gram-2026-10-02@1\n"
+            "D_p < 0; this does not lower-bound the complete signed residual.\n"
+        )
+        # These are literal synthetic examples, not credentials. Keeping the
+        # former signatures proves removal, rather than a scientific-ID allowlist
+        # or a narrower speculative credential detector.
+        examples = (
+            b"authorization: bearer example\napi_key=example\napi-token=example\n"
+            b"secret_access_key=example\nclient_secret=example\nAccountKey=example\n"
+            b"cloudflare_api_token=example\nhcloud_token=example\nrailway_api_token=example\n"
+            b'"private_key": "example", "private_key_id": "example"\n'
+            b"-----BEGIN " b"PRIVATE KEY-----\n-----BEGIN " b"EC PRIVATE KEY-----\n"
+            b"-----BEGIN " b"OPENSSH PRIVATE KEY-----\n-----BEGIN " b"PGP PRIVATE KEY BLOCK-----\n"
+            b"AKIA" b"ABCDEFGHIJKLMNOP\nghp_abcdefghijklmnopqrstuvwxyz\nsk-abcdefghijklmnopqrstuvwxyz\n"
+        )
+        payloads = (
+            incident_text.encode("utf-8"),
+            incident_text.encode("utf-16-le"),
+            incident_text.encode("utf-16-be"),
+            examples,
+            b"x" * (boundary - 10) + incident_text.encode("utf-8") + examples,
         )
         with tempfile.TemporaryDirectory() as directory:
-            for index, payload in enumerate(secret_payloads):
-                with self.subTest(encoding=index):
-                    cas = evidence_cas(Path(directory) / str(index))
-                    installed = cas.ingest_bytes(
-                        payload, original_name="opaque.bin",
-                        quarantine_reason=QUARANTINE_REASON_OPAQUE_RESTRICTED,
+            root = Path(directory)
+            for index, payload in enumerate(payloads):
+                with self.subTest(payload=index):
+                    cas = evidence_cas(root / str(index))
+                    source = root / f"source-{index}.txt"
+                    source.write_bytes(payload)
+                    self.assertIsNone(cas.classify_exact_file_quarantine(
+                        source, expected_sha256=digest(payload), expected_length=len(payload),
+                        original_name=source.name, media_type="text/plain",
+                    ))
+                    installations = (
+                        cas.ingest_bytes(payload, original_name="native.txt"),
+                        cas.install(cas.stage_file(source, original_name="selected.txt")),
+                        cas.ingest_exact_file(
+                            source, expected_sha256=digest(payload), expected_length=len(payload),
+                            original_name="exact.txt", media_type="text/plain",
+                        ),
                     )
-                    forged_clear = replace(installed.record, quarantine_state="clear", quarantine_reason=None)
-                    for full_read in (False, True):
-                        with self.subTest(full_read=full_read), observed_cas_read(installed.path) as counts:
-                            with self.assertRaises(EvidenceStoreError) as secret:
+                    for installed in installations:
+                        self.assertEqual(installed.record.quarantine_state, "clear")
+                        self.assertIsNone(installed.record.quarantine_reason)
+                        cas.verify_record(installed.record)
+                        for full_read in (False, True):
+                            with self.subTest(full_read=full_read), observed_cas_read(installed.path) as counts:
                                 if full_read:
-                                    cas._read_verified_record_bytes(forged_clear)
+                                    actual = cas._read_verified_record_bytes(installed.record)
+                                    self.assertEqual(actual, payload)
                                 else:
-                                    cas._read_verified_record_range(forged_clear, offset_bytes=0, max_bytes=7)
-                        self.assertEqual(secret.exception.code, "secret_payload_requires_quarantine")
-                        self.assertEqual(counts["opens"], 1)
-                        self.assertEqual(counts["bytes"], len(payload))
+                                    actual = cas._read_verified_record_range(
+                                        installed.record, offset_bytes=0, max_bytes=7,
+                                    )
+                                    self.assertEqual(actual, payload[:7])
+                            self.assertEqual(counts["opens"], 1)
+                            self.assertEqual(counts["bytes"], len(payload))
 
+    def test_verified_record_bytes_rejects_corrupt_missing_and_truncated_content(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
             cas = evidence_cas(Path(directory) / "integrity-first")
-            secret = b"-----BEGIN " b"PRIVATE KEY-----\nfixture"
-            installed = cas.ingest_bytes(b"x" * len(secret), original_name="original.bin")
+            replacement = b"changed research content"
+            installed = cas.ingest_bytes(b"x" * len(replacement), original_name="original.bin")
             installed.path.chmod(0o600)
-            installed.path.write_bytes(secret)
+            installed.path.write_bytes(replacement)
             with self.assertRaises(EvidenceStoreError) as corrupt:
                 cas._read_verified_record_bytes(installed.record)
             self.assertEqual(corrupt.exception.code, "blob_corrupt")
@@ -385,8 +418,8 @@ class EvidenceStoreTests(unittest.TestCase):
             cas = evidence_cas(root / "workspace")
             ordinary = root / "ordinary.md"
             ordinary.write_bytes(b"one useful mathematical observation")
-            secret = root / "sealed.txt"
-            secret.write_bytes(b"-----BEGIN " b"PRIVATE KEY-----\nopaque fixture")
+            archive_content = root / "sealed.txt"
+            archive_content.write_bytes(b"PK\x03\x04opaque archive fixture")
             archive_named = root / "bundle.zip"
             archive_named.write_bytes(b"not actually an archive")
 
@@ -400,7 +433,7 @@ class EvidenceStoreTests(unittest.TestCase):
                 )
             )
             for path, media_type in (
-                (secret, "text/plain"),
+                (archive_content, "text/plain"),
                 (archive_named, "application/octet-stream"),
             ):
                 self.assertEqual(
@@ -909,7 +942,7 @@ class EvidenceStoreTests(unittest.TestCase):
                 tombstone_id="tombstone.security.invalid",
             )
 
-    def test_staged_blob_issuance_blocks_construction_replace_and_install_rescan_bypass(
+    def test_staged_blob_issuance_blocks_construction_and_replace(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -948,24 +981,6 @@ class EvidenceStoreTests(unittest.TestCase):
                 install_rejected.exception.code,
                 "staged_blob_authority_invalid",
             )
-
-            secret = b"client_secret=install-rescan-fixture"
-            with patch(
-                "research_core.evidence_store._contains_secret_like",
-                return_value=False,
-            ):
-                staged_secret = cas.stage_bytes(
-                    secret,
-                    original_name="rescan.txt",
-                )
-            staged_secret.verify_issued()
-            with self.assertRaises(EvidenceStoreError) as rescanned:
-                cas.install(staged_secret)
-            self.assertEqual(
-                rescanned.exception.code,
-                "secret_payload_requires_quarantine",
-            )
-            self.assertFalse(cas.path_for_digest(staged_secret.sha256).exists())
 
     def test_closure_issuance_distinguishes_verified_commit_from_read_rehydration(
         self,
@@ -1387,7 +1402,7 @@ class EvidenceStoreTests(unittest.TestCase):
             self.assertEqual(corrupt.exception.code, "blob_corrupt")
 
             quarantined = cas.ingest_bytes(
-                b"-----BEGIN " b"EC PRIVATE KEY-----\nrestricted",
+                b"ordinary-looking text with an explicit restricted disposition",
                 original_name="restricted.txt",
                 quarantine_reason=QUARANTINE_REASON_OPAQUE_RESTRICTED,
             )
@@ -1401,6 +1416,10 @@ class EvidenceStoreTests(unittest.TestCase):
                     canonical_pre_state={"sha256": digest("canonical")},
                 )
             self.assertEqual(denied.exception.code, "evidence_closure_invalid")
+            self.assertEqual(quarantined.record.quarantine_state, "quarantined")
+            self.assertEqual(
+                quarantined.record.quarantine_reason, QUARANTINE_REASON_OPAQUE_RESTRICTED,
+            )
             unavailable = replace(
                 quarantined.record,
                 quarantine_state="clear",
@@ -1420,7 +1439,7 @@ class EvidenceStoreTests(unittest.TestCase):
                 unavailable_error.exception.code, "evidence_closure_invalid"
             )
 
-    def test_path_archive_expanded_secret_and_bulk_import_attacks_are_rejected(
+    def test_path_archive_and_bulk_import_attacks_are_rejected(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1452,46 +1471,6 @@ class EvidenceStoreTests(unittest.TestCase):
                 ):
                     cas.stage_bytes(archive, original_name="renamed.bin")
                 self.assertEqual(captured.exception.code, "archive_payload_forbidden")
-            secret_cases = (
-                b"-----BEGIN " b"EC PRIVATE KEY-----",
-                b"-----BEGIN " b"DSA PRIVATE KEY-----",
-                b"-----BEGIN " b"OPENSSH PRIVATE KEY-----",
-                b"-----BEGIN " b"PGP PRIVATE KEY BLOCK-----",
-                b"AKIA" b"ABCDEFGHIJKLMNOP",
-                b"client_secret=not-real",
-                b'"private_key": "not-real"',
-                b"AccountKey=not-real",
-                b"RAILWAY_API_TOKEN=not-real-but-secret",
-                b"ghp_abcdefghijklmnopqrstuvwxyz",
-                b"x" * 8192 + b"-----BEGIN " b"PRIVATE KEY-----",
-                "-----BEGIN " "PRIVATE KEY-----\nsecret".encode("utf-16-le"),
-                "-----BEGIN " "PRIVATE KEY-----\nsecret".encode("utf-16-be"),
-            )
-            for index, secret in enumerate(secret_cases):
-                with (
-                    self.subTest(index=index),
-                    self.assertRaises(EvidenceStoreError) as captured,
-                ):
-                    cas.stage_bytes(secret, original_name=f"secret-{index}.txt")
-                self.assertEqual(
-                    captured.exception.code, "secret_payload_requires_quarantine"
-                )
-            quarantined = cas.ingest_bytes(
-                "-----BEGIN " "PRIVATE KEY-----\nsecret".encode("utf-16-le"),
-                original_name="encoded-secret.bin",
-                quarantine_reason=QUARANTINE_REASON_OPAQUE_RESTRICTED,
-            )
-            forged_clear = replace(
-                quarantined.record,
-                quarantine_state="clear",
-                quarantine_reason=None,
-            )
-            with self.assertRaises(EvidenceStoreError) as reclassified:
-                cas.verify_record(forged_clear)
-            self.assertEqual(
-                reclassified.exception.code,
-                "secret_payload_requires_quarantine",
-            )
             artifacts = root / "artifacts"
             artifacts.mkdir()
             (artifacts / "one.txt").write_text("one", encoding="utf-8")

@@ -72,6 +72,11 @@ def loads_strict_json_object(raw: bytes | str) -> Mapping[str, Any]:
 def json_compatible(value: Any) -> Any:
     """Normalize immutable/domain containers into deterministic JSON values."""
 
+    # Exact builtin leaves already have their final meaning. Scalar-derived
+    # Enums/dataclasses still require the domain routes below; containers must
+    # still normalize every descendant and stringify their mapping keys.
+    if value is None or type(value) in (str, int, float, bool):
+        return value
     if isinstance(value, Enum):
         return json_compatible(value.value)
     if isinstance(value, Mapping):

@@ -1,7 +1,7 @@
 """Store-internal authenticated compact owner-content pages.
 
-No table creation, source authorization, profile selection or transaction
-commit occurs here. The owning Store supplies those boundaries. The index
+No protected-Store schema creation, source authorization, profile selection or
+transaction commit occurs here. The owning Store supplies those boundaries. The index
 facade imports this module lazily because shared logical primitives remain in
 owner_content_index.
 """
@@ -21,17 +21,22 @@ from itertools import pairwise, zip_longest
 from types import MappingProxyType, SimpleNamespace
 
 from . import owner_content_index as index_module
-from .json_support import canonical_json_bytes
+from .json_support import canonical_json_bytes, json_compatible
 from .observability import report_preparation_progress
+from .operation_timing import operation_timing_stage
+from .owner_content_storage import (
+    decode_page_bytes, encode_page_bytes, frame_page_lifetime, page_reference_count,
+)
 
 _SOURCE_FIELDS = ("reference", "payload_digest", "origin_commit", "source_origin_commit", "metadata")
 
 
 def _native_json_bytes(value):
-    """Encode caller-proven builtin JSON, without domain normalization.
+    """Encode caller-proven JSON-ready values, without domain normalization.
 
-    Only strict-decoded trees (and closed, explicitly typed scalar records)
-    qualify. This is not a validator or a replacement for canonical_json_bytes:
+    Strict-decoded trees, closed explicitly typed scalar records, and the
+    canonical owner's already-normalized values qualify. This is not a
+    validator or a replacement for canonical_json_bytes:
     domain mappings and non-string object keys still require its normalization.
     Keep these options byte-identical to that owner's final JSON encoding.
     """
@@ -56,7 +61,8 @@ class PageObjectStore:
     """Connection-bound immutable object persistence; schema remains caller-owned."""
 
     def __init__(self, connection, *, profile_sha256, integrity_error, table,
-                 digest_column, kind_column, body_column, domain):
+                 digest_column, kind_column, body_column, domain, compressed_storage=False,
+                 current_root_storage=False):
         names = (table, digest_column, kind_column, body_column)
         if any(type(name) is not str or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None for name in names):
             raise ValueError("invalid owner content object SQL identifier")
@@ -64,21 +70,42 @@ class PageObjectStore:
             raise ValueError("invalid owner content object profile/domain")
         if not callable(integrity_error):
             raise TypeError("integrity_error must be callable")
+        if type(compressed_storage) is not bool or type(current_root_storage) is not bool:
+            raise TypeError("storage capabilities must be boolean")
         self.connection = connection
+        self.compressed_storage = compressed_storage
+        self.current_root_storage = current_root_storage
+        self.table, self.digest_column, self.body_column = table, digest_column, body_column
         self.profile_sha256, self.integrity_error, self._DOMAIN = profile_sha256, integrity_error, domain
         self.node_reads = self.nodes_written = 0
         self._insert_sql = f"INSERT INTO {table} ({digest_column},{kind_column},{body_column}) VALUES (?,?,?) ON CONFLICT DO NOTHING"
         self._select_sql = f"SELECT {kind_column},{body_column} FROM {table} WHERE {digest_column}=?"
+        self._update_sql = f"UPDATE {table} SET {body_column}=? WHERE {digest_column}=? AND {body_column}=?"
+        self._delete_sql = f"DELETE FROM {table} WHERE {digest_column}=?"
 
     def _persist(self, digest, kind, raw):
         if self.connection is None:
             raise self.integrity_error("owner content pages: persistence requires a connection")
-        inserted = self.connection.execute(self._insert_sql, (digest, kind, raw.decode("utf-8"))).rowcount
+        stored = encode_page_bytes(raw, compressed=self.compressed_storage)
+        if self.current_root_storage:
+            stored = frame_page_lifetime(stored, 0)
+        inserted = self.connection.execute(self._insert_sql, (digest, kind, stored)).rowcount
         self.nodes_written += int(bool(inserted))
         if not inserted:
             previous = self.connection.execute(self._select_sql, (digest,)).fetchone()
-            if previous is None or tuple(previous) != (kind, raw.decode("utf-8")):
+            if previous is None or previous[0] != kind or self._stored_bytes(previous[1]) != raw:
                 raise self.integrity_error("owner content pages: persisted object collision")
+        return bool(inserted)
+
+    def _stored_bytes(self, value):
+        try:
+            if (page_reference_count(value) is not None) != self.current_root_storage:
+                raise ValueError("page lifetime frame differs from its admitted generation")
+            if not self.compressed_storage and type(value) is not str:
+                raise ValueError("compressed object requires its admitted storage generation")
+            return decode_page_bytes(value)
+        except (TypeError, ValueError, UnicodeError) as exc:
+            raise self.integrity_error("owner content pages: invalid object storage") from exc
 
     def _store(self, kind, **payload):
         body = {"domain": self._DOMAIN, "profile": self.profile_sha256, "kind": kind, **payload}
@@ -97,16 +124,32 @@ class PageObjectStore:
         row = self.connection.execute(self._select_sql, (digest,)).fetchone()
         if row is None:
             raise self.integrity_error("owner content pages: referenced object is absent")
+        stored_raw = self._stored_bytes(row[1])
         try:
-            body = index_module.loads_strict_json_object(row[1])
+            text = row[1] if type(row[1]) is str else stored_raw.decode("utf-8")
+            body = index_module.loads_strict_json_object(text)
             raw = _native_json_bytes(body)
         except (ValueError, TypeError, UnicodeError) as exc:
             raise self.integrity_error("owner content pages: invalid object JSON") from exc
         if (row[0] != kind or body.get("kind") != kind or body.get("domain") != self._DOMAIN
-                or body.get("profile") != self.profile_sha256 or raw.decode("utf-8") != row[1]
+                or body.get("profile") != self.profile_sha256 or raw != stored_raw
                 or hashlib.sha256(raw).hexdigest() != digest):
             raise self.integrity_error("owner content pages: object authentication failed")
         return body, len(raw)
+
+    def _lifetime_row(self, digest):
+        row = self.connection.execute(self._select_sql, (digest,)).fetchone()
+        if row is None:
+            raise self.integrity_error("owner content pages: lifetime reference is absent")
+        return row
+
+    def _set_references(self, digest, previous, count):
+        try:
+            framed = frame_page_lifetime(previous, count)
+        except (TypeError, ValueError) as exc:
+            raise self.integrity_error("owner content pages: invalid lifetime count") from exc
+        if self.connection.execute(self._update_sql, (framed, digest, previous)).rowcount != 1:
+            raise self.integrity_error("owner content pages: lifetime preimage changed")
 
 
 
@@ -115,15 +158,20 @@ class PageTree:
 
     The caller owns schema, transaction, profile and source authorization.
     Bootstrap spills whole-history ordering; individual sources/maps/vectors
-    and explicit deltas can still materialize. Cache charges are encoded
-    physical plus expanded views, not a bound on transient Python RSS.
+    and explicit deltas can still materialize. Cache charges are uncompressed
+    canonical plus expanded views, not a bound on transient Python RSS.
     """
 
     _OVERFLOW = ("overflow",)
     _SUMMARY = {"digest", "kind", "count", "first", "last", "height", "used_bytes"}
     _COMPACT_CODEC = "tuple-prefix-v1"
     _CHILD_FIELDS = ("digest", "kind", "count", "first", "last", "height", "used_bytes")
-    _VALIDATION_FLAG_BYTES = len(canonical_json_bytes({"basic": False, "children": False, "native_json": False}))
+    _COMPACT_MEMBER_BYTES = (len(canonical_json_bytes({"key_prefix": [], "page_codec": _COMPACT_CODEC}))
+                             - len(b"[]") - 1)
+    _LEAF_ROW_MEMBER_BYTES = sum(len(name) + 3 for name in ("key", "value"))
+    _BRANCH_ROW_MEMBER_BYTES = sum(len(name) + 3 for name in _CHILD_FIELDS)
+    _VALIDATION_FLAG_BYTES = len(canonical_json_bytes({"basic": False, "children": False, "native_json": False,
+                                                     "newly_persisted": False}))
 
     def __init__(self, packed, *, page_bytes=4096, compact_page_keys=True,
                  cache_items_limit=128, cache_bytes_limit=2 * 1024 * 1024):
@@ -182,7 +230,7 @@ class PageTree:
             self.peak_cache_bytes = max(self.peak_cache_bytes, self._cache_bytes)
         return value
 
-    def _write(self, kind, references=(), **payload):
+    def _write(self, kind, references=(), *, _normalized_page=None, **payload):
         if self._bootstrap_scratch is not None:
             # Bulk pages are final when sealed. Reuse the existing collision
             # owner, inside the caller's transaction; never commit here.
@@ -190,7 +238,15 @@ class PageTree:
                 self.bootstrap_buffers["pending_objects_peak"], len(self._pending))
             return self.packed._store(kind, **payload)
         body = {"domain": self.packed._DOMAIN, "profile": self.packed.profile_sha256, "kind": kind, **payload}
-        raw = canonical_json_bytes(body)
+        if _normalized_page is None:
+            raw = canonical_json_bytes(body)
+        else:
+            # This exact seal already normalized and encoded the page payload
+            # for its actual-size check. Normalize only the added envelope;
+            # keep the original domain-bearing body in pending custody below.
+            envelope = json_compatible({name: value for name, value in body.items()
+                                        if name not in _normalized_page})
+            raw = _native_json_bytes({**envelope, **_normalized_page})
         digest = hashlib.sha256(raw).hexdigest()
         previous = self._pending.get(digest)
         if previous is not None and previous[1] != raw:
@@ -214,7 +270,8 @@ class PageTree:
             # One body/validation record, not separate object/node/False/True
             # entries. Charge validation/provenance flags at their largest encoded
             # size; this is bounded encoded accounting, not a Python RSS claim.
-            record = SimpleNamespace(body=body, basic=False, children=False, native_json=native_json, logical_body=None,
+            record = SimpleNamespace(body=body, basic=False, children=False, native_json=native_json,
+                newly_persisted=False, logical_body=None,
                 cache_size=size + self._VALIDATION_FLAG_BYTES)
             self._remember(key, record, record.cache_size)
         return record
@@ -232,10 +289,185 @@ class PageTree:
             body, raw, references = self._pending[digest]
             for reference in references:
                 visit(reference)
-            self.packed._persist(digest, body["kind"], raw)
+            inserted = self.packed._persist(digest, body["kind"], raw)
+            resident = self._cache.get(("object", digest, body["kind"]))
+            if inserted and resident is not None:
+                # Only final-reachable new objects require zero-to-one edge
+                # activation. Merely warming an unchanged sibling does not.
+                resident[0].newly_persisted = True
 
         visit(root["digest"])
         return root
+
+    @operation_timing_stage("index_lifetime_edges")
+    def _object_references(self, digest, kind):
+        """Actual codec edges, including shared sources/maps and overflow trees."""
+        body = self._load(digest, kind)
+        if kind in {"range-source", "range-position-vector"}:
+            if set(body) != {"domain", "profile", "kind", "value"}:
+                raise self.integrity_error("owner content pages: invalid lifetime object")
+            encoded = body["value"]
+            self._decode(encoded)
+            return () if "inline" in encoded else (encoded["overflow"]["digest"],)
+        if kind not in {"range-cell", "range-branch"}:
+            raise self.integrity_error("owner content pages: unknown lifetime object")
+        summary = {name: digest if name == "digest" else body[name] for name in self._SUMMARY}
+        scope = tuple(body["scope"])
+        node = self._node(summary, scope, children=False)
+        if kind == "range-branch":
+            return tuple(child["digest"] for child in node["children"])
+        references = []
+        for item in node["entries"]:
+            encoded = item["value"]
+            if "overflow" in encoded:
+                references.append(encoded["overflow"]["digest"])
+            references.extend(self._value_references(scope, tuple(item["key"]), self._decode(encoded)))
+        return tuple(references)
+
+    def prepare_lifetime_reuse(self):
+        """Keep only byte-bound edge facts already resident in this operation.
+
+        Do not validate every generated page or unchanged warmed sibling.
+        Only newly persisted final-reachable pages whose normal use earned
+        basic codec/shape validation qualify, under the same accounted LRU
+        budget. Pending bodies and mutable decoded views do not survive this
+        handoff to the Store's late root finalization.
+        """
+        if not self.packed.current_root_storage:
+            return
+        for key in tuple(self._cache):
+            if key[0] != "object":
+                continue
+            record = self._cached(key)
+            if record is None or not record.basic or not record.newly_persisted:
+                continue
+            _, digest, kind = key
+            raw = (_native_json_bytes if record.native_json else canonical_json_bytes)(record.body)
+            if hashlib.sha256(raw).hexdigest() != digest:
+                raise self.integrity_error("owner content pages: lifetime reuse body changed")
+            # Preserve the existing value/overflow and shape checks, not the
+            # unvalidated reference tuple supplied to _write by a constructor.
+            references = self._object_references(digest, kind)
+            previous = self._cache.pop(key, None)
+            if previous is not None:
+                self._cache_bytes -= previous[1]
+            self._remember(("lifetime", digest, kind), (raw, references),
+                           len(raw) + len(canonical_json_bytes(references)))
+        for key in tuple(self._cache):
+            if key[0] != "lifetime":
+                self._cache_bytes -= self._cache.pop(key)[1]
+        self._pending.clear()
+
+    def _lifetime_references(self, digest, kind, stored):
+        fact = self._cached(("lifetime", digest, kind))
+        if fact is None:
+            return self._object_references(digest, kind)
+        raw, references = fact
+        # Counts are mutable and were read just now. Reuse only the immutable
+        # payload, after checking actual persisted bytes including the codec.
+        if self.packed._stored_bytes(stored) != raw:
+            raise self.integrity_error("owner content pages: lifetime reuse persisted bytes changed")
+        return references
+
+    def replace_live_root(self, old_root, new_root):
+        """Change the sole serving root in the caller's SQLite transaction.
+
+        Activate new edges before releasing old edges. Only transitions through
+        zero visit descendants, so unchanged shared subtrees are not traversed.
+        Rollback restores pages, counts and both root/journal updates together.
+        """
+        if not self.packed.current_root_storage:
+            return
+        if not self.packed.connection.in_transaction:
+            raise self.integrity_error("owner content lifetime requires the writer transaction")
+        if old_root is not None and old_root["digest"] == new_root["digest"]:
+            return
+        with self.operation():
+            for initial, change in ((new_root["digest"], 1),
+                                    (None if old_root is None else old_root["digest"], -1)):
+                pending = [] if initial is None else [initial]
+                while pending:
+                    digest = pending.pop()
+                    kind, stored = self.packed._lifetime_row(digest)
+                    count = page_reference_count(stored)
+                    if count is None or (change < 0 and count == 0):
+                        raise self.integrity_error("owner content pages: invalid live reference preimage")
+                    if change > 0:
+                        self.packed._set_references(digest, stored, count + 1)
+                        if count == 0:
+                            pending.extend(self._lifetime_references(digest, kind, stored))
+                    elif count == 1:
+                        pending.extend(self._lifetime_references(digest, kind, stored))
+                        if self.packed.connection.execute(self.packed._delete_sql, (digest,)).rowcount != 1:
+                            raise self.integrity_error("owner content pages: retired object disappeared")
+                    else:
+                        self.packed._set_references(digest, stored, count - 1)
+
+    def initialize_live_root(self, root):
+        """One stopped conversion: mark current reachability, frame and sweep.
+
+        The work table uses the existing private file-backed scratch owner,
+        never the protected Store schema. This walks index objects only, not
+        research source bodies, and neither rederives postings nor changes
+        canonical roots or journals.
+        All destructive effects belong to the caller's single transaction.
+        """
+        connection = self.packed.connection
+        if connection is None or not connection.in_transaction:
+            raise self.integrity_error("owner content lifetime initialization requires a transaction")
+        table = "owner_content_lifetime_work"
+        converted = source_bytes = stored_bytes = retained = deleted = inspected_text = 0
+        with index_module._SortedEntries((), integrity_error=self.integrity_error) as work:
+            scratch = work._database()
+            scratch.execute(f"CREATE TABLE {table} (digest TEXT PRIMARY KEY, refs INTEGER NOT NULL, visited INTEGER NOT NULL) WITHOUT ROWID")
+            scratch.execute(f"CREATE INDEX owner_content_lifetime_pending ON {table}(visited,digest)")
+            scratch.execute(f"INSERT INTO {table} VALUES (?,1,0)", (root["digest"],))
+            with self.operation():
+                while True:
+                    rows = scratch.execute(f"SELECT digest FROM {table} WHERE visited=0 LIMIT 128").fetchall()
+                    if not rows:
+                        break
+                    for (digest,) in rows:
+                        kind, _stored = self.packed._lifetime_row(digest)
+                        references = self._object_references(digest, kind)
+                        scratch.execute(f"UPDATE {table} SET visited=1 WHERE digest=?", (digest,))
+                        scratch.executemany(f"INSERT INTO {table} VALUES (?,1,0) ON CONFLICT(digest) DO UPDATE SET refs=refs+1",
+                                               ((reference,) for reference in references))
+                        retained += 1
+            # Marking finishes before any object is removed; missing references
+            # fail without a partially pruned graph. Counts count edges, not paths.
+            cursor = ""
+            while True:
+                batch = connection.execute(
+                    f"SELECT {self.packed.digest_column} FROM {self.packed.table} "
+                    f"WHERE {self.packed.digest_column}>? ORDER BY {self.packed.digest_column} LIMIT 256",
+                    (cursor,),
+                ).fetchall()
+                if not batch:
+                    break
+                for (digest,) in batch:
+                    count = scratch.execute(f"SELECT refs FROM {table} WHERE digest=?", (digest,)).fetchone()
+                    if count is None:
+                        deleted += connection.execute(self.packed._delete_sql, (digest,)).rowcount
+                        continue
+                    _kind, stored = self.packed._lifetime_row(digest)
+                    # The graph walk authenticated these bytes already. Retain
+                    # existing compression rather than repeating its CPU cost.
+                    encoded = (encode_page_bytes(stored.encode("utf-8"), compressed=True)
+                               if type(stored) is str else stored)
+                    framed = frame_page_lifetime(encoded, int(count[0]))
+                    if connection.execute(self.packed._update_sql, (framed, digest, stored)).rowcount != 1:
+                        raise self.integrity_error("owner content lifetime initialization preimage changed")
+                    converted += int(stored != framed)
+                    inspected_text += int(type(stored) is str)
+                    source_bytes += len(stored.encode("utf-8") if type(stored) is str else stored)
+                    stored_bytes += len(framed)
+                cursor = str(batch[-1][0])
+            self.packed.current_root_storage = True
+            self.packed.compressed_storage = True
+            return {"retained_nodes": retained, "deleted_nodes": deleted,
+                    "inspected_text_rows": inspected_text, "converted_rows": converted,
+                    "source_bytes": source_bytes, "stored_bytes": stored_bytes}
 
     def _encode(self, value):
         raw = canonical_json_bytes(value)
@@ -274,8 +506,9 @@ class PageTree:
     def _seal(self, scope, kind, items, *, prepared=None):
         leaf = kind == "range-cell"
         field = "entries" if leaf else "children"
+        normalized_page = None
         if self.compact_page_keys:
-            payload, used = self._compact_payload(kind, items, prepared=prepared)
+            payload, used, normalized_page = self._compact_payload(kind, items, prepared=prepared)
         else:
             payload, used = {field: items}, len(canonical_json_bytes(items))
         if used > self.page_bytes:
@@ -294,7 +527,8 @@ class PageTree:
                 references.extend(self._value_references(scope, tuple(item["key"]), value))
         else:
             references.extend(child["digest"] for child in items)
-        digest = self._write(kind, references, scope=list(scope), count=count, first=first, last=last,
+        digest = self._write(kind, references, _normalized_page=normalized_page,
+                             scope=list(scope), count=count, first=first, last=last,
                              height=height, used_bytes=used, **payload,
                              **({"page_codec": self._COMPACT_CODEC} if self.compact_page_keys else {}))
         return {"digest": digest, "kind": kind, "count": count, "first": first, "last": last,
@@ -322,14 +556,39 @@ class PageTree:
             width += 1
         return left[:width]
 
-    def _compact_profile(self, kind, item):
+    @staticmethod
+    def _compact_value_size(value, membership_lengths):
+        # Presence postings repeatedly carry the same closed builtin value.
+        # Reuse only its canonical width within this packing pass; arbitrary
+        # domain values still take the complete canonical normalization path.
+        key = next(iter(value)) if type(value) is dict and len(value) == 1 else None
+        inline = value[key] if type(key) is str and key == "inline" else None
+        key = next(iter(inline)) if type(inline) is dict and len(inline) == 1 else None
+        present = inline[key] if type(key) is str and key == "present" else None
+        reusable = type(present) is bool
+        if reusable and membership_lengths is not None and present in membership_lengths:
+            return membership_lengths[present]
+        size = len(canonical_json_bytes(value))
+        if reusable and membership_lengths is not None:
+            membership_lengths[present] = size
+        return size
+
+    def _compact_profile(self, kind, item, *, previous_key_lengths=None, membership_lengths=None):
         leaf = kind == "range-cell"
         if not isinstance(item, dict) or set(item) != ({"key", "value"} if leaf else self._SUMMARY):
             raise self.integrity_error("owner content pages: compact input shape differs")
         keys = [self._page_key(item["key"])] if leaf else [self._page_key(item[name]) for name in ("first", "last")]
         suffix_sizes, prefix_sizes = [], None
         for key in keys:
-            lengths = [len(canonical_json_bytes(part)) for part in key]
+            # Only one previous validated key/length vector survives within
+            # this packing pass. Equal typed components have equal canonical
+            # widths; differing suffixes still use the canonical encoder.
+            width = (len(self._common_key_prefix(previous_key_lengths[0], key))
+                     if previous_key_lengths else 0)
+            lengths = previous_key_lengths[1][:width] if width else []
+            lengths.extend(len(canonical_json_bytes(part)) for part in key[width:])
+            if previous_key_lengths is not None:
+                previous_key_lengths[:] = (key, lengths)
             suffix, total = [0] * (len(key) + 1), sum(lengths)
             for width in range(len(key) + 1):
                 suffix[width] = 2 + total + max(0, len(key) - width - 1)
@@ -341,7 +600,7 @@ class PageTree:
                 for width, length in enumerate(lengths, 1):
                     total += length
                     prefix_sizes.append(2 + total + width - 1)
-        static = (3 + len(canonical_json_bytes(item["value"])) if leaf else
+        static = (3 + self._compact_value_size(item["value"], membership_lengths) if leaf else
                   8 + sum(len(canonical_json_bytes(item[name])) for name in self._CHILD_FIELDS if name not in {"first", "last"}))
         costs = [static + sum(sizes[width] for sizes in suffix_sizes)
                  for width in range(min(map(len, keys)) + 1)]
@@ -370,23 +629,28 @@ class PageTree:
         # Direct seals prepare once; neither path bypasses actual-byte checking.
         state = prepared
         if state is None:
+            previous_key_lengths, membership_lengths = [], {}
             for item in items:
-                state = self._compact_state(kind, state, self._compact_profile(kind, item))
+                state = self._compact_state(kind, state, self._compact_profile(
+                    kind, item, previous_key_lengths=previous_key_lengths, membership_lengths=membership_lengths))
         prefix = () if state is None else state.prefix
         width, leaf = len(prefix), kind == "range-cell"
         rows = ([[item["key"][width:], item["value"]] for item in items] if leaf else
                 [[item[name][width:] if name in {"first", "last"} else item[name]
                   for name in self._CHILD_FIELDS] for item in items])
         payload = {"key_prefix": list(prefix), "entries" if leaf else "children": rows}
-        actual = len(canonical_json_bytes(payload))
+        normalized = json_compatible(payload)
+        actual = len(_native_json_bytes(normalized))
         if state is not None and actual != state.size:
             raise self.integrity_error("owner content pages: compact size accounting differs")
-        return payload, actual
+        return payload, actual, normalized
 
     def _compact_groups(self, items, kind):
         previous, previous_state, current, state = None, None, [], None
+        previous_key_lengths, membership_lengths = [], {}
         for item in items:
-            profile = self._compact_profile(kind, item)
+            profile = self._compact_profile(kind, item, previous_key_lengths=previous_key_lengths,
+                                            membership_lengths=membership_lengths)
             alone = self._compact_state(kind, None, profile)
             if alone.size > self.page_bytes:
                 raise ValueError("owner content pages: routing key exceeds page capacity")
@@ -467,6 +731,7 @@ class PageTree:
         if current:
             yield (current, None) if prepared else current
 
+    @operation_timing_stage("index_page_pack")
     def _pack(self, scope, kind, items):
         return [self._seal(scope, kind, group, prepared=state)
                 for group, state in self._page_groups(items, kind, prepared=True)]
@@ -535,6 +800,28 @@ class PageTree:
     def _posting_items(self, tree, scope, after=None):
         yield from self._items(tree, scope, after)
 
+    def _compact_logical_size(self, body, logical, physical_size, *, encode_size):
+        """Exact expanded charge for an already-authenticated builtin page.
+
+        Values and non-codec envelope members are unchanged. Compact row arrays
+        become named objects, and each fence/key acquires the same typed prefix.
+        Only that small prefix needs encoding; no source/value encoding or
+        validation is replaced. Pending/domain bodies keep the full encoder.
+        """
+        prefix = body["key_prefix"]
+        prefix_size = len(encode_size(prefix))
+        leaf = body["kind"] == "range-cell"
+        field = "entries" if leaf else "children"
+        expanded = len(logical[field]) * (self._LEAF_ROW_MEMBER_BYTES if leaf else self._BRANCH_ROW_MEMBER_BYTES)
+        if prefix:
+            component_bytes = prefix_size - 2
+            if leaf:
+                expanded += sum(component_bytes + int(bool(row[0])) for row in body[field])
+            else:
+                expanded += sum(2 * component_bytes + int(bool(row[3])) + int(bool(row[4]))
+                                for row in body[field])
+        return physical_size - self._COMPACT_MEMBER_BYTES - prefix_size + expanded
+
     def _node(self, root, scope, *, children=True):
         if (set(root) != self._SUMMARY or root["kind"] not in {"range-cell", "range-branch"}
                 or not index_module._digest(root["digest"])
@@ -597,7 +884,14 @@ class PageTree:
                 # Retain one record but charge BOTH physical and reconstructed
                 # canonical byte extents, conservatively counting shared values
                 # twice. An over-budget decoded view evicts the raw record too.
-                record.cache_size += len(encode_size(logical))
+                # Strict-loaded builtin bodies have authenticated physical
+                # bytes. Their unchanged values need not be encoded again just
+                # to count this expanded view. Staged/domain values retain the
+                # full route, including its mutable-input behavior.
+                logical_size = (self._compact_logical_size(body, logical,
+                    record.cache_size - self._VALIDATION_FLAG_BYTES, encode_size=encode_size)
+                    if record.native_json else len(encode_size(logical)))
+                record.cache_size += logical_size
                 self._remember(("object", root["digest"], root["kind"]), record, record.cache_size)
             body = record.logical_body
         # A cached body never vouches for a newly supplied parent summary or
@@ -645,6 +939,30 @@ class PageTree:
             item = next((item for item in body["entries"] if tuple(item["key"]) == key), None)
             return None if item is None else self._decode(item["value"])
         return self._get(body["children"][self._route(body["children"], key)], scope, key)
+
+    def _get_many(self, root, scope, keys):
+        """Authenticate the union of exact paths once within this operation.
+
+        Every supplied key has an explicit value or authenticated absence.
+        Scope, parent summaries and routed children use the same _node owner
+        as point lookup; this is traversal sharing, not a trust cache.
+        """
+        if not keys:
+            return {}
+        body = self._node(root, scope)
+        if root["kind"] == "range-cell":
+            entries = {tuple(item["key"]): item["value"] for item in body["entries"]}
+            return {key: None if key not in entries else self._decode(entries[key]) for key in keys}
+        children = body["children"]
+        fences = [tuple(child["first"]) for child in children]
+        batches = [[] for _child in children]
+        for key in keys:
+            batches[max(0, bisect_right(fences, key) - 1)].append(key)
+        result = {}
+        for child, batch in zip(children, batches):
+            if batch:
+                result.update(self._get_many(child, scope, batch))
+        return result
 
     def _items(self, root, scope, after=None):
         body = self._node(root, scope)
@@ -721,9 +1039,10 @@ class PageTree:
             items = self._mutate_leaf_entries(body["entries"], changes)
             return [root] if items == body["entries"] else self._pack(scope, "range-cell", items)
         children = body["children"]
+        fences = [tuple(child["first"]) for child in children]
         batches = [{} for _child in children]
         for key, change in changes.items():
-            batches[self._route(children, key)][key] = change
+            batches[max(0, bisect_right(fences, key) - 1)][key] = change
         pages = [page for child, batch in zip(children, batches) for page in self._update(child, scope, batch)]
         return self._pack(scope, "range-branch", self._rebalance(scope, pages))
 
@@ -732,6 +1051,11 @@ class PageTree:
         raw = canonical_json_bytes(exact)
         if len(raw) <= self.page_bytes // 3:
             return None
+        compact = self._run_length_position_payload(positions, raw)
+        return (exact, raw) if compact is None else compact
+
+    @staticmethod
+    def _run_length_position_payload(positions, exact_raw, *, serialize=canonical_json_bytes):
         if positions:
             runs = []
             for previous, position in pairwise(positions):
@@ -741,18 +1065,20 @@ class PageTree:
                 else:
                     runs.append([gap, 1])
             compact = {"first": positions[0], "count": len(positions), "gaps": runs}
-            encoded = canonical_json_bytes(compact)
+            encoded = serialize(compact)
             # This compares complete vector payloads, not envelopes, graph
             # shape or total storage. Equality deliberately retains exact.
-            if len(encoded) < len(raw):
+            if len(encoded) < len(exact_raw):
                 return compact, encoded
-        return exact, raw
+        return None
 
     @staticmethod
     def _expand_position_runs(first, runs):
         positions = [first]
         for gap, count in runs:
-            positions.extend(first + gap * ordinal for ordinal in range(1, count + 1))
+            # The sole reader caller has checked positive integer gaps/counts
+            # and the complete field extent before materializing positions.
+            positions.extend(range(first + gap, first + gap * (count + 1), gap))
             first += gap * count
         return positions
 
@@ -933,6 +1259,43 @@ class OccurrenceIndex(PageTree):
     def _scope(self, name):
         return () if name == "ordinary" else self._ROOT + (name,)
 
+    def _occurrence_position_payload(self, positions, *, previous=None,
+                                     directory=None, previous_field_length=None):
+        """Choose the existing inline codec without rewriting equal old facts.
+
+        Ordinary Posting factoring keeps its oversized-vector threshold. An
+        occurrence map can already hold either exact or run-length positions
+        inline, so only newly added/changed facts need the smaller payload.
+        """
+        exact = {"positions": positions}
+        if previous is not None and _same_json(previous, exact):
+            return previous
+        candidate = exact
+        # Tiny vectors cannot justify deriving/serializing runs on the common
+        # singleton path. Their existing compact interpretation still survives.
+        if len(positions) >= 8:
+            # Both payloads contain only this derivation's native int lists;
+            # general domain-container normalization would repeat that work.
+            compact = self._run_length_position_payload(positions, _native_json_bytes(exact),
+                                                        serialize=_native_json_bytes)
+            if compact is not None:
+                candidate = compact[0]
+        if candidate is not exact and previous is not None and _same_json(previous, candidate):
+            return previous
+        if (candidate is exact and isinstance(previous, dict)
+                and set(previous) == {"first", "count", "gaps"}
+                and type(previous["count"]) is int and previous["count"] == len(positions)
+                and positions and type(previous["first"]) is int and previous["first"] == positions[0]):
+            # Only a differently represented candidate with matching count and
+            # first offset needs expansion; ordinary unchanged maps do not.
+            # The candidate may come from an older, longer field. Validate
+            # its offsets against that occurrence's extent before comparing
+            # them with the newly derived positions, not the new field size.
+            decoded = self._vector_positions(previous, directory, previous_field_length)
+            if _same_json(decoded, positions):
+                return previous
+        return candidate
+
     def _value_references(self, scope, key, value):
         if scope == self._ROOT:
             if key not in tuple((name,) for name in self._NAMES):
@@ -1110,6 +1473,43 @@ class OccurrenceIndex(PageTree):
     def _edit(self, root, scope, changes):
         return self._finish(scope, self._update(root, scope, changes)) if changes else root
 
+    def _replace_event_targets(self, root, targets):
+        """Compare every actual event preimage and edit its resident leaf.
+
+        Unchanged and negative targets retain the same authenticated lookup;
+        only the separate second traversal of changed paths is avoided.
+        """
+        if not targets:
+            return root
+        scope = self._scope("events")
+        pages = self._update_event_targets(root, scope, targets)
+        return root if pages == [root] else self._finish(scope, pages)
+
+    def _update_event_targets(self, root, scope, targets):
+        if not targets:
+            return [root]
+        if root.get("kind") == "range-cell":
+            # Keep the existing actual-value/absence reader and expected-old
+            # mutation checks. Timing covers reads only, never packing below.
+            with operation_timing_stage("index_event_preimages"):
+                preimages = self._get_many(root, scope, targets)
+            changes = {key: (preimages[key], after) for key, after in targets.items()
+                       if preimages[key] != after}
+            return self._update(root, scope, changes)
+        with operation_timing_stage("index_event_preimages"):
+            body = self._node(root, scope)
+        children = body["children"]
+        fences = [tuple(child["first"]) for child in children]
+        batches = [{} for _child in children]
+        for key, after in targets.items():
+            batches[max(0, bisect_right(fences, key) - 1)][key] = after
+        pages = [page for child, batch in zip(children, batches)
+                 for page in self._update_event_targets(child, scope, batch)]
+        # An unchanged routed negative must not trigger branch packing or
+        # rebalance. Changed paths use exactly the ordinary edit algorithm.
+        return ([root] if pages == children else
+                self._pack(scope, "range-branch", self._rebalance(scope, pages)))
+
     def build(self, inventory):
         """Bootstrap directly from caller-qualified source projections.
 
@@ -1208,9 +1608,8 @@ class OccurrenceIndex(PageTree):
                             for gram, absolute in grams.items():
                                 index_module._validate_directory_key(("lexical", owner[0], owner[1],
                                     "current_at_cut" if current else "retained_history", owner[2], owner[3], field, gram))
-                                payload = self._position_payload(absolute)
-                                facts[(field, gram)] = {"positions": absolute} if payload is None else payload[0]
-                            absolute = payload = None
+                                facts[(field, gram)] = self._occurrence_position_payload(absolute)
+                            absolute = None
                             del grams
                         count = (len(facts) + 1) * (current + retained)
                         self.bootstrap_buffers["source_groups"] += 1
@@ -1237,7 +1636,7 @@ class OccurrenceIndex(PageTree):
                                 role_counts["events"] += self._bootstrap_row("events", self._scope("events"),
                                     owner[:4] + (field, gram, owner[4], identity[-1]), {"present": (field, gram) in facts})
                             prior_presence = set(facts)
-                        del source_value, fields, lengths, facts, absolute, payload, binding
+                        del source_value, fields, lengths, facts, absolute, binding
                         report_preparation_progress("index_occurrence_build", self.bootstrap_buffers["source_groups"], source_groups)
                     # Ordinary inventory/presence uses the same physical
                     # directory/posting codec, exact keys and source factoring.
@@ -1337,7 +1736,7 @@ class OccurrenceIndex(PageTree):
                 prepared = None if old is None else self._prepared_occurrence(identity, old)
                 checked_fields = None
 
-                def assert_group(group, selected, reason):
+                def assert_group(group, selected, reason, *, prepared=prepared):
                     nonlocal checked_fields
                     flag = "current" if selected == "current_at_cut" else "retained"
                     if prepared is None or not old[flag]:
@@ -1412,16 +1811,6 @@ class OccurrenceIndex(PageTree):
                     source_digest = self._factor({**chosen.source, "positions": [], "field_length": None})["source"]
                     facts, lengths = {}, {}
                     owner = identity[:-1]
-                    for field, length, grams in index_module._field_gram_positions(chosen.fields):
-                        if grams:
-                            lengths[field] = length
-                        for gram, absolute in grams.items():
-                            index_module._validate_directory_key(("lexical", owner[0], owner[1],
-                                "current_at_cut" if flags["current"] else "retained_history", owner[2], owner[3], field, gram))
-                            payload = self._position_payload(absolute)
-                            facts[(field, gram)] = {"positions": absolute} if payload is None else payload[0]
-                        absolute = payload = None
-                        del grams
                     previous = self._map_values(old, owner)
                     # Reuse an adjacent actual occurrence's owner-local map for
                     # a new revision. No revision-number arithmetic or free map.
@@ -1435,6 +1824,18 @@ class OccurrenceIndex(PageTree):
                             anchor = neighbor[1]
                             self._binding(anchor, neighbor[0])
                             previous = self._map_values(anchor, owner)
+                    for field, length, grams in index_module._field_gram_positions(chosen.fields):
+                        if grams:
+                            lengths[field] = length
+                        for gram, absolute in grams.items():
+                            directory = ("lexical", owner[0], owner[1],
+                                "current_at_cut" if flags["current"] else "retained_history", owner[2], owner[3], field, gram)
+                            index_module._validate_directory_key(directory)
+                            facts[(field, gram)] = self._occurrence_position_payload(absolute,
+                                previous=previous.get((field, gram)), directory=directory,
+                                previous_field_length=None if anchor is None else anchor["lengths"].get(field))
+                        absolute = None
+                        del grams
                     map_root = self._tree(self._map_scope(owner), []) if anchor is None else anchor["map"]
                     delta = {key: (previous.get(key), facts.get(key)) for key in previous.keys() | facts.keys()
                              if previous.get(key) != facts.get(key)}
@@ -1490,7 +1891,7 @@ class OccurrenceIndex(PageTree):
                 successor = self._retained_neighbor(updated, identity, strict=True)
                 if successor is not None:
                     targets.setdefault(successor[0], set()).update(old_facts.keys() | new_facts.keys())
-            event_changes = {}
+            event_targets = {}
             for identity, hints in sorted(targets.items()):
                 previous = self._retained_neighbor(updated, identity, reverse=True, strict=True)
                 old_previous = self._retained_neighbor(roots, identity, reverse=True, strict=True)
@@ -1502,23 +1903,21 @@ class OccurrenceIndex(PageTree):
                 # in the old predecessor but neither the inserted occurrence
                 # nor its successor leaves a now-redundant false successor
                 # event. Include old boundary support, not only new presence.
-                # Fixed identity makes (field, gram) the varying event-key
-                # prefix. Keep every preimage/absence read, in page order.
+                # Retain every exact preimage/absence, but collect the keys
+                # before traversing their shared authenticated paths.
                 for field, gram in sorted(hints | old_previous_facts.keys() | previous_facts.keys() | current_facts.keys()):
                     key = identity[:4] + (field, gram, identity[4], identity[5])
-                    before = self._get(roots["events"], self._scope("events"), key)
                     present = (field, gram) in current_facts
-                    after = ({"present": present} if current is not None and current["retained"]
-                             and present != ((field, gram) in previous_facts) else None)
-                    if before != after:
-                        event_changes[key] = (before, after)
-            updated["events"] = self._edit(roots["events"], self._scope("events"), event_changes)
+                    event_targets[key] = ({"present": present} if current is not None and current["retained"]
+                                          and present != ((field, gram) in previous_facts) else None)
+            updated["events"] = self._replace_event_targets(roots["events"], event_targets)
             updated["ordinary"] = super().replace_source(roots["ordinary"], removals, ordinary_additions)
             delta = {(name,): (roots[name], updated[name]) for name in self._NAMES if roots[name] != updated[name]}
             result = self._edit(root, self._ROOT, delta)
             # Seal the combined graph, including an explicit caller's nested
             # update. The ordinary writer's intermediate commit stays deferred.
-            return super()._commit(result)
+            with operation_timing_stage("index_page_persist"):
+                return super()._commit(result)
 
     def _event(self, value):
         if not isinstance(value, dict) or set(value) != {"present"} or type(value["present"]) is not bool:

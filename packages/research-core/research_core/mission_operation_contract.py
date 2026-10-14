@@ -65,7 +65,6 @@ MISSION_OPERATION_ORDER = (
     CHECKPOINT,
 )
 MISSION_MODEL_USAGE_OPERATION = "usage"
-HISTORICAL_READ_OPERATIONS = (ORIENT, RETRIEVE)
 HISTORICAL_SOURCE_FAMILIES = (
     "branches",
     "candidates",
@@ -79,10 +78,6 @@ HISTORICAL_SOURCE_FAMILIES = (
 HISTORICAL_ASSIGNMENT_MODES = (
     "historical_opportunity_scout",
     "lifecycle_historian",
-)
-HISTORICAL_RAW_BODY_POLICIES = (
-    "metadata_only",
-    "allow_untrusted_material",
 )
 HISTORICAL_RETRIEVE_MODES = (
     "history_inventory",
@@ -101,7 +96,6 @@ HISTORICAL_RELATIONSHIP_KINDS = (
     "capture_artifact",
     "capture_lineage",
 )
-RESEARCH_READ_MODES = ("usage", "retrieve")
 RESEARCH_SOURCE_FAMILIES = (*HISTORICAL_SOURCE_FAMILIES, "missions", "sessions")
 RESEARCH_READ_USAGE_TOPICS = ("reads", "sources", "continuations", "authority")
 CANDIDATE_A1_REVIEW_MODES = ("usage", "retrieve", "submit")
@@ -399,7 +393,17 @@ _EXACT_OWNER_REFERENCE = _closed({
 _EXACT_CONTEXT_REFERENCE = _closed({
     **deep_thaw(_EXACT_OWNER_REFERENCE["properties"]), "kind": {"const": "context"},
 })
-_SCIENTIFIC_EXPOSURE = _closed({"context_id": _TEXT, "treatment_id": _TEXT})
+_SCIENTIFIC_EXPOSURE_CONTEXT_ID = {
+    **_TEXT,
+    "pattern": r"^(?!context:)",
+    "description": (
+        "Bare Context identity, without a context: selector prefix. For example, "
+        "use context.rh.mission-wide.6 here, not context:context.rh.mission-wide.6. "
+        "The neighboring updates[].context_id instead requires the prefixed selector."
+    ),
+    "examples": ["mission-science", "context.rh.mission-wide.6"],
+}
+_SCIENTIFIC_EXPOSURE = _closed({"context_id": _SCIENTIFIC_EXPOSURE_CONTEXT_ID, "treatment_id": _TEXT})
 _SCIENTIFIC_SOURCE = _closed({
     "reference": _EXACT_OWNER_REFERENCE,
     "selection": _nullable(_CONTEXT_SOURCE_SELECTION),
@@ -817,6 +821,7 @@ _LEGACY_RETRIEVE_INPUT_SCHEMA = {
 ROOT_RETRIEVE_MODES = (
     "read", "search", "inventory", "checkpoint", "changes_since_checkpoint",
     "hooks", "captures", "proof_attention", "publication_result",
+    *HISTORICAL_RETRIEVE_MODES,
 )
 ROOT_RETRIEVAL_KINDS = (
     "mission", "strategy", "branch", "candidate", "context", "evidence",
@@ -937,6 +942,11 @@ _HISTORICAL_RETRIEVE_INPUT_SCHEMA = {
         ),
     ]
 }
+_ROOT_RETRIEVE_INPUT_SCHEMA["oneOf"].extend(
+    deep_thaw(schema)
+    for schema in _HISTORICAL_RETRIEVE_INPUT_SCHEMA["oneOf"]
+    if schema["properties"]["mode"]["const"] in HISTORICAL_RETRIEVE_MODES
+)
 _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     ORIENT: _closed({}),
     RETRIEVE: _ROOT_RETRIEVE_INPUT_SCHEMA,
@@ -1073,6 +1083,10 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
         {"label": "Discover authored hooks outside current Strategy selection", "input": {"mode": "hooks", "purpose": "Inspect authored alternative research hooks.", "strategy_relation": "not_directly_referenced", "page_size": 25}},
         {"label": "Inspect retained failed-interval and late output descriptors", "input": {"mode": "captures", "purpose": "Inspect retained output relevant to failed-epoch continuity.", "view": "failed_interval_or_late_output", "page_size": 25}},
         {"label": "Refresh exact OPEN A1 attention without specialist authority", "input": {"mode": "proof_attention", "purpose": "Select exact unverified complete-claim attention.", "page_size": 25}},
+        {"label": "Discover retained Strategy revisions in pieces", "input": {"mode": "history_inventory", "purpose": "Recover the retained progression behind the current Strategy.", "source_families": ["strategies"], "page_size": 10}},
+        {"label": "Find retained Evidence for a scientific question", "input": {"mode": "history_search", "purpose": "Recover relevant work, including results saved before the latest checkpoint.", "query": "endpoint obstruction", "fields": ["content"], "source_families": ["evidence"], "page_size": 10}},
+        {"label": "Read one exact retained Strategy revision", "input": {"mode": "history_read", "purpose": "Understand the exact earlier decision and its qualifications.", "ids": ["strategy:mission-wide@2"], "include_raw_bodies": False}},
+        {"label": "Follow one Strategy revision to its predecessor and authored sources", "input": {"mode": "history_traverse", "purpose": "Trace the selected decision lineage without scanning the archive.", "ids": ["strategy:mission-wide@3"], "relationship_kinds": ["revision_predecessor", "owner_reference", "strategy_hook"], "page_size": 10}},
     ),
     RECORD_CONTEXT: (
         {
@@ -1274,66 +1288,13 @@ _HISTORICAL_READABLE_ITEM = _closed(
         "edge_provenance": _array(_HISTORICAL_EDGE_PROVENANCE),
     }
 )
-_HISTORICAL_CURRENT_GROUND = _closed(
-    {
-        "id": _OWNER_SELECTOR_RECORD_ID,
-        "revision": {"type": "integer", "minimum": 1},
-        "why": _TEXT,
-    }
-)
-_HISTORICAL_CURRENT_OWNER = _closed(
-    {
-        "id": _OWNER_SELECTOR_RECORD_ID,
-        "revision": {"type": "integer", "minimum": 1},
-        "retrieval": _TEXT,
-        "provenance": _TEXT,
-    }
-)
-_HISTORICAL_INVALIDATION = _closed(
-    {
-        "id": _OWNER_SELECTOR_RECORD_ID,
-        "revision": {"type": "integer", "minimum": 1},
-        "condition": _TEXT,
-    }
-)
-_HISTORICAL_ORIENTATION = _closed(
-    {
-        "schema_version": {"const": "mathematical_research.historical_orientation.v2"},
-        "mission_purpose": _TEXT,
-        "proof_boundary": _TEXT,
-        "context_id": _EXISTING_CONTEXT_RECORD_ID,
-        "context_revision": {"type": "integer", "minimum": 1},
-        "context_purpose": _TEXT,
-        "question": _TEXT,
-        "bottleneck_or_search_lens": _TEXT,
-        "assignment_mode": _enum(*HISTORICAL_ASSIGNMENT_MODES),
-        "assignment": _TEXT,
-        "source_families": _HISTORICAL_SOURCE_FAMILIES,
-        "indispensable_ground": _array(
-            _HISTORICAL_CURRENT_GROUND,
-            nonempty=True,
-        ),
-        "current_owner_references": _array(
-            _HISTORICAL_CURRENT_OWNER,
-            nonempty=True,
-        ),
-        "known_omissions": _TEXTS,
-        "restricted_uses": _TEXTS,
-        "restrictions": _TEXTS,
-        "invalidation_conditions": _array(_HISTORICAL_INVALIDATION),
-        "coverage_limits": _TEXTS,
-        "assignment_ground": _array(_READABLE_ITEM),
-        "retrieval_routes": _array(_TEXT, nonempty=True),
-    }
-)
 _HISTORICAL_READ_RESULT = _closed(
     {
         "view": {"const": "historical"},
         "purpose": _TEXT,
-        "mode": _enum("orient", *HISTORICAL_RETRIEVE_MODES),
+        "mode": _enum(*HISTORICAL_RETRIEVE_MODES),
         "project_commit_cut": {"type": "integer", "minimum": 0},
         "source_families": _HISTORICAL_SOURCE_FAMILIES,
-        "raw_body_policy": _enum(*HISTORICAL_RAW_BODY_POLICIES),
         "coverage": _closed(
             {
                 "meaning": _TEXT,
@@ -1341,7 +1302,7 @@ _HISTORICAL_READ_RESULT = _closed(
                 "limits": _TEXTS,
             }
         ),
-        "orientation": _nullable(_HISTORICAL_ORIENTATION),
+        "orientation": {"type": "null"},
         "items": _array(_HISTORICAL_READABLE_ITEM),
         "next_cursor": _nullable(_HISTORICAL_CURSOR),
     }
@@ -1580,7 +1541,8 @@ _ROOT_RETRIEVAL_RESULT = {"oneOf": [
         "completeness": _enum("page", "exhausted"), "state": _enum("no_checkpoint", "none", "present"),
         "items": _array(_ROOT_QUERY_ITEMS[mode]), "next_cursor": _nullable(_TEXT),
         **({"admitted_result": _nullable(_ADMITTED_RESULT)} if mode == "proof_attention" else {})})
-    for mode in ROOT_RETRIEVE_MODES if mode != "publication_result"
+    for mode in ROOT_RETRIEVE_MODES
+    if mode != "publication_result" and mode not in HISTORICAL_RETRIEVE_MODES
 ]}
 _HOST_OWNER_REFERENCE = _closed({
     "kind": _enum("mission", "strategy", "branch", "candidate", "context", "evidence", "session", "capture-annotation"),
@@ -1859,6 +1821,13 @@ _READ_RESULTS: Mapping[str, Mapping[str, Any]] = {
             _ROOT_RETRIEVAL_RESULT,
             _HISTORICAL_READ_RESULT,
             _SCIENTIFIC_PUBLICATION_RESULT,
+            _closed({
+                "mode": {"const": "publication_result"},
+                "command_id": _TEXT,
+                "state": {"const": "not_committed_at_observed_cut"},
+                "observed_project_commit": {"type": "integer", "minimum": 0},
+                "pending_status": {"const": "unknown"},
+            }),
         ]
     },
 }
@@ -2061,7 +2030,7 @@ _OPERATIONS = (
         "orient",
         "Receive or refresh the current decision-relevant Executive orientation. "
         "Root orient supplies the Mission, independent Mission-wide scientific Context, "
-        "current Strategy, direct Strategy ground, "
+        "complete current Strategy with exact references for deliberate source reads, "
         "proof attention and formal attention, not a capture or all-owner inventory.",
         "read_only",
         True,
@@ -2077,10 +2046,24 @@ _OPERATIONS = (
             "native result to capture:<id> and its artifact handle. For the root console, "
             "bounded inventory, checkpoint, changes_since_checkpoint, hooks and captures "
             "provide additional handles and descriptors; proof_attention selects proof attention. "
+            "The root also has history_inventory, history_search, history_read and history_traverse "
+            "for retained revisions and explicit predecessor/source relationships, using the "
+            "same historical selections as shared research reads. History is not limited to "
+            "changes after the latest checkpoint. Historical inventory/search return compact "
+            "descriptors with origin commits and exact history_read selections, not the arguments. "
+            "Use history_read to read those exact scientific accounts and their qualifications; "
+            "raw artifact bodies require include_raw_bodies true. A not-requested body is not "
+            "a denied or missing source. Unavailable selections remain explicit local gaps in "
+            "request order; shared integrity failures remain errors. Follow returned cursors at the same query "
+            "and fixed cut; one-hop relationships do not establish complete scientific coverage. "
             "Search defaults preserve all declared kinds and fields; contribution-centered "
             "mathematical inquiries explicitly select applicable mathematical kinds. "
             "Capture search is metadata-only. Exact publication_result lookup authenticates "
-            "the original committed group, not the latest heads. "
+            "the original committed group, not the latest heads. No receipt returns "
+            "not_committed_at_observed_cut with pending_status unknown; it does not establish "
+            "that the command failed or is not still waiting/running. These lookups read "
+            "committed state without waiting for unrelated saves. Capture pending selects "
+            "already-saved material awaiting interpretation, not in-flight capture work. "
             "Use captures with exact thread_ids filters and page_size/cursor paging when "
             "selecting several capture descriptors. Read consumes only exact selected handles."
         ),
@@ -2325,36 +2308,8 @@ def _subset(allowed_operations: Iterable[str] | None) -> tuple[str, ...]:
     return tuple(item for item in MISSION_OPERATION_ORDER if item in selected)
 
 
-def historical_read_grant_input_schema() -> Mapping[str, Any]:
-    """Return the closed root-only input used to request one delegated grant."""
-
-    return deep_freeze(
-        _closed(
-            {
-                "child_thread_id": _TEXT,
-                "assignment_mode": _enum(*HISTORICAL_ASSIGNMENT_MODES),
-                "assignment": _TEXT,
-                "context": _closed(
-                    {
-                        "id": _EXISTING_CONTEXT_RECORD_ID,
-                        "revision": {"type": "integer", "minimum": 1},
-                    }
-                ),
-                "source_families": _HISTORICAL_SOURCE_FAMILIES,
-                "raw_body_policy": _enum(*HISTORICAL_RAW_BODY_POLICIES),
-            }
-        )
-    )
 
 
-def research_read_grant_input_schema() -> Mapping[str, Any]:
-    """Bind an ordinary scientific assignment, separately from frozen advice/review."""
-    return deep_freeze(_closed({
-        "child_thread_id": _TEXT,
-        "assignment": _TEXT,
-        "source_families": _array(_enum(*RESEARCH_SOURCE_FAMILIES), nonempty=True),
-        "raw_body_policy": _enum(*HISTORICAL_RAW_BODY_POLICIES),
-    }))
 
 
 def research_read_selection_schema() -> Mapping[str, Any]:
@@ -2392,9 +2347,6 @@ def _validate_research_read_value(
     return deep_freeze(deep_thaw(value))
 
 
-def validate_research_read_grant_request(value: Mapping[str, Any]) -> Mapping[str, Any]:
-    return _validate_research_read_value(value, research_read_grant_input_schema(),
-                                         code="research_read_grant_request_invalid")
 
 
 def validate_research_read_request(value: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -2403,15 +2355,15 @@ def validate_research_read_request(value: Mapping[str, Any]) -> Mapping[str, Any
 
 
 def research_read_result_schema() -> Mapping[str, Any]:
-    envelope = {"schema_version": {"const": "mathematical_research.research_read_result.v1"},
-                "grant_id": _LOWER_SHA256, "assignment_id": _TEXT,
+    envelope = {"schema_version": {"const": "mathematical_research.research_read_result.v2"},
+                "project_id": _TEXT, "mission_id": _TEXT,
+                "executive_epoch_id": _TEXT, "child_thread_id": _TEXT,
                 "project_commit_cut": {"type": "integer", "minimum": 0}}
     return deep_freeze({"oneOf": [
         _closed({**envelope, "mode": {"const": "usage"}, "result": _closed({
             "topics": _closed({topic: _TEXT for topic in RESEARCH_READ_USAGE_TOPICS}, required=()),
             "selection_schema": {"type": "object"},
             "source_families": _array(_enum(*RESEARCH_SOURCE_FAMILIES), nonempty=True),
-            "raw_body_policy": _enum(*HISTORICAL_RAW_BODY_POLICIES),
         })}),
         _closed({**envelope, "mode": {"const": "retrieve"}, "result": {"oneOf": [
             *[deep_thaw(item) for item in _ROOT_RETRIEVAL_RESULT["oneOf"]
@@ -2428,27 +2380,6 @@ def validate_research_read_result(value: Mapping[str, Any]) -> Mapping[str, Any]
                                          code="research_read_result_invalid")
 
 
-def validate_historical_read_grant_request(
-    value: Mapping[str, Any],
-) -> Mapping[str, Any]:
-    """Validate one model-originating root grant request without owner facts."""
-
-    if not isinstance(value, Mapping):
-        raise MissionOperationContractError(
-            "historical_read_grant_request_invalid",
-            "$",
-            "Historical read grant request must be one object.",
-        )
-    schema = deep_thaw(historical_read_grant_input_schema())
-    violations = _schema_violations(value, schema, schema, "$")
-    if violations:
-        location, message = violations[0]
-        raise MissionOperationContractError(
-            "historical_read_grant_request_invalid",
-            location,
-            message,
-        )
-    return deep_freeze(deep_thaw(value))
 
 
 def candidate_a1_review_grant_input_schema() -> Mapping[str, Any]:
@@ -2849,7 +2780,7 @@ def _semantic_request_schema(
 
 
 def semantic_request_schema(operation: str) -> Mapping[str, Any]:
-    """Return the root-console request schema with legacy retrieve modes only."""
+    """Return the root-console request schema, including retained-history reads."""
 
     return _semantic_request_schema(operation, historical_read=False)
 
@@ -3207,25 +3138,9 @@ def project_mission_host_model_projection() -> Mapping[str, Any]:
                     )
                 ),
             },
-            "historical_read_tool": {
-                "name": "rh_mission_history",
-                "model_projection": deep_thaw(
-                    _project_model_operations(
-                        HISTORICAL_READ_OPERATIONS,
-                        tool_name="rh_mission_history",
-                        historical_read=True,
-                        admitted_result_closeout=False,
-                    )
-                ),
-                "grant_input_schema": deep_thaw(
-                    historical_read_grant_input_schema()
-                ),
-            },
             "research_read_tool": {
                 "name": "rh_mission_research_read",
-                "grant_tool_name": "rh_mission_research_read_grant",
                 "page_tool_name": "rh_mission_research_read_page",
-                "grant_input_schema": deep_thaw(research_read_grant_input_schema()),
                 "request_schema": deep_thaw(research_read_request_schema()),
             },
             "candidate_a1_review_tool": {
@@ -3494,6 +3409,25 @@ def _scientific_selector_fact_paths(
     return frozenset(paths)
 
 
+def _validate_required_exposure_identity_input(group: Any, location: str) -> None:
+    """Reject this public shape mistake before source/capture work, without rebasing IDs."""
+    if not isinstance(group, Mapping):
+        return
+    required = group.get("exposure_required")
+    if not isinstance(required, (list, tuple)):
+        return  # The ordinary schema owns malformed containers and values.
+    for index, pair in enumerate(required):
+        if not isinstance(pair, Mapping):
+            continue
+        identity = pair.get("context_id")
+        if isinstance(identity, str) and identity.startswith("context:"):
+            raise MissionOperationContractError(
+                "mission_operation_request_invalid", f"{location}.exposure_required[{index}].context_id",
+                "Use the bare Context identity without the context: selector prefix; "
+                "only updates[].context_id uses that prefixed selector. Keep the selected Context and treatment unchanged.",
+            )
+
+
 def validate_evidence_consequence_input(value: Mapping[str, Any]) -> Mapping[str, Any]:
     """Validate one Evidence consequence inside the independent sibling loop."""
     request = {"operation": SYNTHESIZE, "input": {"consequences": [value]}}
@@ -3502,6 +3436,10 @@ def validate_evidence_consequence_input(value: Mapping[str, Any]) -> Mapping[str
     )
     if forbidden:
         raise MissionOperationContractError("mission_operation_owner_fact_forbidden", *forbidden)
+    _validate_required_exposure_identity_input(
+        value.get("scientific_continuation") if isinstance(value, Mapping) else None,
+        "$.consequence.scientific_continuation",
+    )
     schema = deep_thaw(_EVIDENCE_CONSEQUENCE)
     violations = _schema_violations(value, schema, schema, "$.consequence")
     if violations:
@@ -3552,6 +3490,15 @@ def _validate_semantic_request(
             "$.operation",
             f"Operation {operation!r} is outside the authorized subset.",
         )
+    semantic_input = value.get("input")
+    if isinstance(semantic_input, Mapping):
+        if operation == RECORD_CONTEXT and semantic_input.get("mode") == "scientific":
+            _validate_required_exposure_identity_input(semantic_input, "$.input")
+        elif operation == INTERPRET_MATERIAL:
+            _validate_required_exposure_identity_input(
+                semantic_input.get("scientific_continuation"), "$.input.scientific_continuation",
+            )
+        # Synthesis retains its existing independent per-consequence boundary.
     # The shared validator evaluates ordinary JSON containers. Contract
     # projections are deeply immutable, so thaw the schema before evaluation;
     # otherwise tuple-backed ``required``/``oneOf`` vocabulary is skipped.
@@ -3586,7 +3533,7 @@ def validate_semantic_request(
     *,
     allowed_operations: Iterable[str] | None = None,
 ) -> Mapping[str, Any]:
-    """Validate one root-console request; history modes require the alias grant."""
+    """Validate one root-console request, including retained-history selections."""
 
     return _validate_semantic_request(
         value,
@@ -3595,16 +3542,6 @@ def validate_semantic_request(
     )
 
 
-def validate_historical_read_request(
-    value: Mapping[str, Any],
-) -> Mapping[str, Any]:
-    """Validate one granted ``rh_mission_history`` orient/retrieve request."""
-
-    return _validate_semantic_request(
-        value,
-        allowed_operations=HISTORICAL_READ_OPERATIONS,
-        historical_read=True,
-    )
 
 
 def parse_semantic_request_bytes(
@@ -3697,8 +3634,6 @@ __all__ = [
     "CANDIDATE_A1_REVIEW_MODES",
     "CHECKPOINT",
     "HISTORICAL_ASSIGNMENT_MODES",
-    "HISTORICAL_RAW_BODY_POLICIES",
-    "HISTORICAL_READ_OPERATIONS",
     "HISTORICAL_RELATIONSHIP_KINDS",
     "HISTORICAL_RETRIEVE_MODES",
     "HISTORICAL_SEARCH_FIELDS",
@@ -3721,7 +3656,6 @@ __all__ = [
     "RECORD_CONTEXT",
     "RECORD_STRATEGY",
     "RETRIEVE",
-    "RESEARCH_READ_MODES",
     "RESEARCH_SOURCE_FAMILIES",
     "RESEARCH_READ_USAGE_TOPICS",
     "SYNTHESIZE",
@@ -3744,12 +3678,9 @@ __all__ = [
     "admission_review_request_schema",
     "candidate_a1_review_grant_input_schema",
     "candidate_a1_review_request_schema",
-    "historical_read_grant_input_schema",
-    "research_read_grant_input_schema",
     "research_read_selection_schema",
     "research_read_request_schema",
     "research_read_result_schema",
-    "validate_research_read_grant_request",
     "validate_research_read_request",
     "validate_research_read_result",
     "validate_candidate_a1_review_grant_request",
@@ -3759,8 +3690,6 @@ __all__ = [
     "validate_admission_decision_request",
     "validate_admission_review_grant_request",
     "validate_admission_review_request",
-    "validate_historical_read_request",
-    "validate_historical_read_grant_request",
     "validate_semantic_request",
     "validate_evidence_consequence_input",
     "validate_semantic_result",

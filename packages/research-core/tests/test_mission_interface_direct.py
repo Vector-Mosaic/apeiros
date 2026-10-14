@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 
@@ -108,6 +109,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     RECORD_STRATEGY,
     RETRIEVE,
     SYNTHESIZE,
+    validate_semantic_result,
 )
 from research_core.workspace_paths import (  # noqa: E402
     _issue_principal_attestation,
@@ -233,13 +235,11 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "input": semantic_input,
         }
 
+    research_query_context = {"cursor_mac_key": "bc" * 32}
+
     @staticmethod
-    def _historical_execution_binding(
-        binding: dict[str, object], grant: object
-    ) -> dict[str, object]:
-        if not isinstance(grant, Mapping):
-            raise AssertionError("historical grant fixture must be a mapping")
-        return {**binding, "expected_grant_id": grant["grant_id"]}
+    def _research_request(selection: dict[str, object]) -> dict[str, object]:
+        return {"mode": "retrieve", "selection": selection}
 
     @staticmethod
     def _linux_principal(*, uid: int = 1000):
@@ -408,7 +408,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 )
             )
 
-    def test_assignment_orientation_retains_mission_ground_without_expanding_grant(self):
+    def test_shared_context_read_retains_mission_ground_without_access_grant(self):
         epoch = self._authorize()
         self._bind(epoch)
         assignment = "Find retained mathematical uses of the Mission's parent question."
@@ -430,25 +430,23 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "actual_child_thread_id": "child-thread:mission-purpose-only-advisory",
             "actual_parent_thread_id": self.goal_thread_id, "actual_depth": 1,
         }
-        grant = self.interface.issue_historical_read_grant({
-            "child_thread_id": binding["actual_child_thread_id"],
-            "assignment_mode": "historical_opportunity_scout", "assignment": assignment,
-            "context": {"id": context_id, "revision": result["result"]["revision"]},
-            "source_families": ["branches", "strategies"], "raw_body_policy": "metadata_only",
-        }, binding=binding)
-        oriented = self.interface.execute_delegated_read(
-            self._request(ORIENT, {}), grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
+        read = self.interface.execute_research_read(
+            {"mode": "retrieve", "selection": {
+                "mode": "read", "purpose": assignment, "ids": [context_id, "mission:mission.1"],
+            }},
+            binding=binding, research_query_context=self.research_query_context,
         )
-        self.assertEqual(oriented["status"], "completed", oriented)
-        orientation = oriented["result"]["orientation"]
-        self.assertEqual(orientation["assignment_ground"], [])
-        self.assertEqual(orientation["indispensable_ground"][0]["id"], "mission:mission.1")
-        self.assertTrue(orientation["mission_purpose"])
-        self.assertTrue(orientation["proof_boundary"])
-        self.assertTrue(any("mission:mission.1@" in limit for limit in oriented["result"]["coverage"]["limits"]))
+        context_item, mission_item = read["result"]["items"]
+        context_document = json.loads(context_item["readable_content"])
+        mission_document = json.loads(mission_item["readable_content"])
+        self.assertEqual(context_document["question"], "Which retained construction could advance the parent question?")
+        self.assertEqual(context_document["indispensable_ground"][0]["reference"]["id"], "mission:mission.1")
+        self.assertTrue(mission_document["purpose"])
+        self.assertEqual(context_document["historical_advisory_scope"]["search_lens"], assignment)
+        self.assertNotIn("grant_id", read)
+        self.assertNotIn("assignment_id", read)
 
-    def test_delegated_history_is_fixed_cut_scoped_and_cross_open_cursor_safe(
+    def test_shared_history_retains_exact_lineage_and_cross_open_cursor_cut(
         self,
     ) -> None:
         epoch_id = self._authorize()
@@ -619,7 +617,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "untrusted_material_locators": [
                         {
                             "id": f"capture-artifact:{capture_id}#0",
-                            "why": "The exact raw observation may be inspected if authorized.",
+                            "why": "Inspect the exact raw observation when it informs the question.",
                             "treatment": "untrusted_mathematical_material",
                         }
                     ],
@@ -641,157 +639,28 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "actual_parent_thread_id": self.goal_thread_id,
             "actual_depth": 1,
         }
-        grant = self.interface.issue_historical_read_grant(
-            {
-                "child_thread_id": child_thread_id,
-                "assignment_mode": "historical_opportunity_scout",
-                "assignment": "Find an overlooked retained bridge for the current branch.",
-                "context": {"id": context_id, "revision": 1},
-                "source_families": [
-                    "branches",
-                    "candidates",
-                    "capture_artifacts",
-                ],
-                "raw_body_policy": "metadata_only",
-            },
-            binding=binding,
-        )
-        cut = int(grant["project_commit_cut"])
-
-        for field, forged_value in (
-            ("raw_body_policy", "allow_untrusted_material"),
-            ("project_commit_cut", 0),
-        ):
-            with self.subTest(rehashed_grant_field=field):
-                rehashed_tamper = deep_thaw(grant)
-                rehashed_tamper[field] = forged_value
-                rehashed_tamper["grant_id"] = (
-                    self.interface._historical_read_grant_id(
-                        {
-                            key: value
-                            for key, value in rehashed_tamper.items()
-                            if key != "grant_id"
-                        }
-                    )
-                )
-                with self.assertRaisesRegex(
-                    MissionInterfaceError, "owner binding is invalid"
-                ):
-                    self.interface.execute_delegated_read(
-                        self._request(ORIENT, {}),
-                        grant=rehashed_tamper,
-                        binding=self._historical_execution_binding(binding, grant),
-                    )
-
-        rehashed_scope_tamper = deep_thaw(grant)
-        rehashed_scope_tamper["source_families"] = ["branches", "candidates"]
-        rehashed_scope_tamper["grant_id"] = self.interface._historical_read_grant_id(
-            {
-                key: value
-                for key, value in rehashed_scope_tamper.items()
-                if key != "grant_id"
-            }
-        )
-        with self.assertRaisesRegex(MissionInterfaceError, "persisted Context scope"):
-            self.interface.execute_delegated_read(
-                self._request(ORIENT, {}),
-                grant=rehashed_scope_tamper,
-                binding=self._historical_execution_binding(
-                    binding, rehashed_scope_tamper
-                ),
-            )
-
-        rehashed_assignment_tamper = deep_thaw(grant)
-        rehashed_assignment_tamper["assignment_id"] = (
-            "historical-assignment:" + "0" * 64
-        )
-        rehashed_assignment_tamper["grant_id"] = (
-            self.interface._historical_read_grant_id(
-                {
-                    key: value
-                    for key, value in rehashed_assignment_tamper.items()
-                    if key != "grant_id"
-                }
-            )
-        )
-        with self.assertRaisesRegex(MissionInterfaceError, "assignment binding"):
-            self.interface.execute_delegated_read(
-                self._request(ORIENT, {}),
-                grant=rehashed_assignment_tamper,
-                binding=self._historical_execution_binding(
-                    binding, rehashed_assignment_tamper
-                ),
-            )
-
+        cut = int(self.store.read_metadata()["current_project_commit"])
         with mock.patch.object(self.store, "read_direct_recovery_facts",
-                               side_effect=AssertionError("child orientation reconstructed all history")):
-            oriented = self.interface.execute_delegated_read(
-                self._request(ORIENT, {}),
-                grant=grant,
-                binding=self._historical_execution_binding(binding, grant),
+                               side_effect=AssertionError("Context read reconstructed all history")):
+            context_read = self.interface.execute_research_read(
+                {"mode": "retrieve", "selection": {
+                    "mode": "read", "purpose": "Inspect the exact advisory Context.", "ids": [context_id],
+                }},
+                binding=binding, research_query_context=self.research_query_context,
             )
-        self.assertEqual(oriented["status"], "completed", oriented)
-        orientation = oriented["result"]["orientation"]
-        self.assertEqual(orientation["context_id"], context_id)
-        self.assertEqual(
-            orientation["question"],
-            "Can retained branch residue discharge the current bridge?",
-        )
-        self.assertEqual(oriented["result"]["items"], [])
-        self.assertEqual(len(orientation["retrieval_routes"]), 4)
-        self.assertEqual(
-            orientation["context_purpose"],
-            "Retained-history opportunity search",
-        )
-        self.assertEqual(
-            orientation["indispensable_ground"],
-            [
-                {
-                    "id": "branch:branch.history-lineage",
-                    "revision": 2,
-                    "why": "The current branch states the exact bottleneck.",
-                }
-            ],
-        )
-        self.assertEqual(
-            orientation["known_omissions"],
-            ["current external normalization literature"],
-        )
-        self.assertEqual(
-            orientation["restricted_uses"],
-            ["Do not treat a retained analogy as a proof."],
-        )
-        self.assertEqual(
-            orientation["restrictions"],
-            ["Use the current exact domain and normalization."],
-        )
-        self.assertEqual(
-            orientation["invalidation_conditions"],
-            [
-                {
-                    "id": "candidate:candidate.history-source",
-                    "revision": 1,
-                    "condition": (
-                        "Change that matters: The bridge statement is revised. "
-                        "Dependent judgment: The historical search lens changes."
-                    ),
-                }
-            ],
-        )
-        self.assertEqual(orientation["schema_version"], "mathematical_research.historical_orientation.v2")
-        self.assertTrue(orientation["mission_purpose"])
-        self.assertTrue(orientation["proof_boundary"])
-        ground_ids = {item["id"] for item in orientation["assignment_ground"]}
-        self.assertNotIn("view:opportunity-portfolio", ground_ids)
-        self.assertIn("branch:branch.history-lineage@2", ground_ids)
-        self.assertNotIn("branch:branch.history-overlooked@2", ground_ids)
-        self.assertNotIn("current_frontier", orientation)
-        orientation_text = json.dumps(orientation, sort_keys=True)
-        self.assertNotIn("immutable_historical_references", orientation_text)
-        self.assertNotIn("branch:branch.history-lineage@1", orientation_text)
-        self.assertNotIn("branch:branch.history-overlooked@1", orientation_text)
-        self.assertNotIn("historical-first-route-phrase", orientation_text)
-        self.assertNotIn(f"capture-artifact:{capture_id}#0", orientation_text)
+        context_document = json.loads(context_read["result"]["items"][0]["readable_content"])
+        self.assertEqual(context_document["question"], "Can retained branch residue discharge the current bridge?")
+        self.assertEqual(context_document["purpose"], "Retained-history opportunity search")
+        self.assertEqual(context_document["indispensable_ground"], [{
+            "reference": {"id": "branch:branch.history-lineage", "revision": 2},
+            "why": "The current branch states the exact bottleneck.",
+        }])
+        self.assertEqual(context_document["known_omissions"], ["current external normalization literature"])
+        self.assertEqual(context_document["restricted_uses"], ["Do not treat a retained analogy as a proof."])
+        self.assertEqual(context_document["restrictions"], ["Use the current exact domain and normalization."])
+        self.assertEqual(context_document["immutable_historical_references"][0]["reference"]["revision"], 1)
+        self.assertEqual(context_document["untrusted_material_locators"][0]["id"],
+                         f"capture-artifact:{capture_id}#0")
 
         current_inventory = []
         current_cursor = None
@@ -804,9 +673,9 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 }
                 if current_cursor is not None:
                     inventory_input["cursor"] = current_cursor
-                current_page = self.interface.execute_delegated_read(
-                    self._request(RETRIEVE, inventory_input), grant=grant,
-                    binding=self._historical_execution_binding(binding, grant),
+                current_page = self.interface.execute_research_read(
+                    self._research_request(inventory_input), binding=binding,
+                    research_query_context=self.research_query_context,
                 )["result"]
                 current_inventory.extend(current_page["items"])
                 current_cursor = current_page["next_cursor"]
@@ -818,20 +687,20 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertNotIn("branch:branch.history-lineage@1", current_ids)
         self.assertTrue(all(item["completeness"] == "descriptor" for item in current_inventory))
 
-        current_matches = self.interface.execute_delegated_read(
-            self._request(RETRIEVE, {
+        current_matches = self.interface.execute_research_read(
+            self._research_request({
                 "mode": "history_search", "purpose": "Keep current search distinct from retained revisions.",
                 "source_families": ["branches"], "revision_scope": "current_at_cut",
                 "query": "branch.history", "fields": ["id"],
-            }), grant=grant, binding=self._historical_execution_binding(binding, grant),
+            }), binding=binding,
+            research_query_context=self.research_query_context,
         )["result"]
         self.assertEqual({item["id"] for item in current_matches["items"]}, {
             "branch:branch.history-lineage@2", "branch:branch.history-overlooked@2",
         })
 
-        searched = self.interface.execute_delegated_read(
-            self._request(
-                RETRIEVE,
+        searched = self.interface.execute_research_read(
+            self._research_request(
                 {
                     "mode": "history_search",
                     "purpose": "Find the unseeded first-route phrase.",
@@ -839,15 +708,15 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "fields": ["content"],
                 },
             ),
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
+            binding=binding,
+            research_query_context=self.research_query_context,
         )
         self.assertEqual(
             [item["id"] for item in searched["result"]["items"]],
             ["branch:branch.history-overlooked@1"],
         )
         self.assertEqual(
-            searched["result"]["items"][0]["match_provenance"],
+            deep_thaw(searched["result"]["items"][0]["match_provenance"]),
             [{"field": "content", "query": "historical-first-route-phrase"}],
         )
         self.assertEqual(
@@ -879,10 +748,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     expected_mission_id="mission.1",
                 )
             )
-            search_page = search_reader.execute_delegated_read(
-                self._request(RETRIEVE, search_input),
-                grant=grant,
-                binding=self._historical_execution_binding(binding, grant),
+            search_page = search_reader.execute_research_read(
+                self._research_request(search_input),
+                binding=binding,
+                research_query_context=self.research_query_context,
             )["result"]
             search_items.extend(search_page["items"])
             search_cursor = search_page["next_cursor"]
@@ -931,10 +800,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             )
             with mock.patch.object(traverse_reader, "_historical_item_from_record",
                                    wraps=traverse_reader._historical_item_from_record) as body_reads:
-                traverse_page = traverse_reader.execute_delegated_read(
-                    self._request(RETRIEVE, traverse_input),
-                    grant=grant,
-                    binding=self._historical_execution_binding(binding, grant),
+                traverse_page = traverse_reader.execute_research_read(
+                    self._research_request(traverse_input),
+                    binding=binding,
+                    research_query_context=self.research_query_context,
                 )["result"]
             # One explicit source and at most one selected target, never every
             # outgoing target body before page selection.
@@ -972,56 +841,25 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             expected_project_id="project.rh",
             expected_mission_id="mission.1",
         )
-        alternate_grant = alternate_reader.issue_historical_read_grant(
-            {
-                "child_thread_id": alternate_binding["actual_child_thread_id"],
-                "assignment_mode": "historical_opportunity_scout",
-                "assignment": (
-                    "Find an overlooked retained bridge for the current branch."
-                ),
-                "context": {"id": context_id, "revision": 1},
-                "source_families": [
-                    "branches",
-                    "candidates",
-                    "capture_artifacts",
-                ],
-                "raw_body_policy": "metadata_only",
-            },
-            binding=alternate_binding,
-        )
-        self.assertNotEqual(alternate_grant["grant_id"], grant["grant_id"])
-        self.assertEqual(
-            int(alternate_grant["project_commit_cut"]),
-            int(grant["project_commit_cut"]),
-        )
-        alternate_execution_binding = self._historical_execution_binding(
-            alternate_binding, alternate_grant
-        )
-        alternate_oriented = alternate_reader.execute_delegated_read(
-            self._request(ORIENT, {}),
-            grant=alternate_grant,
-            binding=alternate_execution_binding,
-        )
-        self.assertEqual(alternate_oriented["status"], "completed")
-        for base, grant_a_cursor in (
+        for base, other_child_cursor in (
             (history_search_base, search_first_cursor),
             (history_traverse_base, traverse_first_cursor),
         ):
-            with self.subTest(cursor_cross_grant_replay=base["mode"]):
-                assert isinstance(grant_a_cursor, str)
+            with self.subTest(cursor_cross_child_replay=base["mode"]):
+                assert isinstance(other_child_cursor, str)
                 replay_input = dict(base)
-                replay_input["cursor"] = grant_a_cursor
+                replay_input["cursor"] = other_child_cursor
                 with self.assertRaises(MissionInterfaceError) as raised:
-                    alternate_reader.execute_delegated_read(
-                        self._request(RETRIEVE, replay_input),
-                        grant=alternate_grant,
-                        binding=alternate_execution_binding,
+                    alternate_reader.execute_research_read(
+                        self._research_request(replay_input),
+                        binding=alternate_binding,
+                        research_query_context=self.research_query_context,
                     )
                 self.assertEqual(
                     raised.exception.code,
-                    "historical_read_cursor_invalid",
+                    "research_read_cursor_invalid",
                 )
-                self.assertIn("binding mismatch", str(raised.exception))
+                self.assertIn("continuation", str(raised.exception))
 
         before_cursor_tamper = int(
             self.store.read_metadata()["current_project_commit"]
@@ -1044,24 +882,23 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 tampered_input = dict(base)
                 tampered_input["cursor"] = tampered_cursor
                 with self.assertRaises(MissionInterfaceError) as raised:
-                    self.interface.execute_delegated_read(
-                        self._request(RETRIEVE, tampered_input),
-                        grant=grant,
-                        binding=self._historical_execution_binding(binding, grant),
+                    self.interface.execute_research_read(
+                        self._research_request(tampered_input),
+                        binding=binding,
+                        research_query_context=self.research_query_context,
                     )
                 self.assertEqual(
                     raised.exception.code,
-                    "historical_read_cursor_invalid",
+                    "research_read_cursor_invalid",
                 )
-                self.assertIn("binding mismatch", str(raised.exception))
+                self.assertIn("continuation", str(raised.exception))
         self.assertEqual(
             int(self.store.read_metadata()["current_project_commit"]),
             before_cursor_tamper,
         )
 
-        candidate_lineage = self.interface.execute_delegated_read(
-            self._request(
-                RETRIEVE,
+        candidate_lineage = self.interface.execute_research_read(
+            self._research_request(
                 {
                     "mode": "history_traverse",
                     "purpose": "Follow the exact Candidate derived_from edge.",
@@ -1069,15 +906,15 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "relationship_kinds": ["candidate_genealogy"],
                 },
             ),
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
+            binding=binding,
+            research_query_context=self.research_query_context,
         )
         self.assertEqual(
             [item["id"] for item in candidate_lineage["result"]["items"]],
             ["candidate:candidate.history-source@1"],
         )
         self.assertEqual(
-            candidate_lineage["result"]["items"][0]["edge_provenance"],
+            deep_thaw(candidate_lineage["result"]["items"][0]["edge_provenance"]),
             [
                 {
                     "relationship_kind": "candidate_genealogy",
@@ -1088,23 +925,26 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             ],
         )
 
-        inventory_request = self._request(
-            RETRIEVE,
+        inventory_request = self._research_request(
             {
                 "mode": "history_inventory",
                 "purpose": "Page retained history.",
                 "page_size": 1,
             },
         )
-        first_page = self.interface.execute_delegated_read(
+        first_page = self.interface.execute_research_read(
             inventory_request,
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
+            binding=binding,
+            research_query_context=self.research_query_context,
         )
         cursor = first_page["result"]["next_cursor"]
         self.assertIsInstance(cursor, str)
         self.assertIn(
-            "next_cursor is null",
+            "exhaustion establishes coverage of this query",
+            first_page["result"]["coverage"]["meaning"],
+        )
+        self.assertIn(
+            "not mathematical completeness",
             first_page["result"]["coverage"]["meaning"],
         )
         reopened = MissionInterface.open(
@@ -1112,113 +952,107 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             expected_project_id="project.rh",
             expected_mission_id="mission.1",
         )
-        second_page_request = self._request(
-            RETRIEVE,
+        second_page_request = self._research_request(
             {
                 "mode": "history_inventory",
-                "purpose": "Page retained history after a fresh open.",
+                "purpose": "Page retained history.",
                 "page_size": 1,
                 "cursor": cursor,
             },
         )
-        second_page = reopened.execute_delegated_read(
+        second_page = reopened.execute_research_read(
             second_page_request,
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
+            binding=binding,
+            research_query_context=self.research_query_context,
         )
         self.assertNotEqual(
             first_page["result"]["items"][0]["id"],
             second_page["result"]["items"][0]["id"],
         )
+        inventory_ids = {
+            first_page["result"]["items"][0]["id"],
+            second_page["result"]["items"][0]["id"],
+        }
+        inventory_cursors = {cursor}
         terminal_page = second_page["result"]
-        continuation_count = 1
         while terminal_page["next_cursor"] is not None:
-            continuation_count += 1
-            self.assertLess(continuation_count, 20)
-            terminal_page = reopened.execute_delegated_read(
-                self._request(
-                    RETRIEVE,
+            self.assertNotIn(terminal_page["next_cursor"], inventory_cursors)
+            inventory_cursors.add(terminal_page["next_cursor"])
+            terminal_page = reopened.execute_research_read(
+                self._research_request(
                     {
                         "mode": "history_inventory",
-                        "purpose": "Exhaust the retained history page sequence.",
+                        "purpose": "Page retained history.",
                         "page_size": 1,
                         "cursor": terminal_page["next_cursor"],
                     },
                 ),
-                grant=grant,
-                binding=self._historical_execution_binding(binding, grant),
+                binding=binding,
+                research_query_context=self.research_query_context,
             )["result"]
+            page_ids = {item["id"] for item in terminal_page["items"]}
+            self.assertTrue(page_ids or terminal_page["next_cursor"] is None)
+            self.assertTrue(inventory_ids.isdisjoint(page_ids))
+            inventory_ids.update(page_ids)
         self.assertIsNone(terminal_page["next_cursor"])
-        self.assertIn(
-            "next_cursor is null",
-            terminal_page["coverage"]["meaning"],
+        self.assertEqual(
+            terminal_page["coverage"],
+            first_page["result"]["coverage"],
         )
-        with self.assertRaisesRegex(MissionInterfaceError, "binding mismatch"):
-            reopened.execute_delegated_read(
-                self._request(
-                    RETRIEVE,
+        resized_page = reopened.execute_research_read(
+            self._research_request(
+                {
+                    "mode": "history_inventory",
+                    "purpose": "Continue the same scientific history in a larger piece.",
+                    "page_size": 2,
+                    "cursor": cursor,
+                },
+            ),
+            binding=binding,
+            research_query_context=self.research_query_context,
+        )["result"]
+        self.assertEqual(
+            resized_page["project_commit_cut"],
+            first_page["result"]["project_commit_cut"],
+        )
+        self.assertEqual(
+            resized_page["items"][0]["id"],
+            second_page["result"]["items"][0]["id"],
+        )
+        self.assertLessEqual(len(resized_page["items"]), 2)
+        with self.assertRaisesRegex(MissionInterfaceError, "continuation"):
+            reopened.execute_research_read(
+                self._research_request(
                     {
                         "mode": "history_inventory",
-                        "purpose": "Change the normalized query.",
+                        "purpose": "Change the selected scientific source families.",
+                        "source_families": ["strategies"],
                         "page_size": 2,
                         "cursor": cursor,
                     },
                 ),
-                grant=grant,
-                binding=self._historical_execution_binding(binding, grant),
+                binding=binding,
+                research_query_context=self.research_query_context,
             )
 
-        before_denials = int(self.store.read_metadata()["current_project_commit"])
-        with self.assertRaisesRegex(MissionInterfaceError, "metadata only"):
-            reopened.execute_delegated_read(
-                self._request(
-                    RETRIEVE,
-                    {
-                        "mode": "history_read",
-                        "purpose": "Attempt a denied raw-body read.",
-                        "ids": [f"capture-artifact:{capture_id}#0"],
-                        "include_raw_bodies": True,
-                    },
-                ),
-                grant=grant,
-                binding=self._historical_execution_binding(binding, grant),
-            )
+        before_reads = int(self.store.read_metadata()["current_project_commit"])
         with self.assertRaises(MissionInterfaceError):
-            reopened.execute_delegated_read(
-                self._request(RECORD_BRANCH, {}),
-                grant=grant,
-                binding=self._historical_execution_binding(binding, grant),
+            reopened.execute_research_read(
+                {"mode": "record_branch"}, binding=binding,
+                research_query_context=self.research_query_context,
             )
-        self.assertEqual(
-            int(self.store.read_metadata()["current_project_commit"]), before_denials
-        )
-        raw_grant = self.interface.issue_historical_read_grant(
-            {
-                "child_thread_id": child_thread_id,
-                "assignment_mode": "historical_opportunity_scout",
-                "assignment": "Find an overlooked retained bridge for the current branch.",
-                "context": {"id": context_id, "revision": 1},
-                "source_families": [
-                    "branches",
-                    "candidates",
-                    "capture_artifacts",
-                ],
-                "raw_body_policy": "allow_untrusted_material",
-            },
-            binding=binding,
-        )
-        raw_read = reopened.execute_delegated_read(
-            self._request(
-                RETRIEVE,
+        self.assertEqual(int(self.store.read_metadata()["current_project_commit"]), before_reads)
+        raw_read = reopened.execute_research_read(
+            self._research_request(
                 {
                     "mode": "history_read",
-                    "purpose": "Read the explicitly authorized raw observation.",
+                    "purpose": "Read the retained raw observation without a separate grant.",
                     "ids": [f"capture-artifact:{capture_id}#0"],
                     "include_raw_bodies": True,
                 },
             ),
-            grant=raw_grant,
-            binding=self._historical_execution_binding(binding, raw_grant),
+            binding=binding,
+            research_query_context=self.research_query_context,
         )
         raw_item = raw_read["result"]["items"][0]
         self.assertEqual(raw_item["trust_class"], "untrusted_mathematical_material")
@@ -1235,7 +1069,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 "branch_id": "branch:branch.postcut-only",
                 "question": "Does postcut-only-needle exist?",
                 "leverage_fingerprint": "postcut-only-fingerprint",
-                "target_hook": "This branch must remain invisible to the old grant.",
+                "target_hook": "A new query must see later retained research.",
             },
             executive_epoch_id=epoch_id,
         )
@@ -1243,22 +1077,22 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertGreater(
             int(self.store.read_metadata()["current_project_commit"]), cut
         )
-        invisible = reopened.execute_delegated_read(
-            self._request(
-                RETRIEVE,
+        fresh = reopened.execute_research_read(
+            self._research_request(
                 {
                     "mode": "history_search",
-                    "purpose": "Check fixed-cut invisibility.",
+                    "purpose": "Check that a new query observes later research.",
                     "query": "postcut-only-needle",
                     "fields": ["content"],
                 },
             ),
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
+            binding=binding,
+            research_query_context=self.research_query_context,
         )
-        self.assertEqual(invisible["result"]["items"], [])
+        self.assertEqual([item["id"] for item in fresh["result"]["items"]], ["branch:branch.postcut-only@1"])
+        self.assertGreater(fresh["project_commit_cut"], cut)
 
-    def test_delegated_generic_evidence_discovery_and_exact_reads_share_grant_scope(self):
+    def test_shared_generic_evidence_discovery_and_exact_reads_preserve_meaning(self):
         epoch = self._authorize()
         self._bind(epoch)
         capture_id = self._capture_pending_material(epoch)
@@ -1271,8 +1105,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 evidence_id=evidence_id, revision=revision, subtype="executive_continuity",
                 subject={
                     "mission_id": "mission.1", "statement": statement,
-                    "internal_note": "ctxh1/retained-private-reference",
-                    "provenance": {"private": "withheld-provenance-marker"},
+                    "provenance": {"argument_origin": "Earlier finite covering construction."},
+                    "closure": {"qualification": "This closure is topological, not a workflow state."},
                 },
                 exact_scope="Only the retained bounded continuity judgment.",
                 rigor="model_judgment", limitations=("Not a proved mathematical result.",),
@@ -1313,46 +1147,46 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "root_thread_id": self.goal_thread_id, "actual_parent_thread_id": self.goal_thread_id,
             "actual_child_thread_id": "child-thread:generic-evidence-history", "actual_depth": 1,
         }
-        grant = self.interface.issue_historical_read_grant({
-            "child_thread_id": binding["actual_child_thread_id"],
-            "assignment_mode": "lifecycle_historian", "assignment": assignment,
-            "context": {"id": context_id, "revision": context["result"]["revision"]},
-            "source_families": ["evidence"], "raw_body_policy": "metadata_only",
-        }, binding=binding)
         commit_revision(3, "continuity-future-needle")
         before_reads = int(self.store.read_metadata()["current_project_commit"])
 
         def retrieve(**selection):
             if selection.get("mode") == "history_read":
                 # Exact historical reads require an explicit raw-body choice,
-                # including denials that must reach the grant/cut boundary.
+                # independently of whether the selected source has raw material.
                 selection.setdefault("include_raw_bodies", False)
-            return self.interface.execute_delegated_read(
-                self._request(RETRIEVE, {"purpose": assignment, **selection}), grant=grant,
-                binding=self._historical_execution_binding(binding, grant),
+            return self.interface.execute_research_read(
+                self._research_request({"purpose": assignment, **selection}), binding=binding,
+                research_query_context=self.research_query_context,
             )
 
         for revision_scope, expected_revisions in (
-            ("retained_history", [1, 2]), ("current_at_cut", [2]),
+            ("retained_history", [1, 2, 3]), ("current_at_cut", [3]),
         ):
             for mode in ("history_inventory", "history_search"):
                 with self.subTest(revision_scope=revision_scope, mode=mode):
                     options = ({"query": "continuity-", "fields": ["content"]}
                                if mode == "history_search" else {})
-                    result = retrieve(mode=mode, revision_scope=revision_scope, **options)
-                    self.assertEqual(result["status"], "completed", result)
+                    result = retrieve(mode=mode, source_families=["evidence"], revision_scope=revision_scope, **options)
+                    self.assertEqual(result["schema_version"], "mathematical_research.research_read_result.v2")
                     self.assertIsNone(result["result"]["next_cursor"])
                     self.assertEqual([item["id"] for item in result["result"]["items"]], [
                         f"evidence:{evidence_id}@{revision}" for revision in expected_revisions
                     ])
+                    for item in result["result"]["items"]:
+                        self.assertEqual(item["completeness"], "descriptor")
+                        descriptor = json.loads(item["readable_content"])
+                        self.assertEqual(descriptor["content_status"], "not_requested")
+                        self.assertEqual(descriptor["read_selection"]["ids"], [item["id"]])
+                        self.assertNotIn("bounded continuity judgment", item["readable_content"])
         exact = retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1",
                                                      f"evidence:{evidence_id}"])
-        self.assertEqual(exact["status"], "completed", exact)
+        self.assertEqual(exact["schema_version"], "mathematical_research.research_read_result.v2")
         self.assertEqual([item["id"] for item in exact["result"]["items"]], [
-            f"evidence:{evidence_id}@1", f"evidence:{evidence_id}@2",
+            f"evidence:{evidence_id}@1", f"evidence:{evidence_id}@3",
         ])
         for item, statement in zip(exact["result"]["items"],
-                                   ("continuity-first-needle", "continuity-current-needle")):
+                                   ("continuity-first-needle", "continuity-future-needle")):
             document = json.loads(item["readable_content"])
             self.assertEqual(document["subtype"], "executive_continuity")
             self.assertEqual(document["subject"]["statement"], statement)
@@ -1360,34 +1194,35 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             self.assertEqual(document["limitations"], ["Not a proved mathematical result."])
             self.assertEqual(document["non_inferences"], ["Does not establish RH."])
             self.assertEqual(item["trust_class"], "untrusted_mathematical_material")
-            for withheld in ("ctxh1", "withheld-provenance-marker", "Pending factual output before checkpoint."):
-                self.assertNotIn(withheld, item["readable_content"])
+            self.assertEqual(document["subject"]["provenance"], {"argument_origin": "Earlier finite covering construction."})
+            self.assertEqual(document["subject"]["closure"], {"qualification": "This closure is topological, not a workflow state."})
+            self.assertEqual(document["source_navigation"]["items"], [{
+                "ordinal": 0, "handle": f"capture-artifact:{capture_id}#0",
+                "exact_scope": {"scope": "The exact retained source."},
+            }])
+            self.assertNotIn("mission_id", document["subject"])
+            self.assertNotIn("Pending factual output before checkpoint.", item["readable_content"])
         predecessor = retrieve(mode="history_traverse", ids=[f"evidence:{evidence_id}@2"],
                                relationship_kinds=["revision_predecessor"])
         self.assertEqual([item["id"] for item in predecessor["result"]["items"]],
                          [f"evidence:{evidence_id}@1"])
-        for selector in (f"evidence:{evidence_id}@3", "branch:branch.theta@1"):
-            with self.subTest(forbidden_selector=selector):
-                with self.assertRaises(MissionInterfaceError) as denied:
-                    retrieve(mode="history_read", ids=[selector])
-                self.assertEqual(denied.exception.code, "historical_read_material_unavailable")
-        with self.assertRaises(MissionInterfaceError) as denied:
-            retrieve(mode="history_inventory", source_families=["branches"])
-        self.assertEqual(denied.exception.code, "historical_read_scope_denied")
-        with self.assertRaises(MissionInterfaceError) as denied:
-            retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1"], include_raw_bodies=True)
-        self.assertEqual(denied.exception.code, "historical_read_raw_body_denied")
+        outside_advisory = retrieve(mode="history_read", ids=["branch:branch.theta@1"])
+        self.assertEqual(outside_advisory["result"]["items"][0]["id"], "branch:branch.theta@1")
+        wider_inventory = retrieve(mode="history_inventory", source_families=["branches"])
+        self.assertIn("branch:branch.theta@1", [item["id"] for item in wider_inventory["result"]["items"]])
+        raw_requested = retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1"], include_raw_bodies=True)
+        self.assertEqual(raw_requested["result"]["items"][0]["id"], f"evidence:{evidence_id}@1")
         future = retrieve(mode="history_search", query="continuity-future-needle", fields=["content"])
-        self.assertEqual(future["result"]["items"], [])
+        self.assertEqual([item["id"] for item in future["result"]["items"]], [f"evidence:{evidence_id}@3"])
 
         # Cross-Mission rejection and owner integrity failures stay at the same
         # reader boundary; the fixture payload substitution is not custody proof.
         foreign = deep_thaw(self.store.read_evidence_meaning_revision(evidence_id, 1))
         foreign["record"]["subject"]["mission_id"] = "mission.other"
         with mock.patch.object(self.store, "read_evidence_meaning_revision", return_value=foreign):
-            with self.assertRaises(MissionInterfaceError) as denied:
-                retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1"])
-            self.assertEqual(denied.exception.code, "historical_read_material_unavailable")
+            denied = retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1"])
+            self.assertEqual(json.loads(denied["result"]["items"][0]["readable_content"])["status"], "unavailable")
+            self.assertNotIn("continuity-first-needle", denied["result"]["items"][0]["readable_content"])
             with self.assertRaisesRegex(ValueError, "another Mission"):
                 self.interface._historical_authoritative_document(f"evidence:{evidence_id}@1")
         with mock.patch.object(self.store, "read_evidence_meaning_revision",
@@ -1520,47 +1355,23 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "actual_depth": 1,
         }
         assignment = "Reconstruct the exact Strategy decision change."
-        grant = self.interface.issue_historical_read_grant(
-            {
-                "child_thread_id": child_thread_id,
-                "assignment_mode": "lifecycle_historian",
-                "assignment": assignment,
-                "context": {"id": context_id, "revision": 1},
-                "source_families": ["candidates", "strategies"],
-                "raw_body_policy": "metadata_only",
-            },
-            binding=binding,
-        )
         expected_cut = int(self.store.read_metadata()["current_project_commit"])
-        self.assertEqual(grant["project_commit_cut"], expected_cut)
+        context_read = self.interface.execute_research_read(
+            {"mode": "retrieve", "selection": {
+                "mode": "read", "purpose": assignment, "ids": [context_id],
+            }},
+            binding=binding, research_query_context=self.research_query_context,
+        )
+        self.assertEqual(context_read["project_commit_cut"], expected_cut)
+        context_document = json.loads(context_read["result"]["items"][0]["readable_content"])
+        advisory = context_document["historical_advisory_scope"]
+        self.assertEqual(advisory["assignment_mode"], "lifecycle_historian")
+        self.assertEqual(advisory["search_lens"], assignment)
+        self.assertEqual(advisory["known_omissions"], ["external literature and unretained deliberation"])
+        self.assertEqual(advisory["coverage_limits"], ["Strategy revisions retained by this Mission at the fixed cut"])
 
-        oriented = self.interface.execute_delegated_read(
-            self._request(ORIENT, {}),
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
-        )["result"]
-        self.assertEqual(oriented["project_commit_cut"], expected_cut)
-        self.assertEqual(
-            oriented["source_families"],
-            ["candidates", "strategies"],
-        )
-        self.assertEqual(
-            oriented["coverage"]["omissions"],
-            ["external literature and unretained deliberation"],
-        )
-        self.assertEqual(
-            oriented["coverage"]["limits"],
-            ["Strategy revisions retained by this Mission at the fixed cut"],
-        )
-        self.assertEqual(
-            oriented["orientation"]["assignment_mode"],
-            "lifecycle_historian",
-        )
-        self.assertEqual(oriented["orientation"]["assignment"], assignment)
-
-        searched = self.interface.execute_delegated_read(
-            self._request(
-                RETRIEVE,
+        searched = self.interface.execute_research_read(
+            self._research_request(
                 {
                     "mode": "history_search",
                     "purpose": "Find the exact prior decision wording.",
@@ -1570,13 +1381,13 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "page_size": 1,
                 },
             ),
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
+            binding=binding,
+            research_query_context=self.research_query_context,
         )["result"]
         self.assertEqual(searched["project_commit_cut"], expected_cut)
-        self.assertEqual(searched["source_families"], ["strategies"])
+        self.assertEqual(deep_thaw(searched["source_families"]), ["strategies"])
         self.assertEqual(
-            searched["items"][0]["match_provenance"],
+            deep_thaw(searched["items"][0]["match_provenance"]),
             [{"field": "content", "query": "historian-first-decision"}],
         )
         self.assertEqual(
@@ -1584,9 +1395,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             f"{strategy_id}@{first_revision}",
         )
 
-        first_page = self.interface.execute_delegated_read(
-            self._request(
-                RETRIEVE,
+        first_page = self.interface.execute_research_read(
+            self._research_request(
                 {
                     "mode": "history_inventory",
                     "purpose": "Page the retained Strategy decision lineage.",
@@ -1594,23 +1404,22 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "page_size": 1,
                 },
             ),
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
+            binding=binding,
+            research_query_context=self.research_query_context,
         )["result"]
         self.assertIsInstance(first_page["next_cursor"], str)
-        second_page = self.interface.execute_delegated_read(
-            self._request(
-                RETRIEVE,
+        second_page = self.interface.execute_research_read(
+            self._research_request(
                 {
                     "mode": "history_inventory",
-                    "purpose": "Continue the retained Strategy lineage page.",
+                    "purpose": "Page the retained Strategy decision lineage.",
                     "source_families": ["strategies"],
                     "page_size": 1,
                     "cursor": first_page["next_cursor"],
                 },
             ),
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
+            binding=binding,
+            research_query_context=self.research_query_context,
         )["result"]
         self.assertNotEqual(
             first_page["items"][0]["id"],
@@ -1618,9 +1427,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self.assertEqual(second_page["project_commit_cut"], expected_cut)
 
-        exact = self.interface.execute_delegated_read(
-            self._request(
-                RETRIEVE,
+        exact = self.interface.execute_research_read(
+            self._research_request(
                 {
                     "mode": "history_read",
                     "purpose": "Read both exact Strategy decision revisions.",
@@ -1631,8 +1439,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "include_raw_bodies": False,
                 },
             ),
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
+            binding=binding,
+            research_query_context=self.research_query_context,
         )["result"]
         exact_content = {
             item["id"]: json.loads(item["readable_content"])[
@@ -1649,9 +1457,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             exact_content[f"{strategy_id}@{second_revision}"],
         )
 
-        lineage = self.interface.execute_delegated_read(
-            self._request(
-                RETRIEVE,
+        lineage = self.interface.execute_research_read(
+            self._research_request(
                 {
                     "mode": "history_traverse",
                     "purpose": "Follow the exact prior Strategy decision revision.",
@@ -1659,8 +1466,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "relationship_kinds": ["revision_predecessor"],
                 },
             ),
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
+            binding=binding,
+            research_query_context=self.research_query_context,
         )["result"]
         self.assertEqual(
             [item["id"] for item in lineage["items"]],
@@ -1670,9 +1477,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             lineage["items"][0]["edge_provenance"][0]["source_path"],
             "/revision/predecessor",
         )
-        classified_refs = self.interface.execute_delegated_read(
-            self._request(
-                RETRIEVE,
+        classified_refs = self.interface.execute_research_read(
+            self._research_request(
                 {
                     "mode": "history_traverse",
                     "purpose": "Distinguish generic Strategy refs from lifecycle hooks.",
@@ -1680,11 +1486,11 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "relationship_kinds": ["owner_reference", "strategy_hook"],
                 },
             ),
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
+            binding=binding,
+            research_query_context=self.research_query_context,
         )["result"]
         classified = {
-            item["id"]: item["edge_provenance"] for item in classified_refs["items"]
+            item["id"]: deep_thaw(item["edge_provenance"]) for item in classified_refs["items"]
         }
         self.assertEqual(
             classified["candidate:candidate.lifecycle-owner@1"],
@@ -2493,7 +2299,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         dict(reopened._store.read_metadata()),
                     )
 
-    def test_candidate_a1_review_grant_is_transitive_bounded_and_replayable(
+    def test_candidate_a1_review_packet_is_exact_but_additional_sources_are_usable(
         self,
     ) -> None:
         project_id = str(self.canonical.state["project"]["id"])
@@ -2624,6 +2430,36 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             executive_epoch_id=epoch_id,
         )
         self.assertEqual(synthesis["status"], "completed", synthesis)
+        additional = self._execute(
+            SYNTHESIZE,
+            {
+                "relation_question": "Does an additional comparison inform this review?",
+                "inputs": [
+                    {"id": "candidate:candidate.a1-unrelated", "role": "additional comparison"},
+                    {"id": "candidate:candidate.a1-auxiliary", "role": "shared normalization"},
+                ],
+                "compatibility_analysis": "The additional exact records permit a local comparison.",
+                "derivation_or_incompatibility": "The comparison retains a separate qualified observation.",
+                "scope": "The two additional exact Candidate inputs.",
+                "strength": "proof_outline",
+                "edge_survival": "The finite fixture comparison survives.",
+                "consequences": [{
+                    "kind": "evidence", "evidence_id": "evidence:evidence.a1-additional",
+                    "statement": "The additional records supply a qualified comparison.",
+                    "scope": "The retained comparison only.", "strength": "proof_outline",
+                    "semantic_role": "composition", "limitations": ["No complete RH conclusion follows."],
+                    "non_inferences": ["This fixture does not establish RH."],
+                    "decision_consequence": "A reviewer may consult this outside the Candidate's authored packet.",
+                }],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(additional["status"], "completed", additional)
+        additional_owner = self.store.read_evidence_meaning_revision("evidence.a1-additional", 1)
+        additional_ref = {
+            "id": "evidence:evidence.a1-additional", "revision": 1,
+            "payload_sha256": additional_owner["payload_digest"],
+        }
         complete = self._execute(
             RECORD_CANDIDATE,
             {
@@ -2725,6 +2561,16 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             },
         )
         self.assertNotIn("candidate:candidate.a1-unrelated", closure_ids)
+        self.assertNotIn("evidence:evidence.a1-additional", closure_ids)
+        outside_packet = self.interface.execute_research_read(
+            self._research_request({
+                "mode": "read", "purpose": "Consult additional research beyond the frozen target packet.",
+                "ids": ["candidate:candidate.a1-unrelated@1", "evidence:evidence.a1-additional@1"],
+            }),
+            binding=owner_binding, research_query_context=self.research_query_context,
+        )
+        self.assertEqual([item["status"] for item in outside_packet["result"]["items"]],
+                         ["readable", "readable"])
 
         usage = self.interface.execute_candidate_a1_review(
             {"mode": "usage"}, grant=grant, binding=owner_binding
@@ -2764,8 +2610,17 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 "Independent reconstruction found no remaining material objection."
             ),
             "no_remaining_material_objection": True,
+            "cited_basis": [additional_ref],
             "limitations": ["This triage has no canonical or public effect."],
         }
+        before_bad_basis = int(self.store.read_metadata()["current_project_commit"])
+        with self.assertRaises(MissionInterfaceError) as bad_a1_basis:
+            self.interface.execute_candidate_a1_review(
+                {**submission, "cited_basis": [{**additional_ref, "payload_sha256": "0" * 64}]},
+                grant=grant, binding=owner_binding,
+            )
+        self.assertEqual(bad_a1_basis.exception.code, "review_cited_basis_invalid")
+        self.assertEqual(int(self.store.read_metadata()["current_project_commit"]), before_bad_basis)
         with (
             mock.patch.object(
                 self.store,
@@ -2829,6 +2684,11 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(
             admission_ready_readbacks[1]["document"]["subject"]["disposition"],
             "admission_ready",
+        )
+        self.assertEqual(
+            admission_ready_readbacks[1]["document"]["subject"]["cited_basis"],
+            [{"mission_id": "mission.1", "evidence_id": "evidence.a1-additional", "revision": 1,
+              "digest_sha256": additional_owner["payload_digest"]}],
         )
         before_changed = int(self.store.read_metadata()["current_project_commit"])
         with self.assertRaises((StaleCommandError, ValueError)):
@@ -2955,26 +2815,32 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             mission_id="mission.1",
             candidate_id="candidate.a1-unrelated",
         )
+        outside_ref = {
+            "kind": "candidate", "identity": "candidate.a1-unrelated",
+            "revision": unrelated_owner["revision"],
+            "payload_sha256": unrelated_owner["payload_digest"],
+        }
+        outside_admission_read = self.interface.execute_research_read(
+            self._research_request({
+                "mode": "read", "purpose": "Investigate a source outside the Admission Case.",
+                "ids": ["candidate:candidate.a1-unrelated@1"],
+            }),
+            binding=admission_reviewer_binding, research_query_context=self.research_query_context,
+        )
+        self.assertEqual(outside_admission_read["result"]["items"][0]["status"], "readable")
         before_unrelated = int(self.store.read_metadata()["current_project_commit"])
-        with self.assertRaises(MissionInterfaceError) as unrelated_basis:
+        with self.assertRaises(MissionInterfaceError) as mismatched_basis:
             self.interface.execute_admission_review(
                 {
                     "mode": "submit",
                     "disposition": "no_material_objection",
-                    "review_finding": "This request cites material outside the Case.",
-                    "cited_basis": [
-                        {
-                            "kind": "candidate",
-                            "identity": "candidate.a1-unrelated",
-                            "revision": unrelated_owner["revision"],
-                            "payload_sha256": unrelated_owner["payload_digest"],
-                        }
-                    ],
+                    "review_finding": "The citation must still identify the exact outside source.",
+                    "cited_basis": [{**outside_ref, "payload_sha256": "0" * 64}],
                 },
                 grant=review_grant,
                 binding=admission_reviewer_binding,
             )
-        self.assertEqual(unrelated_basis.exception.code, "admission_basis_denied")
+        self.assertEqual(mismatched_basis.exception.code, "review_cited_basis_invalid")
         self.assertEqual(
             int(self.store.read_metadata()["current_project_commit"]),
             before_unrelated,
@@ -2987,6 +2853,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "Independent Admission reconstruction found no material objection."
                 ),
                 "cited_basis": [
+                    outside_ref,
                     {
                         "kind": "candidate",
                         "identity": "candidate.a1-complete",
@@ -3267,26 +3134,19 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             bare_reject.exception.code,
             "admission_decision_request_invalid",
         )
-        with self.assertRaises(MissionInterfaceError) as outside_reject_basis:
+        with self.assertRaises(MissionInterfaceError) as mismatched_reject_basis:
             self.interface.execute_admission_decision(
                 {
                     "mode": "submit",
                     "disposition": "reject",
-                    "decision_basis": "An unrelated Candidate cannot defeat this Case.",
+                    "decision_basis": "An outside citation must identify its actual retained revision.",
                     "objections": [exact_objection],
-                    "cited_basis": [
-                        {
-                            "kind": "candidate",
-                            "identity": "candidate.a1-unrelated",
-                            "revision": unrelated_owner["revision"],
-                            "payload_sha256": unrelated_owner["payload_digest"],
-                        }
-                    ],
+                    "cited_basis": [{**outside_ref, "payload_sha256": "0" * 64}],
                 },
                 grant=rejected_decision_grant,
                 binding=rejected_admitter_binding,
             )
-        self.assertEqual(outside_reject_basis.exception.code, "admission_basis_denied")
+        self.assertEqual(mismatched_reject_basis.exception.code, "review_cited_basis_invalid")
         self.assertEqual(
             int(self.store.read_metadata()["current_project_commit"]),
             before_denied_reject,
@@ -3299,6 +3159,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             ),
             "objections": [exact_objection],
             "cited_basis": [
+                outside_ref,
                 {
                     "kind": "candidate",
                     "identity": "candidate.a1-invalidated",
@@ -3600,7 +3461,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             rebound.target_canonical_authority_digest,
         )
         with self.store._connection(read_only=True) as connection:
-            contract = verify_schema_contract(connection, schema_version=10)
+            contract = verify_schema_contract(connection, schema_version=12)
             rebind_root6_body, persisted_rebind_root = (
                 independent_root6_body_at_commit(
                     connection,
@@ -7708,6 +7569,131 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             {item.revision for item in mixed_evidence.interpreted_inputs},
             {1, 2},
         )
+
+        # The executive uses its own console to recover Strategy progression
+        # and work saved under an unchanged Strategy before the latest cut.
+        root_context = {"cursor_mac_key": "cd" * 32}
+
+        def root_read(selection, *, service=None, epoch=None, context=None):
+            response = (service or self.interface).execute_semantic_operation(
+                self._request(RETRIEVE, {"purpose": "Recover the retained scientific progression.", **selection}),
+                executive_epoch_id=epoch or epoch_id,
+                root_query_context=context or root_context,
+            )
+            validate_semantic_result(RETRIEVE, response)
+            return deep_thaw(response)
+
+        def completed_read(selection, **kwargs):
+            response = root_read(selection, **kwargs)
+            self.assertEqual(response["status"], "completed", response)
+            return response["result"]
+
+        strategy_input = {
+            "mission_continuation": "continue",
+            "integrated_comparison": "root-history-first-decision preserves the bounded non-exclusion.",
+            "reconsideration_conditions": [{"condition": "Reconsider when the exact retained comparison changes."}],
+            "owner_refs": [{"id": "evidence:evidence.direct-local-consequence", "revision": 1}],
+        }
+        first_strategy = self._execute(RECORD_STRATEGY, strategy_input, executive_epoch_id=epoch_id)
+        self.assertEqual(first_strategy["status"], "completed", first_strategy)
+        second_strategy = self._execute(RECORD_STRATEGY, {
+            **strategy_input,
+            "integrated_comparison": "root-history-second-decision compares the two exact revisions.",
+            "owner_refs": [{"id": "evidence:evidence.direct-mixed-revisions", "revision": 1}],
+        }, executive_epoch_id=epoch_id)
+        self.assertEqual(second_strategy["status"], "completed", second_strategy)
+        first_handle = f"{first_strategy['result']['record_id']}@{first_strategy['result']['revision']}"
+        second_handle = f"{second_strategy['result']['record_id']}@{second_strategy['result']['revision']}"
+        self.assertEqual(second_strategy["result"]["revision"], first_strategy["result"]["revision"] + 1)
+        previous = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch_id)
+        self.assertEqual(previous["status"], "completed", previous)
+
+        def next_epoch(label):
+            self.goal_thread_id = f"goal-thread:{label}"
+            self.goal_workspace = Path(self.temporary.name) / "goal-workspaces" / label
+            self.goal_workspace.mkdir(parents=True)
+            epoch = self._authorize()
+            self._bind(epoch)
+            return epoch
+
+        epoch_id = next_epoch("root-history-between-checkpoints")
+        evidence_input = {
+            "evidence_id": "evidence:root-history-between-checkpoints",
+            "capture_scopes": [{
+                "adopted_root_material": {"channel": "reasoning", "content": "A bounded clarification under the unchanged Strategy."},
+                "exact_scope": "The selected finite clarification only.", "coverage": "complete_artifact",
+            }],
+            "interpretation": "The between-checkpoint result narrows the open question without changing Strategy.",
+            "scope": "The bounded fixture only.", "strength": "heuristic",
+            "limitations": ["No stronger mathematical claim is established."],
+            "significance": "Preserve useful work even though the Strategy head is unchanged.",
+        }
+        between = self._execute(INTERPRET_MATERIAL, evidence_input, executive_epoch_id=epoch_id)
+        self.assertEqual(between["status"], "completed", between)
+        old_query = {"mode": "history_inventory", "source_families": ["strategies"], "page_size": 1}
+        old_page = completed_read(old_query)
+        self.assertIsInstance(old_page["next_cursor"], str)
+        latest = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch_id)
+        self.assertEqual(latest["status"], "completed", latest)
+        previous_checkpoint = self.store.read_continuation_checkpoint(checkpoint_id=previous["result"]["checkpoint_id"])
+        latest_checkpoint = self.store.read_continuation_checkpoint(checkpoint_id=latest["result"]["checkpoint_id"])
+        self.assertEqual(previous_checkpoint["document"]["strategy_root"], latest_checkpoint["document"]["strategy_root"])
+        self.assertEqual(latest_checkpoint["document"]["predecessor_checkpoint"]["checkpoint_id"], previous["result"]["checkpoint_id"])
+        epoch_id = next_epoch("root-history-reader")
+
+        # A last-cut delta is not the scientific progression: this result is
+        # already inside the latest checkpoint and remains independently readable.
+        self.assertEqual(completed_read({"mode": "changes_since_checkpoint", "kinds": ["evidence"]})["items"], [])
+        between_changes = completed_read({"mode": "changes_since_checkpoint", "checkpoint_id": previous["result"]["checkpoint_id"], "kinds": ["evidence"]})
+        self.assertIn("evidence:root-history-between-checkpoints@1", [item["current_handle"] for item in between_changes["items"]])
+        exact = completed_read({"mode": "history_read", "ids": [first_handle, second_handle], "include_raw_bodies": False})
+        self.assertEqual([item["id"] for item in exact["items"]], [first_handle, second_handle])
+        self.assertIn("root-history-first-decision", exact["items"][0]["readable_content"])
+        self.assertNotIn("root-history-second-decision", exact["items"][0]["readable_content"])
+        predecessor = completed_read({"mode": "history_traverse", "ids": [second_handle], "relationship_kinds": ["revision_predecessor"]})
+        self.assertEqual([item["id"] for item in predecessor["items"]], [first_handle])
+        self.assertEqual(predecessor["items"][0]["edge_provenance"], [{
+            "relationship_kind": "revision_predecessor", "source_id": second_handle,
+            "target_id": first_handle, "source_path": "/revision/predecessor",
+        }])
+        related = completed_read({"mode": "history_traverse", "ids": [second_handle], "relationship_kinds": ["owner_reference"]})
+        related_evidence = next(item for item in related["items"] if item["id"] == "evidence:evidence.direct-mixed-revisions@1")
+        self.assertIn("Candidate A revision two differs from exact revision one", related_evidence["readable_content"])
+        searched = completed_read({"mode": "history_search", "query": "root-history-first-decision", "fields": ["content"], "source_families": ["strategies"]})
+        self.assertEqual([item["id"] for item in searched["items"]], [first_handle])
+        saved = completed_read({"mode": "history_search", "query": "root-history-between-checkpoints", "fields": ["id"], "source_families": ["evidence"]})
+        self.assertEqual([item["id"] for item in saved["items"]], ["evidence:root-history-between-checkpoints@1"])
+        wrong_epoch = root_read({**old_query, "cursor": old_page["next_cursor"]})
+        self.assertEqual(wrong_epoch["error"]["code"], "mission_retrieval_cursor_invalid")
+
+        # Keep the root's fixed cut and caller MAC around the inner history
+        # continuation, including across facade reopening and intervening writes.
+        inventory = {"mode": "history_inventory", "source_families": ["evidence"], "page_size": 1}
+        before_reads = deep_thaw(self.store.read_metadata())
+        first_page = completed_read(inventory)
+        self.assertIsInstance(first_page["next_cursor"], str)
+        self.assertEqual(before_reads, deep_thaw(self.store.read_metadata()))
+        wrong_key = root_read({**inventory, "cursor": first_page["next_cursor"]}, context={"cursor_mac_key": "ef" * 32})
+        self.assertEqual(wrong_key["error"]["code"], "mission_retrieval_cursor_invalid")
+        resized = completed_read({**inventory, "page_size": 2, "purpose": "Continue the same scientific sources.", "cursor": first_page["next_cursor"]})
+        self.assertEqual(resized["project_commit_cut"], first_page["project_commit_cut"])
+        wrong_query = root_read({**inventory, "source_families": ["strategies"], "cursor": first_page["next_cursor"]})
+        self.assertEqual(wrong_query["error"]["code"], "mission_retrieval_cursor_invalid")
+        future = self._execute(INTERPRET_MATERIAL, {
+            **evidence_input, "evidence_id": "evidence:root-history-after-query-cut",
+            "interpretation": "This later result is outside the already opened historical query.",
+        }, executive_epoch_id=epoch_id)
+        self.assertEqual(future["status"], "completed", future)
+        reopened = MissionInterface.open(self.store.paths.root, "project.rh", "mission.1", canonical_snapshot=self.canonical)
+        page = first_page
+        retained_ids = [item["id"] for item in page["items"]]
+        while page["next_cursor"] is not None:
+            page = completed_read({**inventory, "cursor": page["next_cursor"]}, service=reopened)
+            self.assertEqual(page["project_commit_cut"], first_page["project_commit_cut"])
+            retained_ids.extend(item["id"] for item in page["items"])
+        self.assertEqual(len(retained_ids), len(set(retained_ids)))
+        self.assertIn("evidence:root-history-between-checkpoints@1", retained_ids)
+        self.assertNotIn("evidence:root-history-after-query-cut@1", retained_ids)
 
     def test_record_candidate_result_surfaces_exact_open_a1_state(self) -> None:
         epoch_id = self._authorize()

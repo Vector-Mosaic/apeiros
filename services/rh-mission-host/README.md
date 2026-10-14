@@ -1,9 +1,10 @@
 # RH Mission Host
 
-The TypeScript Host runs the real research executive through the official Codex
-CLI. Python owns the durable research workspace and mathematical operations.
-The Host owns process lifecycle, current Goal identity, scoped delegated grants,
-captures and restart reconciliation. A healthy process or successful tool call
+The TypeScript Host runs the real research executive through a pinned Codex CLI
+with a narrow dynamic-tool inheritance patch. Python owns the durable research
+workspace and mathematical operations. The Host owns process lifecycle, current
+Goal identity, shared worker reads, claim-specific submission grants, captures
+and restart reconciliation. A healthy process or successful tool call
 does not establish a mathematical result.
 
 ## Supported installation
@@ -16,9 +17,14 @@ The release path must not resolve through a symlink. Retain the native Codex Lin
 sandbox and its network proxy; a missing or incompatible sandbox is an installation
 failure, not a reason to run without containment.
 
-The current runtime is deliberately pinned to `@openai/codex@0.153.4`, provider
+The current runtime is deliberately pinned to Codex `0.153.4`, provider
 `openai`, model `gpt-6-astra`, reasoning effort `ultra`. Model access depends on the
 operator's own account. There is no silent model or provider fallback.
+Build and install the [native runtime](../../ops/native-codex/README.md) into
+`services/rh-mission-host/runtime`. Launch requires that release's `codex`,
+`codex-code-mode-host` and verified `runtime-identity.json`; a global stock CLI
+is not a fallback. The startup probe checks the actual sandbox while holding
+this installation's runtime lock.
 
 Provider model metadata and base instructions are not redistributed. Obtain a
 normal `models_cache.json` using your own authenticated pinned Codex installation,
@@ -60,7 +66,7 @@ environment bindings explicitly:
 | `RH_MISSION_HOST_RUNTIME_DIR` | Absolute Host state, observation and formal-Attempt directory. |
 | `RH_MISSION_RUNTIME_LOCK` | Absolute runtime lock path for this installation. |
 | `RH_MISSION_HOST_PYTHON_PATH` | Absolute Python executable with the public packages installed. |
-| `RH_MISSION_HOST_CODEX_CLI_PATH` | Absolute pinned Codex executable. |
+| `RH_MISSION_HOST_CODEX_CLI_PATH` | Absolute `services/rh-mission-host/runtime/codex` in this release. |
 | `CODEX_HOME` | Dedicated, authenticated Codex home belonging to the operator. |
 
 Source, research workspace, Goal scratch, runtime state and Codex home must be
@@ -95,8 +101,18 @@ automatically retried.
 The nine scientific operations are `orient`, `retrieve`, `record_context`,
 `interpret_material`, `record_candidate`, `record_branch`, `synthesize`,
 `record_strategy` and `checkpoint`. `usage` is their zero-effect syntax guide.
-Historical/research reads, frozen Candidate A1 review and Admission each require
-their own exact child grant. Formal Attempts are separately selected operations.
+Every active worker, including helper leaves and independent reviewers, receives
+`rh_mission_research_read` and its page tool without a read grant. New queries
+select current research; continuation pages remain bound to the original query,
+cut, caller and epoch. A1 review and Admission still require exact grants for
+their non-read submission powers. Formal Attempts are separately selected operations.
+
+Shared and executive reads can proceed while an unrelated write or raw capture
+is pending; owner effects keep their order. Completed worker answers are retained
+even when the parent does not collect them through a wait call. Fresh executives
+use the complete Strategy progression and research history to recover why prior
+directions changed; checkpoint handoff preserves that material without making
+the Host a scientific decision maker.
 
 Raw material, interpretation, candidate preservation and canonical Admission
 remain distinct. Instruction bodies come from `docs/instructions`; generated

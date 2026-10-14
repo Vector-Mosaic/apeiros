@@ -16,8 +16,8 @@ separate work; this release does not claim a general proof engine.
 | Component | Responsibility |
 | --- | --- |
 | [Research core](../packages/research-core/README.md), Python | Typed research operations, single-writer SQLite workspace, content-addressed capture custody, exact revisions, dependencies, checkpoints, recovery and canonical admission. |
-| [Mission Host](../services/rh-mission-host/README.md), TypeScript | Executive lifecycle, authenticated caller and child grants, tool projection, raw capture, stop and restart reconciliation. It does not choose the mathematics. |
-| [Codex boundary](../packages/codex-thread-core/README.md), TypeScript | Official Codex App Server transport, exact model configuration, native identity and delegation lineage, permissions and observable execution. |
+| [Mission Host](../services/rh-mission-host/README.md), TypeScript | Executive lifecycle, authenticated worker lineage, shared reads, role-bound effects, raw capture, stop and restart reconciliation. It does not choose the mathematics. |
+| [Codex boundary](../packages/codex-thread-core/README.md), TypeScript | Codex App Server transport, exact model configuration, native identity and delegation lineage, inherited tools, permissions and completed-output custody. |
 | [Attempt adapter](../packages/research-attempt-adapter/README.md), Python | Optional formal execution: immutable inputs, journal-before-effect dispatch, cancellation, reconciliation and sealed outputs. |
 
 The immutable installed source, mutable canonical Git record, research workspace,
@@ -27,6 +27,13 @@ tentative, conditional, failed and unresolved work. The canonical mathematical
 record has a separate admission owner; a routine workspace write cannot change
 it. See [setup](setup.md) for the actual paths and lifecycle commands, and
 [security](security.md) for trust boundaries.
+
+The research store uses the established Python/SQLite engine. Content pages use
+lossless encoding, compressing only when the stored value becomes smaller.
+Obsolete physical index blocks can be reclaimed without deleting logical
+research history. Storage maintenance has its own exact workspace and Store-cut
+binding; it does not start research or choose which findings matter. The
+experimental Rust index and retained-corpus rebuild path are not included.
 
 ## Research meaning
 
@@ -60,10 +67,23 @@ The executive has nine semantic operations:
 | `checkpoint` | End the epoch with a durable, proof-neutral handoff. |
 
 `usage` describes the current contract without effects; it is not a tenth
-semantic operation. Operational execution and restricted review have separate
-interfaces and grants. Generated tool definitions come from the Python
+semantic operation. Operational execution, review submissions and admission have
+separate interfaces and authority. Generated tool definitions come from the Python
 [operation contract](../packages/research-core/research_core/mission_operation_contract.py),
 not an independently maintained copy of these descriptions.
+
+Every active Mission worker can read and search the same current and historical
+research, including helper leaves, historical specialists, A1 reviewers and
+Admission participants. No extra read grant or frozen review packet limits that
+access. Worker identity and Mission lineage still bind requests; shared reading
+does not grant executive writes or another role's submission authority. Large
+results retain their original read cut and caller across continuation pages.
+
+Eligible reads proceed independently while mutations remain ordered. This keeps
+retrieval from unnecessarily blocking the research writer without turning
+concurrent readers into concurrent state owners. The
+[native Codex dependency](native-runtime.md) includes the tool-inheritance patch
+needed to carry these capabilities into freshly delegated workers.
 
 ## Preservation, review and admission
 
@@ -73,7 +93,9 @@ references. That opens **A1**, the independent claim-triage path. Preservation
 does not certify the claim or permit disclosure. Independent triage, frozen
 Admission review, an admission decision and the operator-owned canonical change
 remain separate acts. Caller identity and frozen case scope matter; relabelling
-the author as a reviewer does not make a review independent.
+the author as a reviewer does not make a review independent. The frozen case
+binds the subject and permitted submission, not the reviewer's access to the
+surrounding research history.
 
 An actual integrity or authority problem invokes **A2**, a freeze on affected
 effects and their demonstrated dependents. An ordinary missing artifact or
@@ -90,6 +112,19 @@ handoff at an exact state cut; a successor obtains current owner state and exact
 historical retrieval rather than treating a previous transcript as authority.
 Host restart reconciles recorded execution before continuing. Deleting state or
 blindly relaunching an uncertain effect is not recovery.
+
+A fresh ordinary executive reviews the full scientific progression and work
+under the current Strategy before committing substantive direction or planned
+assignments. That includes unfinished work, abandoned branches and their reasons,
+corrections, surviving results and restrictions, including work before the
+latest checkpoint. The review can proceed in manageable pieces; it does not
+require placing the whole archive in the initial prompt or reproving every
+result. A same-Goal resume instead preserves the actual suspended context.
+
+Completed descendant final answers enter output custody on both fresh and
+resumed native sessions. Their capture survives the child's turn ending, so the
+executive can interpret retained output later. A completed answer is still source
+material, not an accepted scientific conclusion.
 
 A formal Session is optional and explicitly selected by the executive's current
 Strategy. The core persists its immutable binding before the Attempt adapter

@@ -1,0 +1,3 @@
+# Dependency output belongs in a dedicated build workspace, never in source.
+__pycache__/
+*.pyc

@@ -195,6 +195,21 @@ class ScientificPublicationTests(unittest.TestCase):
     def test_paired_deeper_question_survives_unrelated_patch_and_exact_replay(self):
         self._open(bound=True)
         request = self._interpretation(continuation=self._continuation(deeper=True))
+        malformed = deep_thaw(request)
+        malformed["scientific_continuation"]["exposure_required"][0]["context_id"] = "context:consumer"
+        before = deep_thaw(self.store.read_metadata())
+        with mock.patch.object(self.interface, "_capture_adopted_root_material", side_effect=AssertionError("invalid exposure adopted capture bytes")) as capture, \
+             mock.patch.object(self.interface, "_publish_scientific_context", side_effect=AssertionError("invalid exposure entered publication")) as publish:
+            rejected = self._execute(INTERPRET_MATERIAL, malformed, executive_epoch_id=self.epoch)
+        self.assertEqual(rejected["status"], "rejected", rejected)
+        self.assertEqual(rejected["error"]["code"], "mission_operation_request_invalid")
+        self.assertEqual(rejected["error"]["property"], "request_shape")
+        self.assertEqual(rejected["error"]["correction"], "revise_request")
+        self.assertEqual(rejected["error"]["location"], "$.input.scientific_continuation.exposure_required[0].context_id")
+        self.assertIn("bare Context identity", rejected["error"]["message"])
+        capture.assert_not_called()
+        publish.assert_not_called()
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before)
         response = self._execute(INTERPRET_MATERIAL, request, executive_epoch_id=self.epoch)
         self.assertEqual(response["status"], "completed", response)
         publication = response["result"]["publication"]

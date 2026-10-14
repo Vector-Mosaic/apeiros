@@ -322,8 +322,20 @@ def installed_release_source_digest(root: Path, release_commit: str) -> str:
             "Installed release record changed while it was read.",
         )
     bundle_sha256 = record.get("bundle_sha256")
+    # Older sealed releases remain readable. New installations additionally
+    # bind the patched native runtime receipt; its byte verification belongs
+    # to the installer, while this reader preserves the closed record shape.
+    native_identity = record.get("native_runtime_identity_sha256")
     if (
-        set(record) != _RELEASE_RECORD_KEYS
+        set(record) not in (
+            _RELEASE_RECORD_KEYS,
+            _RELEASE_RECORD_KEYS | {"native_runtime_identity_sha256"},
+        )
+        or ("native_runtime_identity_sha256" in record and (
+            not isinstance(native_identity, str)
+            or len(native_identity) != 64
+            or any(character not in "0123456789abcdef" for character in native_identity)
+        ))
         or record.get("schema_version") != _RELEASE_RECORD_SCHEMA
         or record.get("release_sha") != release_commit
         or root.name != release_commit

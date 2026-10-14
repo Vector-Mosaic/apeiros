@@ -15,6 +15,8 @@ from collections.abc import Iterator, Mapping
 from typing import Any
 
 from .json_support import canonical_json_bytes
+from .operation_timing import operation_timing_stage
+from .mission_operation_contract import HISTORICAL_RETRIEVE_MODES, HISTORICAL_SOURCE_FAMILIES
 from .research_model import deep_thaw
 from .workspace_schema import IdentityKind, TypedWorkspaceId
 from .workspace_store import (
@@ -43,6 +45,7 @@ def _ref_handle(reference: Mapping[str, Any]) -> str:
     return _handle(str(reference["kind"]), str(reference["identity"]), int(reference["revision"]))
 
 
+@operation_timing_stage("history_checkpoint")
 def _checkpoint(service: Any, checkpoint_id: str | None = None) -> Mapping[str, Any] | None:
     checkpoint = service._store.read_continuation_checkpoint(
         **({"latest_mission_id": service._mission_id} if checkpoint_id is None else {"checkpoint_id": checkpoint_id})
@@ -144,12 +147,12 @@ def evidence_source_navigation(sources: Any) -> dict[str, Any]:
 def _exact_read(
     service: Any, requested: str, *, source_project_commit: int | None = None,
 ) -> dict[str, Any]:
+    from .mission_interface import _RetainedStrategyFormatUnavailable
+
     kind, identity, revision = service._parse_retrieval_id(requested)
     try:
         if kind in OWNER_KINDS or kind == "capture-annotation":
             if kind == "strategy":
-                from .mission_frontier import _stored_strategy, read_strategy_revision
-                from .mission_interface import _formal_request_projection
                 if revision is not None and source_project_commit is not None:
                     # The held schema12 cut authenticates the indexed origin,
                     # including retained root5 history. Do not rediscover that
@@ -164,7 +167,7 @@ def _exact_read(
                         raise StaleCommandError("Strategy is absent from this Mission")
                     selected = indexed["owner"]
                     reference = selected["reference"]
-                    exact_strategy = _stored_strategy({
+                    strategy_document, selected_revision, indexed_content = service._historical_strategy_from_stored(identity, {
                         "strategy_id": reference["identity"],
                         "mission_id": selected["mission_id"],
                         "revision": reference["revision"],
@@ -173,20 +176,12 @@ def _exact_read(
                         **selected["revision_provenance"],
                     })
                 else:
-                    exact_strategy = read_strategy_revision(
-                        service._store,
-                        mission_id=service._mission_id,
-                        strategy_id=identity,
-                        revision=revision,
-                    )
+                    strategy_document, selected_revision, indexed_content = service._read_historical_strategy(identity, revision)
                 owner = {
-                    "reference": deep_thaw(exact_strategy.to_reference()),
-                    "document": deep_thaw(exact_strategy.record.document),
+                    "reference": {"kind": kind, "identity": identity, "revision": selected_revision},
+                    "document": strategy_document,
                 }
-                document = _semantic_document(kind, owner["document"])
-                document["formal_requests"] = _formal_request_projection(
-                    exact_strategy
-                )
+                document = service._historical_strategy_scientific_document(identity, strategy_document, indexed_content)
             else:
                 owner = _owner(
                     service,
@@ -217,6 +212,8 @@ def _exact_read(
         return {"requested_id": requested, "status": "readable", **item}
     except RawCaptureArtifactUnavailableError as exc:
         return {"requested_id": requested, "status": "unavailable", "reason": str(exc.disposition), "correction": "This exact artifact is unavailable; keep its dependent decision unresolved and select other available material deliberately."}
+    except _RetainedStrategyFormatUnavailable:
+        return {"requested_id": requested, "status": "unavailable", "reason": "retained_format_unavailable", "correction": "This exact retained Strategy format is not supported by the scientific reader; keep its gap explicit without substituting the current Strategy."}
     except (StaleCommandError, LookupError):
         return {"requested_id": requested, "status": "not_found", "reason": "not_found_in_mission", "correction": "Select an exact handle from this Mission's bounded discovery."}
 
@@ -360,6 +357,17 @@ def _captures(service: Any, facts: Mapping[str, Any], cut: int, checkpoint: Mapp
 
 def _normalized(selection: Mapping[str, Any]) -> dict[str, Any]:
     result = {key: deep_thaw(value) for key, value in selection.items() if key != "cursor"}
+    if result["mode"] in HISTORICAL_RETRIEVE_MODES:
+        result.setdefault("source_families", list(HISTORICAL_SOURCE_FAMILIES))
+        result["source_families"] = sorted(result["source_families"])
+        if result["mode"] in {"history_inventory", "history_search"}:
+            result.setdefault("revision_scope", "retained_history")
+        if result["mode"] == "history_read":
+            result.setdefault("include_raw_bodies", False)
+        for name in ("fields", "relationship_kinds"):
+            if name in result:
+                result[name] = sorted(result[name])
+        return result
     result.setdefault("page_size", 25)
     for key in _ARRAY_FILTERS & result.keys():
         result[key] = sorted(result[key])
@@ -379,6 +387,14 @@ def _normalized(selection: Mapping[str, Any]) -> dict[str, Any]:
         for key, default in (("view", "all"), ("cut_relation", "any"), ("pending_state", "any")):
             result.setdefault(key, default)
     return result
+
+
+def _cursor_query(selection: Mapping[str, Any]) -> dict[str, Any]:
+    """Bind source selection, not the explanation or size of the next page."""
+    return {
+        key: value for key, value in _normalized(selection).items()
+        if key not in {"purpose", "page_size"}
+    }
 
 
 def _search_fields(service: Any, owner: Mapping[str, Any], fields: list[str]) -> dict[str, str]:
@@ -402,19 +418,35 @@ def _indexed_position(value: int | str | None) -> Any:
 
 
 def _index_binding(batch: Mapping[str, Any]) -> dict[str, Any]:
-    return {"descriptor_authentication_commit": batch["descriptor_authentication_commit"],
-            "owner_content_index": deep_thaw(batch["owner_content_index"])}
+    return {"source_project_commit": batch["source_project_commit"],
+            "projection_profile_digest": batch["owner_content_index"]["projection_profile_digest"]}
 
 
 def _validate_indexed_binding(position: int | str | None, batch: Mapping[str, Any]) -> None:
     if position is not None and position != 0:
-        # The outer root/delegated MAC already bound this exact position to its
-        # caller and source cut. Bootstrap search additionally binds the later
-        # descriptor-authentication cut; it never pretends that index existed
-        # at the historical source cut.
+        # The outer root/delegated MAC binds caller, query and scientific cut.
+        # Serving pages can change or be reclaimed without changing that cut's
+        # results. Bind their semantic projection, not an obsolete physical root.
         _indexed_position(position)
-        if json.loads(position)["index_binding"] != _index_binding(batch):
-            _error("mission_retrieval_cursor_invalid", "Indexed search descriptor binding changed.")
+        retained = json.loads(position)["index_binding"]
+        if retained == _index_binding(batch):
+            return
+        # Accept an already issued, MAC-authenticated pre-conversion cursor.
+        # Validate its descriptor metadata without trying to load deleted pages;
+        # the next continuation is emitted in the logical-cut format above.
+        if isinstance(retained, Mapping) and set(retained) == {"descriptor_authentication_commit", "owner_content_index"}:
+            from .owner_content_index import validate_descriptor
+            authentication_commit = retained["descriptor_authentication_commit"]
+            if (type(authentication_commit) is int
+                    and batch["source_project_commit"] <= authentication_commit <= batch["descriptor_authentication_commit"]):
+                try:
+                    validate_descriptor(retained["owner_content_index"],
+                                        batch["owner_content_index"]["projection_profile_digest"])
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    return
+        _error("mission_retrieval_cursor_invalid", "Indexed search logical cut or projection binding changed.")
 
 
 def _seal_indexed_position(batch: Mapping[str, Any]) -> str:
@@ -492,6 +524,70 @@ def _discovery(service: Any, selection: Mapping[str, Any], facts: Mapping[str, A
             yield item
 
 
+def _indexed_inventory_page(
+    service: Any, selection: Mapping[str, Any], *, cut: int,
+    checkpoint: Mapping[str, Any] | None, position: int | str | None,
+) -> tuple[list[dict[str, Any]], str | None, bool]:
+    """Page sealed owner descriptors first, then the existing Capture view.
+
+    Inventory does not need owner bodies. The index owns exact head selection
+    at the pinned cut, including a continued cut after advance or retirement.
+    Capture custody descriptors keep their own projection and follow owners;
+    lexically merging their kind into the owner stream would change that order.
+    """
+    seek = _indexed_position(position)
+    if seek is None:
+        phase, after = "owners", None
+    elif (isinstance(seek, Mapping) and set(seek) == {"phase", "after"}
+          and seek["phase"] in {"owners", "captures"}):
+        phase, after = seek["phase"], seek["after"]
+    else:
+        _error("mission_retrieval_cursor_invalid", "The indexed inventory cursor has an invalid phase.")
+    kinds = tuple(kind for kind in selection["kinds"] if kind != "capture")
+    with_captures = "capture" in selection["kinds"]
+    page_size = int(selection["page_size"])
+    page: list[dict[str, Any]] = []
+
+    def continuation(batch: Mapping[str, Any], phase: str, after: Any) -> str:
+        return _seal_indexed_position({**batch, "next_after": {"phase": phase, "after": after}})
+
+    if phase == "owners" and kinds:
+        batch = service._store.read_owner_content_inventory_page(
+            mission_id=service._mission_id, projection_variant="root", kinds=kinds,
+            source_project_commit=cut, revision_scope="current_at_cut",
+            after=after, page_size=page_size,
+        )
+        _validate_indexed_binding(position, batch)
+        for item in batch["items"]:
+            reference = item["reference"]
+            page.append({"id": _ref_handle(reference), "kind": str(reference["kind"]),
+                         "title": str(reference["identity"]), "completeness": "descriptor",
+                         "trust_class": "semantic_owner_descriptor"})
+        if batch["has_more"]:
+            if batch["next_after"] is None:
+                raise WorkspaceIntegrityError("indexed inventory lost its owner continuation")
+            return page, continuation(batch, "owners", batch["next_after"]), True
+        if with_captures and len(page) == page_size:
+            return page, continuation(batch, "captures", None), True
+    if with_captures:
+        batch = service._store.read_owner_content_capture_page(
+            mission_id=service._mission_id, source_project_commit=cut,
+            checkpoint_project_commit=None if checkpoint is None else int(checkpoint["project_commit_no"]),
+            after=after if phase == "captures" else None,
+            page_size=page_size - len(page), examination_limit=_NATIVE_EXAMINATION_QUANTUM,
+            matches=lambda descriptor: True,
+        )
+        _validate_indexed_binding(position, batch)
+        page.extend(deep_thaw(item) for item in batch["items"])
+        if batch["has_more"]:
+            if batch["next_after"] is None:
+                raise WorkspaceIntegrityError("indexed inventory lost its Capture continuation")
+            return page, continuation(batch, "captures", batch["next_after"]), True
+    elif phase == "captures":
+        _error("mission_retrieval_cursor_invalid", "The indexed inventory cursor selected an absent Capture phase.")
+    return page, None, False
+
+
 def _checkpoint_items(service: Any, checkpoint: Mapping[str, Any] | None, section: str) -> Iterator[dict[str, Any]]:
     if checkpoint is None:
         return
@@ -506,16 +602,11 @@ def _checkpoint_items(service: Any, checkpoint: Mapping[str, Any] | None, sectio
                 "pending_capture_locators",
             )
         }
-    elif section == "unresolved_pointers":
-        # Compact v2 carries this operative set directly.  The other sections
-        # are explicit historical reconstructions and are materialized only
-        # when the caller actually selects one of them (or their summary).
-        sections = {"unresolved_pointers": document["unresolved_pointers"]}
     else:
-        sections = service._store.materialize_continuation_checkpoint_sections(
-            checkpoint,
-            recovery_facts=service._store.read_direct_recovery_facts(
-                cut_project_commit=int(checkpoint["project_commit_no"])
+        sections = service._store.read_continuation_checkpoint_sections(
+            checkpoint, sections=(
+                ("transitive_owner_refs", "causal_pointers", "unresolved_pointers", "pending_capture_locators")
+                if section == "summary" else (section,)
             ),
         )
     if section == "summary":
@@ -859,6 +950,37 @@ def _native_discovery(
             yield None, {"phase": "captures", "after": capture_id}
             continue
         yield item, {"phase": "captures", "after": capture_id}
+
+
+def _indexed_changes_page(
+    service: Any, selection: Mapping[str, Any], *, cut: int,
+    baseline: int, position: int | str | None,
+) -> tuple[list[dict[str, Any]], str | None, bool]:
+    after = None
+    if position is not None:
+        try:
+            if not isinstance(position, str):
+                raise ValueError()
+            after = json.loads(position)
+            if (not isinstance(after, list) or len(after) != 2
+                    or not all(isinstance(value, str) and value for value in after)
+                    or after[0] not in selection["kinds"]):
+                raise ValueError()
+        except (ValueError, TypeError):
+            _error("mission_retrieval_cursor_invalid", "The indexed change continuation is invalid.")
+    result = service._store.read_owner_content_changes_page(
+        mission_id=service._mission_id, baseline_project_commit=baseline,
+        cut_project_commit=cut, kinds=tuple(selection["kinds"]),
+        relations=tuple(selection["relations"]), after=after,
+        page_size=selection["page_size"], examination_limit=_NATIVE_EXAMINATION_QUANTUM,
+    )
+    more = bool(result["has_more"])
+    next_after = result["next_after"]
+    if more != (next_after is not None) or result["source_project_commit"] != cut:
+        raise WorkspaceIntegrityError("indexed changes lost their fixed-cut continuation")
+    return ([deep_thaw(item) for item in result["items"]],
+            None if next_after is None else canonical_json_bytes(list(next_after)).decode("utf-8"),
+            more)
 
 
 def _native_changes(
@@ -1273,13 +1395,6 @@ def _native_hooks(
             "hook_after": None, "strategy": deep_thaw(strategy),
         }
 
-_RESEARCH_KIND_FAMILIES = {
-    **{kind: family for family, kind in _FAMILIES.items()},
-    "mission": "missions", "session": "sessions",
-    "capture": "captures", "capture-artifact": "capture_artifacts",
-}
-
-
 def _research_selected_context(service: Any, selection: Mapping[str, Any], *, cut: int) -> dict[str, Any]:
     from .context_revision import context_reference_projection, validate_context_source_selection
     from .executive_orientation import source_qualification_document
@@ -1315,14 +1430,14 @@ def _research_selected_context(service: Any, selection: Mapping[str, Any], *, cu
 
 
 def research_retrieve(
-    service: Any, selection: Mapping[str, Any], *, grant: Mapping[str, Any],
+    service: Any, selection: Mapping[str, Any], *, caller: Mapping[str, Any],
     research_query_context: Mapping[str, Any],
 ) -> tuple[dict[str, Any], int]:
     """Read within the caller's held snapshot; never enter the root console.
 
     The separate public family boundary checks live authority first. Shared
     readers keep their ordinary custody/index semantics; the private outer MAC
-    binds current-query continuation to this child, grant, assignment and cut.
+    binds current-query continuation to this child, Executive Epoch and cut.
     """
     from .mission_operation_contract import HISTORICAL_RETRIEVE_MODES, HISTORICAL_SOURCE_FAMILIES, RETRIEVE
 
@@ -1336,32 +1451,12 @@ def research_retrieve(
     cut = int(current["project_commit"])
     query = {key: deep_thaw(value) for key, value in selection.items() if key != "cursor"}
     mode = str(query["mode"])
-    families = set(grant["source_families"])
     if mode == "search":
-        permitted = [kind for kind in (*OWNER_KINDS, "capture", "capture-annotation")
-                     if _RESEARCH_KIND_FAMILIES[kind] in families]
-        query.setdefault("kinds", permitted)
-        if not query["kinds"] or set(query["kinds"]) - set(permitted):
-            _error("research_read_scope_denied", "Search kinds exceed the granted scientific source families.")
         query = _normalized(query)
     elif mode in HISTORICAL_RETRIEVE_MODES:
-        permitted = [family for family in HISTORICAL_SOURCE_FAMILIES if family in families]
-        query.setdefault("source_families", permitted)
-        if not query["source_families"] or set(query["source_families"]) - set(permitted):
-            _error("research_read_scope_denied", "Historical selection exceeds the granted source families.")
-    handles = query.get("ids", [query["id"]] if mode == "selected_context" else [])
-    for handle in handles:
-        kind, _, _ = service._parse_retrieval_id(str(handle))
-        if _RESEARCH_KIND_FAMILIES.get(kind) not in families:
-            _error("research_read_scope_denied", "The exact requested owner is outside the granted source families.")
-        if kind == "capture-artifact" and mode == "read" and grant["raw_body_policy"] != "allow_untrusted_material":
-            _error("research_read_raw_body_denied", "This grant authorizes capture metadata only.")
-    scope = {"schema_version": "mathematical_research.research_read_cursor_scope.v1",
-             "grant_id": grant["grant_id"], "assignment_id": grant["assignment_id"],
-             "project_id": grant["project_id"], "mission_id": grant["mission_id"],
-             "executive_epoch_id": grant["executive_epoch_id"],
-             "root_thread_id": grant["root_thread_id"], "child_thread_id": grant["child_thread_id"],
-             "parent_thread_id": grant["parent_thread_id"], "query": query}
+        query = _normalized(query)
+    scope = {"schema_version": "mathematical_research.research_read_cursor_scope.v3",
+             **deep_thaw(caller), "query": _cursor_query(query)}
     continuation = None
     if selection.get("cursor") is not None:
         try:
@@ -1377,7 +1472,7 @@ def research_retrieve(
                 raise ValueError("research source cut changed")
             continuation = decoded["position"]
         except (ValueError, TypeError, KeyError, UnicodeError) as exc:
-            _error("research_read_cursor_invalid", "Research continuation no longer matches this exact live grant/query/cut.")
+            _error("research_read_cursor_invalid", "Research continuation no longer matches this exact caller/Epoch/query/cut.")
     if mode == "read":
         indexed_cut = cut if service._store.read_metadata()["schema_version"] == 12 else None
         result = {"mode": mode, "purpose": query["purpose"],
@@ -1398,9 +1493,8 @@ def research_retrieve(
         if continuation is not None:
             historical_query["cursor"] = continuation
         historical = service._execute_scientific_history_read(
-            {"operation": RETRIEVE, "input": historical_query},
-            validated_grant={**deep_thaw(grant), "source_families": [family for family in HISTORICAL_SOURCE_FAMILIES if family in families],
-                             "project_commit_cut": cut}, ordinary_research=True,
+            historical_query, project_commit_cut=cut,
+            cursor_mac_key=research_query_context["cursor_mac_key"],
         )
         result = deep_thaw(historical["result"])
         continuation = result["next_cursor"]
@@ -1441,7 +1535,12 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 mission_id=service._mission_id, command_id=str(selection["command_id"]),
             )
             if result is None:
-                raise StaleCommandError("scientific publication result is absent from this Mission")
+                return {
+                    "mode": "publication_result", "command_id": str(selection["command_id"]),
+                    "state": "not_committed_at_observed_cut",
+                    "observed_project_commit": int(cut_profile["project_commit"]),
+                    "pending_status": "unknown",
+                }
             return deep_thaw(result)
         if mode == "read":
             indexed_cut = (
@@ -1450,9 +1549,13 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 else None
             )
             return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value, source_project_commit=indexed_cut) for value in selection["ids"]], "next_cursor": None}
+        if mode in HISTORICAL_RETRIEVE_MODES and key is None:
+            _error("mission_retrieval_context_required", "Root history retrieval requires its private Host signing context.")
         query = _normalized(selection)
         cut = int(cut_profile["project_commit"])
-        checkpoint = _checkpoint(service, selection.get("checkpoint_id"))
+        # History uses its own authenticated source cut, not a checkpoint's
+        # materialization or Capture dependency replay.
+        checkpoint = None if mode in HISTORICAL_RETRIEVE_MODES else _checkpoint(service, selection.get("checkpoint_id"))
         checkpoint_id = None if checkpoint is None else str(checkpoint["checkpoint_id"])
         cursor = selection.get("cursor")
         token = None
@@ -1466,6 +1569,8 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 cut = envelope["cut"]
                 checkpoint_id = envelope["checkpoint_id"]
                 if checkpoint_id is not None and not isinstance(checkpoint_id, str):
+                    raise ValueError()
+                if mode in HISTORICAL_RETRIEVE_MODES and checkpoint_id is not None:
                     raise ValueError()
                 checkpoint = None if checkpoint_id is None else _checkpoint(service, checkpoint_id)
                 token = envelope["token"]
@@ -1483,8 +1588,24 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             proof_fingerprint = hashlib.sha256(canonical_json_bytes(proof)).hexdigest()
             basis = "live_proof_attention"
         store_route = str(cut_profile["route"])
-        if mode == "search":
+        indexed_changes = (mode == "changes_since_checkpoint"
+                           and service._store.read_metadata()["schema_version"] == 12)
+        indexed_captures = (mode == "captures"
+                            and store_route == "migrated_root5_exhaustive_compatibility"
+                            and service._store.read_metadata()["schema_version"] == 12)
+        indexed_inventory = (mode == "inventory"
+                             and store_route == "migrated_root5_exhaustive_compatibility"
+                             and service._store.read_metadata()["schema_version"] == 12)
+        if indexed_inventory:
+            cursor_route = "authenticated_owner_then_capture_inventory"
+        elif indexed_captures:
+            cursor_route = "authenticated_capture_inventory"
+        elif indexed_changes:
+            cursor_route = "authenticated_retained_identity_changes"
+        elif mode == "search":
             cursor_route = "authenticated_owner_content_index"
+        elif mode in HISTORICAL_RETRIEVE_MODES:
+            cursor_route = "retained_scientific_history"
         elif mode == "checkpoint":
             cursor_route = (
                 "checkpoint_compact_direct"
@@ -1499,7 +1620,7 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             cursor_route = store_route
         scope = {"mission_id": service._mission_id, "epoch_id": authority.executive_epoch_id, "root_thread_id": authority.goal_thread_id,
                  "bound_event_digest": authority.bound_event_digest, "mission_root": deep_thaw(authority.mission_root),
-                 "query": query, "cut": cut, "cut_binding": {
+                 "cursor_version": 3, "query": _cursor_query(query), "cut": cut, "cut_binding": {
                      "root_digest": cut_profile["root_digest"],
                      "transition_head_digest": cut_profile["transition_head_digest"],
                      "canonical_authority_digest": cut_profile["canonical_authority_digest"],
@@ -1520,10 +1641,45 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
         page: list[dict[str, Any]] = []
         more = False
         next_position: int | str | None = None
-        if mode == "search":
+        historical_result = None
+        if mode in HISTORICAL_RETRIEVE_MODES:
+            historical_query = deep_thaw(query)
+            if position is not None:
+                if not isinstance(position, str):
+                    _error("mission_retrieval_cursor_invalid", "The root history cursor has an invalid continuation.")
+                historical_query["cursor"] = position
+            historical = service._execute_scientific_history_read(
+                historical_query, project_commit_cut=cut, cursor_mac_key=key,
+            )
+            historical_result = deep_thaw(historical["result"])
+            next_position = historical_result["next_cursor"]
+            more = next_position is not None
+        elif mode == "search":
             page, next_position, more = _indexed_search_page(
                 service, query, cut=cut, position=position,
             )
+        elif indexed_inventory:
+            page, next_position, more = _indexed_inventory_page(
+                service, query, cut=cut, checkpoint=checkpoint, position=position,
+            )
+        elif indexed_captures:
+            batch = service._store.read_owner_content_capture_page(
+                mission_id=service._mission_id, source_project_commit=cut,
+                checkpoint_project_commit=None if checkpoint is None else int(checkpoint["project_commit_no"]),
+                after=_indexed_position(position), page_size=int(query["page_size"]),
+                examination_limit=_NATIVE_EXAMINATION_QUANTUM,
+                matches=lambda descriptor: _native_capture_matches(query, descriptor),
+            )
+            _validate_indexed_binding(position, batch)
+            page = [deep_thaw(item) for item in batch["items"]]
+            more = bool(batch["has_more"])
+            next_position = _seal_indexed_position(batch) if more else None
+        elif indexed_changes:
+            if checkpoint is not None:
+                page, next_position, more = _indexed_changes_page(
+                    service, query, cut=cut,
+                    baseline=int(checkpoint["project_commit_no"]), position=position,
+                )
         elif native and mode in native_modes:
             horizon, seek = _native_position(position)
             if horizon is None:
@@ -1676,6 +1832,11 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 )
             sealed = service._store.issue_historical_read_cursor(grant_id="root-query:" + key, scope=scope, position=next_position)
             next_cursor = base64.urlsafe_b64encode(canonical_json_bytes({"cut": cut, "checkpoint_id": checkpoint_id, "token": sealed})).decode("ascii").rstrip("=")
+        if historical_result is not None:
+            # Never expose the inner history cursor without the root's live
+            # Epoch/query/cut binding, including after a fresh facade opens.
+            historical_result["next_cursor"] = next_cursor
+            return historical_result
         result = {"mode": mode, "purpose": query["purpose"], "scope": {"basis": basis, "checkpoint_id": checkpoint_id, "selection": query},
                   "completeness": "page" if more else "exhausted", "state": "no_checkpoint" if checkpoint is None and mode in {"checkpoint", "changes_since_checkpoint"} else "present" if page else "none",
                   "items": page, "next_cursor": next_cursor}
