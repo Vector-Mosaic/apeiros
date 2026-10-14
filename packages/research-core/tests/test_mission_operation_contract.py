@@ -1085,8 +1085,11 @@ class MissionOperationContractTests(unittest.TestCase):
         }
         self.assertEqual(deep_thaw(validate_semantic_request(root_search)), root_search)
         self.assertEqual(deep_thaw(validate_semantic_request(root_read)), root_read)
-        with self.assertRaises(MissionOperationContractError):
-            validate_semantic_request(_request(RETRIEVE, historical_search["selection"]))
+        root_historical_search = _request(RETRIEVE, historical_search["selection"])
+        self.assertEqual(
+            deep_thaw(validate_semantic_request(root_historical_search)),
+            root_historical_search,
+        )
         self.assertEqual(
             deep_thaw(validate_research_read_request(historical_search)),
             historical_search,
