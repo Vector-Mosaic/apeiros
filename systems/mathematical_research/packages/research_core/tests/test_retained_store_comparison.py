@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -192,6 +192,184 @@ class ComparisonJournalTests(unittest.TestCase):
             self.assertTrue(all(item["passed"] for item in cold["fresh_process_queries_after_reconciliation"].values()))
             self.assertEqual(fixture.store.read_metadata()["current_project_commit"],
                              spec["arms"]["serial"]["starting_commit"] + 6)
+
+    def completed_comparison(self):
+        fixture, seed, _scientific, workload = self.fixture()
+        # Physical descriptor checks use the existing tiny-file fixture. Only
+        # open_arm is replaced: all six saves, reconciliation, independent
+        # scientific derivation and cold queries below use the real Store.
+        spec = ComparisonPathTests.descriptor(self)
+        spec.update(project_id=fixture.store.project_id, root_thread_id=fixture.goal_thread_id,
+                    namespace=workload.namespace, base_time=workload.base_time,
+                    seed={**asdict(seed), "scientific_document": json.loads(seed.scientific_document)})
+        for arm, target in spec["arms"].items():
+            target.update(epoch_id=fixture.epoch,
+                          starting_commit=fixture.store.read_metadata()["current_project_commit"])
+            path = Path(target["preparation_receipt"])
+            receipt = runner.read_json(path)
+            receipt.update(seed=spec["seed"], project_id=spec["project_id"],
+                           controls={key: spec[key] for key in ("base_time", "root_thread_id")},
+                           target={key: target[key] for key in ("workspace_root", "root_identity",
+                               "database_identity", "epoch_id", "starting_commit")})
+            runner.durable_json(path, receipt)
+            path.chmod(0o400)
+            target["preparation_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        state = Path(spec["state_root"])
+        descriptor = state / "comparison-descriptor.json"
+        runner.durable_json(descriptor, spec)
+        descriptor.chmod(0o400)
+        with patch.object(runner, "open_arm", return_value=fixture.interface):
+            saved = runner.run_arm(spec, "serial", action="saves")
+            self.assertEqual(saved["completed_saves"], 6)
+            # The separate-process admission branch is exercised here; actual
+            # fresh-process opening remains the staging CLI's responsibility.
+            cold_process = {**runner.process_identity(), "pid": os.getpid() + 1}
+            with patch.object(runner, "process_identity", return_value=cold_process):
+                cold = runner.run_arm(spec, "serial", action="cold-read")
+        # Reuse the genuinely authenticated observation under the other arm
+        # label solely to exercise read-only continuation admission against one
+        # real scientific document. This is NOT dual-arm/native timing evidence.
+        native_observation = deepcopy(cold)
+        native_observation["arm"] = "native_store"
+        runner.durable_json(state / "native_store.json", native_observation)
+        with runner.arm_lock(state, "native_store"):
+            pass
+        completed = runner.summarize(spec)
+        self.assertEqual(completed["status"], "complete")
+        return fixture, spec, descriptor, completed
+
+    def continuation_request(self, spec, descriptor):
+        state = self.root / "continuation"
+        state.mkdir()
+        previous_result = Path(spec["state_root"]) / "result.json"
+        return {"schema": "rhx.retained_comparison_continuation_request.v1",
+            "run_id": "b" * 32, "state_root": str(state),
+            "base_time": (datetime.fromisoformat(spec["base_time"]) + timedelta(days=1)).isoformat(),
+            "previous_descriptor": str(descriptor),
+            "previous_descriptor_sha256": hashlib.sha256(descriptor.read_bytes()).hexdigest(),
+            "previous_result": str(previous_result),
+            "previous_result_sha256": hashlib.sha256(previous_result.read_bytes()).hexdigest()}
+
+    def test_continuation_derives_compound_seed_and_runs_next_saves_without_control_writes(self):
+        fixture, prior, descriptor, completed = self.completed_comparison()
+        request = self.continuation_request(prior, descriptor)
+        previous_files = {path: path.read_bytes() for path in Path(prior["state_root"]).iterdir()
+                          if path.is_file()}
+        before = dict(fixture.store.read_metadata())
+        epoch_before = deepcopy(fixture.interface.current_epoch())
+        with patch.object(runner, "open_arm", return_value=fixture.interface), \
+                patch.object(fixture.interface, "authorize_executive_epoch_from_owner",
+                             side_effect=AssertionError("continuation cannot reauthorize")), \
+                patch.object(fixture.interface, "bind_executive_epoch_from_owner",
+                             side_effect=AssertionError("continuation cannot rebind")), \
+                patch.object(runner, "prepare_controls", side_effect=AssertionError("no new controls")):
+            admitted = runner.prepare_continuation(request)
+            self.assertEqual(admitted["database_writes"], 0)
+            self.assertEqual(admitted["control_writes"], 0)
+            self.assertEqual(dict(fixture.store.read_metadata()), before)
+            self.assertEqual(fixture.interface.current_epoch(), epoch_before)
+            spec = runner.read_json(admitted["descriptor_path"])
+            last = completed["arms"]["serial"]["operations"][prior["namespace"] + ":evidence_context"]
+            references = dict(runner.load_outcome(last["outcome"]).references)
+            self.assertEqual(spec["namespace"], "rh.retained." + request["run_id"])
+            self.assertEqual(spec["seed"]["scientific_revision"],
+                             int(references["scientific_context_revision"]))
+            self.assertEqual(spec["seed"]["scientific_payload_sha256"],
+                             references["scientific_context_payload_sha256"])
+            self.assertEqual(spec["seed"]["scientific_revision"], prior["seed"]["scientific_revision"] + 1)
+            for arm in runner.ARMS:
+                self.assertEqual(spec["arms"][arm], {**prior["arms"][arm],
+                    "starting_commit": prior["arms"][arm]["starting_commit"] + 6})
+            with patch.object(runner, "open_arm", side_effect=AssertionError("completed request is idempotent")):
+                self.assertEqual(runner.prepare_continuation(request), admitted)
+            next_saved = runner.run_arm(spec, "serial", action="saves")
+            self.assertEqual(next_saved["completed_saves"], 6)
+            self.assertEqual(next_saved["status"], "saves_complete")
+            self.assertTrue(all(item["semantic_oracle_passed"] for item in next_saved["operations"].values()))
+            self.assertEqual(set(next_saved["operations"]),
+                             {spec["namespace"] + ":" + case for case in runner.CASES})
+            self.assertEqual(fixture.store.read_metadata()["current_project_commit"],
+                             before["current_project_commit"] + 6)
+            scientific = read_context_revision(fixture.store, context_id="science")
+            self.assertEqual(scientific.revision, spec["seed"]["scientific_revision"] + 1)
+            # Repeating admission after the next workload has run still returns
+            # the original receipt, not another seed or another authorization.
+            self.assertEqual(runner.prepare_continuation(request), admitted)
+        self.assertEqual({path: path.read_bytes() for path in previous_files}, previous_files)
+
+    def test_continuation_rejects_incomplete_or_changed_previous_evidence_before_dispatch(self):
+        fixture, prior, descriptor, completed = self.completed_comparison()
+        request = self.continuation_request(prior, descriptor)
+        result_path = Path(request["previous_result"])
+        before = dict(fixture.store.read_metadata())
+        for case in ("digest", "terminal", "cold", "operation"):
+            with self.subTest(case=case):
+                altered = deepcopy(completed)
+                changed = dict(request)
+                if case == "digest":
+                    changed["previous_result_sha256"] = "0" * 64
+                elif case == "terminal":
+                    altered["status"] = "stopped"
+                elif case == "cold":
+                    altered["arms"]["serial"]["cold_process"] = altered["arms"]["serial"]["save_process"]
+                else:
+                    item = altered["arms"]["serial"]["operations"][prior["namespace"] + ":evidence_context"]
+                    item["request"]["request_sha256"] = "0" * 64
+                runner.durable_json(result_path, altered)
+                runner.durable_json(Path(prior["state_root"]) / "serial.json", altered["arms"]["serial"])
+                if case != "digest":
+                    changed["previous_result_sha256"] = hashlib.sha256(result_path.read_bytes()).hexdigest()
+                with patch.object(runner, "open_arm", side_effect=AssertionError("must reject before opening")), \
+                        patch.object(runner.DurableAdapter, "submit", side_effect=AssertionError("must not dispatch")):
+                    with self.assertRaises(ValueError):
+                        runner.prepare_continuation(changed)
+                self.assertFalse((Path(request["state_root"]) / "comparison-descriptor.json").exists())
+                self.assertFalse((Path(request["state_root"]) / "continuation.json").exists())
+                self.assertEqual(dict(fixture.store.read_metadata()), before)
+
+    def test_continuation_rejects_changed_current_endpoint_or_bound_authority(self):
+        fixture, prior, descriptor, _completed = self.completed_comparison()
+        request = self.continuation_request(prior, descriptor)
+        before = dict(fixture.store.read_metadata())
+        changed_metadata = {**before, "current_project_commit": before["current_project_commit"] + 1}
+        with patch.object(runner, "open_arm", return_value=fixture.interface), \
+                patch.object(runner.DurableAdapter, "submit", side_effect=AssertionError("must not dispatch")):
+            with patch.object(fixture.store, "read_metadata", return_value=changed_metadata):
+                with self.assertRaisesRegex(ValueError, "advanced beyond"):
+                    runner.prepare_continuation(request)
+            epoch = deepcopy(fixture.interface.current_epoch())
+            epoch["entry"]["goal_thread_id"] = "goal:unrelated"
+            with patch.object(fixture.interface, "current_epoch", return_value=epoch):
+                with self.assertRaisesRegex(ValueError, "bound Epoch/root authority"):
+                    runner.prepare_continuation(request)
+        self.assertEqual(dict(fixture.store.read_metadata()), before)
+        self.assertFalse((Path(request["state_root"]) / "comparison-descriptor.json").exists())
+
+    def test_continuation_descriptor_rejects_wrong_seed_or_reused_namespace_before_dispatch(self):
+        fixture, prior, descriptor, _completed = self.completed_comparison()
+        request = self.continuation_request(prior, descriptor)
+        with patch.object(runner, "open_arm", return_value=fixture.interface):
+            admitted = runner.prepare_continuation(request)
+        spec = runner.read_json(admitted["descriptor_path"])
+        before = dict(fixture.store.read_metadata())
+        for case in ("seed", "namespace", "run_id", "endpoint"):
+            with self.subTest(case=case):
+                changed = deepcopy(spec)
+                if case == "seed":
+                    changed["seed"] = deepcopy(prior["seed"])
+                elif case == "namespace":
+                    changed["namespace"] = prior["namespace"]
+                elif case == "run_id":
+                    changed["run_id"] = prior["run_id"]
+                    changed["namespace"] = "rh.retained." + prior["run_id"]
+                else:
+                    changed["arms"]["serial"]["starting_commit"] += 1
+                with patch.object(runner, "open_arm", side_effect=AssertionError("must reject before opening")), \
+                        patch.object(runner.DurableAdapter, "submit", side_effect=AssertionError("must not dispatch")):
+                    with self.assertRaises(ValueError):
+                        runner.run_arm(changed, "serial", action="saves")
+                self.assertEqual(dict(fixture.store.read_metadata()), before)
+                self.assertFalse((Path(request["state_root"]) / "serial.json").exists())
 
     def controls_request(self, fixture, seed, *, terminal=True):
         if terminal:

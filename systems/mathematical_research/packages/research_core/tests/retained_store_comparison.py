@@ -53,6 +53,8 @@ LIMITS = {
     "storage_is_endpoint_files_not_exhaustive_or_peak": True,
     "process_cpu_includes_fixture_and_observation": True,
     "save_owner_timer_includes_durable_precommit_fixture_journal": True,
+    "native_writer_phase_timings_are_inclusive_not_additive": True,
+    "native_writer_diagnostics_do_not_determine_durable_outcome": True,
     "fresh_process_queries_follow_exact_reconciliation_and_oracle_reads": True,
     "production_speedup_established": False,
 }
@@ -153,13 +155,47 @@ def protected_observation(spec):
     return result
 
 
-def validate_descriptor(spec):
+def validate_descriptor(spec, *, _continuation_depth=0, _descendant_run_ids=()):
     fields = {"schema", "run_id", "state_root", "authority_root", "project_id", "mission_id",
               "root_thread_id", "namespace", "base_time", "source_binding", "seed",
               "protected_databases", "arms"}
-    if (not isinstance(spec, dict) or set(spec) != fields or spec["schema"] != SCHEMA
+    if (not isinstance(spec, dict) or set(spec) not in (fields, fields | {"continuation"}) or spec["schema"] != SCHEMA
             or not re.fullmatch(r"[0-9a-f]{32}", spec["run_id"]) or set(spec["arms"]) != set(ARMS)):
         raise ValueError("comparison descriptor shape differs")
+    if _continuation_depth > 16:
+        raise ValueError("comparison continuation chain exceeds its bounded admission")
+    if spec["run_id"] in _descendant_run_ids:
+        raise ValueError("comparison continuation reused an ancestor workload")
+    prior = None
+    if "continuation" in spec:
+        prior, completed = _completed_previous(spec["continuation"], depth=_continuation_depth + 1,
+            descendant_run_ids=(*_descendant_run_ids, spec["run_id"]))
+        inherited = ("authority_root", "project_id", "mission_id", "root_thread_id",
+                     "source_binding", "protected_databases")
+        if (any(spec[key] != prior[key] for key in inherited)
+                or spec["run_id"] == prior["run_id"]
+                or spec["namespace"] != "rh.retained." + spec["run_id"]
+                or spec["namespace"] == prior["namespace"]
+                or datetime.fromisoformat(spec["base_time"]) <= max(
+                    datetime.fromisoformat(item["request"]["logical_time"])
+                    for item in completed["arms"]["serial"]["operations"].values())):
+            raise ValueError("continuation changed inherited scope or reused its workload")
+        new_state, old_state = Path(spec["state_root"]), Path(prior["state_root"])
+        if new_state == old_state or new_state in old_state.parents or old_state in new_state.parents:
+            raise ValueError("continuation state overlaps the retained previous run")
+        for arm in ARMS:
+            previous = prior["arms"][arm]
+            if spec["arms"][arm] != {**previous, "starting_commit": previous["starting_commit"] + len(CASES)}:
+                raise ValueError("continuation endpoint differs from the completed exact saves")
+            last = completed["arms"][arm]["operations"][prior["namespace"] + ":evidence_context"]
+            references = dict(load_outcome(last["outcome"]).references)
+            if (spec["seed"]["mission_id"] != prior["seed"]["mission_id"]
+                    or spec["seed"]["strategy_handle"] != prior["seed"]["strategy_handle"]
+                    or spec["seed"]["scientific_context_id"] != prior["seed"]["scientific_context_id"]
+                    or references.get("scientific_context_id") != spec["seed"]["scientific_context_id"]
+                    or references.get("scientific_context_revision") != str(spec["seed"]["scientific_revision"])
+                    or references.get("scientific_context_payload_sha256") != spec["seed"]["scientific_payload_sha256"]):
+                raise ValueError("continuation Seed is not the previous exact scientific outcome")
     datetime.fromisoformat(spec["base_time"])
     if datetime.fromisoformat(spec["base_time"]).tzinfo is None:
         raise ValueError("comparison clock must have an explicit offset")
@@ -201,7 +237,7 @@ def validate_descriptor(spec):
         receipt = loads_strict_json_bytes(receipt_bytes)
         # The preparation owner retains full copy/rebind/authority evidence.
         # This selected summary binds its ready endpoint without replaying it.
-        if (receipt.get("schema") != "rhx.retained_comparison_controls.v1"
+        if prior is None and (receipt.get("schema") != "rhx.retained_comparison_controls.v1"
                 or receipt.get("status") != "complete" or receipt.get("prepared") is not True
                 or receipt.get("run_id") != spec["run_id"] or receipt.get("seed") != seed
                 or receipt.get("project_id") != spec["project_id"]
@@ -238,11 +274,158 @@ def validate_descriptor(spec):
     return spec
 
 
+def _completed_previous(binding, *, depth=0, descendant_run_ids=()):
+    """Read retained completion evidence, never summarize/rewrite the old run."""
+    if (not isinstance(binding, dict) or set(binding) != {"previous_descriptor", "previous_descriptor_sha256",
+            "previous_result", "previous_result_sha256"}
+            or not all(_sha(binding[key]) for key in binding if key.endswith("sha256"))):
+        raise ValueError("continuation evidence binding differs")
+    descriptor = ordinary_path(binding["previous_descriptor"], writable=False)
+    result = ordinary_path(binding["previous_result"])
+    for path, key in ((descriptor, "previous_descriptor_sha256"), (result, "previous_result_sha256")):
+        if path.stat().st_size > 16 * 1024 * 1024 or hashlib.sha256(path.read_bytes()).hexdigest() != binding[key]:
+            raise ValueError("retained previous comparison changed")
+    prior = validate_descriptor(read_json(descriptor), _continuation_depth=depth,
+                                _descendant_run_ids=descendant_run_ids)
+    completed = read_json(result)
+    if (result != Path(prior["state_root"]) / "result.json" or completed.get("schema") != SCHEMA
+            or completed.get("run_id") != prior["run_id"] or completed.get("descriptor_sha256") != digest(prior)
+            or completed.get("status") != "complete" or completed.get("six_save_behavior_passed") is not True
+            or completed.get("timing_complete") is not True or set(completed.get("arms", {})) != set(ARMS)):
+        raise ValueError("previous comparison lacks complete matching results")
+    for arm in ARMS:
+        value = read_json(Path(prior["state_root"]) / (arm + ".json"))
+        if (value != completed["arms"][arm] or value.get("status") != "complete"
+                or value.get("descriptor_sha256") != digest(prior) or value.get("arm") != arm
+                or value.get("completed_saves") != len(CASES) or len(value.get("operations", {})) != len(CASES)
+                or set(value.get("semantic_sha256", {})) != set(CASES)
+                or not value.get("cold_process") or value.get("cold_process") == value.get("save_process")):
+            raise ValueError("previous arm is not its retained completed cold comparison")
+        for index, case in enumerate(CASES, 1):
+            item = value["operations"].get(prior["namespace"] + ":" + case, {})
+            if (item.get("stage") != "committed" or item.get("semantic_oracle_passed") is not True
+                    or item.get("semantic_sha256") != value["semantic_sha256"][case]
+                    or not _sha(item.get("semantic_sha256"))
+                    or (item.get("measurement") or {}).get("outcome_committed") != 1
+                    or item.get("command", {}).get("project_commit") != prior["arms"][arm]["starting_commit"] + index):
+                raise ValueError("previous save evidence differs")
+            request = item["request"]
+            operation = Operation.make(request["operation_id"], request["case"], request["logical_time"],
+                                       request["payload"], request["dependencies"])
+            outcome = load_outcome(item["outcome"])
+            outcome.validate(operation)
+            if (operation_json(operation) != request or operation.operation_id != prior["namespace"] + ":" + case
+                    or operation.case != case or outcome.state != COMMITTED
+                    or outcome.cut != prior["project_id"] + "@" + str(prior["arms"][arm]["starting_commit"] + index)):
+                raise ValueError("previous exact request/outcome differs")
+        for name in ("queries", "fresh_process_queries_after_reconciliation"):
+            query = value.get(name, {})
+            if (set(query) != {"current", "retained", "held_current", "held_retained_excludes_later"}
+                    or any(row.get("passed") is not True for row in query.values())):
+                raise ValueError("previous query quartet is incomplete")
+    if completed["arms"]["serial"]["semantic_sha256"] != completed["arms"]["native_store"]["semantic_sha256"]:
+        raise ValueError("previous arms differ in semantic meaning")
+    return prior, completed
+
+
+def prepare_continuation(request):
+    """Admit another six saves on the exact completed pair, with no control writes.
+
+    The prior compound acknowledgment selects the new scientific Seed. It is
+    independently rederived and authenticated on both arms before publication;
+    the operator never silently rebases a request on an observed newer head.
+    Existing copy/control receipts and previous journals remain untouched.
+    """
+    if not isinstance(request, dict) or "state_root" not in request:
+        raise ValueError("continuation request differs")
+    state = ordinary_path(request["state_root"], directory=True)
+    with arm_lock(state, "continuation"):
+        return _prepare_continuation_locked(request)
+
+
+def _prepare_continuation_locked(request):
+    fields = {"schema", "run_id", "state_root", "base_time", "previous_descriptor",
+              "previous_descriptor_sha256", "previous_result", "previous_result_sha256"}
+    if (set(request) != fields or request["schema"] != "rhx.retained_comparison_continuation_request.v1"
+            or not re.fullmatch(r"[0-9a-f]{32}", request["run_id"])):
+        raise ValueError("continuation request differs")
+    instant = datetime.fromisoformat(request["base_time"])
+    if instant.tzinfo is None:
+        raise ValueError("continuation clock requires an explicit offset")
+    state = ordinary_path(request["state_root"], directory=True)
+    result_path, descriptor_path = state / "continuation.json", state / "comparison-descriptor.json"
+    if result_path.exists():
+        previous = read_json(result_path)
+        if (previous.get("request_sha256") != digest(request) or previous.get("status") != "complete"
+                or hashlib.sha256(ordinary_path(descriptor_path, writable=False).read_bytes()).hexdigest()
+                   != previous.get("descriptor_sha256")):
+            raise ValueError("retained continuation admission differs; reconcile without replacement")
+        return previous
+    if descriptor_path.exists() or any((state / (arm + ".json")).exists() for arm in ARMS):
+        raise ValueError("continuation state already has work; reconcile without replacement")
+    binding = {key: request[key] for key in fields if key.startswith("previous_")}
+    prior, completed = _completed_previous(binding)
+    spec = json.loads(canonical_json_bytes(prior))
+    spec.update(run_id=request["run_id"], state_root=str(state), base_time=request["base_time"],
+                namespace="rh.retained." + request["run_id"], continuation=binding)
+    seeds, endpoints = {}, {}
+    with ExitStack() as locks:
+        for arm in sorted(ARMS):
+            locks.enter_context(arm_lock(prior["state_root"], arm, existing_read_only=True))
+        # Reobserve after the previous run's durable operation leases are held.
+        prior, completed = _completed_previous(binding)
+        seed, _workload = seed_workload(prior)
+        for arm in ARMS:
+            interface = open_arm(prior, arm)
+            metadata = dict(interface._store.read_metadata())
+            expected_commit = prior["arms"][arm]["starting_commit"] + len(CASES)
+            if metadata["current_project_commit"] != expected_commit:
+                raise ValueError("previous derivative advanced beyond its admitted exact endpoint")
+            epoch = interface.current_epoch()
+            if (epoch["state"] != "open" or epoch["entry"]["state"] != "bound"
+                    or epoch["entry"]["executive_epoch_id"] != prior["arms"][arm]["epoch_id"]
+                    or epoch["entry"]["goal_thread_id"] != prior["root_thread_id"]):
+                raise ValueError("continuation lost its existing bound Epoch/root authority")
+            item = completed["arms"][arm]["operations"][prior["namespace"] + ":evidence_context"]
+            saved = item["request"]
+            operation = Operation.make(saved["operation_id"], saved["case"], saved["logical_time"], saved["payload"], saved["dependencies"])
+            expected = _oracle(prior, arm, interface, seed).verify(operation, load_outcome(item["outcome"]))
+            if digest(expected) != item["semantic_sha256"]:
+                raise AssertionError("prior compound publication changed its independently derived meaning")
+            scientific = read_context_revision(interface._store, context_id=seed.scientific_context_id)
+            references = dict(load_outcome(item["outcome"]).references)
+            if (references.get("scientific_context_revision") != str(scientific.revision)
+                    or references.get("scientific_context_payload_sha256") != scientific.payload_digest
+                    or canonical_json_bytes(expected["scientific_document"]) != canonical_json_bytes(scientific.record.document)):
+                raise ValueError("current scientific head is not the prior exact compound outcome")
+            seeds[arm] = {**prior["seed"], "scientific_revision": scientific.revision,
+                          "scientific_payload_sha256": scientific.payload_digest,
+                          "scientific_document": expected["scientific_document"]}
+            endpoints[arm] = {key: metadata[key] for key in
+                              ("current_project_commit", "current_root_digest", "transition_head_digest")}
+            if dict(interface._store.read_metadata()) != metadata:
+                raise ValueError("continuation endpoint changed during admission")
+            spec["arms"][arm] = {**prior["arms"][arm], "starting_commit": expected_commit}
+        if seeds["serial"] != seeds["native_store"]:
+            raise AssertionError("same-history derivatives disagree on the new scientific Seed")
+        spec["seed"] = seeds["serial"]
+        validate_descriptor(spec)
+        durable_json(descriptor_path, spec)
+        descriptor_path.chmod(0o400)
+        result = {"schema": "rhx.retained_comparison_continuation.v1", "status": "complete", "prepared": True,
+                  "run_id": request["run_id"], "request_sha256": digest(request),
+                  "descriptor_path": str(descriptor_path), "descriptor_sha256": digest(spec),
+                  "endpoints": endpoints, "database_writes": 0, "control_writes": 0}
+        durable_json(result_path, result)
+        return result
+
+
 @contextmanager
-def arm_lock(state_root, arm):
+def arm_lock(state_root, arm, *, existing_read_only=False):
     import fcntl
     path = Path(state_root) / (arm + ".lock")
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    flags = os.O_RDONLY if existing_read_only else os.O_RDWR | os.O_CREAT
+    descriptor = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode) or os.fstat(descriptor).st_nlink != 1:
             raise ValueError("comparison lease has unsafe physical identity")
@@ -608,8 +791,10 @@ def run_arm(spec, arm, *, action, max_new_saves=6, stop=None):
         database = interface._store.paths.database
         journal.value.setdefault("files_before", file_observation(database))
         known, expected, submitted = {}, {}, 0
+        from research_core.native_store import capture_native_work
         with DurableAdapter(interface, executive_epoch_id=spec["arms"][arm]["epoch_id"],
-                root_thread_id=spec["root_thread_id"], journal=journal) as adapter:
+                root_thread_id=spec["root_thread_id"], journal=journal,
+                native_work_scope=capture_native_work if arm == "native_store" else None) as adapter:
             for case in CASES:
                 operation = workload.request(case, known)
                 item = journal.prepare(operation)
@@ -634,6 +819,16 @@ def run_arm(spec, arm, *, action, max_new_saves=6, stop=None):
                     measurement = adapter.measurements().get(operation.operation_id)
                     if measurement is not None:
                         measurement["included_precommit_fixture_journal_wall_seconds"] = adapter.binding_checkpoint_seconds.get(operation.operation_id)
+                        if arm == "native_store":
+                            observed = measurement["native_writer_work"]
+                            measurement["native_writer_diagnostics_complete"] = (
+                                observed.get("stats_snapshots") == 1
+                                and observed.get("observation_errors") == 0
+                                and observed.get("at_connection_close") == 1
+                                and observed.get("connection_in_transaction") == 0
+                                and observed.get("staged") == 0
+                                and observed.get("apply_calls", 0) > 0
+                                and observed.get("successful_finalizations", 0) > 0)
                     journal.outcome(operation, outcome, measurement)
                     item["files_after"] = file_observation(database)
                     journal.flush()
@@ -702,7 +897,7 @@ def summarize(spec):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--descriptor", required=True)
-    parser.add_argument("--action", required=True, choices=("prepare-controls", "saves", "cold-read", "summarize"))
+    parser.add_argument("--action", required=True, choices=("prepare-controls", "prepare-continuation", "saves", "cold-read", "summarize"))
     parser.add_argument("--arm", choices=ARMS)
     parser.add_argument("--max-new-saves", type=int, default=6)
     args = parser.parse_args()
@@ -713,6 +908,15 @@ def main():
     if args.action == "prepare-controls":
         value = prepare_controls(spec)
         print(json.dumps({"run_id": spec["run_id"], "arm": spec["arm"], "status": value["status"]}))
+        return 0
+    if args.action == "prepare-continuation":
+        try:
+            value = prepare_continuation(spec)
+        except Exception as error:
+            durable_json(Path(spec["state_root"]) / "continuation.failure.json", safe_failure(error))
+            return 1
+        print(json.dumps({"run_id": spec["run_id"], "status": value["status"],
+                          "descriptor_path": value["descriptor_path"]}))
         return 0
     validate_descriptor(spec)
     stop = threading.Event()

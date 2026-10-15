@@ -335,7 +335,12 @@ construction provenance. The separately sealed reader-admission record binds the
 actual reader to that producer and to the unchanged format and both projection
 profiles; it carries the qualifying evidence identity, not newly manufactured
 construction evidence. It neither changes persisted bytes nor admits writes.
-The [architecture](Architecture.md) owns the read-only compatibility boundary.
+The [architecture](Architecture.md) owns the read-only compatibility boundary and
+the separate exact-target writer admission. A qualified writer record additionally
+binds project and workspace/database path-incarnations; it does not rewrite the
+original construction records. New ordinary saves retain their actual existing
+transaction/publication semantics. Compatible runtime selection is not a new
+physical format, conversion, rebuild or permission to mutate the sealed result.
 
 ## Current boundary
 

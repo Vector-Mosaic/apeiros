@@ -124,6 +124,31 @@ enum Phase {
     Cleanup,
     Done,
 }
+impl Phase {
+    fn metric_name(&self) -> &'static str {
+        match self {
+            Self::Sources => "save_apply_sources",
+            Self::Actions => "save_apply_actions",
+            Self::UsedSources => "save_apply_used_sources",
+            Self::Plan => "save_apply_plan",
+            Self::PositiveRefs => "save_apply_positive_refs",
+            Self::OldSuccessors => "save_apply_old_successors",
+            Self::OldTargets => "save_apply_old_targets",
+            Self::OldHeads => "save_apply_old_heads",
+            Self::Occurrences => "save_apply_occurrences",
+            Self::NewHeads => "save_apply_new_heads",
+            Self::NewTargets => "save_apply_new_targets",
+            Self::BuildFacts => "save_apply_build_facts",
+            Self::Current => "save_apply_current",
+            Self::Events => "save_apply_events",
+            Self::Ordinary => "save_apply_ordinary",
+            Self::Temporal => "save_apply_temporal",
+            Self::NegativeRefs => "save_apply_negative_refs",
+            Self::Cleanup => "save_apply_cleanup",
+            Self::Done => "save_apply_done",
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -432,6 +457,13 @@ impl SaveApply {
         outcome
     }
     fn unit(&mut self, view: &mut View<'_>, manifest: &mut Manifest) -> Result<()> {
+        let metric = self.phase.metric_name();
+        let started = Instant::now();
+        let result = self.unit_inner(view, manifest);
+        record_elapsed(view.metrics, metric, started, result.is_err());
+        result
+    }
+    fn unit_inner(&mut self, view: &mut View<'_>, manifest: &mut Manifest) -> Result<()> {
         match self.phase {
             Phase::Sources => self.check_source(view),
             Phase::Actions => self.resolve_action(view),

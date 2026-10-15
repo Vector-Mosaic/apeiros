@@ -6,6 +6,7 @@ use crate::{
     temporal_codec::{OwnerId, ValueId},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
 type Result<T> = std::result::Result<T, String>;
 type Hash = [u8; 32];
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -338,14 +339,7 @@ impl CompactState {
         id: OwnerId,
     ) -> Result<Vec<u8>> {
         let digest = self.owners.resolve(io, id.0)?;
-        let raw = pages::get(io, owner_keys, &digest)?.ok_or("compact owner identity absent")?;
-        if raw.len() > crate::temporal_codec::MAX_OWNER_BYTES {
-            return Err("compact canonical owner exceeds the existing temporal envelope".into());
-        }
-        if crate::temporal::owner_key_digest(&raw) != digest {
-            return Err("compact owner identity digest differs".into());
-        }
-        Ok(raw)
+        authenticated_owner_bytes(io, owner_keys, &digest)
     }
     pub fn validate_term<I: pages::PageIo + ?Sized>(
         &self,
@@ -436,6 +430,37 @@ impl CompactState {
     }
 }
 
+fn authenticated_owner_bytes<I: pages::PageIo + ?Sized>(
+    io: &mut I,
+    owner_keys: Option<&pages::Root>,
+    digest: &Hash,
+) -> Result<Vec<u8>> {
+    let raw = pages::get(io, owner_keys, digest)?.ok_or("compact owner identity absent")?;
+    if raw.len() > crate::temporal_codec::MAX_OWNER_BYTES {
+        return Err("compact canonical owner exceeds the existing temporal envelope".into());
+    }
+    if crate::temporal::owner_key_digest(&raw) != *digest {
+        return Err("compact owner identity digest differs".into());
+    }
+    Ok(raw)
+}
+
+const OWNER_CACHE_BYTES: usize = 2 * 1024 * 1024;
+// Charged payload/entry bytes, not a process RSS claim. Bound the two maps and
+// FIFO by the same byte allowance: a separate 1,024-entry limit made small-owner
+// working sets churn while most of the admitted byte budget remained unused.
+const OWNER_CACHE_ENTRY_BYTES: usize = 128;
+const OWNER_CACHE_ITEMS: usize = OWNER_CACHE_BYTES / OWNER_CACHE_ENTRY_BYTES;
+
+#[derive(PartialEq, Eq)]
+struct OwnerBinding {
+    profile: String,
+    next_id: u64,
+    forward: Option<pages::Root>,
+    reverse: Option<pages::Root>,
+    full: Option<pages::Root>,
+}
+
 /// A bounded, single-view cache. Construct afresh when any authenticated root
 /// changes; this never supplies authority across saves, resumes or manifests.
 #[derive(Default)]
@@ -449,8 +474,165 @@ pub(crate) struct ReadCache {
         Option<pages::Root>,
         Option<pages::Root>,
     )>,
+    owner_binding: Option<OwnerBinding>,
+    owners: BTreeMap<OwnerId, (Hash, Vec<u8>)>,
+    owner_ids: BTreeMap<Hash, OwnerId>,
+    owner_order: VecDeque<OwnerId>,
+    owner_bytes: usize,
+    // Hits, misses, evictions and invalidations since the adapter last sampled.
+    owner_metrics: [u64; 4],
 }
 impl ReadCache {
+    pub(crate) fn take_owner_metrics(&mut self) -> [u64; 4] {
+        std::mem::take(&mut self.owner_metrics)
+    }
+    fn invalidate_owners(&mut self) {
+        if self.owner_binding.is_some() {
+            self.owner_metrics[3] += 1;
+        }
+        self.owner_binding = None;
+        self.owners.clear();
+        self.owner_ids.clear();
+        self.owner_order.clear();
+        self.owner_bytes = 0;
+    }
+    fn owner_result<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.invalidate_owners();
+        }
+        result
+    }
+    fn bind_owners(&mut self, state: &CompactState, owners: Option<&pages::Root>) -> Result<()> {
+        if state.profile != crate::temporal_codec::PROFILE || state.owners.next_id < 1 {
+            return Err("compact owner profile or allocator differs".into());
+        }
+        let same = self.owner_binding.as_ref().is_some_and(|binding| {
+            binding.profile == state.profile
+                && binding.next_id == state.owners.next_id
+                && binding.forward == state.owners.by_digest
+                && binding.reverse == state.owners.by_id
+                && binding.full.as_ref() == owners
+        });
+        if !same {
+            self.invalidate_owners();
+            self.owner_binding = Some(OwnerBinding {
+                profile: state.profile.clone(),
+                next_id: state.owners.next_id,
+                forward: state.owners.by_digest.clone(),
+                reverse: state.owners.by_id.clone(),
+                full: owners.cloned(),
+            });
+        }
+        Ok(())
+    }
+    fn remember_owner(&mut self, id: OwnerId, digest: Hash, raw: Vec<u8>) -> Result<()> {
+        if self.owners.contains_key(&id) || self.owner_ids.contains_key(&digest) {
+            return Err("compact owner cache has a conflicting binding".into());
+        }
+        let charge = raw.len() + OWNER_CACHE_ENTRY_BYTES;
+        if charge > OWNER_CACHE_BYTES {
+            return Ok(());
+        }
+        while self.owner_bytes + charge > OWNER_CACHE_BYTES || self.owners.len() >= OWNER_CACHE_ITEMS {
+            let old = self.owner_order.pop_front().ok_or("compact owner cache accounting differs")?;
+            let (hash, bytes) = self.owners.remove(&old).ok_or("compact owner cache entry absent")?;
+            if self.owner_ids.remove(&hash) != Some(old) {
+                return Err("compact owner cache reverse binding differs".into());
+            }
+            self.owner_bytes -= bytes.len() + OWNER_CACHE_ENTRY_BYTES;
+            self.owner_metrics[2] += 1;
+        }
+        self.owner_bytes += charge;
+        self.owner_order.push_back(id);
+        self.owner_ids.insert(digest, id);
+        self.owners.insert(id, (digest, raw));
+        Ok(())
+    }
+    pub(crate) fn owner_id<I: pages::PageIo + ?Sized>(
+        &mut self,
+        state: &CompactState,
+        io: &mut I,
+        owners: Option<&pages::Root>,
+        digest: &Hash,
+    ) -> Result<OwnerId> {
+        let result = (|| {
+            self.bind_owners(state, owners)?;
+            if let Some(id) = self.owner_ids.get(digest) {
+                self.owner_metrics[0] += 1;
+                return Ok(*id);
+            }
+            self.owner_metrics[1] += 1;
+            // First touch proves both dictionary directions and full custody.
+            let id = state.owner_id(io, digest)?;
+            let raw = authenticated_owner_bytes(io, owners, digest)?;
+            self.remember_owner(id, *digest, raw)?;
+            Ok(id)
+        })();
+        self.owner_result(result)
+    }
+    pub(crate) fn owner_bytes<I: pages::PageIo + ?Sized>(
+        &mut self,
+        state: &CompactState,
+        io: &mut I,
+        owners: Option<&pages::Root>,
+        id: OwnerId,
+    ) -> Result<Vec<u8>> {
+        let result = (|| {
+            self.bind_owners(state, owners)?;
+            if let Some((_, raw)) = self.owners.get(&id) {
+                self.owner_metrics[0] += 1;
+                return Ok(raw.clone());
+            }
+            self.owner_metrics[1] += 1;
+            let digest = state.owners.resolve(io, id.0)?;
+            let raw = authenticated_owner_bytes(io, owners, &digest)?;
+            self.remember_owner(id, digest, raw.clone())?;
+            Ok(raw)
+        })();
+        self.owner_result(result)
+    }
+    pub(crate) fn retain_owner_key<I: pages::PageIo + ?Sized>(
+        &mut self,
+        state: &CompactState,
+        io: &mut I,
+        owners: &mut Option<pages::Root>,
+        digest: Hash,
+        raw: &[u8],
+    ) -> Result<()> {
+        let result = (|| {
+            self.bind_owners(state, owners.as_ref())?;
+            if raw.len() > crate::temporal_codec::MAX_OWNER_BYTES
+                || crate::temporal::owner_key_digest(raw) != digest
+            {
+                return Err("temporal owner key admission digest or envelope differs".into());
+            }
+            if let Some(id) = self.owner_ids.get(&digest) {
+                let (_, prior) = self.owners.get(id).ok_or("compact owner cache entry absent")?;
+                // Never let a cached digest replace comparison of caller bytes.
+                if prior != raw {
+                    return Err("temporal owner key digest collision".into());
+                }
+                self.owner_metrics[0] += 1;
+                return Ok(());
+            }
+            self.owner_metrics[1] += 1;
+            let id = state.owner_id(io, &digest)?;
+            match pages::get(io, owners.as_ref(), &digest)? {
+                Some(prior) if prior != raw => return Err("temporal owner key digest collision".into()),
+                Some(_) => (),
+                None => {
+                    *owners = pages::edit(io, owners.as_ref(), &[pages::Change {
+                        key: digest.to_vec(),
+                        expected: None,
+                        new: Some(raw.to_vec()),
+                    }])?;
+                    self.bind_owners(state, owners.as_ref())?;
+                }
+            }
+            self.remember_owner(id, digest, raw.to_vec())
+        })();
+        self.owner_result(result)
+    }
     fn bind_terms(&mut self, state: &CompactState, terms: Option<&pages::Root>) -> Result<()> {
         if state.profile != crate::temporal_codec::PROFILE {
             return Err("compact temporal profile differs".into());
@@ -569,5 +751,235 @@ impl ReadCache {
             }
             Ok(ValueId(id))
         }
+    }
+}
+
+#[cfg(test)]
+mod owner_cache_tests {
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Memory {
+        next: u64,
+        pages: BTreeMap<u64, Vec<u8>>,
+        reads: u64,
+        writes: u64,
+    }
+    impl pages::PageIo for Memory {
+        fn get(&mut self, id: u64) -> Result<Vec<u8>> {
+            self.reads += 1;
+            self.pages.get(&id).cloned().ok_or_else(|| "missing test page".into())
+        }
+        fn allocate(&mut self) -> Result<u64> {
+            self.next += 1;
+            Ok(self.next)
+        }
+        fn put(&mut self, id: u64, raw: Vec<u8>) -> Result<()> {
+            self.writes += 1;
+            self.pages.insert(id, raw);
+            Ok(())
+        }
+        fn retire(&mut self, id: u64) -> Result<()> {
+            self.pages.remove(&id).ok_or("missing retired test page")?;
+            Ok(())
+        }
+    }
+    fn fixture(mut raws: Vec<Vec<u8>>) -> (Memory, CompactState, Option<pages::Root>) {
+        raws.sort();
+        let mut io = Memory::default();
+        let mut state = CompactState::default();
+        let rows = raws.iter().map(|raw| {
+            (raw.as_slice(), crate::temporal::owner_key_digest(raw))
+        }).collect::<Vec<_>>();
+        state.owners.admit(&mut io, &rows).unwrap();
+        let mut edits = rows.iter().map(|(raw, digest)| pages::Change {
+            key: digest.to_vec(), expected: None, new: Some(raw.to_vec()),
+        }).collect::<Vec<_>>();
+        edits.sort_by(|a, b| a.key.cmp(&b.key));
+        let owners = pages::edit(&mut io, None, &edits).unwrap();
+        (io, state, owners)
+    }
+    fn small() -> (Memory, CompactState, Option<pages::Root>) {
+        fixture(vec![b"owner-a".to_vec(), b"owner-z".to_vec()])
+    }
+
+    #[test]
+    fn owner_custody_cache_reuses_complete_binding_only_within_one_view() {
+        let (mut io, state, mut owners) = small();
+        let digest = crate::temporal::owner_key_digest(b"owner-a");
+        let mut cache = ReadCache::default();
+        let before = io.reads;
+        assert_eq!(cache.owner_id(&state, &mut io, owners.as_ref(), &digest).unwrap(), OwnerId(1));
+        assert!(io.reads > before);
+        let reads = io.reads;
+        let writes = io.writes;
+        assert_eq!(cache.owner_bytes(&state, &mut io, owners.as_ref(), OwnerId(1)).unwrap(), b"owner-a");
+        cache.retain_owner_key(&state, &mut io, &mut owners, digest, b"owner-a").unwrap();
+        assert_eq!((io.reads, io.writes), (reads, writes));
+        assert_eq!(cache.take_owner_metrics(), [2, 1, 0, 0]);
+        // A callback/reopen constructs another cache even with identical roots.
+        let mut next_view = io.clone();
+        let mut next_cache = ReadCache::default();
+        next_cache.owner_id(&state, &mut next_view, owners.as_ref(), &digest).unwrap();
+        assert!(next_view.reads > reads);
+    }
+
+    #[test]
+    fn owner_custody_cache_rebinds_full_roots_allocator_and_profile() {
+        let (mut io, state, owners) = small();
+        let digest = crate::temporal::owner_key_digest(b"owner-a");
+        let mut cache = ReadCache::default();
+        cache.owner_id(&state, &mut io, owners.as_ref(), &digest).unwrap();
+        let other = crate::temporal::owner_key_digest(b"owner-m");
+        let changed = pages::edit(&mut io, owners.as_ref(), &[pages::Change {
+            key: other.to_vec(), expected: None, new: Some(b"owner-m".to_vec()),
+        }]).unwrap();
+        assert_eq!(owners.as_ref().unwrap().id, changed.as_ref().unwrap().id);
+        assert_ne!(owners, changed);
+        let reads = io.reads;
+        cache.owner_id(&state, &mut io, changed.as_ref(), &digest).unwrap();
+        assert!(io.reads > reads);
+        let mut advanced = state.clone();
+        advanced.owners.next_id += 1;
+        let reads = io.reads;
+        cache.owner_id(&advanced, &mut io, changed.as_ref(), &digest).unwrap();
+        assert!(io.reads > reads);
+        assert!(cache.owner_id(&advanced, &mut io, None, &digest).is_err());
+        assert!(cache.owners.is_empty());
+        for mode in 0..4 {
+            cache.owner_id(&state, &mut io, changed.as_ref(), &digest).unwrap();
+            let mut bad = state.clone();
+            match mode {
+                0 => bad.owners.by_digest = None,
+                1 => bad.owners.by_id = None,
+                2 => bad.owners.next_id = 1,
+                _ => bad.profile = "unrecognized-profile".into(),
+            }
+            assert!(cache.owner_id(&bad, &mut io, changed.as_ref(), &digest).is_err());
+            assert!(cache.owner_binding.is_none());
+            assert!(cache.owners.is_empty());
+        }
+    }
+
+    #[test]
+    fn owner_custody_cache_rejects_first_touch_corruption_and_invalidates_on_error() {
+        let (baseline, original, owners) = small();
+        let digest = crate::temporal::owner_key_digest(b"owner-a");
+        for mode in 0..3 {
+            let mut io = baseline.clone();
+            let mut state = original.clone();
+            let mut full = owners.clone();
+            if mode == 0 {
+                state.owners.by_digest = pages::edit(&mut io, state.owners.by_digest.as_ref(), &[pages::Change {
+                    key: digest.to_vec(), expected: Some(1u64.to_be_bytes().to_vec()), new: Some(vec![1]),
+                }]).unwrap();
+            } else if mode == 1 {
+                state.owners.by_id = pages::edit(&mut io, state.owners.by_id.as_ref(), &[pages::Change {
+                    key: 1u64.to_be_bytes().to_vec(), expected: Some(digest.to_vec()), new: Some(vec![8; 32]),
+                }]).unwrap();
+            } else {
+                full = pages::edit(&mut io, full.as_ref(), &[pages::Change {
+                    key: digest.to_vec(), expected: Some(b"owner-a".to_vec()), new: Some(b"wrong".to_vec()),
+                }]).unwrap();
+            }
+            let mut cache = ReadCache::default();
+            assert!(cache.owner_id(&state, &mut io, full.as_ref(), &digest).is_err());
+            assert!(cache.owner_binding.is_none());
+            assert!(cache.owners.is_empty());
+        }
+        let mut io = baseline.clone();
+        let mut cache = ReadCache::default();
+        cache.owner_id(&original, &mut io, owners.as_ref(), &digest).unwrap();
+        assert!(cache.owner_id(&original, &mut io, owners.as_ref(), &[7; 32]).is_err());
+        assert!(cache.owners.is_empty());
+        // After an error a previous hit cannot hide a newly malformed body.
+        let root = owners.as_ref().unwrap();
+        io.pages.get_mut(&root.id).unwrap()[0] ^= 1;
+        assert!(cache.owner_bytes(&original, &mut io, owners.as_ref(), OwnerId(1)).is_err());
+    }
+
+    #[test]
+    fn owner_custody_cache_retains_missing_key_and_checks_cached_raw_conflicts() {
+        let (mut io, state, _) = small();
+        let mut owners = None;
+        let digest = crate::temporal::owner_key_digest(b"owner-a");
+        let mut cache = ReadCache::default();
+        cache.retain_owner_key(&state, &mut io, &mut owners, digest, b"owner-a").unwrap();
+        let reads = io.reads;
+        assert_eq!(cache.owner_id(&state, &mut io, owners.as_ref(), &digest).unwrap(), OwnerId(1));
+        assert_eq!(cache.owner_bytes(&state, &mut io, owners.as_ref(), OwnerId(1)).unwrap(), b"owner-a");
+        assert_eq!(io.reads, reads);
+        let before = owners.clone();
+        assert!(cache.retain_owner_key(&state, &mut io, &mut owners, digest, b"wrong").is_err());
+        assert_eq!(owners, before);
+        assert!(cache.owners.is_empty());
+        cache.owner_id(&state, &mut io, owners.as_ref(), &digest).unwrap();
+        // Fault injection exercises the raw-equality guard independently of the
+        // cryptographic digest check: a digest cache hit is never enough.
+        cache.owners.get_mut(&OwnerId(1)).unwrap().1 = b"wrong".to_vec();
+        assert!(cache.retain_owner_key(&state, &mut io, &mut owners, digest, b"owner-a").is_err());
+        assert!(cache.owners.is_empty());
+        assert_eq!(owners, before);
+    }
+
+    #[test]
+    fn owner_custody_cache_retains_small_cyclic_working_set_above_1024() {
+        let count = 2048;
+        let raws = (0..count).map(|i| format!("owner-{i:05}").into_bytes()).collect();
+        let (mut io, state, owners) = fixture(raws);
+        let mut cache = ReadCache::default();
+        for id in 1..=count {
+            cache.owner_bytes(&state, &mut io, owners.as_ref(), OwnerId(id)).unwrap();
+        }
+        let reads = io.reads;
+        for _ in 0..2 {
+            for id in 1..=count {
+                let raw = cache.owner_bytes(&state, &mut io, owners.as_ref(), OwnerId(id)).unwrap();
+                let digest = crate::temporal::owner_key_digest(&raw);
+                assert_eq!(cache.owner_id(&state, &mut io, owners.as_ref(), &digest).unwrap(), OwnerId(id));
+            }
+        }
+        assert_eq!(io.reads, reads);
+        assert_eq!(cache.owners.len(), count as usize);
+        assert!(cache.owner_bytes <= OWNER_CACHE_BYTES);
+        assert_eq!(cache.owner_metrics[2], 0);
+    }
+
+    #[test]
+    fn owner_custody_cache_has_byte_and_item_caps_and_reauthenticates_evictions() {
+        let count = 40;
+        let raws = (0..count).map(|i| {
+            let mut raw = format!("owner-{i:05}").into_bytes();
+            raw.resize(crate::temporal_codec::MAX_OWNER_BYTES, b'x');
+            raw
+        }).collect::<Vec<_>>();
+        let (mut io, state, owners) = fixture(raws);
+        let mut cache = ReadCache::default();
+        for i in 1..=count {
+            cache.owner_bytes(&state, &mut io, owners.as_ref(), OwnerId(i as u64)).unwrap();
+            assert!(cache.owner_bytes <= OWNER_CACHE_BYTES);
+            assert!(cache.owners.len() <= OWNER_CACHE_ITEMS);
+            assert_eq!(cache.owners.len(), cache.owner_ids.len());
+        }
+        assert!(!cache.owners.contains_key(&OwnerId(1)));
+        assert!(cache.owner_metrics[2] > 0);
+        let reads = io.reads;
+        cache.owner_bytes(&state, &mut io, owners.as_ref(), OwnerId(1)).unwrap();
+        assert!(io.reads > reads);
+
+        // Isolate the fixed per-entry charge without constructing another large
+        // dictionary fixture. Authentication and eviction re-read are above.
+        let mut tiny = ReadCache::default();
+        for i in 1..=(OWNER_CACHE_ITEMS + 1) {
+            let mut digest = [0; 32];
+            digest[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            tiny.remember_owner(OwnerId(i as u64), digest, vec![0]).unwrap();
+            assert!(tiny.owner_bytes <= OWNER_CACHE_BYTES);
+            assert!(tiny.owners.len() <= OWNER_CACHE_ITEMS);
+            assert_eq!(tiny.owners.len(), tiny.owner_ids.len());
+            assert_eq!(tiny.owners.len(), tiny.owner_order.len());
+        }
+        assert!(!tiny.owners.contains_key(&OwnerId(1)));
+        assert!(tiny.owner_metrics[2] > 0);
     }
 }

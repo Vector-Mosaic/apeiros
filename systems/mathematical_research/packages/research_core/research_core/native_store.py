@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 import hashlib
 import json
@@ -26,6 +27,15 @@ READER_ADMISSION_SCHEMA = "research_core.native_reader_admission.v1"
 _READER_ADMISSION_FIELDS = frozenset({
     "schema", "mode", "producer_native_sha256", "reader_native_sha256", "format_id",
     "projection_digest", "projection_profile_digest", "qualification_sha256",
+})
+WRITER_ADMISSION_SCHEMA = "research_core.native_writer_admission.v1"
+_WRITER_ADMISSION_FIELDS = frozenset({
+    "schema", "mode", "producer_native_sha256", "writer_native_sha256", "format_id",
+    "projection_digest", "projection_profile_digest", "qualification_sha256", "target",
+})
+_WRITER_TARGET_FIELDS = frozenset({
+    "workspace_root", "workspace_identity", "database_path", "database_identity",
+    "project_id", "root_identity",
 })
 
 
@@ -127,55 +137,139 @@ def admitted_reader(*, reader_native_sha256):
     This separate exact-byte binding permits only its qualified read-only use
     against one producer identity, not a new writer or a rewritten provenance.
     """
-    from .json_support import canonical_json_bytes, loads_strict_json_object
     name = os.environ.get("RH_NATIVE_INDEX_READER_ADMISSION")
     expected = os.environ.get("RH_NATIVE_INDEX_READER_ADMISSION_SHA256")
     if name is None and expected is None:
         return None
-    if not name or not expected or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
-        raise ValueError("native reader admission requires an explicit file and SHA-256 binding")
-    path = Path(name)
-    if not path.is_absolute():
-        raise ValueError("native reader admission is not an absolute ordinary file")
+    return validate_reader_admission(_read_admission_record(name, expected, kind="reader"),
+                                     reader_native_sha256=reader_native_sha256)
+
+
+def _admission_custody(path, *, kind):
+    """Issuer custody, separately testable from byte and target admission."""
     for current in (path, *path.parents):
         entry = current.lstat()
         if (stat.S_ISLNK(entry.st_mode)
                 or getattr(entry, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
                 or (current != path and not stat.S_ISDIR(entry.st_mode))
                 or (os.name == "posix" and (entry.st_uid != 0 or entry.st_mode & 0o022))):
-            raise ValueError("native reader admission custody differs")
+            raise ValueError(f"native {kind} admission custody differs")
+
+
+def _read_admission_record(name, expected, *, kind):
+    from .json_support import canonical_json_bytes, loads_strict_json_object
+    if not name or not expected or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+        raise ValueError(f"native {kind} admission requires an explicit file and SHA-256 binding")
+    path = Path(name)
+    if not path.is_absolute() or path != path.resolve(strict=True):
+        raise ValueError(f"native {kind} admission is not a canonical absolute ordinary file")
+    _admission_custody(path, kind=kind)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     descriptor = os.open(path, flags)
     try:
         before = os.fstat(descriptor)
         if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_mode & 0o222
-                or not 0 < before.st_size <= 16384 or (os.name == "posix" and before.st_uid != 0)):
-            raise ValueError("native reader admission must be a sealed bounded single-link file")
+                or not 0 < before.st_size <= 16384):
+            raise ValueError(f"native {kind} admission must be a sealed bounded single-link file")
         body = bytearray()
         while chunk := os.read(descriptor, 16385 - len(body)):
             body.extend(chunk)
             if len(body) > 16384:
-                raise ValueError("native reader admission exceeds its size bound")
+                raise ValueError(f"native {kind} admission exceeds its size bound")
         after = os.fstat(descriptor)
         identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
         if identity(before) != identity(after) or identity(after) != identity(path.lstat()):
-            raise ValueError("native reader admission changed during read")
+            raise ValueError(f"native {kind} admission changed during read")
     finally:
         os.close(descriptor)
+    _admission_custody(path, kind=kind)
     raw = bytes(body)
     if hashlib.sha256(raw).hexdigest() != expected:
-        raise ValueError("native reader admission digest differs from its binding")
+        raise ValueError(f"native {kind} admission digest differs from its binding")
     value = loads_strict_json_object(raw)
     if canonical_json_bytes(value) != raw:
-        raise ValueError("native reader admission is not canonical")
-    return validate_reader_admission(value, reader_native_sha256=reader_native_sha256)
+        raise ValueError(f"native {kind} admission is not canonical")
+    return value
+
+
+def validate_writer_admission(value, *, writer_native_sha256, projection_profile_digest=None):
+    """An exact qualified runtime on one disposable derivative, not provenance.
+
+    The issuing owner authenticates derivative preparation/history and retained
+    recovery coverage before sealing this target binding. Ordinary Store writer
+    custody and transactions still govern each operation. Qualification names
+    evidence, not a permission to construct or rebind another database.
+    """
+    from .owner_content_projection import projection_profile_digest as semantic_projection
+    if (not isinstance(value, Mapping) or set(value) != _WRITER_ADMISSION_FIELDS
+            or value["schema"] != WRITER_ADMISSION_SCHEMA or value["mode"] != "derivative_read_write"
+            or value["format_id"] != FORMAT_ID
+            or any(type(value[key]) is not str or re.fullmatch(r"[0-9a-f]{64}", value[key]) is None
+                   for key in ("producer_native_sha256", "writer_native_sha256", "projection_digest",
+                               "projection_profile_digest", "qualification_sha256"))
+            or value["writer_native_sha256"] != writer_native_sha256
+            or value["projection_digest"] != semantic_projection()
+            or (projection_profile_digest is not None
+                and value["projection_profile_digest"] != projection_profile_digest)):
+        raise ValueError("native writer admission identity, format, projection or derivative scope differs")
+    target = value["target"]
+    if (not isinstance(target, Mapping) or set(target) != _WRITER_TARGET_FIELDS
+            or any(type(target[key]) is not str or not target[key] or len(target[key]) > 4096
+                   for key in ("workspace_root", "database_path", "project_id", "root_identity"))
+            or any(type(target[key]) is not list or len(target[key]) != 2
+                   or any(type(number) is not int or number < 0 for number in target[key])
+                   for key in ("workspace_identity", "database_identity"))
+            or any(not Path(target[key]).is_absolute() for key in ("workspace_root", "database_path"))
+            or Path(target["database_path"]) != Path(target["workspace_root"]) / "workspace.sqlite3"):
+        raise ValueError("native writer admission requires one exact workspace/database target")
+    return {**value, "target": dict(target)}
+
+
+def admitted_writer(*, writer_native_sha256):
+    name = os.environ.get("RH_NATIVE_INDEX_WRITER_ADMISSION")
+    expected = os.environ.get("RH_NATIVE_INDEX_WRITER_ADMISSION_SHA256")
+    if name is None and expected is None:
+        return None
+    return validate_writer_admission(_read_admission_record(name, expected, kind="writer"),
+                                     writer_native_sha256=writer_native_sha256)
+
+
+def validate_writer_target(connection, admission):
+    from .workspace_paths import WorkspacePaths
+    from .workspace_schema import _WorkspaceConnection
+    target = admission["target"]
+    if not isinstance(connection, _WorkspaceConnection):
+        raise ValueError("compatible native writer requires an ordinary Store connection")
+    paths = WorkspacePaths.from_root(target["workspace_root"])
+    paths.revalidate_physical(require_root=True, require_database=True)
+    main = [str(row[2]) for row in connection.execute("PRAGMA database_list") if str(row[1]) == "main"]
+    if (paths.root != Path(target["workspace_root"]) or paths.database != Path(target["database_path"])
+            or main != [str(paths.database)] or paths.root_identity != target["root_identity"]):
+        raise ValueError("native writer admission workspace or connection target differs")
+    for path, key in ((paths.root, "workspace_identity"), (paths.database, "database_identity")):
+        entry = path.lstat()
+        if [entry.st_dev, entry.st_ino] != target[key]:
+            raise ValueError("native writer admission target incarnation differs")
+    metadata = connection.execute("SELECT project_id,root_identity FROM workspace_metadata WHERE singleton=1").fetchone()
+    if metadata is None or tuple(metadata) != (target["project_id"], target["root_identity"]):
+        raise ValueError("native writer admission project or root identity differs")
 
 
 def validate_reader_for_producer(bridge, producer_native_sha256):
-    """Keep original production provenance distinct from current read admission."""
+    """Keep original construction provenance distinct from current runtime."""
     if type(producer_native_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", producer_native_sha256) is None:
         raise ValueError("native producer digest is invalid")
     admission = getattr(bridge, "reader_admission", None)
+    writer = getattr(bridge, "writer_admission", None)
+    if writer is not None:
+        if admission is not None:
+            raise ValueError("native reader and writer admissions are mutually exclusive")
+        value = validate_writer_admission(writer, writer_native_sha256=bridge.library_sha256,
+                                         projection_profile_digest=bridge.profile_digest)
+        if value["producer_native_sha256"] != producer_native_sha256:
+            raise ValueError("native writer admission producer differs")
+        validate_writer_target(bridge.connection, value)
+        return
     if admission is None:
         if producer_native_sha256 != bridge.library_sha256:
             raise ValueError("native producer differs from the runtime without compatible-reader admission")
@@ -191,6 +285,68 @@ def validate_reader_for_producer(bridge, producer_native_sha256):
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+_ACTIVE_NATIVE_WORK = ContextVar("native_store_work", default=None)
+
+
+class NativeStoreWork:
+    """Optional one-writer numeric diagnostics, never its durable outcome.
+
+    Totals belong to one connection; mismatched/reused writers and unavailable
+    close snapshots are visible rather than added into misleading totals.
+    """
+    def __init__(self):
+        self.bridge = None
+        self.values = {"apply_calls": 0, "successful_finalizations": 0,
+                       "stats_snapshots": 0, "observation_errors": 0, "counters": {}}
+
+    def begin_apply(self, bridge):
+        if self.bridge is None:
+            self.bridge = bridge
+        if self.bridge is not bridge or self.values["stats_snapshots"]:
+            self.values["observation_errors"] += 1
+            return
+        self.values["apply_calls"] += 1
+        bridge._work_observer = self
+
+    def finalized(self, bridge):
+        if self.bridge is bridge:
+            self.values["successful_finalizations"] += 1
+
+    def closing_connection(self, bridge):
+        if bridge is not self.bridge or self.values["stats_snapshots"]:
+            return
+        self.values["stats_snapshots"] = 1
+        try:
+            value = bridge.call("rhx_stats")
+            if (type(value) is not dict or set(value) != {"counters", "staged"}
+                    or type(value["staged"]) is not bool or type(value["counters"]) is not dict
+                    or len(value["counters"]) > 256
+                    or any(type(key) is not str or re.fullmatch(r"[a-z][a-z0-9_]{0,99}", key) is None
+                           or type(number) is not int or not 0 <= number <= 2**64 - 1
+                           for key, number in value["counters"].items())):
+                raise ValueError("native work snapshot is not bounded numeric counters")
+            self.values.update(counters=dict(value["counters"]), staged=int(value["staged"]),
+                               connection_in_transaction=int(bridge.connection.in_transaction),
+                               at_connection_close=1)
+        except Exception:
+            self.values["observation_errors"] += 1
+
+    def snapshot(self):
+        return {key: dict(value) if isinstance(value, dict) else value
+                for key, value in self.values.items()}
+
+
+@contextmanager
+def capture_native_work():
+    """Observe the actual writer close after owner COMMIT/ROLLBACK handling."""
+    work = NativeStoreWork()
+    token = _ACTIVE_NATIVE_WORK.set(work)
+    try:
+        yield work
+    finally:
+        _ACTIVE_NATIVE_WORK.reset(token)
 
 
 def _source(source):
@@ -335,6 +491,12 @@ class NativeConnection:
         # explicit library binding; it does not inherit ordinary Store admission.
         self.reader_admission = (admitted_reader(reader_native_sha256=self.library_sha256)
                                  if library_binding is None else None)
+        self.writer_admission = (admitted_writer(writer_native_sha256=self.library_sha256)
+                                 if library_binding is None else None)
+        if self.reader_admission is not None and self.writer_admission is not None:
+            raise ValueError("native reader and writer admissions are mutually exclusive")
+        if self.writer_admission is not None:
+            validate_writer_target(connection, self.writer_admission)
         if self.reader_admission is not None:
             from .workspace_schema import _is_read_only_workspace_snapshot
             if not _is_read_only_workspace_snapshot(connection):
@@ -354,6 +516,9 @@ class NativeConnection:
             raise ValueError("native extension profile digest is invalid")
         if self.reader_admission is not None:
             validate_reader_admission(self.reader_admission, reader_native_sha256=self.library_sha256,
+                                      projection_profile_digest=self.profile_digest)
+        if self.writer_admission is not None:
+            validate_writer_admission(self.writer_admission, writer_native_sha256=self.library_sha256,
                                       projection_profile_digest=self.profile_digest)
 
     def call(self, name, *arguments):
@@ -434,6 +599,9 @@ class NativeIndex:
     def apply_delta(self, delta, *, update_lifetime=True):
         if update_lifetime or not self.connection.in_transaction or delta.pending_capture_projection:
             raise ValueError("native save requires the compound Store transaction and late finalization")
+        work = _ACTIVE_NATIVE_WORK.get()
+        if work is not None:
+            work.begin_apply(self.bridge)
         metadata = self.connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
         pending = self.connection.execute("SELECT * FROM project_commit ORDER BY commit_no DESC LIMIT 1").fetchone()
         if (metadata is None or pending is None or pending["project_id"] != metadata["project_id"]
@@ -460,6 +628,9 @@ class NativeIndex:
             raise ValueError("native finalization preceded exact Store journal/head publication")
         self.bridge.call("rhx_finalize", previous, self.descriptor)
         self._previous = None
+        work = getattr(self.bridge, "_work_observer", None)
+        if work is not None:
+            work.finalized(self.bridge)
 
     def _pages(self, request):
         while True:

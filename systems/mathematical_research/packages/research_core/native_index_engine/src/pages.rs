@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub type PageResult<T> = Result<T, String>;
 pub type Entry = (Vec<u8>, Vec<u8>);
@@ -67,12 +67,80 @@ pub trait PageIo {
     fn allocate(&mut self) -> PageResult<u64>;
     fn put(&mut self, id: u64, raw: Vec<u8>) -> PageResult<()>;
     fn retire(&mut self, id: u64) -> PageResult<()>;
+    /// Only an immutable, single-query owner may supply authenticated residency.
+    /// Mutable operations and audits use the default uncached path.
+    fn read_cache(&mut self) -> Option<&mut ReadCache> { None }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Page {
     Leaf(Vec<Entry>),
     Branch { height: u8, children: Vec<Root> },
+}
+
+const READ_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const READ_CACHE_ITEMS: usize = 1024;
+
+/// Authenticated ordinary pages for ONE immutable held read. The owner must
+/// discard this on return/error and never install it on a writer or audit.
+/// Whole Root authority is checked on every hit, not merely the physical ID.
+#[derive(Default)]
+pub struct ReadCache {
+    pages: BTreeMap<u64, (Root, Page, usize, bool)>,
+    order: VecDeque<u64>,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+impl ReadCache {
+    pub fn clear(&mut self) {
+        self.pages.clear(); self.order.clear(); self.bytes = 0;
+    }
+    pub fn metrics(&self) -> (u64, u64, u64) { (self.hits, self.misses, self.evictions) }
+    fn get(&mut self, root: &Root) -> PageResult<Option<Page>> {
+        let Some((authority, page, _, used)) = self.pages.get_mut(&root.id) else {
+            self.misses += 1;
+            return Ok(None);
+        };
+        if authority != root {
+            self.clear();
+            return Err(fail("cached page differs from its entire child/root summary"));
+        }
+        *used = true;
+        self.hits += 1;
+        Ok(Some(page.clone()))
+    }
+    fn insert(&mut self, root: &Root, page: &Page) {
+        let root = root.clone();
+        let page = page.clone();
+        let root_bytes = |root: &Root| root.first.capacity() + root.last.capacity();
+        let payload = match &page {
+            Page::Leaf(rows) => rows.capacity() * std::mem::size_of::<Entry>()
+                + rows.iter().map(|(key, value)| key.capacity() + value.capacity()).sum::<usize>(),
+            Page::Branch { children, .. } => children.capacity() * std::mem::size_of::<Root>()
+                + children.iter().map(root_bytes).sum::<usize>(),
+        };
+        // Charge actual owned Vec capacities plus entry/queue/tree storage;
+        // this is a charged residency bound, not a process RSS claim.
+        let charge = payload + root_bytes(&root)
+            + std::mem::size_of::<(u64, (Root, Page, usize, bool))>() + 128;
+        if charge > READ_CACHE_BYTES || self.pages.contains_key(&root.id) { return; }
+        while self.bytes + charge > READ_CACHE_BYTES || self.pages.len() >= READ_CACHE_ITEMS {
+            let old = self.order.pop_front().expect("ordinary read cache accounting");
+            let entry = self.pages.get_mut(&old).expect("ordinary read cache entry");
+            if entry.3 {
+                // Bounded second chance keeps frequently read dictionary roots
+                // resident without an unbounded hit log or per-hit queue scan.
+                entry.3 = false; self.order.push_back(old); continue;
+            }
+            let (_, _, size, _) = self.pages.remove(&old).unwrap();
+            self.bytes -= size; self.evictions += 1;
+        }
+        self.bytes += charge;
+        self.order.push_back(root.id);
+        self.pages.insert(root.id, (root, page, charge, false));
+    }
 }
 
 fn fail(message: &str) -> String {
@@ -307,7 +375,11 @@ fn digest(raw: &[u8]) -> [u8; 32] {
 }
 
 fn load<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Page> {
+    let result = (|| {
     validate_root(root)?;
+    if let Some(cache) = io.read_cache() {
+        if let Some(page) = cache.get(root)? { return Ok(page); }
+    }
     let raw = io.get(root.id)?;
     // The decoder bounds, parses and validates this body once, derives its
     // summary from that validation, and hashes the exact supplied bytes once.
@@ -321,7 +393,13 @@ fn load<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Page> {
             return Err(fail("self-referencing branch"));
         }
     }
+    if let Some(cache) = io.read_cache() { cache.insert(root, &page); }
     Ok(page)
+    })();
+    if result.is_err() {
+        if let Some(cache) = io.read_cache() { cache.clear(); }
+    }
+    result
 }
 
 /// One authenticated physical page for a resumable graph walk. This does not
@@ -957,6 +1035,82 @@ mod tests {
         fn allocate(&mut self) -> PageResult<u64> { self.next += 1; Ok(self.next) }
         fn put(&mut self, id: u64, raw: Vec<u8>) -> PageResult<()> { self.pages.insert(id, raw); Ok(()) }
         fn retire(&mut self, id: u64) -> PageResult<()> { self.pages.remove(&id).ok_or_else(|| fail("retire absent page"))?; Ok(()) }
+    }
+    struct HeldMemory { inner: Memory, cache: ReadCache, reads: usize }
+    impl HeldMemory {
+        fn new(inner: Memory) -> Self { Self { inner, cache: ReadCache::default(), reads: 0 } }
+    }
+    impl PageIo for HeldMemory {
+        fn get(&mut self, id: u64) -> PageResult<Vec<u8>> { self.reads += 1; self.inner.get(id) }
+        fn allocate(&mut self) -> PageResult<u64> { Err(fail("held fixture cannot allocate")) }
+        fn put(&mut self, _: u64, _: Vec<u8>) -> PageResult<()> { Err(fail("held fixture cannot write")) }
+        fn retire(&mut self, _: u64) -> PageResult<()> { Err(fail("held fixture cannot retire")) }
+        fn read_cache(&mut self) -> Option<&mut ReadCache> { Some(&mut self.cache) }
+    }
+    fn cache_fixture() -> (Memory, Root) {
+        let page = Page::Leaf(vec![(b"b".to_vec(), vec![1]), (b"d".to_vec(), vec![2]), (b"f".to_vec(), vec![3])]);
+        let (raw, root) = encode(1, &page).unwrap();
+        (Memory { next: 1, pages: [(1, raw)].into_iter().collect() }, root)
+    }
+    #[test]
+    fn ordinary_read_cache_requires_entire_root_on_every_hit() {
+        let (memory, root) = cache_fixture();
+        let mut wrong = Vec::new();
+        let mut changed = root.clone(); changed.digest[0] ^= 1; wrong.push(changed);
+        let mut changed = root.clone(); changed.count = 4; wrong.push(changed);
+        let mut changed = root.clone(); changed.height = 1; wrong.push(changed);
+        let mut changed = root.clone(); changed.first = b"a".to_vec(); wrong.push(changed);
+        let mut changed = root.clone(); changed.last = b"g".to_vec(); wrong.push(changed);
+        let mut changed = root.clone(); changed.count = 0; wrong.push(changed);
+        for authority in wrong {
+            let mut held = HeldMemory::new(memory.clone());
+            assert_eq!(get(&mut held, Some(&root), b"d").unwrap(), Some(vec![2]));
+            assert!(get(&mut held, Some(&authority), b"d").is_err());
+            assert!(held.cache.pages.is_empty());
+            assert_eq!(held.cache.bytes, 0);
+        }
+    }
+    #[test]
+    fn ordinary_read_cache_is_cold_per_view_and_authenticates_first_touch() {
+        let (memory, root) = cache_fixture();
+        for _ in 0..2 {
+            let mut held = HeldMemory::new(memory.clone());
+            assert_eq!(get(&mut held, Some(&root), b"d").unwrap(), Some(vec![2]));
+            assert_eq!(get(&mut held, Some(&root), b"outside").unwrap(), None);
+            assert_eq!(held.reads, 1);
+            assert_eq!(held.cache.metrics(), (1, 1, 0));
+        }
+        let mut corrupt = memory.clone();
+        *corrupt.pages.get_mut(&root.id).unwrap().last_mut().unwrap() ^= 1;
+        let mut held = HeldMemory::new(corrupt);
+        assert!(get(&mut held, Some(&root), b"outside").is_err());
+        assert!(held.cache.pages.is_empty());
+        // Failure drops all residency, including other successfully read pages.
+        let mut held = HeldMemory::new(memory);
+        get(&mut held, Some(&root), b"d").unwrap();
+        let mut absent = root.clone(); absent.id = 2;
+        assert!(get(&mut held, Some(&absent), b"d").is_err());
+        assert!(held.cache.pages.is_empty());
+    }
+    #[test]
+    fn ordinary_read_cache_bounds_entries_and_decoded_bytes() {
+        for payload in [1, 100_000] {
+            let mut held = HeldMemory::new(Memory::default());
+            let count = if payload == 1 { READ_CACHE_ITEMS + 3 } else { 100 };
+            for id in 1..=count as u64 {
+                let page = Page::Leaf(vec![(b"one".to_vec(), vec![7; payload])]);
+                let (raw, root) = encode(id, &page).unwrap();
+                held.inner.pages.insert(id, raw);
+                get(&mut held, Some(&root), b"one").unwrap();
+                assert!(held.cache.pages.len() <= READ_CACHE_ITEMS);
+                assert!(held.cache.bytes <= READ_CACHE_BYTES);
+                assert_eq!(held.cache.order.len(), held.cache.pages.len());
+            }
+            assert!(held.cache.evictions > 0);
+            held.cache.clear();
+            assert!(held.cache.pages.is_empty() && held.cache.order.is_empty());
+            assert_eq!(held.cache.bytes, 0);
+        }
     }
     fn key(i: u32) -> Vec<u8> { i.to_be_bytes().to_vec() }
     fn changes(start: u32, end: u32) -> Vec<Change> {

@@ -388,6 +388,21 @@ def migration_set_digest(migrations: Iterable[Migration] | None = None) -> str:
 class _WorkspaceConnection(sqlite3.Connection):
     """Marker for connections that surface contention to the operation owner."""
 
+    def close(self):
+        # Only the actual connection owner closes it. Borrowed Store scopes do
+        # not snapshot cumulative native work early or replace outcome evidence.
+        try:
+            bridge = getattr(self, "_native_store_bridge", None)
+            observer = getattr(bridge, "_work_observer", None)
+            if observer is not None:
+                observer.closing_connection(bridge)
+        except Exception:
+            # Optional numeric diagnostics must not hide COMMIT/ROLLBACK errors
+            # or prevent the genuine SQLite connection from being closed.
+            pass
+        finally:
+            super().close()
+
 
 def _connect_workspace(
     database: Path,

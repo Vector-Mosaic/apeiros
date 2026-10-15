@@ -94,6 +94,20 @@ impl Db {
     }
 }
 impl Statement {
+    /// Release the cursor and all borrowed/scientific bindings while retaining
+    /// the prepared template. Even when reset reports the preceding step error,
+    /// clear bindings before returning it; callers discard the statement on any
+    /// failure. The statement remains unsteppable until an explicit rebind.
+    pub fn reset_and_clear(&mut self) -> Result<()> {
+        self.ready = false;
+        let rc = unsafe { rx_reset(self.raw) };
+        // Capture the reset diagnostic before clearing can change it.
+        let reset_error = (rc != 0).then(|| self.db.error("reset", &self.query_id, rc));
+        let rc = unsafe { rx_clear_bindings(self.raw) };
+        let clear_error = (rc != 0).then(|| self.db.error("clear_bindings", &self.query_id, rc));
+        if let Some(error) = reset_error.or(clear_error) { return Err(error); }
+        Ok(())
+    }
     /// Reset does not clear bindings. Clear explicitly and require exact arity
     /// so stale values cannot bleed from one source/unit into its successor.
     /// An error leaves this statement unsteppable; the owning unit must abort.

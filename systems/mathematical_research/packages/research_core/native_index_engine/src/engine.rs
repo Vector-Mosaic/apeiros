@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Instant;
+#[path = "engine_page_cache.rs"]
+mod page_cache;
 #[path = "engine_temporal.rs"]
 mod temporal_index;
 #[path = "engine_bulk.rs"]
@@ -69,6 +72,15 @@ fn decode<T: for<'a> Deserialize<'a>>(bytes: &[u8]) -> Result<T> {
     serde_json::from_value(crate::strict_json::value(bytes)?).map_err(|e|e.to_string())
 }
 fn descriptor_value(value: &Value) -> Result<Descriptor> { serde_json::from_value(value.clone()).map_err(|e| e.to_string()) }
+// Numeric inclusive diagnostics only: these counters are not transaction
+// outcomes. Prefixes come from closed native actions/phases, never caller data.
+fn record_elapsed(metrics: &mut BTreeMap<String,u64>, prefix: &str, started: Instant, failed: bool) {
+    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    for (suffix, value) in [("wall_ns", nanos), ("calls", 1), ("failures", u64::from(failed))] {
+        let counter = metrics.entry(format!("{prefix}_{suffix}")).or_default();
+        *counter = counter.saturating_add(value);
+    }
+}
 fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut result = prefix.to_vec();
     while let Some(value) = result.pop() { if value != 255 { result.push(value + 1); return Some(result); } }
@@ -237,6 +249,12 @@ impl State {
         }
     }
     fn finalize(&mut self, db: Db, previous: &Value, successor: &Value) -> Result<Value> {
+        let started = Instant::now();
+        let result = self.finalize_inner(db, previous, successor);
+        record_elapsed(&mut self.metrics, "save_finalize", started, result.is_err());
+        result
+    }
+    fn finalize_inner(&mut self, db: Db, previous: &Value, successor: &Value) -> Result<Value> {
         let stage = self.stage.as_ref().ok_or("no staged successor")?;
         Self::stage_check(db, stage)?;
         if stage.save_content.as_ref().is_some_and(|driver|!driver.done()) {
@@ -287,6 +305,19 @@ impl State {
     }
 
     fn save_content(&mut self, db: Db, previous: &Value, control: &Value, chunk: &[u8]) -> Result<Value> {
+        let action = match control.get("action").and_then(Value::as_str) {
+            Some("begin") => "save_content_begin",
+            Some("source_begin") => "save_content_source_begin",
+            Some("field_begin") => "save_content_field_begin",
+            Some("field_chunk") => "save_content_field_chunk",
+            Some("field_step") => "save_content_field_step",
+            Some("source_finish") => "save_content_source_finish",
+            Some("scope_action") => "save_content_scope_action",
+            Some("finish") => "save_content_finish",
+            Some("apply_step") => "save_content_apply_step",
+            _ => "save_content_invalid",
+        };
+        let started = Instant::now();
         let result = (|| {
             if self.folder.is_none() { return Err("native operation=save_content reason=binding_mismatch; native index is not configured".into()); }
             let expected = descriptor_value(previous)?;
@@ -298,7 +329,8 @@ impl State {
                 return Err("native operation=save_content reason=binding_mismatch; predecessor or stage kind differs".into());
             }
             let mut view = View { db, overlay:true, next_page:&mut stage.next_page,
-                metrics:&mut self.metrics, work:None };
+                metrics:&mut self.metrics, work:None, pages:page_cache::Cache::default(), read_pages:None,
+                temporal_scratch:temporal_index::scratch::Pool::default() };
             let folder = self.folder.as_ref().unwrap();
             let mut response = if begin {
                 let (driver, response) = save_content::Driver::begin(&mut view, folder, control, chunk)?;
@@ -316,6 +348,7 @@ impl State {
             }
             Ok(response)
         })();
+        record_elapsed(&mut self.metrics, action, started, result.is_err());
         if result.is_err() { if let Some(stage) = self.stage.as_mut() { stage.poisoned = true; } }
         result
     }
@@ -324,6 +357,25 @@ impl State {
 struct View<'a> {
     db: Db, overlay: bool, next_page: &'a mut u64, metrics: &'a mut BTreeMap<String, u64>,
     work:Option<ApplyWork>,
+    // Fixed to this callback's SQLite snapshot/overlay. Page consumers retain
+    // their own authentication; writes/retirements update residency below.
+    pages:page_cache::Cache,
+    // Present only for ONE immutable ordinary read, never writes or audit proof.
+    read_pages:Option<pages::ReadCache>,
+    // Fixed closed TEMP templates. No statement or cursor survives the callback.
+    temporal_scratch:temporal_index::scratch::Pool,
+}
+impl Drop for View<'_> {
+    fn drop(&mut self) {
+        if let Some(cache) = &self.read_pages {
+            let (hits, misses, evictions) = cache.metrics();
+            for (name, value) in [("ordinary_read_page_cache_hits", hits),
+                ("ordinary_read_page_cache_misses", misses),
+                ("ordinary_read_page_cache_evictions", evictions)] {
+                *self.metrics.entry(name.into()).or_default() += value;
+            }
+        }
+    }
 }
 #[path = "engine_content.rs"]
 mod content;
@@ -441,37 +493,53 @@ impl View<'_> {
     }
 }
 impl pages::PageIo for View<'_> {
+    fn read_cache(&mut self) -> Option<&mut pages::ReadCache> { self.read_pages.as_mut() }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
-        let mut found = None;
-        if self.overlay {
-            let mut q = self.db.prepare("SELECT body,removed FROM temp.rhx_stage_pages WHERE id=?", &[Bind::Int(id)])?;
-            if q.step()? {
-                if q.integer(1)? != 0 { return Err("successor references a retired native page".into()); }
-                found = Some(q.blob(0)?);
+        self.count("page_read_requests",1);
+        let db = self.db;
+        let overlay = self.overlay;
+        let (body, cached) = self.pages.read(id, || {
+            let mut found = None;
+            if overlay {
+                let mut q = db.prepare("SELECT body,removed FROM temp.rhx_stage_pages WHERE id=?", &[Bind::Int(id)])?;
+                if q.step()? {
+                    if q.integer(1)? != 0 { return Err("successor references a retired native page".into()); }
+                    found = Some(q.blob(0)?);
+                }
             }
+            if found.is_none() {
+                let mut q = db.prepare("SELECT body FROM rhx_index_pages WHERE id=?", &[Bind::Int(id)])?;
+                if q.step()? { found = Some(q.blob(0)?); }
+            }
+            found.ok_or_else(|| "referenced native page missing".into())
+        })?;
+        if cached {
+            self.count("page_callback_cache_hits",1);
+            self.count("page_callback_cache_bytes_reused",body.len() as u64);
+        } else {
+            self.count("page_loads",1); self.count("page_bytes_loaded",body.len() as u64);
         }
-        if found.is_none() {
-            let mut q = self.db.prepare("SELECT body FROM rhx_index_pages WHERE id=?", &[Bind::Int(id)])?;
-            if q.step()? { found = Some(q.blob(0)?); }
-        }
-        let body = found.ok_or("referenced native page missing")?;
-        self.count("page_loads",1); self.count("page_bytes_loaded",body.len() as u64);
         Ok(body)
     }
     fn allocate(&mut self) -> Result<u64> {
+        if let Some(cache) = self.read_pages.as_mut() { cache.clear(); return Err("held read attempted allocation".into()); }
         if !self.overlay { return Err("read view attempted allocation".into()); }
         let result = *self.next_page;
         *self.next_page = result.checked_add(1).filter(|n| *n <= i64::MAX as u64).ok_or("physical page allocator exhausted")?;
         Ok(result)
     }
     fn put(&mut self, id: u64, raw: Vec<u8>) -> Result<()> {
+        if let Some(cache) = self.read_pages.as_mut() { cache.clear(); return Err("held read attempted page write".into()); }
         if !self.overlay { return Err("read view attempted page write".into()); }
-        self.db.execute_exact("INSERT OR REPLACE INTO temp.rhx_stage_pages VALUES(?,?,0)", &[Bind::Int(id), Bind::Blob(&raw)],1)?;
+        let db = self.db;
+        self.pages.write(id, &raw, || db.execute_exact("INSERT OR REPLACE INTO temp.rhx_stage_pages VALUES(?,?,0)", &[Bind::Int(id), Bind::Blob(&raw)],1))?;
         self.count("page_writes_staged",1); self.count("page_bytes_staged",raw.len() as u64); Ok(())
     }
     fn retire(&mut self, id: u64) -> Result<()> {
+        if let Some(cache) = self.read_pages.as_mut() { cache.clear(); return Err("held read attempted retirement".into()); }
         if !self.overlay { return Err("read view attempted retirement".into()); }
-        self.db.execute_exact("INSERT OR REPLACE INTO temp.rhx_stage_pages VALUES(?,?,1)", &[Bind::Int(id), Bind::Blob(&[])],1)?;
+        let db = self.db;
+        self.pages.retire(id, || db.execute_exact("INSERT OR REPLACE INTO temp.rhx_stage_pages VALUES(?,?,1)", &[Bind::Int(id), Bind::Blob(&[])],1))?;
         self.count("page_retirements_staged",1); Ok(())
     }
 }
@@ -812,7 +880,7 @@ impl State {
         if manifest.temporal.is_none()&&object.contains_key("store_cut"){return Err("Store-cut apply requires a completed temporal import".into());}
         let before_manifest = manifest.clone();
         let folder = self.folder.as_ref().unwrap();
-        let mut view = View { db, overlay:true, next_page:&mut stage.next_page, metrics:&mut self.metrics,work:Some(ApplyWork::default()) };
+        let mut view = View { db, overlay:true, next_page:&mut stage.next_page, metrics:&mut self.metrics,work:Some(ApplyWork::default()),pages:page_cache::Cache::default(),read_pages:None,temporal_scratch:temporal_index::scratch::Pool::default() };
         let mut actions: BTreeMap<Vec<u8>,Action> = BTreeMap::new();
         let mut fields=model::FieldPreparation::new(folder);
         let mut prepared_records=Vec::new();
@@ -1021,6 +1089,7 @@ impl State {
         // The predecessor reader selects main-table bytes, not the mutable TEMP
         // overlay; old blocks remain there until explicit late finalization.
         close_legacy_save_scratch(db)?;
+        drop(view);
         manifest.next_page=stage.next_page;
         stage.manifest=manifest;
         serde_json::to_value(stage.manifest.descriptor()?).map_err(|e|e.to_string())
@@ -1186,7 +1255,7 @@ impl State {
         };
         let op=request.get("op").and_then(Value::as_str).ok_or("read operation missing")?;
         if op.starts_with("audit_")&&(overlay||self.stage.is_some()) {return Err("complete audit/export requires a committed view without a pending native writer".into());}
-        let mut view=View{db,overlay,next_page:&mut next_page,metrics:&mut self.metrics,work:None};
+        let mut view=View{db,overlay,next_page:&mut next_page,metrics:&mut self.metrics,work:None,pages:page_cache::Cache::default(),read_pages:(!op.starts_with("audit_")).then(pages::ReadCache::default),temporal_scratch:temporal_index::scratch::Pool::default()};
         if matches!(op,"audit_graph_roots"|"audit_graph_node"|"audit_graph_inventory") {
             return graph_audit::read(&mut view,&manifest,request,&mut self.graph_audit_cache);
         }
@@ -1206,10 +1275,16 @@ impl State {
         if matches!(op,"audit_temporal_terms"|"audit_temporal_targets"|"audit_temporal_fragments") {
             return temporal_index::audit_export(&mut view,&manifest,request);
         }
-        if matches!(op,"inventory_at_cut"|"search_field_at_cut") {
+        // Only the exact endpoint of this authenticated held manifest can use
+        // its already-maintained current membership/head maps. A caller's older
+        // logical cut still requires temporal selection, even on a newer view.
+        let latest_temporal_cut=if op=="search_field_at_cut" {
+            temporal_index::latest_search_cut(&manifest,request)?
+        }else{None};
+        if op=="inventory_at_cut"||(op=="search_field_at_cut"&&latest_temporal_cut.is_none()) {
             return temporal_index::read_at_cut(&mut view,&manifest,self.folder.as_ref().unwrap(),request);
         }
-        if request.get("historical_current").and_then(Value::as_bool)==Some(true)||op=="seek_at_cut" {
+        if (request.get("historical_current").and_then(Value::as_bool)==Some(true)&&latest_temporal_cut.is_none())||op=="seek_at_cut" {
             return Err("historical current reads must select the explicit cut-directed native operation".into());
         }
         if op=="audit_structure" {return view.audit_graph(&manifest,self.folder.as_ref().unwrap());}
@@ -1280,7 +1355,7 @@ impl State {
             }
             return Ok(page_result(result,limit));
         }
-        if op!="search_field" {return Err("unknown closed native read operation".into());}
+        if op!="search_field"&&latest_temporal_cut.is_none() {return Err("unknown closed native read operation".into());}
         let directory=array(request,"directory_prefix")?;validate_directory(&directory,true)?;
         let query=request.get("query").and_then(Value::as_str).ok_or("lexical query must be text")?;
         let query=self.folder.as_ref().unwrap().fold(query);
@@ -1310,10 +1385,19 @@ impl State {
                 let Some(identity)=view.current_intersection(manifest.roots["current"].as_ref(),&terms,bound.clone(),strict)?else{break;};
                 let owner=vec![directory[1].clone(),directory[2].clone(),directory[4].clone(),kind.clone(),identity.clone()];
                 let head=view.map_get(&manifest,"heads",&owner)?.ok_or("current membership has no head")?;
+                if latest_temporal_cut.is_some()&&!natural(&head["revision"]){return Err("temporal head target shape differs".into());}
                 let posting_key=vec![kind.clone(),owner[4].clone(),head["revision"].clone()];
+                let occurrence=[owner.as_slice(),&[head["revision"].clone()]].concat();
+                let selected_binding=if let Some(selected)=latest_temporal_cut {
+                    temporal_index::owner_check(&owner,&manifest.temporal.as_ref().unwrap().project_id)?;
+                    // Temporal selection authenticates the selected source even
+                    // when its revision is excluded by the continuation key.
+                    Some(temporal_index::selected_occurrence(&mut view,&manifest,&occurrence,selected)?)
+                }else{None};
+                if selected_binding.as_ref().is_some_and(|binding|!binding.current){return Err("head occurrence is not current".into());}
                 let is_after=after.as_ref().map(|a|->Result<bool>{Ok(model::encode_key(&posting_key)?>model::encode_key(a)?)}).transpose()?.unwrap_or(true);
                 if is_after {
-                    let binding=view.binding(&manifest,&[owner.as_slice(),&[head["revision"].clone()]].concat())?.ok_or("head occurrence missing")?;
+                    let binding=match selected_binding {Some(binding)=>binding,None=>view.binding(&manifest,&occurrence)?.ok_or("head occurrence missing")?};
                     if !binding.current{return Err("head occurrence is not current".into());}
                     if let Some(row)=view.matched_posting(&binding,posting_key,field,&query,cut)?{result.push(row);}
                 }

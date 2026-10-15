@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 #[path = "engine_temporal_audit.rs"]
 mod audit_work;
 #[path = "engine_temporal_scratch.rs"]
-mod scratch;
+pub(super) mod scratch;
 
 const PRESENT: [u8; 32] = [1; 32];
 #[path = "engine_temporal_plan.rs"]
@@ -187,7 +187,22 @@ struct KeyView<'a, 'b> {
     terms: Option<&'a pages::Root>,
     targets: Option<&'a pages::Root>,
 }
+impl KeyView<'_, '_> {
+    fn record_owner_cache_metrics(&mut self) {
+        for (name, value) in [
+            "temporal_owner_custody_cache_hits",
+            "temporal_owner_custody_cache_misses",
+            "temporal_owner_custody_cache_evictions",
+            "temporal_owner_custody_cache_invalidations",
+        ].into_iter().zip(self.cache.take_owner_metrics()) {
+            if value != 0 {
+                self.view.count(name, value);
+            }
+        }
+    }
+}
 impl PageIo for KeyView<'_, '_> {
+    fn read_cache(&mut self) -> Option<&mut pages::ReadCache> { self.view.read_cache() }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         self.view.get(id)
     }
@@ -225,10 +240,14 @@ impl OwnerKeyIo for KeyView<'_, '_> {
         scratch::seek(self.view, prefix, after)
     }
     fn owner_key(&mut self, id: OwnerId) -> Result<Vec<u8>> {
-        self.compact.owner_bytes(self.view, self.keys.as_ref(), id)
+        let result = self.cache.owner_bytes(self.compact, self.view, self.keys.as_ref(), id);
+        self.record_owner_cache_metrics();
+        result
     }
     fn owner_id(&mut self, digest: &[u8; 32]) -> Result<OwnerId> {
-        self.compact.owner_id(self.view, digest)
+        let result = self.cache.owner_id(self.compact, self.view, self.keys.as_ref(), digest);
+        self.record_owner_cache_metrics();
+        result
     }
     fn value_id(&mut self, term: u64, digest: &[u8; 32]) -> Result<ValueId> {
         self.cache
@@ -243,26 +262,9 @@ impl OwnerKeyIo for KeyView<'_, '_> {
             .validate_term(self.compact, self.view, self.terms, term)
     }
     fn retain_owner_key(&mut self, digest: [u8; 32], raw: &[u8]) -> Result<()> {
-        self.compact.owner_id(self.view, &digest)?;
-        if temporal::owner_key_digest(raw) != digest {
-            return Err("temporal owner key admission digest differs".into());
-        }
-        if let Some(prior) = pages::get(self.view, self.keys.as_ref(), &digest)? {
-            if prior != raw {
-                return Err("temporal owner key digest collision".into());
-            }
-            return Ok(());
-        }
-        *self.keys = pages::edit(
-            self.view,
-            self.keys.as_ref(),
-            &[pages::Change {
-                key: digest.to_vec(),
-                expected: None,
-                new: Some(raw.to_vec()),
-            }],
-        )?;
-        Ok(())
+        let result = self.cache.retain_owner_key(self.compact, self.view, self.keys, digest, raw);
+        self.record_owner_cache_metrics();
+        result
     }
 }
 fn term(view: &mut View<'_>, state: &TemporalState, key: &[Value]) -> Result<Option<u64>> {
@@ -512,6 +514,9 @@ impl State {
                 next_page: &mut stage.next_page,
                 metrics: &mut self.metrics,
                 work: None,
+                pages: page_cache::Cache::default(),
+                read_pages: None,
+                temporal_scratch: scratch::Pool::default(),
             };
             let mut keys = None;
             let mut compact = CompactState::default();
@@ -674,6 +679,7 @@ impl State {
             verify_current_endpoint(&mut view, &stage.manifest, &mut state)?;
             advance(&mut view, &mut state, spec.target_cut, &[])?;
             close_legacy_save_scratch(view.db)?;
+            drop(view);
             stage.manifest.temporal = Some(state);
             stage.manifest.next_page = stage.next_page;
             stage.temporal_import = None;
@@ -780,8 +786,14 @@ fn selected_binding(
     if identity[..5] != owner[..] {
         return Err("temporal selected target owner differs".into());
     }
+    let binding = selected_occurrence(view, manifest, &identity, cut)?;
+    Ok((identity, binding))
+}
+pub(super) fn selected_occurrence(
+    view: &mut View<'_>, manifest: &Manifest, identity: &[Value], cut: u64,
+) -> Result<Binding> {
     let binding = view
-        .binding(manifest, &identity)?
+        .binding(manifest, identity)?
         .ok_or("historically selected native occurrence is absent")?;
     if !binding.retained && !binding.current {
         return Err("historically selected occurrence has no source custody".into());
@@ -793,17 +805,34 @@ fn selected_binding(
     {
         return Err("historical head precedes its source creation".into());
     }
-    Ok((identity, binding))
+    Ok(binding)
 }
 fn intersection<I: OwnerKeyIo + ?Sized>(
     reader: &mut temporal::ReadSession<'_, I>,
     terms: &[u64],
+    lower: Option<Vec<u8>>,
+    strict: bool,
+) -> Result<Option<Vec<u8>>> {
+    intersection_seek(terms, lower, strict, |term, lower, strict| {
+        reader.seek(term, lower, strict)
+    })
+}
+fn intersection_seek(
+    terms: &[u64],
     mut lower: Option<Vec<u8>>,
     mut strict: bool,
+    mut seek: impl FnMut(u64, Option<&[u8]>, bool) -> Result<Option<temporal::Row>>,
 ) -> Result<Option<Vec<u8>>> {
+    // The advancing seek has already authenticated this term's presence at the
+    // new lower owner in the same immutable ReadSession. Reuse only that one
+    // proof; another advance replaces it, and no proof crosses an invocation.
+    let mut confirmed_term = None;
     'advance: loop {
-        for id in terms {
-            let Some(row) = reader.seek(*id, lower.as_deref(), strict)? else {
+        for (position, id) in terms.iter().enumerate() {
+            if confirmed_term == Some(position) {
+                continue;
+            }
+            let Some(row) = seek(*id, lower.as_deref(), strict)? else {
                 return Ok(None);
             };
             if row.value != PRESENT {
@@ -815,6 +844,7 @@ fn intersection<I: OwnerKeyIo + ?Sized>(
                 }
                 lower = Some(row.owner);
                 strict = false;
+                confirmed_term = Some(position);
                 continue 'advance;
             }
             if strict {
@@ -824,15 +854,100 @@ fn intersection<I: OwnerKeyIo + ?Sized>(
         return Ok(lower);
     }
 }
-pub(super) fn read_at_cut(
-    view: &mut View<'_>,
-    manifest: &Manifest,
-    folder: &model::Folder,
-    request: &Value,
-) -> Result<Value> {
+#[cfg(test)]
+mod intersection_tests {
+    use super::*;
+
+    type Call = (u64, Option<Vec<u8>>, bool);
+    fn run(
+        terms: &[u64],
+        streams: &[(u64, &[u8])],
+        lower: Option<&[u8]>,
+        strict: bool,
+    ) -> (Option<Vec<u8>>, Vec<Call>) {
+        let mut calls = Vec::new();
+        let result = intersection_seek(terms, lower.map(<[u8]>::to_vec), strict,
+            |term, lower, strict| {
+                calls.push((term, lower.map(<[u8]>::to_vec), strict));
+                let owners = streams.iter().find(|(id, _)| *id == term).unwrap().1;
+                Ok(owners.iter().copied().find(|owner| {
+                    let key = [*owner];
+                    !lower.is_some_and(|bound| key.as_slice() < bound
+                        || (strict && key.as_slice() == bound))
+                }).map(|owner| temporal::Row { term, owner: vec![owner], value: PRESENT }))
+            }).unwrap();
+        (result, calls)
+    }
+
+    #[test]
+    fn temporal_intersection_single_term_does_not_repeat_its_advancing_seek() {
+        for (lower, strict, wanted) in [
+            (None, false, Some(b'a')),
+            (Some(b"a".as_slice()), false, Some(b'a')),
+            (Some(b"a".as_slice()), true, Some(b'b')),
+            (Some(b"c".as_slice()), true, None),
+        ] {
+            let (result, calls) = run(&[1], &[(1, b"abc")], lower, strict);
+            assert_eq!(result, wanted.map(|owner| vec![owner]));
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0], (1, lower.map(<[u8]>::to_vec), strict));
+        }
+    }
+
+    #[test]
+    fn temporal_intersection_replaces_proof_on_advance_and_checks_every_other_term() {
+        let (result, calls) = run(&[1, 2, 3], &[(1, b"ac"), (2, b"bc"), (3, b"c")], None, false);
+        assert_eq!(result, Some(b"c".to_vec()));
+        assert_eq!(calls, vec![
+            (1, None, false),
+            (2, Some(b"a".to_vec()), false),
+            (1, Some(b"b".to_vec()), false),
+            (2, Some(b"c".to_vec()), false),
+            (3, Some(b"c".to_vec()), false),
+        ]);
+        assert_eq!(run(&[1, 2], &[(1, b"ac"), (2, b"bd")], None, false).0, None);
+        assert_eq!(run(&[1, 2], &[(1, b"a"), (2, b"")], None, false).0, None);
+        assert_eq!(run(&[1, 2], &[(1, b"ac"), (2, b"bc")], Some(b"c"), true).0, None);
+    }
+
+    #[test]
+    fn temporal_intersection_preserves_presence_progress_and_seek_errors() {
+        let row = |owner, value| temporal::Row { term: 1, owner: vec![owner], value };
+        for lower in [None, Some(b"a".to_vec())] {
+            assert_eq!(intersection_seek(&[1], lower, false,
+                |_, _, _| Ok(Some(row(b'a', [0; 32])))).unwrap_err(),
+                "temporal lexical value is not presence");
+        }
+        assert_eq!(intersection_seek(&[1, 2], None, false,
+            |term, _, _| Ok(Some(temporal::Row {
+                term, owner: b"a".to_vec(), value: if term == 1 { PRESENT } else { [0; 32] },
+            }))).unwrap_err(), "temporal lexical value is not presence");
+        assert_eq!(intersection_seek(&[1], Some(b"b".to_vec()), true,
+            |_, _, _| Ok(Some(row(b'b', PRESENT)))).unwrap_err(),
+            "exclusive temporal seek did not advance");
+        assert_eq!(intersection_seek(&[1], Some(b"b".to_vec()), false,
+            |_, _, _| Ok(Some(row(b'a', PRESENT)))).unwrap_err(),
+            "temporal intersection failed to advance");
+        assert_eq!(intersection_seek(&[1], None, false,
+            |_, _, _| Err("fixture seek failure".into())).unwrap_err(),
+            "fixture seek failure");
+    }
+}
+struct ReadRequest {
+    lexical: bool,
+    directory: Vec<Value>,
+    cut: u64,
+    limit: usize,
+    after: Option<Vec<Value>>,
+}
+
+// Both latest-current and historical selection enter through these same
+// temporal admission guards. The ordinary current maps are an endpoint index,
+// not permission to serve an arbitrary older cut or another project.
+fn read_request(manifest: &Manifest, request: &Value) -> Result<ReadRequest> {
     let state = manifest
         .temporal
-        .clone()
+        .as_ref()
         .ok_or("native descriptor has no completed temporal source history")?;
     let lexical = request["op"] == "search_field_at_cut";
     let directory = array(
@@ -861,12 +976,31 @@ pub(super) fn read_at_cut(
     .filter(|cut| *cut <= state.tree.latest_cut)
     .ok_or("temporal query cut is outside its authenticated horizon")?;
     let limit = read_limit(request)?;
-    let kind = &directory[5];
-    let mut after = optional_array(request, "after")?;
+    let after = optional_array(request, "after")?;
     if let Some(key) = &after {
         if key.len() != 3 || !key[0].is_string() || !key[1].is_string() || !natural(&key[2]) {
             return Err("temporal continuation shape differs".into());
         }
+    }
+    Ok(ReadRequest { lexical, directory, cut, limit, after })
+}
+
+pub(super) fn latest_search_cut(manifest: &Manifest, request: &Value) -> Result<Option<u64>> {
+    let selected = read_request(manifest, request)?;
+    Ok((selected.lexical && selected.cut == manifest.temporal.as_ref().unwrap().tree.latest_cut)
+        .then_some(selected.cut))
+}
+
+pub(super) fn read_at_cut(
+    view: &mut View<'_>,
+    manifest: &Manifest,
+    folder: &model::Folder,
+    request: &Value,
+) -> Result<Value> {
+    let ReadRequest { lexical, directory, cut, limit, mut after } = read_request(manifest, request)?;
+    let state = manifest.temporal.as_ref().unwrap().clone();
+    let kind = &directory[5];
+    if let Some(key) = &after {
         if model::encode_key(&[key[0].clone()])? > model::encode_key(&[kind.clone()])? {
             return Ok(page_result(Vec::new(), limit));
         }

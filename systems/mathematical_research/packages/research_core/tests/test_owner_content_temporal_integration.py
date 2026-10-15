@@ -110,6 +110,35 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             "SELECT type,name,tbl_name,sql FROM sqlite_temp_master ORDER BY type,name"
         ).fetchall()
 
+    def _audit_without_save_scratch(self, index):
+        connection = index.connection
+
+        def saved_rows():
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='rhx_save_scratch'"
+            ).fetchone()
+            return None if exists is None else connection.execute(
+                "SELECT namespace,key,value FROM temp.rhx_save_scratch ORDER BY namespace,key"
+            ).fetchall()
+
+        before = saved_rows()
+        forbidden = []
+
+        def authorize(action, name, detail, database, trigger):
+            if name == "rhx_save_scratch" or (action == sqlite3.SQLITE_ALTER_TABLE
+                    and detail == "rhx_save_scratch"):
+                forbidden.append((action, name, detail, database, trigger))
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection.set_authorizer(authorize)
+        try:
+            return index.audit_structure()
+        finally:
+            connection.set_authorizer(None)
+            self.assertEqual(forbidden, [], "read audit must not access or create writer scratch")
+            self.assertEqual(saved_rows(), before, "read audit must preserve existing writer scratch")
+
     def test_loaded_temporal_audit_workspace_lifecycle(self):
         retained, current, events, _ = _fixture()
         with tempfile.TemporaryDirectory(prefix="rhx-temporal-audit-") as directory:
@@ -120,7 +149,7 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             snapshot = self._snapshot(connection)
             temporary = self._temporary_objects(connection)
 
-            report = index.audit_structure()
+            report = self._audit_without_save_scratch(index)
             self.assertTrue(report["complete_graph"])
             self.assertTrue(report["temporal"]["selected_source_relation_checked"])
             self.assertFalse(report["temporal"]["scientific_selection_timeline_checked"])
@@ -134,7 +163,7 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             connection.execute("INSERT INTO temp.rhx_audit_work VALUES('caller-owned')")
             collision = self._temporary_objects(connection)
             with self.assertRaises(sqlite3.DatabaseError):
-                index.audit_structure()
+                self._audit_without_save_scratch(index)
             self.assertEqual(self._temporary_objects(connection), collision)
             self.assertEqual(connection.execute(
                 "SELECT sentinel FROM temp.rhx_audit_work").fetchall(), [("caller-owned",)])
@@ -150,14 +179,14 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             connection.execute("BEGIN")
             connection.execute("UPDATE rhx_index_pages SET body=? WHERE id=?", (b"\x00", page_id))
             with self.assertRaises(sqlite3.DatabaseError):
-                index.audit_structure()
+                self._audit_without_save_scratch(index)
             self.assertTrue(connection.in_transaction)
             self.assertEqual(connection.execute(
                 "SELECT body FROM rhx_index_pages WHERE id=?", (page_id,)).fetchone(), (b"\x00",))
             self.assertEqual(self._temporary_objects(connection), temporary)
             connection.execute("ROLLBACK")
             self.assertEqual(self._snapshot(connection), snapshot)
-            self.assertTrue(index.audit_structure()["complete_graph"])
+            self.assertTrue(self._audit_without_save_scratch(index)["complete_graph"])
             self.assertEqual(self._temporary_objects(connection), temporary)
             connection.close()
 
@@ -170,7 +199,7 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             reader_bridge = RustIndexConnection(reader)
             before = self._temporary_objects(reader)
             reader.execute("BEGIN")
-            reopened = reader_bridge.index(descriptor).audit_structure()
+            reopened = self._audit_without_save_scratch(reader_bridge.index(descriptor))
             self.assertTrue(reopened["complete_graph"])
             for key in ("pages", "leaf_fragments", "root_intervals", "term_count", "target_count",
                     "latest_cut", "selected_source_relation_checked", "scientific_selection_timeline_checked"):
@@ -216,7 +245,7 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
         corrupted_descriptor = {**descriptor, "root_digest": hashlib.sha256(damaged).hexdigest()}
         connection.execute("BEGIN IMMEDIATE")
         connection.execute("UPDATE rhx_index_meta SET manifest=? WHERE singleton=1", (damaged,))
-        with self.assertRaisesRegex(sqlite3.DatabaseError, "temporal predecessor owner key is absent"):
+        with self.assertRaisesRegex(sqlite3.DatabaseError, "temporal predecessor identity absent"):
             bridge.index(corrupted_descriptor).apply_delta(delta, update_lifetime=False, store_cut=store_cut)
         connection.execute("ROLLBACK")
         bridge.abort()
@@ -274,6 +303,126 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
                     self.assertEqual([row.key for row in index.inventory_at_cut(_directory(variant=variant), cut)], old_keys)
             self.assertEqual(self._snapshot(connection), snapshot)
             self.assertEqual(connection.execute("SELECT cut FROM scientific_records").fetchall(), [(9,)])
+
+    def test_loaded_temporal_scratch_reused_statement_failure_rollback_and_retry(self):
+        # A real prepared INSERT succeeds for original-node/range (O/A) scratch
+        # records before a later E record fails at sqlite3_step, not prepare.
+        # Use the ordinary save producer and one tiny cut, not a mock SQL pool.
+        originals = [_source(f"scratch-{i:02}", 1, f"shared original {i:02}", origin=0)
+            for i in range(4)]
+        replacements = [_source(source.identity, 2, f"shared revised {i:02}", origin=10)
+            for i, source in enumerate(originals)]
+        events = [event for source in originals for event in _selection(0, source, 1)]
+        events.sort(key=lambda event: (event["cut"], tuple(event["owner"])))
+        delta = OwnerContentDelta(removed_current=tuple(originals),
+            added_current=tuple(replacements), added_retained=tuple(replacements))
+        store_cut = {"project_id": "project", "previous": 9, "target": 10}
+        old_keys = [("context", source.identity, 1) for source in originals]
+        new_keys = [("context", source.identity, 2) for source in originals]
+
+        with tempfile.TemporaryDirectory(prefix="rhx-temporal-scratch-step-") as directory:
+            path = Path(directory) / "scratch.sqlite3"
+            connection, bridge = self._connection(path)
+            connection.execute("CREATE TABLE scientific_records(cut INTEGER PRIMARY KEY)")
+            connection.execute("INSERT INTO scientific_records VALUES(9)")
+            descriptor = self._import(connection, bridge, originals, originals, events)
+            snapshot = self._snapshot(connection)
+            temporary = self._temporary_objects(connection)
+
+            # Save an actual successful-control result, then roll it back. The
+            # later retry must produce the same root and durable tables, not
+            # merely plausible query output after the failure.
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("INSERT INTO scientific_records VALUES(10)")
+            control = bridge.index(descriptor)
+            control.apply_delta(delta, update_lifetime=False, store_cut=store_cut)
+            control.retire_previous_root(descriptor)
+            wanted_descriptor = dict(control.descriptor)
+            wanted_snapshot = self._snapshot(connection)
+            connection.execute("ROLLBACK")
+            bridge.abort()
+            self.assertEqual(self._snapshot(connection), snapshot)
+            self._assert_temporal_scratch_cleared(bridge)
+
+            connection.execute(
+                "CREATE TEMP TRIGGER reject_temporal_entry "
+                "BEFORE INSERT ON temp.rhx_temporal_scratch "
+                "WHEN substr(NEW.key,1,1)=x'45' "
+                "AND EXISTS(SELECT 1 FROM rhx_temporal_scratch WHERE substr(key,1,1)=x'4f') "
+                "AND EXISTS(SELECT 1 FROM rhx_temporal_scratch WHERE substr(key,1,1)=x'41') "
+                "BEGIN SELECT RAISE(ABORT,'fixture reused scratch insert'); END"
+            )
+            before = bridge.stats()["counters"]
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("INSERT INTO scientific_records VALUES(10)")
+            rejected = bridge.index(descriptor)
+            put_query = hashlib.sha256(
+                b"INSERT OR REPLACE INTO temp.rhx_temporal_scratch VALUES(?,?)").hexdigest()
+            with self.assertRaisesRegex(sqlite3.DatabaseError,
+                    rf"native SQLite step: code={sqlite3.SQLITE_CONSTRAINT} "
+                    rf"extended={sqlite3.SQLITE_CONSTRAINT_TRIGGER} query={put_query}"):
+                rejected.apply_delta(delta, update_lifetime=False, store_cut=store_cut)
+            self.assertTrue(connection.in_transaction, "native failure must not own outer rollback")
+            self.assertEqual(connection.execute("SELECT cut FROM scientific_records ORDER BY cut").fetchall(),
+                [(9,), (10,)])
+            self.assertEqual(self._snapshot(connection), snapshot)
+            failed = bridge.stats()["counters"]
+            self.assertGreater(failed["temporal_scratch_statement_reuses"],
+                before.get("temporal_scratch_statement_reuses", 0))
+            self.assertGreaterEqual(failed["temporal_scratch_rows_written"]
+                - before.get("temporal_scratch_rows_written", 0), 2)
+
+            connection.execute("ROLLBACK")
+            bridge.abort()
+            self.assertFalse(bridge.stats()["staged"])
+            self._assert_temporal_scratch_cleared(bridge)
+            self.assertEqual(connection.execute("SELECT count(*) FROM temp.rhx_temporal_scratch").fetchone(), (0,))
+            self.assertEqual(self._snapshot(connection), snapshot)
+            self.assertEqual(connection.execute("SELECT cut FROM scientific_records").fetchall(), [(9,)])
+            connection.execute("DROP TRIGGER temp.reject_temporal_entry")
+            self.assertEqual(self._temporary_objects(connection), temporary)
+            # SQLite rejects DROP with a live cursor on this table. Successful
+            # release complements the empty-data checks; it is not a claim to
+            # enumerate every inactive statement in the SQLite connection.
+            connection.execute("DROP TABLE temp.rhx_temporal_scratch")
+            connection.close()
+
+            connection, bridge = self._connection(path)
+            index = bridge.index(descriptor)
+            self.assertEqual(index.temporal_info()["latest_cut"], 9)
+            self.assertEqual(self._snapshot(connection), snapshot)
+            for variant in ("root", "delegated"):
+                self.assertEqual([row.key for row in index.inventory_at_cut(_directory(variant=variant), 9)], old_keys)
+            with self.assertRaises(sqlite3.DatabaseError):
+                list(index.inventory_at_cut(_directory(), 10))
+
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("INSERT INTO scientific_records VALUES(10)")
+            retry = bridge.index(descriptor)
+            retry.apply_delta(delta, update_lifetime=False, store_cut=store_cut)
+            retry.retire_previous_root(descriptor)
+            self.assertEqual(retry.descriptor, wanted_descriptor)
+            self.assertEqual(self._snapshot(connection), wanted_snapshot)
+            self._assert_temporal_scratch_cleared(bridge)
+            self.assertGreater(bridge.stats()["counters"]["temporal_scratch_statement_reuses"], 0)
+            connection.execute("COMMIT")
+            connection.close()
+
+            connection, bridge = self._connection(path)
+            reopened = bridge.index(wanted_descriptor)
+            self.assertEqual(reopened.temporal_info()["latest_cut"], 10)
+            self.assertEqual(self._snapshot(connection), wanted_snapshot)
+            self.assertEqual(connection.execute("SELECT cut FROM scientific_records ORDER BY cut").fetchall(),
+                [(9,), (10,)])
+            for variant in ("root", "delegated"):
+                selected = _directory(variant=variant)
+                self.assertEqual([row.key for row in reopened.inventory_at_cut(selected, 9)], old_keys)
+                self.assertEqual([row.key for row in reopened.inventory_at_cut(selected, 10)], new_keys)
+                matches = reopened.search_field_at_cut(
+                    directory_prefix=("lexical", "project", "mission", "current_at_cut", variant, "context", "content"),
+                    query="revised", origin_commit_at_most=10)
+                self.assertEqual([row.key for row in matches], new_keys)
+            connection.close()
 
     def _assert_cut(self, index, cut, sources):
         for variant in ("root", "delegated"):
@@ -384,6 +533,39 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
         self._assert_missing_predecessor_owner_rejected()
         self._assert_complete_cut_rollback()
         retained, current, events, expected = _fixture()
+
+        def lexical_page(selected, cut, **changes):
+            request = {"op": "search_field_at_cut", "directory_prefix": ["lexical", "project",
+                "mission", "current_at_cut", "root", "context", "content"],
+                "query": "shared", "origin_commit_at_most": cut, "limit": 128, "after": None}
+            request.update(changes)
+            return bridge._call("rhx_read", selected.descriptor, request)
+
+        def assert_route(selected, cut, wanted, *, endpoint):
+            before = bridge.stats()["counters"]
+            page = lexical_page(selected, cut)
+            after = bridge.stats()["counters"]
+            self.assertEqual([tuple(row["key"]) for row in page["items"]], wanted)
+            self.assertGreater(after.get("ordinary_read_page_cache_misses", 0)
+                - before.get("ordinary_read_page_cache_misses", 0), 0,
+                "each held read must authenticate its own first-touch pages")
+            self.assertGreater(after.get("ordinary_read_page_cache_hits", 0)
+                - before.get("ordinary_read_page_cache_hits", 0), 0,
+                "repeated ordinary pages must reuse this read's authenticated decode")
+            current_seeks = after.get("current_gram_membership_seeks", 0) - before.get("current_gram_membership_seeks", 0)
+            temporal_loads = after.get("temporal_body_loads", 0) - before.get("temporal_body_loads", 0)
+            if endpoint:
+                self.assertGreater(current_seeks, 0, "latest cut must use the authenticated endpoint map")
+                self.assertEqual(temporal_loads, 0)
+            else:
+                self.assertEqual(current_seeks, 0, "older logical cuts must not use latest heads")
+                self.assertGreater(temporal_loads, 0)
+
+        def decoded_cache_counts():
+            counters = bridge.stats()["counters"]
+            return tuple(counters.get("ordinary_read_page_cache_" + suffix, 0)
+                for suffix in ("hits", "misses", "evictions"))
+
         with tempfile.TemporaryDirectory(prefix="rhx-temporal-integration-") as directory:
             path = Path(directory) / "fixture.sqlite3"
             connection, bridge = self._connection(path)
@@ -394,8 +576,31 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             self.assertTrue(index.supports_historical_current)
             self.assertEqual(index.temporal_info(), {"enabled": True, "project_id": "project", "latest_cut": 9})
             snapshot = self._snapshot(connection)
+            assert_route(index, 9, [("context", "c-persistent", 1)], endpoint=True)
+            # The format-introduction commit is eventless: equal populations do
+            # not make its predecessor the latest cut of this held manifest.
+            assert_route(index, 8, [("context", "c-persistent", 1)], endpoint=False)
+            assert_route(index, 3, [("context", "a-revised", 2),
+                ("context", "b-withdrawn", 1), ("context", "c-persistent", 1)], endpoint=False)
+            self.assertEqual([row["key"] for row in lexical_page(index, 9,
+                after=["context", "c-persistent", 0])["items"]], [["context", "c-persistent", 1]])
+            self.assertEqual(lexical_page(index, 9, after=["context", "c-persistent", 1])["items"], [])
+            self.assertEqual(lexical_page(index, 9, after=["evidence", "", 0])["items"], [])
+            for invalid in (
+                    {"directory_prefix": ["lexical", "other-project", "mission", "current_at_cut", "root", "context", "content"]},
+                    {"directory_prefix": ["lexical", "project", "mission", "retained_history", "root", "context", "content"]},
+                    {"after": ["context", "c-persistent", "1"]},
+                    {"after": ["context", "c-persistent", True]},
+                    {"origin_commit_at_most": True},
+                    {"origin_commit_at_most": 10},
+                    {"limit": 0}):
+                with self.subTest(latest_cut_invalid=invalid), self.assertRaises(sqlite3.DatabaseError):
+                    lexical_page(index, 9, **invalid)
             self._assert_all_cuts(index, expected)
+            audit_cache_before = decoded_cache_counts()
             self._assert_temporal_audit(index, expected)
+            self.assertEqual(decoded_cache_counts(), audit_cache_before,
+                "audit proof must not use ordinary read decoded residency")
             self.assertEqual(snapshot, self._snapshot(connection), "historical reads must not write or rebuild")
             # Retained discovery sees the created Evidence at 1; historical
             # current sees it only at its explicit first selection at 3.
@@ -419,13 +624,21 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("INSERT INTO scientific_records VALUES(10)")
             successor = bridge.index(descriptor)
+            writer_cache_before = decoded_cache_counts()
             successor.apply_delta(delta, update_lifetime=False,
                 store_cut={"project_id": "project", "previous": 9, "target": 10})
+            self.assertEqual(decoded_cache_counts(), writer_cache_before,
+                "mutable apply must not use ordinary read decoded residency")
             self.assertEqual(snapshot, self._snapshot(connection))
             self._assert_all_cuts(index, expected)
             newest = [replacement if source is persistent else source for source in current]
             self._assert_cut(successor, 10, newest)
             self._assert_cut(successor, 3, expected[3])
+            # A staged successor must not redirect an old descriptor's endpoint,
+            # and an older logical cut of the successor still selects history.
+            assert_route(index, 9, [("context", "c-persistent", 1)], endpoint=True)
+            assert_route(successor, 10, [("context", "c-persistent", 2)], endpoint=True)
+            assert_route(successor, 9, [("context", "c-persistent", 1)], endpoint=False)
             # The continuation is an exact key from a held logical cut. Later
             # selection/withdrawal and transport page size do not change it.
             for op in ("inventory_at_cut", "search_field_at_cut"):
@@ -446,6 +659,7 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             self.assertEqual(bridge.index(descriptor).temporal_info()["latest_cut"], 10)
             self.assertEqual(successor.temporal_info()["latest_cut"], 11)
             self._assert_cut(successor, 11, newest)
+            assert_route(successor, 11, [("context", "c-persistent", 2)], endpoint=True)
             successor.retire_previous_root(descriptor)
             connection.execute("COMMIT")
             descriptor = successor.descriptor
@@ -479,6 +693,8 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             self._assert_all_cuts(index, expected)
             self._assert_cut(index, 10, newest)
             self._assert_cut(index, 11, newest)
+            assert_route(index, 11, [("context", "c-persistent", 2)], endpoint=True)
+            assert_route(index, 9, [("context", "c-persistent", 1)], endpoint=False)
             self._assert_temporal_audit(index, {**expected, 10: newest, 11: newest})
             self.assertEqual(snapshot, self._snapshot(connection))
             # Retained source identity cannot be rewritten through remove+add.
@@ -530,6 +746,8 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             with self.assertRaises(sqlite3.DatabaseError):
                 list(index.search_field_at_cut(directory_prefix=("lexical", "project", "mission", "current_at_cut", "root", "context", "content"),
                     query="absent-query", origin_commit_at_most=0))
+            with self.assertRaises(sqlite3.DatabaseError):
+                lexical_page(index, 11)
             connection.execute("ROLLBACK")
             self.assertEqual(snapshot, self._snapshot(connection))
 

@@ -465,9 +465,10 @@ fn relations(
     if db.count("SELECT count(*) FROM temp.rhx_audit_targets WHERE used=0")? != 0 {
         return Err("temporal target catalogue contains an unreferenced occurrence".into());
     }
-    // One immutable source is selected at a time; its SQL-backed facts stream
-    // through a cursor. Head fragments and expanded expectations remain indexed
-    // TEMP rows, never a global cache.
+    // Stream authenticated field grams directly from one immutable source. The
+    // audit owns only its separate TEMP workspace, not the ordinary writer's
+    // save-fact namespaces or transaction. Head fragments and expanded
+    // expectations remain indexed TEMP rows, never a global cache.
     let mut targets = db.prepare(
         "SELECT digest,identity FROM temp.rhx_audit_targets ORDER BY digest",
         &[],
@@ -490,23 +491,41 @@ fn relations(
         if origin > first_born {
             return Err("temporal head begins before source creation".into());
         }
-        let facts = view.facts(Some(&binding))?;
-        for pair in facts.cursor()? {
-            let (field, gram) = pair?;
-            let key = model::encode_key(&lexical_term(&identity[..5], &field, &gram))?;
-            let mut q = db.prepare(
-                "SELECT id FROM temp.rhx_audit_terms WHERE key=?",
-                &[Bind::Blob(&key)],
-            )?;
-            if !q.step()? {
-                return Err("head source fact has no temporal term".into());
+        for name in source.fields.keys() {
+            let field = view.field(&source, name)?;
+            let mut after = None;
+            let mut previous_gram = None;
+            loop {
+                let rows = crate::native_blocks::range(
+                    view, field.grams.as_ref(), after.as_deref(), after.is_some(),
+                    4096, crate::native_blocks::BLOCK_BYTES,
+                )?;
+                if rows.is_empty() { break; }
+                for row in rows {
+                    let (gram, _) = crate::native_blocks::decode_gram(&row.key)?;
+                    if previous_gram.as_ref() != Some(&gram) {
+                        let key = model::encode_key(&lexical_term(&identity[..5], name, &gram))?;
+                        let mut q = db.prepare(
+                            "SELECT id FROM temp.rhx_audit_terms WHERE key=?",
+                            &[Bind::Blob(&key)],
+                        )?;
+                        if !q.step()? {
+                            return Err("head source fact has no temporal term".into());
+                        }
+                        let id = q.integer(0)?;
+                        if q.step()? {
+                            return Err("temporal audit term lookup is not unique".into());
+                        }
+                        db.execute("INSERT INTO temp.rhx_audit_intervals SELECT 1,?,owner,born,end,? FROM temp.rhx_audit_heads WHERE target=?",
+                            &[Bind::Int(id), Bind::Blob(&PRESENT), Bind::Blob(&digest)])?;
+                    }
+                    // Emit each (field,gram) once, even when its positions span
+                    // a bounded range page. This is the same membership
+                    // projection used by the writer, without writer scratch.
+                    after = Some(crate::native_blocks::gram_key(&gram, u64::MAX)?);
+                    previous_gram = Some(gram);
+                }
             }
-            let id = q.integer(0)?;
-            if q.step()? {
-                return Err("temporal audit term lookup is not unique".into());
-            }
-            db.execute("INSERT INTO temp.rhx_audit_intervals SELECT 1,?,owner,born,end,? FROM temp.rhx_audit_heads WHERE target=?",
-                &[Bind::Int(id), Bind::Blob(&PRESENT), Bind::Blob(&digest)])?;
         }
     }
     let mut actual = Normalized::new(db, 0)?;

@@ -262,7 +262,29 @@ continues to work without a compatibility record; unknown or mismatched replacem
 fail closed. This is an execution compatibility decision, not a database rewrite,
 new build claim, production selection or write authorization.
 
+The initial replacement route is limited to genuine Store read-only snapshots,
+including the existing immutable sealed opener. It enforces query-only operation
+and rejects native mutations. It does not reinterpret a nonempty WAL as an
+immutable main file. Writer admission and any on-disk format/projection change
+remain distinct decisions. A separately qualified compatible writer requires its
+own sealed, root-issued admission: exact original producer and replacement hashes,
+format and both projection profiles, qualification digest, project, and canonical
+workspace/database paths and incarnations. Reader and writer admissions cannot be
+configured together. The existing writer lease, transaction, predecessor checks,
+publication and rollback remain authoritative; admission does not authorize a
+write by itself. The original construction witness and journal are not rewritten.
+An admission for an experimental derivative does not admit the sealed base or any
+other database, nor select production software.
+
 [Private operational or separate-project material omitted.]
+
+Temporal mutation scratch reuses seven closed SQL templates only within one
+callback's connection-bound View. Each operation resets the cursor and clears
+bindings before returning, including exhausted-prefix lookahead; any SQL,
+guard or accounting error discards every template. No cursor or prepared
+statement survives into another callback, connection or rollback/reopen.
+This changes statement preparation cost, not scratch content, preimage checks,
+transaction ownership or whole-cut atomicity.
 
 `evaluation-qualify` reuses the independent qualifier with a separately bound
 resumable verification database. `evaluation-inspect` invokes the public sealed

@@ -24,6 +24,11 @@ type Hash = [u8; 32];
 const INF: u64 = OPEN_END;
 const MAX_OWNER_BYTES: usize = 64 * 1024;
 const KEY_CACHE_BYTES: usize = 2 * 1024 * 1024;
+// Charge bookkeeping as well as canonical bytes; the item ceiling follows the
+// existing byte allowance instead of evicting small working sets at 1,024 keys.
+// This is a residency accounting bound, not an allocator/process RSS promise.
+const KEY_CACHE_ENTRY_BYTES: usize = 128;
+const KEY_CACHE_ITEMS: usize = KEY_CACHE_BYTES / KEY_CACHE_ENTRY_BYTES;
 const READ_NODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const READ_NODE_CACHE_ENTRIES: usize = 1024;
 const MAX_RESULT_ROWS: usize = 65_536;
@@ -137,16 +142,17 @@ impl Keys {
         if raw.len() > MAX_OWNER_BYTES || id.0 == 0 {
             return Err(fail("owner-key custody mismatch"));
         }
-        while self.bytes + raw.len() > KEY_CACHE_BYTES || self.values.len() >= 1024 {
+        let charge = raw.len() + KEY_CACHE_ENTRY_BYTES;
+        while self.bytes + charge > KEY_CACHE_BYTES || self.values.len() >= KEY_CACHE_ITEMS {
             let old = self
                 .order
                 .pop_front()
                 .ok_or_else(|| fail("key cache accounting"))?;
             if let Some(v) = self.values.remove(&old) {
-                self.bytes -= v.len();
+                self.bytes -= v.len() + KEY_CACHE_ENTRY_BYTES;
             }
         }
-        self.bytes += raw.len();
+        self.bytes += charge;
         self.order.push_back(id);
         self.values.insert(id, raw.clone());
         Ok(raw)
@@ -188,6 +194,9 @@ struct ReadNodes {
     bytes: usize,
 }
 impl ReadNodes {
+    fn get_node(&self, id: u64) -> Option<Node> {
+        self.values.get(&id).map(|(node, _, _)| node.clone())
+    }
     fn get(&self, id: u64) -> Option<(Node, Vec<u8>)> {
         self.values.get(&id).map(|(node, raw, _)| (node.clone(), raw.clone()))
     }
@@ -233,6 +242,10 @@ impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
         self.keys.bound(self.dir.raw_io()?, a, b)
     }
     fn load(&mut self, id: u64) -> Result<Node> {
+        if let Some(node) = self.read_nodes.as_ref().and_then(|cache| cache.get_node(id)) {
+            self.dir.raw_io()?.count("temporal_read_node_cache_hits", 1);
+            return Ok(node);
+        }
         Ok(self.load_with_bytes(id)?.0)
     }
     fn load_with_bytes(&mut self, id: u64) -> Result<(Node, Vec<u8>)> {
@@ -934,6 +947,53 @@ pub fn get_at<I: OwnerKeyIo + ?Sized>(
 mod read_session_tests {
     use super::*;
 
+    #[test]
+    fn temporal_key_cache_retains_small_cyclic_working_set_above_1024() {
+        let mut io = Memory::default();
+        let mut cache = Keys::default();
+        for i in 0..2048 {
+            let raw = format!("owner-{i:05}").into_bytes();
+            io.retain_owner_key(key_hash(&raw), &raw).unwrap();
+        }
+        for id in 1..=2048 {
+            cache.get(&mut io, OwnerId(id)).unwrap();
+        }
+        let reads = io.owner_key_loads;
+        for _ in 0..2 {
+            for id in 1..=2048 {
+                assert_eq!(cache.get(&mut io, OwnerId(id)).unwrap(), format!("owner-{:05}", id - 1).as_bytes());
+            }
+        }
+        assert_eq!(io.owner_key_loads, reads);
+        assert_eq!(cache.values.len(), 2048);
+        assert_eq!(cache.bytes, cache.values.values().map(|raw| raw.len() + KEY_CACHE_ENTRY_BYTES).sum::<usize>());
+        assert!(cache.bytes <= KEY_CACHE_BYTES);
+        let mut fresh = Keys::default();
+        fresh.get(&mut io, OwnerId(1)).unwrap();
+        assert_eq!(io.owner_key_loads, reads + 1);
+    }
+
+    #[test]
+    fn temporal_key_cache_charges_metadata_and_reloads_byte_evictions() {
+        let mut io = Memory::default();
+        let mut cache = Keys::default();
+        for i in 0..40 {
+            let mut raw = format!("owner-{i:05}").into_bytes();
+            raw.resize(MAX_OWNER_BYTES, b'x');
+            io.retain_owner_key(key_hash(&raw), &raw).unwrap();
+            cache.get(&mut io, OwnerId(i + 1)).unwrap();
+            assert!(cache.bytes <= KEY_CACHE_BYTES);
+            assert!(cache.values.len() <= KEY_CACHE_ITEMS);
+            assert_eq!(cache.values.len(), cache.order.len());
+            assert_eq!(cache.bytes, cache.values.values().map(|raw| raw.len() + KEY_CACHE_ENTRY_BYTES).sum::<usize>());
+        }
+        assert!(!cache.values.contains_key(&OwnerId(1)));
+        let reads = io.owner_key_loads;
+        cache.get(&mut io, OwnerId(1)).unwrap();
+        assert_eq!(io.owner_key_loads, reads + 1);
+        assert!(cache.bytes <= KEY_CACHE_BYTES);
+    }
+
     fn fixture() -> (Memory, Tree) {
         let mut io = Memory::default();
         let rows = (1..=4).flat_map(|term| (0..12).map(move |owner| Row {
@@ -1631,6 +1691,7 @@ struct Memory {
     keys: BTreeMap<Hash, Vec<u8>>,
     writes: u64,
     loads: u64,
+    owner_key_loads: u64,
     temporal_reads: BTreeMap<u64, u64>,
     temporal_writes: BTreeMap<u64, u64>,
     metrics: BTreeMap<String, u64>,
@@ -1679,6 +1740,7 @@ impl OwnerKeyIo for Memory {
         *self.metrics.entry(key.into()).or_default() += n;
     }
     fn owner_key(&mut self, id: OwnerId) -> Result<Vec<u8>> {
+        self.owner_key_loads += 1;
         let digest = self
             .owner_ids
             .iter()
