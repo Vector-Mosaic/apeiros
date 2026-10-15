@@ -161,12 +161,111 @@ class VerifierTests(unittest.TestCase):
             self.verifier.add_selection("evidence", "E", "", cut, revision)
         derive(self.verifier)
 
+    def test_semantic_work_counters_commit_rollback_reopen_and_close_exact_totals(self):
+        add_source(self.verifier, 1, 1, "aba")
+        add_source(self.verifier, 2, 3, "aca")
+        add_source(self.verifier, 3, 5, "aba", current=True)
+        for cut, revision in ((2, 1), (4, 2), (5, 3)):
+            self.verifier.add_selection("evidence", "E", "", cut, revision)
+        self.verifier.finish_sources()
+
+        def checkpoint():
+            self.db.execute("COMMIT")
+            self.db.close()
+            self.db = sqlite3.connect(self.path, isolation_level=None)
+            self.db.execute("BEGIN")
+            self.verifier = RetainedVerifier(self.db, binding())
+
+        def rollback_replay(step):
+            before = self.verifier.progress()
+            step()
+            expected = self.verifier.progress()
+            self.db.execute("ROLLBACK")
+            self.db.execute("BEGIN")
+            self.assertEqual(self.verifier.progress(), before)
+            step()
+            self.assertEqual(self.verifier.progress(), expected)
+            checkpoint()
+            self.assertEqual(self.verifier.progress(), expected)
+
+        checkpoint()
+        phases = set()
+        for _ in range(1000):
+            status = self.verifier.progress()
+            if status["phase"] == "observe":
+                break
+            phases.add(status["phase"])
+            self.verifier.derive_step(max_units=1, stop_requested=lambda: True)
+            self.assertEqual(self.verifier.progress(), status)
+            rollback_replay(lambda: self.verifier.derive_step(max_units=1))
+        else:
+            self.fail("literal derivation did not terminate")
+        self.assertEqual(phases, {"derive_relation", "derive_selections", "derive_spans", "normalize_expected"})
+        status = self.verifier.progress()
+        self.assertEqual(status["relation_sources_complete"], status["sources"])
+        self.assertEqual(status["relation_fact_visits_upper_bound"], 2 * status["facts"])
+        self.assertGreater(status["relation_fact_visits"], 0)
+        self.assertLessEqual(status["relation_fact_visits"], status["relation_fact_visits_upper_bound"])
+        self.assertEqual(status["selections_complete"], status["selections"])
+        self.assertEqual(status["spans_complete"], status["spans"])
+        self.assertEqual(status["span_rows_upper_bound"], 30)
+        self.assertEqual(status["span_rows"], status["span_rows_total"])
+        self.assertEqual(status["span_rows_total"], 18)
+        self.assertEqual(status["expected_normalized_rows"], status["span_rows"])
+        self.assertEqual(status["expected_normalized_intervals"], len(literal_intervals()))
+        index = LiteralTemporalIndex(literal_intervals())
+        timeline_phases = set()
+        for _ in range(1000):
+            status = self.verifier.progress()
+            if status["timeline_done"]:
+                break
+            timeline_phases.add(status["timeline_phase"])
+            self.verifier.observe_timeline_step(index, limit=1, max_units=1, stop_requested=lambda: True)
+            self.assertEqual(self.verifier.progress(), status)
+            rollback_replay(lambda: self.verifier.observe_timeline_step(index, limit=1, max_units=1))
+        else:
+            self.fail("literal timeline did not terminate")
+        self.assertEqual(timeline_phases, {"terms", "targets", "fragments", "normalize", "compare", "endpoint"})
+        status = self.verifier.progress()
+        self.assertEqual(status["timeline_terms"], len(index.pages["terms"]))
+        self.assertEqual(status["timeline_targets"], len(index.pages["targets"]))
+        self.assertEqual(status["actual_raw_intervals"], len(index.pages["fragments"]))
+        self.assertEqual(status["actual_normalized_rows"], status["actual_raw_intervals"])
+        self.assertEqual(status["actual_normalized_intervals"], status["expected_normalized_intervals"])
+        self.assertEqual(status["compared_intervals"], status["expected_normalized_intervals"])
+        self.assertEqual(status["endpoint_sources_complete"], status["sources"])
+
+    def test_legacy_semantic_counters_stay_unknown_without_backfill_scan(self):
+        add_source(self.verifier, 1, 0, "aba", current=True, kind="context")
+        self.db.execute("DELETE FROM rv_cursor WHERE name='semantic_work'")
+        self.verifier.finish_sources()
+        while self.verifier.progress()["phase"] != "observe":
+            self.verifier.derive_step(max_units=1)
+        self.assertNotIn("relation_fact_visits", self.verifier.progress())
+        self.assertNotIn("expected_normalized_rows", self.verifier.progress())
+        self.assertIsNone(self.verifier._cursor("semantic_work"))
+        self.assertEqual(self.verifier.progress()["spans"], 1)
+
+    def test_relation_bound_tracks_current_only_header_union_without_double_count(self):
+        value = metadata(1, 0)
+        key = self.verifier.add_source(value, current=True, retained=False)
+        self.verifier.add_source(value, current=True, retained=False)
+        self.assertEqual(self.verifier.progress()["current_only_sources"], 1)
+        self.verifier.add_source(value, retained=True)
+        self.verifier.add_source(value, retained=True)
+        self.assertEqual(self.verifier.progress()["current_only_sources"], 0)
+        self.verifier.add_field_chunk(key, "body", offset=0, body=b"aba", final=True)
+        self.verifier.finish_sources()
+        self.assertEqual(self.verifier.progress()["relation_fact_visits_upper_bound"], 10)
+
     def test_literal_selection_and_lexical_gaps(self):
         self.timeline()
         actual = {(tuple(json.loads(term)), owner,
                    tuple(json.loads(value)) if json.loads(term)[0] == "head" else json.loads(value), born, end)
                   for term, owner, value, born, end in self.db.execute(
-                      "SELECT term,owner,value,born,end FROM rv_interval WHERE side='expected'")}
+                      "SELECT t.key,o.value,v.value,i.born,i.end FROM rv_interval i "
+                      "JOIN rv_term t ON t.id=i.term JOIN rv_owner o ON o.id=i.owner "
+                      "JOIN rv_value v ON v.id=i.value WHERE i.side='expected'")}
         expected = {(tuple(term), owner, tuple(value) if term[0] == "head" else value, born, end)
                     for term, owner, value, born, end in literal_intervals()}
         self.assertEqual(actual, expected)
@@ -256,7 +355,7 @@ class VerifierTests(unittest.TestCase):
         add_source(self.verifier, 2, 3, "a", kind="context", mission="two", current=True)
         derive(self.verifier)
         rows = [(json.loads(term)[2], born, end) for term, born, end in self.db.execute(
-            "SELECT term,born,end FROM rv_interval WHERE side='expected'")]
+            "SELECT t.key,i.born,i.end FROM rv_interval i JOIN rv_term t ON t.id=i.term WHERE i.side='expected'")]
         self.assertEqual(set(rows), {("one", 0, 3), ("two", 3, None)})
 
     def test_retirement_names_previously_selected_revision(self):
@@ -345,7 +444,7 @@ class VerifierTests(unittest.TestCase):
             self.verifier.derive_step(max_units=1)
         # This fixture isolates content export; relation comparison has its
         # own fixture below. It does not claim complete target qualification.
-        self.db.execute("INSERT INTO rv_content(source,digest) VALUES(?,?)", (_key(key), "c" * 64))
+        self.db.execute("INSERT INTO rv_content(source,digest) VALUES(?,?)", (self.verifier._source_id(key), "c" * 64))
         state = self.verifier._state()
         state["relation_done"] = True
         self.verifier._save(state)
@@ -361,6 +460,90 @@ class VerifierTests(unittest.TestCase):
             self.db.execute("BEGIN")
             self.verifier = RetainedVerifier(self.db, binding())
         self.assertFalse(self.verifier.progress()["complete_graph"])
+
+    def test_content_dense_id_order_reopens_across_reverse_scientific_source_transition(self):
+        literal_sources = {}
+        source_keys = []
+        for identity, digest, fields in (
+                ("Z", "e" * 64, {"body": "Z\u00df\0body", "title": "Z title"}),
+                ("A", "f" * 64, {"abstract": "A\U00010000 abstract", "notes": "A notes\0"})):
+            value = metadata(1, 0, kind="context", identity=identity)
+            value["inventory_metadata"] = {"fixture_owner": identity}
+            key = self.verifier.add_source(value, current=True)
+            for name, text in fields.items():
+                self.verifier.add_field_chunk(key, name, offset=0, body=text.encode(), final=True)
+            ordinary = [(["directory", "project"], [identity, 1], {"owner": identity, "field_names": sorted(fields)})]
+            for scope in ("current", "retained"):
+                for directory, posting, posting_value in ordinary:
+                    self.verifier.add_ordinary(directory, posting, posting_value, source_key=key, scope=scope)
+            literal_sources[digest] = value, fields, ordinary
+            source_keys.append((key, digest))
+        self.verifier.finish_sources(include_timeline=False)
+        while self.verifier.progress()["phase"] != "observe":
+            self.verifier.derive_step(max_units=7)
+        # Isolate content as in content(): admit occurrences in scientific
+        # key order A,Z, opposite their dense-ID allocation/traversal Z,A.
+        for key, digest in sorted(source_keys, key=lambda item: _key(item[0])):
+            self.db.execute("INSERT INTO rv_content(source,digest) VALUES(?,?)",
+                            (self.verifier._source_id(key), digest))
+        self.assertEqual([json.loads(row[0])[4] for row in self.db.execute(
+            "SELECT key_json FROM rv_source ORDER BY key")], ["A", "Z"])
+        self.assertEqual([row[0] for row in self.db.execute(
+            "SELECT digest FROM rv_content ORDER BY source")], ["e" * 64, "f" * 64])
+        state = self.verifier._state()
+        state["relation_done"] = True
+        self.verifier._save(state)
+
+        class TwoSourceIndex:
+            descriptor = DESCRIPTOR
+
+            def __init__(self):
+                self.metadata_starts = []
+
+            def audit_content(self, *, source, kind, field, after, limit_bytes):
+                value, fields, ordinary = literal_sources[source]
+                if kind == "metadata" and after is None:
+                    self.metadata_starts.append(source)
+                if kind == "fields":
+                    names = sorted(fields)
+                    offset = 0 if after is None else after
+                    items = [{"name": name, "digest": hashlib.sha256(name.encode()).hexdigest()}
+                             for name in names[offset:offset + 1]]
+                    end = offset + len(items)
+                    more = end < len(names)
+                    return {"items": items, "has_more": more, "next_after": end if more else None}
+                text = fields[field] if kind in {"text", "short_grams", "positions"} else ""
+                return ContentIndex(value, text, ordinary).audit_content(
+                    source=source, kind=kind, field=field, after=after, limit_bytes=limit_bytes)
+
+        index = TwoSourceIndex()
+        transitions = []
+        for _ in range(4096):
+            if self.verifier.progress()["content_done"]:
+                break
+            previous = self.verifier._cursor("content")
+            self.verifier.observe_content_step(index, limit_bytes=13)
+            current = self.verifier._cursor("content")
+            if previous is not None and current["source"] != previous["source"]:
+                transitions.append((previous["source"], current["source"]))
+            committed = self.verifier.progress()
+            self.db.execute("COMMIT")
+            self.db.close()
+            self.db = sqlite3.connect(self.path, isolation_level=None)
+            self.db.execute("BEGIN")
+            self.verifier = RetainedVerifier(self.db, binding())
+            self.assertEqual(self.verifier.progress(), committed)
+            self.assertEqual(self.verifier._cursor("content"), current)
+        else:
+            self.fail("bounded two-source content traversal did not terminate")
+        self.assertEqual(index.metadata_starts, ["e" * 64, "f" * 64])
+        self.assertEqual(transitions, [(1, 2), (2, None)])
+        self.assertEqual(self.db.execute("SELECT source,checked FROM rv_content ORDER BY source").fetchall(),
+                         [(1, 1), (2, 1)])
+        self.assertEqual(self.db.execute("SELECT source,name FROM rv_native_field ORDER BY source,name").fetchall(),
+                         [(1, "body"), (1, "title"), (2, "abstract"), (2, "notes")])
+        self.assertTrue(self.verifier.progress()["content_done"])
+        self.assertFalse(self.verifier.progress()["qualification_complete"])
 
     def test_content_export_cannot_omit_last_position(self):
         index = self.content()

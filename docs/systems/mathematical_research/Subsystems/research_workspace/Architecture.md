@@ -201,6 +201,27 @@ recovery coverage of the new build. No automatic next operation or deletion foll
 success, failure or interruption; accepted backup rotation remains distinct from
 discarding expensive computed output.
 
+`workspace_recovery.prepare_retained_staging_derivative` owns writable comparison
+preparation from the actual retained artifact. Its subordinate
+`workspace_retained_derivative` copies independent plain files with a durable
+byte/hash cursor and per-file readback; neither a native BackupSet impersonation
+nor a filesystem namespace alias substitutes for that admission. The serial arm
+copies the original frozen BackupSet at B; the native arm copies the sealed
+construction at B+1. Both bind the same original request and completion. Each
+receives only a new physical root identity and one closed quiesced staging writer
+record. Scientific rows, commits, journals, original native introduction and
+construction/execution provenance remain unchanged. No Epoch is launched. A
+subsequent comparison owner separately establishes its ordinary control/Seed
+state, and must not confuse these different starting cuts with lost history.
+
+The copy cursor lives outside either Store and records exact source/destination
+incarnations. Fsynced independent payload bytes precede cursor acknowledgment;
+an interrupted copy repeats at most its admitted byte unit. COMMIT-before-ack at
+the custody rebind is recognized by the exact already-closed writer record.
+Partial and completed derivatives are retained on failure, never automatically
+deleted. Copy completion/public cold opening is not independent scientific
+qualification, benchmark success or production migration readiness.
+
 A later compatible Python evaluator can examine the same sealed result through
 `retained_rebuild_evaluation`, without replacing the builder's request, completion,
 native library or previous readbacks. The root custodian binds one evaluation ID
@@ -209,6 +230,39 @@ native-library SHA, plus the evaluator's prepared release, contract and its own
 filesystem capability proof. The actual native bridge still validates the
 original physical profile. A new verifier proof does not rewrite the original
 build's proof or claim that a different native library is compatible.
+
+Evaluation binding v2 may additionally admit a **graph-only** native reader.
+The original native hash retains its construction meaning: the original bridge
+still authenticates the Store witness and performs source, relation, content,
+timeline and public-reader work. A second connection opens that identical sealed
+file with `mode=ro&immutable=1`, `query_only`, and a held read transaction. Only
+the closed graph-probe interface uses its separately prepared native library;
+no environment swap, bridge-hash impersonation or public Store compatibility
+exception is involved. Its exact release, library hash, software receipt and
+passing graph-reader qualification are part of the fresh evaluation binding,
+durable verifier identity and resulting qualification digest. Original v1
+evaluations remain original-native-only and retain their identity.
+
+This reader's cache is an authenticated bounded execution optimization, not a
+new database format, scientific projection, construction algorithm or durable
+cursor. Equivalence, immutability, eviction, error invalidation, cold reopen and
+two-library isolation require actual staging evidence. Admission of an audit
+reader does not promote that library to production or make it the product under
+performance comparison. Inspection and comparison continue to use the original
+native artifact unless separately changed under their own authority.
+
+Ordinary public searches can separately admit a qualified, format-compatible
+replacement native **reader**. Construction provenance and reader identity are
+different: the persisted witness, original request and introduction journal keep
+their original producer hash. An explicit sealed, root-owned, hash-bound reader
+admission identifies that producer, the actual replacement library, the unchanged
+format, semantic and physical projection profiles, and its qualification evidence.
+Matching a format string alone does not admit a library. The original library
+continues to work without a compatibility record; unknown or mismatched replacements
+fail closed. This is an execution compatibility decision, not a database rewrite,
+new build claim, production selection or write authorization.
+
+[Private operational or separate-project material omitted.]
 
 `evaluation-qualify` reuses the independent qualifier with a separately bound
 resumable verification database. `evaluation-inspect` invokes the public sealed
@@ -219,6 +273,31 @@ worker-writable `state/` child containing work and retained attempt readbacks.
 Original build state and target stay read-only. The custodian serializes all
 actions on a job; an evaluation-local lease additionally excludes duplicate
 processes. Neither action builds, seals, activates, compares or deletes anything.
+
+The private semantic verifier's v2 workspace uses dense source IDs and exact
+canonical dictionaries for temporal terms, owners and values. These IDs are
+local storage references, never scientific identities or the native index's
+dictionary IDs. Expected ordinary rows retain one canonical key, without a
+second serialized-key copy. Each admitted temporal fragment is checked for
+duplicates/overlap and coalesced with touching equal-valued neighbors in the
+same transaction as its cursor. Physical arrival order may differ from time
+order; gaps and value changes remain distinct. There is no second raw-interval
+corpus or later full normalization scan. Head-only membership indexes avoid
+indexing every lexical interval for endpoint checks. None of this changes the
+source oracle, serving format, projection or required full equality comparison.
+Older private verifier schemas fail closed before schema changes; this storage
+revision is not permission to reset or migrate retained verification work.
+
+[Private operational or separate-project material omitted.]
+
+This policy belongs to the attempt, not the immutable evaluation identity. A
+fresh attempt without the option continues the same private workspace and
+binding. Repeating it at the untouched boundary is allowed; requesting it after
+span expansion or a later qualification phase is rejected through read-only
+admission before a writable verifier open. It never rewinds work or fabricates
+an earlier checkpoint. The boundary supports a concrete capacity/runtime decision
+before costly expansion; it does not replace representative cost evidence or
+automatically authorize the remaining evaluation or performance comparison.
 
 Measure scaling using cost-bearing source/field expansion, selection changes,
 intervals, sort passes, page epochs and skew. Estimate the complete critical path

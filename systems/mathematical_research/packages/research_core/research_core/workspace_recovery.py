@@ -9429,6 +9429,201 @@ def _normalize_staging_database_profile(paths: WorkspacePaths) -> None:
         connection.close()
 
 
+def _admit_retained_staging_source(*, request_path: Path, job_root: Path,
+                                  completion_sha256: str, mission_id: str,
+                                  arm: str) -> tuple[Any, ...]:
+    """Admit original retained provenance, not a fabricated native BackupSet.
+
+    Both comparison arms name the same frozen input and actual sealed completion.
+    The native arm retains its B+1 introduction; this is no history normalization,
+    live-canonical admission, scientific audit or production activation.
+    """
+    from . import native_store_profile
+    from .retained_rebuild_contract import request_digest
+    from .retained_rebuild_execution import verify_completion_execution
+    from .retained_rebuild_input import _identity, _plain
+    from .retained_rebuild_job import _state
+    from .retained_rebuild_publish import verify_sealed
+    from .retained_rebuild_runtime import JobLayout, open_target, read_bound_manifest, read_request
+    from .workspace_schema import verify_schema_contract
+
+    if arm not in {"serial", "native_store"}:
+        raise RecoveryError("staging_identity_invalid", "unknown retained comparison arm")
+    request_identity = _identity(_plain(request_path, protected=True))
+    request = read_request(request_path)
+    if (request_path != job_root.parent / "request.json" or job_root.name != "state"
+            or job_root.parent.name != request["job_id"]):
+        raise RecoveryError("staging_identity_invalid", "retained job/request path differs")
+    layout = JobLayout.open(job_root, request, create=False)
+    verify_sealed(layout)
+    sealed_identity = _identity(_plain(layout.workspace.database, protected=True))
+    connection = open_target(layout, request, create=False, read_only=True)
+    try:
+        row = connection.execute("SELECT request_sha256, request_json, state_json FROM rhx_rebuild_job WHERE singleton=1").fetchone()
+        if (row is None or row["request_sha256"] != request_digest(request)
+                or loads_strict_json_bytes(row["request_json"].encode()) != request):
+            raise RecoveryError("staging_identity_invalid", "retained durable request differs")
+        state = _state(loads_strict_json_bytes(row["state_json"].encode()))
+        if not state["built"] or _digest(canonical_json_bytes(state["completion"])) != completion_sha256:
+            raise RecoveryError("staging_identity_invalid", "retained completion is not the durable built result")
+        completion = state["completion"]
+        verify_completion_execution(completion, request, job_root)
+        witness = native_store_profile.witness(connection)
+        expected_completion = {
+            "job_id": request["job_id"], "request_sha256": request_digest(request),
+            "source_manifest_sha256": request["source"]["manifest_sha256"],
+            "source_database_sha256": request["source"]["database_sha256"],
+            "source_commit": request["source"]["project_commit"],
+            "release_sha": request["software"]["release_sha"],
+            "native_sha256": request["software"]["native_sha256"],
+            "format_id": request["software"]["format_id"],
+            "projection_digest": request["software"]["projection_digest"],
+            "index_descriptor_sha256": _digest(canonical_json_bytes(witness["initial_index_descriptor"])),
+            "index_root_digest": witness["initial_index_descriptor"]["root_digest"],
+        }
+        if any(completion[key] != value for key, value in expected_completion.items()):
+            raise RecoveryError("staging_identity_invalid", "completion differs from request or native introduction")
+        metadata = dict(connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone())
+        if (metadata["root_identity"] != layout.workspace.root_identity
+                or metadata["current_project_commit"] != completion["target_commit"]
+                or witness["request_sha256"] != request_digest(request)
+                or completion["native_sha256"] != request["software"]["native_sha256"]):
+            raise RecoveryError("staging_identity_invalid", "sealed profile or root differs from construction")
+        retained_state_sha = _digest(canonical_json_bytes(state))
+    finally:
+        connection.close()
+    if _identity(_plain(layout.workspace.database, protected=True)) != sealed_identity:
+        raise RecoveryError("staging_identity_invalid", "sealed database changed during admission")
+    manifest_path = Path(request["source"]["backup_root"]) / "manifest.json"
+    manifest_identity = _identity(_plain(manifest_path, protected=True))
+    manifest = read_bound_manifest(request)
+    source_root = layout.workspace.root if arm == "native_store" else Path(request["source"]["backup_root"])
+    source_database = source_root / "workspace.sqlite3"
+    source_identity = _identity(_plain(source_database, protected=True))
+    connection = (open_target(layout, request, create=False, read_only=True) if arm == "native_store"
+                  else open_immutable_snapshot_connection(source_database))
+    try:
+        verify_schema_contract(connection, schema_version=12, allow_sealed_delete=True)
+        metadata = dict(connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone())
+        tail = _validated_writer_epoch_tail(connection, project_id=_RH_STAGING_PROJECT_ID)
+        mission_revision, mission_digest = _staging_mission_binding_from_connection(connection, mission_id=mission_id)
+        expected_cut = completion["target_commit"] if arm == "native_store" else manifest.store.project_commit_id
+        if (metadata["project_id"] != _RH_STAGING_PROJECT_ID
+                or metadata["current_project_commit"] != expected_cut
+                or metadata["canonical_authority_digest"] != request["source"]["canonical_authority_digest"]
+                or metadata["current_writer_epoch"] is not None
+                or metadata["lifecycle"] not in {RecoveryLifecycle.OFFLINE.value, RecoveryLifecycle.QUIESCED.value}):
+            raise RecoveryError("staging_import_state_invalid", "retained source is not its inactive bound Store")
+        if arm == "serial" and (
+                native_store_profile.has_profile(connection)
+                or source_identity[2] != manifest.sqlite_length
+                or metadata["root_identity"] != manifest.store.root_identity
+                or metadata["current_root_digest"] != manifest.store.project_root_digest
+                or metadata["transition_head_digest"] != manifest.store.transition_head
+                or (0 if tail is None else int(tail["epoch"])) != manifest.store.writer_epoch_high_watermark):
+            raise RecoveryError("staging_import_state_invalid", "serial source differs from frozen BackupSet")
+    finally:
+        connection.close()
+    if (_identity(_plain(source_database, protected=True)) != source_identity
+            or _identity(_plain(request_path, protected=True)) != request_identity
+            or _identity(_plain(manifest_path, protected=True)) != manifest_identity):
+        raise RecoveryError("staging_identity_invalid", "source custody changed during admission")
+    binding = {
+        "schema": "rhx.retained_staging_source.v1", "arm": arm,
+        "request_sha256": request_digest(request), "completion_sha256": completion_sha256,
+        "request_identity": request_identity, "manifest_identity": manifest_identity,
+        "retained_state_sha256": retained_state_sha,
+        "retained_database_identity": sealed_identity,
+        "retained_workspace_root": str(layout.workspace.root),
+        "native_sha256": request["software"]["native_sha256"],
+        "manifest_sha256": manifest.manifest_sha256,
+        "source_root": str(source_root), "database_identity": source_identity,
+        "database_sha256": manifest.sqlite_sha256 if arm == "serial" else None,
+        "metadata": metadata, "writer_tail": None if tail is None else dict(tail),
+        "mission_id": mission_id, "mission_revision": mission_revision, "mission_digest": mission_digest,
+        "native_witness_sha256": _digest(canonical_json_bytes(witness)) if arm == "native_store" else None,
+    }
+    return request, layout, manifest, source_root, binding
+
+
+def _commit_retained_staging_root_rebind(*, paths: WorkspacePaths,
+        source: Mapping[str, Any], binding_sha256: str, database_sha256: str,
+        writer_owner: str, created_at: str) -> int:
+    """Typed retained-artifact custody change, preserving every scientific cut.
+
+    A durable copy job owns the exclusive destination until readiness. Exact
+    re-observation reconciles COMMIT-before-ack without appending another writer.
+    This deliberately does not impersonate a BackupManifest or replace native
+    introduction/completion provenance with the derivative's identity.
+    """
+    from .native_store import attach
+    from . import native_store_profile
+    from .workspace_schema import _WorkspaceConnection
+    metadata_source = source["metadata"]
+    previous = source["writer_tail"]
+    epoch = 1 if previous is None else int(previous["epoch"]) + 1
+    evidence = {"schema": "rhx.retained_staging_rebind.v1", "binding_sha256": binding_sha256,
+                "source_request_sha256": source["request_sha256"],
+                "source_completion_sha256": source["completion_sha256"],
+                "source_database_sha256": database_sha256,
+                "source_manifest_sha256": source["manifest_sha256"], "arm": source["arm"],
+                "source_root_identity": metadata_source["root_identity"],
+                "target_root_identity": paths.root_identity, "canonical_effect": "none"}
+    values = {"epoch": epoch, "project_id": _RH_STAGING_PROJECT_ID, "owner": writer_owner,
+              "lifecycle": RecoveryLifecycle.QUIESCED.value,
+              "creation_basis": f"staging-retained-derivative:{binding_sha256}",
+              "predecessor_epoch": None if previous is None else int(previous["epoch"]),
+              "takeover_evidence_json": canonical_json_bytes(evidence).decode(),
+              "created_at": created_at, "closed_at": created_at}
+    connection = sqlite3.connect(paths.database, timeout=0, isolation_level=None,
+                                 factory=_WorkspaceConnection)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=0")
+        connection.execute("PRAGMA trusted_schema=OFF")
+        connection.execute("PRAGMA synchronous=FULL")
+        if source["arm"] == "native_store":
+            attach(connection)
+            if _digest(canonical_json_bytes(native_store_profile.witness(connection))) != source["native_witness_sha256"]:
+                raise RecoveryError("staging_import_state_invalid", "copied native witness differs")
+        connection.execute("BEGIN IMMEDIATE")
+        metadata = dict(connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone())
+        tail = _validated_writer_epoch_tail(connection, project_id=_RH_STAGING_PROJECT_ID)
+        _staging_mission_binding_from_connection(connection, mission_id=source["mission_id"])
+        rebound = dict(metadata_source, root_identity=paths.root_identity,
+                       current_writer_epoch=None, lifecycle=RecoveryLifecycle.QUIESCED.value, updated_at=created_at)
+        if metadata == rebound and tail is not None and dict(tail) == dict(values, row_digest=_writer_digest(values)):
+            connection.execute("COMMIT")
+            return epoch
+        if metadata != metadata_source or (None if tail is None else dict(tail)) != previous:
+            raise RecoveryError("staging_import_state_invalid", "derivative rebind source or committed outcome differs")
+        connection.execute("INSERT INTO writer_epoch(epoch,project_id,owner,lifecycle,creation_basis,"
+            "predecessor_epoch,takeover_evidence_json,created_at,closed_at,row_digest) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (*(values[column] for column in _WRITER_DIGEST_COLUMNS), _writer_digest(values)))
+        connection.execute("UPDATE workspace_metadata SET root_identity=?,current_writer_epoch=NULL,lifecycle=?,updated_at=? WHERE singleton=1",
+            (paths.root_identity, RecoveryLifecycle.QUIESCED.value, created_at))
+        connection.execute("COMMIT")
+        return epoch
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    finally:
+        connection.close()
+
+
+def prepare_retained_staging_derivative(**kwargs: Any) -> Mapping[str, Any]:
+    """Resumable independent staging copy of a frozen or sealed retained arm.
+
+    Keyword API is owned by ``workspace_retained_derivative.prepare``. This is
+    not a BackupSet export, a semantic qualification, an Epoch launch or a
+    production migration. All partial/complete output remains on failure.
+    """
+    from .workspace_retained_derivative import prepare
+    return prepare(**kwargs)
+
+
 def _complete_staging_import(
     *,
     source: BackupSet,

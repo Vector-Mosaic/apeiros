@@ -1,16 +1,20 @@
 """A separately bound reader over an unchanged sealed retained build.
 
 The custodian admits a later Python evaluator and its filesystem proof, but
-supplies the ORIGINAL native library. No construction, sealing, activation,
+supplies the ORIGINAL native library for Store/provenance and semantics. A
+versioned binding may admit a second graph-only immutable reader; it never
+replaces that original bridge. No construction, sealing, activation,
 comparison, request replacement or cleanup is reachable here. Independent
 qualification and public-reader inspection are different actions/results.
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, closing
 import hashlib
 import os
 from pathlib import Path
+import sqlite3
 import sys
 from typing import Any, Mapping
 
@@ -26,6 +30,7 @@ from .retained_rebuild_contract import (
 from .retained_rebuild_job import RetainedJob, StopControl, StopRequested
 from .retained_rebuild_publish import verify_sealed
 from .retained_rebuild_runtime import JobLayout, _plain, open_target, read_request
+from .retained_rebuild_verify import admit_derivation_boundary
 from .workspace_operation_lease import acquire_kernel_lease
 from .workspace_store import WorkspaceStore
 
@@ -152,8 +157,9 @@ def _bind_target(job, binding):
 
 class EvaluationJob(RetainedJob):
     """Reuse actual qualifier observations; wrap only their distinct identity."""
-    def __init__(self, *args, evaluation, **kwargs):
+    def __init__(self, *args, evaluation, stop_before=None, **kwargs):
         self.evaluation = evaluation
+        self.stop_before, self.stop_before_reached = stop_before, False
         self.evaluation_result = None
         self.inspection_stage = "admission"
         self.fixture_oracle_progress = None
@@ -175,6 +181,8 @@ class EvaluationJob(RetainedJob):
         if binding["action"] == "evaluation-fixture-oracle":
             value.update(fixture_oracle_complete=bool(kind == "result" and status == "complete"),
                          fixture_oracle=self.fixture_oracle_progress)
+        if self.stop_before is not None:
+            value.update(stop_before=self.stop_before, stop_before_reached=self.stop_before_reached)
         return (validate_evaluation_result if kind == "result" else validate_evaluation_progress)(value)
 
     def _readback(self, kind, value):
@@ -214,9 +222,11 @@ def _inspect(job, layout, binding):
 
 
 def execute(action: str, request_path: Path, job_root: Path, evaluation_root: Path,
-            attempt_id: str, *, stop: StopControl | None = None, fixture_oracle=None):
+            attempt_id: str, *, stop: StopControl | None = None, fixture_oracle=None, stop_before=None):
     if action not in EVALUATION_ACTIONS:
         raise RebuildContractError("unsupported evaluation action")
+    if stop_before is not None and (action != "evaluation-qualify" or stop_before != "derive_spans"):
+        raise RebuildContractError("unsupported evaluation invocation boundary")
     # Only the fixed test-owned entry supplies this consumer. The production
     # CLI cannot select a script, import a test, or turn metadata inspection
     # into qualification. WC admits the literal fixture before that entry runs.
@@ -231,25 +241,46 @@ def execute(action: str, request_path: Path, job_root: Path, evaluation_root: Pa
     connection = open_target(layout, request, create=False, read_only=True)
     try:
         job = EvaluationJob(connection, request, job_root=state, attempt_id=attempt_id,
-            action="qualify", stop=stop, evaluation=binding)
+            action="qualify", stop=stop, evaluation=binding, stop_before=stop_before)
         _bind_target(job, binding)
         _bind_files(layout, binding)
         # Any original qualification belongs to its original evaluator, never
         # this attempt. Its durable catalog is read-only and remains unchanged.
         job.state = {**job.state, "sealed": True, "qualified": False}
-        with acquire_kernel_lease(state / "attempt.lock", format_name="rh-retained-evaluation-v1",
+        with ExitStack() as readers, acquire_kernel_lease(state / "attempt.lock", format_name="rh-retained-evaluation-v1",
                 scope={"evaluation_binding_sha256": evaluation_binding_digest(binding)}), stop.installed():
             for directory in ("attempt-progress", "attempt-results"):
                 path = state / directory / (attempt_id + ".json")
                 if path.exists() or path.is_symlink():
                     raise RebuildContractError("evaluation attempt is already retained")
+            verification_path = state / "work" / "verification.sqlite3"
+            if stop_before is not None and (verification_path.exists() or verification_path.is_symlink()):
+                # Under the persistent evaluation lease, reject an already
+                # crossed boundary before an attempt readback, writable open,
+                # schema creation or qualification step. Normal read-only WAL
+                # semantics retain the exact committed private checkpoint.
+                _plain(verification_path)
+                with closing(sqlite3.connect(verification_path.as_uri() + "?mode=ro", uri=True,
+                        timeout=0, isolation_level=None)) as prior:
+                    prior.execute("PRAGMA query_only=ON")
+                    prior.execute("PRAGMA trusted_schema=OFF")
+                    prior.execute("BEGIN")
+                    admit_derivation_boundary(prior, stop_before)
+            graph_options = {}
+            if "graph_reader" in binding:
+                from .retained_rebuild_graph_reader import GraphReader
+                reader = GraphReader(layout, request, binding, job.state["components"]["closure"]["descriptor"])
+                readers.callback(reader.close)
+                graph_options["graph_reader"] = reader
             try:
                 layout.require_disk_headroom(request)
                 stop.check()
                 if action == "evaluation-qualify":
                     job.emit("active", force=True)
                     _qualify(job, layout, evaluation=binding,
-                        verification_path=state / "work" / "verification.sqlite3", filesystem_capability=capability)
+                        verification_path=verification_path, filesystem_capability=capability,
+                        **({} if stop_before is None else {"stop_before": stop_before}),
+                        **graph_options)
                     _bind_files(layout, binding)
                     stop.check()
                     return job.result("complete")
@@ -284,10 +315,12 @@ def main(argv=None):
     parser.add_argument("--job-root", type=Path, required=True)
     parser.add_argument("--evaluation-root", type=Path, required=True)
     parser.add_argument("--attempt-id", required=True)
+    parser.add_argument("--stop-before", choices=("derive_spans",),
+        help="evaluation-qualify only: durably stop before temporal span expansion")
     arguments = parser.parse_args(argv)
     try:
         result = execute(arguments.action, arguments.request, arguments.job_root,
-                         arguments.evaluation_root, arguments.attempt_id)
+                         arguments.evaluation_root, arguments.attempt_id, stop_before=arguments.stop_before)
     except BaseException as error:
         print(canonical_json_bytes({"schema": "research_core.retained_rebuild_startup_failure.v1",
             "failure": safe_failure(error)}).decode(), file=sys.stderr)

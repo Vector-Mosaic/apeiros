@@ -25,7 +25,7 @@ import time
 
 from .json_support import canonical_json_bytes, loads_strict_json_bytes
 from .owner_content_projection import projection_profile_digest
-from .retained_rebuild_verify import RetainedVerifier, VerificationError
+from .retained_rebuild_verify import RetainedVerifier, VerificationError, admit_derivation_boundary
 
 
 VERSION = 1
@@ -91,15 +91,15 @@ class RetainedQualification:
     @classmethod
     def open(cls, source_connection, target_connection, verifier_connection, *, index,
              binding, source_binding, completion, introduction, manifest, target_root, hash_step,
-             frozen_extraction, cas_capability, evaluation=None):
+             frozen_extraction, cas_capability, evaluation=None, graph_reader=None):
         return cls(source_connection, target_connection, verifier_connection, index=index,
                    binding=binding, source_binding=source_binding, completion=completion,
                    introduction=introduction, manifest=manifest, target_root=target_root, hash_step=hash_step,
-                   frozen_extraction=frozen_extraction, cas_capability=cas_capability, evaluation=evaluation)
+                   frozen_extraction=frozen_extraction, cas_capability=cas_capability, evaluation=evaluation, graph_reader=graph_reader)
 
     def __init__(self, source_connection, target_connection, verifier_connection, *, index,
                  binding, source_binding, completion, introduction, manifest, target_root, hash_step,
-                 frozen_extraction, cas_capability, evaluation=None):
+                 frozen_extraction, cas_capability, evaluation=None, graph_reader=None):
         from .retained_rebuild_contract import validate_completion, validate_evaluation_binding
         from .retained_rebuild_source import SourceExtractor
         from .retained_rebuild_graph_verify import RetainedGraphVerifier
@@ -113,6 +113,15 @@ class RetainedQualification:
         self.binding, self.source_binding = _load(_raw(binding)), _load(_raw(source_binding))
         self.completion, self.introduction = validate_completion(completion), _load(_raw(introduction))
         self.evaluation = None if evaluation is None else validate_evaluation_binding(evaluation)
+        self.graph_reader = graph_reader
+        if graph_reader is not None or self.evaluation is not None and "graph_reader" in self.evaluation:
+            from .retained_rebuild_graph_reader import GraphReader
+            if (not isinstance(graph_reader, GraphReader) or self.evaluation is None
+                    or "graph_reader" not in self.evaluation or graph_reader.binding != self.evaluation
+                    or _raw(graph_reader.descriptor) != _raw(binding["target_descriptor"])
+                    or graph_reader.library_sha256 != self.evaluation["graph_reader"]["native_sha256"]
+                    or graph_reader.profile_digest != self.index.bridge.profile_digest):
+                _fail("separate graph reader differs from its exact evaluation")
         self.capability_sha256 = (binding["filesystem_capability_sha256"] if self.evaluation is None
                                   else self.evaluation["filesystem_capability_sha256"])
         if self.evaluation is not None:
@@ -207,6 +216,8 @@ class RetainedQualification:
             _fail("qualification workspace must be writable")
         if self.index.connection is not self.target or _raw(self.index.descriptor) != _raw(self.binding["target_descriptor"]):
             _fail("qualification native reader differs from the sealed target")
+        if self.graph_reader is not None:
+            self.graph_reader.guard()
         for name, connection in (("source", self.source), ("target", self.target)):
             if _file(connection) != self._pins[name]:
                 _fail("qualification artifact changed since admission")
@@ -386,7 +397,14 @@ class RetainedQualification:
                     completed_units=component.get("capture_units_completed", 0),
                     read_bytes=component.get("capture_bytes_completed", 0))
         elif phase == "derive":
-            work.update(unit="derived_selection_spans", completed_units=component.get("spans", 0))
+            counter, unit, total = {
+                "derive_relation": ("relation_fact_visits", "derived_source_facts", None),
+                "derive_selections": ("selections_complete", "derived_selections", component.get("selections")),
+                "derive_spans": ("span_rows", "derived_interval_rows", component.get("span_rows_total")),
+                "normalize_expected": ("expected_normalized_rows", "normalized_interval_rows", component.get("span_rows")),
+            }.get(subphase, (None, "unknown", None))
+            if type(component.get(counter)) is int:
+                work.update(unit=unit, completed_units=component[counter], total_units=total)
         elif phase == "relation":
             work.update(unit="compared_relation_rows", completed_units=component.get("observed_relation_rows", 0),
                         read_bytes=component.get("descriptor_bytes", 0))
@@ -396,9 +414,20 @@ class RetainedQualification:
         elif phase == "timeline":
             subphase = component.get("timeline_phase", subphase)
             if subphase in {"terms", "targets", "fragments"}:
-                work.update(unit="observed_timeline_rows", completed_units=component.get("observed_timeline_rows", 0))
+                counter = {"terms": "timeline_terms", "targets": "timeline_targets", "fragments": "actual_raw_intervals"}[subphase]
+                # Legacy checkpoints retain the old cumulative export count,
+                # but do not acquire invented local prefixes or denominators.
+                work.update(unit="observed_timeline_rows",
+                            completed_units=component.get(counter, component.get("observed_timeline_rows", 0)))
+            elif subphase == "normalize" and type(component.get("actual_normalized_rows")) is int:
+                work.update(unit="normalized_interval_rows", completed_units=component["actual_normalized_rows"],
+                            total_units=component.get("actual_raw_intervals"))
             elif subphase == "compare":
-                work.update(unit="compared_intervals", completed_units=component.get("compared_intervals", 0))
+                work.update(unit="compared_intervals", completed_units=component.get("compared_intervals", 0),
+                            total_units=component.get("expected_normalized_intervals"))
+            elif subphase == "endpoint" and type(component.get("endpoint_sources_complete")) is int:
+                work.update(unit="checked_endpoint_sources", completed_units=component["endpoint_sources_complete"],
+                            total_units=component.get("sources"))
         elif phase == "graph":
             if subphase == "walk":
                 # The frontier grows as references are discovered; discovered
@@ -454,8 +483,12 @@ class RetainedQualification:
             work["pending_units"] = max(0, work["total_units"] - work["completed_units"])
         return subphase, work
 
-    def step(self, budget, *, graph_completion=None, input_completion=None):
+    def step(self, budget, *, graph_completion=None, input_completion=None, stop_before=None):
         """One bounded component call and its successor commit in one transaction."""
+        if stop_before is not None:
+            if self.evaluation is None or self.evaluation["action"] != "evaluation-qualify":
+                _fail("derivation boundary is only an evaluator invocation policy")
+            admit_derivation_boundary(self.db, stop_before)
         self._guard()
         if not isinstance(budget, Mapping) or set(budget) - {"max_units", "max_bytes", "deadline_monotonic", "stop_requested"}:
             _fail("qualification budget fields differ")
@@ -493,9 +526,9 @@ class RetainedQualification:
         with completion(), ExitStack() as contexts:
             prefix_completion = (None if input_completion is None else
                 lambda: contexts.enter_context(input_completion()))
-            return self._step_component(state, budget, prefix_completion=prefix_completion)
+            return self._step_component(state, budget, prefix_completion=prefix_completion, stop_before=stop_before)
 
-    def _step_component(self, state, budget, *, prefix_completion=None):
+    def _step_component(self, state, budget, *, prefix_completion=None, stop_before=None):
         units, byte_limit = budget["max_units"], budget["max_bytes"]
         deadline, stopped = budget.get("deadline_monotonic"), budget.get("stop_requested")
         options = {"deadline_monotonic": deadline, "stop_requested": stopped}
@@ -516,7 +549,8 @@ class RetainedQualification:
                 if done:
                     self._source_closed(state)
             elif phase == "derive":
-                result = self.semantic.derive_step(max_units=units, **options)
+                result = self.semantic.derive_step(max_units=units,
+                    **({} if stop_before is None else {"stop_before": stop_before}), **options)
                 done = result["phase"] == "observe"
             elif phase == "relation":
                 result = self.semantic.observe_relation_step(self.index, limit=min(units, 128),
@@ -529,7 +563,7 @@ class RetainedQualification:
                 result = self.semantic.observe_timeline_step(self.index, limit=min(units, 128), max_units=units, **options)
                 done = result["semantic_complete"]
             elif phase == "graph":
-                result = self.graph.step(self.index, max_units=units, limit=min(units, 128),
+                result = self.graph.step(self.index if self.graph_reader is None else self.graph_reader, max_units=units, limit=min(units, 128),
                     byte_limit=min(byte_limit, 16 * 1024 * 1024), **options)
                 done = result["complete_graph"]
             elif phase == "preservation":
@@ -553,9 +587,15 @@ class RetainedQualification:
                         or not state["components"]["preservation"]["done"]
                         or not state["components"]["cas"]["complete_cas"] or not state["introduction_authenticated"]):
                     _fail("qualification components are not all independently complete")
-                state["qualification_sha256"] = _sha({"contract": "research_core.retained_qualification.v1",
+                qualified = {"contract": "research_core.retained_qualification.v1",
                     "binding": self.binding, "source_authenticated_sha256": state["source_authenticated_sha256"],
-                    "introduction_sha256": _sha(self.introduction), "components": state["components"]})
+                    "introduction_sha256": _sha(self.introduction), "components": state["components"]}
+                if self.graph_reader is not None:
+                    # The specialized reader is evidence provenance, not the
+                    # native identity in the unchanged construction completion.
+                    from .retained_rebuild_contract import evaluation_binding_digest
+                    qualified["evaluation_binding_sha256"] = evaluation_binding_digest(self.evaluation)
+                state["qualification_sha256"] = _sha(qualified)
             self._guard()
             self._save(state)
             self.db.execute("RELEASE retained_qualification_step")

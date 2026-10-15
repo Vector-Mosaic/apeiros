@@ -24,6 +24,8 @@ type Hash = [u8; 32];
 const INF: u64 = OPEN_END;
 const MAX_OWNER_BYTES: usize = 64 * 1024;
 const KEY_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const READ_NODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const READ_NODE_CACHE_ENTRIES: usize = 1024;
 const MAX_RESULT_ROWS: usize = 65_536;
 const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_EXPORT_ROWS: usize = 1000;
@@ -176,12 +178,52 @@ impl Keys {
     }
 }
 
+// Only a ReadSession installs this cache. Its borrowed IO, directory and cut
+// cannot change during the session; a stable page ID is NOT a cross-view key.
+// Entries have already passed directory authentication, decode and validate.
+#[derive(Default)]
+struct ReadNodes {
+    values: BTreeMap<u64, (Node, Vec<u8>, usize)>,
+    order: VecDeque<u64>,
+    bytes: usize,
+}
+impl ReadNodes {
+    fn get(&self, id: u64) -> Option<(Node, Vec<u8>)> {
+        self.values.get(&id).map(|(node, raw, _)| (node.clone(), raw.clone()))
+    }
+    fn insert(&mut self, node: &Node, raw: &[u8]) {
+        let decoded = match &node.body {
+            Body::Leaf(rows) => rows.capacity() * std::mem::size_of::<Leaf>(),
+            Body::Branch(rows) => rows.capacity() * std::mem::size_of::<Router>(),
+        };
+        // Include raw+decoded allocations, entry/queue storage and conservative
+        // tree allocator overhead. This bounds residency, not process RSS.
+        let charge = raw.len() + decoded + std::mem::size_of::<Node>()
+            + std::mem::size_of::<(u64, (Node, Vec<u8>, usize))>() + 128;
+        if charge > READ_NODE_CACHE_BYTES || self.values.contains_key(&node.id) {
+            return;
+        }
+        while self.bytes + charge > READ_NODE_CACHE_BYTES
+            || self.values.len() >= READ_NODE_CACHE_ENTRIES
+        {
+            let old = self.order.pop_front().expect("read node cache accounting");
+            if let Some((_, _, bytes)) = self.values.remove(&old) {
+                self.bytes -= bytes;
+            }
+        }
+        self.bytes += charge;
+        self.order.push_back(node.id);
+        self.values.insert(node.id, (node.clone(), raw.to_vec(), charge));
+    }
+}
+
 struct Work<'a, I: OwnerKeyIo + ?Sized> {
     dir: Directory<'a, I>,
     config: Config,
     keys: Keys,
     cut: u64,
     loaded: u64,
+    read_nodes: Option<ReadNodes>,
 }
 impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
     fn cmp(&mut self, a: Key, b: Key) -> Result<Ordering> {
@@ -194,11 +236,18 @@ impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
         Ok(self.load_with_bytes(id)?.0)
     }
     fn load_with_bytes(&mut self, id: u64) -> Result<(Node, Vec<u8>)> {
+        if let Some(found) = self.read_nodes.as_ref().and_then(|cache| cache.get(id)) {
+            self.dir.raw_io()?.count("temporal_read_node_cache_hits", 1);
+            return Ok(found);
+        }
         let raw = pages::PageIo::get(&mut self.dir, id)?;
         self.loaded += 1;
         self.dir.raw_io()?.count("temporal_node_loads", 1);
         let n = decode(id, &raw, &self.config)?;
         self.validate(&n)?;
+        if let Some(cache) = self.read_nodes.as_mut() {
+            cache.insert(&n, &raw);
+        }
         Ok((n, raw))
     }
     fn save(&mut self, n: &Node) -> Result<()> {
@@ -544,6 +593,7 @@ pub fn create_with_genesis_stream<I: OwnerKeyIo + ?Sized>(
         keys: Keys::default(),
         cut: 0,
         loaded: 0,
+        read_nodes: None,
     };
     let mut previous = None;
     let root_id = batch::genesis(&mut work, &mut |io: &mut I| {
@@ -659,6 +709,7 @@ pub fn apply_stream<I: OwnerKeyIo + ?Sized>(
         keys: Keys::default(),
         cut,
         loaded: 0,
+        read_nodes: None,
     };
     let mut previous = None;
     let root_id = batch::apply(
@@ -726,12 +777,73 @@ fn read_view<'a, I: OwnerKeyIo + ?Sized>(
         keys: Keys::default(),
         cut,
         loaded: 0,
+        read_nodes: None,
     };
     let root = work.load(id)?;
     if root.lo != Bound::Minus || root.hi != Bound::Plus {
         return Err(fail("historical root keyspace mismatch"));
     }
     Ok((work, root))
+}
+
+/// One exact held-view query, never a detachable or cross-call trust cache.
+/// The caller must keep the borrowed IO/dictionary roots and snapshot unchanged
+/// until finish/drop. Only already authenticated nodes are reused; selected
+/// routing coverage and parent/child rectangles are checked on every traversal.
+pub(crate) struct ReadSession<'a, I: OwnerKeyIo + ?Sized> {
+    work: Work<'a, I>,
+    root: Node,
+    directory: Option<pages::Root>,
+    failed: bool,
+}
+impl<'a, I: OwnerKeyIo + ?Sized> ReadSession<'a, I> {
+    pub(crate) fn new(io: &'a mut I, tree: &Tree, cut: u64) -> Result<Self> {
+        let (mut work, root) = read_view(io, tree, cut)?;
+        work.read_nodes = Some(ReadNodes::default());
+        Ok(Self { work, root, directory: tree.directory.clone(), failed: false })
+    }
+    fn usable(&self) -> Result<()> {
+        if self.failed { Err(fail("read session is poisoned")) } else { Ok(()) }
+    }
+    pub(crate) fn seek(&mut self, term: u64, lower: Option<&[u8]>, strict: bool) -> Result<Option<Row>> {
+        self.usable()?;
+        let result = (|| {
+            if lower.is_some_and(|owner| owner.len() > MAX_OWNER_BYTES) {
+                return Err(fail("query outside prototype envelope"));
+            }
+            let mut rows = Vec::new();
+            let mut bytes = 0;
+            self.work.scan(self.root.clone(), self.work.cut, term, lower, strict,
+                1, true, &mut rows, &mut bytes)?;
+            Ok(rows.pop())
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+    pub(crate) fn get(&mut self, term: u64, owner: &[u8]) -> Result<Option<Row>> {
+        self.usable()?;
+        let result = if owner.len() > MAX_OWNER_BYTES {
+            Err(fail("point key exceeds prototype envelope"))
+        } else {
+            self.work.get(self.root.clone(), self.work.cut, term, owner, true)
+        };
+        self.failed |= result.is_err();
+        result
+    }
+    // Source hydration uses the SAME borrowed read view between seeks; this is
+    // not permission to mutate its pages, dictionaries, manifest or snapshot.
+    pub(crate) fn io(&mut self) -> Result<&mut I> {
+        self.usable()?;
+        self.work.dir.raw_io()
+    }
+    pub(crate) fn finish(self) -> Result<u64> {
+        self.usable()?;
+        let loads = self.work.loaded;
+        if self.work.dir.finish()? != self.directory {
+            return Err(fail("read session mutated page directory"));
+        }
+        Ok(loads)
+    }
 }
 
 fn scan_from_at<I: OwnerKeyIo + ?Sized>(
@@ -816,6 +928,139 @@ pub fn get_at<I: OwnerKeyIo + ?Sized>(
         return Err(fail("point read mutated page directory"));
     }
     Ok((row, count))
+}
+
+#[cfg(test)]
+mod read_session_tests {
+    use super::*;
+
+    fn fixture() -> (Memory, Tree) {
+        let mut io = Memory::default();
+        let rows = (1..=4).flat_map(|term| (0..12).map(move |owner| Row {
+            term,
+            owner: format!("owner-{owner:02}").into_bytes(),
+            value: [term as u8; 32],
+        })).collect::<Vec<_>>();
+        let tree = create_with_genesis(&mut io, Config { leaf_q: 2, branch_q: 2 }, &rows).unwrap();
+        let tree = apply(&mut io, &tree, 7, &[
+            Change { term: 1, owner: b"owner-03".to_vec(), expected: Some([1; 32]), new: Some([9; 32]) },
+            Change { term: 2, owner: b"owner-05".to_vec(), expected: Some([2; 32]), new: None },
+        ]).unwrap();
+        (io, tree)
+    }
+
+    #[test]
+    fn temporal_read_session_matches_held_current_bounds_and_absence_with_less_io() {
+        let (original, tree) = fixture();
+        for cut in [0, 7] {
+            let mut ordinary = original.clone();
+            let mut shared = original.clone();
+            ordinary.loads = 0;
+            shared.loads = 0;
+            let mut reader = ReadSession::new(&mut shared, &tree, cut).unwrap();
+            for _ in 0..2 {
+                for term in [1, 2, 3, 99] {
+                    for lower in [None, Some(b"owner-03".as_slice()), Some(b"owner-99".as_slice())] {
+                        for strict in [false, true] {
+                            let wanted = seek_at(&mut ordinary, &tree, cut, term, lower, strict).unwrap().0;
+                            assert_eq!(reader.seek(term, lower, strict).unwrap(), wanted);
+                        }
+                    }
+                    for owner in [b"owner-03".as_slice(), b"owner-05".as_slice(), b"missing".as_slice()] {
+                        assert_eq!(reader.get(term, owner).unwrap(), get_at(&mut ordinary, &tree, cut, term, owner).unwrap().0);
+                    }
+                }
+            }
+            reader.finish().unwrap();
+            assert!(shared.loads < ordinary.loads);
+            assert!(shared.metrics.get("temporal_read_node_cache_hits").copied().unwrap_or(0) > 0);
+            assert_eq!(shared.pages, original.pages);
+            assert_eq!(shared.keys, original.keys);
+            assert_eq!(shared.owner_ids, original.owner_ids);
+            assert_eq!(shared.value_ids, original.value_ids);
+            assert_eq!(shared.next, original.next);
+            assert_eq!(shared.writes, original.writes);
+            assert_eq!(shared.batch, original.batch);
+        }
+    }
+
+    #[test]
+    fn temporal_read_session_never_reuses_authority_across_views_or_errors() {
+        let (mut io, tree) = fixture();
+        {
+            let mut reader = ReadSession::new(&mut io, &tree, 7).unwrap();
+            assert!(reader.get(1, b"owner-03").unwrap().is_some());
+            reader.finish().unwrap();
+        }
+        let mut bad_directory = tree.clone();
+        bad_directory.directory = None;
+        assert!(ReadSession::new(&mut io, &bad_directory, 7).is_err());
+        assert!(ReadSession::new(&mut io, &tree, 8).is_err());
+        let mut damaged = io.clone();
+        damaged.pages.get_mut(&tree.current_root).unwrap()[0] ^= 1;
+        assert!(ReadSession::new(&mut damaged, &tree, 7).is_err());
+        let mut missing = io.clone();
+        missing.pages.remove(&tree.current_root);
+        assert!(ReadSession::new(&mut missing, &tree, 7).is_err());
+        let mut wrong_keys = io.clone();
+        for raw in wrong_keys.keys.values_mut() { raw[0] ^= 1; }
+        assert!(ReadSession::new(&mut wrong_keys, &tree, 7).is_err());
+        let mut reader = ReadSession::new(&mut io, &tree, 7).unwrap();
+        assert!(reader.get(1, &vec![0; MAX_OWNER_BYTES + 1]).is_err());
+        assert!(reader.seek(99, None, false).is_err());
+        assert!(reader.finish().is_err());
+    }
+
+    #[test]
+    fn temporal_read_session_authenticates_new_nodes_and_rejects_rehashed_malformed_body() {
+        let (original, tree) = fixture();
+        let mut probe = original.clone();
+        probe.temporal_reads.clear();
+        let mut reader = ReadSession::new(&mut probe, &tree, 7).unwrap();
+        assert!(reader.seek(1, None, false).unwrap().is_some());
+        reader.finish().unwrap();
+        let child = *probe.temporal_reads.keys().find(|id| **id != tree.current_root).unwrap();
+        let mut corrupt_child = original.clone();
+        corrupt_child.pages.get_mut(&child).unwrap()[0] ^= 1;
+        let mut reader = ReadSession::new(&mut corrupt_child, &tree, 7).unwrap();
+        assert!(reader.seek(1, None, false).is_err());
+        assert!(reader.get(99, b"missing").is_err());
+        assert!(reader.finish().is_err());
+
+        // Authenticate the changed bytes through a new directory root: body
+        // structure/codec validation must still reject them on the first touch.
+        let mut malformed = original.clone();
+        let mut changed = tree.clone();
+        let mut raw = malformed.pages[&tree.current_root].clone();
+        raw[0] ^= 1;
+        let mut directory = Directory::new(&mut malformed, tree.directory.clone()).unwrap();
+        pages::PageIo::put(&mut directory, tree.current_root, raw).unwrap();
+        changed.directory = directory.finish().unwrap();
+        assert_eq!(changed.current_root, tree.current_root);
+        assert_ne!(changed.directory, tree.directory);
+        assert!(ReadSession::new(&mut malformed, &changed, 7).is_err());
+    }
+
+    #[test]
+    fn temporal_read_session_node_cache_is_byte_and_entry_bounded() {
+        let (mut io, tree) = fixture();
+        let (mut work, node) = read_view(&mut io, &tree, 7).unwrap();
+        let raw = pages::PageIo::get(&mut work.dir, node.id).unwrap();
+        let mut cache = ReadNodes::default();
+        for id in 1..=(READ_NODE_CACHE_ENTRIES as u64 * 3) {
+            let mut item = node.clone();
+            item.id = id;
+            cache.insert(&item, &raw);
+            assert!(cache.bytes <= READ_NODE_CACHE_BYTES);
+            assert!(cache.values.len() <= READ_NODE_CACHE_ENTRIES);
+            assert_eq!(cache.values.len(), cache.order.len());
+        }
+        assert!(cache.get(1).is_none());
+        let mut oversized = node.clone();
+        oversized.id = u64::MAX;
+        cache.insert(&oversized, &vec![0; READ_NODE_CACHE_BYTES]);
+        assert!(cache.get(u64::MAX).is_none());
+    }
 }
 
 // These prefixes belong only to structural audit. The engine supplies a
@@ -1031,6 +1276,7 @@ where
         keys: Keys::default(),
         cut: tree.latest_cut,
         loaded: 0,
+        read_nodes: None,
     };
     let mut leaf_rows = 0u64;
     let mut router_rows = 0usize;
@@ -1292,6 +1538,7 @@ pub fn export_fragments<I: OwnerKeyIo + ?Sized>(
         keys: Keys::default(),
         cut: tree.latest_cut,
         loaded: 0,
+        read_nodes: None,
     };
     let mut seek_after = after.map(|(id, _)| id.to_be_bytes());
     let mut pending = if let Some((id, index)) = after {

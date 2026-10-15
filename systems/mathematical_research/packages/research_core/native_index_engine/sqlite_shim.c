@@ -4,7 +4,6 @@
  * Rust exports the public sqlite3_*_init entrypoints and forwards to this file.
  */
 #include <sqlite3ext.h>
-SQLITE_EXTENSION_INIT1
 
 #include <limits.h>
 #include <stddef.h>
@@ -14,6 +13,21 @@ SQLITE_EXTENSION_INIT1
 #ifndef SQLITE_DIRECTONLY
 #error "The native index experiment requires SQLITE_DIRECTONLY support"
 #endif
+
+/* Everything in this bridge is internal to its extension, not an external ABI.
+ * On ELF a default-visible Rust no_mangle definition is otherwise preemptible:
+ * loading two releases can route both shims through the first one's state and
+ * dispatcher. Hidden declarations bind these references to this DSO and keep
+ * its definitions out of other DSOs' symbol lookup. This also protects the
+ * reverse Rust-to-C callbacks, initializer and this DSO's SQLite API pointer.
+ * Place the pragma after system headers so their external APIs are unaffected.
+ * The public sqlite3_*_init entrypoints remain exported by Rust.
+ */
+#if defined(__ELF__)
+#pragma GCC visibility push(hidden)
+#endif
+
+SQLITE_EXTENSION_INIT1
 
 extern void *rhx_state_new(void);
 extern void rhx_state_drop(void *state);
@@ -361,6 +375,15 @@ int rx_bind_parameter_count(void *statement) { return sqlite3_bind_parameter_cou
 int rx_extended_errcode(void *db) { return sqlite3_extended_errcode((sqlite3 *)db); }
 const char *rx_errmsg(void *db) { return sqlite3_errmsg((sqlite3 *)db); }
 int rx_get_autocommit(void *db) { return sqlite3_get_autocommit((sqlite3 *)db); }
+/* Only a caller-opened immutable, read-only main database is eligible for
+ * cross-call audit proof reuse. This does not change connection flags. */
+const char *rx_immutable_read_filename(void *db) {
+    const char *name = sqlite3_db_filename((sqlite3 *)db, "main");
+    if (name == NULL || name[0] == '\0' ||
+        sqlite3_db_readonly((sqlite3 *)db, "main") != 1 ||
+        !sqlite3_uri_boolean(name, "immutable", 0)) return NULL;
+    return name;
+}
 int rx_changes(void *db) { return sqlite3_changes((sqlite3 *)db); }
 /* Read-only connection-wide spill observations. Unsupported verbs are absent,
  * not zero spill. Never reset SQLite's counters or change its cache settings. */
@@ -382,3 +405,7 @@ int rx_tempbuf_spill_bytes(void *db) {
 #endif
     return -1;
 }
+
+#if defined(__ELF__)
+#pragma GCC visibility pop
+#endif

@@ -231,6 +231,9 @@ def _qualification_observation(job: RetainedJob, status: Mapping[str, Any]) -> N
     # The composer returns actual active component work separately from its
     # checkpoint sequence; successful calls alone are not useful work counts.
     work = status["work"]
+    # Actual derive/normalization/endpoint passes remain in qualification
+    # context. Reuse their component timing stage instead of duplicating full
+    # timing records, whose maximal envelope must fit the fixed 64-KiB bound.
     stage = "qualified" if status["qualification_complete"] else "verify_" + status["phase"]
     stage = {
         ("input", "journals"): "verify_input_journals",
@@ -276,11 +279,14 @@ def _qualification_observation(job: RetainedJob, status: Mapping[str, Any]) -> N
 
 
 def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
-             verification_path: Path | None = None, filesystem_capability=None) -> None:
+             verification_path: Path | None = None, filesystem_capability=None, graph_reader=None,
+             stop_before=None) -> None:
     from .retained_rebuild_execution import verify_completion_execution
     from .retained_rebuild_extraction import verify_frozen
     from .retained_rebuild_qualification import RetainedQualification
 
+    if stop_before is not None and (evaluation is None or stop_before != "derive_spans"):
+        raise RebuildContractError("derivation boundary is only an evaluator invocation policy")
     if not job.state["built"]:
         raise RebuildContractError("qualification requires a built artifact")
     # EvaluationJob writes elsewhere; provenance belongs to the original
@@ -313,6 +319,7 @@ def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
             "target_root_identity": layout.workspace.root_identity, "extraction_closure_sha256": reference["closure_sha256"],
             "filesystem_capability_sha256": job.request["software"]["filesystem_capability_sha256"]}
         qualifier = None
+        observed_connections = (source, job.connection, verifier) + (() if graph_reader is None else (graph_reader.connection,))
         while True:
             job.stop.check()
             layout.require_disk_headroom(job.request)
@@ -343,17 +350,18 @@ def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
             commit_attempted = False
             try:
                 verifier.execute("BEGIN IMMEDIATE")
-                for connection in (source, job.connection, verifier):
+                for connection in observed_connections:
                     connection.set_progress_handler(interrupted, 10000)
                 if qualifier is None:
                     qualifier = RetainedQualification.open(source, job.connection, verifier, index=index, binding=binding,
                         source_binding=job.request["source"], completion=completion, introduction=introduction,
                         manifest=manifest, target_root=layout.workspace.root, hash_step=sha256_step,
-                        frozen_extraction=frozen, cas_capability=capability, evaluation=evaluation)
+                        frozen_extraction=frozen, cas_capability=capability, evaluation=evaluation, graph_reader=graph_reader)
                 status = qualifier.step({"max_units": 256, "max_bytes": min(job.request["resources"]["memory_bytes"] // 8, 64 * 1024 * 1024),
                     "deadline_monotonic": deadline, "stop_requested": lambda: job.stop.requested},
-                    graph_completion=finish_bounded_response, input_completion=finish_bounded_response)
-                for connection in (source, job.connection, verifier):
+                    graph_completion=finish_bounded_response, input_completion=finish_bounded_response,
+                    **({} if stop_before is None else {"stop_before": stop_before}))
+                for connection in observed_connections:
                     connection.set_progress_handler(None, 0)
                 commit_attempted = True
                 job.measure_transaction("verification", "commit_start")
@@ -364,7 +372,7 @@ def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
                     # An exceptional COMMIT needs a fresh durable-owner read;
                     # no-active-transaction alone proves neither outcome.
                     job.checkpoint_verified = False
-                for connection in (source, job.connection, verifier):
+                for connection in observed_connections:
                     try:
                         connection.set_progress_handler(None, 0)
                     except Exception:
@@ -388,6 +396,14 @@ def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
             finally:
                 job.measure_transaction("verification", "end")
             _qualification_observation(job, status)
+            if (stop_before is not None and status["phase"] == "derive"
+                    and status["components"].get("derive", {}).get("phase") == stop_before):
+                # Only a committed checkpoint earns the requested boundary.
+                # The next fresh invocation may omit this policy and continue
+                # the same verifier; no scientific/evaluation identity changes.
+                job.stop_before_reached = True
+                job.stop.request()
+                job.stop.check()
             if status["qualification_complete"]:
                 job.qualification_sha256 = status["qualification_sha256"]
                 job.state = {**job.state, "qualified": True, "phase": "qualified"}

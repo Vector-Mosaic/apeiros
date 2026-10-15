@@ -27,7 +27,7 @@ from .json_support import canonical_json_bytes, loads_strict_json_bytes
 from .research_model import deep_thaw
 
 
-VERSION = 1
+VERSION = 2
 # A scheduling quantum, not a field/source limit. At most 256 new raw bytes
 # are casefolded and expanded into lexical SQL per admitted subpiece; arbitrary
 # fields continue from their durable UTF-8 and folded-scalar state.
@@ -88,28 +88,57 @@ def _digest(value):
     return value
 
 
+def admit_derivation_boundary(connection, stop_before):
+    """Read-only invocation admission; never migrate or rewind private work.
+
+    The closed boundary is operational, not part of scientific expectations or
+    the stable evaluation binding. It may be requested again at the untouched
+    boundary, but not after even one span-expansion unit has been committed.
+    """
+    if stop_before is None:
+        return
+    if stop_before != "derive_spans":
+        _fail("unsupported verifier derivation boundary")
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rq_state'").fetchone() is not None:
+        row = connection.execute("SELECT state FROM rq_state WHERE singleton=1").fetchone()
+        if row is None or _load(row[0]).get("phase") not in {"input", "derive"}:
+            _fail("qualification has already passed the requested derivation boundary")
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rv_state'").fetchone() is None:
+        return  # A fresh verifier has no saved work to cross the boundary.
+    row = connection.execute("SELECT version,state FROM rv_state WHERE singleton=1").fetchone()
+    if row is None or row[0] != VERSION:
+        _fail("derivation boundary requires the current private verifier schema")
+    state = _load(row[1])
+    if state.get("phase") not in {"input", "derive_relation", "derive_selections", "derive_spans"}:
+        _fail("verification has already passed the requested derivation boundary")
+    work = connection.execute("SELECT value FROM rv_cursor WHERE name='semantic_work'").fetchone()
+    if (work is not None and _load(work[0]).get("span_rows", 0) != 0
+            or connection.execute("SELECT 1 FROM rv_interval WHERE side='expected' LIMIT 1").fetchone() is not None):
+        _fail("span expansion has already passed the requested derivation boundary")
+
+
 _DDL = (
     "CREATE TABLE IF NOT EXISTS rv_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
     "version INTEGER NOT NULL,binding BLOB NOT NULL,state BLOB NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS rv_source(key BLOB PRIMARY KEY,owner BLOB NOT NULL,"
+    "CREATE TABLE IF NOT EXISTS rv_source(id INTEGER PRIMARY KEY,key BLOB NOT NULL UNIQUE,owner BLOB NOT NULL,"
     "key_json BLOB NOT NULL,kind TEXT NOT NULL,identity TEXT NOT NULL,revision BLOB NOT NULL,"
     "variant TEXT NOT NULL,origin INTEGER NOT NULL,metadata BLOB NOT NULL,"
-    "current INTEGER NOT NULL,retained INTEGER NOT NULL) WITHOUT ROWID",
+    "current INTEGER NOT NULL,retained INTEGER NOT NULL,fact_count INTEGER NOT NULL DEFAULT 0)",
     "CREATE INDEX IF NOT EXISTS rv_source_lookup ON rv_source(kind,identity,revision,variant)",
     "CREATE INDEX IF NOT EXISTS rv_source_owner ON rv_source(owner,key)",
-    "CREATE TABLE IF NOT EXISTS rv_field(source BLOB NOT NULL,name TEXT NOT NULL,"
+    "CREATE TABLE IF NOT EXISTS rv_field(source INTEGER NOT NULL,name TEXT NOT NULL,"
     "raw_offset INTEGER NOT NULL,folded_offset INTEGER NOT NULL,scalars INTEGER NOT NULL,"
     "pending BLOB NOT NULL,tail TEXT NOT NULL,complete INTEGER NOT NULL,"
     "PRIMARY KEY(source,name)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS rv_text(source BLOB NOT NULL,name TEXT NOT NULL,"
+    "CREATE TABLE IF NOT EXISTS rv_text(source INTEGER NOT NULL,name TEXT NOT NULL,"
     "offset INTEGER NOT NULL,body BLOB NOT NULL,PRIMARY KEY(source,name,offset)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS rv_fact(source BLOB NOT NULL,name TEXT NOT NULL,gram TEXT NOT NULL,width INTEGER NOT NULL,"
+    "CREATE TABLE IF NOT EXISTS rv_fact(source INTEGER NOT NULL,name TEXT NOT NULL,gram TEXT NOT NULL,width INTEGER NOT NULL,"
     "PRIMARY KEY(source,name,gram)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS rv_position(source BLOB NOT NULL,name TEXT NOT NULL,gram TEXT NOT NULL,"
+    "CREATE TABLE IF NOT EXISTS rv_position(source INTEGER NOT NULL,name TEXT NOT NULL,gram TEXT NOT NULL,"
     "position INTEGER NOT NULL,PRIMARY KEY(source,name,gram,position)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS rv_expected(role TEXT NOT NULL,key BLOB NOT NULL,key_json BLOB NOT NULL,"
+    "CREATE TABLE IF NOT EXISTS rv_expected(role TEXT NOT NULL,key BLOB NOT NULL,"
     "value BLOB NOT NULL,PRIMARY KEY(role,key)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS rv_source_ordinary(source BLOB NOT NULL,scope TEXT NOT NULL,key BLOB NOT NULL,"
+    "CREATE TABLE IF NOT EXISTS rv_source_ordinary(source INTEGER NOT NULL,scope TEXT NOT NULL,key BLOB NOT NULL,"
     "value BLOB NOT NULL,PRIMARY KEY(source,scope,key)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS rv_expected_json(key BLOB PRIMARY KEY,body BLOB NOT NULL,sha256 TEXT NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS rv_json_check(key BLOB PRIMARY KEY,reference BLOB NOT NULL,offset INTEGER NOT NULL,"
@@ -118,24 +147,24 @@ _DDL = (
     "CREATE TABLE IF NOT EXISTS rv_selection(kind TEXT NOT NULL,identity TEXT NOT NULL,lane TEXT NOT NULL,"
     "cut INTEGER NOT NULL,revision BLOB,retired BLOB,unsearchable INTEGER NOT NULL,"
     "PRIMARY KEY(kind,identity,lane,cut)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS rv_span(id INTEGER PRIMARY KEY,source BLOB NOT NULL,"
+    "CREATE TABLE IF NOT EXISTS rv_span(id INTEGER PRIMARY KEY,source INTEGER NOT NULL,"
     "born INTEGER NOT NULL,end INTEGER)",
-    "CREATE TABLE IF NOT EXISTS rv_interval_raw(side TEXT NOT NULL,term BLOB NOT NULL,"
-    "owner TEXT NOT NULL,value BLOB NOT NULL,born INTEGER NOT NULL,end INTEGER,"
+    "CREATE TABLE IF NOT EXISTS rv_term(id INTEGER PRIMARY KEY,key BLOB NOT NULL UNIQUE,kind TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS rv_owner(id INTEGER PRIMARY KEY,value TEXT NOT NULL UNIQUE)",
+    "CREATE TABLE IF NOT EXISTS rv_value(id INTEGER PRIMARY KEY,value BLOB NOT NULL UNIQUE)",
+    "CREATE TABLE IF NOT EXISTS rv_interval(side TEXT NOT NULL,term INTEGER NOT NULL,"
+    "owner INTEGER NOT NULL,value INTEGER NOT NULL,born INTEGER NOT NULL,end INTEGER,head INTEGER NOT NULL,"
     "PRIMARY KEY(side,term,owner,born)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS rv_interval(side TEXT NOT NULL,term BLOB NOT NULL,"
-    "owner TEXT NOT NULL,value BLOB NOT NULL,born INTEGER NOT NULL,end INTEGER,"
-    "PRIMARY KEY(side,term,owner,born)) WITHOUT ROWID",
-    "CREATE INDEX IF NOT EXISTS rv_interval_value ON rv_interval(side,value)",
-    "CREATE INDEX IF NOT EXISTS rv_interval_endpoint ON rv_interval(side,term,owner,end)",
-    "CREATE TABLE IF NOT EXISTS rv_native_term(id TEXT PRIMARY KEY,key BLOB NOT NULL UNIQUE) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS rv_native_target(digest TEXT PRIMARY KEY,value BLOB NOT NULL UNIQUE) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS rv_content(source BLOB PRIMARY KEY,digest TEXT NOT NULL,"
+    "CREATE INDEX IF NOT EXISTS rv_interval_value ON rv_interval(side,value) WHERE head=1",
+    "CREATE INDEX IF NOT EXISTS rv_interval_endpoint ON rv_interval(side,term,owner,end) WHERE head=1",
+    "CREATE TABLE IF NOT EXISTS rv_native_term(id TEXT PRIMARY KEY,term INTEGER NOT NULL UNIQUE) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS rv_native_target(digest TEXT PRIMARY KEY,value INTEGER NOT NULL UNIQUE) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS rv_content(source INTEGER PRIMARY KEY,digest TEXT NOT NULL,"
     "checked INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS rv_content_pending ON rv_content(checked,source)",
     "CREATE TABLE IF NOT EXISTS rv_extracted_source(id INTEGER PRIMARY KEY,key_json BLOB NOT NULL,"
     "metadata_sha256 TEXT NOT NULL,current INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS rv_native_field(source BLOB NOT NULL,name TEXT NOT NULL,digest TEXT NOT NULL,"
+    "CREATE TABLE IF NOT EXISTS rv_native_field(source INTEGER NOT NULL,name TEXT NOT NULL,digest TEXT NOT NULL,"
     "PRIMARY KEY(source,name)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS rv_cursor(name TEXT PRIMARY KEY,value BLOB NOT NULL) WITHOUT ROWID",
 )
@@ -170,6 +199,12 @@ class RetainedVerifier:
         if not isinstance(binding["target_descriptor"], Mapping):
             _fail("verifier target descriptor is absent")
         self.binding = _load(_json(binding))
+        # A private representation change never migrates or partially rewrites
+        # an earlier verifier checkpoint. Refuse it before issuing any new DDL.
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rv_state'").fetchone():
+            prior = connection.execute("SELECT version,binding FROM rv_state WHERE singleton=1").fetchone()
+            if prior is not None and (prior[0] != VERSION or bytes(prior[1]) != _json(binding)):
+                _fail("verifier checkpoint belongs to another request, target or version")
         for statement in _DDL:
             connection.execute(statement)
         row = connection.execute("SELECT version,binding FROM rv_state WHERE singleton=1").fetchone()
@@ -181,6 +216,21 @@ class RetainedVerifier:
                 "observed_relation_rows": 0, "observed_content_items": 0, "observed_content_bytes": 0,
                 "observed_timeline_rows": 0, "compared_intervals": 0, "descriptor_bytes": 0,
             })))
+            # Additive diagnostics have their own existing cursor row, saved
+            # once per admitted call rather than enlarging every fact's state
+            # write. Old workspaces keep absent counters unknown; never scan
+            # their corpus or invent a zero prefix to backfill diagnostics.
+            self._set_cursor("semantic_work", {
+                "max_source_key_bytes": 0,
+                "current_only_sources": 0, "relation_sources_complete": 0,
+                "relation_fact_visits": 0, "relation_fact_visits_upper_bound": None,
+                "selections_complete": 0, "spans_complete": 0, "span_rows": 0,
+                "span_rows_upper_bound": 0, "span_rows_total": 0, "expected_normalized_rows": 0,
+                "expected_normalized_intervals": 0, "timeline_terms": 0,
+                "timeline_targets": 0, "actual_raw_intervals": 0,
+                "actual_normalized_rows": 0, "actual_normalized_intervals": 0,
+                "endpoint_sources_complete": 0,
+            })
         elif row[0] != VERSION or bytes(row[1]) != _json(binding):
             _fail("verifier checkpoint belongs to another request, target or version")
 
@@ -202,10 +252,45 @@ class RetainedVerifier:
         self.db.execute("INSERT INTO rv_cursor VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
                         (name, _json(value)))
 
+    @staticmethod
+    def _count_work(work, name, amount=1):
+        if work is not None:
+            work[name] += amount
+
     def _input(self):
         self._transaction()
         if self._state()["phase"] != "input":
             _fail("authenticated input is already sealed")
+
+    def _source_id(self, key):
+        row = self.db.execute("SELECT id FROM rv_source WHERE key=?", (_key(key),)).fetchone()
+        if row is None:
+            _fail("field or membership has no authenticated source")
+        return row[0]
+
+    def _term_id(self, term, *, create=False):
+        raw = _json(term)
+        row = self.db.execute("SELECT id FROM rv_term WHERE key=?", (raw,)).fetchone()
+        if row is None and create:
+            if not isinstance(term, list) or not term or term[0] not in {"head", "lexical"}:
+                _fail("temporal term kind is invalid")
+            row = (self.db.execute("INSERT INTO rv_term(key,kind) VALUES(?,?)", (raw, term[0])).lastrowid,)
+        return None if row is None else row[0]
+
+    def _owner_id(self, owner, *, create=False):
+        if type(owner) is not str:
+            _fail("temporal owner is not an exact string")
+        row = self.db.execute("SELECT id FROM rv_owner WHERE value=?", (owner,)).fetchone()
+        if row is None and create:
+            row = (self.db.execute("INSERT INTO rv_owner(value) VALUES(?)", (owner,)).lastrowid,)
+        return None if row is None else row[0]
+
+    def _value_id(self, value, *, create=False):
+        raw = _json(value)
+        row = self.db.execute("SELECT id FROM rv_value WHERE value=?", (raw,)).fetchone()
+        if row is None and create:
+            row = (self.db.execute("INSERT INTO rv_value(value) VALUES(?)", (raw,)).lastrowid,)
+        return None if row is None else row[0]
 
     def _extracted_header(self, source_id):
         row = self.db.execute("SELECT metadata_sha256,current_at_cut FROM rebuild_source_item "
@@ -321,7 +406,7 @@ class RetainedVerifier:
         if field is None:
             _fail("independent extractor field inventory is absent")
         cursor = self.db.execute("SELECT raw_offset,complete FROM rv_field WHERE source=? AND name=?",
-                                 (_key(key), field[0])).fetchone()
+                                 (self._source_id(key), field[0])).fetchone()
         offset = cursor[0] if cursor is not None else 0
         if (cursor is not None and cursor[1]) or not chunk["offset"] <= offset <= chunk["end"]:
             _fail("partial verifier field cursor differs from its queued chunk")
@@ -462,14 +547,26 @@ class RetainedVerifier:
             _fail("source selection flags are invalid")
         key = [metadata[name] for name in ("project_id", "mission_id", "variant", "kind", "identity", "revision")]
         encoded, raw = _key(key), _json(metadata)
-        prior = self.db.execute("SELECT metadata FROM rv_source WHERE key=?", (encoded,)).fetchone()
+        prior = self.db.execute("SELECT metadata,retained FROM rv_source WHERE key=?", (encoded,)).fetchone()
         if prior is not None and bytes(prior[0]) != raw:
             _fail("one exact source occurrence has conflicting qualification")
-        self.db.execute("INSERT OR IGNORE INTO rv_source VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
+        self.db.execute("INSERT OR IGNORE INTO rv_source(key,owner,key_json,kind,identity,revision,variant,origin,metadata,current,retained) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)", (
             encoded, _key(key[:5]), _json(key), metadata["kind"], metadata["identity"],
             _json(metadata["revision"]), metadata["variant"], origin, raw, int(current), int(retained)))
         self.db.execute("UPDATE rv_source SET current=MAX(current,?),retained=MAX(retained,?) WHERE key=?",
                         (int(current), int(retained), encoded))
+        current_only_delta = int(prior is None and not retained) - int(prior is not None and not prior[1] and retained)
+        if current_only_delta or prior is None:
+            work = self._cursor("semantic_work")
+            if work is not None:
+                self._count_work(work, "current_only_sources", current_only_delta)
+                if "max_source_key_bytes" in work:
+                    # Earned during ordinary authenticated intake, never a
+                    # sampled width or a later whole-source census. Older
+                    # checkpoints lacking this metric remain unknown.
+                    work["max_source_key_bytes"] = max(work["max_source_key_bytes"], len(encoded))
+                self._set_cursor("semantic_work", work)
         # Retention/creation is NOT evidence that a source was ever selected.
         # In particular, retained pre-cutover headless Strategy records do not
         # acquire a synthetic genesis lifetime. Canonical authenticated owner
@@ -488,15 +585,13 @@ class RetainedVerifier:
         scalars, not bytes or the original unexpanded text.
         """
         self._input()
-        encoded = _key(source_key)
+        encoded = self._source_id(source_key)
         if (type(name) is not str or not name or type(body) is not bytes
                 or type(final) is not bool):
             _fail("field chunk shape differs")
         if len(body) > 65536:
             _fail("field transport chunk must be split at the 65536-byte unit boundary")
         _natural(offset)
-        if self.db.execute("SELECT 1 FROM rv_source WHERE key=?", (encoded,)).fetchone() is None:
-            _fail("field chunk has no authenticated source")
         self.db.execute("INSERT OR IGNORE INTO rv_field VALUES(?,?,0,0,0,X'', '',0)", (encoded, name))
         row = self.db.execute("SELECT raw_offset,folded_offset,scalars,pending,tail,complete "
                               "FROM rv_field WHERE source=? AND name=?", (encoded, name)).fetchone()
@@ -534,6 +629,7 @@ class RetainedVerifier:
         state["field_bytes"] += len(body)
         state["facts"] += added_facts
         state["positions"] += added_positions
+        self.db.execute("UPDATE rv_source SET fact_count=fact_count+? WHERE id=?", (added_facts, encoded))
         self._save(state)
 
     def add_ordinary(self, directory, posting_key, value, *, source_key=None, scope=None, selected=True):
@@ -556,11 +652,11 @@ class RetainedVerifier:
                 _fail("immutable source ordinary scope is malformed")
             raw = _json(value)
             prior = self.db.execute("SELECT value FROM rv_source_ordinary WHERE source=? AND scope=? AND key=?",
-                                   (_key(source_key), scope, _key(key))).fetchone()
+                                   (self._source_id(source_key), scope, _key(key))).fetchone()
             if prior is not None and bytes(prior[0]) != raw:
                 _fail("immutable source ordinary memberships conflict")
             self.db.execute("INSERT OR IGNORE INTO rv_source_ordinary VALUES(?,?,?,?)",
-                            (_key(source_key), scope, _key(key), raw))
+                            (self._source_id(source_key), scope, _key(key), raw))
 
     def add_selection(self, kind, identity, lane, cut, revision, *, retired_revision=None, unsearchable=False):
         """Accept a canonical journal selection, never a builder-derived interval.
@@ -597,7 +693,7 @@ class RetainedVerifier:
         prior = self.db.execute("SELECT value FROM rv_expected WHERE role=? AND key=?", (role, encoded)).fetchone()
         if prior is not None and bytes(prior[0]) != raw:
             _fail("source relation has conflicting duplicate keys")
-        self.db.execute("INSERT OR IGNORE INTO rv_expected VALUES(?,?,?,?)", (role, encoded, _json(key), raw))
+        self.db.execute("INSERT OR IGNORE INTO rv_expected VALUES(?,?,?)", (role, encoded, raw))
 
     def finish_sources(self, *, include_timeline=True):
         self._input()
@@ -607,11 +703,18 @@ class RetainedVerifier:
         state["include_timeline"] = bool(include_timeline)
         state["phase"] = "derive_relation"
         self._save(state)
+        work = self._cursor("semantic_work")
+        if work is not None:
+            # Each fact is current once and previous for at most the next
+            # retained source plus intervening current-only variants. This is
+            # a visit bound, not an exact row total or a wall-time estimate.
+            work["relation_fact_visits_upper_bound"] = state["facts"] * (2 + work["current_only_sources"])
+            self._set_cursor("semantic_work", work)
 
-    def _derive_relation(self):
+    def _derive_relation(self, work):
         cursor = self._cursor("relation", {"source": None, "fact": None, "header": False})
         bound = b"" if cursor["source"] is None else _key(cursor["source"])
-        row = self.db.execute("SELECT key,key_json,current,retained FROM rv_source WHERE key>=? "
+        row = self.db.execute("SELECT key,key_json,current,retained,id FROM rv_source WHERE key>=? "
                               "ORDER BY key LIMIT 1", (bound,)).fetchone()
         if row is None:
             return False
@@ -620,9 +723,9 @@ class RetainedVerifier:
             cursor = {"source": key, "fact": None, "header": False}
         owner = key[:5]
         if not cursor["header"]:
-            if self.db.execute("SELECT 1 FROM rv_field WHERE source=? AND complete=0 LIMIT 1", (row[0],)).fetchone():
+            if self.db.execute("SELECT 1 FROM rv_field WHERE source=? AND complete=0 LIMIT 1", (row[4],)).fetchone():
                 _fail("authenticated source field stream is incomplete")
-            if self.db.execute("SELECT 1 FROM rv_field WHERE source=? LIMIT 1", (row[0],)).fetchone() is None:
+            if self.db.execute("SELECT 1 FROM rv_field WHERE source=? LIMIT 1", (row[4],)).fetchone() is None:
                 _fail("authenticated source lacks its field inventory")
             self._put("occurrences", key, {"current": bool(row[2]), "retained": bool(row[3])})
             if row[2]:
@@ -632,15 +735,16 @@ class RetainedVerifier:
             return True
         # Compare sorted source fact sets directly.  This is retained revision
         # ordering, not the scientific selection timeline.
-        prior = self.db.execute("SELECT key FROM rv_source WHERE owner=? AND key<? AND retained=1 "
+        prior = self.db.execute("SELECT id FROM rv_source WHERE owner=? AND key<? AND retained=1 "
                                 "ORDER BY key DESC LIMIT 1", (_key(owner), row[0])).fetchone()
-        prior_key = b"" if prior is None else bytes(prior[0])
+        prior_key = 0 if prior is None else prior[0]
         after = cursor["fact"] or ["", ""]
         candidates = [self.db.execute("SELECT name,gram FROM rv_fact WHERE source=? AND (name,gram)>(?,?) "
                                      "ORDER BY name,gram LIMIT 1", (source, *after)).fetchone()
-                      for source in (row[0], prior_key)]
+                      for source in (row[4], prior_key)]
         facts = min((tuple(value) for value in candidates if value is not None), default=None)
         if facts is None:
+            self._count_work(work, "relation_sources_complete")
             next_row = self.db.execute("SELECT key_json FROM rv_source WHERE key>? ORDER BY key LIMIT 1", (row[0],)).fetchone()
             if next_row is None:
                 return False
@@ -649,17 +753,18 @@ class RetainedVerifier:
         name, gram = facts
         contains = lambda source: self.db.execute("SELECT 1 FROM rv_fact WHERE source=? AND name=? AND gram=?",
                                                   (source, name, gram)).fetchone() is not None
-        present, previous = contains(row[0]), contains(prior_key)
+        present, previous = contains(row[4]), contains(prior_key)
         relation_key = [*owner[:4], name, gram, owner[4]]
         if row[2] and present:
             self._put("current", relation_key, True)
         if row[3] and present != previous:
             self._put("events", [*relation_key, key[5]], present)
         cursor["fact"] = [name, gram]
+        self._count_work(work, "relation_fact_visits")
         self._set_cursor("relation", cursor)
         return True
 
-    def _derive_selection(self):
+    def _derive_selection(self, work):
         after = self._cursor("selection", ["", "", "", -1])
         row = self.db.execute("SELECT kind,identity,lane,cut,revision,retired,unsearchable FROM rv_selection "
                               "WHERE (kind,identity,lane,cut)>(?,?,?,?) ORDER BY kind,identity,lane,cut LIMIT 1", after).fetchone()
@@ -674,23 +779,44 @@ class RetainedVerifier:
                                     "ORDER BY cut LIMIT 1", (kind, identity, lane, cut)).fetchone()
         end = None if following is None else following[0]
         if revision is not None:
-            sources = self.db.execute("SELECT key,origin FROM rv_source WHERE kind=? AND identity=? AND revision=? "
+            sources = self.db.execute("SELECT id,origin,fact_count FROM rv_source WHERE kind=? AND identity=? AND revision=? "
                                       "AND (?='' OR variant=?) ORDER BY key", (kind, identity, revision, lane, lane)).fetchall()
             if not sources and not unsearchable:
                 _fail("selected searchable revision is absent from authenticated source")
             if sources and unsearchable:
                 _fail("unsearchable selection also has a searchable projection")
-            for source, origin in sources:
+            for source, origin, fact_count in sources:
                 if origin > cut:
                     _fail("selection predates its authenticated source origin")
                 self.db.execute("INSERT INTO rv_span(source,born,end) VALUES(?,?,?)", (source, cut, end))
+                if work is not None:
+                    # The canonical extractor supplies its fixed field set.
+                    # This indexed source-local metadata sum never scans facts
+                    # or intervals. Distinct 1/2/3-grams cannot exceed three
+                    # per folded scalar; one additional row carries the head.
+                    scalars = self.db.execute("SELECT COALESCE(SUM(scalars),0) FROM rv_field WHERE source=?",
+                                              (source,)).fetchone()[0]
+                    self._count_work(work, "span_rows_upper_bound", 1 + 3 * scalars)
+                    # Exact before span expansion: lexical intake maintains this
+                    # source-local count atomically with its fact insertions.
+                    self._count_work(work, "span_rows_total", 1 + fact_count)
             state = self._state()
             state["spans"] += len(sources)
             self._save(state)
         self._set_cursor("selection", list(row[:4]))
+        self._count_work(work, "selections_complete")
         return True
 
-    def _raw_interval(self, side, term, owner, value, born, end):
+    def _raw_interval(self, side, term, owner, value, born, end, *, work=None):
+        """Admit every raw span and coalesce exactly, in the cursor transaction.
+
+        Exact dictionaries retain scientific identities once; their private IDs
+        never inherit a native dictionary's identity or order. Two indexed
+        neighbors suffice because committed rows are disjoint and normalized.
+        Overlap/repeated starts are checked BEFORE adjacency can erase a raw
+        boundary, so a replay inside a previously merged span still fails.
+        Arrival order need not be chronological (native pages need not be).
+        """
         _natural(born)
         # The nonsemantic introduction extends the serving horizon by one cut.
         # Native physical fragments may split there without creating a new
@@ -700,16 +826,40 @@ class RetainedVerifier:
             _fail("temporal interval has an invalid end")
         if born > horizon:
             _fail("temporal interval escapes the frozen horizon")
-        try:
-            self.db.execute("INSERT INTO rv_interval_raw VALUES(?,?,?,?,?,?)",
-                            (side, _json(term), owner, _json(value), born, end))
-        except sqlite3.IntegrityError as error:
-            raise VerificationError("temporal interval repeats one exact start") from error
+        if side not in {"expected", "actual"}:
+            _fail("temporal interval side is invalid")
+        term_id = self._term_id(term, create=True)
+        owner_id = self._owner_id(owner, create=True)
+        value_id = self._value_id(value, create=True)
+        prefix = (side, term_id, owner_id)
+        prior = self.db.execute("SELECT born,end,value FROM rv_interval WHERE side=? AND term=? AND owner=? "
+                                "AND born<=? ORDER BY born DESC LIMIT 1", (*prefix, born)).fetchone()
+        following = self.db.execute("SELECT born,end,value FROM rv_interval WHERE side=? AND term=? AND owner=? "
+                                    "AND born>? ORDER BY born LIMIT 1", (*prefix, born)).fetchone()
+        if prior is not None and (prior[0] == born or prior[1] is None or prior[1] > born):
+            _fail("temporal intervals overlap or repeat")
+        if following is not None and (end is None or end > following[0]):
+            _fail("temporal intervals overlap or repeat")
+        delta = 1
+        if prior is not None and prior[1] == born and prior[2] == value_id:
+            self.db.execute("DELETE FROM rv_interval WHERE side=? AND term=? AND owner=? AND born=?",
+                            (*prefix, prior[0]))
+            born = prior[0]
+            delta -= 1
+        if following is not None and end == following[0] and following[2] == value_id:
+            self.db.execute("DELETE FROM rv_interval WHERE side=? AND term=? AND owner=? AND born=?",
+                            (*prefix, following[0]))
+            end = following[1]
+            delta -= 1
+        self.db.execute("INSERT INTO rv_interval VALUES(?,?,?,?,?,?,?)",
+                        (side, term_id, owner_id, value_id, born, end, int(term[0] == "head")))
+        self._count_work(work, side + "_normalized_rows")
+        self._count_work(work, side + "_normalized_intervals", delta)
 
-    def _derive_span(self):
+    def _derive_span(self, work):
         cursor = self._cursor("span", {"id": 0, "fact": None, "head": False})
         row = self.db.execute("SELECT p.id,p.source,p.born,p.end,s.key_json FROM rv_span p "
-                              "JOIN rv_source s ON s.key=p.source WHERE p.id>=? ORDER BY p.id LIMIT 1",
+                              "JOIN rv_source s ON s.id=p.source WHERE p.id>=? ORDER BY p.id LIMIT 1",
                               (max(1, cursor["id"]),)).fetchone()
         if row is None:
             return False
@@ -718,72 +868,53 @@ class RetainedVerifier:
         if cursor["id"] != number:
             cursor = {"id": number, "fact": None, "head": False}
         if not cursor["head"]:
-            self._raw_interval("expected", ["head", *key[:4]], key[4], key, born, end)
+            self._raw_interval("expected", ["head", *key[:4]], key[4], key, born, end, work=work)
+            self._count_work(work, "span_rows")
             cursor["head"] = True
             self._set_cursor("span", cursor)
             return True
         fact = self.db.execute("SELECT name,gram FROM rv_fact WHERE source=? AND (name,gram)>(?,?) "
                                "ORDER BY name,gram LIMIT 1", (source, *(cursor["fact"] or ["", ""]))).fetchone()
         if fact is None:
+            self._count_work(work, "spans_complete")
             self._set_cursor("span", {"id": number + 1, "fact": None, "head": False})
             return self.db.execute("SELECT 1 FROM rv_span WHERE id>? LIMIT 1", (number,)).fetchone() is not None
-        self._raw_interval("expected", ["lexical", *key[:4], *fact], key[4], PRESENT, born, end)
+        self._raw_interval("expected", ["lexical", *key[:4], *fact], key[4], PRESENT, born, end, work=work)
+        self._count_work(work, "span_rows")
         cursor["fact"] = list(fact)
         self._set_cursor("span", cursor)
         return True
 
-    def _normalize(self, side):
-        cursor = self._cursor("normalize_" + side, {"after": None, "pending": None})
-        after = cursor["after"]
-        parameters = (side,) if after is None else (side, bytes.fromhex(after[0]), after[1], after[2])
-        row = self.db.execute("SELECT term,owner,value,born,end FROM rv_interval_raw WHERE side=?" +
-                              ("" if after is None else " AND (term,owner,born)>(?,?,?)") +
-                              " ORDER BY term,owner,born LIMIT 1", parameters).fetchone()
-        pending = cursor["pending"]
-        if row is None:
-            if pending is not None:
-                self.db.execute("INSERT INTO rv_interval VALUES(?,?,?,?,?,?)", (side, bytes.fromhex(pending[0]),
-                                pending[1], bytes.fromhex(pending[2]), pending[3], pending[4]))
-                cursor["pending"] = None
-                self._set_cursor("normalize_" + side, cursor)
-            return False
-        item = [bytes(row[0]).hex(), row[1], bytes(row[2]).hex(), row[3], row[4]]
-        if pending is not None and pending[:2] == item[:2]:
-            if pending[4] is None or item[3] < pending[4]:
-                _fail("temporal intervals overlap or repeat")
-            if pending[2] == item[2] and pending[4] == item[3]:
-                pending[4] = item[4]
-            else:
-                self.db.execute("INSERT INTO rv_interval VALUES(?,?,?,?,?,?)", (side, bytes.fromhex(pending[0]),
-                                pending[1], bytes.fromhex(pending[2]), pending[3], pending[4]))
-                pending = item
-        else:
-            if pending is not None:
-                self.db.execute("INSERT INTO rv_interval VALUES(?,?,?,?,?,?)", (side, bytes.fromhex(pending[0]),
-                                pending[1], bytes.fromhex(pending[2]), pending[3], pending[4]))
-            pending = item
-        cursor = {"after": [item[0], item[1], item[3]], "pending": pending}
-        self._set_cursor("normalize_" + side, cursor)
-        return True
+    def _normalize(self, side, work):
+        # Raw spans were individually checked/coalesced at admission. Retain
+        # this named transition for progress/continuity, not a second corpus.
+        return False
 
-    def derive_step(self, *, max_units=128, deadline_monotonic=None, stop_requested=None):
+    def derive_step(self, *, max_units=128, deadline_monotonic=None, stop_requested=None, stop_before=None):
         """Checkpointable derivation; each unit is one fact/span/interval row."""
         self._transaction()
+        admit_derivation_boundary(self.db, stop_before)
         if type(max_units) is not int or max_units <= 0:
             _fail("derivation budget must be positive")
         state = self._state()
         handlers = {"derive_relation": (self._derive_relation, "derive_selections"),
                     "derive_selections": (self._derive_selection, "derive_spans"),
                     "derive_spans": (self._derive_span, "normalize_expected"),
-                    "normalize_expected": (lambda: self._normalize("expected"), "observe")}
+                    "normalize_expected": (lambda work: self._normalize("expected", work), "observe")}
+        work = self._cursor("semantic_work")
         completed = 0
         while state["phase"] in handlers and completed < max_units:
+            # Test before the handler, including a successor reached inside
+            # this same batch. The exact span denominator is now durable with
+            # its selection cursor; no span expansion is admitted here.
+            if state["phase"] == stop_before:
+                break
             if stop_requested is not None and stop_requested():
                 break
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 break
             handler, successor = handlers[state["phase"]]
-            has_more = handler()
+            has_more = handler(work)
             state = self._state()
             if not has_more:
                 if state["phase"] == "derive_relation" and not state.get("include_timeline", True):
@@ -792,12 +923,14 @@ class RetainedVerifier:
             completed += 1
             state["units"] += 1
             self._save(state)
+        if work is not None:
+            self._set_cursor("semantic_work", work)
         return self.progress()
 
     def progress(self):
         state = self._state()
         semantic_complete = all(state[name] for name in ("relation_done", "timeline_done", "content_done"))
-        return {"contract": "research_core.retained_verifier_progress.v1", **state,
+        return {"contract": "research_core.retained_verifier_progress.v1", **state, **(self._cursor("semantic_work") or {}),
                 "timeline_phase": self._cursor("observe_timeline", {"stage": "terms"})["stage"],
                 "phase": "semantic_complete" if semantic_complete else state["phase"],
                 "semantic_complete": semantic_complete,
@@ -864,7 +997,7 @@ class RetainedVerifier:
                 if not isinstance(value, Mapping) or set(value) != {"source", "current", "retained"}:
                     _fail("native occurrence qualification shape differs")
                 _digest(value["source"])
-                self.db.execute("INSERT INTO rv_content(source,digest) VALUES(?,?)", (encoded, value["source"]))
+                self.db.execute("INSERT INTO rv_content(source,digest) VALUES(?,?)", (self._source_id(item["key"]), value["source"]))
                 value = {name: value[name] for name in ("current", "retained")}
             elif role == "ordinary" and self.db.execute("SELECT 1 FROM rv_expected_json WHERE key=?", (encoded,)).fetchone():
                 metadata = value.get("metadata") if isinstance(value, Mapping) else None
@@ -934,12 +1067,12 @@ class RetainedVerifier:
         self.db.execute("UPDATE rv_json_check SET offset=?,checked=? WHERE key=?", (end, not more, key))
         return len(body)
 
-    def _temporal_item(self, role, item):
+    def _temporal_item(self, role, item, *, work=None):
         if role == "terms":
             if set(item) != {"key", "value"} or not _natural(item["value"]):
                 _fail("native temporal term shape differs")
-            term = _json(item["key"])
-            if self.db.execute("SELECT 1 FROM rv_interval WHERE side='expected' AND term=? LIMIT 1", (term,)).fetchone() is None:
+            term = self._term_id(item["key"])
+            if term is None or self.db.execute("SELECT 1 FROM rv_interval WHERE side='expected' AND term=? LIMIT 1", (term,)).fetchone() is None:
                 _fail("native temporal term has no source interval")
             self.db.execute("INSERT INTO rv_native_term VALUES(?,?)", (str(item["value"]), term))
         elif role == "targets":
@@ -948,10 +1081,10 @@ class RetainedVerifier:
             digest, target = _digest(item["key"][0]), item["value"]
             if hashlib.sha256(_key(target)).hexdigest() != digest:
                 _fail("native temporal target digest differs from canonical occurrence")
-            raw = _json(target)
-            if self.db.execute("SELECT 1 FROM rv_interval WHERE side='expected' AND value=? LIMIT 1", (raw,)).fetchone() is None:
+            value = self._value_id(target)
+            if value is None or self.db.execute("SELECT 1 FROM rv_interval WHERE side='expected' AND head=1 AND value=? LIMIT 1", (value,)).fetchone() is None:
                 _fail("native temporal target has no selected source interval")
-            self.db.execute("INSERT INTO rv_native_target VALUES(?,?)", (digest, raw))
+            self.db.execute("INSERT INTO rv_native_target VALUES(?,?)", (digest, value))
         else:
             if set(item) != {"page_id", "term", "owner", "born", "end", "value"}:
                 _fail("native temporal fragment shape differs")
@@ -959,12 +1092,12 @@ class RetainedVerifier:
             _natural(item["term"])
             if type(item["owner"]) is not list or len(item["owner"]) != 1 or type(item["owner"][0]) is not str:
                 _fail("native temporal owner shape differs")
-            found = self.db.execute("SELECT key FROM rv_native_term WHERE id=?", (str(item["term"]),)).fetchone()
+            found = self.db.execute("SELECT t.key FROM rv_native_term n JOIN rv_term t ON t.id=n.term WHERE n.id=?", (str(item["term"]),)).fetchone()
             if found is None:
                 _fail("native temporal fragment references an absent term")
             term, owner = _load(found[0]), item["owner"][0]
             if term[0] == "head":
-                found = self.db.execute("SELECT value FROM rv_native_target WHERE digest=?", (item["value"],)).fetchone()
+                found = self.db.execute("SELECT v.value FROM rv_native_target n JOIN rv_value v ON v.id=n.value WHERE n.digest=?", (item["value"],)).fetchone()
                 if found is None:
                     _fail("native temporal head references an absent target")
                 value = _load(found[0])
@@ -974,7 +1107,7 @@ class RetainedVerifier:
                 value = PRESENT
             else:
                 _fail("native temporal value has the wrong kind")
-            self._raw_interval("actual", term, owner, value, item["born"], item["end"])
+            self._raw_interval("actual", term, owner, value, item["born"], item["end"], work=work)
 
     def observe_timeline_step(self, index, *, limit=128, max_units=128,
                               deadline_monotonic=None, stop_requested=None):
@@ -995,12 +1128,13 @@ class RetainedVerifier:
             _fail("native temporal horizon differs from its exact retained binding")
         cursor = self._cursor("observe_timeline", {"stage": "terms", "native": None, "after": None})
         stage = cursor["stage"]
+        work = self._cursor("semantic_work")
         if stage in ("terms", "targets", "fragments"):
             page = index.audit_temporal(stage, after=cursor["native"], limit=limit)
             self._page(page, cursor["native"])
             for item in page["items"]:
                 try:
-                    self._temporal_item(stage, item)
+                    self._temporal_item(stage, item, work=work)
                 except sqlite3.IntegrityError as error:
                     raise VerificationError("native temporal export repeats dictionary or interval identity") from error
             if page["has_more"]:
@@ -1012,12 +1146,14 @@ class RetainedVerifier:
                 cursor.update(stage={"terms": "targets", "targets": "fragments", "fragments": "normalize"}[stage], native=None)
             state["units"] += len(page["items"]) + 1
             state["observed_timeline_rows"] = state.get("observed_timeline_rows", 0) + len(page["items"])
+            self._count_work(work, {"terms": "timeline_terms", "targets": "timeline_targets",
+                                    "fragments": "actual_raw_intervals"}[stage], len(page["items"]))
         elif stage == "normalize":
             for _ in range(max_units):
                 if stopped():
                     break
                 state["units"] += 1
-                if not self._normalize("actual"):
+                if not self._normalize("actual", work):
                     cursor.update(stage="compare", after=None)
                     break
         elif stage == "compare":
@@ -1026,7 +1162,7 @@ class RetainedVerifier:
                     break
                 after = cursor["after"]
                 suffix = "" if after is None else " AND (term,owner,born)>(?,?,?)"
-                args = () if after is None else (bytes.fromhex(after[0]), after[1], after[2])
+                args = () if after is None else tuple(after)
                 query = "SELECT term,owner,value,born,end FROM rv_interval WHERE side=?" + suffix + " ORDER BY term,owner,born LIMIT 1"
                 expected = self.db.execute(query, ("expected", *args)).fetchone()
                 actual = self.db.execute(query, ("actual", *args)).fetchone()
@@ -1037,7 +1173,7 @@ class RetainedVerifier:
                     cursor["stage"] = "endpoint"
                     break
                 state["compared_intervals"] = state.get("compared_intervals", 0) + 1
-                cursor["after"] = [bytes(expected[0]).hex(), expected[1], expected[3]]
+                cursor["after"] = [expected[0], expected[1], expected[3]]
         elif stage == "endpoint":
             # This separate anti-join is indexed by the owner/source relation.
             # It validates extraction selection semantics, not just candidate
@@ -1050,14 +1186,19 @@ class RetainedVerifier:
                 cursor["stage"] = "done"
             else:
                 key = _load(row[0])
-                selected = self.db.execute("SELECT value FROM rv_interval WHERE side='expected' AND term=? "
-                                          "AND owner=? AND end IS NULL", (_json(["head", *key[:4]]), key[4])).fetchone()
+                selected = self.db.execute("SELECT v.value FROM rv_interval i JOIN rv_value v ON v.id=i.value "
+                                          "WHERE i.side='expected' AND i.head=1 AND i.term=? "
+                                          "AND i.owner=? AND i.end IS NULL",
+                                          (self._term_id(["head", *key[:4]]), self._owner_id(key[4]))).fetchone()
                 current = selected is not None and bytes(selected[0]) == _json(key)
                 if bool(row[1]) != current:
                     _fail("source-derived timeline endpoint differs from authenticated current selection")
                 self._set_cursor("endpoint", key)
+                self._count_work(work, "endpoint_sources_complete")
             state["units"] += 1
         self._set_cursor("observe_timeline", cursor)
+        if work is not None:
+            self._set_cursor("semantic_work", work)
         self._save(state)
         return self.progress()
 
@@ -1090,16 +1231,16 @@ class RetainedVerifier:
             return self.progress()
         if not state["relation_done"]:
             _fail("complete occurrence relation must precede content qualification")
-        row = self.db.execute("SELECT c.source,c.digest,length(s.metadata) FROM rv_content c JOIN rv_source s ON s.key=c.source "
+        row = self.db.execute("SELECT c.source,c.digest,length(s.metadata) FROM rv_content c JOIN rv_source s ON s.id=c.source "
                               "WHERE c.checked=0 ORDER BY c.source LIMIT 1").fetchone()
         if row is None:
             state["content_done"] = True
             self._save(state)
             return self.progress()
-        source, digest, metadata_length = bytes(row[0]), row[1], row[2]
-        cursor = self._cursor("content", {"source": source.hex(), "kind": "metadata", "field": None,
+        source, digest, metadata_length = row[0], row[1], row[2]
+        cursor = self._cursor("content", {"source": source, "kind": "metadata", "field": None,
                                          "native": None, "offset": 0, "scalars": 0, "key": None})
-        if cursor["source"] != source.hex():
+        if cursor["source"] != source:
             _fail("content checkpoint belongs to another occurrence")
         kind, field = cursor["kind"], cursor["field"]
         page = index.audit_content(source=digest, kind=kind, field=field, after=cursor["native"], limit_bytes=limit_bytes)
@@ -1116,7 +1257,7 @@ class RetainedVerifier:
                     raise VerificationError("native content byte stream is malformed") from error
                 if not chunk or len(chunk) > limit_bytes:
                     _fail("native content byte stream failed its bounded advancement")
-                expected = (bytes(self.db.execute("SELECT substr(metadata,?,?) FROM rv_source WHERE key=?",
+                expected = (bytes(self.db.execute("SELECT substr(metadata,?,?) FROM rv_source WHERE id=?",
                             (cursor["offset"] + 1, len(chunk), source)).fetchone()[0]) if kind == "metadata"
                             else self._text_slice(source, field, cursor["offset"], len(chunk)))
                 if chunk != expected:
@@ -1226,7 +1367,7 @@ class RetainedVerifier:
             if next_field is None:
                 self.db.execute("UPDATE rv_content SET checked=1 WHERE source=?", (source,))
                 next_source = self.db.execute("SELECT source FROM rv_content WHERE checked=0 ORDER BY source LIMIT 1").fetchone()
-                cursor.update(source=None if next_source is None else bytes(next_source[0]).hex(), kind="metadata", field=None,
+                cursor.update(source=None if next_source is None else next_source[0], kind="metadata", field=None,
                               native=None, offset=0, scalars=0, key=None)
                 return
             field = next_field[0]
@@ -1260,14 +1401,14 @@ def _feed_projection(verifier, scope, source):
                                           source_key=key, scope=short, selected=selected_scope == scope)
         for name, text in fields.items():
             existing = verifier.db.execute("SELECT complete,folded_offset FROM rv_field WHERE source=? AND name=?",
-                                           (_key(key), name)).fetchone()
+                                           (verifier._source_id(key), name)).fetchone()
             if existing is not None:
                 if not existing[0]:
                     _fail("ordinary source audit repeated an unfinished field")
                 offset = 0
                 for start in range(0, len(text), 16384):
                     folded = text[start:start + 16384].casefold().encode("utf-8")
-                    if verifier._text_slice(_key(key), name, offset, len(folded)) != folded:
+                    if verifier._text_slice(verifier._source_id(key), name, offset, len(folded)) != folded:
                         _fail("repeated source occurrence has different projected text")
                     offset += len(folded)
                 if offset != existing[1]:

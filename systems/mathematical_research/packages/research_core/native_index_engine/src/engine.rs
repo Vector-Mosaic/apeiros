@@ -81,12 +81,16 @@ pub struct State {
     metrics: BTreeMap<String, u64>,
     bulk_driver: Option<crate::bulk_prepare::Driver>,
     bulk_assembly: Option<crate::bulk_packed::Shared>,
+    graph_audit_cache: graph_audit::Cache,
 }
 struct Stage { base: Option<Descriptor>, manifest: Manifest, next_page: u64, token: u64, poisoned: bool, temporal_import:Option<TemporalImport>, save_content:Option<save_content::Driver> }
 
 impl State {
     pub fn dispatch(&mut self, db: Db, op: i32, args: &[Value]) -> Result<Value> {
-        match op {
+        // Audit residency never carries authority into a writer or control
+        // operation. Statistics reads do not discard the object being measured.
+        if !matches!(op, 2 | 7) { self.graph_audit_cache.invalidate(); }
+        let result = (|| match op {
             6 if args.len() == 1 => {
                 if self.stage.is_some() || self.folder.is_some() { return Err("configuration is once per fresh connection".into()); }
                 let folder = model::Folder::from_config(args[0].clone())?;
@@ -112,6 +116,7 @@ impl State {
                     if let Some(value) = value { self.metrics.insert(name.into(), value); }
                     else { self.metrics.remove(name); }
                 }
+                self.graph_audit_cache.record_gauges(&mut self.metrics);
                 Ok(json!({"counters":self.metrics,"staged":self.stage.is_some()}))
             },
             _ if self.folder.is_none() => Err("native index is not configured".into()),
@@ -134,7 +139,9 @@ impl State {
                 rebuild_manifest::dispatch(db, &self.profile, &args[0], self.bulk_assembly.clone())
             },
             _ => Err("unknown closed native index operation/arity".into()),
-        }
+        })();
+        if result.is_err() { self.graph_audit_cache.invalidate(); }
+        result
     }
     fn configure_schema(db: Db) -> Result<()> {
         // This owner is called only by explicit disposable import, never on read.
@@ -1181,7 +1188,7 @@ impl State {
         if op.starts_with("audit_")&&(overlay||self.stage.is_some()) {return Err("complete audit/export requires a committed view without a pending native writer".into());}
         let mut view=View{db,overlay,next_page:&mut next_page,metrics:&mut self.metrics,work:None};
         if matches!(op,"audit_graph_roots"|"audit_graph_node"|"audit_graph_inventory") {
-            return graph_audit::read(&mut view,&manifest,request);
+            return graph_audit::read(&mut view,&manifest,request,&mut self.graph_audit_cache);
         }
         if op=="audit_content" {return content::audit_content(&mut view,request);}
         if op=="json_value" {return content::json_value(&mut view,request);}

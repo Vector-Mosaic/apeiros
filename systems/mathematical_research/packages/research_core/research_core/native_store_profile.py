@@ -20,7 +20,8 @@ import stat
 
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from . import workspace_schema as schema
-from .native_store import FORMAT_ID, bridge_for, is_native_descriptor, validate_descriptor
+from .native_store import (FORMAT_ID, bridge_for, is_native_descriptor, validate_descriptor,
+                          validate_reader_for_producer)
 from .owner_content_projection import projection_profile_digest
 
 TAG = "research-core-native-store-v1"
@@ -187,7 +188,7 @@ def _validate_source_tail(value):
     return dict(value)
 
 
-def _job_request(connection, request_sha256, source_tail, bridge):
+def _job_request(connection, request_sha256, source_tail, bridge, *, producer_native_sha256=None):
     from .retained_rebuild_contract import MAX_REQUEST_BYTES, request_digest, validate_request
     row = connection.execute("SELECT request_sha256,length(CAST(request_json AS BLOB)) FROM rhx_rebuild_job WHERE singleton=1").fetchone()
     if row is None or row[0] != request_sha256 or not 0 < row[1] <= MAX_REQUEST_BYTES:
@@ -197,12 +198,13 @@ def _job_request(connection, request_sha256, source_tail, bridge):
     if (canonical_json_bytes(request).decode("utf-8") != raw or request_digest(request) != request_sha256
             or any(request["source"][key] != source_tail[key] for key in (
                 "project_id", "project_commit", "root_digest", "transition_head_digest", "canonical_authority_digest"))
-            or request["software"]["native_sha256"] != bridge.library_sha256
+            or request["software"]["native_sha256"] != (
+                bridge.library_sha256 if producer_native_sha256 is None else producer_native_sha256)
             # The retained request binds semantic projection independently of
             # the native physical profile carried by its index descriptor.
             or request["software"]["projection_digest"] != projection_profile_digest()
             or request["software"]["format_id"] != FORMAT_ID):
-        _fail("publication request differs from its source or admitted native implementation")
+        _fail("publication request differs from its source, producer or projection")
     return request
 
 
@@ -271,7 +273,7 @@ def witness(connection):
             or payload.sha256 != row["witness_sha256"]
             or type(value["contract_version"]) is not int or value["contract_version"] != 1
             or value["profile"] != TAG or value["format_id"] != FORMAT_ID
-            or value["native_sha256"] != bridge.library_sha256
+            or not _is_digest(value["native_sha256"])
             or not _is_digest(value["request_sha256"]) or not _is_digest(value["extraction_closure_sha256"])
             or type(value["source_project_commit"]) is not int or value["source_project_commit"] < 0
             or value["source_schema_contract"] != schema.registered_schema_contract(12)):
@@ -280,7 +282,12 @@ def witness(connection):
     if descriptor["generation"] != 1:
         _fail("initial descriptor is not the native construction generation")
     source_tail = _verify_source_root_link(connection, value)
-    _job_request(connection, value["request_sha256"], source_tail, bridge)
+    _job_request(connection, value["request_sha256"], source_tail, bridge,
+                 producer_native_sha256=value["native_sha256"])
+    try:
+        validate_reader_for_producer(bridge, value["native_sha256"])
+    except ValueError as exc:
+        _fail(str(exc))
     old, boundary = value["source_project_commit"], value["source_project_commit"] + 1
     previous = connection.execute("SELECT * FROM project_commit WHERE commit_no=?", (old,)).fetchone()
     current = connection.execute("SELECT * FROM project_commit WHERE commit_no=?", (boundary,)).fetchone()

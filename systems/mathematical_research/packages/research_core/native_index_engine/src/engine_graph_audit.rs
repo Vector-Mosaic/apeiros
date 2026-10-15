@@ -1,7 +1,8 @@
 //! Bounded structural probes for a durable, externally checkpointed verifier.
 //!
-//! Every request authenticates one bounded physical object (and fixed-height
-//! dictionary lookups), never a subtree. The caller persists the returned rows,
+//! Every request proves one bounded physical object (and fixed-height dictionary
+//! lookups), never a subtree. A protected immutable read snapshot may retain one
+//! validated temporal object across pagination. The caller persists returned rows,
 //! frontier and cursor together. It owns exhaustive reachability/refcounts,
 //! cross-page relations and temporal incoming-rectangle coverage. A successful
 //! probe is deliberately NOT a complete graph or scientific-relation verdict.
@@ -13,18 +14,245 @@ use std::cell::RefCell;
 const CONTRACT: &str = "rhx.graph-probe.v1";
 const MAX_ROWS: usize = 128;
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+const OWNER_CACHE_ENTRIES: usize = 2048;
+const OWNER_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// A byte-bounded cache of already authenticated canonical identities. Numeric
+/// owner order is NEVER substituted for canonical byte order. Oversized working
+/// sets evict facts, not checks; a miss always uses the existing dictionary owner.
+#[derive(Default)]
+struct DictionaryCache {
+    compact: crate::compact_dictionary::ReadCache,
+    owners: BTreeMap<OwnerId, Vec<u8>>,
+    owner_bytes: usize,
+    owner_hits: u64,
+    owner_misses: u64,
+    owner_binding: Option<(
+        u64,
+        Option<pages::Root>,
+        Option<pages::Root>,
+        Option<pages::Root>,
+    )>,
+}
+impl DictionaryCache {
+    fn owner<I: PageIo + ?Sized>(
+        &mut self,
+        io: &mut I,
+        t: &TemporalState,
+        id: OwnerId,
+    ) -> Result<Vec<u8>> {
+        let binding = (
+            t.compact.owners.next_id,
+            t.compact.owners.by_digest.clone(),
+            t.compact.owners.by_id.clone(),
+            t.owner_keys.clone(),
+        );
+        if self.owner_binding.as_ref() != Some(&binding) {
+            self.owners.clear();
+            self.owner_bytes = 0;
+            self.owner_binding = Some(binding);
+        }
+        if let Some(raw) = self.owners.get(&id) {
+            self.owner_hits += 1;
+            return Ok(raw.clone());
+        }
+        self.owner_misses += 1;
+        let raw = t.compact.owner_bytes(io, t.owner_keys.as_ref(), id)?;
+        if raw.len() <= OWNER_CACHE_BYTES {
+            if self.owners.len() >= OWNER_CACHE_ENTRIES
+                || self.owner_bytes + raw.len() > OWNER_CACHE_BYTES
+            {
+                self.owners.clear();
+                self.owner_bytes = 0;
+            }
+            self.owner_bytes += raw.len();
+            self.owners.insert(id, raw.clone());
+        }
+        Ok(raw)
+    }
+    fn term<I: PageIo + ?Sized>(&mut self, io: &mut I, t: &TemporalState, term: u64) -> Result<()> {
+        self.compact
+            .validate_term(&t.compact, io, t.terms.as_ref(), term)
+    }
+    fn value<I: PageIo + ?Sized>(
+        &mut self,
+        io: &mut I,
+        t: &TemporalState,
+        term: u64,
+        id: tc::ValueId,
+    ) -> Result<[u8; 32]> {
+        self.compact.value_hash(
+            &t.compact,
+            io,
+            t.terms.as_ref(),
+            t.targets.as_ref(),
+            term,
+            id,
+        )
+    }
+}
+
+/// The target is independently protected by the evaluator. Native reuse also
+/// requires SQLite's immutable/read-only flag, a read transaction, a single-link
+/// nonwritable regular file, and unchanged OS identity before AND after a call.
+/// Unsupported platforms/callers retain per-call checking, not weaker binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceStamp {
+    path: std::path::PathBuf,
+    identity: [u64; 8],
+    protected: bool,
+}
+impl SourceStamp {
+    #[cfg(unix)]
+    fn observe(db: Db) -> Result<Option<Self>> {
+        use std::os::unix::fs::MetadataExt;
+        let Some(path) = db.immutable_read_path() else {
+            return Ok(None);
+        };
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|_| "graph immutable source metadata is unavailable")?;
+        Ok(Some(Self {
+            path,
+            identity: [
+                metadata.dev(),
+                metadata.ino(),
+                metadata.len(),
+                u64::from(metadata.mode()),
+                metadata.mtime() as u64,
+                metadata.mtime_nsec() as u64,
+                metadata.ctime() as u64,
+                metadata.ctime_nsec() as u64,
+            ],
+            protected: metadata.file_type().is_file()
+                && metadata.nlink() == 1
+                && metadata.mode() & 0o222 == 0,
+        }))
+    }
+    #[cfg(not(unix))]
+    fn observe(_db: Db) -> Result<Option<Self>> {
+        Ok(None)
+    }
+}
+
+struct PreparedTemporal {
+    node: Node,
+    intervals: Vec<Value>,
+    summary: Value,
+}
+
+/// One object, at most one format-bounded node plus <=2*slots+1 scalar epochs.
+/// Expanded corpus rows are never retained. Connection teardown discards this
+/// optimization; the external verifier's committed cursor remains authoritative.
+#[derive(Default)]
+pub(super) struct Cache {
+    source: Option<(usize, SourceStamp)>,
+    manifest: Option<Descriptor>,
+    poisoned: bool,
+    dictionaries: DictionaryCache,
+    prepared: Option<PreparedTemporal>,
+    validations: u64,
+    reuses: u64,
+}
+impl Cache {
+    pub(super) fn record_gauges(&self, metrics: &mut BTreeMap<String, u64>) {
+        for counter in [
+            "graph_page_loads",
+            "graph_owner_cache_hits",
+            "graph_owner_cache_misses",
+            "graph_temporal_rows_emitted",
+        ] {
+            metrics.entry(counter.into()).or_default();
+        }
+        metrics.insert(
+            "graph_owner_cache_bytes".into(),
+            self.dictionaries.owner_bytes as u64,
+        );
+        metrics.insert(
+            "graph_owner_cache_entries".into(),
+            self.dictionaries.owners.len() as u64,
+        );
+        metrics.insert(
+            "graph_owner_cache_limit_bytes".into(),
+            OWNER_CACHE_BYTES as u64,
+        );
+        metrics.insert(
+            "graph_owner_cache_limit_entries".into(),
+            OWNER_CACHE_ENTRIES as u64,
+        );
+        metrics.insert(
+            "graph_temporal_resident_objects".into(),
+            u64::from(self.prepared.is_some()),
+        );
+        metrics.insert("graph_temporal_object_validations".into(), self.validations);
+        metrics.insert("graph_temporal_object_reuses".into(), self.reuses);
+    }
+    pub(super) fn invalidate(&mut self) {
+        self.manifest = None;
+        self.dictionaries = DictionaryCache::default();
+        self.prepared = None;
+    }
+    fn observe(&mut self, db: Db) -> Result<Option<SourceStamp>> {
+        match SourceStamp::observe(db) {
+            Ok(observed) => Ok(observed),
+            Err(error) => {
+                // Once immutable SQLite has cached a source, losing our ability
+                // to verify that source also requires a fresh connection.
+                self.poisoned |= self.source.is_some();
+                self.invalidate();
+                Err(error)
+            }
+        }
+    }
+    fn bind(
+        &mut self,
+        db: Db,
+        manifest: &Manifest,
+        observed: &Option<SourceStamp>,
+    ) -> Result<bool> {
+        let connection = db.0 as usize;
+        if self.poisoned {
+            return Err("graph immutable source changed; reopen the reader".into());
+        }
+        if let Some((prior, stamp)) = &self.source {
+            if *prior == connection && observed.as_ref() != Some(stamp) {
+                self.poisoned = true;
+                self.invalidate();
+                return Err("graph immutable source changed; reopen the reader".into());
+            }
+            if *prior != connection {
+                self.invalidate();
+                self.source = None;
+            }
+        }
+        let reusable =
+            db.in_transaction() && observed.as_ref().is_some_and(|stamp| stamp.protected);
+        if !reusable {
+            self.invalidate();
+            return Ok(false);
+        }
+        let descriptor = manifest.descriptor()?;
+        if self.manifest.as_ref() != Some(&descriptor) {
+            self.invalidate();
+            self.manifest = Some(descriptor);
+        }
+        self.source = Some((connection, observed.as_ref().unwrap().clone()));
+        Ok(true)
+    }
+}
 
 /// A corrupt size is rejected before copying the SQLite value into Rust. No
 /// operation on this capability can stage or mutate scientific data.
 struct ReadIo {
     db: Db,
     next_page: u64,
+    loads: u64,
 }
 impl PageIo for ReadIo {
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         if id == 0 || id >= self.next_page {
             return Err("graph page ID is outside manifest allocator".into());
         }
+        self.loads += 1;
         let mut q = self.db.prepare(
             "SELECT length(body),substr(body,1,?) FROM rhx_index_pages WHERE id=?",
             &[Bind::Int(pages::MAX_PAGE_BYTES as u64), Bind::Int(id)],
@@ -529,12 +757,17 @@ fn map_node(io: &mut ReadIo, manifest: &Manifest, req: &Request) -> Result<Value
     ))
 }
 
-fn bound_value(io: &mut ReadIo, t: &TemporalState, b: Bound) -> Result<Value> {
+fn bound_value<I: PageIo + ?Sized>(
+    io: &mut I,
+    t: &TemporalState,
+    b: Bound,
+    dictionaries: &mut DictionaryCache,
+) -> Result<Value> {
     Ok(match b {
         Bound::Minus => json!({"kind":"minus"}),
         Bound::Plus => json!({"kind":"plus"}),
         Bound::Key(k) => {
-            json!({"kind":"key","term":k.term,"owner_key_hex":hex(&t.compact.owner_bytes(io,t.owner_keys.as_ref(),k.owner)?)})
+            json!({"kind":"key","term":k.term,"owner_key_hex":hex(&dictionaries.owner(io,t,k.owner)?)})
         }
     })
 }
@@ -601,46 +834,63 @@ fn epochs(node: &Node, latest: u64) -> Result<Vec<Value>> {
     Ok(output)
 }
 
-fn temporal_node(io: &mut ReadIo, manifest: &Manifest, req: &Request) -> Result<Value> {
+fn prepare_temporal<I: PageIo + ?Sized>(
+    io: &mut I,
+    manifest: &Manifest,
+    id: u64,
+    dictionaries: &mut DictionaryCache,
+) -> Result<PreparedTemporal> {
     let t = temporal(manifest)?;
-    let id = req.id.unwrap();
     let raw = crate::temporal_directory::audit_body(io, t.tree.directory.as_ref(), id)?;
     let node = tc::decode(id, &raw, &t.tree.config)?;
     // All closures borrow one read-only IO at a time. Codec validation never
     // retains a borrow across callbacks and each lookup is root-height bounded.
-    let cell = RefCell::new(&mut *io);
+    let cell = RefCell::new((&mut *io, &mut *dictionaries));
     tc::validate_node(
         &node,
         &t.tree.config,
         &mut |owner| {
-            t.compact
-                .owner_bytes(&mut **cell.borrow_mut(), t.owner_keys.as_ref(), owner)
+            let mut borrowed = cell.borrow_mut();
+            let (io, dictionaries) = &mut *borrowed;
+            dictionaries.owner(*io, t, owner)
         },
         &mut |term| {
-            t.compact
-                .validate_term(&mut **cell.borrow_mut(), t.terms.as_ref(), term)
+            let mut borrowed = cell.borrow_mut();
+            let (io, dictionaries) = &mut *borrowed;
+            dictionaries.term(*io, t, term)
         },
         &mut |term, value| {
-            t.compact
-                .value_hash(
-                    &mut **cell.borrow_mut(),
-                    t.terms.as_ref(),
-                    t.targets.as_ref(),
-                    term,
-                    value,
-                )
-                .map(|_| ())
+            let mut borrowed = cell.borrow_mut();
+            let (io, dictionaries) = &mut *borrowed;
+            dictionaries.value(*io, t, term, value).map(|_| ())
         },
     )?;
     drop(cell);
     let intervals = epochs(&node, t.tree.latest_cut)?;
+    let summary = json!({"kind":"temporal_page","id":id,"height":node.height,
+        "lo":bound_value(io,t,node.lo,dictionaries)?,"hi":bound_value(io,t,node.hi,dictionaries)?,
+        "born":node.born,"end":node.end,"q":t.tree.config.q(node.height),"authenticated":true});
+    Ok(PreparedTemporal {
+        node,
+        intervals,
+        summary,
+    })
+}
+
+fn temporal_response<I: PageIo + ?Sized>(
+    io: &mut I,
+    manifest: &Manifest,
+    req: &Request,
+    prepared: &PreparedTemporal,
+    dictionaries: &mut DictionaryCache,
+) -> Result<Value> {
+    let t = temporal(manifest)?;
+    let node = &prepared.node;
+    let intervals = &prepared.intervals;
     let total = node.len() + intervals.len();
     if req.cursor > total {
         return Err("graph temporal cursor exceeds bounded object".into());
     }
-    let summary = json!({"kind":"temporal_page","id":id,"height":node.height,
-        "lo":bound_value(io,t,node.lo)?,"hi":bound_value(io,t,node.hi)?,
-        "born":node.born,"end":node.end,"q":t.tree.config.q(node.height),"authenticated":true});
     let mut batch = Batch::new();
     for at in req.cursor..total {
         let (row, refs) = if at >= node.len() {
@@ -649,16 +899,8 @@ fn temporal_node(io: &mut ReadIo, manifest: &Manifest, req: &Request) -> Result<
             match &node.body {
                 Body::Leaf(rows) => {
                     let r = &rows[at];
-                    let owner = t
-                        .compact
-                        .owner_bytes(io, t.owner_keys.as_ref(), r.key.owner)?;
-                    let digest = t.compact.value_hash(
-                        io,
-                        t.terms.as_ref(),
-                        t.targets.as_ref(),
-                        r.key.term,
-                        r.value,
-                    )?;
+                    let owner = dictionaries.owner(io, t, r.key.owner)?;
+                    let digest = dictionaries.value(io, t, r.key.term, r.value)?;
                     (
                         json!({"type":"leaf","term":r.key.term,"owner_id":r.key.owner.0,
                         "owner_key_hex":hex(&owner),"born":r.born,"end":r.end,
@@ -672,8 +914,8 @@ fn temporal_node(io: &mut ReadIo, manifest: &Manifest, req: &Request) -> Result<
                         return Err("graph temporal child exceeds manifest allocator".into());
                     }
                     (
-                        json!({"type":"branch","child":r.child,"lo":bound_value(io,t,r.lo)?,
-                        "hi":bound_value(io,t,r.hi)?,"born":r.born,"end":r.end,
+                        json!({"type":"branch","child":r.child,"lo":bound_value(io,t,r.lo,dictionaries)?,
+                        "hi":bound_value(io,t,r.hi,dictionaries)?,"born":r.born,"end":r.end,
                         "height":node.height-1}),
                         Vec::new(),
                     )
@@ -686,7 +928,36 @@ fn temporal_node(io: &mut ReadIo, manifest: &Manifest, req: &Request) -> Result<
     }
     // Directory refs, not branch refs, own the physical-body frontier. Branch
     // rows are separate logical incoming edges; do not count them as allocation.
-    Ok(batch.finish(req.cursor, total, summary))
+    Ok(batch.finish(req.cursor, total, prepared.summary.clone()))
+}
+
+fn temporal_node(
+    io: &mut ReadIo,
+    manifest: &Manifest,
+    req: &Request,
+    cache: &mut Cache,
+) -> Result<Value> {
+    let id = req.id.unwrap();
+    if cache
+        .prepared
+        .as_ref()
+        .is_some_and(|prepared| prepared.node.id == id)
+    {
+        cache.reuses += 1;
+    } else {
+        // Do not retain a preceding object's proof if preparation fails.
+        cache.prepared = None;
+        let prepared = prepare_temporal(io, manifest, id, &mut cache.dictionaries)?;
+        cache.validations += 1;
+        cache.prepared = Some(prepared);
+    }
+    temporal_response(
+        io,
+        manifest,
+        req,
+        cache.prepared.as_ref().unwrap(),
+        &mut cache.dictionaries,
+    )
 }
 
 fn blob_edge(role: &str, digest: &str, kind: &str, summary: Value) -> Result<(Value, Vec<Value>)> {
@@ -1027,33 +1298,71 @@ fn inventory(db: Db, manifest: &Manifest, req: &Request) -> Result<Value> {
     )
 }
 
-pub(super) fn read(view: &mut View<'_>, manifest: &Manifest, request: &Value) -> Result<Value> {
+pub(super) fn read(
+    view: &mut View<'_>,
+    manifest: &Manifest,
+    request: &Value,
+    cache: &mut Cache,
+) -> Result<Value> {
     if view.overlay {
         return Err("graph probes require committed immutable view".into());
     }
     let req: Request =
         serde_json::from_value(request.clone()).map_err(|_| "graph probe request shape differs")?;
     req.check()?;
+    let observed = cache.observe(view.db)?;
+    let reusable = cache.bind(view.db, manifest, &observed)?;
+    cache.dictionaries.owner_hits = 0;
+    cache.dictionaries.owner_misses = 0;
     let mut io = ReadIo {
         db: view.db,
         next_page: manifest.next_page,
+        loads: 0,
     };
-    let result = match req.op.as_str() {
-        "audit_graph_roots" => root_summary(manifest),
-        "audit_graph_inventory" => inventory(view.db, manifest, &req),
-        "audit_graph_node" => match req.kind.as_deref().unwrap() {
-            "map_page" => map_node(&mut io, manifest, &req),
-            "temporal_page" => temporal_node(&mut io, manifest, &req),
-            "blob" => blob_node(view.db, &req),
+    let result = (|| {
+        let result = match req.op.as_str() {
+            "audit_graph_roots" => root_summary(manifest),
+            "audit_graph_inventory" => inventory(view.db, manifest, &req),
+            "audit_graph_node" => match req.kind.as_deref().unwrap() {
+                "map_page" => map_node(&mut io, manifest, &req),
+                "temporal_page" => temporal_node(&mut io, manifest, &req, cache),
+                "blob" => blob_node(view.db, &req),
+                _ => unreachable!(),
+            },
             _ => unreachable!(),
-        },
-        _ => unreachable!(),
-    }?;
-    if encode(&result)?.len() > req.byte_limit {
-        return Err("graph complete response exceeds byte budget; increase byte_limit".into());
+        }?;
+        if encode(&result)?.len() > req.byte_limit {
+            return Err("graph complete response exceeds byte budget; increase byte_limit".into());
+        }
+        // Immutable SQLite intentionally does not detect external writes. Do not
+        // return a cached (or newly prepared) proof if its OS source changed.
+        if cache.observe(view.db)? != observed {
+            cache.poisoned = true;
+            return Err("graph immutable source changed; reopen the reader".into());
+        }
+        Ok(result)
+    })();
+    view.count("graph_page_loads", io.loads);
+    view.count("graph_owner_cache_hits", cache.dictionaries.owner_hits);
+    view.count("graph_owner_cache_misses", cache.dictionaries.owner_misses);
+    if let Ok(value) = &result {
+        if req.kind.as_deref() == Some("temporal_page") {
+            view.count(
+                "graph_temporal_rows_emitted",
+                value["rows"].as_array().map_or(0, Vec::len) as u64,
+            );
+        }
     }
-    Ok(result)
+    if result.is_err() || !reusable {
+        cache.invalidate();
+    }
+    cache.record_gauges(view.metrics);
+    result
 }
+
+#[cfg(test)]
+#[path = "engine_graph_audit_cache_tests.rs"]
+mod cache_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1120,14 +1429,16 @@ mod tests {
     #[test]
     fn closed_requests_and_budgets() {
         assert!(request(json!({"op":"audit_graph_roots"})).check().is_ok());
-        assert!(request(json!({"op":"audit_graph_roots","id":1}))
-            .check()
-            .is_err());
-        assert!(request(
-            json!({"op":"audit_graph_node","kind":"temporal_page","id":1,"limit":129})
-        )
-        .check()
-        .is_err());
+        assert!(
+            request(json!({"op":"audit_graph_roots","id":1}))
+                .check()
+                .is_err()
+        );
+        assert!(
+            request(json!({"op":"audit_graph_node","kind":"temporal_page","id":1,"limit":129}))
+                .check()
+                .is_err()
+        );
         assert!(
             request(json!({"op":"audit_graph_inventory","table":"pages","byte_limit":0}))
                 .check()
@@ -1138,9 +1449,10 @@ mod tests {
     fn pagination_preserves_ref_multiplicity_and_replay() {
         let req = request(json!({"op":"audit_graph_node","kind":"blob","digest":"a","limit":1}));
         let mut b = Batch::new();
-        assert!(b
-            .push(&req, json!({"x":1}), vec![blob_ref("a"), blob_ref("a")])
-            .unwrap());
+        assert!(
+            b.push(&req, json!({"x":1}), vec![blob_ref("a"), blob_ref("a")])
+                .unwrap()
+        );
         assert!(!b.push(&req, json!({"x":2}), vec![blob_ref("b")]).unwrap());
         let value = b.finish(0, 2, json!({}));
         assert_eq!(value["refs"].as_array().unwrap().len(), 2);
@@ -1148,9 +1460,11 @@ mod tests {
         assert_eq!(value["complete_graph"], false);
         let mut tiny = req;
         tiny.byte_limit = 1;
-        assert!(Batch::new()
-            .push(&tiny, json!({"x":1}), Vec::new())
-            .is_err());
+        assert!(
+            Batch::new()
+                .push(&tiny, json!({"x":1}), Vec::new())
+                .is_err()
+        );
     }
 
     #[test]

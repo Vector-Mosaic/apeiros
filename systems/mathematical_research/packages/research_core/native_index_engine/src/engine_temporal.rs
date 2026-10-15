@@ -795,17 +795,15 @@ fn selected_binding(
     }
     Ok((identity, binding))
 }
-fn intersection(
-    view: &mut View<'_>,
-    state: &mut TemporalState,
-    cut: u64,
+fn intersection<I: OwnerKeyIo + ?Sized>(
+    reader: &mut temporal::ReadSession<'_, I>,
     terms: &[u64],
     mut lower: Option<Vec<u8>>,
     mut strict: bool,
 ) -> Result<Option<Vec<u8>>> {
     'advance: loop {
         for id in terms {
-            let Some(row) = seek(view, state, cut, *id, lower.as_deref(), strict)? else {
+            let Some(row) = reader.seek(*id, lower.as_deref(), strict)? else {
                 return Ok(None);
             };
             if row.value != PRESENT {
@@ -832,7 +830,7 @@ pub(super) fn read_at_cut(
     folder: &model::Folder,
     request: &Value,
 ) -> Result<Value> {
-    let mut state = manifest
+    let state = manifest
         .temporal
         .clone()
         .ok_or("native descriptor has no completed temporal source history")?;
@@ -920,11 +918,25 @@ pub(super) fn read_at_cut(
             terms.push(id);
         }
     }
+    // One held native read owns all temporal residency. Keep the immutable
+    // manifest/dictionary roots separate from the mutable-reference IO adapter;
+    // neither the context nor any cached assertion survives this read call.
+    let mut owner_keys = state.owner_keys.clone();
+    let mut compact = state.compact.clone();
+    let mut key_view = KeyView {
+        view,
+        keys: &mut owner_keys,
+        compact: &mut compact,
+        cache: ReadCache::default(),
+        terms: state.terms.as_ref(),
+        targets: state.targets.as_ref(),
+    };
+    let mut reader = temporal::ReadSession::new(&mut key_view, &state.tree, cut)?;
     while result.len() <= limit {
         let owner_key = if lexical {
-            intersection(view, &mut state, cut, &terms, lower.clone(), strict)?
+            intersection(&mut reader, &terms, lower.clone(), strict)?
         } else {
-            seek(view, &mut state, cut, head, lower.as_deref(), strict)?.map(|r| r.owner)
+            reader.seek(head, lower.as_deref(), strict)?.map(|r| r.owner)
         };
         let Some(owner_key) = owner_key else {
             break;
@@ -934,9 +946,9 @@ pub(super) fn read_at_cut(
             return Err("temporal owner key is not one canonical identity".into());
         }
         let owner = [scope.as_slice(), decoded.as_slice()].concat();
-        let row = get(view, &mut state, cut, head, &owner_key)?
+        let row = reader.get(head, &owner_key)?
             .ok_or("temporal membership has no selected head")?;
-        let (identity, binding) = selected_binding(view, manifest, &state, &owner, &row, cut)?;
+        let (identity, binding) = selected_binding(reader.io()?.view, manifest, &state, &owner, &row, cut)?;
         let posting = vec![kind.clone(), identity[4].clone(), identity[5].clone()];
         let is_after = after
             .as_ref()
@@ -947,7 +959,7 @@ pub(super) fn read_at_cut(
             .unwrap_or(true);
         if is_after {
             if lexical {
-                if let Some(row) = view.matched_posting(
+                if let Some(row) = reader.io()?.view.matched_posting(
                     &binding,
                     posting,
                     directory[6].as_str().unwrap(),
@@ -957,7 +969,7 @@ pub(super) fn read_at_cut(
                     result.push(row);
                 }
             } else {
-                let source = view.source(&binding)?;
+                let source = reader.io()?.view.source(&binding)?;
                 let value = source
                     .ordinary_retained
                     .first()
@@ -970,6 +982,9 @@ pub(super) fn read_at_cut(
         lower = Some(owner_key);
         strict = true;
     }
+    let loads = reader.finish()?;
+    drop(key_view);
+    view.count("temporal_body_loads", loads);
     Ok(page_result(result, limit))
 }
 

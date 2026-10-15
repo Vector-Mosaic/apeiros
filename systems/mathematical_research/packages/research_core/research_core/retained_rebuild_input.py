@@ -128,7 +128,90 @@ class InputStep:
     done: bool
 
 
-class InputMaterializer:
+class ResumableFileTarget:
+    """Independent fsynced file copies with exact private-cursor recovery.
+
+    The caller durably saves ``target_identity`` before writing any payload and
+    saves its byte/hash cursor only after this owner returns. Publication does
+    not grant workspace readiness. No input or completed payload is deleted.
+    """
+
+    def __init__(self, target: Path | str) -> None:
+        self.target = Path(target)
+        _plain(self.target, directory=True)
+
+    def _part(self, relative: str) -> Path:
+        return self.target / (relative + ".retained-part")
+
+    def _open_part(self, relative: str, state: dict[str, Any]) -> None:
+        destination, part = self.target / relative, self._part(relative)
+        _mkdirs(self.target, destination.parent)
+        if destination.exists():
+            _fail("unbound destination already exists")
+        try:
+            descriptor = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        except FileExistsError:
+            entry = _plain(part)
+            # Only an empty orphan can precede the first durable file identity.
+            if entry.st_size != 0:
+                _fail("unbound nonempty materialization part exists")
+        else:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.flush()
+                os.fsync(stream.fileno())
+            recovery._fsync_directory(part.parent)
+        entry = _plain(part)
+        state["target_identity"] = [entry.st_dev, entry.st_ino]
+
+    def _write_chunk(self, relative: str, state: dict[str, Any], chunk: bytes,
+                     offset: int, *, final: bool) -> None:
+        destination, part = self.target / relative, self._part(relative)
+        # A final rename can survive while its catalog transaction rolls back.
+        published = destination.exists()
+        path = destination if published else part
+        entry = _plain(path)
+        if [entry.st_dev, entry.st_ino] != state["target_identity"] or entry.st_size < offset:
+            _fail("materialized file differs from its durable identity or extent")
+        if published:
+            if not final or entry.st_size != offset + len(chunk):
+                _fail("published file is inconsistent with the resumed final chunk")
+            if recovery._write_bit_present((entry.st_mode,)):
+                _fail("published materialization file is writable")
+            if _read_chunk(path, offset, len(chunk), _identity(entry), protected=False) != chunk:
+                _fail("resumed published tail differs")
+            # The earlier call may have died after rename but before fsync.
+            recovery._fsync_directory(destination.parent)
+            return
+        if not recovery._write_bit_present((entry.st_mode,)):
+            # chmod completed but rename/catalog commit did not. A frozen part
+            # is never reopened writable: reconcile its exact final tail, then
+            # finish the already-bound publication.
+            if (not final or entry.st_size != offset + len(chunk)
+                    or _read_chunk(path, offset, len(chunk), _identity(entry), protected=False) != chunk):
+                _fail("sealed part differs from resumed final chunk")
+            _flush_file(part)
+            os.replace(part, destination)
+            recovery._fsync_directory(destination.parent)
+            return
+        descriptor = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        with os.fdopen(descriptor, "r+b") as stream:
+            opened = os.fstat(stream.fileno())
+            if [opened.st_dev, opened.st_ino] != state["target_identity"]:
+                _fail("part changed while opening")
+            # Trim only this identified part's uncommitted tail after a crash.
+            stream.truncate(offset)
+            stream.seek(offset)
+            stream.write(chunk)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if final:
+            os.chmod(part, stat.S_IMODE(entry.st_mode) & ~0o222)
+            _flush_file(part)
+            os.replace(part, destination)
+            recovery._fsync_directory(destination.parent)
+
+
+class InputMaterializer(ResumableFileTarget):
     """One exact portable input and private, unpublished output database.
 
     ``cursor`` is private durable job state, never public progress JSON: SHA state
@@ -399,76 +482,6 @@ class InputMaterializer:
             copied += size
             if copied >= budget:
                 return
-
-    def _part(self, relative: str) -> Path:
-        return self.target / (relative + ".retained-part")
-
-    def _open_part(self, relative: str, state: dict[str, Any]) -> None:
-        destination, part = self.target / relative, self._part(relative)
-        _mkdirs(self.target, destination.parent)
-        if destination.exists():
-            _fail("unbound destination already exists")
-        try:
-            descriptor = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
-        except FileExistsError:
-            entry = _plain(part)
-            # Only an empty orphan can precede the first durable file identity.
-            if entry.st_size != 0:
-                _fail("unbound nonempty materialization part exists")
-        else:
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.flush()
-                os.fsync(stream.fileno())
-            recovery._fsync_directory(part.parent)
-        entry = _plain(part)
-        state["target_identity"] = [entry.st_dev, entry.st_ino]
-
-    def _write_chunk(self, relative: str, state: dict[str, Any], chunk: bytes,
-                     offset: int, *, final: bool) -> None:
-        destination, part = self.target / relative, self._part(relative)
-        # A final rename can survive while its catalog transaction rolls back.
-        published = destination.exists()
-        path = destination if published else part
-        entry = _plain(path)
-        if [entry.st_dev, entry.st_ino] != state["target_identity"] or entry.st_size < offset:
-            _fail("materialized file differs from its durable identity or extent")
-        if published:
-            if not final or entry.st_size != offset + len(chunk):
-                _fail("published file is inconsistent with the resumed final chunk")
-            if recovery._write_bit_present((entry.st_mode,)):
-                _fail("published materialization file is writable")
-            if _read_chunk(path, offset, len(chunk), _identity(entry), protected=False) != chunk:
-                _fail("resumed published tail differs")
-            # The earlier call may have died after rename but before fsync.
-            recovery._fsync_directory(destination.parent)
-            return
-        if not recovery._write_bit_present((entry.st_mode,)):
-            # chmod completed but rename/catalog commit did not. A frozen part
-            # is never reopened writable: reconcile its exact final tail, then
-            # finish the already-bound publication.
-            if (not final or entry.st_size != offset + len(chunk)
-                    or _read_chunk(path, offset, len(chunk), _identity(entry), protected=False) != chunk):
-                _fail("sealed part differs from resumed final chunk")
-            _flush_file(part)
-            os.replace(part, destination)
-            recovery._fsync_directory(destination.parent)
-            return
-        descriptor = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
-        with os.fdopen(descriptor, "r+b") as stream:
-            opened = os.fstat(stream.fileno())
-            if [opened.st_dev, opened.st_ino] != state["target_identity"]:
-                _fail("part changed while opening")
-            # Trim only this identified part's uncommitted tail after a crash.
-            stream.truncate(offset)
-            stream.seek(offset)
-            stream.write(chunk)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if final:
-            os.chmod(part, stat.S_IMODE(entry.st_mode) & ~0o222)
-            _flush_file(part)
-            os.replace(part, destination)
-            recovery._fsync_directory(destination.parent)
 
     def _cas_step(self, state: dict[str, Any], budget: int) -> None:
         inventory = self.manifest.evidence_inventory

@@ -19,6 +19,7 @@ unsafe extern "C" {
     fn rx_column_int64(stmt: *mut c_void, i: c_int) -> i64;
     fn rx_column_type(stmt: *mut c_void, i: c_int) -> c_int;
     fn rx_get_autocommit(db: *mut c_void) -> c_int;
+    fn rx_immutable_read_filename(db: *mut c_void) -> *const c_char;
     fn rx_changes(db: *mut c_void) -> c_int;
     fn rx_cache_spill_pages(db: *mut c_void) -> c_int;
     fn rx_tempbuf_spill_bytes(db: *mut c_void) -> c_int;
@@ -36,6 +37,16 @@ impl Db {
         format!("native SQLite {operation}: code={} extended={extended} query={query_id}", rc & 255)
     }
     pub fn in_transaction(self) -> bool { unsafe { rx_get_autocommit(self.0) == 0 } }
+    /// The filename is borrowed from SQLite only long enough to copy it. The
+    /// caller still verifies OS identity/protection before reusing audit facts.
+    #[cfg(unix)]
+    pub fn immutable_read_path(self) -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let name = unsafe { rx_immutable_read_filename(self.0) };
+        if name.is_null() { return None; }
+        let raw = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+        Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(raw)))
+    }
     pub fn cache_spill_pages(self) -> Option<u64> {
         u64::try_from(unsafe { rx_cache_spill_pages(self.0) }).ok()
     }

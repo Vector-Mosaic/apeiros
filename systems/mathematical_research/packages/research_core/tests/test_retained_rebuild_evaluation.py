@@ -104,10 +104,11 @@ class RetainedEvaluationTests(unittest.TestCase):
                 "target_descriptor": descriptor, "project_id": request["source"]["project_id"], "source_cut": 17,
                 "target_cut": 18, "target_root_identity": paths.root_identity, "extraction_closure_sha256": "1" * 64,
                 "filesystem_capability_sha256": request["software"]["filesystem_capability_sha256"]}
-            def opened(db, selected):
+            def opened(db, selected, graph_reader=None):
                 return qualification.RetainedQualification.open(source, target, db, index=index, binding=original,
                     source_binding=request["source"], completion=completion, introduction={}, manifest=object(),
-                    target_root=workspace, hash_step=Mock(), frozen_extraction=object(), cas_capability={}, evaluation=selected)
+                    target_root=workspace, hash_step=Mock(), frozen_extraction=object(), cas_capability={}, evaluation=selected,
+                    graph_reader=graph_reader)
             verifier = sqlite3.connect(verifier_path, isolation_level=None)
             verifier.row_factory = sqlite3.Row
             verifier.execute("BEGIN")
@@ -124,6 +125,41 @@ class RetainedEvaluationTests(unittest.TestCase):
             verifier.row_factory = sqlite3.Row
             verifier.execute("BEGIN")
             self.assertEqual(opened(verifier, binding)._state()["units"], 7)
+
+            # A newly admitted native graph reader cannot silently adopt the
+            # original evaluator's durable verification work.
+            from research_core.retained_rebuild_graph_reader import GraphReader
+            from research_core.retained_rebuild_contract import EVALUATION_GRAPH_BINDING_SCHEMA
+            selected = {**binding, "schema": EVALUATION_GRAPH_BINDING_SCHEMA,
+                "graph_reader": {"release_sha": "1" * 40, "native_sha256": "2" * 64,
+                                 "software_receipt_sha256": "3" * 64, "qualification_sha256": "4" * 64}}
+            graph = GraphReader.__new__(GraphReader)
+            graph.binding, graph.descriptor = selected, descriptor
+            graph.library_sha256, graph.profile_digest = "2" * 64, index.bridge.profile_digest
+            with self.assertRaises(qualification.QualificationError):
+                opened(verifier, selected, graph)
+            self.assertEqual(opened(verifier, binding)._state()["units"], 7)
+            # A fresh verifier records the new binding and still accepts only
+            # that exact reader after commit/reopen, without touching the target.
+            alternate_path = root / "graph-verifier.sqlite3"
+            alternate = sqlite3.connect(alternate_path, isolation_level=None)
+            alternate.row_factory = sqlite3.Row
+            alternate.execute("BEGIN")
+            current = opened(alternate, selected, graph)
+            current._save({**current._state(), "units": 9})
+            alternate.execute("COMMIT")
+            alternate.close()
+            alternate = sqlite3.connect(alternate_path, isolation_level=None)
+            stack.callback(alternate.close)
+            alternate.row_factory = sqlite3.Row
+            alternate.execute("BEGIN")
+            self.assertEqual(opened(alternate, selected, graph)._state()["units"], 9)
+            changed = {**selected, "graph_reader": {**selected["graph_reader"], "qualification_sha256": "0" * 64}}
+            graph.binding = changed
+            with self.assertRaises(qualification.QualificationError):
+                opened(alternate, changed, graph)
+            graph.binding = selected
+            self.assertEqual(opened(alternate, selected, graph)._state()["units"], 9)
             with self.assertRaises(qualification.QualificationError):
                 opened(verifier, {**binding, "evaluator_release_sha": "0" * 40})
             self.assertEqual(opened(verifier, binding)._state()["units"], 7)
@@ -302,3 +338,23 @@ class RetainedEvaluationTests(unittest.TestCase):
             self.assertFalse(stopped["qualification_complete"])
             with self.assertRaises(RebuildContractError):
                 validate_evaluation_result({**stopped, "qualification_complete": True})
+            # The extra reader is selected only by a fresh v2 qualification;
+            # primary target/Store admission above still uses the original bridge.
+            from research_core import retained_rebuild_graph_reader
+            from research_core.retained_rebuild_contract import EVALUATION_GRAPH_BINDING_SCHEMA
+            binding.update(schema=EVALUATION_GRAPH_BINDING_SCHEMA,
+                graph_reader={"release_sha": "1" * 40, "native_sha256": "2" * 64,
+                              "software_receipt_sha256": "3" * 64, "qualification_sha256": "4" * 64})
+            graph = Mock()
+            def graph_qualified(job, actual_layout, **kwargs):
+                self.assertIs(kwargs.pop("graph_reader"), graph)
+                qualified(job, actual_layout, **kwargs)
+            qualifier.side_effect = graph_qualified
+            with patch.object(retained_rebuild_graph_reader, "GraphReader", return_value=graph) as graph_open:
+                checked = evaluation.execute("evaluation-qualify", root / "request.json", root / "state",
+                    root / "evaluation", "c" * 32)
+            self.assertTrue(checked["qualification_complete"])
+            self.assertEqual(checked["evaluation_binding_sha256"], evaluation_binding_digest(binding))
+            graph_open.assert_called_once_with(layout, request, binding, descriptor)
+            graph.close.assert_called_once()
+            self.assertEqual(database.read_bytes(), before)

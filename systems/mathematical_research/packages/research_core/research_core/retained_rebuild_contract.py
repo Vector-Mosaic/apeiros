@@ -68,7 +68,9 @@ WORK_UNITS = ("bytes", "journal_rows", "source_rows", "field_bytes", "prepared_c
               "compared_scientific_cells", "hashed_cas_files", "compared_fence_bytes", "observed_cas_files",
               "qualified_artifacts", "authenticated_source_units", "replayed_capture_units",
               "rechecked_cas_objects", "consumed_cas_inventory_records", "consumed_fence_digests",
-              "joined_lifetimes", "processed_memberships", "source_fields", "temporal_epochs", "checked_graph_rows")
+              "joined_lifetimes", "processed_memberships", "source_fields", "temporal_epochs", "checked_graph_rows",
+              "derived_source_facts", "derived_selections", "derived_interval_rows", "normalized_interval_rows",
+              "checked_endpoint_sources")
 STAGES = PHASES + (
     "source_journal", "source_authentication", "capture_replay", "source_projection", "field_preparation",
     "preparation_receipts", "preparation_catalog", "preparation_gram_catalog", "preparation_outputs", "preparation_fields",
@@ -674,6 +676,11 @@ def validate_cleanup(value: Any) -> dict[str, Any] | None:
 # These are component-local extents, not an overall job denominator. Their
 # names are also the only scalar fields projected from private verifier state.
 QUALIFICATION_NUMBERS = {
+    "derive": ("sources", "relation_sources_complete", "relation_fact_visits", "relation_fact_visits_upper_bound",
+        "selections", "selections_complete", "spans", "spans_complete", "span_rows", "span_rows_total", "span_rows_upper_bound",
+        "expected_normalized_rows", "expected_normalized_intervals"),
+    "timeline": ("sources", "timeline_terms", "timeline_targets", "actual_raw_intervals", "actual_normalized_rows",
+        "actual_normalized_intervals", "expected_normalized_intervals", "compared_intervals", "endpoint_sources_complete"),
     "graph": ("objects_discovered", "objects_checked", "discovered_pending", "map_rows_checked", "map_rows_total",
         "temporal_pages_checked", "temporal_pages_total", "domains_checked", "domains_total", "heads_checked", "heads_total",
         "events_checked", "events_total", "root_records_checked", "root_records_total", "targets_checked", "targets_total",
@@ -685,12 +692,18 @@ QUALIFICATION_NUMBERS = {
         "fence_offset", "fence_observed_bytes_total"),
 }
 QUALIFICATION_PHASES = {
+    "derive": ("derive_relation", "derive_selections", "derive_spans", "normalize_expected", "observe", "semantic_complete"),
+    "timeline": ("terms", "targets", "fragments", "normalize", "compare", "endpoint", "done"),
     "graph": ("roots", "walk", "domains", "heads", "events", "root_intervals", "coverage", "targets",
               "inventory:pages", "inventory:blobs", "inventory:blob_refs", "complete"),
     "preservation": ("source", "target", "done"),
     "cas": ("directives", "expectations", "fence", "inventory", "hash", "closure", "complete"),
 }
 _QUALIFICATION_ADVANCEMENT = {
+    "derive": ("relation_sources_complete", "relation_fact_visits", "selections_complete", "spans_complete",
+               "span_rows", "expected_normalized_rows", "expected_normalized_intervals"),
+    "timeline": ("timeline_terms", "timeline_targets", "actual_raw_intervals", "actual_normalized_rows",
+                 "actual_normalized_intervals", "compared_intervals", "endpoint_sources_complete"),
     "graph": ("objects_checked", "map_rows_checked", "temporal_pages_checked", "domains_checked", "heads_checked",
               "events_checked", "root_records_checked", "targets_checked", "edges_checked", "coverage_epochs_checked"),
     "preservation": ("tables_complete", "source_rows", "target_rows", "cells", "bytes", "foreign_keys"),
@@ -706,13 +719,21 @@ def validate_qualification(value: Any) -> dict[str, Any] | None:
     if component not in QUALIFICATION_NUMBERS:
         raise RebuildContractError("invalid qualification component")
     extra = ("last_object", "coverage") if component == "graph" else ("cell",) if component == "preservation" else ()
-    row = _object(value, ("component", "phase") + QUALIFICATION_NUMBERS[component] + extra, "qualification context")
+    width = ("max_source_key_bytes",) if component == "derive" and "max_source_key_bytes" in value else ()
+    row = _object(value, ("component", "phase") + QUALIFICATION_NUMBERS[component] + extra + width, "qualification context")
     if row["phase"] is not None and row["phase"] not in QUALIFICATION_PHASES[component]:
         raise RebuildContractError("invalid qualification component phase")
-    for key in QUALIFICATION_NUMBERS[component]:
+    for key in QUALIFICATION_NUMBERS[component] + width:
         if row[key] is not None:
             _natural(row[key], key)
     pairs = {
+        "derive": (("relation_sources_complete", "sources"), ("relation_fact_visits", "relation_fact_visits_upper_bound"),
+            ("selections_complete", "selections"), ("spans_complete", "spans"), ("span_rows", "span_rows_upper_bound"),
+            ("span_rows", "span_rows_total"), ("span_rows_total", "span_rows_upper_bound"),
+            ("expected_normalized_rows", "span_rows"), ("expected_normalized_intervals", "expected_normalized_rows")),
+        "timeline": (("actual_normalized_rows", "actual_raw_intervals"),
+            ("actual_normalized_intervals", "actual_normalized_rows"), ("compared_intervals", "expected_normalized_intervals"),
+            ("endpoint_sources_complete", "sources")),
         "graph": (("objects_checked", "objects_discovered"), ("map_rows_checked", "map_rows_total"),
             ("temporal_pages_checked", "temporal_pages_total"), ("domains_checked", "domains_total"),
             ("heads_checked", "heads_total"), ("events_checked", "events_total"),
@@ -763,10 +784,21 @@ def project_qualification(component: str, value: Mapping[str, Any]) -> dict[str,
     if component not in QUALIFICATION_NUMBERS:
         return None
     phase = value.get("phase")
+    if component == "timeline":
+        phase = value.get("timeline_phase")
     if component == "graph" and phase == "inventory":
         phase += ":" + value["table"]
     row = {"component": component, "phase": phase,
            **{name: value.get(name) for name in QUALIFICATION_NUMBERS[component]}}
+    if component == "derive":
+        # Input has closed before derive: this is the earned whole-source
+        # maximum. Legacy checkpoints without the intake metric stay unknown;
+        # historical projections which omit it remain readable.
+        row["max_source_key_bytes"] = value.get("max_source_key_bytes")
+    if component == "derive" and phase not in ("derive_spans", "normalize_expected", "observe", "semantic_complete"):
+        # Span inventory and its bound are still being discovered during the
+        # selection pass. Neither is a final extent before that pass closes.
+        row["spans"] = row["span_rows_total"] = row["span_rows_upper_bound"] = None
     if component == "graph":
         row["objects_discovered"] = value.get("objects")
         discovered, checked = row["objects_discovered"], row["objects_checked"]
@@ -909,6 +941,7 @@ def validate_result(value: Any) -> dict[str, Any]:
 # Evaluation is not a new build request. Its immutable control record binds a
 # later reader to the original completed artifact without rewriting provenance.
 EVALUATION_BINDING_SCHEMA = "research_core.retained_rebuild_evaluation.v1"
+EVALUATION_GRAPH_BINDING_SCHEMA = "research_core.retained_rebuild_evaluation.v2"
 EVALUATION_PROGRESS_SCHEMA = "research_core.retained_rebuild_evaluation_progress.v1"
 EVALUATION_RESULT_SCHEMA = "research_core.retained_rebuild_evaluation_result.v1"
 EVALUATION_ACTIONS = ("evaluation-qualify", "evaluation-inspect", "evaluation-fixture-oracle")
@@ -917,12 +950,20 @@ MAX_EVALUATION_BYTES = 128 * 1024
 
 def validate_evaluation_binding(value: Any) -> dict[str, Any]:
     fixture = ("fixture_oracle_sha256",) if isinstance(value, dict) and value.get("action") == "evaluation-fixture-oracle" else ()
+    graph = ("graph_reader",) if isinstance(value, dict) and value.get("schema") == EVALUATION_GRAPH_BINDING_SCHEMA else ()
     row = _object(value, ("schema", "evaluation_id", "action", "job_id", "request_sha256",
         "completion_sha256", "index_descriptor_sha256", "native_sha256", "format_id",
         "target_root_identity", "target_file_identity", "evaluator_release_sha",
-        "evaluator_contract_sha256", "filesystem_capability_sha256") + fixture, "evaluation binding")
-    if row["schema"] != EVALUATION_BINDING_SCHEMA or row["action"] not in EVALUATION_ACTIONS:
+        "evaluator_contract_sha256", "filesystem_capability_sha256") + fixture + graph, "evaluation binding")
+    if (row["schema"] not in (EVALUATION_BINDING_SCHEMA, EVALUATION_GRAPH_BINDING_SCHEMA)
+            or row["action"] not in EVALUATION_ACTIONS or graph and row["action"] != "evaluation-qualify"):
         raise RebuildContractError("unsupported evaluation binding")
+    if graph:
+        reader = _object(row["graph_reader"], ("release_sha", "native_sha256", "software_receipt_sha256",
+                                             "qualification_sha256"), "evaluation graph reader")
+        _hex(reader["release_sha"], _HEX40, "graph reader release")
+        for name in ("native_sha256", "software_receipt_sha256", "qualification_sha256"):
+            _hex(reader[name], _HEX64, "graph reader " + name)
     for name in ("evaluation_id", "job_id"):
         validate_id(row[name], name)
     for name in ("request_sha256", "completion_sha256", "index_descriptor_sha256", "native_sha256",
@@ -954,10 +995,11 @@ def evaluation_binding_digest(value: Mapping[str, Any]) -> str:
 
 def _evaluation_readback(value: Any, *, result: bool) -> dict[str, Any]:
     fixture = ("fixture_oracle_complete", "fixture_oracle") if isinstance(value, dict) and value.get("action") == "evaluation-fixture-oracle" else ()
+    boundary = ("stop_before", "stop_before_reached") if isinstance(value, dict) and "stop_before" in value else ()
     row = _object(value, ("schema", "job_id", "request_sha256", "evaluation_id",
         "evaluation_binding_sha256", "evaluator_release_sha", "attempt_id", "action", "status",
         "completion_sha256", "qualification_complete", "inspection_complete", "stage",
-        "diagnostics_complete", "failure", "core") + fixture, "evaluation readback")
+        "diagnostics_complete", "failure", "core") + fixture + boundary, "evaluation readback")
     expected = EVALUATION_RESULT_SCHEMA if result else EVALUATION_PROGRESS_SCHEMA
     if row["schema"] != expected or row["action"] not in EVALUATION_ACTIONS:
         raise RebuildContractError("unsupported evaluation readback")
@@ -975,6 +1017,11 @@ def _evaluation_readback(value: Any, *, result: bool) -> dict[str, Any]:
     _failure(row["failure"])
     if (row["status"] == "failed") != (row["failure"] is not None):
         raise RebuildContractError("evaluation failure differs from status")
+    if boundary:
+        if (row["action"] != "evaluation-qualify" or row["stop_before"] != "derive_spans"
+                or type(row["stop_before_reached"]) is not bool
+                or row["stop_before_reached"] and row["status"] not in ("stopping", "stopped")):
+            raise RebuildContractError("evaluation invocation boundary differs from its stopped outcome")
     if row["action"] == "evaluation-qualify":
         core = validate_result(row["core"]) if result else validate_progress(row["core"])
         if (any(core[name] != row[name] for name in ("job_id", "request_sha256", "attempt_id", "status", "failure"))
@@ -984,6 +1031,15 @@ def _evaluation_readback(value: Any, *, result: bool) -> dict[str, Any]:
                 or result and core["completion_sha256"] != row["completion_sha256"]
                 or row["diagnostics_complete"] and not core["diagnostics_complete"]):
             raise RebuildContractError("evaluation qualification differs from actual Core result")
+        if boundary and row["stop_before_reached"] and (row["stage"] != "verify_derive"
+                or core.get("qualified", False) or core["checkpoint"]["owner"] != "verification"
+                or not core["checkpoint"]["verified"] or core["checkpoint"]["phase"] != "qualification"):
+            raise RebuildContractError("evaluation boundary lacks its committed derivation checkpoint")
+        if boundary and row["stop_before_reached"] and not result:
+            context = core.get("qualification") or {}
+            if (context.get("component") != "derive" or context.get("phase") != "derive_spans"
+                    or context.get("span_rows") != 0 or context.get("span_rows_total") is None):
+                raise RebuildContractError("evaluation boundary differs from committed derivation context")
     elif fixture:
         if (row["core"] is not None or row["qualification_complete"] or row["inspection_complete"]
                 or type(row["fixture_oracle_complete"]) is not bool

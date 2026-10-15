@@ -328,6 +328,15 @@ Legacy completions without that extension keep their original meaning. Reading
 an extended completion requires the repaired Python contract; preserving the
 unchanged native library alone does not preserve that Python interpretation.
 
+An explicitly admitted compatible read-only native library does not replace the
+producer hash in the persisted physical-profile witness, original rebuild request
+or introduction journal. Those records remain authenticated together as original
+construction provenance. The separately sealed reader-admission record binds the
+actual reader to that producer and to the unchanged format and both projection
+profiles; it carries the qualifying evidence identity, not newly manufactured
+construction evidence. It neither changes persisted bytes nor admits writes.
+The [architecture](Architecture.md) owns the read-only compatibility boundary.
+
 ## Current boundary
 
 Current implementation and deployment evidence lives in [Status](Status.md)

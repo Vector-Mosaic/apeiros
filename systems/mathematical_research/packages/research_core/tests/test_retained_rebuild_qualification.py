@@ -72,6 +72,7 @@ class _CompositionHarness(RetainedQualification):
         self.pending = None
         self.binding = {"request_sha256": "a" * 64, "completion_sha256": "b" * 64}
         self.introduction, self.index, self.extractor = {"fixture": True}, object(), object()
+        self.graph_reader = None
         self.semantic = _Component(self, "semantic")
         self.graph = _Component(self, "graph")
         self.preservation = _Component(self, "preservation")
@@ -196,6 +197,31 @@ class QualificationCompositionTests(unittest.TestCase):
         self.assertEqual(self.step(), result)
         self.assertEqual(entered, ["input", "graph"])
 
+    def test_separate_graph_reader_routes_only_graph_and_binds_qualification_digest(self):
+        from test_retained_rebuild_graph_reader import graph_fixture
+        from research_core.retained_rebuild_contract import evaluation_binding_digest
+        _request, _descriptor, _completion, binding, _receipt = graph_fixture()
+        original_index = self.owner.index
+        graph_reader = object()  # Composition-only double; admission has its own guards.
+        self.owner.graph_reader, self.owner.evaluation = graph_reader, binding
+        with patch.object(self.owner.graph, "step", wraps=self.owner.graph.step) as graph, \
+                patch.object(self.owner.semantic, "observe_relation_step", wraps=self.owner.semantic.observe_relation_step) as relation, \
+                patch.object(self.owner.semantic, "observe_content_step", wraps=self.owner.semantic.observe_content_step) as content, \
+                patch.object(self.owner.semantic, "observe_timeline_step", wraps=self.owner.semantic.observe_timeline_step) as timeline:
+            while not self.owner.status()["qualification_complete"]:
+                self.step()
+        self.assertIs(graph.call_args.args[0], graph_reader)
+        for call in (relation, content, timeline):
+            self.assertIs(call.call_args.args[0], original_index)
+        state = self.owner._state()
+        expected = {"contract": "research_core.retained_qualification.v1", "binding": self.owner.binding,
+            "source_authenticated_sha256": state["source_authenticated_sha256"],
+            "introduction_sha256": hashlib.sha256(canonical_json_bytes(self.owner.introduction)).hexdigest(),
+            "components": state["components"], "evaluation_binding_sha256": evaluation_binding_digest(binding)}
+        self.assertEqual(state["qualification_sha256"], hashlib.sha256(canonical_json_bytes(expected)).hexdigest())
+        del expected["evaluation_binding_sha256"]
+        self.assertNotEqual(state["qualification_sha256"], hashlib.sha256(canonical_json_bytes(expected)).hexdigest())
+
     def test_failed_unit_rolls_back_component_output_and_composite_cursor(self):
         while self.owner.status()["phase"] != "graph":
             self.step()
@@ -270,12 +296,27 @@ class QualificationCompositionTests(unittest.TestCase):
                                           "source_authentication": {"phase": "rows"}}}, "authenticated_source_units"),
             ("input", {"capture_units_completed": 3, "source_progress": {"phase": "captures", "capture_replay": {"phase": "rows"}}}, "replayed_capture_units"),
             ("input", {"sources": 3, "source_progress": {"phase": "final_fields"}}, "consumed_source_projections"),
-            ("derive", {"spans": 3}, "derived_selection_spans"),
+            ("derive", {"spans": 3}, "unknown"),
+            ("derive", {"phase": "derive_relation", "sources": 4, "relation_sources_complete": 2,
+                        "relation_fact_visits": 3, "relation_fact_visits_upper_bound": 8}, "derived_source_facts"),
+            ("derive", {"phase": "derive_selections", "selections": 4, "selections_complete": 3}, "derived_selections"),
+            ("derive", {"phase": "derive_spans", "spans": 2, "spans_complete": 1,
+                        "span_rows": 3, "span_rows_upper_bound": 8}, "derived_interval_rows"),
+            ("derive", {"phase": "derive_spans", "spans": 2, "spans_complete": 1,
+                        "span_rows": 3, "span_rows_total": 4, "span_rows_upper_bound": 8}, "derived_interval_rows"),
+            ("derive", {"phase": "normalize_expected", "span_rows": 4, "span_rows_upper_bound": 8,
+                        "expected_normalized_rows": 3, "expected_normalized_intervals": 2}, "normalized_interval_rows"),
             ("relation", {"observed_relation_rows": 3}, "compared_relation_rows"),
             ("content", {"observed_content_items": 3}, "compared_content_items"),
             *[("timeline", {"timeline_phase": part, "observed_timeline_rows": 3}, "observed_timeline_rows")
               for part in ("terms", "targets", "fragments")],
             ("timeline", {"timeline_phase": "compare", "compared_intervals": 3}, "compared_intervals"),
+            ("timeline", {"timeline_phase": "normalize", "actual_raw_intervals": 4,
+                          "actual_normalized_rows": 3, "actual_normalized_intervals": 2}, "normalized_interval_rows"),
+            ("timeline", {"timeline_phase": "compare", "compared_intervals": 3,
+                          "expected_normalized_intervals": 4}, "compared_intervals"),
+            ("timeline", {"timeline_phase": "endpoint", "endpoint_sources_complete": 3,
+                          "sources": 4}, "checked_endpoint_sources"),
             ("timeline", {}, "unknown"),
             ("graph", {"phase": "walk", "objects_checked": 3}, "checked_graph_objects"),
             ("graph", {"phase": "walk", "objects": 5, "objects_checked": 3,
@@ -331,6 +372,18 @@ class QualificationCompositionTests(unittest.TestCase):
                     self.assertTrue(observed["diagnostics_complete"])
                     self.assertEqual(observed["work"]["unit"], expected_unit)
                     self.assertEqual(observed["work"], status["work"])
+                    if phase == "derive":
+                        self.assertEqual(observed["stage"], "verify_derive")
+                        self.assertEqual(observed["qualification"]["phase"], component.get("phase"))
+                    if (phase == "derive" and component.get("phase") in {"derive_relation", "derive_spans"}
+                            and "span_rows_total" not in component):
+                        self.assertIsNone(observed["work"]["total_units"])
+                    if phase == "derive" and component.get("phase") == "derive_spans" and "span_rows_total" in component:
+                        self.assertEqual((observed["work"]["completed_units"], observed["work"]["total_units"]), (3, 4))
+                    if phase == "timeline" and component.get("timeline_phase") in {"normalize", "endpoint"}:
+                        self.assertEqual(observed["stage"], "verify_timeline")
+                        self.assertEqual(observed["qualification"]["phase"], component["timeline_phase"])
+                        self.assertEqual((observed["work"]["completed_units"], observed["work"]["total_units"]), (3, 4))
                     self.assertEqual(observed["qualification"], project_qualification(phase, component))
                     if phase == "graph" and "coverage" in component:
                         self.assertEqual(observed["qualification"]["coverage"],

@@ -22,6 +22,11 @@ from .research_model import deep_thaw
 
 FORMAT_ID = "rhx-temporal-compact-v2"
 DESCRIPTOR_TAG = "rhx-index-v1"
+READER_ADMISSION_SCHEMA = "research_core.native_reader_admission.v1"
+_READER_ADMISSION_FIELDS = frozenset({
+    "schema", "mode", "producer_native_sha256", "reader_native_sha256", "format_id",
+    "projection_digest", "projection_profile_digest", "qualification_sha256",
+})
 
 
 def is_native_descriptor(value):
@@ -57,13 +62,16 @@ def casefold_configuration():
     return {"unicode_version": unicodedata.unidata_version, "mappings": mappings}
 
 
-def admitted_library():
+def admitted_library(*, binding=None):
     """Verify explicit artifact bytes, not mutable source-tree provenance.
 
     The deployment owner retains and authorizes the immutable binary closure.
     There is no fallback to PATH, a test receipt, a local build or another hash.
+    An explicit binding is for a separately admitted connection, not a process
+    environment override. It undergoes the same sealed-file/hash checks.
     """
-    name, expected = os.environ.get("RH_NATIVE_INDEX_LIBRARY"), os.environ.get("RH_NATIVE_INDEX_SHA256")
+    name, expected = ((os.environ.get("RH_NATIVE_INDEX_LIBRARY"), os.environ.get("RH_NATIVE_INDEX_SHA256"))
+                      if binding is None else binding)
     if not name or not expected or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
         raise ValueError("native index requires an explicit library and SHA-256 binding")
     path = Path(name)
@@ -88,6 +96,97 @@ def admitted_library():
     finally:
         os.close(descriptor)
     return path, expected
+
+
+def validate_reader_admission(value, *, reader_native_sha256, projection_profile_digest=None):
+    """Validate an explicit qualified-reader binding, never infer compatibility.
+
+    Qualification remains the issuing deployment owner's responsibility. Its
+    digest names retained evidence; this parser does not manufacture that proof.
+    The producer identity continues to belong to the original Store witness.
+    """
+    from .owner_content_projection import projection_profile_digest as semantic_projection
+    if (not isinstance(value, Mapping) or set(value) != _READER_ADMISSION_FIELDS
+            or value["schema"] != READER_ADMISSION_SCHEMA or value["mode"] != "read_only"
+            or value["format_id"] != FORMAT_ID
+            or any(type(value[key]) is not str or re.fullmatch(r"[0-9a-f]{64}", value[key]) is None
+                   for key in ("producer_native_sha256", "reader_native_sha256", "projection_digest",
+                               "projection_profile_digest", "qualification_sha256"))
+            or value["reader_native_sha256"] != reader_native_sha256
+            or value["projection_digest"] != semantic_projection()
+            or (projection_profile_digest is not None
+                and value["projection_profile_digest"] != projection_profile_digest)):
+        raise ValueError("native reader admission identity, format, projection or read-only scope differs")
+    return dict(value)
+
+
+def admitted_reader(*, reader_native_sha256):
+    """Read the optional custodian-issued compatibility record without writes.
+
+    The existing library/hash environment still selects the actual runtime.
+    This separate exact-byte binding permits only its qualified read-only use
+    against one producer identity, not a new writer or a rewritten provenance.
+    """
+    from .json_support import canonical_json_bytes, loads_strict_json_object
+    name = os.environ.get("RH_NATIVE_INDEX_READER_ADMISSION")
+    expected = os.environ.get("RH_NATIVE_INDEX_READER_ADMISSION_SHA256")
+    if name is None and expected is None:
+        return None
+    if not name or not expected or re.fullmatch(r"[0-9a-f]{64}", expected) is None:
+        raise ValueError("native reader admission requires an explicit file and SHA-256 binding")
+    path = Path(name)
+    if not path.is_absolute():
+        raise ValueError("native reader admission is not an absolute ordinary file")
+    for current in (path, *path.parents):
+        entry = current.lstat()
+        if (stat.S_ISLNK(entry.st_mode)
+                or getattr(entry, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                or (current != path and not stat.S_ISDIR(entry.st_mode))
+                or (os.name == "posix" and (entry.st_uid != 0 or entry.st_mode & 0o022))):
+            raise ValueError("native reader admission custody differs")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    descriptor = os.open(path, flags)
+    try:
+        before = os.fstat(descriptor)
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_mode & 0o222
+                or not 0 < before.st_size <= 16384 or (os.name == "posix" and before.st_uid != 0)):
+            raise ValueError("native reader admission must be a sealed bounded single-link file")
+        body = bytearray()
+        while chunk := os.read(descriptor, 16385 - len(body)):
+            body.extend(chunk)
+            if len(body) > 16384:
+                raise ValueError("native reader admission exceeds its size bound")
+        after = os.fstat(descriptor)
+        identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
+        if identity(before) != identity(after) or identity(after) != identity(path.lstat()):
+            raise ValueError("native reader admission changed during read")
+    finally:
+        os.close(descriptor)
+    raw = bytes(body)
+    if hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError("native reader admission digest differs from its binding")
+    value = loads_strict_json_object(raw)
+    if canonical_json_bytes(value) != raw:
+        raise ValueError("native reader admission is not canonical")
+    return validate_reader_admission(value, reader_native_sha256=reader_native_sha256)
+
+
+def validate_reader_for_producer(bridge, producer_native_sha256):
+    """Keep original production provenance distinct from current read admission."""
+    if type(producer_native_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", producer_native_sha256) is None:
+        raise ValueError("native producer digest is invalid")
+    admission = getattr(bridge, "reader_admission", None)
+    if admission is None:
+        if producer_native_sha256 != bridge.library_sha256:
+            raise ValueError("native producer differs from the runtime without compatible-reader admission")
+        return
+    from .workspace_schema import _is_read_only_workspace_snapshot
+    value = validate_reader_admission(admission, reader_native_sha256=bridge.library_sha256,
+                                     projection_profile_digest=bridge.profile_digest)
+    if (value["producer_native_sha256"] != producer_native_sha256
+            or not _is_read_only_workspace_snapshot(bridge.connection)
+            or bridge.connection.execute("PRAGMA query_only").fetchone()[0] != 1):
+        raise ValueError("native reader admission producer or read-only connection differs")
 
 
 def _json(value):
@@ -226,11 +325,21 @@ def _posting(row):
 class NativeConnection:
     """One caller-owned SQLite connection, loaded before its transaction."""
 
-    def __init__(self, connection):
+    def __init__(self, connection, *, library_binding=None):
         if connection.in_transaction:
             raise ValueError("native extension must load before the Store transaction")
         self.connection = connection
-        library, self.library_sha256 = admitted_library()
+        library, self.library_sha256 = (admitted_library() if library_binding is None
+                                       else admitted_library(binding=library_binding))
+        # A separately admitted graph-only connection has its own owner and
+        # explicit library binding; it does not inherit ordinary Store admission.
+        self.reader_admission = (admitted_reader(reader_native_sha256=self.library_sha256)
+                                 if library_binding is None else None)
+        if self.reader_admission is not None:
+            from .workspace_schema import _is_read_only_workspace_snapshot
+            if not _is_read_only_workspace_snapshot(connection):
+                raise ValueError("compatible native reader requires a genuine read-only Store connection")
+            connection.execute("PRAGMA query_only=ON")
         connection.enable_load_extension(True)
         try:
             connection.load_extension(str(library))
@@ -243,8 +352,13 @@ class NativeConnection:
         self.profile_digest = configured["projection_profile_digest"]
         if type(self.profile_digest) is not str or re.fullmatch(r"[0-9a-f]{64}", self.profile_digest) is None:
             raise ValueError("native extension profile digest is invalid")
+        if self.reader_admission is not None:
+            validate_reader_admission(self.reader_admission, reader_native_sha256=self.library_sha256,
+                                      projection_profile_digest=self.profile_digest)
 
     def call(self, name, *arguments):
+        if self.reader_admission is not None and name not in {"rhx_configure", "rhx_read", "rhx_stats", "rhx_temporal_guard"}:
+            raise ValueError("compatible native reader does not admit native writes")
         arity = {"rhx_configure": 1, "rhx_apply_delta": 2, "rhx_read": 2,
                  "rhx_finalize": 2, "rhx_abort": 0, "rhx_stats": 0,
                  "rhx_temporal_guard": 1}
@@ -256,6 +370,8 @@ class NativeConnection:
 
     def save_content(self, previous, control, chunk=b""):
         """One closed SQL operation with raw bytes outside its JSON controls."""
+        if self.reader_admission is not None:
+            raise ValueError("compatible native reader does not admit native writes")
         if type(chunk) is not bytes:
             raise ValueError("native save content requires a byte chunk")
         row = self.connection.execute("SELECT rhx_save_content(?,?,?)",

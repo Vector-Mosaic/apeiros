@@ -322,6 +322,12 @@ class RetainedRebuildJobTests(unittest.TestCase):
         # Existing inner completed work can advance while the outer file/cell/
         # edge count stays fixed. Merely discovering more frontier is not that.
         cases = [
+            ("derive", {"phase": "derive_relation", "relation_fact_visits": 10, "relation_fact_visits_upper_bound": 20},
+             "relation_fact_visits", "derived_source_facts"),
+            ("derive", {"phase": "normalize_expected", "expected_normalized_rows": 10, "span_rows": 20},
+             "expected_normalized_rows", "normalized_interval_rows"),
+            ("timeline", {"timeline_phase": "endpoint", "endpoint_sources_complete": 10, "sources": 20},
+             "endpoint_sources_complete", "checked_endpoint_sources"),
             ("graph", {"phase": "coverage", "edges_checked": 4, "incoming_edges": 8, "coverage_epochs_checked": 10},
              "coverage_epochs_checked", "checked_temporal_edges"),
             ("preservation", {"phase": "source", "cells": 4, "bytes": 10}, "bytes", "compared_scientific_cells"),
