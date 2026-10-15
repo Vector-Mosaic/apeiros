@@ -5,6 +5,10 @@ already-sorted records, fsyncs a bounded segment, then commits its reference and
 the producer's dequeue/cursor in the producer's SQLite transaction.  Separate
 sorted segments are NOT a sorted stream: native merge closes that boundary.
 No failed/stopped build deletes these results.
+
+The original flat root remains the frozen extraction's custody binding. New
+payloads use a deterministic hash-sharded sibling; legacy payloads are read in
+place, never moved, copied or cleaned up as part of this compatibility repair.
 """
 
 from __future__ import annotations
@@ -66,6 +70,11 @@ class RunFiles:
         if not stat.S_ISDIR(root.lstat().st_mode):
             raise RebuildContractError("run root is not an ordinary directory")
         self.root = root
+        self.sharded_root = root.with_name(root.name + "-sharded-v1")
+        entry = root.lstat()
+        self._root_identity = (entry.st_dev, entry.st_ino)
+        self._root_owner = getattr(entry, "st_uid", None)
+        self._durable_directories: dict[Path, tuple[int, int]] = {}
         self.max_segment_bytes = max_segment_bytes
         self._resident = OrderedDict()
         self._resident_bytes = 0
@@ -77,6 +86,76 @@ class RunFiles:
         self._metrics = dict.fromkeys(("run_bytes_produced", "run_files_produced", "run_bytes_published_new",
             "run_files_published_new", "run_files_reused", "run_auth_bytes", "run_read_bytes",
             "run_cache_hit_bytes", "run_cache_misses", "run_strict_inspection_bytes"), 0)
+
+    @staticmethod
+    def _run_id(run_id: str) -> None:
+        if (not isinstance(run_id, str) or len(run_id) != 64
+                or any(char not in "0123456789abcdef" for char in run_id)):
+            raise RebuildContractError("invalid immutable run identity")
+
+    @staticmethod
+    def _entry(path: Path):
+        # Unlike exists(), lstat does not hide a dangling symlink or access error.
+        try:
+            return path.lstat()
+        except FileNotFoundError:
+            return None
+
+    def _storage_directory(self, path: Path, *, create: bool = False) -> None:
+        """Validate only the fixed ancestry; never enumerate payload directories."""
+        _assert_no_reparse_chain(self.root)
+        root = self.root.lstat()
+        if not stat.S_ISDIR(root.st_mode) or (root.st_dev, root.st_ino) != self._root_identity:
+            raise RebuildContractError("retained run root incarnation changed")
+        relative = path.relative_to(self.sharded_root)
+        if len(relative.parts) > 2 or any(part not in (".tmp",) and (
+                len(part) != 2 or any(char not in "0123456789abcdef" for char in part))
+                for part in relative.parts) or (".tmp" in relative.parts and relative.parts != (".tmp",)):
+            raise RebuildContractError("invalid sharded run directory")
+        directories = [self.sharded_root]
+        for part in relative.parts:
+            directories.append(directories[-1] / part)
+        for directory in directories:
+            entry = self._entry(directory)
+            prior = self._durable_directories.get(directory)
+            if entry is None and prior is not None:
+                raise RebuildContractError("sharded run directory incarnation changed")
+            if entry is None and create:
+                directory.mkdir(mode=0o700)
+                entry = directory.lstat()
+            if entry is None:
+                continue
+            if (not stat.S_ISDIR(entry.st_mode)
+                    or getattr(entry, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                    or entry.st_dev != root.st_dev
+                    or os.name == "posix" and (entry.st_uid != self._root_owner or entry.st_mode & 0o022)):
+                raise RebuildContractError("sharded run directory custody differs")
+            identity = (entry.st_dev, entry.st_ino)
+            if prior is not None and prior != identity:
+                raise RebuildContractError("sharded run directory incarnation changed")
+            if create and prior is None:
+                # Also closes a previous process's mkdir/fsync interruption.
+                # Cache only successful syncs, keyed to the checked incarnation.
+                _sync_directory(directory.parent)
+                self._durable_directories[directory] = identity
+
+    def _new_path(self, run_id: str) -> Path:
+        self._run_id(run_id)
+        parent = self.sharded_root / run_id[:2] / run_id[2:4]
+        return parent / (run_id + ".run")
+
+    def _publication(self, run_id: str) -> tuple[Path, Path, bool]:
+        destination = self.path(run_id)
+        new = self._new_path(run_id)
+        pending = new.with_name(".publish-" + run_id)
+        if destination != new and self._entry(pending) is not None:
+            raise RebuildContractError("run publication conflicts across storage layouts")
+        existed = self._entry(destination) is not None
+        if existed and destination == new:
+            # A successful reuse must retain its containing directory chain,
+            # not only the final directory entry, across a later power loss.
+            self._storage_directory(new.parent, create=True)
+        return destination, pending, existed
 
     def bind_residency(self, connection: sqlite3.Connection, epoch: str, max_bytes: int) -> None:
         """Assign only the owner's cache share; rebind always drops old custody.
@@ -118,7 +197,7 @@ class RunFiles:
                 "run_resident_entries": len(self._resident)}
 
     def _descriptor(self, reference: Mapping[str, Any]) -> tuple:
-        self.path(reference["run_id"])
+        self._run_id(reference["run_id"])
         size, count = reference["byte_length"], reference["record_count"]
         if (type(size) is not int or not 0 < size <= self.max_segment_bytes or type(count) is not int
                 or count <= 0 or type(reference["first_key"]) is not bytes or type(reference["last_key"]) is not bytes):
@@ -173,7 +252,7 @@ class RunFiles:
         finally:
             try:
                 if (generation != self._residency_generation or _identity(os.fstat(held)) != _identity(entry)
-                        or _identity(path.lstat()) != _identity(entry)):
+                        or _identity(path.lstat()) != _identity(entry) or self.path(reference["run_id"]) != path):
                     self.invalidate_residency()
                     raise RebuildContractError("resident run changed during use")
                 if primary is None and candidate is not None and candidate.charge <= self._resident_limit:
@@ -231,15 +310,15 @@ class RunFiles:
             raise RebuildContractError("packed run bytes differ from native descriptor")
         self._metrics["run_bytes_produced"] += len(body)
         self._metrics["run_files_produced"] += 1
-        destination = self.path(reference["run_id"])
-        pending = self.root / (".publish-" + reference["run_id"])
-        existed = destination.exists()
-        if pending.exists():
+        destination, pending, existed = self._publication(reference["run_id"])
+        if self._entry(pending) is not None:
             self._finish_publication(reference["run_id"], len(body), pending)
         elif existed:
             self.verify(reference["run_id"], len(body))
+            _sync_directory(destination.parent)
         else:
-            descriptor, name = tempfile.mkstemp(prefix=".run-", dir=self.root)
+            self._storage_directory(destination.parent, create=True)
+            descriptor, name = tempfile.mkstemp(prefix=".run-", dir=destination.parent)
             temporary = Path(name)
             try:
                 with os.fdopen(descriptor, "wb") as output:
@@ -248,13 +327,12 @@ class RunFiles:
                     os.fsync(output.fileno())
                 os.chmod(temporary, 0o400)
                 os.rename(temporary, pending)
-                _sync_directory(self.root)
+                _sync_directory(pending.parent)
                 self._finish_publication(reference["run_id"], len(body), pending)
             finally:
                 if temporary.exists():
                     os.chmod(temporary, 0o600)
                     temporary.unlink()
-        _sync_directory(self.root)
         self._metrics["run_files_reused" if existed else "run_files_published_new"] += 1
         if not existed:
             self._metrics["run_bytes_published_new"] += len(body)
@@ -267,7 +345,11 @@ class RunFiles:
         serializes this custody boundary; no record truncation or overwrite of
         a published destination is permitted.
         """
-        descriptor, name = tempfile.mkstemp(prefix=".run-", dir=self.root)
+        # This framing route learns the content identity only after writing.
+        # Keep its bounded temporary outside the saturated legacy directory too.
+        temporary_root = self.sharded_root / ".tmp"
+        self._storage_directory(temporary_root, create=True)
+        descriptor, name = tempfile.mkstemp(prefix=".run-", dir=temporary_root)
         temporary = Path(name)
         digest = hashlib.sha256()
         size = count = 0
@@ -294,26 +376,24 @@ class RunFiles:
                 output.flush()
                 os.fsync(output.fileno())
             run_id = digest.hexdigest()
-            destination = self.path(run_id)
-            pending = self.root / (".publish-" + run_id)
-            existed = destination.exists()
+            destination, pending, existed = self._publication(run_id)
             self._metrics["run_bytes_produced"] += size
             self._metrics["run_files_produced"] += 1
             # The deterministic pending name makes the only publication crash
             # window recoverable without a directory scan or deleting unknown
             # orphans. Protection precedes publication, never follows it.
-            if pending.exists():
+            if self._entry(pending) is not None:
                 self._finish_publication(run_id, size, pending)
-            elif destination.exists():
+            elif existed:
                 self.verify(run_id, size)
+                _sync_directory(destination.parent)
             else:
+                self._storage_directory(destination.parent, create=True)
                 os.chmod(temporary, 0o400)
                 os.rename(temporary, pending)
-                _sync_directory(self.root)
+                _sync_directory(temporary_root)
+                _sync_directory(pending.parent)
                 self._finish_publication(run_id, size, pending)
-            # Even reuse closes an earlier rename/fsync interruption before a
-            # producer is allowed to commit a reference to this run.
-            _sync_directory(self.root)
             self._metrics["run_files_reused" if existed else "run_files_published_new"] += 1
             if not existed:
                 self._metrics["run_bytes_published_new"] += size
@@ -327,9 +407,15 @@ class RunFiles:
                 temporary.unlink()
 
     def _finish_publication(self, run_id: str, size: int, pending: Path) -> None:
-        destination = self.path(run_id)
+        destination = self._new_path(run_id)
+        # Legacy pending files and two-link states are retained evidence, not
+        # permission to add/delete entries in the old directory. Only recover
+        # this new layout's exact deterministic publication.
+        if pending != destination.with_name(".publish-" + run_id) or self.path(run_id) != destination:
+            raise RebuildContractError("run publication escaped its sharded destination")
+        self._storage_directory(destination.parent, create=True)
         _assert_no_reparse_chain(pending)
-        if destination.exists():
+        if self._entry(destination) is not None:
             left, right = pending.lstat(), destination.lstat()
             same = (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
             if same and left.st_nlink == right.st_nlink == 2:
@@ -353,16 +439,32 @@ class RunFiles:
             else:
                 os.link(pending, destination, follow_symlinks=False)
                 pending.unlink()
-        _sync_directory(self.root)
+        _sync_directory(destination.parent)
         self.verify(run_id, size)
 
     def path(self, run_id: str) -> Path:
-        if (not isinstance(run_id, str) or len(run_id) != 64
-                or any(char not in "0123456789abcdef" for char in run_id)):
-            raise RebuildContractError("invalid immutable run identity")
-        path = self.root / (run_id + ".run")
-        _assert_no_reparse_chain(path)
-        return path
+        """Resolve one exact content identity without scans or read-side writes.
+
+        Absent identities name their new destination. Existing flat files retain
+        precedence, but a second candidate is an error rather than a fallback
+        which could conceal corruption or an unadmitted layout migration.
+        """
+        new = self._new_path(run_id)
+        self._storage_directory(new.parent)
+        legacy = self.root / (run_id + ".run")
+        legacy_pending = self.root / (".publish-" + run_id)
+        new_pending = new.with_name(".publish-" + run_id)
+        if self._entry(legacy_pending) is not None:
+            raise RebuildContractError("legacy pending run publication requires explicit recovery")
+        old_entry, new_entry = self._entry(legacy), self._entry(new)
+        pending_entry = self._entry(new_pending)
+        if old_entry is not None and (new_entry is not None or pending_entry is not None):
+            raise RebuildContractError("immutable run conflicts across storage layouts")
+        for entry in (old_entry, new_entry, pending_entry):
+            if entry is not None and (not stat.S_ISREG(entry.st_mode)
+                    or getattr(entry, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                raise RebuildContractError("retained run is not an ordinary file")
+        return legacy if old_entry is not None else new
 
     @contextmanager
     def _verified_file(self, run_id: str, expected_length: int, *, _path: Path | None = None, _links: int = 1):
@@ -403,7 +505,8 @@ class RunFiles:
                     linked = path.lstat()
                     identity = lambda value: (value.st_dev, value.st_ino, value.st_size,
                                               value.st_mtime_ns, value.st_ctime_ns, value.st_mode, value.st_nlink)
-                    if identity(after) != identity(entry) or identity(linked) != identity(entry):
+                    if (identity(after) != identity(entry) or identity(linked) != identity(entry)
+                            or _path is None and self.path(run_id) != path):
                         raise RebuildContractError("retained run changed during use", reason="binding_mismatch", operation="run_read")
                 except Exception:
                     if primary is None or isinstance(primary, GeneratorExit):

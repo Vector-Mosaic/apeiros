@@ -34,14 +34,14 @@ class RetainedRunTests(unittest.TestCase):
         self.assertEqual(first["records"], 2)
         self.assertEqual(self.connection.execute("SELECT COUNT(*) FROM rhx_bulk_output").fetchone()[0], 0)
         self.connection.execute("ROLLBACK")
-        existing = tuple(self.files.root.iterdir())
+        existing = tuple(self.files.sharded_root.rglob("*.run"))
         self.assertEqual(len(existing), 1)  # Durable file is not failure cleanup.
         self.assertEqual(self.connection.execute("SELECT COUNT(*) FROM rhx_bulk_output").fetchone()[0], 2)
         self.connection.execute("BEGIN")
         repeated = drain_native_output(self.connection, self.files, max_bytes=4096)
         self.connection.execute("COMMIT")
         self.assertEqual(repeated, first)
-        self.assertEqual(tuple(self.files.root.iterdir()), existing)
+        self.assertEqual(tuple(self.files.sharded_root.rglob("*.run")), existing)
         row = self.connection.execute("SELECT run_id,byte_length FROM rhx_rebuild_runs").fetchone()
         records = list(self.files.records(dict(zip(("run_id", "byte_length"), row))))
         self.assertEqual([(key, value) for key, value, _ in records], [(b"a", b"first"), (b"b", b"second")])
@@ -189,8 +189,8 @@ class RetainedRunTests(unittest.TestCase):
 
         with patch.object(Path, "unlink", interrupted), self.assertRaises(OSError):
             self.files.publish(((b"a", b"retained"),))
-        pending, = self.files.root.glob(".publish-*")
-        final, = self.files.root.glob("*.run")
+        pending, = self.files.sharded_root.rglob(".publish-*")
+        final, = self.files.sharded_root.rglob("*.run")
         self.assertEqual(final.stat().st_nlink, 2)
         self.assertEqual(final.stat().st_mode & 0o222, 0)
         with patch("research_core.retained_rebuild_runs._sync_directory") as synced:

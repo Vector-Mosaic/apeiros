@@ -75,6 +75,10 @@ class _PumpFixture(unittest.TestCase):
             self.native.control({"action": "discard_assembly"})
             raise
 
+    def run_paths(self):
+        """Both retained layouts; an empty legacy directory is not coverage."""
+        return set(self.files.root.glob("*.run")) | set(self.files.sharded_root.rglob("*.run"))
+
     def saved(self):
         return json.loads(self.connection.execute("SELECT body FROM pump_test_checkpoint").fetchone()[0])
 
@@ -129,12 +133,12 @@ class RunPumpTransportTests(_PumpFixture):
         blocked = self.unit(lambda: self.pump.drain(b"consumer", max_bytes=1, max_rows=1))
         self.assertEqual(blocked, {"records": 0, "bytes": 0, "segments": 0, "required_bytes": pending[0]})
         first = self.unit(lambda: self.pump.drain(b"consumer", max_bytes=4096, max_rows=1), rollback=True)
-        paths = set(self.files.root.iterdir())
+        paths = self.run_paths()
         self.assertIsNotNone(self.connection.execute("SELECT 1 FROM rhx_bulk_packed_output").fetchone())
         self.assertIsNone(self.connection.execute("SELECT 1 FROM rhx_rebuild_pump_segments WHERE scope=?", (b"consumer",)).fetchone())
         repeated = self.unit(lambda: self.pump.drain(b"consumer", max_bytes=4096, max_rows=1))
         self.assertEqual(repeated, first)
-        self.assertEqual(set(self.files.root.iterdir()), paths)
+        self.assertEqual(self.run_paths(), paths)
         self.assertEqual(self.connection.execute("SELECT COUNT(*) FROM rhx_bulk_output WHERE scope=?", (b"consumer",)).fetchone()[0], 2)
         run_id = self.connection.execute("SELECT run_id FROM rhx_rebuild_pump_segments WHERE scope=?", (b"consumer",)).fetchone()[0]
         self.assertEqual(self.files.path(run_id).read_bytes(), pending[1])
@@ -152,12 +156,12 @@ class RunPumpTransportTests(_PumpFixture):
         self.connection.execute("INSERT INTO rhx_bulk_output(scope,stream,key,value) VALUES(?,?,?,?)",
                                 (b"producer", b"records/", b"a", b"body"))
         first = self.unit(lambda: self.pump.drain(b"producer", max_bytes=4096, max_rows=1), rollback=True)
-        paths = tuple(self.files.root.iterdir())
+        paths = self.run_paths()
         self.assertEqual(len(paths), 1)
         self.assertEqual(self.connection.execute("SELECT COUNT(*) FROM rhx_rebuild_pump_segments").fetchone()[0], 0)
         repeated = self.unit(lambda: self.pump.drain(b"producer", max_bytes=4096, max_rows=1))
         self.assertEqual(first, repeated)
-        self.assertEqual(tuple(self.files.root.iterdir()), paths)
+        self.assertEqual(self.run_paths(), paths)
 
     def test_collection_replays_atomically_and_closes_only_after_all_producers(self):
         self.emit([(b"a", b"same")])
@@ -231,7 +235,7 @@ class RunPumpTransportTests(_PumpFixture):
         self.connection.executemany("INSERT INTO rhx_rebuild_pump_segments VALUES(?,?,?,?)",
             ((b"producer", b"records/", ordinal, run_id) for ordinal in range(1, 513)))
         self.close()
-        paths = set(self.files.root.iterdir())
+        paths = self.run_paths()
         connection = self.connection
         limits, materialized = [], []
         clock, deadline = [0], [0]
@@ -307,7 +311,7 @@ class RunPumpTransportTests(_PumpFixture):
             "SELECT COUNT(*) FROM rhx_rebuild_runs WHERE scope=?", (b"aggregate",)).fetchone()[0], 1)
         self.assertEqual(self.connection.execute(
             "SELECT COUNT(*) FROM rhx_rebuild_pump_segments WHERE scope=?", (b"producer",)).fetchone()[0], 513)
-        self.assertEqual(set(self.files.root.iterdir()), paths)
+        self.assertEqual(self.run_paths(), paths)
 
     def test_budget_and_stop_do_not_become_eof_and_feed_rollback_replays(self):
         self.emit([(b"a", b"body")])
@@ -377,14 +381,14 @@ class RunPumpTransportTests(_PumpFixture):
     def test_retirement_is_bounded_and_does_not_delete_retained_files(self):
         self.emit([(b"a", b"one")])
         self.emit([(b"b", b"two")])
-        paths = set(self.files.root.iterdir())
+        paths = self.run_paths()
         first = self.unit(lambda: self.pump.retire_step(b"producer", b"records/", max_rows=1))
         self.assertEqual(first, {"removed": 1, "complete": False})
         with self.assertRaisesRegex(RebuildContractError, "still retains"):
             self.unit(self.pump.drop_empty_catalog)
         self.unit(lambda: self.pump.retire_step(b"producer", b"records/", max_rows=1))
         self.unit(self.pump.drop_empty_catalog)
-        self.assertEqual(set(self.files.root.iterdir()), paths)
+        self.assertEqual(self.run_paths(), paths)
 
 
 class RunPumpFrozenFieldTests(_PumpFixture):

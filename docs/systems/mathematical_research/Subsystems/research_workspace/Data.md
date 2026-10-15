@@ -278,6 +278,17 @@ the complete successor. Retention is not a compatibility lane.
 
 [Private operational or separate-project material omitted.]
 
+Run segments retain their SHA-256 content identities and framing independently
+of their physical directories. New publications use the sibling
+`runs-sharded-v1/<sha[0:2]>/<sha[2:4]>/<sha>.run`; the original `runs/` identity
+remains the frozen extraction's bound root. Exact-ID resolution reads existing
+flat segments or the sharded location without enumerating either tree. It does
+not relocate, rewrite or delete the existing flat payloads. Temporary and pending
+publication files for new segments also stay outside the flat directory, whose
+filesystem directory index can exhaust before data bytes or inodes do.
+
+[Private operational or separate-project material omitted.]
+
 The target preserves source science and original journal history, records a
 truthful native-index introduction at original cut B+1, and uses a distinct closed
 destination writer epoch without acquiring live source authority. The public
