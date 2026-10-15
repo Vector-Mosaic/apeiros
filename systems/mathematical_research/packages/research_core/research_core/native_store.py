@@ -526,7 +526,7 @@ class NativeConnection:
             raise ValueError("compatible native reader does not admit native writes")
         arity = {"rhx_configure": 1, "rhx_apply_delta": 2, "rhx_read": 2,
                  "rhx_finalize": 2, "rhx_abort": 0, "rhx_stats": 0,
-                 "rhx_temporal_guard": 1}
+                 "rhx_temporal_guard": 1, "rhx_seed_normalize": 1}
         if arity.get(name) != len(arguments):
             raise ValueError("unknown native Store operation")
         values = tuple(_json(argument) for argument in arguments)

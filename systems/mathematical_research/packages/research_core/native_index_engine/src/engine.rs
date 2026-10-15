@@ -18,6 +18,8 @@ mod graph_audit;
 mod rebuild;
 #[path = "engine_rebuild_manifest.rs"]
 mod rebuild_manifest;
+#[path = "engine_seed.rs"]
+mod seed;
 #[path = "engine_save_content.rs"]
 mod save_content;
 #[path = "engine_save_refs.rs"]
@@ -149,6 +151,12 @@ impl State {
             15 if args.len() == 1 => {
                 if self.stage.is_some() { return Err("native operation=rebuild_manifest reason=binding_mismatch; ordinary successor pending".into()); }
                 rebuild_manifest::dispatch(db, &self.profile, &args[0], self.bulk_assembly.clone())
+            },
+            18 if args.len() == 1 => {
+                if self.stage.is_some() || self.bulk_driver.is_some() || self.bulk_assembly.is_some() {
+                    return Err("native operation=seed_normalize reason=binding_mismatch; another native operation is resident".into());
+                }
+                seed::normalize(db, &self.profile, &args[0])
             },
             _ => Err("unknown closed native index operation/arity".into()),
         })();

@@ -342,6 +342,24 @@ original construction records. New ordinary saves retain their actual existing
 transaction/publication semantics. Compatible runtime selection is not a new
 physical format, conversion, rebuild or permission to mutate the sealed result.
 
+### Private migration-seed artifact
+
+A retained migration seed is an independently copied staging derivative, not
+the sealed build and not an ordinary Mission Store. Its original request,
+completion, source-B witness and eventless B+1 introduction stay intact.
+The native manifest changes from the exact completed generation 1 at B+1 to
+generation 2 at B without rewriting index pages. A separate migration-only
+singleton receipt records original and successor descriptors, original producer,
+actual executor/qualification, source boundary and exact derivative identity.
+Core commits that receipt and normalization together. No scientific history is
+renumbered or presented as a new construction.
+
+The receipt table is intentionally outside the ordinary Store physical schema;
+ordinary cold opening rejects this private shadow. It is not a schema12/root6
+deployment or a replacement for the future caught-up profile witness. Retain it
+and its copy/recovery evidence until the migration owner supplies an authorized
+disposition. Original sealed build and frozen input remain unchanged.
+
 ## Current boundary
 
 Current implementation and deployment evidence lives in [Status](Status.md)

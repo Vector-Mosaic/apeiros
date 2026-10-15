@@ -245,7 +245,8 @@ int rx_extension_init(sqlite3 *db, char **error,
         {"rhx_bulk_control", 1, 11, 0}, {"rhx_sha256_step", 3, 12, 1},
         {"rhx_rebuild_reduce", 1, 13, 0}, {"rhx_save_content", 3, 14, 1},
         {"rhx_rebuild_manifest", 1, 15, 0},
-        {"rhx_bulk_inspect_sorted", 1, 16, 1}, {"rhx_bulk_packed", 2, 17, 1}
+        {"rhx_bulk_inspect_sorted", 1, 16, 1}, {"rhx_bulk_packed", 2, 17, 1},
+        {"rhx_seed_normalize", 1, 18, 0}
     };
     RhxShared *shared;
     sqlite3_stmt *active;

@@ -336,6 +336,28 @@ capture or deployment follows merely from this accepted design. Implementation
 and qualification are in progress; no new-format readiness or measured speedup is
 established by this architecture section.
 
+### Private retained migration seed
+
+Seed reuse is separate from ordinary Store publication and live catch-up.
+`retained_migration_seed` admits a fresh, unused retained staging derivative
+against its original sealed completion, request, source and physical-profile
+witness. The native seed operation accepts only that original generation-1
+descriptor with its eventless B+1 horizon. It authenticates the bounded root
+boundary and changes only the manifest generation and horizon to B; index page
+payloads, root descriptors, stable IDs, dictionaries, allocation and reference
+state remain unchanged. This is not a general rewind of a later native Store.
+Original construction provenance is necessary: a matching endpoint alone does
+not establish the absence of buried later history.
+
+Core owns the outer transaction and atomically records a migration-only seed
+receipt with the normalization. The receipt retains the original B+1 provenance
+and actual transformation; it does not rewrite science, journal, witness or
+construction completion. Its private table is outside the ordinary Store
+physical contract, so normal Store/Mission opening fails closed. Only the
+migration owner may inspect this shadow. Rollback restores both the old manifest
+and absence of the seed receipt. Later catch-up and truthful final publication
+require their own implemented and qualified owners; this seed is not deployable.
+
 ## Ownership
 
 ### Mathematical Research
