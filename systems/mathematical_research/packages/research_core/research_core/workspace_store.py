@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import os
 import re
+import shutil
 import sqlite3
 import stat
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -150,6 +151,7 @@ if TYPE_CHECKING:
 
 _CHECKPOINT_SOURCE_LOCK = ".checkpoint-source.lock"
 _CHECKPOINT_SOURCE_STAGE = ".checkpoint-source-stage.sqlite3"
+_CHECKPOINT_SOURCE_CAPACITY_RESERVE_BYTES = 2 * 1024 ** 3
 _CHECKPOINT_SOURCE_LATEST = ".checkpoint-source-latest.sqlite3"
 _CHECKPOINT_SOURCE_CLAIMED = ".checkpoint-source-claimed.sqlite3"
 _TAKEOVER_UNSEAL_MARKER = ".takeover-unseal.json"
@@ -1887,6 +1889,9 @@ class CheckpointSourceHandoffResult:
     preserved_lease: WriterLease | None = None
     operation_failure_code: str | None = None
     operation_failure_message: str | None = None
+    capacity_required_bytes: int | None = None
+    capacity_available_bytes: int | None = None
+    capacity_reserve_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.status not in {
@@ -1930,6 +1935,23 @@ class CheckpointSourceHandoffResult:
             or self.handoff_elapsed_ms < 0
         ):
             raise ValueError("checkpoint source handoff duration is invalid")
+        capacity = (
+            self.capacity_required_bytes,
+            self.capacity_available_bytes,
+            self.capacity_reserve_bytes,
+        )
+        if self.capture_failure_code == "checkpoint_source_insufficient_capacity":
+            if (
+                self.status != "snapshot_skipped_writer_preserved"
+                or self.database_bytes is None
+                or any(type(value) is not int or value < 0 for value in capacity)
+                or self.capacity_reserve_bytes != _CHECKPOINT_SOURCE_CAPACITY_RESERVE_BYTES
+                or self.capacity_required_bytes != self.database_bytes + self.capacity_reserve_bytes
+                or self.capacity_available_bytes >= self.capacity_required_bytes
+            ):
+                raise ValueError("checkpoint source capacity measurement is invalid")
+        elif any(value is not None for value in capacity):
+            raise ValueError("checkpoint source capacity facts require a capacity skip")
         writer_preserved = self.status == "snapshot_skipped_writer_preserved"
         if writer_preserved != (self.preserved_lease is not None):
             raise ValueError("checkpoint source preserved-writer binding is inconsistent")
@@ -31363,6 +31385,8 @@ class WorkspaceStore:
                 "source_incarnation": plan.source_incarnation,
                 "source_mission_id": plan.source_mission_id,
                 "operational_fence_sha256": plan.operational_fence_sha256,
+                **({"stopped_transfer_sha256": plan.stopped_transfer_sha256}
+                   if plan.stopped_transfer_sha256 is not None else {}),
                 "canonical_freshness_sha256": permit.canonical_freshness_sha256,
                 "restored_root_sha256": plan.restored_root_sha256,
                 "read_only_seal_sha256": plan.read_only_seal_sha256,
@@ -39700,9 +39724,13 @@ class WorkspaceStore:
             raise
 
     def _checkpoint_source_database_bytes(self) -> int:
-        """Measure the live Store image for bounded handoff observability."""
+        """Measure logical image extent, including committed pages still in WAL."""
 
-        return self.paths.database.stat().st_size
+        with self._connection(read_only=True) as connection:
+            return (
+                int(connection.execute("PRAGMA page_count").fetchone()[0])
+                * int(connection.execute("PRAGMA page_size").fetchone()[0])
+            )
 
     def publish_checkpoint_source_handoff(
         self,
@@ -39747,6 +39775,8 @@ class WorkspaceStore:
             *,
             reason_code: str,
             message: str,
+            database_measurement: int | None = None,
+            capacity: tuple[int, int, int] | None = None,
         ) -> CheckpointSourceHandoffResult:
             # A skipped source attempt is nonfatal only after the exact original
             # writer and committed checkpoint cut are re-proven.  Measurement is
@@ -39763,12 +39793,12 @@ class WorkspaceStore:
                     expected_canonical_authority_digest
                 ),
             ):
-                try:
-                    database_bytes: int | None = (
-                        self._checkpoint_source_database_bytes()
-                    )
-                except OSError:
-                    database_bytes = None
+                database_bytes = database_measurement
+                if database_bytes is None:
+                    try:
+                        database_bytes = self._checkpoint_source_database_bytes()
+                    except (OSError, sqlite3.Error):
+                        database_bytes = None
                 elapsed_ms = max(
                     0,
                     int((perf_counter() - handoff_started) * 1000),
@@ -39783,19 +39813,40 @@ class WorkspaceStore:
                     handoff_elapsed_ms=elapsed_ms,
                     capture_failure_code=reason_code,
                     capture_failure_message=message,
+                    capacity_required_bytes=capacity[0] if capacity else None,
+                    capacity_available_bytes=capacity[1] if capacity else None,
+                    capacity_reserve_bytes=capacity[2] if capacity else None,
                 )
 
         def acquired_handoff() -> CheckpointSourceHandoffResult:
             try:
                 database_bytes = self._checkpoint_source_database_bytes()
-            except OSError:
+                available_bytes = shutil.disk_usage(self.paths.recovery).free
+            except (OSError, sqlite3.Error):
                 return skipped_with_preserved_writer(
                     reason_code="checkpoint_source_measurement_unavailable",
                     message=(
                         "checkpoint source snapshot was skipped because its bounded "
-                        "database measurement was unavailable; the existing writer "
+                        "database or destination-capacity measurement was unavailable; the existing writer "
                         "remained active"
                     ),
+                )
+            # Existing latest/claimed images remain allocated. Do not credit a
+            # future replacement or delete recovery coverage to admit this copy.
+            # This observed admission is not a reservation against other users
+            # or a bound on later database growth or capture duration.
+            required_bytes = database_bytes + _CHECKPOINT_SOURCE_CAPACITY_RESERVE_BYTES
+            if available_bytes < required_bytes:
+                return skipped_with_preserved_writer(
+                    reason_code="checkpoint_source_insufficient_capacity",
+                    message=(
+                        "checkpoint source snapshot was skipped before writer release: "
+                        f"required_bytes={required_bytes}, available_bytes={available_bytes}, "
+                        f"reserve_bytes={_CHECKPOINT_SOURCE_CAPACITY_RESERVE_BYTES}; "
+                        "the existing writer and retained sources were preserved"
+                    ),
+                    database_measurement=database_bytes,
+                    capacity=(required_bytes, available_bytes, _CHECKPOINT_SOURCE_CAPACITY_RESERVE_BYTES),
                 )
             try:
                 self.release_writer(
@@ -40136,6 +40187,12 @@ class WorkspaceStore:
             )
         if handoff_result.database_bytes is not None:
             attributes["byte_count"] = handoff_result.database_bytes
+        if handoff_result.capacity_required_bytes is not None:
+            attributes.update({
+                "capacity_required_bytes": handoff_result.capacity_required_bytes,
+                "capacity_available_bytes": handoff_result.capacity_available_bytes,
+                "capacity_reserve_bytes": handoff_result.capacity_reserve_bytes,
+            })
         self._observe_event(
             EventKind.BACKUP_CHANGED,
             attributes,

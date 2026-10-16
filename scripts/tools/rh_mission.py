@@ -13,7 +13,7 @@ import signal
 import sqlite3
 import sys
 import time
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -100,6 +100,7 @@ from research_core.mission_attempt_runtime import (  # noqa: E402
     execute_formal_attempt_operation,
 )
 from research_core.research_model import deep_thaw  # noqa: E402
+from research_core.release_native_runtime import release_native_environment  # noqa: E402
 from research_core.validator import _schema_violations  # noqa: E402
 from research_core.workspace_paths import (  # noqa: E402
     WorkspacePathError,
@@ -220,6 +221,7 @@ MISSION_RELEASE_RECORD_SCHEMA_VERSION = "wc.rh_mission_host_release.v1"
 MISSION_RELEASE_RECORD_RELATIVE_PATH = Path(".vector-mosaic-rh-mission-release.json")
 MISSION_RELEASE_RECORD_PATH = REPO_ROOT / MISSION_RELEASE_RECORD_RELATIVE_PATH
 MISSION_STATE_ROOT = Path("/example/research-state/rh-mission")
+MISSION_BINDING_PATH = Path("/etc/vector-mosaic/rh-mission/active-mission.json")
 MISSION_SEED_RELATIVE_PATH = Path(
     "systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json"
 )
@@ -236,6 +238,7 @@ _CHECKPOINT_SOURCE_PRESERVED_WRITER_REASONS = frozenset(
     {
         "checkpoint_source_busy",
         "checkpoint_source_measurement_unavailable",
+        "checkpoint_source_insufficient_capacity",
         "checkpoint_source_writer_release_failed",
     }
 )
@@ -545,6 +548,9 @@ def _usage_contract() -> dict[str, Any]:
                     "BackupSet and manifest revalidation"
                 ),
             },
+            {"name": "owner-prepare-asr0a-export", "side_effects": "seal metadata borrowing the exact claimed checkpoint; no database copy"},
+            {"name": "owner-accept-asr0a-receiver", "side_effects": "none; bind actual off-host copy proof to the borrowed source"},
+            {"name": "owner-finalize-asr0a-export", "side_effects": "finalize only the exact claim after receiver acceptance"},
             {
                 "name": "owner-prepare-store-root6-prerequisites",
                 "side_effects": (
@@ -578,8 +584,10 @@ def _usage_contract() -> dict[str, Any]:
                 "name": "owner-recover-checkpoint-source",
                 "side_effects": (
                     "restore and activate one fixed portable checkpoint-source "
-                    "successor after exact controller-owned source fencing; no "
-                    "Mission start, provider, or canonical effect"
+                    "successor after exact owner source fencing; optional explicit "
+                    "reuse_completed_verification reuses the independently retained "
+                    "backup_manifest_sha256 pin, not source authority; no Mission "
+                    "start, provider, or canonical effect"
                 ),
             },
             {
@@ -806,6 +814,8 @@ def _parser() -> argparse.ArgumentParser:
     asr0a_inspect.add_argument("--request", required=True)
     asr0a_finalize = subparsers.add_parser("owner-finalize-asr0a-source")
     asr0a_finalize.add_argument("--request", required=True)
+    for verb in ("owner-prepare-asr0a-export", "owner-accept-asr0a-receiver", "owner-finalize-asr0a-export"):
+        subparsers.add_parser(verb).add_argument("--request", required=True)
     root6_prerequisites = subparsers.add_parser(
         "owner-prepare-store-root6-prerequisites"
     )
@@ -1041,8 +1051,110 @@ def _require_private_asr0a_invocation(
 
 
 def _asr0a_store() -> WorkspaceStore:
-    workspace_root = MISSION_STATE_ROOT / "projects" / DOT6_MISSION_ID
+    # The paired release/database selection may name a new physical Store.
+    # The root-owned installed binding, never a caller path, selects that root.
+    from systems.mathematical_research.packages.operational_backup import contract as framing
+    for path in (*reversed(MISSION_BINDING_PATH.parents), MISSION_BINDING_PATH):
+        framing.plain(path, directory=path != MISSION_BINDING_PATH)
+        info = path.stat()
+        if os.name != "posix" or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("ASR installed binding lacks root-owned custody")
+    binding = framing.read_json(MISSION_BINDING_PATH)
+    if (set(binding) != {"schema", "mission_id", "release_sha", "workspace_root", "runtime_dir"}
+            or binding["schema"] != "wc.rh_mission_host_binding.v1" or binding["mission_id"] != DOT6_MISSION_ID
+            or binding["release_sha"] != _read_owner_release_commit()
+            or binding["runtime_dir"] != str(MISSION_STATE_ROOT / "runtime" / DOT6_MISSION_ID)):
+        raise ValueError("ASR installed binding differs from the executing Mission release")
+    workspace_root = Path(binding["workspace_root"])
+    if (workspace_root != workspace_root.resolve(strict=True)
+            or workspace_root.parent != MISSION_STATE_ROOT / "projects"):
+        raise ValueError("ASR workspace is outside the exact installed projects parent")
     return WorkspaceStore(WorkspacePaths.from_root(workspace_root), DOT6_PROJECT_ID)
+
+
+def _run_owner_asr0a_export(arguments, options, *, action):
+    from research_core.workspace_backup_transfer import (
+        prepare_claimed_checkpoint_export, complete_checkpoint_manifest, MAX_METADATA,
+    )
+    from systems.mathematical_research.packages.operational_backup import contract as framing
+    verb = {"prepare": "owner-prepare-asr0a-export", "accept": "owner-accept-asr0a-receiver",
+            "finalize": "owner-finalize-asr0a-export"}[action]
+    _require_private_asr0a_invocation(options, verb=verb)
+    request = _read_request(arguments.request)
+    fields = {"schema_version", "mission_id", "generation_id"}
+    if action != "prepare":
+        fields |= {"export_sha256", "receiver"}
+    if set(request) != fields or request["schema_version"] != "mathematical_research.asr0a_export_owner_request.v1":
+        raise ValueError("ASR borrowed export request has an invalid closed shape")
+    mission = _require_asr0a_mission(request["mission_id"])
+    generation = _require_asr0a_generation(request["generation_id"])
+    store = _asr0a_store()
+    operation_root = MISSION_STATE_ROOT / "backup-transfer" / mission
+    operation_id = hashlib.sha256(canonical_json_bytes({"mission_id": mission, "generation_id": generation})).hexdigest()[:32]
+    if action == "prepare":
+        source = store.inspect_claimed_checkpoint_source_for_pending(mission_id=mission, claim_id="asr0a." + generation)
+        export = prepare_claimed_checkpoint_export(store=store, cas=EvidenceCAS(store.paths), checkpoint_source=source,
+            operation_root=operation_root, installed_release_root=REPO_ROOT,
+            executing_release_sha=_read_owner_release_commit(), operation_id=operation_id)
+        raw = canonical_json_bytes(export)
+        return {"export_sha256": hashlib.sha256(raw).hexdigest(), "export_bytes": len(raw),
+            "operation_id": operation_id, "checkpoint": _asr0a_checkpoint(source),
+            "total_bytes": sum(item["length"] for item in export["files"]),
+            "file_count": len(export["files"]), "executing_release_sha": export["release"]["sha"]}
+    path = operation_root / "export.json"
+    framing.plain(path)
+    if not 0 < path.stat().st_size <= MAX_METADATA:
+        raise ValueError("ASR borrowed export exceeds its metadata bound")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != request["export_sha256"]:
+        raise ValueError("ASR borrowed export differs from its independent pin")
+    export = framing.parse_json(raw, maximum_bytes=MAX_METADATA)
+    if (canonical_json_bytes(export) != raw or export["operation_id"] != operation_id
+            or export["claim_id"] != "asr0a." + generation
+            or export["checkpoint_source"]["source_root_identity"] != store.paths.root_identity
+            or export["release"]["sha"] != _read_owner_release_commit()):
+        raise ValueError("ASR borrowed export identity differs")
+    manifest = complete_checkpoint_manifest(export, request["receiver"])
+    source = manifest.checkpoint_source
+    if source is None or source.mission_id != mission:
+        raise ValueError("ASR receiver has no genuine checkpoint binding")
+    if action == "finalize":
+        disposition = store.finalize_claimed_checkpoint_source(mission_id=mission,
+            expected_source_incarnation=source.source_incarnation, claim_id=manifest.backup_id)
+        return {"manifest_sha256": manifest.manifest_sha256, "disposition": disposition}
+    # These facts describe the source-authenticated receiver copy. They are not
+    # a PortableBackupVerificationReport and do not claim a native/SQLite audit.
+    owner = {"schema_version": "mathematical_research.borrowed_received_checkpoint.v1",
+        "backup_id": manifest.backup_id, "manifest_sha256": manifest.manifest_sha256,
+        "mission_id": mission, "project_id": manifest.store.project_id,
+        "executing_release_sha": export["release"]["sha"],
+        "installed_release_record_sha256": export["release"]["record_sha256"],
+        "installed_release_bundle_sha256": export["release"]["bundle_sha256"],
+        "canonical_source_commit": manifest.canonical.source_commit,
+        "database_project_commit": manifest.store.project_commit_id,
+        "database_root_digest": manifest.store.project_root_digest, "database_transition_head": manifest.store.transition_head,
+        "checkpoint_id": source.checkpoint_id, "checkpoint_sha256": source.checkpoint_sha256,
+        "checkpoint_project_commit": source.checkpoint_project_commit,
+        "closure_id": manifest.closure.closure_id, "closure_sha256": manifest.closure.manifest_sha256,
+        "cas_inventory_contract": manifest.cas_inventory_contract, "cas_object_count": len(manifest.evidence_inventory),
+        "cas_total_bytes": sum(item.length for item in manifest.evidence_inventory), "writer_leases_created": 0,
+        "mission_mutations": 0, "lifecycle_mutations": 0, "host_effects": 0, "provider_effects": 0,
+        "generation_id": generation, "backup_path": str(operation_root)}
+    portable = {"schema_version": "mathematical_research.workspace_backup_portable_facts.v1",
+        "backup_schema_version": manifest.store.schema_version, "backup_id": manifest.backup_id,
+        "manifest_sha256": manifest.manifest_sha256, "database_sha256": manifest.sqlite_sha256,
+        "database_length": manifest.sqlite_length, "source_root_identity": manifest.store.root_identity,
+        "project_id": manifest.store.project_id, "project_commit": manifest.store.project_commit_id,
+        "project_root_digest": manifest.store.project_root_digest, "transition_head": manifest.store.transition_head,
+        "canonical_path": manifest.canonical.path, "canonical_sha256": manifest.canonical.sha256,
+        "canonical_source_commit": manifest.canonical.source_commit, "closure_id": manifest.closure.closure_id,
+        "closure_sha256": manifest.closure.manifest_sha256, "cas_object_count": len(manifest.evidence_inventory),
+        "cas_total_bytes": sum(item.length for item in manifest.evidence_inventory),
+        "checkpoint_id": source.checkpoint_id, "checkpoint_sha256": source.checkpoint_sha256,
+        "checkpoint_project_commit": source.checkpoint_project_commit,
+        "structural_verification_passed": False, "semantic_verification_passed": False,
+        "read_only_tree_verified": True, "capability_bearing_values_returned": False}
+    return {"owner": owner, "portable": portable}
 
 
 def _require_asr0a_mission(value: Any) -> str:
@@ -2513,8 +2625,13 @@ def _run_owner_recover_checkpoint_source(
         "command_id",
         "backup_materialization",
     }
+    if "reuse_completed_verification" in request:
+        expected_keys.add("reuse_completed_verification")
     if set(request) != expected_keys:
         raise ValueError("checkpoint-source recovery owner request has the wrong closed shape")
+    reuse_completed_verification = request.get("reuse_completed_verification", False)
+    if type(reuse_completed_verification) is not bool:
+        raise ValueError("checkpoint-source recovery verification reuse must be an explicit boolean")
     if (
         request["schema_version"]
         != CHECKPOINT_SOURCE_TAKEOVER_OWNER_REQUEST_SCHEMA_VERSION
@@ -2584,6 +2701,7 @@ def _run_owner_recover_checkpoint_source(
                 expected_manifest_sha256=backup_manifest_sha256,
                 mission_id=mission_id,
                 command_id=command_id,
+                reuse_completed_verification=reuse_completed_verification,
             )
         )
     except RecoveryError as exc:
@@ -4421,12 +4539,31 @@ def _checkpoint_source_capture_warning(
     handoff_elapsed_ms = int(round(float(duration_seconds) * 1000))
     if handoff_elapsed_ms < 0 or handoff_elapsed_ms >= 1 << 53:
         return None
-    return {
+    capacity_keys = (
+        "capacity_required_bytes", "capacity_available_bytes", "capacity_reserve_bytes",
+    )
+    capacity = {key: attributes.get(key) for key in capacity_keys}
+    capacity_skip = reason_code == "checkpoint_source_insufficient_capacity"
+    if capacity_skip:
+        if (
+            type(database_bytes) is not int
+            or any(type(value) is not int or not 0 <= value < 1 << 53 for value in capacity.values())
+            or capacity["capacity_reserve_bytes"] != 2 * 1024 ** 3
+            or capacity["capacity_required_bytes"] != database_bytes + capacity["capacity_reserve_bytes"]
+            or capacity["capacity_available_bytes"] >= capacity["capacity_required_bytes"]
+        ):
+            return None
+    elif any(key in attributes for key in capacity_keys):
+        return None
+    result = {
         "code": warning_code,
         "reason_code": reason_code,
         "database_bytes": database_bytes,
         "handoff_elapsed_ms": handoff_elapsed_ms,
     }
+    if capacity_skip:
+        result.update(capacity)
+    return result
 
 
 def _run_host_bridge(
@@ -4561,6 +4698,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     response_path: Path | None = None
     result_warnings: list[dict[str, Any]] = []
     owner_stage_timings: dict[str, Any] = {}
+    runtime_scope = ExitStack()
 
     def emit(payload: Mapping[str, Any]) -> None:
         # Private bridge metadata is separate from the scientific result. Readers
@@ -4592,6 +4730,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             emit(payload)
             return 0
+        runtime_scope.enter_context(release_native_environment(REPO_ROOT))
         if verb == "owner-genesis":
             data = _run_owner_genesis(arguments, options)
         elif verb == "owner-migrate-model-policy":
@@ -4622,6 +4761,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_create_asr0a_backup(arguments, options, inspect_existing=True)
         elif verb == "owner-finalize-asr0a-source":
             data = _run_owner_finalize_asr0a_source(arguments, options)
+        elif verb in {"owner-prepare-asr0a-export", "owner-accept-asr0a-receiver", "owner-finalize-asr0a-export"}:
+            data = _run_owner_asr0a_export(arguments, options, action={
+                "owner-prepare-asr0a-export": "prepare", "owner-accept-asr0a-receiver": "accept",
+                "owner-finalize-asr0a-export": "finalize"}[verb])
         elif verb == "owner-prepare-store-root6-prerequisites":
             with _private_preparation_progress(arguments):
                 data = _run_owner_prepare_store_root6_prerequisites(arguments, options)
@@ -4765,6 +4908,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         emit(payload)
         return 2
+    finally:
+        runtime_scope.close()
 
 
 if __name__ == "__main__":

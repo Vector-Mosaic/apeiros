@@ -139,6 +139,9 @@ export interface CheckpointSourceFailureWarning {
   readonly reason_code: string
   readonly database_bytes: number | null
   readonly handoff_elapsed_ms: number
+  readonly capacity_required_bytes?: number
+  readonly capacity_available_bytes?: number
+  readonly capacity_reserve_bytes?: number
 }
 
 export type CheckpointSourceFailureWarningObserver = (
@@ -582,14 +585,19 @@ function checkpointSourceFailureWarning(
   const data = value.data
   const checkpoint = isRecord(data) && isRecord(data.result) ? data.result : null
   const warning = warnings.length === 1 && isRecord(warnings[0]) ? warnings[0] : null
-  const expectedKeys = ['code', 'database_bytes', 'handoff_elapsed_ms', 'reason_code']
-  const actualKeys = warning === null ? [] : Object.keys(warning).sort()
   const warningCode = warning?.code
   const reasonCode = warning?.reason_code
+  const capacitySkip = reasonCode === 'checkpoint_source_insufficient_capacity'
+  const capacityKeys = ['capacity_available_bytes', 'capacity_required_bytes', 'capacity_reserve_bytes']
+  const expectedKeys = [
+    ...(capacitySkip ? capacityKeys : []), 'code', 'database_bytes', 'handoff_elapsed_ms', 'reason_code',
+  ]
+  const actualKeys = warning === null ? [] : Object.keys(warning).sort()
   const writerPreserved = warningCode === 'checkpoint_source_snapshot_skipped_writer_preserved'
   const preservedWriterReasons = new Set([
     'checkpoint_source_busy',
     'checkpoint_source_measurement_unavailable',
+    'checkpoint_source_insufficient_capacity',
     'checkpoint_source_writer_release_failed',
   ])
   const teardownReasons = new Set([
@@ -614,6 +622,13 @@ function checkpointSourceFailureWarning(
   const databaseMeasurementValid =
     (nullableMeasurement && warning?.database_bytes === null) ||
     (Number.isSafeInteger(warning?.database_bytes) && Number(warning?.database_bytes) > 0)
+  const capacityMeasurementValid = !capacitySkip || (
+    capacityKeys.every(key => Number.isSafeInteger(warning?.[key]) && Number(warning?.[key]) >= 0) &&
+    Number.isSafeInteger(warning?.database_bytes) && Number(warning?.database_bytes) > 0 &&
+    warning?.capacity_reserve_bytes === 2 * 1024 ** 3 &&
+    warning?.capacity_required_bytes === Number(warning?.database_bytes) + Number(warning?.capacity_reserve_bytes) &&
+    Number(warning?.capacity_available_bytes) < Number(warning?.capacity_required_bytes)
+  )
   if (
     action !== 'execute_semantic_operation' ||
     request === null ||
@@ -648,6 +663,7 @@ function checkpointSourceFailureWarning(
     typeof reasonCode !== 'string' ||
     !reasonCodeValid ||
     !databaseMeasurementValid ||
+    !capacityMeasurementValid ||
     !Number.isSafeInteger(warning.handoff_elapsed_ms) ||
     (warning.handoff_elapsed_ms as number) < 0
   ) {
@@ -658,6 +674,11 @@ function checkpointSourceFailureWarning(
     reason_code: reasonCode as string,
     database_bytes: warning.database_bytes as number | null,
     handoff_elapsed_ms: warning.handoff_elapsed_ms as number,
+    ...(capacitySkip ? {
+      capacity_required_bytes: warning.capacity_required_bytes as number,
+      capacity_available_bytes: warning.capacity_available_bytes as number,
+      capacity_reserve_bytes: warning.capacity_reserve_bytes as number,
+    } : {}),
   }
 }
 

@@ -383,9 +383,32 @@ and requires separately qualified runtime, duration and interruption/replay
 admission before mutation. A current source capture, online change feed and
 production cutover are not part of this owner.
 
-Source/seed/preflight, target and the original executor binding stay fixed across
-the import. A separately qualified format-compatible executor can continue only
-from a fresh exact-cursor admission naming the original operation, previous
+The implemented version-2 continuation accepts an explicitly selected completed,
+unpublished private C as the predecessor of a new finite C-to-D round. It checks
+the actual completed receipt, full saved cursor, executor record, native manifest,
+inactive scientific metadata and deletion fence, not a progress snapshot. D must
+contain C's authenticated project/root/journal/canonical-authority boundary and
+the same recorded commit timestamp; a later commit number on another history is
+insufficient. A previously published rehearsal must first return through the
+qualified same-incarnation private-C recovery owner. Publication is not rewound
+by this importer, and the expensive original build is not reconstructed.
+
+A source round is distinct from resuming or replacing an executor within one
+round. Its new immutable binding embeds the closed predecessor binding/result
+and full-cursor digest while retaining the original seed and construction witness.
+Under the genuine mutation leases, one SQL transaction rechecks C, installs the
+older-executor layout fence, adopts the new binding and starts bounded endpoint
+copy with native cut C and next cut C+1. No science or native advancement is
+claimed by that adoption alone. Stopping afterward resumes the adopted round;
+reissuing its predecessor-start admission is stale. Older Core rejects the new
+private layout, and neither the old B-to-C admission nor its source-plan hashes
+can authorize C-to-D work. This Python control extension changes no native/index
+format or scientific semantics. Its authored qualification and actual-use limits
+are separated in [Testing](Testing.md#completed-private-source-round-continuation).
+
+Source/seed/preflight, target and the original executor binding stay fixed within
+each import round. A separately qualified format-compatible executor can continue
+only from a fresh exact-cursor admission naming the original operation, previous
 executor/evidence and exact-target writer grant. The first committed unit adds
 a private control-column fence and a bounded executor segment in that same
 transaction; rollback restores both. Earlier Core rejects that extended private
@@ -395,8 +418,9 @@ do not claim a new producer. Final publication retains the segments and names
 the executor that actually finished the work. This changes private migration
 control, not scientific history, native encoding or the original build witness.
 
-Cost admission is per attempt: it names the fresh attempt, either
-the unused seed-result digest or the full canonical durable cursor digest, and
+Cost admission is per attempt: it names the fresh attempt, the unused seed-result
+digest, the explicitly selected completed-predecessor envelope digest for new
+round adoption, or the full canonical durable cursor digest for continuation, and
 the last native cut that attempt may begin. The importer stops before an
 unsupported cut. Its unit-time ceiling is checked after a completed commit;
 it is an operational escalation boundary, not preemption or a promised rollback
@@ -411,23 +435,31 @@ or byte-verifies the restorable committed CAS inventory without deleting existin
 objects; a newly fenced object already present in the seed is a custody blocker.
 `retained_migration_delta` derives exact original-cut changes through the existing
 authenticated source, selection, Evidence and Capture owners. Native successors
-advance B+1 through C in order, including eventless cuts, without replaying
-scientific commands or rewriting their original serial journals. Each native
+advance B+1 through C, or only C+1 through D in a subsequent round, in order,
+including eventless cuts, without replaying scientific commands or rewriting
+their original serial journals. Each native
 finalize and cursor share one outer SQL transaction; only the current admitted
 cut is repeated after rollback. Scientific-table batches and independent file
 chunks have their own durable cursors. Progress totals and measured per-cut
-limits are different from a promised completion time.
+limits are different from a promised completion time. Every new source round
+inventories its complete scientific/CAS endpoint and authenticates only its new
+native tail; it does not repeat B-to-C native work. Cut-plan hashes bind the
+selected immutable endpoint, so a new D preflight is necessary even when prior
+same-runtime timing remains useful. Completed cuts and remaining cuts are exact;
+cut fractions do not establish remaining work, overall percentage or ETA.
 
 Both private receipt tables continue to exclude ordinary Store/Mission opening
 through completed catch-up. `native_store_profile.publish_migrated_profile` then
 requires a fresh exact-target admission and connection naming the actual executor
 as producer. In one outer transaction it preserves the original witness and
 seed/catch-up receipts in a closed version-2 witness, retires only the private
-control tables, appends a closed publication writer and an eventless native C+1
-introduction. Original construction completion and source history through C stay
-unchanged. Historical cuts through C retain their serial root contract; native
-ordinary saves begin afterward, at C+2. Rollback restores the private controls,
-native manifest and scientific boundary together. Source implementation and
+control tables, appends a closed publication writer and an eventless native
+introduction one cut after the selected final endpoint (C+1, or D+1 after another
+round). Original construction completion and source history through that endpoint
+stay unchanged. Historical cuts retain their serial root contract; native ordinary
+saves begin afterward. Publication retains the predecessor lineage embedded in
+the final catch-up binding, not a relabeled first-round result. Rollback restores
+the private controls, native manifest and scientific boundary together. Source implementation and
 focused authored tests do not establish completed qualification, actual-corpus
 catch-up or production admission; [Testing](Testing.md) owns those evidence limits.
 

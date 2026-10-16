@@ -6,8 +6,10 @@ closure retained as semantic metadata, and a fresh live-canonical readback.
 The ordinary API prepares a takeover permit without selecting a live root.
 One closed owner operation may also import an exact portable checkpoint source
 at a caller-selected target and consume that permit in the Store transaction.
-Neither route resumes a Mission, migrates a schema, or mutates canonical
-mathematics.
+A separate stopped-transfer owner accepts independently pinned copy evidence
+and an exact root-issued cross-principal grant; it does not impersonate the
+checkpoint fence or a full semantic audit. None of these routes resumes a
+Mission, migrates a schema, or mutates canonical mathematics.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ import sqlite3
 import stat
 import subprocess
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -152,6 +154,7 @@ _RH_MISSION_SOURCE_CONTROL_GROUP = f"/system.slice/{_RH_MISSION_SOURCE_UNIT}"
 _SYSTEMCTL = Path("/usr/bin/systemctl")
 _POSIX_TEST = Path("/usr/bin/test")
 _PORTABLE_TAKEOVER_CREATION_BASIS = "portable checkpoint-source takeover"
+_STOPPED_TRANSFER_CREATION_BASIS = "explicit stopped-transfer takeover"
 _PORTABLE_TAKEOVER_RESULT_SCHEMA = (
     "mathematical_research.portable_checkpoint_source_takeover_owner.v1"
 )
@@ -300,16 +303,20 @@ def _require_digest(value: str, label: str) -> str:
     return value
 
 
-def _sha256_file(path: Path) -> tuple[str, int]:
+def _sha256_file(path: Path, *, on_bytes: Callable[[int], None] | None = None) -> tuple[str, int]:
     digest = hashlib.sha256()
     length = 0
     with path.open("rb") as stream:
         while True:
+            if on_bytes is not None:
+                on_bytes(0)
             chunk = stream.read(1024 * 1024)
             if not chunk:
                 break
             digest.update(chunk)
             length += len(chunk)
+            if on_bytes is not None:
+                on_bytes(len(chunk))
     return digest.hexdigest(), length
 
 
@@ -774,14 +781,17 @@ def _verify_closed_tree_protection(root: Path, *, deny_delete: bool = True) -> N
 
 
 def _read_only_seal_payload(
-    root: Path, relative_files: Iterable[str]
+    root: Path, relative_files: Iterable[str], *, verified_root_sha256: str | None = None,
 ) -> dict[str, Any]:
     protected = tuple(sorted(set(relative_files)))
+    if verified_root_sha256 is not None:
+        _require_digest(verified_root_sha256, "verified restored root")
     return {
         "format": "research-workspace-read-only-v1",
         "lifecycle": RecoveryLifecycle.VERIFIED_READ_ONLY.value,
         "protected_files": list(protected),
-        "protected_root_sha256": _tree_digest(root, protected),
+        "protected_root_sha256": (_tree_digest(root, protected)
+                                  if verified_root_sha256 is None else verified_root_sha256),
         "writable": False,
         "mission_auto_resume": False,
         "canonical_effect": "none",
@@ -794,9 +804,12 @@ def _seal_restored_tree(
     *,
     takeover_pending: bool = False,
     deny_delete: bool = True,
+    verified_root_sha256: str | None = None,
 ) -> str:
     protected = tuple(sorted(set(relative_files)))
-    seal_raw = canonical_json_bytes(_read_only_seal_payload(root, protected))
+    seal_raw = canonical_json_bytes(_read_only_seal_payload(
+        root, protected, verified_root_sha256=verified_root_sha256,
+    ))
     seal_path = root / (
         TAKEOVER_UNSEAL_MARKER if takeover_pending else _READ_ONLY_SEAL
     )
@@ -814,6 +827,7 @@ def _verify_read_only_seal(
     expected_sha256: str,
     *,
     seal_name: str = _READ_ONLY_SEAL,
+    verified_root_sha256: str | None = None,
 ) -> None:
     if seal_name not in {_READ_ONLY_SEAL, TAKEOVER_UNSEAL_MARKER}:
         raise RecoveryError(
@@ -824,7 +838,12 @@ def _verify_read_only_seal(
         raise RecoveryError(
             "restore_not_physically_read_only", "read-only seal is absent"
         )
-    expected = canonical_json_bytes(_read_only_seal_payload(root, relative_files))
+    # Private callers may reuse the byte verification just completed in their
+    # operation. This is not a public caller-issued trust token.
+    expected_payload = _read_only_seal_payload(
+        root, relative_files, verified_root_sha256=verified_root_sha256,
+    )
+    expected = canonical_json_bytes(expected_payload)
     if seal_path.read_bytes() != expected or _digest(expected) != expected_sha256:
         raise RecoveryError(
             "restore_not_physically_read_only", "read-only seal binding changed"
@@ -1691,6 +1710,8 @@ class BackupManifest:
             return "inspection_only_active_writer"
         if self.checkpoint_source is not None:
             return "takeover_candidate_requires_operational_fence"
+        if self.integrity_result == "stopped_copy_verified":
+            return "takeover_candidate_requires_stopped_transfer_grant"
         return "takeover_candidate_requires_persisted_fence"
 
 
@@ -2474,6 +2495,24 @@ class RestoredWorkspace:
     restore_parent: Path | None = None
     caller_selected_target: bool = False
     _fixed_target_token: object = field(default=None, repr=False, compare=False)
+    _pinned_manifest_sha256: str | None = field(default=None, repr=False, compare=False)
+    _pinned_source_seal: str = field(default="", repr=False, compare=False)
+
+
+def _pinned_restore_seal(
+    *, root: Path, backup: BackupSet, manifest_sha256: str,
+    restored_root_sha256: str, read_only_seal_sha256: str, sqlite_integrity: str,
+) -> str:
+    # Process-local authority only. A restarted owner reissues it from the
+    # independently retained request pin and current source/target bytes.
+    return hmac.new(_RECOVERY_ISSUER_SECRET, canonical_json_bytes({
+        "kind": "pinned-portable-fixed-restore",
+        "root": str(root), "backup_path": str(backup.path),
+        "manifest_sha256": manifest_sha256,
+        "restored_root_sha256": restored_root_sha256,
+        "read_only_seal_sha256": read_only_seal_sha256,
+        "sqlite_integrity": sqlite_integrity,
+    }), hashlib.sha256).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2816,10 +2855,11 @@ def _verify_trusted_source_control(
     backup: BackupSet,
     *,
     source_root: Path | str,
+    verified_source: BackupSet | None = None,
 ) -> TrustedSourceControlVerification:
     """Issue process-local authority only from exact systemd and POSIX readbacks."""
 
-    verified = _verify_portable_backup_for_trust_transition(backup)
+    verified = _verify_portable_restore_source(backup, verified_source=verified_source)
     source = verified.manifest.checkpoint_source
     if source is None:
         raise RecoveryError(
@@ -2997,6 +3037,7 @@ def _issue_source_incarnation_fence(
     backup: BackupSet,
     *,
     trusted_control_verification: TrustedSourceControlVerification,
+    verified_source: BackupSet | None = None,
 ) -> SourceIncarnationFence:
     """Issue only from exact disabled/inactive and physical-exclusion readback."""
 
@@ -3006,6 +3047,7 @@ def _issue_source_incarnation_fence(
     fresh_control = _verify_trusted_source_control(
         backup,
         source_root=trusted_control_verification.physical_write_exclusion_target,
+        verified_source=verified_source,
     )
     if (
         fresh_control.control_verification_sha256
@@ -3015,7 +3057,7 @@ def _issue_source_incarnation_fence(
             "source_control_verification_stale",
             "source-control or physical write-exclusion readback changed before fencing",
         )
-    verified = _verify_portable_backup_for_trust_transition(backup)
+    verified = _verify_portable_restore_source(backup, verified_source=verified_source)
     source = verified.manifest.checkpoint_source
     if source is None:
         raise RecoveryError(
@@ -3099,6 +3141,7 @@ class TakeoverPlan:
     source_incarnation: str | None = None
     source_mission_id: str | None = None
     operational_fence_sha256: str | None = None
+    stopped_transfer_sha256: str | None = None
     _issuer_token: object = field(default=None, repr=False, compare=False)
     _issuer_seal: str = field(default="", repr=False, compare=False)
 
@@ -3108,7 +3151,14 @@ class TakeoverPlan:
         _require_digest(self.backup_manifest_sha256, "takeover backup manifest")
         _require_digest(self.read_only_seal_sha256, "takeover read-only seal")
         _require_digest(self.restored_root_sha256, "takeover restored-root digest")
-        if self.source_incarnation is None:
+        if self.stopped_transfer_sha256 is not None:
+            _require_digest(self.stopped_transfer_sha256, "stopped-transfer activation grant")
+            if any(value is not None for value in (
+                self.source_incarnation, self.source_mission_id, self.operational_fence_sha256,
+                self.fence_evidence_sha256, self.fence_evidence_id, self.fence_evidence_revision,
+            )):
+                raise ValueError("stopped transfer cannot impersonate checkpoint or Evidence fencing")
+        elif self.source_incarnation is None:
             if (
                 self.source_mission_id is not None
                 or self.operational_fence_sha256 is not None
@@ -3207,6 +3257,8 @@ class TakeoverPlan:
                     "operational_fence_sha256": self.operational_fence_sha256,
                 }
             )
+        if self.stopped_transfer_sha256 is not None:
+            payload["stopped_transfer_sha256"] = self.stopped_transfer_sha256
         return payload
 
 
@@ -3489,10 +3541,10 @@ def _canonical_binding_from_database(
         connection.close()
 
 
-def _canonical_binding_from_installed_snapshot(database: Path) -> CanonicalBinding:
+def _canonical_binding_from_installed_snapshot(database: Path, *, immutable: bool = False) -> CanonicalBinding:
     """Read the canonical source commit from copied schema-9 authority."""
 
-    connection = open_snapshot_connection(database)
+    connection = (open_immutable_snapshot_connection if immutable else open_snapshot_connection)(database)
     try:
         metadata = connection.execute(
             "SELECT * FROM workspace_metadata WHERE singleton = 1"
@@ -3945,6 +3997,7 @@ def _load_persisted_backup_evidence(
     closure_id: str,
     cas: EvidenceCAS,
     cas_inventory_contract: str,
+    immutable: bool = False,
 ) -> _PersistedBackupEvidence:
     """Derive one semantic closure plus its contract-selected CAS inventory."""
 
@@ -3957,7 +4010,7 @@ def _load_persisted_backup_evidence(
             "backup CAS inventory contract is unsupported",
         )
 
-    connection = open_snapshot_connection(database)
+    connection = (open_immutable_snapshot_connection if immutable else open_snapshot_connection)(database)
     try:
         closure_row = connection.execute(
             "SELECT * FROM closure_manifest WHERE closure_id = ?", (closure_id,)
@@ -4980,7 +5033,7 @@ def _store_binding_from_verified_export(
 
 
 def _store_binding_from_retained_snapshot(
-    store: WorkspaceStore, backup_database: Path,
+    store: WorkspaceStore, backup_database: Path, *, immutable: bool = False,
 ) -> StoreBinding:
     """Project metadata/counts from an exact caller-bound immutable image.
 
@@ -4988,7 +5041,7 @@ def _store_binding_from_retained_snapshot(
     whether its source was audited or is an owner-committed checkpoint copy.
     """
 
-    connection = open_snapshot_connection(backup_database)
+    connection = (open_immutable_snapshot_connection if immutable else open_snapshot_connection)(backup_database)
     try:
         metadata = connection.execute(
             "SELECT * FROM workspace_metadata WHERE singleton = 1"
@@ -5097,11 +5150,12 @@ def _restorable_inventory(
     return tuple(record for record in inventory if record.sha256 not in fenced_digests)
 
 
-def _tree_digest(root: Path, relative_files: Iterable[str]) -> str:
+def _tree_digest(root: Path, relative_files: Iterable[str], *,
+                 on_bytes: Callable[[int], None] | None = None) -> str:
     entries: list[dict[str, Any]] = []
     for relative in sorted(relative_files):
         path = _contained(root, root / relative)
-        digest, length = _sha256_file(path)
+        digest, length = _sha256_file(path, on_bytes=on_bytes)
         entries.append({"path": relative, "sha256": digest, "length": length})
     return _digest(canonical_json_bytes(entries))
 
@@ -5568,10 +5622,11 @@ def _closure_root_matches_current_head(
 
 def _newest_journaled_closure_from_snapshot(
     database: Path,
+    *, immutable: bool = False,
 ) -> _SelectedJournaledClosure:
     """Select one newest current-head closure from an immutable direct-Mission cut."""
 
-    connection = open_snapshot_connection(database)
+    connection = (open_immutable_snapshot_connection if immutable else open_snapshot_connection)(database)
     try:
         metadata = connection.execute(
             "SELECT project_id FROM workspace_metadata WHERE singleton = 1"
@@ -5617,8 +5672,9 @@ def _installed_current_snapshot_facts(
     mission_id: str,
     project_id: str,
     require_quiesced_source: bool = False,
+    immutable: bool = False,
 ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
-    connection = open_snapshot_connection(database)
+    connection = (open_immutable_snapshot_connection if immutable else open_snapshot_connection)(database)
     try:
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         metadata = connection.execute(
@@ -7152,21 +7208,29 @@ def _require_pinned_completed_backup_manifest(
     if (
         not manifest.complete
         or manifest.canonical_effect != "none"
-        or manifest.integrity_result not in {"passed", "checkpoint_copy_verified"}
+        or manifest.integrity_result not in {"passed", "checkpoint_copy_verified", "stopped_copy_verified"}
     ):
         raise RecoveryError("backup_incomplete", "backup is incomplete or not proof-neutral")
     if _digest(canonical_json_bytes(manifest.body_payload())) != manifest.manifest_sha256:
         raise RecoveryError("backup_manifest_corrupt", "backup manifest digest mismatch")
     restore = manifest.restore_test
     checkpoint_copy = manifest.integrity_result == "checkpoint_copy_verified"
+    stopped_copy = manifest.integrity_result == "stopped_copy_verified"
     if checkpoint_copy and (
         manifest.checkpoint_source is None or manifest.store.schema_version != 12
         or manifest.store.root_digest_version != 6
     ):
         raise RecoveryError("backup_manifest_invalid", "checkpoint-copy receipt lacks its exact owner source")
+    if stopped_copy and (
+        manifest.checkpoint_source is not None
+        or manifest.store.current_writer_epoch is not None
+        or manifest.store.writer_lifecycle != RecoveryLifecycle.QUIESCED.value
+        or not _is_current_takeover_contract(manifest)
+    ):
+        raise RecoveryError("backup_manifest_invalid", "stopped-copy receipt lacks a quiesced current Store")
     if (
         restore.status != "passed"
-        or restore.sqlite_integrity != ("not_run" if checkpoint_copy else "passed")
+        or restore.sqlite_integrity != ("not_run" if checkpoint_copy or stopped_copy else "passed")
         or _digest(canonical_json_bytes(restore.body_payload())) != restore.receipt_sha256
     ):
         raise RecoveryError("backup_not_restore_tested", "backup lacks its passed restore-test receipt")
@@ -7220,6 +7284,7 @@ def _inspect_backup_tree_contents(
     *,
     enforce_source_location: bool,
     expected_manifest_sha256: str,
+    on_bytes: Callable[[int], None] | None = None,
 ) -> BackupSet:
     """Bind physical custody to exact completed-manifest bytes.
 
@@ -7278,7 +7343,7 @@ def _inspect_backup_tree_contents(
     db_path = _contained(root, root / "workspace.sqlite3")
     if db_path.is_symlink() or not db_path.is_file():
         raise RecoveryError("backup_incomplete", "backup SQLite image is absent")
-    db_digest, db_length = _sha256_file(db_path)
+    db_digest, db_length = _sha256_file(db_path, on_bytes=on_bytes)
     if (db_digest, db_length) != (manifest.sqlite_sha256, manifest.sqlite_length):
         raise RecoveryError("backup_sqlite_corrupt", "backup SQLite bytes changed")
     inventory_payload = [item.to_payload() for item in manifest.evidence_inventory]
@@ -7357,10 +7422,14 @@ def _inspect_backup_tree_contents(
     expected_files = {manifest_path.resolve(), db_path.resolve()}
     for record in manifest.evidence_inventory:
         blob_path = _contained(root, root / record.logical_path)
+        if on_bytes is not None:
+            on_bytes(0)
         try:
             backup_cas.verify_record(record)
         except EvidenceStoreError as exc:
             raise RecoveryError("backup_cas_invalid", str(exc)) from exc
+        if on_bytes is not None:
+            on_bytes(record.length)
         if stat.S_IMODE(blob_path.stat().st_mode) & stat.S_IWUSR:
             raise RecoveryError(
                 "backup_evidence_mutable", "backup CAS object is owner-writable"
@@ -8092,6 +8161,7 @@ def inspect_portable_backup_set(
     backup_directory: Path | str,
     *,
     expected_manifest_sha256: str,
+    on_bytes: Callable[[int], None] | None = None,
 ) -> tuple[BackupSet, PortableBackupVerificationReport]:
     """Inspect current bytes/custody of an independently pinned completed backup.
 
@@ -8107,6 +8177,7 @@ def inspect_portable_backup_set(
         backup_directory,
         enforce_source_location=False,
         expected_manifest_sha256=expected_manifest_sha256,
+        on_bytes=on_bytes,
     )
     return backup, _portable_backup_report_from_verified(backup)
 
@@ -8144,8 +8215,8 @@ def _verify_portable_restore_source(
     *,
     verified_source: BackupSet | None,
 ) -> BackupSet:
-    # Only the staging import owner passes its exact accepted source. Public
-    # unpinned restore/verification calls retain the full trust transition.
+    # A pinned owner obtains this value by inspecting current bytes against its
+    # independent request pin. Public unpinned calls retain the full audit.
     if verified_source is None:
         return _verify_portable_backup_for_trust_transition(backup)
     if backup != verified_source:
@@ -8570,12 +8641,25 @@ def prepare_portable_fixed_target_restore(
     target_root: Path | str,
     installed_release_root: Path | str,
     executing_release_sha: str,
+    expected_manifest_sha256: str | None = None,
     expected_transition_head: str | None = None,
     minimum_project_commit_id: int | None = None,
     observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
     observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
 ) -> RestoredWorkspace:
-    """Import a portable BackupSet through one crash-replayable fixed stage."""
+    """Import a portable BackupSet through one crash-replayable fixed stage.
+
+    An independent completed-manifest pin reuses only that manifest's earned
+    verification basis, with current byte/custody checks. Omitting the pin keeps
+    the full semantic trust transition. No caller-provided BackupSet is trusted.
+    An interrupted incomplete copy restarts; this is not byte-resumable copying.
+    """
+
+    verified_source = None
+    if expected_manifest_sha256 is not None:
+        verified_source, _report = inspect_portable_backup_set(
+            backup_directory, expected_manifest_sha256=expected_manifest_sha256,
+        )
 
     return _prepare_portable_fixed_target_restore(
         backup_directory=backup_directory,
@@ -8586,7 +8670,7 @@ def prepare_portable_fixed_target_restore(
         minimum_project_commit_id=minimum_project_commit_id,
         observer=observer,
         observation_environment=observation_environment,
-        verified_source=None,
+        verified_source=verified_source,
     )
 
 
@@ -8603,8 +8687,8 @@ def _prepare_portable_fixed_target_restore(
     verified_source: BackupSet | None,
 ) -> RestoredWorkspace:
     restored_root, parent, parent_identity = _validated_fixed_target_path(target_root)
-    # Staging already admitted this exact completed source against its retained
-    # manifest pin. Recheck its bytes/custody, not SQLite and Evidence history.
+    # The pinned owner already admitted this exact completed source. Recheck
+    # its bytes/custody, not SQLite and Evidence history.
     source = (
         _verify_backup_tree_contents(
             backup_directory,
@@ -8725,6 +8809,11 @@ def _prepare_portable_fixed_target_restore(
                     tombstones=verified.manifest.tombstones,
                     takeover_pending=verified.manifest.checkpoint_source is not None,
                     publishable_stage=True,
+                    source_sqlite_integrity=(
+                        "not_run" if verified_source is not None
+                        and verified.manifest.integrity_result in {"checkpoint_copy_verified", "stopped_copy_verified"}
+                        else "passed"
+                    ),
                 )
                 lease.assert_held()
                 _revalidate_fixed_target_parent(
@@ -8791,6 +8880,7 @@ def _inspect_portable_fixed_target_restore(
     backup: BackupSet,
     target_root: Path | str,
     verified_source: BackupSet | None = None,
+    on_bytes: Callable[[int], None] | None = None,
 ) -> RestoredWorkspace:
     """Reissue only an exact, still-sealed fixed-target restore object."""
 
@@ -8847,7 +8937,11 @@ def _inspect_portable_fixed_target_restore(
             restored_root_sha256=root_sha256,
             deletion_fence_sha256=fence_sha256,
             read_only_seal_sha256=_digest(expected_seal),
-            sqlite_integrity="passed",
+            sqlite_integrity=(
+                "not_run" if verified_source is not None
+                and verified.manifest.integrity_result in {"checkpoint_copy_verified", "stopped_copy_verified"}
+                else "passed"
+            ),
             evidence_count=evidence_count,
             verified_at=_now(),
         ),
@@ -8855,8 +8949,23 @@ def _inspect_portable_fixed_target_restore(
         restore_parent=parent,
         caller_selected_target=True,
         _fixed_target_token=_RECOVERY_ISSUER_TOKEN,
+        _pinned_manifest_sha256=(
+            verified.manifest.manifest_sha256 if verified_source is not None else None
+        ),
+        _pinned_source_seal=(
+            _pinned_restore_seal(
+                root=root, backup=verified,
+                manifest_sha256=verified.manifest.manifest_sha256,
+                restored_root_sha256=root_sha256,
+                read_only_seal_sha256=_digest(expected_seal),
+                sqlite_integrity=(
+                    "not_run" if verified.manifest.integrity_result in {"checkpoint_copy_verified", "stopped_copy_verified"}
+                    else "passed"
+                ),
+            ) if verified_source is not None else ""
+        ),
     )
-    _verify_restored_workspace(restored, verified_source=verified_source)
+    _verify_restored_workspace(restored, verified_source=verified_source, on_bytes=on_bytes)
     return restored
 
 
@@ -10194,14 +10303,43 @@ def _reconcile_fixed_target_restore_owner_state(
         raise RecoveryError(code, str(exc)) from exc
 
 
+def _pinned_restore_source(restored: RestoredWorkspace) -> BackupSet | None:
+    """Authenticate this process-issued pin, then recheck current source bytes."""
+    verified_source = None
+    pin = restored._pinned_manifest_sha256
+    if pin is not None:
+        if (
+            not restored.caller_selected_target
+            or not restored.source_materialization_portable
+            or restored._fixed_target_token is not _RECOVERY_ISSUER_TOKEN
+            or pin != restored.backup.manifest.manifest_sha256
+            or not hmac.compare_digest(restored._pinned_source_seal, _pinned_restore_seal(
+                root=restored.root, backup=restored.backup, manifest_sha256=pin,
+                restored_root_sha256=restored.verification.restored_root_sha256,
+                read_only_seal_sha256=restored.verification.read_only_seal_sha256,
+                sqlite_integrity=restored.verification.sqlite_integrity,
+            ))
+        ):
+            raise RecoveryError("restore_path_invalid", "pinned restore lacks exact owner-issued authority")
+        verified_source, _report = inspect_portable_backup_set(
+            restored.backup.path, expected_manifest_sha256=pin,
+        )
+        if verified_source != restored.backup:
+            raise RecoveryError("stale_backup", "pinned restore source changed")
+    elif restored._pinned_source_seal:
+        raise RecoveryError("restore_path_invalid", "pinned restore lost its manifest binding")
+    return verified_source
+
+
 def verify_restored_workspace(restored: RestoredWorkspace) -> None:
-    _verify_restored_workspace(restored, verified_source=None)
+    _verify_restored_workspace(restored, verified_source=_pinned_restore_source(restored))
 
 
 def _verify_restored_workspace(
     restored: RestoredWorkspace,
     *,
     verified_source: BackupSet | None,
+    on_bytes: Callable[[int], None] | None = None,
 ) -> None:
     if restored.caller_selected_target and (
         restored._fixed_target_token is not _RECOVERY_ISSUER_TOKEN
@@ -10284,7 +10422,7 @@ def _verify_restored_workspace(
         raise RecoveryError(
             "restored_workspace_corrupt", "restored root closure changed"
         )
-    db_digest, db_length = _sha256_file(restored_root / "workspace.sqlite3")
+    db_digest, db_length = _sha256_file(restored_root / "workspace.sqlite3", on_bytes=on_bytes)
     if (db_digest, db_length) != (manifest.sqlite_sha256, manifest.sqlite_length):
         raise RecoveryError(
             "restored_workspace_corrupt", "restored SQLite bytes changed"
@@ -10295,12 +10433,18 @@ def _verify_restored_workspace(
     )
     if (restored_root / "deletion_fence.json").read_bytes() != fence_raw:
         raise RecoveryError("deletion_fence_violation", "deletion fence changed")
+    if on_bytes is not None:
+        on_bytes(len(fence_raw))
     restore_cas = EvidenceCAS(WorkspacePaths.from_root(restored_root))
     for record in restorable_inventory:
+        if on_bytes is not None:
+            on_bytes(0)
         try:
             restore_cas.verify_record(record)
         except EvidenceStoreError as exc:
             raise RecoveryError("restored_workspace_corrupt", str(exc)) from exc
+        if on_bytes is not None:
+            on_bytes(record.length)
         if (
             stat.S_IMODE(restore_cas.path_for_digest(record.sha256).stat().st_mode)
             & stat.S_IWUSR
@@ -10308,7 +10452,10 @@ def _verify_restored_workspace(
             raise RecoveryError(
                 "restored_workspace_corrupt", "restored CAS object is mutable"
             )
-    actual_root_digest = _tree_digest(restored_root, protected_files)
+    # Every member's bytes were checked against these exact manifest records
+    # above. Compose the same closed-tree digest from those checked records,
+    # rather than rereading the entire database a second time in this check.
+    _protected, actual_root_digest, _fence_digest, _count = _expected_restored_materialization(manifest)
     if actual_root_digest != restored.verification.restored_root_sha256:
         raise RecoveryError(
             "restored_workspace_corrupt", "restored root digest changed"
@@ -10320,6 +10467,7 @@ def _verify_restored_workspace(
         protected_files,
         restored.verification.read_only_seal_sha256,
         seal_name=seal_name,
+        verified_root_sha256=actual_root_digest,
     )
     actual_reconciliation = _derive_external_reconciliation(
         restored_root / "workspace.sqlite3"
@@ -10488,6 +10636,7 @@ def _require_source_incarnation_fence(
     source = _require_source_incarnation_fence_for_backup(
         restored.backup,
         fence,
+        verified_source=_pinned_restore_source(restored),
     )
     prior_epoch, prior_owner = _restored_prior_writer(restored)
     if (prior_epoch, prior_owner) != (
@@ -10504,6 +10653,8 @@ def _require_source_incarnation_fence(
 def _require_source_incarnation_fence_for_backup(
     backup: BackupSet,
     fence: SourceIncarnationFence,
+    *,
+    verified_source: BackupSet | None = None,
 ) -> CheckpointSourceBinding:
     """Reverify one current BackupSet fence without assuming restored DB state."""
 
@@ -10516,6 +10667,7 @@ def _require_source_incarnation_fence_for_backup(
     fresh_control = _verify_trusted_source_control(
         backup,
         source_root=fence.physical_write_exclusion_target,
+        verified_source=verified_source,
     )
     if (
         fresh_control.control_verification_sha256
@@ -10666,6 +10818,9 @@ def confirm_explicit_takeover(
     """Revalidate an exact fence and issue the existing process-local permit."""
 
     plan.verify_issued()
+    if plan.stopped_transfer_sha256 is not None:
+        raise RecoveryError("stopped_transfer_authority_required",
+                            "stopped transfer requires its exact root-issued activation grant")
     if plan.lifecycle is not RecoveryLifecycle.TAKEOVER_PENDING:
         raise RecoveryError("takeover_not_pending", "plan is not takeover_pending")
     if not command_id or not actor or not writer_creation_basis:
@@ -11377,10 +11532,14 @@ def _reissue_committed_checkpoint_source_takeover_permit(
     command_id: str,
     installed_release_root: Path | str,
     executing_release_sha: str,
+    verified_source: BackupSet | None = None,
 ) -> tuple[WorkspaceStore, TakeoverPermit]:
     """Reissue exact committed authority without the retired source incarnation."""
 
-    verified = _verify_portable_backup_for_trust_transition(backup)
+    verified = _verify_portable_restore_source(
+        backup if verified_source is None else _revalidate_unchanged_portable_backup(backup),
+        verified_source=verified_source,
+    )
     source = verified.manifest.checkpoint_source
     if source is None:
         raise RecoveryError(
@@ -11540,11 +11699,17 @@ def _reissue_checkpoint_source_takeover_permit(
     installed_release_root: Path | str,
     executing_release_sha: str,
     source_fence: SourceIncarnationFence,
+    verified_source: BackupSet | None = None,
 ) -> tuple[WorkspaceStore, TakeoverPermit]:
     """Reissue an exact pre-commit marker permit from current owner readbacks."""
 
-    verified = _verify_portable_backup_for_trust_transition(backup)
-    source = _require_source_incarnation_fence_for_backup(verified, source_fence)
+    verified = _verify_portable_restore_source(
+        backup if verified_source is None else _revalidate_unchanged_portable_backup(backup),
+        verified_source=verified_source,
+    )
+    source = _require_source_incarnation_fence_for_backup(
+        verified, source_fence, verified_source=verified_source,
+    )
     actor = stable_principal_owner_binding(attest_current_principal())
     if actor != source.prior_writer_owner:
         raise RecoveryError(
@@ -11669,6 +11834,283 @@ def _reissue_checkpoint_source_takeover_permit(
     return store, permit
 
 
+def _require_stopped_transfer_root_custody(path: Path) -> None:
+    """The transfer operator, not a copied database, grants writer succession."""
+
+    if os.name != "posix":
+        raise RecoveryError("stopped_transfer_grant_invalid", "root custody requires POSIX")
+    for member in (path, *path.parents):
+        entry = os.lstat(member)
+        if entry.st_uid != 0 or entry.st_gid != 0 or (
+            stat.S_IMODE(entry.st_mode) & (0o222 if member == path else 0o022)
+        ):
+            raise RecoveryError("stopped_transfer_grant_invalid", "transfer authority is not root sealed")
+
+
+def _read_stopped_transfer_record(
+    path: Path | str, expected_sha256: str, *, maximum_bytes: int = 1024 * 1024,
+) -> dict[str, Any]:
+    """Read one bounded immutable operator record, without following aliases."""
+
+    _require_digest(expected_sha256, "stopped-transfer record")
+    selected = Path(path)
+    if not selected.is_absolute() or selected.resolve(strict=True) != selected:
+        raise RecoveryError("stopped_transfer_grant_invalid", "record path is not exact and absolute")
+    for member in (selected, *selected.parents):
+        if _is_reparse_point(member):
+            raise RecoveryError("stopped_transfer_grant_invalid", "record custody is redirected")
+    before = os.lstat(selected)
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > maximum_bytes:
+        raise RecoveryError("stopped_transfer_grant_invalid", "record is not one bounded independent file")
+    _require_stopped_transfer_root_custody(selected)
+    identity = lambda value: (value.st_dev, value.st_ino, value.st_size,
+                              value.st_mtime_ns, value.st_ctime_ns, value.st_mode, value.st_nlink)
+    with selected.open("rb") as stream:
+        opened = os.fstat(stream.fileno())
+        raw = stream.read(maximum_bytes + 1)
+        after = os.fstat(stream.fileno())
+    if not (identity(before) == identity(opened) == identity(after) == identity(os.lstat(selected))):
+        raise RecoveryError("stopped_transfer_grant_invalid", "record changed during read")
+    payload = loads_strict_json_object(raw)
+    if len(raw) > maximum_bytes or _digest(raw) != expected_sha256 or raw != canonical_json_bytes(payload):
+        raise RecoveryError("stopped_transfer_grant_invalid", "record digest or canonical bytes differ")
+    return payload
+
+
+def _stopped_transfer_activation_grant(
+    *, backup: BackupSet, paths: WorkspacePaths, mission_id: str, command_id: str,
+    executing_release_sha: str, release_bundle_sha256: str, release_record_sha256: str,
+    grant_path: Path | str, grant_sha256: str,
+) -> Mapping[str, Any]:
+    """Revalidate the independent cross-principal grant and its completed copy."""
+
+    grant = _read_stopped_transfer_record(grant_path, grant_sha256)
+    required = {"schema", "operation_id", "command_id", "mission_id", "project_id",
+                "backup_manifest_sha256", "source_export", "receiver_receipt", "source",
+                "destination", "release", "source_exclusion_verified",
+                "cross_principal_transition_authorized"}
+    if set(grant) != required or grant["schema"] != "research_core.stopped_transfer_activation.v1":
+        raise RecoveryError("stopped_transfer_grant_invalid", "unsupported closed activation grant")
+    if (not isinstance(grant["operation_id"], str)
+            or re.fullmatch(r"[0-9a-f]{32}", grant["operation_id"]) is None
+            or grant["command_id"] != command_id or not command_id
+            or grant["mission_id"] != mission_id or not mission_id
+            or grant["project_id"] != backup.manifest.store.project_id
+            or grant["backup_manifest_sha256"] != backup.manifest.manifest_sha256
+            or grant["source_exclusion_verified"] is not True
+            or grant["cross_principal_transition_authorized"] is not True
+            or grant["release"] != {"sha": executing_release_sha,
+                                    "bundle_sha256": release_bundle_sha256,
+                                    "record_sha256": release_record_sha256}):
+        raise RecoveryError("stopped_transfer_grant_invalid", "grant differs from the owner request")
+    records = {}
+    for name in ("source_export", "receiver_receipt"):
+        reference = grant[name]
+        if not isinstance(reference, dict) or set(reference) != {"path", "sha256"}:
+            raise RecoveryError("stopped_transfer_grant_invalid", "record pin is not exact")
+        records[name] = _read_stopped_transfer_record(
+            reference["path"], reference["sha256"],
+            maximum_bytes=32 * 1024 * 1024 if name == "source_export" else 1024 * 1024,
+        )
+    receipt = records["receiver_receipt"]
+    export = records["source_export"]
+    export_fields = {"schema", "operation_id", "admission_sha256", "backup", "source", "files",
+                     "source_exclusion_verified", "status", "maximum_repeated_bytes", "canonical_effect"}
+    exported_backup = {key: value for key, value in backup.manifest.body_payload().items()
+                       if key not in {"restore_test", "complete"}}
+    if (set(export) != export_fields
+            or export["schema"] != "research_core.workspace_backup_export.v1"
+            or export["operation_id"] != grant["operation_id"]
+            or export["source"] != grant["source"] or export["backup"] != exported_backup
+            or export["source_exclusion_verified"] is not True
+            or export["status"] != "complete" or export["canonical_effect"] != "none"):
+        raise RecoveryError("stopped_transfer_grant_invalid", "export differs from the accepted source closure")
+    _require_digest(export["admission_sha256"], "stopped-export exclusion admission")
+    receipt_fields = {"schema", "operation_id", "source_export_sha256", "backup_manifest_sha256",
+                      "source", "destination", "source_exclusion_verified", "status",
+                      "total_bytes", "completed_bytes", "maximum_repeated_bytes", "canonical_effect"}
+    if (set(receipt) != receipt_fields
+            or receipt["schema"] != "research_core.workspace_backup_transfer.v1"
+            or receipt["operation_id"] != grant["operation_id"]
+            or receipt["source_export_sha256"] != grant["source_export"]["sha256"]
+            or receipt["backup_manifest_sha256"] != backup.manifest.manifest_sha256
+            or receipt["source_exclusion_verified"] is not True
+            or receipt["status"] != "complete" or receipt["canonical_effect"] != "none"
+            or any(type(receipt[key]) is not int or receipt[key] < 0
+                   for key in ("total_bytes", "completed_bytes", "maximum_repeated_bytes"))
+            or receipt["completed_bytes"] != receipt["total_bytes"]
+            or receipt["total_bytes"] < backup.manifest.sqlite_length):
+        raise RecoveryError("stopped_transfer_grant_invalid", "receiver has no matching completed transfer")
+    source, destination = grant["source"], grant["destination"]
+    physical_fields = {"root", "root_identity", "directory_identity", "database_identity"}
+    if (not isinstance(source, dict) or set(source) != physical_fields | {"prior_writer_epoch", "prior_writer_owner"}
+            or not isinstance(destination, dict) or set(destination) != physical_fields | {"principal_owner"}
+            or receipt["source"] != source
+            or receipt["destination"] != {key: destination[key] for key in physical_fields}
+            or source["root_identity"] != backup.manifest.store.root_identity
+            or source["prior_writer_epoch"] != backup.manifest.store.writer_epoch_high_watermark
+            or type(source["prior_writer_epoch"]) is not int or source["prior_writer_epoch"] < 1
+            or not isinstance(source["prior_writer_owner"], str) or not source["prior_writer_owner"]):
+        raise RecoveryError("stopped_transfer_grant_invalid", "transfer source or destination binding differs")
+    for bound in (source, destination):
+        if not isinstance(bound["root"], str) or not Path(bound["root"]).is_absolute():
+            raise RecoveryError("stopped_transfer_grant_invalid", "transfer root is not absolute")
+        _require_digest(bound["root_identity"], "transfer root identity")
+        for key in ("directory_identity", "database_identity"):
+            if (not isinstance(bound[key], list) or len(bound[key]) != 2
+                    or any(type(value) is not int or value < 0 for value in bound[key])):
+                raise RecoveryError("stopped_transfer_grant_invalid", "transfer incarnation is invalid")
+    paths.revalidate_physical(require_root=True, require_database=True)
+    directory = os.lstat(paths.root)
+    database = _takeover_regular_file_identity(paths.database)
+    if (destination["root"] != str(paths.root) or destination["root_identity"] != paths.root_identity
+            or destination["directory_identity"] != [directory.st_dev, directory.st_ino]
+            or destination["database_identity"] != list(database)
+            or destination["principal_owner"] != stable_principal_owner_binding(attest_current_principal())):
+        raise RecoveryError("stopped_transfer_grant_invalid", "live target or executor differs from the grant")
+    return deep_freeze(grant)
+
+
+def activate_portable_stopped_transfer_from_owner(
+    *, backup_directory: Path | str, target_root: Path | str,
+    installed_release_root: Path | str, executing_release_sha: str,
+    expected_manifest_sha256: str, mission_id: str, command_id: str,
+    grant_path: Path | str, grant_sha256: str,
+) -> Mapping[str, Any]:
+    """Activate an independently copied, root-authorized stopped transfer.
+
+    The completed receiver BackupSet and its final sealed restore target must
+    already exist. Root exclusion/grant authority is separate from copy evidence.
+    Replays authenticate the same grant and exact committed writer evidence;
+    neither a copied receipt nor a caller-created Python object issues a permit.
+    No full integrity audit, research start, scientific commit or extra copy is
+    implied by this route. The existing writer transaction records succession.
+    """
+
+    backup, _report = inspect_portable_backup_set(
+        backup_directory, expected_manifest_sha256=expected_manifest_sha256,
+    )
+    manifest = backup.manifest
+    if (manifest.integrity_result != "stopped_copy_verified" or manifest.checkpoint_source is not None
+            or not _is_current_takeover_contract(manifest)):
+        raise RecoveryError("stopped_transfer_grant_invalid", "backup is not a completed stopped transfer")
+    target, parent, parent_identity = _validated_fixed_target_path(target_root)
+    paths = WorkspacePaths.from_root(target)
+    paths.revalidate_physical(require_root=True, require_database=True)
+    conflicting_stage, _fixed_restore_lock = _fixed_target_restore_artifacts(target)
+    if os.path.lexists(conflicting_stage):
+        raise RecoveryError("restore_state_conflict", "stopped-transfer target has a conflicting restore stage")
+    _release_binding, release_bundle, release_record = _verify_installed_release_canonical_archive(
+        manifest.canonical, installed_release_root, executing_release_sha=executing_release_sha,
+    )
+    grant_args = dict(backup=backup, paths=paths, mission_id=mission_id, command_id=command_id,
+                      executing_release_sha=executing_release_sha, release_bundle_sha256=release_bundle,
+                      release_record_sha256=release_record, grant_path=grant_path, grant_sha256=grant_sha256)
+    grant = _stopped_transfer_activation_grant(**grant_args)
+    # The receiver already completed its independent copy into this exact final
+    # target. Do not impersonate a fixed-target restore operation or create its
+    # separate retry state; the Store's kernel takeover lease owns activation.
+    source = grant["source"]
+    actor = grant["destination"]["principal_owner"]
+    marker = target / TAKEOVER_UNSEAL_MARKER
+    seal = target / _READ_ONLY_SEAL
+    with _takeover_target_operation(paths, project_id=manifest.store.project_id):
+        _assert_plain_tree(target, code="stopped_transfer_grant_invalid", require_independent_files=True)
+        recovered_rollback = False
+        if marker.exists() or marker.is_symlink():
+            try:
+                recovered_rollback = _recover_interrupted_takeover_rollback_journal(paths, backup)
+            except BaseException:
+                _strictly_protect_closed_tree_or_force(target)
+                raise
+            if recovered_rollback:
+                _strictly_protect_closed_tree_or_force(target)
+        if seal.is_file() and not seal.is_symlink() and not os.path.lexists(marker):
+            restored = _inspect_portable_fixed_target_restore(
+                backup=backup, target_root=target, verified_source=backup,
+            )
+            root_sha = restored.verification.restored_root_sha256
+            seal_sha = restored.verification.read_only_seal_sha256
+            committed = False
+            disposition = "sealed_target"
+        else:
+            committed = _takeover_target_is_committed(paths, manifest)
+            if os.path.lexists(marker):
+                root_sha, seal_sha = _takeover_marker_restore_binding(
+                    paths, manifest, require_original_closure=not committed,
+                )
+                disposition = "incomplete_activation_replay"
+            elif committed:
+                root_sha, seal_sha = _committed_takeover_restore_binding(paths, manifest)
+                disposition = "active_replay"
+            else:
+                raise RecoveryError("stopped_transfer_grant_invalid", "unsealed transfer has no recovery marker")
+        snapshot = (closing(open_immutable_snapshot_connection(paths.database))
+                    if disposition == "sealed_target"
+                    else _takeover_state_snapshot(paths, manifest=manifest))
+        with snapshot as connection:
+            reconciliation = _derive_external_reconciliation(paths.database, _connection_override=connection)
+            tail = _validated_writer_epoch_tail(connection, project_id=manifest.store.project_id)
+            mission = connection.execute("SELECT object_id FROM mission_head WHERE object_id = ?", (mission_id,)).fetchone()
+        if mission is None or reconciliation.blocks_takeover or tail is None:
+            raise RecoveryError("stopped_transfer_grant_invalid", "Mission, writer or external reconciliation is unavailable")
+        expected_epoch = source["prior_writer_epoch"] + (1 if committed else 0)
+        if (int(tail["epoch"]) != expected_epoch
+                or str(tail["owner"]) != (actor if committed else source["prior_writer_owner"])
+                or str(tail["lifecycle"]) != ("active" if committed else "quiesced")
+                or (committed and str(tail["creation_basis"]) != _STOPPED_TRANSFER_CREATION_BASIS)):
+            raise RecoveryError("stopped_transfer_grant_invalid", "writer does not match exact transfer succession")
+        plan = TakeoverPlan(
+            restored_root=target, source_root_identity=manifest.store.root_identity,
+            target_root_identity=paths.root_identity, backup_manifest_sha256=manifest.manifest_sha256,
+            canonical=manifest.canonical, prior_epoch=source["prior_writer_epoch"],
+            prior_owner=source["prior_writer_owner"], proposed_epoch=source["prior_writer_epoch"] + 1,
+            lifecycle=RecoveryLifecycle.TAKEOVER_PENDING, fence_evidence_sha256=None,
+            fence_evidence_id=None, fence_evidence_revision=None, restored_root_sha256=root_sha,
+            read_only_seal_sha256=seal_sha, reconciliation=reconciliation,
+            stopped_transfer_sha256=grant_sha256, _issuer_token=_RECOVERY_ISSUER_TOKEN,
+        )
+        permit = TakeoverPermit(
+            plan=plan, command_id=command_id, actor=actor, explicit=True,
+            canonical_freshness_sha256=_digest(canonical_json_bytes(plan.canonical.authority_payload())),
+            canonical_authority_root=Path(installed_release_root),
+            writer_creation_basis=_STOPPED_TRANSFER_CREATION_BASIS,
+            canonical_verification_kind="installed_release_archive", installed_release_sha=executing_release_sha,
+            installed_release_bundle_sha256=release_bundle, installed_release_record_sha256=release_record,
+            _issuer_token=_RECOVERY_ISSUER_TOKEN,
+        )
+        if committed and loads_strict_json_object(str(tail["takeover_evidence_json"]).encode("utf-8")) != deep_thaw(
+            WorkspaceStore._takeover_evidence_for_permit(permit)
+        ):
+            raise RecoveryError("takeover_completion_invalid", "committed writer differs from this exact grant replay")
+        if recovered_rollback:
+            _reseal_restored_after_failed_takeover(paths, permit)
+        store = WorkspaceStore._open_takeover_target_under_operation(
+            paths, permit, expected_project_id=manifest.store.project_id,
+        )
+    _revalidate_fixed_target_parent(target, parent, parent_identity)
+    if os.path.lexists(conflicting_stage):
+        raise RecoveryError("restore_state_conflict", "a conflicting restore stage appeared before activation")
+    if _stopped_transfer_activation_grant(**grant_args) != grant:
+        raise RecoveryError("stopped_transfer_grant_invalid", "activation authority changed")
+    cut = manifest.store
+    lease = store.activate_takeover(
+        permit, creation_basis=_STOPPED_TRANSFER_CREATION_BASIS,
+        expected_project_commit=cut.project_commit_id, expected_root_digest=cut.project_root_digest,
+        expected_canonical_authority_digest=cut.canonical_authority_digest,
+    )
+    return deep_freeze({
+        "schema_version": "mathematical_research.stopped_transfer_takeover_owner.v1",
+        "status": "active", "disposition": disposition, "project_id": cut.project_id,
+        "mission_id": mission_id, "backup_id": manifest.backup_id,
+        "backup_manifest_sha256": manifest.manifest_sha256, "stopped_transfer_sha256": grant_sha256,
+        "source_root_identity": cut.root_identity, "target_root_identity": paths.root_identity,
+        "project_commit": cut.project_commit_id, "root_digest": cut.project_root_digest,
+        "transition_head": cut.transition_head, "writer_epoch": lease.epoch, "writer_owner": lease.owner,
+        "command_id": command_id, "mission_auto_resume": False, "canonical_effect": "none",
+    })
+
+
 def activate_portable_checkpoint_source_takeover_from_owner(
     *,
     backup_directory: Path | str,
@@ -11679,22 +12121,36 @@ def activate_portable_checkpoint_source_takeover_from_owner(
     expected_manifest_sha256: str,
     mission_id: str,
     command_id: str,
+    reuse_completed_verification: bool = False,
 ) -> Mapping[str, Any]:
-    """Run the one closed current-source restore/fence/activation owner route."""
+    """Run the closed current-source restore/fence/activation owner route.
+
+    Explicit reuse requires the independent completed-manifest request pin and
+    rechecks current bytes/custody. It preserves the original verification basis;
+    it does not promote a checkpoint copy into a full semantic audit. Process
+    restarts reissue all authority from the request, bytes and operational fence.
+    """
 
     if not mission_id or not command_id:
         raise RecoveryError(
             "explicit_takeover_required",
             "Mission identity and takeover command identity are required",
         )
+    if type(reuse_completed_verification) is not bool:
+        raise RecoveryError("backup_verification_invalid", "verification reuse must be explicit boolean")
     target_path, target_parent, target_parent_identity = _validated_fixed_target_path(
         target_root
     )
-    backup = _verify_backup_tree_contents(
-        backup_directory,
-        enforce_source_location=False,
-    )
-    verified = _verify_portable_backup_for_trust_transition(backup)
+    if reuse_completed_verification:
+        verified, _report = inspect_portable_backup_set(
+            backup_directory, expected_manifest_sha256=expected_manifest_sha256,
+        )
+    else:
+        backup = _verify_backup_tree_contents(
+            backup_directory, enforce_source_location=False,
+        )
+        verified = _verify_portable_backup_for_trust_transition(backup)
+    verified_source = verified if reuse_completed_verification else None
     checkpoint_source = verified.manifest.checkpoint_source
     if (
         verified.manifest.manifest_sha256 != expected_manifest_sha256
@@ -11731,6 +12187,7 @@ def activate_portable_checkpoint_source_takeover_from_owner(
         verification = _verify_trusted_source_control(
             verified,
             source_root=source_path,
+            verified_source=verified_source,
         )
         authenticated_source = Path(
             verification.physical_write_exclusion_target
@@ -11746,6 +12203,7 @@ def activate_portable_checkpoint_source_takeover_from_owner(
         return _issue_source_incarnation_fence(
             verified,
             trusted_control_verification=verification,
+            verified_source=verified_source,
         )
 
     disposition: str
@@ -11765,6 +12223,7 @@ def activate_portable_checkpoint_source_takeover_from_owner(
             target_root=target_path,
             installed_release_root=installed_release_root,
             executing_release_sha=executing_release_sha,
+            expected_manifest_sha256=(expected_manifest_sha256 if reuse_completed_verification else None),
         )
         plan = prepare_takeover(restored, source_fence=source_fence)
         permit = confirm_explicit_takeover(
@@ -11818,6 +12277,7 @@ def activate_portable_checkpoint_source_takeover_from_owner(
             restored = _inspect_portable_fixed_target_restore(
                 backup=verified,
                 target_root=paths.root,
+                verified_source=verified_source,
             )
             _verify_installed_release_canonical_archive(
                 restored.backup.manifest.canonical,
@@ -11860,6 +12320,7 @@ def activate_portable_checkpoint_source_takeover_from_owner(
                         command_id=command_id,
                         installed_release_root=installed_release_root,
                         executing_release_sha=executing_release_sha,
+                        verified_source=verified_source,
                     )
                 )
                 disposition = (
@@ -11876,6 +12337,7 @@ def activate_portable_checkpoint_source_takeover_from_owner(
                     installed_release_root=installed_release_root,
                     executing_release_sha=executing_release_sha,
                     source_fence=source_fence,
+                    verified_source=verified_source,
                 )
                 disposition = "incomplete_activation_replay"
     cut = verified.manifest.store
@@ -12011,7 +12473,8 @@ def _unseal_restored_for_takeover(
         raise RecoveryError(
             "takeover_unseal_forbidden", "restored closure changed before unseal"
         )
-    _verify_read_only_seal(paths.root, protected, plan.read_only_seal_sha256)
+    _verify_read_only_seal(paths.root, protected, plan.read_only_seal_sha256,
+                           verified_root_sha256=plan.restored_root_sha256)
     if _derive_external_reconciliation(paths.database) != plan.reconciliation:
         raise RecoveryError(
             "takeover_unseal_forbidden", "external reconciliation changed"

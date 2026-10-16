@@ -7,6 +7,9 @@ Preflight has no target effects. Each mutation attempt needs a separately issued
 exact preflight/runtime/start-cursor and native-prefix cost admission. Its time
 ceiling is an operational overrun guard, not a proven native interruption bound;
 practical transaction duration and rollback loss need the admitted evidence.
+An explicitly selected completed private predecessor permits a new finite source
+round. Its receipt remains immutable in the new binding; only newer native cuts
+are applied, and older executors reject the private round-control layout.
 """
 from __future__ import annotations
 
@@ -34,6 +37,9 @@ from .workspace_retained_derivative import _disjoint, _new_directory
 SCHEMA = "research_core.retained_migration_catchup.v1"
 PREFLIGHT = "research_core.retained_migration_catchup_preflight.v1"
 ADMISSION = "research_core.retained_migration_catchup_admission.v1"
+ROUND_SCHEMA = "research_core.retained_migration_catchup.v2"
+ROUND_PREFLIGHT = "research_core.retained_migration_catchup_preflight.v2"
+ROUND_ADMISSION = "research_core.retained_migration_catchup_admission.v2"
 TABLE = "rhx_migration_catchup"
 DDL = ("CREATE TABLE rhx_migration_catchup(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
        "binding_json TEXT NOT NULL,binding_sha256 TEXT NOT NULL,cursor_json TEXT NOT NULL,"
@@ -130,8 +136,12 @@ def _seed_record(connection, expected):
 
 def control_ddl(connection):
     row = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (TABLE,)).fetchone()
-    if row is None or row[0] not in (DDL, EXECUTION_DDL):
+    if row is None or row[0] not in (DDL, EXECUTION_DDL, ROUND_DDL):
         _fail("private catch-up control layout differs")
+    if row[0] == ROUND_DDL:
+        marker = connection.execute(f"SELECT round_marker FROM {TABLE} WHERE singleton=1").fetchone()
+        if marker is None or marker[0] != ROUND_SCHEMA:
+            _fail("private source-round fence differs")
     return row[0]
 
 
@@ -176,17 +186,24 @@ def _check_target_read(database, before, cold):
 class Inputs:
     """One pinned completed BackupSet plus one exact physically independent seed."""
     def __init__(self, *, source_binding_path, source_binding_sha256, target_root,
-                 seed_result_sha256, mission_id):
+                  seed_result_sha256, mission_id, predecessor_result_sha256=None, predecessor=None):
         self.source = None
         try:
             self._initialize(source_binding_path=source_binding_path, source_binding_sha256=source_binding_sha256,
-                target_root=target_root, seed_result_sha256=seed_result_sha256, mission_id=mission_id)
+                target_root=target_root, seed_result_sha256=seed_result_sha256, mission_id=mission_id,
+                predecessor_result_sha256=predecessor_result_sha256, predecessor=predecessor)
         except BaseException:
             self.close()
             raise
 
     def _initialize(self, *, source_binding_path, source_binding_sha256, target_root,
-                    seed_result_sha256, mission_id):
+                     seed_result_sha256, mission_id, predecessor_result_sha256, predecessor):
+        if predecessor_result_sha256 is not None and not _digest(predecessor_result_sha256):
+            _fail("source round requires the exact completed predecessor result digest")
+        if predecessor is not None and predecessor_result_sha256 is None:
+            _fail("predecessor provenance needs explicit source-round selection")
+        self.predecessor = predecessor
+        self.adopting = False
         self.source_binding_path = Path(source_binding_path)
         self.external = _record(self.source_binding_path, source_binding_sha256, issuer=True)
         required = {"schema", "status", "source_root", "source_manifest_sha256",
@@ -252,6 +269,23 @@ class Inputs:
             self.seed_binding, self.seed_result, self.original_witness = _seed_record(target_connection, seed_result_sha256)
             self.started = target_connection.execute("SELECT 1 FROM sqlite_master WHERE name=?", (TABLE,)).fetchone() is not None
             _target_schema(target_connection, started=self.started)
+            if predecessor_result_sha256 is not None:
+                if not self.started:
+                    _fail("source round requires an already completed private predecessor")
+                if self.predecessor is None:
+                    self.predecessor = completed_predecessor(target_connection, predecessor_result_sha256,
+                        seed_result=self.seed_result, paths=self.paths)
+                validate_predecessor(self.predecessor, seed_result=self.seed_result)
+                if _sha(self.predecessor["result"]) != predecessor_result_sha256:
+                    _fail("selected predecessor result differs from admitted lineage")
+                saved = _control_json(target_connection, "binding_json")
+                self.adopting = saved == self.predecessor["binding"]
+                if self.adopting and completed_predecessor(target_connection, predecessor_result_sha256,
+                        seed_result=self.seed_result, paths=self.paths) != self.predecessor:
+                    _fail("completed predecessor changed before source-round inspection")
+                if not self.adopting and (saved.get("schema") != ROUND_SCHEMA
+                        or saved.get("predecessor") != self.predecessor):
+                    _fail("target is neither the exact predecessor nor this retained source round")
             if not self.started and _manifest_descriptor(target_connection, self.seed_result["descriptor"]) != self.seed_result["seed_source_cut"]:
                 _fail("seed is no longer its unused normalized boundary")
         _check_target_read(self.paths.database, target_before, target_cold)
@@ -261,17 +295,22 @@ class Inputs:
                 or expected_target["root_identity"] != self.paths.root_identity
                 or self.seed_binding["mission_id"] != mission_id):
             _fail("private seed target binding differs")
-        self.base = self.seed_result["seed_source_cut"]
+        self.base = (self.seed_result["seed_source_cut"] if self.predecessor is None
+                     else self.predecessor["result"]["native_cut"])
         self.end = self.metadata["current_project_commit"]
         if self.end <= self.base:
             _fail("finite source contains no successor tail")
         base_row = self.source.execute("SELECT * FROM project_commit WHERE commit_no=?", (self.base,)).fetchone()
-        original_source = self.seed_binding["source"]
+        original_source = (self.seed_binding["source"] if self.predecessor is None
+                           else self.predecessor["result"]["source"])
+        self.base_source = original_source
         if (base_row is None or base_row["project_id"] != original_source["project_id"]
                 or base_row["root_digest"] != original_source["root_digest"]
                 or base_row["transition_head_digest"] != original_source["transition_head_digest"]
                 or base_row["canonical_authority_digest"] != original_source["canonical_authority_digest"]):
-            _fail("source does not share the exact authenticated seed ancestor")
+            _fail("source does not share the exact authenticated predecessor ancestor")
+        if self.predecessor is not None and base_row["created_at"] != self.predecessor["binding"]["source_interval"]["source_created_at"]:
+            _fail("source predecessor timestamp differs from retained lineage")
         store._validated_commit_envelope(self.source, project_id=m.project_id, commit_no=self.base, _allow_sealed_delete=True)
         tail = store._validated_commit_envelope(self.source, project_id=m.project_id, commit_no=self.end, _allow_sealed_delete=True)
         self.tail = {"project_id": m.project_id, "project_commit": self.end,
@@ -304,6 +343,8 @@ class Inputs:
             "target": {"workspace_root": str(self.paths.root), "root_identity": self.paths.root_identity,
                        "database_identity": self.target_identity},
             "scientific_tables": list(_tables()), "deletion_fence": self.fence}
+        if self.predecessor is not None:
+            self.binding.update(schema=ROUND_SCHEMA, predecessor=self.predecessor)
 
     def check(self):
         for path, identity in self.protected:
@@ -323,11 +364,12 @@ def _initial_preflight(inputs):
             "largest_row_bytes": 0, "tables": [], "table_rows": 0, "table_bytes": 0,
             "next_cut": inputs.base + 1, "cuts": 0, "plans_sha256": _sha([]), "work_maxima": {},
             "work_totals": {}, "peak_cuts": {}, "cut_plan_sha256": [],
-            "previous_journal": inputs.seed_binding["source"]["transition_head_digest"], "units": 0}
+            "previous_journal": inputs.base_source["transition_head_digest"], "units": 0}
 
 
 def preflight(*, source_binding_path, source_binding_sha256, target_root, seed_result_sha256,
-              mission_id, state_root, attempt_id, limits, copy_limits, max_units=None, stop=None):
+               mission_id, state_root, attempt_id, limits, copy_limits, max_units=None, stop=None,
+               predecessor_result_sha256=None):
     """Resumable metadata/row-size/tail inspection, with no target writes."""
     from . import retained_migration_delta as delta_owner
     validate_id(attempt_id, "catch-up preflight attempt")
@@ -335,10 +377,11 @@ def preflight(*, source_binding_path, source_binding_sha256, target_root, seed_r
     limits, copy_limits = _limits(limits, LIMIT_KEYS), _limits(copy_limits, COPY_LIMIT_KEYS)
     stop, state_root = stop or StopControl(), Path(state_root)
     inputs = Inputs(source_binding_path=source_binding_path, source_binding_sha256=source_binding_sha256,
-        target_root=target_root, seed_result_sha256=seed_result_sha256, mission_id=mission_id)
+        target_root=target_root, seed_result_sha256=seed_result_sha256, mission_id=mission_id,
+        predecessor_result_sha256=predecessor_result_sha256)
     try:
         cache = delta_owner.SourceCache(inputs.source)
-        if inputs.started:
+        if inputs.started and not inputs.adopting:
             _fail("preflight does not inspect a partially consumed seed")
         _disjoint(inputs.root, inputs.paths.root, state_root)
         _new_directory(state_root)
@@ -361,7 +404,8 @@ def preflight(*, source_binding_path, source_binding_sha256, target_root, seed_r
                 cursor = loads_strict_json_bytes(row[1].encode())
             count, last_report, in_flight = 0, time.monotonic(), None
             def readback(status, failure=None):
-                report = {"schema": PREFLIGHT, "status": status, "attempt_id": attempt_id,
+                report = {"schema": PREFLIGHT if inputs.predecessor is None else ROUND_PREFLIGHT,
+                    "status": status, "attempt_id": attempt_id,
                     "binding": binding, "binding_sha256": _sha(binding), **cursor,
                     "total_cuts": inputs.end - inputs.base, "cas_files": len(inputs.records),
                     "cas_bytes": sum(record.length for record in inputs.records), "target_changed": False,
@@ -468,10 +512,15 @@ BINDING_FIELDS = frozenset({"schema", "source_binding_sha256", "source_root",
     "copy_limits", "preflight_sha256", "executor_native_sha256",
     "executor_qualification_sha256", "expected",
     "original_deletion_fence"})
+ROUND_BINDING_FIELDS = BINDING_FIELDS | {"predecessor"}
+PREDECESSOR_FIELDS = frozenset({"binding", "result", "cursor_sha256"})
 
 # A private control-column fence, not a scientific/native format change. Older
 # Core rejects this exact physical layout instead of silently losing provenance.
 EXECUTION_DDL = DDL[:-1] + ", execution_json TEXT)"
+# The predecessor body lives once, in the closed binding that publication
+# retains. This extra column is only an old-executor physical-layout fence.
+ROUND_DDL = EXECUTION_DDL[:-1] + ", round_marker TEXT)"
 EXECUTION_SCHEMA = "research_core.retained_migration_executors.v1"
 CONTINUATION_FIELDS = frozenset({"operation_binding_sha256", "previous_executor_native_sha256",
     "previous_executor_qualification_sha256", "previous_execution_sha256", "writer_admission_sha256"})
@@ -492,16 +541,80 @@ def _boundary(cursor):
 
 
 def execution_record(connection):
-    if control_ddl(connection) == DDL:
+    ddl = control_ddl(connection)
+    if ddl == DDL:
         return None
     row = connection.execute(f"SELECT length(CAST(execution_json AS BLOB)), "
         f"substr(CAST(execution_json AS BLOB),1,1048577) FROM {TABLE} WHERE singleton=1").fetchone()
+    if ddl == ROUND_DDL and row is not None and row[0] is None:
+        return None
     if row is None or row[0] is None or not 0 < row[0] <= 1048576:
         _fail("private executor segments are absent or exceed their bound")
     value = loads_strict_json_bytes(row[1])
     if canonical_json_bytes(value) != row[1]:
         _fail("private executor segments are not canonical")
     return value
+
+
+def _control_json(connection, column):
+    if column not in {"binding_json", "cursor_json", "result_json"}:
+        _fail("unknown private control field")
+    row = connection.execute(f"SELECT length(CAST({column} AS BLOB)),"
+        f"substr(CAST({column} AS BLOB),1,1048577) FROM {TABLE} WHERE singleton=1").fetchone()
+    if row is None or row[0] is None or not 0 < row[0] <= 1048576:
+        _fail("private source-round control is incomplete or exceeds its bound")
+    value = loads_strict_json_bytes(row[1])
+    if not isinstance(value, dict) or canonical_json_bytes(value) != row[1]:
+        _fail("private source-round control is not a canonical object")
+    return value
+
+
+def validate_predecessor(value, *, seed_result, depth=0):
+    """Portable completed source-round lineage, with no target or issuer effects."""
+    if (not isinstance(value, dict) or set(value) != PREDECESSOR_FIELDS
+            or not _digest(value["cursor_sha256"]) or depth >= 64
+            or len(canonical_json_bytes(value)) > 1048576):
+        _fail("source-round predecessor is malformed or exceeds its bound")
+    validate_completed_receipt(value["binding"], value["result"], seed_result=seed_result,
+                               _depth=depth + 1)
+    return value
+
+
+def completed_predecessor(connection, expected_result_sha256, *, seed_result, paths):
+    """Authenticate the actual unpublished C boundary, not a progress file."""
+    binding = _control_json(connection, "binding_json")
+    result = _control_json(connection, "result_json")
+    cursor = _control_json(connection, "cursor_json")
+    row = connection.execute(f"SELECT binding_sha256,result_sha256 FROM {TABLE} WHERE singleton=1").fetchone()
+    if (row is None or row[0] != _sha(binding) or row[1] != _sha(result)
+            or row[1] != expected_result_sha256):
+        _fail("completed predecessor digests differ")
+    validate_completed_receipt(binding, result, seed_result=seed_result)
+    if (cursor.get("phase") != "complete" or cursor.get("native_cut") != result["native_cut"]
+            or cursor.get("next_cut") != result["native_cut"] + 1
+            or cursor.get("descriptor") != result["descriptor"]
+            or cursor.get("plans_sha256") != result["plans_sha256"]
+            or any(cursor.get(key) != result[field] for key, field in (
+                ("rows", "scientific_rows"), ("bytes", "scientific_bytes"),
+                ("cas", "cas_files"), ("cas_bytes", "cas_bytes")))
+            or execution_record(connection) != result.get("execution")
+            or _manifest_descriptor(connection, result["descriptor"]) != result["native_cut"]):
+        _fail("completed predecessor cursor, executor or native boundary differs")
+    metadata = dict(connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone())
+    if (_sha(metadata) != result["metadata_sha256"]
+            or metadata["current_writer_epoch"] is not None
+            or metadata["lifecycle"] not in {"offline", "quiesced"}
+            or connection.execute("SELECT 1 FROM writer_epoch WHERE lifecycle='active' LIMIT 1").fetchone()):
+        _fail("completed predecessor is not its inactive scientific endpoint")
+    fence_path = paths.root / "deletion_fence.json"
+    before = _identity(_plain(fence_path, protected=True))
+    if before[2] > 1048576:
+        _fail("completed predecessor deletion fence exceeds its bound")
+    fence_raw = fence_path.read_bytes()
+    if (_identity(_plain(fence_path, protected=True)) != before
+            or hashlib.sha256(fence_raw).hexdigest() != result["deletion_fence_sha256"]):
+        _fail("completed predecessor deletion fence differs")
+    return {"binding": binding, "result": result, "cursor_sha256": _sha(cursor)}
 
 
 def validate_execution_record(binding, value, *, boundary):
@@ -538,6 +651,7 @@ def validate_execution_record(binding, value, *, boundary):
             continuation = first.get("continuation")
             preceding = None if at == 0 else dict(value, segments=value["segments"][:at])
             if (segment["first_admission_sha256"] != _sha(first)
+                    or first["schema"] != (ROUND_ADMISSION if binding["schema"] == ROUND_SCHEMA else ADMISSION)
                     or first["start"] != {"kind": "cursor", "sha256": segment["start_cursor_sha256"]}
                     or first["preflight_sha256"] != binding["preflight_sha256"]
                     or not binding["source_interval"]["base_cut"] <= first["through_native_cut"] <= binding["source_interval"]["source_cut"]
@@ -585,10 +699,13 @@ def validate_execution_record(binding, value, *, boundary):
         _fail("executor provenance is malformed: " + type(error).__name__)
 
 
-def validate_completed_receipt(binding, result, *, seed_result):
+def validate_completed_receipt(binding, result, *, seed_result, _depth=0):
     """Closed pure receipt validation shared with later truthful publication."""
-    if (not isinstance(binding, dict) or set(binding) != BINDING_FIELDS
-            or binding["schema"] != SCHEMA or not isinstance(seed_result, dict)
+    if not isinstance(binding, dict):
+        _fail("completed catch-up binding must be an object")
+    is_round = binding.get("schema") == ROUND_SCHEMA
+    if (set(binding) != (ROUND_BINDING_FIELDS if is_round else BINDING_FIELDS)
+            or binding["schema"] not in {SCHEMA, ROUND_SCHEMA} or not isinstance(seed_result, dict)
             or not isinstance(binding["seed_binding"], dict)
             or not isinstance(binding["original_witness"], dict)
             or not isinstance(binding["source"], dict) or set(binding["source"]) != profile._SOURCE_TAIL_FIELDS
@@ -611,6 +728,10 @@ def validate_completed_receipt(binding, result, *, seed_result):
     _limits(binding["limits"], LIMIT_KEYS)
     _limits(binding["copy_limits"], COPY_LIMIT_KEYS)
     profile._validate_source_tail(binding["source"])
+    predecessor = None
+    if is_round:
+        predecessor = validate_predecessor(binding["predecessor"], seed_result=seed_result, depth=_depth)
+    expected_base = seed_result.get("seed_source_cut") if predecessor is None else predecessor["result"]["native_cut"]
     try:
         prepared, original, metadata, source = (binding["seed_binding"], binding["original_witness"],
                                                binding["source_metadata"], binding["source"])
@@ -628,8 +749,16 @@ def validate_completed_receipt(binding, result, *, seed_result):
                 or original["source_project_commit"] != seed_result["seed_source_cut"]
                 or prepared["source"]["project_id"] != source["project_id"]
                 or binding["target"] != target
-                or binding["source_interval"]["base_cut"] != seed_result["seed_source_cut"]
+                or binding["source_interval"]["base_cut"] != expected_base
                 or binding["source_interval"]["source_cut"] != source["project_commit"]
+                or type(expected_base) is not int or source["project_commit"] <= expected_base
+                or predecessor is not None and (
+                    predecessor["binding"]["seed_binding"] != prepared
+                    or predecessor["binding"]["original_witness"] != original
+                    or predecessor["result"]["target"] != binding["target"]
+                    or predecessor["result"]["source"]["project_id"] != source["project_id"]
+                    or binding["source_interval"]["base_created_at"] != predecessor["binding"]["source_interval"]["source_created_at"]
+                    or binding["original_deletion_fence"]["sha256"] != predecessor["result"]["deletion_fence_sha256"])
                 or metadata["project_id"] != source["project_id"]
                 or metadata["current_project_commit"] != source["project_commit"]
                 or metadata["current_root_digest"] != source["root_digest"]
@@ -641,7 +770,7 @@ def validate_completed_receipt(binding, result, *, seed_result):
     except (KeyError, TypeError):
         _fail("completed catch-up provenance is incomplete")
     if (not isinstance(result, dict) or set(result) not in (RESULT_FIELDS, RESULT_FIELDS | {"execution"})
-            or result["schema"] != SCHEMA or result["status"] != "complete"
+            or result["schema"] != binding["schema"] or result["status"] != "complete"
             or result["binding_sha256"] != _sha(binding)
             or result["seed_result_sha256"] != _sha(seed_result)
             or binding["seed_result"] != seed_result
@@ -673,6 +802,8 @@ def validate_completed_receipt(binding, result, *, seed_result):
         _fail("completed catch-up native descriptor is malformed")
     if descriptor["generation"] <= normalized["generation"]:
         _fail("caught-up descriptor has no native successor history")
+    if predecessor is not None and descriptor["generation"] <= predecessor["result"]["descriptor"]["generation"]:
+        _fail("source-round descriptor has no successor to its retained predecessor")
     return result
 
 
@@ -681,13 +812,15 @@ def _validate_admission_shape(value):
             "executor_qualification_sha256", "unit_qualification_sha256", "stop_resume_verified",
             "attempt_id", "start", "through_native_cut", "unit_seconds_ceiling"}
     if (not isinstance(value, dict) or set(value) not in (keys, keys | {"continuation"})
-            or value["schema"] != ADMISSION or value["status"] != "qualified"
+            or value["schema"] not in {ADMISSION, ROUND_ADMISSION} or value["status"] != "qualified"
             or value["stop_resume_verified"] is not True
             or any(not _digest(value[name])
                    for name in ("executor_native_sha256", "executor_qualification_sha256", "unit_qualification_sha256"))
             or not isinstance(value["start"], dict) or set(value["start"]) != {"kind", "sha256"}
             or not isinstance(value["start"]["kind"], str)
-            or value["start"]["kind"] not in {"seed", "cursor"} or not _digest(value["start"]["sha256"])
+            or value["start"]["kind"] not in (
+                {"predecessor", "cursor"} if value["schema"] == ROUND_ADMISSION else {"seed", "cursor"})
+            or not _digest(value["start"]["sha256"])
             or type(value["through_native_cut"]) is not int
             or type(value["unit_seconds_ceiling"]) not in (int, float)
             or not 0 < value["unit_seconds_ceiling"] <= 3600):
@@ -708,6 +841,7 @@ def _validate_admission_shape(value):
 def _admission(path, expected, *, preflight_sha256, inspected, attempt_id):
     value = _validate_admission_shape(_record(path, expected, issuer=True, maximum=16384))
     if (value["preflight_sha256"] != preflight_sha256 or value["binding_sha256"] != inspected["binding_sha256"]
+            or value["schema"] != (ROUND_ADMISSION if inspected["binding"]["schema"] == ROUND_SCHEMA else ADMISSION)
             or value["attempt_id"] != attempt_id
             or not inspected["binding"]["source_interval"]["base_cut"] <= value["through_native_cut"] <= inspected["binding"]["source_interval"]["source_cut"]):
         _fail("attempt admission differs from its preflight/source interval")
@@ -741,6 +875,46 @@ class CatchupJob:
         self.execution = None
         self.execution_start = None
 
+    def _initial_cursor(self, descriptor):
+        return {"phase": "clear", "table": 0, "after": None,
+                "rows": 0, "bytes": 0, "table_rows": 0, "table_bytes": 0,
+                "cas": 0, "cas_bytes": 0, "offset": 0, "hash": None,
+                "file_identity": None, "target_identity": None, "reuse": None,
+                "next_cut": self.inputs.base + 1, "native_cut": self.inputs.base,
+                "descriptor": descriptor, "plans_sha256": _sha([]), "units": 0}
+
+    def _adopt_round(self):
+        """Retain completed C and fence old executors in one atomic handoff."""
+        predecessor = self.inputs.predecessor
+        if (predecessor is None or "continuation" in self.admission
+                or self.admission["start"] != {"kind": "predecessor", "sha256": _sha(predecessor)}):
+            _fail("new source round requires its exact completed-predecessor admission")
+        actual = completed_predecessor(self.connection, _sha(predecessor["result"]),
+                                       seed_result=self.inputs.seed_result, paths=self.paths)
+        if actual != predecessor:
+            _fail("completed predecessor changed before atomic source-round handoff")
+        if len(canonical_json_bytes(self.binding)) > 1048576:
+            _fail("source-round lineage exceeds the publication binding bound")
+        native.validate_reader_for_producer(self.bridge, self.binding["original_witness"]["native_sha256"])
+        grant = self.bridge.writer_admission
+        native.validate_writer_admission(grant, writer_native_sha256=self.bridge.library_sha256,
+            projection_profile_digest=predecessor["result"]["descriptor"]["projection_profile_digest"])
+        if (grant["producer_native_sha256"] != self.binding["original_witness"]["native_sha256"]
+                or any(grant["target"][key] != value for key, value in self.binding["target"].items())
+                or grant["target"]["project_id"] != self.inputs.tail["project_id"]):
+            _fail("source-round writer admission names another producer or target")
+        ddl = control_ddl(self.connection)
+        if ddl == DDL:
+            self.connection.execute(f"ALTER TABLE {TABLE} ADD COLUMN execution_json TEXT")
+        if ddl != ROUND_DDL:
+            self.connection.execute(f"ALTER TABLE {TABLE} ADD COLUMN round_marker TEXT")
+        self.cursor = self._initial_cursor(predecessor["result"]["descriptor"])
+        self.connection.execute(f"UPDATE {TABLE} SET binding_json=?,binding_sha256=?,cursor_json=?,"
+            "result_json=NULL,result_sha256=NULL,execution_json=NULL,round_marker=? WHERE singleton=1",
+            (canonical_json_bytes(self.binding).decode(), _sha(self.binding),
+             canonical_json_bytes(self.cursor).decode(), ROUND_SCHEMA))
+        _target_schema(self.connection, started=True)
+
     def open(self):
         connection = self.connection = sqlite3.connect(self.paths.database.as_uri() + "?mode=rw",
             uri=True, timeout=0, isolation_level=None, factory=schema._WorkspaceConnection)
@@ -771,14 +945,11 @@ class CatchupJob:
                 if _sha(metadata) != self.inputs.seed_result["metadata_sha256"]:
                     _fail("seed scientific boundary changed before import")
                 connection.execute(DDL)
-                self.cursor = {"phase": "clear", "table": 0, "after": None,
-                    "rows": 0, "bytes": 0, "table_rows": 0, "table_bytes": 0,
-                    "cas": 0, "cas_bytes": 0, "offset": 0, "hash": None,
-                    "file_identity": None, "target_identity": None, "reuse": None,
-                    "next_cut": self.inputs.base + 1, "native_cut": self.inputs.base,
-                    "descriptor": self.inputs.seed_result["descriptor"], "plans_sha256": _sha([]), "units": 0}
+                self.cursor = self._initial_cursor(self.inputs.seed_result["descriptor"])
                 connection.execute(f"INSERT INTO {TABLE} VALUES(1,?,?,?,NULL,NULL)",
                     (canonical_json_bytes(self.binding).decode(), _sha(self.binding), canonical_json_bytes(self.cursor).decode()))
+            elif self.inputs.adopting:
+                self._adopt_round()
             else:
                 row = connection.execute(f"SELECT * FROM {TABLE} WHERE singleton=1").fetchone()
                 saved_binding = loads_strict_json_bytes(row["binding_json"].encode())
@@ -787,7 +958,8 @@ class CatchupJob:
                 expected = dict(self.binding)
                 for name in ("executor_native_sha256", "executor_qualification_sha256"):
                     expected[name] = saved_binding.get(name)
-                if (set(saved_binding) != BINDING_FIELDS or saved_binding != expected
+                fields = ROUND_BINDING_FIELDS if self.inputs.predecessor is not None else BINDING_FIELDS
+                if (set(saved_binding) != fields or saved_binding != expected
                         or row["binding_json"] != canonical_json_bytes(saved_binding).decode()
                         or row["binding_sha256"] != _sha(saved_binding)
                         or any(not _digest(saved_binding[name]) for name in ("executor_native_sha256", "executor_qualification_sha256"))):
@@ -850,7 +1022,8 @@ class CatchupJob:
             self.execution = {"schema": EXECUTION_SCHEMA, "binding_sha256": _sha(self.binding),
                 "origin": {**self.execution_start, "executor_native_sha256": prior[0],
                     "executor_qualification_sha256": prior[1]}, "segments": []}
-            self.connection.execute(f"ALTER TABLE {TABLE} ADD COLUMN execution_json TEXT")
+            if control_ddl(self.connection) == DDL:
+                self.connection.execute(f"ALTER TABLE {TABLE} ADD COLUMN execution_json TEXT")
         segments = self.execution["segments"]
         if not segments or _executor(segments[-1]) != pair:
             if self.execution_start is None or "continuation" not in self.admission:
@@ -1049,7 +1222,7 @@ class CatchupJob:
             _fail("copied endpoint metadata differs beyond physical root custody")
         if _manifest_descriptor(self.connection, self.cursor["descriptor"]) != self.inputs.end:
             _fail("native endpoint differs from finite source cut")
-        result = {"schema": SCHEMA, "status": "complete", "binding_sha256": _sha(self.binding),
+        result = {"schema": self.binding["schema"], "status": "complete", "binding_sha256": _sha(self.binding),
             "seed_result_sha256": self.binding["seed_result_sha256"],
             **{key: self.binding[key] for key in ("source", "source_schema_contract", "source_manifest_sha256",
                 "source_database_sha256", "source_inspection_sha256", "target", "executor_native_sha256", "executor_qualification_sha256")},
@@ -1071,7 +1244,7 @@ class CatchupJob:
         return result
 
     def readback(self, status, *, failure=None, stop_reason=None):
-        report = {"schema": SCHEMA, "status": status, "attempt_id": self.attempt_id,
+        report = {"schema": self.binding["schema"], "status": status, "attempt_id": self.attempt_id,
             "binding_sha256": _sha(self.binding), "observed_at": recovery._now(),
             "admission_sha256": self.admission_sha256,
             "unit_qualification_sha256": self.admission["unit_qualification_sha256"],
@@ -1087,6 +1260,9 @@ class CatchupJob:
             "units": self.cursor.get("units", 0), "ordinary_store_eligible": False,
             "canonical_effect": "none", "failure": failure}
         report["in_flight_unit"] = getattr(self, "unit_progress", None)
+        if self.inputs.predecessor is not None:
+            report.update(predecessor_result_sha256=_sha(self.inputs.predecessor["result"]),
+                          base_native_cut=self.inputs.base)
         active = self.binding if self.execution is None else self.execution["segments"][-1]
         report.update(execution_sha256=None if self.execution is None else _sha(self.execution),
             executor_native_sha256=active["executor_native_sha256"],
@@ -1179,22 +1355,33 @@ class CatchupJob:
 
 def run(*, source_binding_path, source_binding_sha256, target_root, seed_result_sha256,
         mission_id, state_root, attempt_id, preflight_path, preflight_sha256,
-        admission_path, admission_sha256, max_units=None, stop=None):
+        admission_path, admission_sha256, max_units=None, stop=None,
+        predecessor_result_sha256=None):
     validate_id(attempt_id, "catch-up attempt")
     _max_units(max_units)
     inspected = _record(preflight_path, preflight_sha256)
-    if (inspected.get("schema") != PREFLIGHT or inspected.get("status") != "complete"
+    is_round = inspected.get("schema") == ROUND_PREFLIGHT
+    if (inspected.get("schema") not in (PREFLIGHT, ROUND_PREFLIGHT) or inspected.get("status") != "complete"
             or inspected.get("phase") != "complete" or inspected.get("target_changed") is not False
+            or not isinstance(inspected.get("binding"), dict)
+            or inspected["binding"].get("schema") != (ROUND_SCHEMA if is_round else SCHEMA)
             or inspected.get("binding_sha256") != _sha(inspected.get("binding"))
             or inspected.get("cuts") != inspected.get("total_cuts")
             or not isinstance(inspected.get("cut_plan_sha256"), list)
             or len(inspected["cut_plan_sha256"]) != inspected["total_cuts"]
             or any(not _digest(item) for item in inspected["cut_plan_sha256"])):
         _fail("mutation requires complete exact immutable-source preflight")
+    predecessor = inspected["binding"].get("predecessor") if is_round else None
+    if (is_round and (not _digest(predecessor_result_sha256)
+                      or not isinstance(predecessor, dict)
+                      or _sha(predecessor.get("result")) != predecessor_result_sha256)
+            or not is_round and predecessor_result_sha256 is not None):
+        _fail("round mutation requires the exact explicitly selected predecessor result")
     admitted = _admission(admission_path, admission_sha256, preflight_sha256=preflight_sha256,
                           inspected=inspected, attempt_id=attempt_id)
     inputs = Inputs(source_binding_path=source_binding_path, source_binding_sha256=source_binding_sha256,
-        target_root=target_root, seed_result_sha256=seed_result_sha256, mission_id=mission_id)
+        target_root=target_root, seed_result_sha256=seed_result_sha256, mission_id=mission_id,
+        predecessor_result_sha256=predecessor_result_sha256, predecessor=predecessor)
     stop, state_root = stop or StopControl(), Path(state_root)
     try:
         if inspected["binding"] != dict(inputs.binding, limits=inspected["binding"]["limits"], copy_limits=inspected["binding"]["copy_limits"]):
@@ -1206,7 +1393,7 @@ def run(*, source_binding_path, source_binding_sha256, target_root, seed_result_
         # Retain the exact original fence before the first mutation. A resume
         # retrieves this from the atomic binding after replacement, not today's
         # file as if it were the original.
-        if inputs.started:
+        if inputs.started and not inputs.adopting:
             with closing(sqlite3.connect(inputs.paths.database.as_uri() + "?mode=ro", uri=True)) as conn:
                 prior = loads_strict_json_bytes(conn.execute(f"SELECT binding_json FROM {TABLE} WHERE singleton=1").fetchone()[0].encode())
                 job.binding["original_deletion_fence"] = prior["original_deletion_fence"]
@@ -1216,6 +1403,8 @@ def run(*, source_binding_path, source_binding_sha256, target_root, seed_result_
             if identity[2] > 1024 * 1024:
                 _fail("old deletion fence exceeds bounded metadata")
             raw = fence_path.read_bytes()
+            if _identity(_plain(fence_path, protected=True)) != identity:
+                _fail("old deletion fence changed while binding the operation")
             job.binding["original_deletion_fence"] = {"identity": identity,
                 "sha256": hashlib.sha256(raw).hexdigest(), "value": loads_strict_json_bytes(raw)}
         with ExitStack() as stack:
@@ -1246,6 +1435,7 @@ def main(argv=None):
     for name in ("preflight-path", "preflight-sha256", "admission-path", "admission-sha256"):
         parser.add_argument("--" + name)
     parser.add_argument("--max-units", type=int)
+    parser.add_argument("--predecessor-result-sha256")
     args = vars(parser.parse_args(argv))
     action = args.pop("action")
     if action == "preflight":

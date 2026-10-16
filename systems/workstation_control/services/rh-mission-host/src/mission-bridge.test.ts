@@ -1032,6 +1032,58 @@ test('Python bridge delivers a writer-preserved skipped-snapshot checkpoint warn
   assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
 })
 
+test('Python bridge preserves capacity-skip diagnostics and rejects malformed capacity warnings', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-checkpoint-capacity-')
+  const reserve = 2 * 1024 ** 3
+  const warning = {
+    code: 'checkpoint_source_snapshot_skipped_writer_preserved',
+    reason_code: 'checkpoint_source_insufficient_capacity',
+    database_bytes: 4096,
+    handoff_elapsed_ms: 3,
+    capacity_required_bytes: reserve + 4096,
+    capacity_available_bytes: reserve + 4095,
+    capacity_reserve_bytes: reserve,
+  }
+  const data = {
+    schema_version: 'mathematical_research.mission_semantic_result.v1',
+    operation: 'checkpoint', status: 'completed', error: null,
+    result: { checkpoint_id: 'checkpoint.fixture.capacity', executive_epoch_id: 'epoch.root', state: 'checkpointed' },
+  }
+  const { capacity_available_bytes: _available, ...missingCapacity } = warning
+  const invalid = [
+    missingCapacity,
+    { ...warning, capacity_available_bytes: reserve + 4096 },
+    { ...warning, capacity_reserve_bytes: reserve - 1 },
+    { ...warning, capacity_required_bytes: reserve + 4097 },
+    { ...warning, capacity_available_bytes: 0.5 },
+    { ...warning, reason_code: 'checkpoint_source_busy' },
+  ]
+  const responses = [ownerEnvelope(data, [warning]), ...invalid.map(value => ownerEnvelope(data, [value]))]
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    const response = responses.shift()
+    assert.ok(response)
+    writeResponse(args, response)
+    return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+  const request = { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'checkpoint', input: {} }
+  const binding = { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' }
+  let observed: unknown = null
+  const result = await bridge.executeSemanticOperation(request, binding, undefined, undefined,
+    value => { observed = structuredClone(value) })
+  assert.deepEqual(result, data)
+  assert.deepEqual(observed, warning)
+  for (const _invalid of invalid) {
+    await assert.rejects(() => bridge.executeSemanticOperation(request, binding),
+      (error: unknown) => {
+        assert.ok(error instanceof CheckpointDispositionUnverifiedBridgeError)
+        assert.equal(error.processDiagnostic.responseError, 'invalid_owner_envelope')
+        return true
+      })
+  }
+  assert.equal(responses.length, 0)
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
 test('Python bridge delivers a source-operation teardown warning after writer revalidation', async () => {
   const fixture = bridgeFixture('rh-mission-bridge-checkpoint-source-teardown-')
   const warning = {

@@ -251,6 +251,48 @@ bounded warning that does not claim source-lock release.
 
 [Private operational or separate-project material omitted.]
 
+### Borrowed sources and bounded backup transfer
+
+`workspace_backup_transfer` borrows a protected source instead of creating a
+redundant source-side BackupSet or restore-test database. A stopped-Store export
+requires a separately pinned, root-custodied source-exclusion admission, exact
+directory/database incarnations, a quiesced current writer and a clean main
+file. Its canonical manifest retains `checkpoint_source: null` and records
+`stopped_copy_verified`; it does not invent a checkpoint claim or a full audit.
+A claimed-checkpoint export instead authenticates the actual immutable pending
+claim and installed release, retaining the canonical checkpoint-source binding
+and `checkpoint_copy_verified`. The live Mission need not stop while that
+already-claimed artifact is transferred. Neither export changes scientific
+state, grants target writer authority, or completes a BackupSet by itself.
+
+An export binds canonical Store, closure and CAS records to exact source-file
+identities, extents and hashes. The transfer owners reuse bounded file copying,
+hashing, durable private cursors and exact replay; a successful transport return
+alone is not copy completion. Native migration reception creates its protected
+BackupSet and the actual intended read-only restore, using that restore as its
+test rather than creating a third database copy. Completion preserves the exact
+manifest and source/receiver receipts. Cross-principal activation remains a
+separate explicitly authorized Recovery operation; physical copying is not
+takeover or database/runtime selection.
+
+[Private operational or separate-project material omitted.]
+
+Native copy/hash cursors bound chunk replay; a restarted portable receiver
+rehashes only the current copied file prefix in visible bounded steps without
+recopying it. Its repeated-hash bound is the largest declared file, not a
+64-MiB guarantee. Source preparation can perform an existing whole-checkpoint
+verification, and native final restore/publication verification can repeat full
+payload reads; those costs remain explicit in admission and progress instead of
+being described as chunk-resumable work. Native final verification reports the
+actual payload bytes read, total and remainder for restore, backup and target
+subphases through the existing operation progress file. Cooperative stop is
+checked between database hash chunks and CAS members; interruption resumes the
+durable verification boundary (publication can repeat two payload reads), not
+the completed transport or copies. Completed portable payload identities
+and closure are rechecked before resumed archive consumption. Capacity admission
+must cover the real raw receiver, archive and current protection together; no
+compression, sparse allocation or deletion of protected copies is assumed.
+
 ## Historical data
 
 Earlier aggregate Mission, Session/result-envelope, Admission, workbench,
@@ -375,9 +417,36 @@ grant, committed descriptor/cut/unit boundaries and last admission digest.
 The final completed result embeds these segments and names its actual final
 executor. A failed/rolled-back or no-work attempt does not invent a segment.
 Legacy completed receipts remain valid in their original scope.
-Per-attempt cost admission is separate: its digest,
-unit-qualification digest, admitted seed/full-cursor start, native-cut endpoint
-and post-commit time ceiling are retained in attempt progress/results, together
+
+A later finite source round uses `research_core.retained_migration_catchup.v2`
+for its binding/result, with corresponding version-2 preflight and attempt
+admission schemas. It does not edit or relabel the version-1 B-to-C receipts.
+The added closed `predecessor` envelope contains the previous binding, complete
+result and full canonical cursor digest. Its recursive lineage retains original
+seed/build provenance and prior actual executor segments; bounded validation
+rejects undeclared fields, inconsistent source/target/seed relationships,
+nonadvancing descriptors, excessive depth or a binding larger than the existing
+1MiB publication bound. The new source interval starts at the predecessor's
+completed native cut and ends at the exact newly inspected serial snapshot.
+The new round's executor origin is recorded independently; it does not pretend
+to have executed the retained predecessor's work.
+
+Atomic round adoption updates the one existing catch-up singleton, retaining
+the old receipt in that new binding before replacing its active cursor/result.
+The layout gains `round_marker TEXT`, fixed to the version-2 schema, alongside
+`execution_json` (nullable until that round actually replaces its executor).
+The marker is an older-executor admission fence, not a native format version.
+The new cursor begins at `clear`, zero round units and the predecessor's native
+descriptor/cut. Only later bounded copy/CAS/native transactions advance it.
+The initial version-2 admission starts from the predecessor-envelope digest;
+every resume names the new full saved cursor. A source cannot be rebound beneath
+an adopted round, and an already-published ordinary Store cannot be adopted as
+private C. Restoring the protected C image remains a separate exact-incarnation
+operation with its own marker, evidence and recovery coverage.
+
+Per-attempt cost admission is separate: its digest, unit-qualification digest,
+admitted seed/predecessor/full-cursor start, native-cut endpoint and post-commit
+time ceiling are retained in attempt progress/results, together
 with the observed cursor digest. They do not change the immutable import binding
 or completed scientific receipt. Its durable cursor and completed receipt are
 written in the target transaction, separately from external progress snapshots;
@@ -388,12 +457,18 @@ Copied scientific tables preserve source rowids and exact typed values, includin
 in-place lifecycle changes; workspace metadata alone receives the target's
 physical root identity. The old synthetic seed introduction is replaced by the
 source's actual history while its original witness remains retained evidence.
-Native pages are extended from B through C rather than reconstructed. Original
-sealed build, frozen input and committed CAS recovery coverage are not cleanup
+Native pages are extended from B through C, then from completed C through D for
+an admitted later round, rather than reconstructed. Each round re-copies its
+complete scientific endpoint using the same bounded row/byte cursors, while its
+preflight and native plan chain cover only the newly admitted cuts. Prior
+preflight hashes remain evidence for their own immutable source endpoint, not
+plans that can be renamed to D. Original sealed build, frozen input and committed
+CAS recovery coverage are not cleanup
 candidates. CAS publication uses fsynced independent chunks with retained inode
 and byte/hash cursors; interrupted publication is reconciled without deleting a
-completed payload. The original deletion-fence bytes remain bound before its
-exact endpoint replacement.
+completed payload. The deletion-fence bytes current at each round's start remain
+bound before its exact endpoint replacement; a new round must match its
+predecessor's completed fence digest.
 
 [Private operational or separate-project material omitted.]
 

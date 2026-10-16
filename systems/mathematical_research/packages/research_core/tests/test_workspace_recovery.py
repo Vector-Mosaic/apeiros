@@ -1332,6 +1332,105 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         finally:
             self.release_writer(lease)
 
+    def test_checkpoint_source_capacity_skip_preserves_slots_and_boundary_admits(self) -> None:
+        import research_core.workspace_store as store_module
+
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        first = self.publish_checkpoint_source(lease, checkpoint)
+        assert first.source is not None and first.successor_lease is not None
+        claimed = self.store.claim_checkpoint_source_for_pending(
+            mission_id=self.mission_id,
+            claim_id=self.checkpoint_source_claim_id(first.source),
+        )
+        second = self.publish_checkpoint_source(first.successor_lease, checkpoint)
+        assert second.source is not None and second.successor_lease is not None
+        active_lease = second.successor_lease
+        retained = {
+            path: (path.read_bytes(), (path.stat().st_dev, path.stat().st_ino))
+            for path in (claimed.path, second.source.path)
+        }
+        observer = CaptureWorkspaceObserver()
+        self.store = WorkspaceStore.open(
+            self.paths, expected_project_id=self.project_id, observer=observer,
+        )
+        metadata_before = self.store.read_metadata()
+        database_bytes = self.store._checkpoint_source_database_bytes()
+        reserve = 2 * 1024 ** 3
+        required = database_bytes + reserve
+        usage = shutil.disk_usage(self.paths.recovery)
+        try:
+            with (
+                patch.object(store_module.shutil, "disk_usage", return_value=usage._replace(free=required - 1)),
+                patch.object(self.store, "release_writer") as release,
+                patch.object(self.store, "_publish_quiesced_checkpoint_source") as publish,
+                patch.object(self.store, "_copy_quiesced_store_to_checkpoint_source_stage") as copy,
+                patch.object(self.store, "_claim_writer_without_checkpoint_source_lock") as claim,
+            ):
+                skipped = self.publish_checkpoint_source(active_lease, checkpoint)
+                release.assert_not_called()
+                publish.assert_not_called()
+                copy.assert_not_called()
+                claim.assert_not_called()
+            self.assertEqual(skipped.status, "snapshot_skipped_writer_preserved")
+            self.assertTrue(skipped.checkpoint_completed)
+            self.assertIsNone(skipped.source)
+            self.assertIsNone(skipped.successor_lease)
+            self.assertEqual(skipped.preserved_lease, active_lease)
+            self.assertEqual(skipped.capture_failure_code, "checkpoint_source_insufficient_capacity")
+            self.assertEqual(skipped.capacity_required_bytes, required)
+            self.assertEqual(skipped.capacity_available_bytes, required - 1)
+            self.assertEqual(skipped.capacity_reserve_bytes, reserve)
+            self.assertEqual(self.store.read_metadata(), metadata_before)
+            for path, (raw, incarnation) in retained.items():
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertEqual((path.stat().st_dev, path.stat().st_ino), incarnation)
+            self.assertFalse((self.paths.recovery / ".checkpoint-source-stage.sqlite3").exists())
+            warnings = [event for event in observer.events if event.kind is EventKind.BACKUP_CHANGED]
+            self.assertEqual(len(warnings), 1)
+            self.assertEqual(warnings[0].attributes["reason_code"], "checkpoint_source_insufficient_capacity")
+            for key, expected in (("capacity_required_bytes", required),
+                                  ("capacity_available_bytes", required - 1),
+                                  ("capacity_reserve_bytes", reserve)):
+                self.assertEqual(warnings[0].attributes[key], expected)
+
+            # Equality admits the ordinary capture; the independently claimed
+            # source remains untouched and no resource skip changes retention.
+            with patch.object(store_module.shutil, "disk_usage", return_value=usage._replace(free=required)):
+                admitted = self.publish_checkpoint_source(active_lease, checkpoint)
+            assert admitted.successor_lease is not None and admitted.source is not None
+            active_lease = admitted.successor_lease
+            self.assertEqual(admitted.status, "published")
+            self.assertIsNone(admitted.capacity_required_bytes)
+            self.assertEqual(claimed.path.read_bytes(), retained[claimed.path][0])
+            self.assertEqual((claimed.path.stat().st_dev, claimed.path.stat().st_ino), retained[claimed.path][1])
+            self.assertNotEqual(admitted.source.source_incarnation, second.source.source_incarnation)
+        finally:
+            self.release_writer(active_lease)
+
+    def test_checkpoint_source_capacity_measurement_failure_preserves_writer(self) -> None:
+        import research_core.workspace_store as store_module
+
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        before = self.store.read_metadata()
+        try:
+            with (
+                patch.object(store_module.shutil, "disk_usage", side_effect=OSError(errno.EIO, "capacity unavailable")),
+                patch.object(self.store, "release_writer") as release,
+                patch.object(self.store, "_publish_quiesced_checkpoint_source") as publish,
+            ):
+                skipped = self.publish_checkpoint_source(lease, checkpoint)
+                release.assert_not_called()
+                publish.assert_not_called()
+            self.assertEqual(skipped.status, "snapshot_skipped_writer_preserved")
+            self.assertEqual(skipped.capture_failure_code, "checkpoint_source_measurement_unavailable")
+            self.assertEqual(skipped.preserved_lease, lease)
+            self.assertEqual(self.store.read_metadata(), before)
+            self.assertIsNone(skipped.capacity_required_bytes)
+            self.assertIsNone(skipped.capacity_available_bytes)
+            self.assertIsNone(skipped.capacity_reserve_bytes)
+        finally:
+            self.release_writer(lease)
+
     def test_checkpoint_source_release_failure_requires_exact_writer_readback(
         self,
     ) -> None:

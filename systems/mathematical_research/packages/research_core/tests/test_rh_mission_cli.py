@@ -1502,6 +1502,7 @@ class RhMissionCliTests(unittest.TestCase):
                 / "checkpoint-source-successor",
             )
             self.assertEqual(calls[0]["installed_release_root"], TOOL.REPO_ROOT)
+            self.assertIs(calls[0]["reuse_completed_verification"], False)
 
             imported = (
                 state_root
@@ -1512,6 +1513,7 @@ class RhMissionCliTests(unittest.TestCase):
             )
             imported.mkdir(parents=True)
             request["backup_materialization"] = "imported"
+            request["reuse_completed_verification"] = True
             request_path.write_text(json.dumps(request), encoding="utf-8")
             calls.clear()
             with (
@@ -1530,6 +1532,14 @@ class RhMissionCliTests(unittest.TestCase):
                 )
             self.assertEqual(calls[0]["backup_directory"], imported)
             self.assertEqual(calls[0]["source_root"], source_root)
+            self.assertIs(calls[0]["reuse_completed_verification"], True)
+            for invalid in (None, 0, 1, "true"):
+                request["reuse_completed_verification"] = invalid
+                request_path.write_text(json.dumps(request), encoding="utf-8")
+                with self.subTest(reuse=invalid), self.assertRaisesRegex(ValueError, "explicit boolean"):
+                    TOOL._run_owner_recover_checkpoint_source(
+                        SimpleNamespace(request=str(request_path)), options
+                    )
 
     def test_store_root6_exchange_replays_crash_after_hardlink_publication(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -2536,6 +2546,55 @@ class RhMissionCliTests(unittest.TestCase):
                 }
             ],
         )
+
+    def test_checkpoint_source_capacity_warning_requires_exact_measurements(self) -> None:
+        from research_core.observability import (
+            EventKind, ObservationEnvironment, ObservationLevel, StructuredEvent,
+        )
+
+        reserve = 2 * 1024 ** 3
+        attributes = {
+            "status": "checkpoint_source_snapshot_skipped_writer_preserved",
+            "reason_code": "checkpoint_source_insufficient_capacity",
+            "byte_count": 4096,
+            "duration_seconds": 0.003,
+            "capacity_required_bytes": reserve + 4096,
+            "capacity_available_bytes": reserve + 4095,
+            "capacity_reserve_bytes": reserve,
+        }
+
+        def warning(values):
+            observer = TOOL.CaptureWorkspaceObserver()
+            observer.emit_event(StructuredEvent(
+                kind=EventKind.BACKUP_CHANGED,
+                occurred_at="2026-09-12T12:00:00Z",
+                level=ObservationLevel.WARN,
+                environment=ObservationEnvironment.PROD,
+                attributes=values,
+            ))
+            return TOOL._checkpoint_source_capture_warning(observer)
+
+        expected = {
+            "code": attributes["status"],
+            "reason_code": attributes["reason_code"],
+            "database_bytes": 4096,
+            "handoff_elapsed_ms": 3,
+            **{key: attributes[key] for key in (
+                "capacity_required_bytes", "capacity_available_bytes", "capacity_reserve_bytes",
+            )},
+        }
+        self.assertEqual(warning(attributes), expected)
+        for changed in (
+            {key: value for key, value in attributes.items() if key != "capacity_available_bytes"},
+            {**attributes, "capacity_available_bytes": reserve + 4096},
+            {**attributes, "capacity_reserve_bytes": reserve - 1},
+            {**attributes, "capacity_required_bytes": reserve + 4097},
+            {**attributes, "reason_code": "checkpoint_source_busy"},
+        ):
+            with self.subTest(attributes=changed):
+                self.assertIsNone(warning(changed))
+        teardown = "checkpoint_source_operation_teardown_failed_writer_revalidated"
+        self.assertEqual(warning({**attributes, "status": teardown}), {**expected, "code": teardown})
 
     def test_host_bridge_reports_committed_checkpoint_on_unsafe_handoff(
         self,

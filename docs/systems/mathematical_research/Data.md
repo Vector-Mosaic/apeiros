@@ -796,7 +796,13 @@ lease history.
 
 The accepted ASR-0A checkpoint-source owner acts only after the Continuation
 Checkpoint has committed. It first attempts the existing source-operation lease
-nonblockingly. On the acquired path, it quiesces the writer, durably copies only
+nonblockingly. On the acquired path, before releasing the writer it measures the
+logical SQLite image (`page_count * page_size`, including committed WAL pages)
+and available space on the recovery destination. Capture requires that image
+extent plus an explicit capture-local 2 GiB reserve; existing latest/claimed
+images are not credited as future deletions. This is an observed admission, not
+a reservation against concurrent filesystem use or a bound on later database
+growth or capture duration. When admitted it quiesces the writer, durably copies only
 `workspace.sqlite3`, publishes the newest unclaimed source, and uses the
 ordinary successor claim path to reacquire writer authority. CAS traversal,
 BackupSet creation, transfer, compression, and exact copy/identity/protection
@@ -815,14 +821,18 @@ not open the stage pathname writable. Unsafe or nonempty `-wal`, `-shm`, or
 `-journal` sidecars fail the source; verified empty sidecars are removed before
 standalone validation and atomic publication.
 
-If acquisition-phase source-operation contention, unavailable database
-measurement, or a failed writer release occurs, the snapshot is skipped only
+If acquisition-phase source-operation contention, unavailable database/capacity
+measurement, insufficient capture capacity, or a failed writer release occurs,
+the snapshot is skipped only
 when one zero-wait SQLite writer-exclusion transaction proves the same original
 writer and checkpoint cut while exact marker checks reject incomplete takeover.
 That result carries the preserved original lease. This handoff creates,
 replaces, or deletes no source; any concurrent source operation remains
 authoritative for its own slot effect. Published and post-release
 capture-failed results instead carry the safely reacquired successor lease.
+The insufficient-capacity warning carries the observed required, available and
+reserve byte counts through the existing Core/CLI/Host warning boundary; it does
+not report a capture attempt, change source retention, or erase checkpoint success.
 Exactly one of those active-writer proofs exists. Unsafe or unverified ownership
 remains an operational error, but never changes the fact that the checkpoint
 already committed or turns it into a mathematical rejection. Exact current
@@ -866,7 +876,18 @@ without creation, overwrite, or a writer claim. Its source/release facts do not
 establish the Workstation pending transaction by themselves. The private
 `owner-create-asr0a-backup` and `owner-inspect-asr0a-backup` commands retain
 their fixed installed-release request boundary alongside the newer private
-preflight, claim, and source-finalization commands.
+preflight, claim, and source-finalization commands for their existing prepared
+and pending consumers. Ordinary claimed-checkpoint backup instead uses
+`prepare_claimed_checkpoint_export` and `PortableBackupReceiver`: one immutable
+source offer identifies the claimed image and full committed CAS without another
+source-sized BackupSet or restore-test copy. The native-free off-host receiver
+verifies file hashes, fsynced byte readback, deletion fence and protected restored
+closure. Its genuine copy proof completes the canonical manifest, with
+`checkpoint_copy_verified` and SQLite integrity `not_run`; it does not open
+SQLite, load native code or manufacture full-audit evidence. Exact receiver
+acceptance binds that manifest and original source export before the claim can
+be finalized. The temporary raw receive becomes the same canonical BackupSet
+for compressed custody, not a second retained backup format or science owner.
 
 A separate portable verifier may verify an exact read-only moved copy; it
 relaxes only materialized-root equality, retains the manifest-to-SQLite
