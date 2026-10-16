@@ -26,6 +26,21 @@ class WorkspacePathError(ValueError):
     """Raised when a workspace root or logical path violates containment."""
 
 
+PRIVATE_RESTORE_MARKER = ".private-c-restore.json"
+
+
+def assert_no_private_restore(root: Path) -> None:
+    """A partially overwritten private checkpoint is never a usable Store.
+
+    Parsing a damaged marker must not make it disappear. The private recovery
+    owner alone clears its exact marker after verified same-inode restoration.
+    This is not the retrieval deletion fence or a takeover authorization.
+    """
+    marker = root / PRIVATE_RESTORE_MARKER
+    if marker.exists() or marker.is_symlink():
+        raise WorkspacePathError("workspace has an incomplete private checkpoint restore")
+
+
 _SYNC_COMPONENTS = frozenset(
     {
         "box",
@@ -585,6 +600,7 @@ class WorkspacePaths:
             raise WorkspacePathError("workspace physical root identity changed")
         if self.root.exists() and (_is_reparse_point(self.root) or not self.root.is_dir()):
             raise WorkspacePathError("workspace root is not a plain local directory")
+        assert_no_private_restore(self.root)
         owned_directories = (self.cas_sha256, self.staging, self.backups, self.recovery)
         for child in owned_directories:
             if child.exists() or child.is_symlink():

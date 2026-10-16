@@ -397,6 +397,36 @@ exact endpoint replacement.
 
 [Private operational or separate-project material omitted.]
 
+### Private completed-catch-up recovery image
+
+`retained_migration_protection` protects one clean completed private-C boundary
+before an authorized staging publication/write rehearsal. The image is opaque
+recovery material, not a runnable Store, portable BackupSet or new physical-root
+binding. It preserves the database bytes and bounded deletion-fence record;
+immutable CAS, source, runtime and provenance remain retained references. The
+original sealed B alone does not preserve the expensive B-to-C catch-up work.
+
+Root-issued operation and fresh-attempt admissions bind the exact completed
+receipt/cursor/executor, target root/directory/database incarnations, clean
+sidecar state, byte source, recovery image and private state. Actual process and
+reader containment remains an operator obligation; kernel mutation leases alone
+do not exclude an already-open reader. Copy uses the existing bounded byte-copy
+and incremental-hash owners, with fsync/readback before each durable byte cursor.
+Public progress exposes completed/total bytes and a cursor digest, never hash
+state that can contain source bytes. Partial work and failure evidence survive.
+
+Restore targets only the admitted original database incarnation. It is an
+in-place, resumable restore, not an atomic replacement or a general clone/rebind.
+A durable `.private-c-restore.json` marker blocks ordinary physical revalidation
+and profiled database opens until restoration and exact-C verification complete.
+Malformed or dangling-symlink markers also block access. The recovery owner
+alone reconciles/removes its exact marker after durable completion; old readers
+without that guard remain excluded through stopped-process containment. Neither
+the retrieval deletion fence nor takeover authority is reused for this purpose.
+Unexpected sidecars, identities or recovery evidence reject the operation rather
+than being removed or overwritten. Qualification and actual protection receipts,
+not the existence of this source capability, establish usable recovery coverage.
+
 ## Current boundary
 
 Current implementation and deployment evidence lives in [Status](Status.md)

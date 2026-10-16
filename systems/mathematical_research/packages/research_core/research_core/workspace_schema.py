@@ -412,6 +412,9 @@ def _connect_workspace(
 ) -> sqlite3.Connection:
     """Open one profiled connection without a SQLite busy deadline."""
 
+    from .workspace_paths import assert_no_private_restore
+    assert_no_private_restore(database.parent)
+    assert_no_private_restore(database.resolve(strict=False).parent)
     if immutable and not read_only:
         raise WorkspaceSchemaError("immutable workspace connections must be read-only")
     if read_only:
