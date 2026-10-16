@@ -286,6 +286,22 @@ statement survives into another callback, connection or rollback/reopen.
 This changes statement preparation cost, not scratch content, preimage checks,
 transaction ownership or whole-cut atomicity.
 
+Leaf mutation additionally defers per-row TEMP materialization while an edited
+leaf still fits its existing physical capacity. It retains the authenticated
+original separately and stores one packed candidate in operation-local scratch;
+nothing is published before the complete leaf-window plan settles. A final
+stable window validates and saves that candidate with the original page identity,
+fences and historical intervals. A window absorbed by either neighboring repair
+materializes its candidate into the existing ordered-row path before repartition.
+If an edit exceeds the existing `5q` physical-row capacity, it spills the bounded
+candidate before admitting the triggering row and continues through that same
+fallback. Parent repair, density/root rules, exact preimages, canonical owner
+ordering and outer-transaction rollback are unchanged. Candidate residency holds
+one bounded edited leaf, not all changed leaves in memory. The durable codec and
+profile are unchanged; this is neither a rebuild nor cross-cut cache reuse.
+Counters distinguish staged/materialized candidates, fast saves, overflow and
+materialized rows. Their presence is not a measured speedup or completion bound.
+
 `evaluation-qualify` reuses the independent qualifier with a separately bound
 resumable verification database. `evaluation-inspect` invokes the public sealed
 read-only Store opener and reads project/cut/authority metadata; it is not a full
@@ -355,8 +371,65 @@ and actual transformation; it does not rewrite science, journal, witness or
 construction completion. Its private table is outside the ordinary Store
 physical contract, so normal Store/Mission opening fails closed. Only the
 migration owner may inspect this shadow. Rollback restores both the old manifest
-and absence of the seed receipt. Later catch-up and truthful final publication
-require their own implemented and qualified owners; this seed is not deployable.
+and absence of the seed receipt. A normalized seed alone is not deployable.
+
+### Finite snapshot catch-up and truthful publication
+
+`retained_migration_catchup` owns a finite staging import from one independently
+inspected, immutable serial BackupSet at C into that protected private seed at
+B. It first authenticates the shared B root/journal boundary and contiguous
+source tail, records exact scientific-row/CAS totals and bounded per-cut work,
+and requires separately qualified runtime, duration and interruption/replay
+admission before mutation. A current source capture, online change feed and
+production cutover are not part of this owner.
+
+Source/seed/preflight, target and the original executor binding stay fixed across
+the import. A separately qualified format-compatible executor can continue only
+from a fresh exact-cursor admission naming the original operation, previous
+executor/evidence and exact-target writer grant. The first committed unit adds
+a private control-column fence and a bounded executor segment in that same
+transaction; rollback restores both. Earlier Core rejects that extended private
+layout rather than silently discarding provenance. Repeated attempts with the
+same executor extend its segment, not the historical origin. No-work openings
+do not claim a new producer. Final publication retains the segments and names
+the executor that actually finished the work. This changes private migration
+control, not scientific history, native encoding or the original build witness.
+
+Cost admission is per attempt: it names the fresh attempt, either
+the unused seed-result digest or the full canonical durable cursor digest, and
+the last native cut that attempt may begin. The importer stops before an
+unsupported cut. Its unit-time ceiling is checked after a completed commit;
+it is an operational escalation boundary, not preemption or a promised rollback
+time. Admission and unit-cost evidence stay in attempt progress/results rather
+than becoming immutable scientific provenance. A fresh scoped admission can
+continue saved work without repeating preflight or changing that provenance.
+
+The importer copies the complete scientific endpoint, including original rowids
+and mutable head/lifecycle rows, omitting only the obsolete derived serial-index
+table. Only copied physical root custody differs from source metadata. It copies
+or byte-verifies the restorable committed CAS inventory without deleting existing
+objects; a newly fenced object already present in the seed is a custody blocker.
+`retained_migration_delta` derives exact original-cut changes through the existing
+authenticated source, selection, Evidence and Capture owners. Native successors
+advance B+1 through C in order, including eventless cuts, without replaying
+scientific commands or rewriting their original serial journals. Each native
+finalize and cursor share one outer SQL transaction; only the current admitted
+cut is repeated after rollback. Scientific-table batches and independent file
+chunks have their own durable cursors. Progress totals and measured per-cut
+limits are different from a promised completion time.
+
+Both private receipt tables continue to exclude ordinary Store/Mission opening
+through completed catch-up. `native_store_profile.publish_migrated_profile` then
+requires a fresh exact-target admission and connection naming the actual executor
+as producer. In one outer transaction it preserves the original witness and
+seed/catch-up receipts in a closed version-2 witness, retires only the private
+control tables, appends a closed publication writer and an eventless native C+1
+introduction. Original construction completion and source history through C stay
+unchanged. Historical cuts through C retain their serial root contract; native
+ordinary saves begin afterward, at C+2. Rollback restores the private controls,
+native manifest and scientific boundary together. Source implementation and
+focused authored tests do not establish completed qualification, actual-corpus
+catch-up or production admission; [Testing](Testing.md) owns those evidence limits.
 
 ## Ownership
 

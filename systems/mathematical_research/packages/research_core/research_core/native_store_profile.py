@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import replace
 from functools import lru_cache
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,12 @@ _WITNESS_FIELDS = frozenset({
     "command_id", "actor", "writer_epoch", "created_at", "canonical_authority_digest",
     "request_sha256", "extraction_closure_sha256", "source_tail",
 })
+_MIGRATED_WITNESS_FIELDS = _WITNESS_FIELDS | {"migration"}
+_MIGRATION_FIELDS = frozenset({
+    "schema", "original_witness", "seed_binding", "seed_result",
+    "catchup_binding", "catchup_result", "publication_qualification_sha256",
+})
+MIGRATION_SCHEMA = "research_core.native_migration_publication.v1"
 _SOURCE_TAIL_FIELDS = frozenset({
     "project_id", "project_commit", "root_digest", "transition_head_digest", "canonical_authority_digest",
     "schema_version", "root_digest_version", "current_dependency_root_digest", "current_dependency_entry_count",
@@ -269,6 +276,8 @@ def witness(connection):
     row = rows[0]
     value = loads_strict_json_object(row["witness_json"])
     payload = store.canonical_payload(value)
+    if type(value.get("contract_version")) is int and value["contract_version"] == 2:
+        return _migrated_witness(connection, value, row, payload, bridge)
     if (set(value) != _WITNESS_FIELDS or payload.text != row["witness_json"]
             or payload.sha256 != row["witness_sha256"]
             or type(value["contract_version"]) is not int or value["contract_version"] != 1
@@ -288,6 +297,13 @@ def witness(connection):
         validate_reader_for_producer(bridge, value["native_sha256"])
     except ValueError as exc:
         _fail(str(exc))
+    return _witness_boundary(connection, value, payload, source_tail)
+
+
+def _witness_boundary(connection, value, payload, source_tail):
+    """Authenticate the common append-only, eventless profile introduction."""
+    from . import workspace_store as store
+    descriptor = value["initial_index_descriptor"]
     old, boundary = value["source_project_commit"], value["source_project_commit"] + 1
     previous = connection.execute("SELECT * FROM project_commit WHERE commit_no=?", (old,)).fetchone()
     current = connection.execute("SELECT * FROM project_commit WHERE commit_no=?", (boundary,)).fetchone()
@@ -333,6 +349,126 @@ def witness(connection):
     if metadata is None or metadata["project_id"] != value["project_id"] or metadata["current_project_commit"] < boundary:
         _fail("introduction is outside the current Store lineage")
     return value
+
+
+def _migration_provenance(connection, value, bridge):
+    """Validate retained provenance without treating it as a new construction.
+
+    The original introduction was on the discarded seed branch, not production's
+    history. Its exact body and genuine completion remain evidence here; only B's
+    source commitment must occur in the imported scientific history.
+    """
+    from . import retained_migration_seed as seed
+    from .retained_migration_catchup import validate_completed_receipt
+    from .retained_rebuild_contract import validate_completion
+    from . import workspace_store as store
+
+    migration = value["migration"]
+    if (not isinstance(migration, Mapping) or set(migration) != _MIGRATION_FIELDS
+            or migration["schema"] != MIGRATION_SCHEMA
+            or not _is_digest(migration["publication_qualification_sha256"])):
+        _fail("migrated provenance fields differ")
+    original = migration["original_witness"]
+    if (not isinstance(original, Mapping) or set(original) != _WITNESS_FIELDS
+            or type(original["contract_version"]) is not int or original["contract_version"] != 1
+            or original["profile"] != TAG or original["format_id"] != FORMAT_ID
+            or original["source_schema_contract"] != schema.registered_schema_contract(12)
+            or any(not _is_digest(original[key]) for key in (
+                "native_sha256", "request_sha256", "extraction_closure_sha256"))
+            or original["project_id"] != value["project_id"]
+            or original["request_sha256"] != value["request_sha256"]
+            or original["extraction_closure_sha256"] != value["extraction_closure_sha256"]):
+        _fail("original construction witness differs")
+    origin = validate_descriptor(original["initial_index_descriptor"], bridge.profile_digest)
+    if origin["generation"] != 1:
+        _fail("retained construction witness is not generation one")
+    original_tail = _verify_source_root_link(connection, original)
+    request = _job_request(connection, original["request_sha256"], original_tail, bridge,
+                           producer_native_sha256=original["native_sha256"])
+    seed_binding, seed_result = migration["seed_binding"], migration["seed_result"]
+    binding_fields = {"schema", "request_sha256", "completion_sha256", "derivative_receipt_sha256",
+        "derivative_binding_sha256", "target", "source", "mission_id", "executor_native_sha256",
+        "executor_qualification_sha256", "original_witness_sha256", "original_boundary_sha256"}
+    result_fields = {"schema", "status", "binding_sha256", "metadata_sha256", "witness_sha256",
+        "boundary_sha256", "producer_native_sha256", "executor_native_sha256",
+        "executor_qualification_sha256", "seed_source_cut", "ordinary_store_eligible",
+        "catch_up_complete", "canonical_effect", "attempt_id", "descriptor", "normalization"}
+    digest = lambda item: store.canonical_payload(item).sha256
+    if (not isinstance(seed_binding, Mapping) or set(seed_binding) != binding_fields
+            or not isinstance(seed_result, Mapping) or set(seed_result) != result_fields
+            or seed_binding["schema"] != seed.SCHEMA or seed_result["schema"] != seed.SCHEMA
+            or seed_binding["request_sha256"] != original["request_sha256"]
+            or seed_binding["source"] != request["source"]
+            or seed_binding["original_witness_sha256"] != digest(original)
+            or seed_result["status"] != "complete" or seed_result["binding_sha256"] != digest(seed_binding)
+            or seed_result["witness_sha256"] != digest(original)
+            or seed_result["boundary_sha256"] != seed_binding["original_boundary_sha256"]
+            or seed_result["producer_native_sha256"] != original["native_sha256"]
+            or seed_result["seed_source_cut"] != original["source_project_commit"]
+            or seed_result["ordinary_store_eligible"] is not False
+            or seed_result["catch_up_complete"] is not False or seed_result["canonical_effect"] != "none"
+            or any(seed_result[key] != seed_binding[key] for key in (
+                "executor_native_sha256", "executor_qualification_sha256"))):
+        _fail("normalized seed provenance differs")
+    normalized = validate_descriptor(seed_result["descriptor"], bridge.profile_digest)
+    normalization = seed_result["normalization"]
+    normalization_fields = {"contract", "origin_descriptor", "descriptor", "project_id", "source_cut",
+        "introduction_cut", "structural_digest", "page_writes", "blob_writes", "reference_writes",
+        "next_page", "requires_outer_commit"}
+    if (normalized["generation"] != 2 or not isinstance(normalization, Mapping)
+            or set(normalization) != normalization_fields or normalization["contract"] != seed.NATIVE_CONTRACT
+            or normalization["origin_descriptor"] != origin or normalization["descriptor"] != normalized
+            or normalization["project_id"] != value["project_id"]
+            or normalization["source_cut"] != original["source_project_commit"]
+            or normalization["introduction_cut"] != original["source_project_commit"] + 1
+            or normalization["requires_outer_commit"] is not True
+            or not _is_digest(normalization["structural_digest"])
+            or any(type(normalization[key]) is not int or normalization[key] != 0
+                   for key in ("page_writes", "blob_writes", "reference_writes"))):
+        _fail("normalized seed result differs from its eventless transformation")
+    state_row = connection.execute("SELECT length(CAST(state_json AS BLOB)), "
+        "substr(CAST(state_json AS BLOB),1,1048577) FROM rhx_rebuild_job WHERE singleton=1").fetchone()
+    if state_row is None or not 0 < state_row[0] <= 1048576:
+        _fail("retained construction state is absent or exceeds its metadata bound")
+    state = loads_strict_json_object(state_row[1])
+    completion = validate_completion(state.get("completion"))
+    if (state.get("built") is not True or digest(completion) != seed_binding["completion_sha256"]
+            or completion["request_sha256"] != original["request_sha256"]
+            or completion["native_sha256"] != original["native_sha256"]
+            or completion["source_commit"] != original["source_project_commit"]
+            or completion["index_descriptor_sha256"] != digest(origin)):
+        _fail("original construction completion was changed or replaced")
+    catchup = migration["catchup_result"]
+    validate_completed_receipt(migration["catchup_binding"], catchup, seed_result=seed_result)
+    if (catchup["source"] != value["source_tail"]
+            or catchup["source_schema_contract"] != value["source_schema_contract"]
+            or catchup["native_cut"] != value["source_project_commit"]
+            or catchup["executor_native_sha256"] != value["native_sha256"]
+            or catchup["seed_result_sha256"] != digest(seed_result)):
+        _fail("migration publication differs from its completed catch-up")
+    before = validate_descriptor(catchup["descriptor"], bridge.profile_digest)
+    after = validate_descriptor(value["initial_index_descriptor"], bridge.profile_digest)
+    if (value["source_project_commit"] < original["source_project_commit"]
+            or before["generation"] < normalized["generation"]
+            or after["generation"] != before["generation"] + 1):
+        _fail("migration generations differ from the seed, catch-up and introduction")
+    return migration
+
+
+def _migrated_witness(connection, value, row, payload, bridge):
+    if (set(value) != _MIGRATED_WITNESS_FIELDS or payload.text != row["witness_json"]
+            or payload.sha256 != row["witness_sha256"] or value["profile"] != TAG
+            or value["format_id"] != FORMAT_ID or not _is_digest(value["native_sha256"])
+            or type(value["source_project_commit"]) is not int or value["source_project_commit"] < 0
+            or value["source_schema_contract"] != schema.registered_schema_contract(12)):
+        _fail("migrated witness fields, producer or source schema differ")
+    _migration_provenance(connection, value, bridge)
+    source_tail = _verify_source_root_link(connection, value)
+    try:
+        validate_reader_for_producer(bridge, value["native_sha256"])
+    except ValueError as exc:
+        _fail(str(exc))
+    return _witness_boundary(connection, value, payload, source_tail)
 
 
 def verify_schema_contract(connection, *, allow_sealed_delete=False, schema_version=12):
@@ -473,6 +609,153 @@ def publish_profile(connection, *, source_metadata, source_schema, frozen_extrac
         (*(writer[key] for key in store._WRITER_DIGEST_COLUMNS), store._writer_digest(writer)))
     connection.execute("UPDATE workspace_metadata SET root_identity=? WHERE singleton=1", (root_identity,))
     _append_introduction(connection, old, value, payload.sha256, source_tail)
+    verify_schema_contract(connection)
+    return value
+
+
+def _migration_control(connection, table, ddl):
+    """Read only the two closed, bounded private migration singletons."""
+    if table not in {"rhx_migration_seed", "rhx_migration_catchup"}:
+        _fail("unknown private migration control")
+    declared = connection.execute("SELECT sql FROM sqlite_master WHERE name=?", (table,)).fetchone()
+    if declared is None or " ".join(declared[0].split()) != " ".join(ddl.split()):
+        _fail("private migration control schema differs")
+    rows = tuple(connection.execute(f"SELECT singleton,length(CAST(binding_json AS BLOB)),"
+        f"length(CAST(result_json AS BLOB)) FROM {table} LIMIT 2"))
+    if (len(rows) != 1 or rows[0][0] != 1
+            or any(type(length) is not int or not 0 < length <= 1048576 for length in rows[0][1:])):
+        _fail("private migration control is absent, incomplete or too large")
+    row = connection.execute(f"SELECT binding_json,binding_sha256,result_json,result_sha256 "
+                             f"FROM {table} WHERE singleton=1").fetchone()
+    from . import workspace_store as store
+    binding, result = (loads_strict_json_object(row[key]) for key in ("binding_json", "result_json"))
+    for body, text_key, digest_key in ((binding, "binding_json", "binding_sha256"),
+                                       (result, "result_json", "result_sha256")):
+        canonical = store.canonical_payload(body)
+        if canonical.text != row[text_key] or canonical.sha256 != row[digest_key]:
+            _fail("private migration control bytes differ")
+    return binding, result
+
+
+def publish_migrated_profile(connection, *, source_metadata, source_schema,
+                             catchup_binding, catchup_result, command_id, actor,
+                             writer_epoch, created_at, target_paths):
+    """Publish C+1 from one completed private catch-up in the caller transaction.
+
+    This is an offline artifact operation, not live writer authority. The caller
+    uses a fresh exact-target admission naming the actual executor as producer.
+    On any failure it must roll back the whole transaction and abort/close the
+    native bridge. On success it commits once; receipt readback reconciles a lost
+    acknowledgment. Old construction evidence and serial history are not edited.
+    """
+    from . import native_store as native
+    from . import retained_migration_seed as seed
+    from . import retained_migration_catchup as catchup
+    from .owner_content_access import OwnerContentDelta
+    from . import workspace_store as store
+
+    if not connection.in_transaction or not has_profile(connection) or target_paths is None:
+        _fail("migration publication requires its caller transaction, seed profile and exact target")
+    bridge = bridge_for(connection)
+    if bridge.writer_admission is None:
+        _fail("migration publication requires a fresh exact-target writer admission")
+    try:
+        validate_reader_for_producer(bridge, bridge.library_sha256)
+    except ValueError as exc:
+        _fail(str(exc))
+    current_row = connection.execute("SELECT witness_json,witness_sha256 FROM rhx_store_profile WHERE singleton=1").fetchone()
+    if current_row is None:
+        _fail("migration has no retained original witness")
+    original = loads_strict_json_object(current_row["witness_json"])
+    if original.get("contract_version") == 2:
+        value = witness(connection)
+        if (value["migration"]["catchup_binding"] != catchup_binding
+                or value["migration"]["catchup_result"] != catchup_result
+                or any(value[key] != expected for key, expected in (
+                    ("command_id", command_id), ("actor", actor),
+                    ("writer_epoch", writer_epoch), ("created_at", created_at)))):
+            _fail("existing migration publication belongs to another operation")
+        return value
+    seed_binding, seed_result = _migration_control(connection, seed.TABLE, seed.DDL)
+    saved_binding, saved_result = _migration_control(connection, catchup.TABLE, catchup.control_ddl(connection))
+    if saved_binding != catchup_binding or saved_result != catchup_result:
+        _fail("migration publication differs from its durable catch-up result")
+    catchup.validate_completed_receipt(saved_binding, saved_result, seed_result=seed_result)
+    old = dict(source_metadata)
+    metadata = connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
+    if (metadata is None or dict(metadata) != old
+            or store.canonical_payload(old).sha256 != saved_result["metadata_sha256"]
+            or (old["schema_version"], old["root_digest_version"]) != (12, 6)
+            or old["current_writer_epoch"] is not None or old["lifecycle"] not in {"offline", "quiesced"}
+            or connection.execute("SELECT 1 FROM writer_epoch WHERE lifecycle='active' LIMIT 1").fetchone() is not None
+            or not schema.owner_content_current_root_storage(old["application_version"])):
+        _fail("migration publication lacks its inactive completed scientific endpoint")
+    source_tail = _validate_source_tail(saved_result["source"])
+    if (contract_value(source_schema) != schema.registered_schema_contract(12)
+            or saved_result["source_schema_contract"] != contract_value(source_schema)
+            or saved_result["executor_native_sha256"] != bridge.library_sha256
+            or saved_result["native_cut"] != old["current_project_commit"]
+            or any(source_tail[key] != old[column] for key, column in (
+                ("project_id", "project_id"), ("project_commit", "current_project_commit"),
+                ("root_digest", "current_root_digest"), ("transition_head_digest", "transition_head_digest"),
+                ("canonical_authority_digest", "canonical_authority_digest")))):
+        _fail("migration publication source, runtime or tail differs")
+    root_identity = _publication_root_identity(connection, old, target_paths)
+    target = saved_result["target"]
+    if (target["workspace_root"] != str(target_paths.root) or target["root_identity"] != root_identity
+            or target["database_identity"] != [target_paths.database.stat().st_dev, target_paths.database.stat().st_ino]):
+        _fail("migration publication target differs")
+    tail = store._validated_writer_epoch_tail(connection, project_id=old["project_id"])
+    if type(writer_epoch) is not int or writer_epoch != (int(tail["epoch"]) if tail is not None else 0) + 1:
+        _fail("migration publication writer is not the exact next destination epoch")
+    for name, text in (("command_id", command_id), ("actor", actor), ("created_at", created_at)):
+        store._require_text(text, name)
+    canonical_original = store.canonical_payload(original)
+    if (canonical_original.text != current_row["witness_json"]
+            or canonical_original.sha256 != current_row["witness_sha256"]
+            or canonical_original.sha256 != seed_result["witness_sha256"]):
+        _fail("retained original witness changed before migration publication")
+    previous = validate_descriptor(saved_result["descriptor"], bridge.profile_digest)
+    manifest, _next_page = seed._manifest(connection)
+    if hashlib.sha256(manifest).hexdigest() != previous["root_digest"]:
+        _fail("completed catch-up descriptor differs from its durable native manifest")
+    current_manifest = loads_strict_json_object(manifest)
+    if (current_manifest["temporal"]["tree"]["latest_cut"] != old["current_project_commit"]
+            or current_manifest["generation"] != previous["generation"]):
+        _fail("completed catch-up native horizon differs")
+    # Private controls are the ordinary-open fence. Preserve their exact bodies
+    # in the witness before retiring only these two known tables in this txn.
+    migration = dict(schema=MIGRATION_SCHEMA, original_witness=original,
+        seed_binding=seed_binding, seed_result=seed_result, catchup_binding=saved_binding,
+        catchup_result=saved_result,
+        publication_qualification_sha256=bridge.writer_admission["qualification_sha256"])
+    for table in (seed.TABLE, catchup.TABLE):
+        connection.execute(f"DROP TABLE {table}")
+    target_schema = physical_contract(connection)
+    descriptor = validate_descriptor(native._apply_delta_stream(bridge.save_content, previous,
+        OwnerContentDelta(), store_cut={"project_id": old["project_id"],
+            "previous": old["current_project_commit"], "target": old["current_project_commit"] + 1}),
+        bridge.profile_digest)
+    value = dict(contract_version=2, profile=TAG, format_id=FORMAT_ID,
+        native_sha256=bridge.library_sha256, project_id=old["project_id"],
+        source_project_commit=old["current_project_commit"], source_root_digest=old["current_root_digest"],
+        source_transition_head_digest=old["transition_head_digest"], source_schema_contract=contract_value(source_schema),
+        target_schema_contract=contract_value(target_schema), initial_index_descriptor=descriptor,
+        command_id=command_id, actor=actor, writer_epoch=writer_epoch, created_at=created_at,
+        canonical_authority_digest=old["canonical_authority_digest"], request_sha256=original["request_sha256"],
+        extraction_closure_sha256=original["extraction_closure_sha256"], source_tail=source_tail, migration=migration)
+    _migration_provenance(connection, value, bridge)
+    _verify_source_root_link(connection, value)
+    payload = store.canonical_payload(value)
+    connection.execute("UPDATE rhx_store_profile SET witness_json=?,witness_sha256=? WHERE singleton=1",
+                       (payload.text, payload.sha256))
+    writer = _publication_writer_values(value)
+    connection.execute("INSERT INTO writer_epoch(" + ",".join((*store._WRITER_DIGEST_COLUMNS, "row_digest")) + ") "
+        "VALUES(" + ",".join("?" for _ in range(len(store._WRITER_DIGEST_COLUMNS) + 1)) + ")",
+        (*(writer[key] for key in store._WRITER_DIGEST_COLUMNS), store._writer_digest(writer)))
+    connection.execute("UPDATE workspace_metadata SET root_identity=? WHERE singleton=1", (root_identity,))
+    _append_introduction(connection, old, value, payload.sha256, source_tail)
+    bridge.call("rhx_finalize", previous, descriptor)
     verify_schema_contract(connection)
     return value
 

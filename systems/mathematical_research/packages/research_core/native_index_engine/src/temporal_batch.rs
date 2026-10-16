@@ -307,12 +307,27 @@ fn locate<I: OwnerKeyIo + ?Sized>(
     }
 }
 
-fn import<I: OwnerKeyIo + ?Sized>(w: &mut Work<'_, I>, n: &Node) -> Result<Window> {
+fn register_original<I: OwnerKeyIo + ?Sized>(
+    w: &mut Work<'_, I>,
+    n: &Node,
+) -> Result<Window> {
     let key = at(w, b'A', n.height, n.lo)?;
     if w.dir.raw_io()?.batch_get(&key)?.is_some() {
         return Err(fail("batch original range imported twice"));
     }
     w.dir.raw_io()?.batch_put(&key, &n.id.to_be_bytes())?;
+    Ok(Window {
+        lo: n.lo,
+        hi: n.hi,
+        physical: n.len() as u64,
+        live: n.live(w.cut) as u64,
+        originals: 1,
+        dirty: false,
+    })
+}
+
+fn import<I: OwnerKeyIo + ?Sized>(w: &mut Work<'_, I>, n: &Node) -> Result<Window> {
+    let win = register_original(w, n)?;
     match &n.body {
         Body::Leaf(rows) => {
             for row in rows {
@@ -325,14 +340,89 @@ fn import<I: OwnerKeyIo + ?Sized>(w: &mut Work<'_, I>, n: &Node) -> Result<Windo
             }
         }
     }
-    Ok(Window {
-        lo: n.lo,
-        hi: n.hi,
-        physical: n.len() as u64,
-        live: n.live(w.cut) as u64,
-        originals: 1,
-        dirty: false,
-    })
+    Ok(win)
+}
+
+// A leaf candidate is one bounded operation-local page, not a published page
+// or a cross-cut cache. O/A retain the authenticated PRE-CUT original separately:
+// a neighboring underflow may still absorb this edited candidate during plan().
+fn leaf_candidate_key(id: u64) -> Vec<u8> {
+    let mut key = vec![b'L'];
+    key.extend_from_slice(&id.to_be_bytes());
+    key
+}
+
+fn take_leaf_candidate<I: OwnerKeyIo + ?Sized>(
+    w: &mut Work<'_, I>,
+    original: &Node,
+) -> Result<Option<Node>> {
+    let key = leaf_candidate_key(original.id);
+    let Some(raw) = w.dir.raw_io()?.batch_get(&key)? else {
+        return Ok(None);
+    };
+    let candidate = decode(original.id, &raw, &w.config)?;
+    if original.height != 0
+        || candidate.height != 0
+        || candidate.lo != original.lo
+        || candidate.hi != original.hi
+        || candidate.born != original.born
+        || candidate.end != original.end
+    {
+        return Err(fail("batch leaf candidate changed its original identity"));
+    }
+    w.dir.raw_io()?.batch_remove(&key)?;
+    Ok(Some(candidate))
+}
+
+fn spill_leaf_entries<I: OwnerKeyIo + ?Sized>(
+    w: &mut Work<'_, I>,
+    rows: Vec<Leaf>,
+) -> Result<()> {
+    count(w, "temporal_batch_leaf_entries_materialized", rows.len() as u64)?;
+    for row in rows {
+        put_entry(w, 0, &Entry::Leaf(row))?;
+    }
+    Ok(())
+}
+
+// Planning needs only counts/fences. Defer this until the FINAL window is
+// unstable, including a pending-right or already-planned-left absorption.
+// Candidates already spilled on capacity overflow have no L record.
+fn materialize_leaf_window<I: OwnerKeyIo + ?Sized>(
+    w: &mut Work<'_, I>,
+    win: Window,
+) -> Result<()> {
+    let first = at(w, b'A', 0, win.lo)?;
+    let end = at(w, b'A', 0, win.hi)?;
+    let mut item = w.dir.raw_io()?.batch_get(&first)?.map(|v| (first, v));
+    let mut originals = 0;
+    while let Some((key, raw)) = item {
+        if key >= end {
+            break;
+        }
+        let id = u64::from_be_bytes(
+            raw.as_slice()
+                .try_into()
+                .map_err(|_| fail("batch original ID shape"))?,
+        );
+        let n = original(w, id)?;
+        if let Some(candidate) = take_leaf_candidate(w, &n)? {
+            // The fallback may discard expired rows while repartitioning.
+            // Validate the entire edited candidate before that selection.
+            w.validate(&candidate)?;
+            let Body::Leaf(rows) = candidate.body else {
+                unreachable!()
+            };
+            spill_leaf_entries(w, rows)?;
+            count(w, "temporal_batch_leaf_candidates_materialized", 1)?;
+        }
+        originals += 1;
+        item = w.dir.raw_io()?.batch_seek(&[b'A', 0], Some(&key))?;
+    }
+    if originals != win.originals {
+        return Err(fail("batch leaf materialization original count"));
+    }
+    Ok(())
 }
 fn join<I: OwnerKeyIo + ?Sized>(w: &mut Work<'_, I>, a: Window, b: Window) -> Result<Window> {
     if w.bounds(a.hi, b.lo)? != Ordering::Equal {
@@ -595,15 +685,25 @@ fn publish_level<I: OwnerKeyIo + ?Sized>(
                     .map_err(|_| fail("batch stable ID shape"))?,
             );
             let mut n = original(w, id)?;
-            let mut cursor = Entries::new(w, h, win.lo, win.hi)?;
-            let mut entries = Vec::with_capacity(win.physical as usize);
-            while let Some(entry) = cursor.next(w, false)? {
-                entries.push(entry);
+            let candidate = if h == 0 {
+                take_leaf_candidate(w, &n)?
+            } else {
+                None
+            };
+            let candidate_used = candidate.is_some();
+            if let Some(candidate) = candidate {
+                n = candidate;
+            } else {
+                let mut cursor = Entries::new(w, h, win.lo, win.hi)?;
+                let mut entries = Vec::with_capacity(win.physical as usize);
+                while let Some(entry) = cursor.next(w, false)? {
+                    entries.push(entry);
+                }
+                n.body = body(entries, h)?;
             }
-            if entries.len() as u64 != win.physical {
+            if n.len() as u64 != win.physical || n.live(w.cut) as u64 != win.live {
                 return Err(fail("batch stable physical count"));
             }
-            n.body = body(entries, h)?;
             if id == original_root && h > 0 && win.live == 1 {
                 let Body::Branch(rows) = &n.body else {
                     unreachable!()
@@ -619,12 +719,18 @@ fn publish_level<I: OwnerKeyIo + ?Sized>(
                 if win.dirty {
                     w.save(&n)?;
                     count(w, "temporal_batch_stable_pages", 1)?;
+                    if candidate_used {
+                        count(w, "temporal_batch_leaf_candidate_fast_saves", 1)?;
+                    }
                 }
                 if id == original_root {
                     root_output = Some((1, id));
                 }
             }
         } else {
+            if h == 0 {
+                materialize_leaf_window(w, win)?;
+            }
             close_originals(w, h, win)?;
             let output = partition(w, h, win)?;
             store_window(w, b'S', h, win)?;
@@ -657,10 +763,14 @@ fn stage_leaves<I: OwnerKeyIo + ?Sized>(
             }),
             false,
         )?;
-        let mut win = import(w, &n)?;
+        let mut win = register_original(w, &n)?;
         let Body::Leaf(rows) = &n.body else {
             unreachable!()
         };
+        let capacity = 5 * w.config.q(0);
+        let mut edited = Vec::with_capacity(capacity);
+        edited.extend(rows.iter().cloned());
+        let mut deferred = Some(edited);
         while let Some(change) = pending.as_ref() {
             if w.compare_lookup(n.hi, change.term, &change.owner)? != Ordering::Greater {
                 break;
@@ -688,29 +798,73 @@ fn stage_leaves<I: OwnerKeyIo + ?Sized>(
                 win.dirty = true;
                 count(w, "temporal_batch_changed_memberships", 1)?;
                 if let Some(old) = selected {
-                    remove_entry(w, 0, &Entry::Leaf(old.clone()))?;
-                    let mut closed = old.clone();
-                    closed.end = w.cut;
-                    put_entry(w, 0, &Entry::Leaf(closed))?;
+                    if let Some(edited) = deferred.as_mut() {
+                        let prior = edited
+                            .iter_mut()
+                            .find(|row| row.key == old.key && row.born == old.born)
+                            .ok_or_else(|| fail("batch leaf candidate predecessor absent"))?;
+                        if prior.end != old.end || prior.value != old.value {
+                            return Err(fail("batch leaf candidate predecessor differs"));
+                        }
+                        prior.end = w.cut;
+                    } else {
+                        remove_entry(w, 0, &Entry::Leaf(old.clone()))?;
+                        let mut closed = old.clone();
+                        closed.end = w.cut;
+                        put_entry(w, 0, &Entry::Leaf(closed))?;
+                    }
                     win.live -= 1;
                 }
                 if let Some(value) = change.new {
                     let value = w.dir.raw_io()?.value_id(change.term, &value)?;
-                    put_entry(
-                        w,
-                        0,
-                        &Entry::Leaf(Leaf {
-                            key,
-                            born: w.cut,
-                            end: INF,
-                            value,
-                        }),
-                    )?;
+                    // Spill BEFORE adding the (5q+1)th row. The rest of an
+                    // arbitrarily large same-leaf stream uses the old path.
+                    if deferred.as_ref().is_some_and(|rows| rows.len() == capacity) {
+                        spill_leaf_entries(w, deferred.take().unwrap())?;
+                        count(w, "temporal_batch_leaf_candidate_overflows", 1)?;
+                    }
+                    let new = Leaf { key, born: w.cut, end: INF, value };
+                    if let Some(edited) = deferred.as_mut() {
+                        let (mut position, mut end) = (0, edited.len());
+                        while position < end {
+                            let middle = position + (end - position) / 2;
+                            if w.cmp(edited[middle].key, key)? == Ordering::Greater {
+                                end = middle;
+                            } else {
+                                position = middle + 1;
+                            }
+                        }
+                        // Canonical owner bytes, not numeric owner IDs, own
+                        // ordering. New versions follow that key's old versions.
+                        edited.insert(position, new);
+                    } else {
+                        put_entry(w, 0, &Entry::Leaf(new))?;
+                    }
                     win.physical = plus(win.physical, 1)?;
                     win.live = plus(win.live, 1)?;
                 }
             }
             pending = next(w.dir.raw_io()?)?;
+        }
+        if let Some(edited) = deferred {
+            let candidate = Node {
+                id: n.id,
+                height: n.height,
+                lo: n.lo,
+                hi: n.hi,
+                born: n.born,
+                end: n.end,
+                body: Body::Leaf(edited),
+            };
+            if candidate.len() as u64 != win.physical
+                || candidate.live(w.cut) as u64 != win.live
+            {
+                return Err(fail("batch leaf candidate counts differ"));
+            }
+            let key = leaf_candidate_key(n.id);
+            let raw = encode(&candidate, &w.config)?;
+            w.dir.raw_io()?.batch_put(&key, &raw)?;
+            count(w, "temporal_batch_leaf_candidates_staged", 1)?;
         }
         store_window(w, b'T', 0, win)?;
     }
@@ -954,4 +1108,123 @@ pub(super) fn apply<I: OwnerKeyIo + ?Sized>(
         }
     }
     Err(fail("batch root not reached"))
+}
+
+#[cfg(test)]
+mod leaf_candidate_tests {
+    use super::*;
+
+    fn fixture() -> (Memory, Tree, Vec<Row>, [u64; 2]) {
+        let rows: Vec<_> = (0..16)
+            .map(|i| Row {
+                term: 1,
+                owner: format!("owner-{i:02}").into_bytes(),
+                value: [1; 32],
+            })
+            .collect();
+        let mut io = Memory::default();
+        let tree = create_with_genesis(
+            &mut io, Config { leaf_q: 2, branch_q: 2 }, &rows,
+        ).unwrap();
+        let root = decode(tree.current_root, &io.pages[&tree.current_root], &tree.config).unwrap();
+        let Body::Branch(children) = root.body else { panic!("fixture must have two leaves") };
+        assert_eq!(root.height, 1);
+        assert_eq!(children.len(), 2);
+        let middle = Bound::Key(Key {
+            term: 1, owner: io.owner_ids[&key_hash(&rows[8].owner)],
+        });
+        assert_eq!((children[0].lo, children[0].hi), (Bound::Minus, middle));
+        assert_eq!((children[1].lo, children[1].hi), (middle, Bound::Plus));
+        let ids = [children[0].child, children[1].child];
+        for id in ids {
+            assert_eq!(decode(id, &io.pages[&id], &tree.config).unwrap().len(), 8);
+        }
+        io.metrics.clear();
+        io.temporal_reads.clear();
+        io.temporal_writes.clear();
+        (io, tree, rows, ids)
+    }
+
+    fn changes(rows: &[Row], removed: &[usize], replaced: &[usize]) -> Vec<Change> {
+        let mut changes: Vec<_> = removed.iter().map(|&i| Change {
+            term: 1, owner: rows[i].owner.clone(), expected: Some([1; 32]), new: None,
+        }).chain(replaced.iter().map(|&i| Change {
+            term: 1, owner: rows[i].owner.clone(), expected: Some([1; 32]), new: Some([2; 32]),
+        })).collect();
+        changes.sort_by(|a, b| a.owner.cmp(&b.owner));
+        changes
+    }
+
+    fn history(io: &mut Memory, tree: &Tree, rows: &[Row], changes: &[Change]) {
+        assert_eq!(scan_at(io, tree, 0, 1, None, 100).unwrap().0.as_slice(), rows);
+        let mut wanted: BTreeMap<_, _> = rows.iter()
+            .map(|row| (row.owner.clone(), row.value)).collect();
+        for change in changes {
+            match change.new {
+                Some(value) => { wanted.insert(change.owner.clone(), value); },
+                None => { wanted.remove(&change.owner); },
+            }
+        }
+        let wanted: Vec<_> = wanted.into_iter().map(|(owner, value)| Row { term: 1, owner, value }).collect();
+        assert_eq!(scan_at(io, tree, 1, 1, None, 100).unwrap().0, wanted);
+        assert!(io.batch.is_empty());
+        assert!(io.temporal_writes.values().all(|&count| count == 1));
+    }
+
+    #[test]
+    fn temporal_batch_leaf_candidate_stable_boundary_history_and_noop() {
+        let (mut io, tree, rows, ids) = fixture();
+        // Eight originals plus two replacement versions equals exactly 5q.
+        let changes = changes(&rows, &[], &[0, 1]);
+        let next = crate::temporal::apply(&mut io, &tree, 1, &changes).unwrap();
+        assert_eq!(next.current_root, tree.current_root);
+        assert_eq!(next.roots_at_cut, tree.roots_at_cut);
+        assert_eq!(decode(ids[0], &io.pages[&ids[0]], &tree.config).unwrap().len(), 10);
+        assert_eq!(io.metrics.get("temporal_batch_leaf_candidate_fast_saves"), Some(&1));
+        assert!(!io.metrics.contains_key("temporal_batch_leaf_entries_materialized"));
+        assert!(!io.metrics.contains_key("temporal_batch_leaf_candidate_overflows"));
+        history(&mut io, &next, &rows, &changes);
+        let before = io.pages.clone();
+        io.temporal_writes.clear();
+        io.metrics.clear();
+        let noop = Change { expected: Some([2; 32]), ..changes[0].clone() };
+        let unchanged = crate::temporal::apply(&mut io, &next, 2, &[noop]).unwrap();
+        assert_eq!(unchanged.latest_cut, 2);
+        assert_eq!(io.pages, before);
+        assert!(io.temporal_writes.is_empty());
+        assert!(io.batch.is_empty());
+    }
+
+    #[test]
+    fn temporal_batch_leaf_candidate_survives_both_neighbor_absorptions() {
+        // Left underflow absorbs a pending-right candidate; right-edge
+        // underflow absorbs an already-planned-left candidate via F/P.
+        for (removed, replaced) in [
+            ((1..8).collect::<Vec<_>>(), vec![9]),
+            ((9..16).collect::<Vec<_>>(), vec![1]),
+        ] {
+            let (mut io, tree, rows, _) = fixture();
+            let changes = changes(&rows, &removed, &replaced);
+            let next = crate::temporal::apply(&mut io, &tree, 1, &changes).unwrap();
+            assert_eq!(io.metrics.get("temporal_batch_leaf_candidates_staged"), Some(&2));
+            assert_eq!(io.metrics.get("temporal_batch_leaf_candidates_materialized"), Some(&2));
+            assert!(!io.metrics.contains_key("temporal_batch_leaf_candidate_fast_saves"));
+            assert_eq!(io.metrics.get("temporal_batch_closed_original_pages"), Some(&2));
+            history(&mut io, &next, &rows, &changes);
+        }
+    }
+
+    #[test]
+    fn temporal_batch_leaf_candidate_overflow_preserves_trigger_and_trailing_change() {
+        let (mut io, tree, rows, ids) = fixture();
+        // The third replacement crosses 5q. The fourth proves that switching
+        // transport did not lose either the triggering or subsequent input.
+        let changes = changes(&rows, &[], &[0, 1, 2, 3]);
+        let next = crate::temporal::apply(&mut io, &tree, 1, &changes).unwrap();
+        assert_eq!(io.metrics.get("temporal_batch_leaf_candidate_overflows"), Some(&1));
+        assert_eq!(io.metrics.get("temporal_batch_leaf_entries_materialized"), Some(&10));
+        assert!(!io.metrics.contains_key("temporal_batch_leaf_candidate_fast_saves"));
+        assert_eq!(decode(ids[0], &io.pages[&ids[0]], &tree.config).unwrap().end, 1);
+        history(&mut io, &next, &rows, &changes);
+    }
 }

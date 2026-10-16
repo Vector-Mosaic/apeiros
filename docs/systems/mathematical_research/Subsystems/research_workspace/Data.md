@@ -360,6 +360,43 @@ deployment or a replacement for the future caught-up profile witness. Retain it
 and its copy/recovery evidence until the migration owner supplies an authorized
 disposition. Original sealed build and frozen input remain unchanged.
 
+### Private finite catch-up and migrated profile artifacts
+
+`retained_migration_catchup` adds a second private singleton alongside the seed
+receipt. Its closed binding names the exact inspected source BackupSet, original
+seed/provenance, target incarnations, scientific/CAS totals, source-cut plans and
+original qualified executor. A compatible replacement retains that binding
+byte-for-byte. Its explicit continuation names the exact durable cursor, previous
+executor/segment digest and current writer-admission digest. On the first actual
+committed replacement unit, `execution_json` is added to the same private table;
+older exact-layout readers then reject it. The bounded canonical record retains
+the origin and contiguous executor segments, their first admission and writer
+grant, committed descriptor/cut/unit boundaries and last admission digest.
+The final completed result embeds these segments and names its actual final
+executor. A failed/rolled-back or no-work attempt does not invent a segment.
+Legacy completed receipts remain valid in their original scope.
+Per-attempt cost admission is separate: its digest,
+unit-qualification digest, admitted seed/full-cursor start, native-cut endpoint
+and post-commit time ceiling are retained in attempt progress/results, together
+with the observed cursor digest. They do not change the immutable import binding
+or completed scientific receipt. Its durable cursor and completed receipt are
+written in the target transaction, separately from external progress snapshots;
+progress JSON is not recovery authority. The preflight ledger is separately
+resumable and has no target effects.
+
+Copied scientific tables preserve source rowids and exact typed values, including
+in-place lifecycle changes; workspace metadata alone receives the target's
+physical root identity. The old synthetic seed introduction is replaced by the
+source's actual history while its original witness remains retained evidence.
+Native pages are extended from B through C rather than reconstructed. Original
+sealed build, frozen input and committed CAS recovery coverage are not cleanup
+candidates. CAS publication uses fsynced independent chunks with retained inode
+and byte/hash cursors; interrupted publication is reconciled without deleting a
+completed payload. The original deletion-fence bytes remain bound before its
+exact endpoint replacement.
+
+[Private operational or separate-project material omitted.]
+
 ## Current boundary
 
 Current implementation and deployment evidence lives in [Status](Status.md)
