@@ -40,9 +40,10 @@ class OperationTimingTests(unittest.TestCase):
         detached = timings.snapshot()
         detached["bridge_dispatch"]["calls"] = 999
         self.assertEqual(timings.snapshot()["bridge_dispatch"]["calls"], 2)
-        substages = ("index_event_preimages", "index_page_pack", "index_page_persist", "index_lifetime_edges")
-        with mock.patch.object(operation_timing.time, "perf_counter", side_effect=range(8)), \
-                mock.patch.object(operation_timing.time, "process_time", side_effect=range(8)):
+        substages = ("index_event_preimages", "index_page_pack", "index_page_persist", "index_lifetime_edges",
+                     "native_apply", "native_finalize", "native_read")
+        with mock.patch.object(operation_timing.time, "perf_counter", side_effect=range(2 * len(substages))), \
+                mock.patch.object(operation_timing.time, "process_time", side_effect=range(2 * len(substages))):
             with capture_operation_timing() as measured:
                 for stage in substages:
                     with operation_timing_stage(stage):
@@ -55,7 +56,8 @@ class OperationTimingTests(unittest.TestCase):
     def test_scopes_are_isolated_and_inactive_stages_do_not_read_clocks(self) -> None:
         with mock.patch.object(operation_timing.time, "perf_counter") as inactive_wall, \
                 mock.patch.object(operation_timing.time, "process_time") as inactive_cpu:
-            for stage in ("index_event_preimages", "index_page_pack", "index_page_persist", "index_lifetime_edges"):
+            for stage in ("index_event_preimages", "index_page_pack", "index_page_persist", "index_lifetime_edges",
+                          "native_apply", "native_finalize", "native_read"):
                 with operation_timing_stage(stage):
                     pass
         inactive_wall.assert_not_called()
@@ -110,6 +112,23 @@ class OperationTimingTests(unittest.TestCase):
         self.assertIs(caught.exception, failure)
         self.assertEqual(unavailable.snapshot(), {})
 
+    def test_native_stages_preserve_the_original_failure(self) -> None:
+        failure = ValueError("native owner failure must propagate unchanged")
+        for stage in ("native_apply", "native_finalize", "native_read"):
+            with self.subTest(stage=stage), \
+                    mock.patch.object(operation_timing.time, "perf_counter", side_effect=[10, 14]), \
+                    mock.patch.object(operation_timing.time, "process_time", side_effect=[50, 51]):
+                with self.assertRaises(ValueError) as caught:
+                    with capture_operation_timing() as timings:
+                        with operation_timing_stage(stage):
+                            raise failure
+                self.assertIs(caught.exception, failure)
+                self.assertEqual(timings.snapshot(), {
+                    stage: {
+                        "calls": 1, "failed_calls": 1,
+                        "wall_inclusive_seconds": 4.0, "cpu_inclusive_seconds": 1.0,
+                    },
+                })
 
 if __name__ == "__main__":
     unittest.main()

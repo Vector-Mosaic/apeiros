@@ -22,6 +22,7 @@ const OWNER_TIMING_STAGES = new Set([
   'index_event_preimages', 'index_page_pack', 'index_page_persist', 'index_lifetime_edges',
   'page_retirement', 'publication_readback', 'history_checkpoint',
   'history_page', 'history_origin', 'history_materialize',
+  'native_apply', 'native_finalize', 'native_read',
 ])
 export type OwnerOperationStageTimings = Record<string, {
   calls: number; failed_calls: number; wall_inclusive_seconds: number; cpu_inclusive_seconds: number

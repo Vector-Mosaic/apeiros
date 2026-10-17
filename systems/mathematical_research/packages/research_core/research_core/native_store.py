@@ -7,7 +7,7 @@ a compiler. Loading a library is not qualification of its algorithms or limits.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import lru_cache
 import hashlib
@@ -19,6 +19,7 @@ import stat
 import unicodedata
 
 from .owner_content_index import Posting
+from .operation_timing import operation_timing_stage
 from .research_model import deep_thaw
 
 FORMAT_ID = "rhx-temporal-compact-v2"
@@ -529,9 +530,10 @@ class NativeConnection:
                  "rhx_temporal_guard": 1, "rhx_seed_normalize": 1}
         if arity.get(name) != len(arguments):
             raise ValueError("unknown native Store operation")
-        values = tuple(_json(argument) for argument in arguments)
-        row = self.connection.execute(f"SELECT {name}({','.join('?' for _ in values)})", values).fetchone()
-        return json.loads(row[0])
+        with operation_timing_stage("native_read") if name == "rhx_read" else nullcontext():
+            values = tuple(_json(argument) for argument in arguments)
+            row = self.connection.execute(f"SELECT {name}({','.join('?' for _ in values)})", values).fetchone()
+            return json.loads(row[0])
 
     def save_content(self, previous, control, chunk=b""):
         """One closed SQL operation with raw bytes outside its JSON controls."""
@@ -596,6 +598,7 @@ class NativeIndex:
                     if not failed:
                         raise
 
+    @operation_timing_stage("native_apply")
     def apply_delta(self, delta, *, update_lifetime=True):
         if update_lifetime or not self.connection.in_transaction or delta.pending_capture_projection:
             raise ValueError("native save requires the compound Store transaction and late finalization")
@@ -615,6 +618,7 @@ class NativeIndex:
             self.profile_digest)
         return self.descriptor
 
+    @operation_timing_stage("native_finalize")
     def retire_previous_root(self, previous):
         if self._previous != previous or self._store_cuts is None:
             raise ValueError("native finalization requires the exact operation predecessor")

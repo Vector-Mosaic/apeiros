@@ -23,6 +23,7 @@ OPERATION_TIMING_STAGES = frozenset({
     "index_event_preimages", "index_page_pack", "index_page_persist", "index_lifetime_edges",
     "page_retirement", "publication_readback", "history_checkpoint",
     "history_page", "history_origin", "history_materialize",
+    "native_apply", "native_finalize", "native_read",
 })
 
 _current: ContextVar[OperationTimings | None] = ContextVar(

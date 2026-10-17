@@ -34,6 +34,7 @@ from research_core import native_store_profile as profile
 from research_core import owner_content_access as access
 from research_core import workspace_schema as schema
 from research_core import workspace_store as store_module
+from research_core.operation_timing import capture_operation_timing
 from research_core.owner_content_projection import projection_profile_digest
 from research_core.workspace_paths import WorkspacePaths
 
@@ -565,18 +566,24 @@ class NativeStoreColdOpenTests(unittest.TestCase):
         fixture.lease = fixture.store.claim_writer(owner="successor-writer-test", creation_basis="native-post-introduction-test",
             expected_project_commit=metadata["current_project_commit"], expected_root_digest=metadata["current_root_digest"],
             expected_canonical_authority_digest=metadata["canonical_authority_digest"])
-        fixture._commit_context(context_id="context.native-cold", payload={"purpose": "native replacement"},
-            command_id="native.cold.replacement", expected_revision=prior["revision"], expected_digest=prior["payload_digest"])
+        with capture_operation_timing() as write_timings:
+            fixture._commit_context(context_id="context.native-cold", payload={"purpose": "native replacement"},
+                command_id="native.cold.replacement", expected_revision=prior["revision"], expected_digest=prior["payload_digest"])
+        for stage in ("native_apply", "native_finalize"):
+            self.assertEqual(write_timings.snapshot()[stage]["calls"], 1, stage)
+            self.assertEqual(write_timings.snapshot()[stage]["failed_calls"], 0, stage)
         # Close/reopen again; neither original bridge nor a test context survives.
         reopened = store_module.WorkspaceStore.open(fixture.store.paths)
         from research_core.mission_interface import MissionInterface
         self.assertIsNotNone(MissionInterface.open(fixture.store.paths.root,
             fixture.store.project_id, fixture.mission_id, canonical_snapshot=fixture.canonical_snapshot))
-        with reopened.direct_recovery_read_scope():
+        with capture_operation_timing() as read_timings, reopened.direct_recovery_read_scope():
             page = reopened.read_owner_content_search_page(mission_id=fixture.mission_id,
                 projection_variant="root", kinds=("context",), fields=("content",), query="strasse",
                 source_project_commit=cut, revision_scope="current_at_cut")
         self.assertEqual([item["reference"]["identity"] for item in page["items"]], ["context.native-cold"])
+        self.assertGreater(read_timings.snapshot()["native_read"]["calls"], 0)
+        self.assertEqual(read_timings.snapshot()["native_read"]["failed_calls"], 0)
         with reopened.snapshot_connection() as connection:
             verified = schema.verify_schema_contract(connection)
             selected = store_module._root6_schema_contract_at_cut(connection, project_commit_no=cut, physical_schema=verified)

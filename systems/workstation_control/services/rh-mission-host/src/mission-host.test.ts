@@ -12082,6 +12082,7 @@ test('private bridge timings reach the Host activity reader without changing sci
     wall_inclusive_seconds: 3.5, cpu_inclusive_seconds: 2.25 },
     ...Object.fromEntries([
       'index_event_preimages', 'index_page_pack', 'index_page_persist', 'index_lifetime_edges',
+      'native_apply', 'native_finalize', 'native_read',
     ].map((name) => [name, { calls: 3, failed_calls: 0,
       wall_inclusive_seconds: 0.25, cpu_inclusive_seconds: 0.2 }])) }
   let compared = 0
