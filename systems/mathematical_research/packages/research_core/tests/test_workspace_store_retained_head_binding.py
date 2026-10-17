@@ -406,6 +406,74 @@ class RetainedHeadBindingTests(unittest.TestCase):
         steps = [item["work"]["vm_steps_100_quantum"] for item in observations]
         self.assertLessEqual(max(steps), min(steps) * 1.15 + 1000, observations)
 
+    def test_advanced_frontier_historical_reads_use_exact_indexed_proof(self):
+        fixture = _RetainedFixture(self, member_count=3)
+        identity = fixture.retained_ids[0]
+        original = fixture.head()
+        fixture.write_branch(identity=identity, expected=(1, fixture.digests[identity]))
+
+        historical, work, proofs = _measure_retained(
+            lambda: fixture.store.read_branch_revision(
+                mission_id=_MISSION, branch_id=identity, revision=1,
+            )
+        )
+        self.assertEqual(historical["revision"], 1)
+        self.assertEqual(historical["payload"], original.payload)
+        self.assertEqual(historical["payload_digest"], original.payload_digest)
+        self.assertEqual(proofs, 1)
+        self._assert_indexed(fixture, work, selected=True)
+
+        def read_current_bound():
+            with fixture.store.direct_recovery_read_scope():
+                return fixture.store._read_current_bound_owner_revision(
+                    kind="branch", identity=identity, revision=1,
+                    payload_sha256=fixture.digests[identity],
+                )
+
+        selected, work, proofs = _measure_retained(read_current_bound)
+        self.assertEqual(selected["selected_revision_state"], "historical_revision")
+        self.assertEqual(selected["current_reference"]["revision"], 2)
+        self.assertEqual(selected["reference"]["revision"], 1)
+        self.assertEqual(selected["document"], original.payload)
+        self.assertEqual(proofs, 1)
+        self._assert_indexed(fixture, work, selected=True)
+
+    def test_advanced_frontier_rejects_changed_proof_or_full_row_provenance(self):
+        for change in ("proof", "provenance"):
+            with self.subTest(change=change):
+                fixture = _RetainedFixture(self, member_count=3)
+                identity = fixture.retained_ids[0]
+                fixture.write_branch(identity=identity, expected=(1, fixture.digests[identity]))
+                if change == "proof":
+                    fixture.tamper(
+                        f"UPDATE {_TABLE} SET proof_json = ? WHERE object_id = ?",
+                        (fixture.binding(1)["proof_json"], identity),
+                    )
+                else:
+                    with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                        connection.row_factory = sqlite3.Row
+                        row = connection.execute(
+                            "SELECT * FROM branch_revision WHERE object_id = ? AND revision = 1",
+                            (identity,),
+                        ).fetchone()
+                        values = {
+                            column: row[column]
+                            for column in store_module._REVISION_DIGEST_COLUMNS
+                        }
+                        values["created_actor"] = "forged historical provenance"
+                        connection.execute(
+                            "UPDATE branch_revision SET created_actor = ?, row_digest = ? "
+                            "WHERE object_id = ? AND revision = 1",
+                            (values["created_actor"], store_module._row_digest("branch_revision", values), identity),
+                        )
+                        connection.commit()
+                with self.assertRaises(WorkspaceIntegrityError):
+                    _measure_retained(lambda: fixture.store.read_branch_revision(
+                        mission_id=_MISSION, branch_id=identity, revision=1,
+                    ))
+                with self.assertRaises(WorkspaceIntegrityError):
+                    fixture.store.verify_integrity()
+
     def test_stale_target_and_dependency_expectations_fail_without_history(self):
         fixture = _RetainedFixture(self, member_count=2)
         for label, operation in (

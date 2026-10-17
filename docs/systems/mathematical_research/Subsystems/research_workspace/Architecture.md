@@ -971,10 +971,16 @@ current AVL path and selected Merkle proof in
 `O(log N_current_dependency) + O(log R_migration)` work plus indexed point
 lookups, independent of retained-history cardinality `H`; advancing that head
 removes the current marker but
-retains the immutable frontier. Complete
-audit and explicit historical-prefix access retain the exhaustive source
-derivation and reuse one connection-bound snapshot index with no persistent
-trust state. Native root6 has no transition, witness, or root/count authority,
+retains the immutable frontier. An exact historical read of an original
+frontier member authenticates that same transition-bound full-row digest and
+Merkle membership without asserting that the revision is still current. It
+therefore remains bounded after the head advances; current-head reads still
+require the current marker. Other legacy historical-prefix reads and complete
+audits retain the exhaustive source derivation and reuse one connection-bound
+snapshot index with no persistent trust state. Complete audits still
+reconstruct the original source frontier and reject missing, extra or changed
+members. A payload-only content-index posting is not a substitute for the
+full-row provenance binding. Native root6 has no transition, witness, or root/count authority,
 so every commit-zero owner head is invalid.
 
 Root6 is one incremental authenticated transition commitment and stale-state

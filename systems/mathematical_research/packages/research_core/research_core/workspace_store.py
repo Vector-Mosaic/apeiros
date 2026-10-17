@@ -9126,6 +9126,41 @@ def _validate_retained_head_proof(
         raise WorkspaceIntegrityError("retained-head membership proof is invalid: " + str(exc)) from exc
 
 
+def _require_retained_frontier_binding(
+    project_id: str,
+    transition: _ValidatedSchemaV7RootTransition,
+    object_id: TypedWorkspaceId,
+    row: sqlite3.Row,
+    binding: sqlite3.Row | None,
+    *,
+    source_project_commit: int | None = None,
+) -> int:
+    """Authenticate one immutable migration-frontier row, not its currentness."""
+
+    bound_source_commit = (
+        -1 if binding is None else int(binding["source_project_commit"])
+    )
+    if source_project_commit is not None and bound_source_commit != source_project_commit:
+        raise WorkspaceIntegrityError(
+            "selected retained head differs from its migration source commit"
+        )
+    expected = _retained_head_member(
+        transition.transition_id,
+        object_id,
+        row,
+        source_project_commit=bound_source_commit,
+    )
+    if binding is None or any(binding[key] != value for key, value in expected.items()):
+        raise WorkspaceIntegrityError("selected retained head lacks its exact migration binding")
+    _validate_retained_head_proof(project_id, binding, root=transition.retained_head_root,
+                                count=transition.retained_head_count)
+    if bound_source_commit > transition.source_project_commit:
+        raise WorkspaceIntegrityError(
+            "selected retained head postdates its migration source cut"
+        )
+    return bound_source_commit
+
+
 def _require_retained_head_binding(
     connection: sqlite3.Connection,
     object_id: TypedWorkspaceId,
@@ -9193,25 +9228,14 @@ def _require_retained_head_binding(
         raise WorkspaceIntegrityError(
             "selected retained head differs from its current frontier marker"
         )
-    if source_project_commit is not None and bound_source_commit != source_project_commit:
-        raise WorkspaceIntegrityError(
-            "selected retained head differs from its migration source commit"
-        )
-    expected = _retained_head_member(
-        transition.transition_id,
+    return _require_retained_frontier_binding(
+        project_id,
+        transition,
         object_id,
         row,
-        source_project_commit=bound_source_commit,
+        binding,
+        source_project_commit=source_project_commit,
     )
-    if binding is None or any(binding[key] != value for key, value in expected.items()):
-        raise WorkspaceIntegrityError("selected retained head lacks its exact migration binding")
-    _validate_retained_head_proof(project_id, binding, root=transition.retained_head_root,
-                                count=transition.retained_head_count)
-    if bound_source_commit > transition.source_project_commit:
-        raise WorkspaceIntegrityError(
-            "selected retained head postdates its migration source cut"
-        )
-    return bound_source_commit
 
 
 def _require_retained_genesis_revision(
@@ -9580,9 +9604,10 @@ def _require_historical_typed_revision_origin(
     """Authenticate one selected historical row at its exact journal origin.
 
     Root6-origin rows carry exact typed-row commitments and remain route-local.
-    A migrated root5 journal predates those commitments, so its selected row
-    must retain the existing exhaustive source-inventory authentication rather
-    than silently treating a revision reference as a row-digest witness.
+    An exact original migration-frontier member retains its full-row Merkle
+    binding after its current head advances. Other migrated root5 rows still
+    require exhaustive source-inventory authentication: a revision reference
+    or payload-only index entry is not a row-digest witness.
     """
 
     metadata = connection.execute(
@@ -9604,9 +9629,11 @@ def _require_historical_typed_revision_origin(
     reference = RevisionRef(object_id, int(row["revision"]))
     retained = (
         connection.execute(
-            "SELECT source_project_commit "
+            "SELECT * "
             "FROM workspace_root_transition_retained_head "
-            "WHERE kind = ? AND object_id = ? AND revision = ?",
+            "WHERE transition_id = (SELECT transition_id "
+            "FROM workspace_root_contract_transition WHERE target_schema_version = 10) "
+            "AND kind = ? AND object_id = ? AND revision = ?",
             (object_id.kind.value, object_id.value, reference.revision),
         ).fetchone()
         if root_digest_version == 6
@@ -9627,6 +9654,20 @@ def _require_historical_typed_revision_origin(
                 source_project_commit=int(retained["source_project_commit"]),
                 current_marker=marker,
             )
+        # Advancing a head removes only its current marker. Its exact original
+        # frontier proof remains bound by the authenticated migration journal.
+        # This proves the selected historical row, never that it is current.
+        transition = _schema_v10_root_transition_for_operation(
+            connection,
+            project_id=project_id,
+        )
+        return _require_retained_frontier_binding(
+            project_id,
+            transition,
+            object_id,
+            row,
+            retained,
+        )
     journal_index: _ValidatedJournalIndex | None = None
     history_scope = _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.get()
     history_cache = (
@@ -40950,9 +40991,11 @@ class WorkspaceStore:
         Strategy head or selected scientific Context, whose authenticated
         payload and source selection bind the supplied exact reference
         (or an issued OPEN A1 binding).  This read therefore validates only the
-        selected row and its current-head/nonmembership state; it never scans
-        the transition journal or retained owner history to rediscover an
-        origin already bound by that authenticated current owner.
+        selected row and its current-head/nonmembership state. Root6 origins
+        and exact original migration-frontier members use their row-bound
+        proofs; other migrated root5 revisions retain exhaustive provenance
+        authentication rather than treating a payload reference as a full-row
+        witness.
         """
 
         bound = (
