@@ -3985,16 +3985,17 @@ def _parse_host_bridge_request(
     project_id: str,
     mission_id: str,
 ) -> tuple[str, Mapping[str, Any]]:
+    optional_keys = {"include_owner_stage_timings", "include_owner_failure_diagnostic"}
     request_keys = _HOST_BRIDGE_KEYS | (
-        {"include_owner_stage_timings"}
-        if isinstance(value, Mapping) and "include_owner_stage_timings" in value else set()
+        optional_keys.intersection(value) if isinstance(value, Mapping) else set()
     )
     request = _require_closed_mapping(value, request_keys, location="request")
-    if type(request.get("include_owner_stage_timings", False)) is not bool:
-        raise MissionInterfaceError(
-            "mission_host_bridge_request_invalid",
-            "request.include_owner_stage_timings must be a boolean.",
-        )
+    for key in sorted(optional_keys):
+        if type(request.get(key, False)) is not bool:
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                f"request.{key} must be a boolean.",
+            )
     if request["schema_version"] != MISSION_HOST_BRIDGE_REQUEST_SCHEMA_VERSION:
         raise MissionInterfaceError(
             "mission_host_bridge_request_invalid",
@@ -4259,10 +4260,13 @@ def _dispatch_host_bridge_attempt(
     action: str,
     payload: Mapping[str, Any],
     observer: CaptureWorkspaceObserver | None = None,
+    failure_stage: dict[str, str] | None = None,
 ) -> Mapping[str, Any]:
     """Run one complete owner operation against a freshly opened facade."""
 
     attempt_payload = deep_thaw(payload)
+    if failure_stage is not None:
+        failure_stage["stage"] = "owner_open"
     if action in {"host_snapshot", "observe_mission"} and "canonical_source" in attempt_payload:
         source = attempt_payload["canonical_source"]
         interface = MissionInterface.open(
@@ -4286,6 +4290,8 @@ def _dispatch_host_bridge_attempt(
                     else {}
                 ),
             )
+    if failure_stage is not None:
+        failure_stage["stage"] = "host_binding"
     binding = attempt_payload.get("binding")
     if isinstance(binding, Mapping) and action != "capture_native_material_observation":
         with operation_timing_stage("host_binding"), mission_fence_diagnostic_stage(
@@ -4308,6 +4314,8 @@ def _dispatch_host_bridge_attempt(
         _validate_current_epoch_causality(
             interface, action=action, binding=attempt_payload
         )
+    if failure_stage is not None:
+        failure_stage["stage"] = "owner_execution"
     if action == "execute_formal_attempt":
         assert isinstance(binding, Mapping)
         authority = interface._direct_epoch_authority(  # noqa: SLF001
@@ -4605,14 +4613,17 @@ def _run_host_bridge(
     *,
     warnings: list[dict[str, Any]] | None = None,
     owner_stage_timings: dict[str, Any] | None = None,
+    owner_failure_diagnostic: dict[str, Any] | None = None,
 ) -> Mapping[str, Any]:
+    if owner_failure_diagnostic is not None:
+        owner_failure_diagnostic.clear()
     workspace_root, project_id, mission_id = _require_workspace_options(options)
     raw = _read_request(arguments.request)
     action, payload = _parse_host_bridge_request(
         raw, project_id=project_id, mission_id=mission_id
     )
-    # Controller readers use the original closed result. Only a Host explicitly
-    # requesting private timing metadata receives the optional envelope field.
+    # Ordinary owner readers use the original closed result. Private metadata
+    # is collected only for the specific Host opt-in and response destination.
     timing_scope = (
         capture_operation_timing()
         if raw.get("include_owner_stage_timings", False) and owner_stage_timings is not None
@@ -4624,6 +4635,10 @@ def _run_host_bridge(
                 return _run_validated_host_bridge(
                     workspace_root=workspace_root, project_id=project_id, mission_id=mission_id,
                     action=action, payload=payload, warnings=warnings,
+                    owner_failure_diagnostic=(
+                        owner_failure_diagnostic
+                        if raw.get("include_owner_failure_diagnostic", False) else None
+                    ),
                 )
         finally:
             if timings is not None and owner_stage_timings is not None:
@@ -4638,6 +4653,7 @@ def _run_validated_host_bridge(
     action: str,
     payload: Mapping[str, Any],
     warnings: list[dict[str, Any]] | None,
+    owner_failure_diagnostic: dict[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     if action == "validate_semantic_request":
         # Pure schema/cross-field validation above deliberately precedes opening
@@ -4652,6 +4668,9 @@ def _run_validated_host_bridge(
         and semantic_request.get("operation") == "checkpoint"
         else None
     )
+    failure_stage: dict[str, str] | None = (
+        {} if owner_failure_diagnostic is not None else None
+    )
     try:
         result = _dispatch_host_bridge_attempt(
             workspace_root=workspace_root,
@@ -4660,6 +4679,7 @@ def _run_validated_host_bridge(
             action=action,
             payload=payload,
             observer=capture_observer,
+            failure_stage=failure_stage,
         )
         if capture_observer is not None:
             warning = _checkpoint_source_capture_warning(capture_observer)
@@ -4670,6 +4690,33 @@ def _run_validated_host_bridge(
         error_code = getattr(exc, "sqlite_errorcode", None)
         if not isinstance(error_code, int) or error_code & 0xFF != sqlite3.SQLITE_BUSY:
             raise
+        if owner_failure_diagnostic is not None and failure_stage is not None:
+            try:
+                stage = failure_stage.get("stage")
+                if (
+                    stage in {"owner_open", "host_binding", "owner_execution"}
+                    and type(error_code) is int
+                    and 0 < error_code <= 2**53 - 1
+                ):
+                    error_name = getattr(exc, "sqlite_errorname", None)
+                    recognized_names = {
+                        "SQLITE_BUSY", "SQLITE_BUSY_RECOVERY",
+                        "SQLITE_BUSY_SNAPSHOT", "SQLITE_BUSY_TIMEOUT",
+                    }
+                    if (
+                        type(error_name) is not str
+                        or error_name not in recognized_names
+                        or getattr(sqlite3, error_name, None) != error_code
+                    ):
+                        error_name = None
+                    owner_failure_diagnostic.update({
+                        "stage": stage,
+                        "sqlite_errorcode": error_code,
+                        "sqlite_errorname": error_name,
+                    })
+            except Exception:
+                # Optional private diagnostics never replace the owner failure.
+                pass
         raise MissionInterfaceError(
             "mission_operation_unavailable",
             "Mission Store is currently busy; no automatic replay occurred. "
@@ -4731,6 +4778,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     response_path: Path | None = None
     result_warnings: list[dict[str, Any]] = []
     owner_stage_timings: dict[str, Any] = {}
+    owner_failure_diagnostic: dict[str, Any] = {}
     runtime_scope = ExitStack()
 
     def emit(payload: Mapping[str, Any]) -> None:
@@ -4739,6 +4787,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         emitted = dict(payload)
         if verb == "host-bridge" and owner_stage_timings:
             emitted["owner_stage_timings"] = owner_stage_timings
+        if verb == "host-bridge" and owner_failure_diagnostic:
+            emitted["owner_failure_diagnostic"] = owner_failure_diagnostic
         _emit(emitted, output_format, response_path=response_path)
 
     try:
@@ -4816,6 +4866,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_host_bridge(
                 arguments, options, warnings=result_warnings,
                 owner_stage_timings=owner_stage_timings,
+                owner_failure_diagnostic=owner_failure_diagnostic,
             )
         else:
             data = _run_domain_command(arguments, options)

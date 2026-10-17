@@ -194,12 +194,15 @@ class RhMissionCliTests(unittest.TestCase):
         *,
         project_id: str = "project.rh",
         mission_id: str = "mission.1",
+        open_error: Exception | None = None,
     ) -> tuple[int, dict[str, object]]:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "bridge.json"
             response_path = Path(temporary) / "bridge-response.json"
             path.write_text(json.dumps(request), encoding="utf-8")
-            with patch.object(TOOL.MissionInterface, "open", return_value=facade):
+            with patch.object(
+                TOOL.MissionInterface, "open", return_value=facade, side_effect=open_error,
+            ):
                 stream = io.StringIO()
                 with redirect_stdout(stream):
                     exit_code = TOOL.main(
@@ -4752,6 +4755,156 @@ class RhMissionCliTests(unittest.TestCase):
         opened.assert_called_once_with(
             "C:\\rh-mission\\workspace", "project.rh", "mission.1"
         )
+
+    def test_host_bridge_busy_failure_diagnostic_is_opt_in_private_and_stage_bound(self) -> None:
+        epoch, epoch_handle = _epoch_projection()
+        base_request = _bridge_request("execute_research_read", {
+            "request": {"mode": "retrieve", "selection": {
+                "mode": "read", "purpose": "Read exact retained fixture.",
+                "ids": ["evidence:fixture@1"],
+            }},
+            "binding": {
+                "rootThreadId": "thread.root", "executiveEpochId": epoch_handle,
+                "callerThreadId": "thread.worker", "parentThreadId": "thread.root",
+                "depth": 1,
+            },
+            "research_query_context": {"cursor_mac_key": "ce" * 32},
+        })
+        public_failure = None
+        for stage in ("owner_open", "host_binding", "owner_execution"):
+            for name in ("SQLITE_BUSY", "SQLITE_BUSY_RECOVERY", "SQLITE_BUSY_SNAPSHOT"):
+                for opt_in in (None, False, True):
+                    with self.subTest(stage=stage, name=name, opt_in=opt_in):
+                        busy = sqlite3.OperationalError("Do not emit SQL or request contents.")
+                        busy.sqlite_errorcode = getattr(sqlite3, name)
+                        busy.sqlite_errorname = name
+                        current_epoch = Mock(
+                            return_value=epoch,
+                            side_effect=busy if stage == "host_binding" else None,
+                        )
+                        execute_read = Mock(side_effect=busy)
+                        facade = SimpleNamespace(
+                            current_epoch=current_epoch, execute_research_read=execute_read,
+                        )
+                        request = dict(base_request)
+                        if opt_in is not None:
+                            request["include_owner_failure_diagnostic"] = opt_in
+                        stderr = io.StringIO()
+                        with redirect_stderr(stderr):
+                            code, result = self._run_bridge(
+                                request, facade,
+                                open_error=busy if stage == "owner_open" else None,
+                            )
+                        self.assertEqual(code, 1)
+                        self.assertEqual(stderr.getvalue(), "")
+                        self.assertEqual(result["errors"][0]["code"], "mission_operation_unavailable")
+                        self.assertIn("no automatic replay occurred", result["errors"][0]["message"])
+                        self.assertNotIn("Do not emit SQL", json.dumps(result))
+                        diagnostic = result.pop("owner_failure_diagnostic", None)
+                        self.assertEqual(diagnostic, {
+                            "stage": stage,
+                            "sqlite_errorcode": busy.sqlite_errorcode,
+                            "sqlite_errorname": name,
+                        } if opt_in is True else None)
+                        if public_failure is None:
+                            public_failure = result
+                        self.assertEqual(result, public_failure)
+                        self.assertEqual(current_epoch.call_count, int(stage != "owner_open"))
+                        self.assertEqual(execute_read.call_count, int(stage == "owner_execution"))
+
+    def test_host_bridge_busy_failure_diagnostic_omits_unknown_names_and_preserves_outcome(self) -> None:
+        for error_code, error_name in (
+            (sqlite3.SQLITE_BUSY, "SQLITE_BUSY_SNAPSHOT"),
+            (sqlite3.SQLITE_BUSY, "Do not emit arbitrary exception metadata."),
+            (sqlite3.SQLITE_BUSY, None),
+            (sqlite3.SQLITE_BUSY | (4 << 8), "SQLITE_BUSY_FUTURE"),
+        ):
+            with self.subTest(error_code=error_code, error_name=error_name):
+                busy = sqlite3.OperationalError("Do not emit exception text.")
+                busy.sqlite_errorcode = error_code
+                busy.sqlite_errorname = error_name
+                reconstruct = Mock(side_effect=busy)
+                code, result = self._run_bridge({
+                    **_bridge_request("reconstruct", {}),
+                    "include_owner_failure_diagnostic": True,
+                    "include_owner_stage_timings": True,
+                }, SimpleNamespace(reconstruct=reconstruct))
+                self.assertEqual(code, 1)
+                reconstruct.assert_called_once_with()
+                self.assertEqual(result["owner_failure_diagnostic"], {
+                    "stage": "owner_execution", "sqlite_errorcode": error_code,
+                    "sqlite_errorname": None,
+                })
+                self.assertEqual(result["errors"][0]["code"], "mission_operation_unavailable")
+                self.assertEqual(result["owner_stage_timings"]["bridge_dispatch"]["failed_calls"], 1)
+                self.assertNotIn("Do not emit", json.dumps(result))
+
+        class UnavailableDiagnostic(dict):
+            def update(self, *_args, **_kwargs):
+                raise OSError("Optional diagnostic sink unavailable.")
+
+        busy = sqlite3.OperationalError("database is busy")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        busy.sqlite_errorname = "SQLITE_BUSY"
+        with (
+            patch.object(TOOL.MissionInterface, "open", side_effect=busy) as opened,
+            self.assertRaises(TOOL.MissionInterfaceError) as raised,
+        ):
+            TOOL._run_validated_host_bridge(
+                workspace_root="C:\\rh-mission\\workspace", project_id="project.rh",
+                mission_id="mission.1", action="reconstruct", payload={}, warnings=None,
+                owner_failure_diagnostic=UnavailableDiagnostic(),
+            )
+        self.assertEqual(raised.exception.code, "mission_operation_unavailable")
+        self.assertIs(raised.exception.__cause__, busy)
+        opened.assert_called_once()
+
+    def test_host_bridge_busy_failure_diagnostic_opt_in_is_closed_and_invocation_local(self) -> None:
+        for invalid in (None, 0, 1, "true", {}, []):
+            with self.subTest(invalid=invalid), patch.object(TOOL.MissionInterface, "open") as opened:
+                with self.assertRaises(TOOL.MissionInterfaceError) as raised:
+                    TOOL._parse_host_bridge_request({
+                        **_bridge_request("reconstruct", {}),
+                        "include_owner_failure_diagnostic": invalid,
+                    }, project_id="project.rh", mission_id="mission.1")
+                self.assertEqual(raised.exception.code, "mission_host_bridge_request_invalid")
+                opened.assert_not_called()
+
+        busy = sqlite3.OperationalError("database is busy")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        busy.sqlite_errorname = "SQLITE_BUSY"
+        diagnostic = {}
+        owner_data = {"preserved": "exact owner result"}
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "bridge.json"
+            path.write_text(json.dumps({
+                **_bridge_request("reconstruct", {}),
+                "include_owner_failure_diagnostic": True,
+            }), encoding="utf-8")
+            arguments = SimpleNamespace(request=str(path.resolve()))
+            options = {"workspace_root": "C:\\rh-mission\\workspace",
+                       "project_id": "project.rh", "mission_id": "mission.1"}
+            reconstruct = Mock(side_effect=[busy, owner_data])
+            with patch.object(TOOL.MissionInterface, "open", return_value=SimpleNamespace(reconstruct=reconstruct)):
+                with self.assertRaises(TOOL.MissionInterfaceError):
+                    TOOL._run_host_bridge(arguments, options, owner_failure_diagnostic=diagnostic)
+                self.assertEqual(diagnostic["sqlite_errorcode"], sqlite3.SQLITE_BUSY)
+                self.assertEqual(
+                    TOOL._run_host_bridge(arguments, options, owner_failure_diagnostic=diagnostic),
+                    owner_data,
+                )
+            self.assertEqual(diagnostic, {})
+            self.assertEqual(reconstruct.call_count, 2)
+
+        for opt_in in (None, False, True):
+            with self.subTest(success_opt_in=opt_in):
+                request = _bridge_request("reconstruct", {})
+                if opt_in is not None:
+                    request["include_owner_failure_diagnostic"] = opt_in
+                code, result = self._run_bridge(request, SimpleNamespace(reconstruct=Mock(return_value=owner_data)))
+                self.assertEqual(code, 0)
+                self.assertEqual(result["data"], owner_data)
+                self.assertNotIn("owner_failure_diagnostic", result)
 
     def test_host_bridge_pure_preflight_uses_semantic_owner_without_opening_workspace(self) -> None:
         from research_core.mission_operation_contract import project_model_usage

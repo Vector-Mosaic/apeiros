@@ -58,6 +58,7 @@ import {
   type JsonObject,
   type MissionAuthorizationCut,
   type MissionOwnerBridge,
+  type OwnerFailureDiagnosticObserver,
   type OwnerOperationTimingObserver,
 } from './mission-bridge.js'
 
@@ -5519,6 +5520,31 @@ export class MissionHost {
     }
   }
 
+  private ownerFailureObserver(
+    binding: ExecutiveEpochBinding,
+    context: GoalEpochOperationContext,
+    operationId: string,
+    tool: string,
+  ): OwnerFailureDiagnosticObserver {
+    return (diagnostic) => {
+      try {
+        this.executionObserver?.observe({
+          phase: 'processed', kind: 'tool', source_method: 'rh_mission/owner_failure_diagnostic',
+          received_at: new Date().toISOString(), source_time: null, caused_by: null,
+          identity: { root_thread_id: binding.rootThreadId, thread_id: context.callerThreadId,
+            parent_thread_id: context.parentThreadId, turn_id: context.turnId,
+            item_id: null, operation_id: operationId },
+          summary: 'Owner SQLite BUSY diagnostic',
+          details: { tool_name: tool }, contents: [{
+            content_key: `${binding.executiveEpochId}:${context.callerThreadId}:${operationId}:owner-failure-diagnostic`,
+            field: 'result', text: JSON.stringify({ owner_failure_diagnostic: diagnostic }),
+            update_mode: 'snapshot', complete: true,
+          }],
+        }, binding.executiveEpochId)
+      } catch { /* Private observation cannot change the public owner result or error. */ }
+    }
+  }
+
   private async preflightDynamicToolCall(
     call: DynamicToolCall,
     context: GoalEpochOperationContext,
@@ -5878,6 +5904,7 @@ export class MissionHost {
               } catch { /* operational visibility cannot reject a completed checkpoint */ }
             },
             this.ownerTimingObserver(semanticBinding, context, call.callId, call.tool),
+            this.ownerFailureObserver(semanticBinding, context, call.callId, call.tool),
           )
         } catch (error) {
           if (error instanceof CheckpointCommittedSourceHandoffBridgeError) {
@@ -6076,6 +6103,7 @@ export class MissionHost {
             },
             operationSignal(this.operatorSignal, context),
             { cursor_mac_key: this.rootQueryCursorKey },
+            this.ownerFailureObserver({ rootThreadId, executiveEpochId }, context, call.callId, call.tool),
           ),
           request,
           this.config,
@@ -6354,6 +6382,7 @@ export class MissionHost {
           binding,
           operationSignal(this.operatorSignal, context),
           this.ownerTimingObserver(binding, context, observation.observationId, 'rh_native_material_capture'),
+          this.ownerFailureObserver(binding, context, observation.observationId, 'rh_native_material_capture'),
         ),
       )
     } catch (error) {

@@ -50,6 +50,7 @@ import {
   type JsonObject,
   type MissionAuthorizationCut,
   type MissionOwnerBridge,
+  type OwnerFailureDiagnosticObserver,
   type OwnerOperationTimingObserver,
   type SemanticOperationBinding,
   type SuspendedEpochCutInput,
@@ -2200,6 +2201,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
     warningObserver?: CheckpointSourceFailureWarningObserver,
     _timingObserver?: OwnerOperationTimingObserver,
+    _failureObserver?: OwnerFailureDiagnosticObserver,
   ): Promise<JsonObject> {
     this.rootQueryContexts.push(rootQueryContext)
     if (
@@ -2555,6 +2557,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     binding: ResearchReadBinding,
     _signal?: AbortSignal,
     researchQueryContext?: Readonly<{ cursor_mac_key: string }>,
+    _failureObserver?: OwnerFailureDiagnosticObserver,
   ): Promise<JsonObject> {
     assert.ok(isRecordForTest(request))
     this.researchReads.push({
@@ -2899,6 +2902,8 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     observation: unknown,
     binding: ExecutiveEpochBinding,
     signal?: AbortSignal,
+    _timingObserver?: OwnerOperationTimingObserver,
+    _failureObserver?: OwnerFailureDiagnosticObserver,
   ): Promise<JsonObject> {
     if (signal) {
       this.nativeMaterialSignals.push(signal)
@@ -12129,6 +12134,85 @@ test('private bridge timings reach the Host activity reader without changing sci
       assert.equal(createHash('sha256').update(readback.text, 'utf8').digest('hex'), handle.sha256)
       assert.deepEqual(JSON.parse(readback.text), { owner_stage_timings: stage })
     }
+  } finally { await observer.close(); await cleanup(harness) }
+})
+
+test('private BUSY diagnostics reach exact Host activity without changing failed tool results', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const observer = new MissionExecutionObserver(harness.config, { limits: { diskReserveBytes: 0 } })
+  const execute = harness.bridge.executeSemanticOperation.bind(harness.bridge)
+  const diagnostic = { stage: 'owner_open', sqlite_errorcode: 517, sqlite_errorname: 'SQLITE_BUSY_SNAPSHOT' }
+  const ownerErrors = [{ code: 'mission_owner_unavailable', message: 'Owner unavailable.' }]
+  let rejectedCalls = 0
+  harness.bridge.executeSemanticOperation = async (request, binding, signal, query, warning, timing, failure) => {
+    if (!isRecordForTest(request) || !isRecordForTest(request.input) || request.input.purpose !== 'BUSY fixture read') {
+      return execute(request, binding, signal, query, warning, timing, failure)
+    }
+    const bridge = new PythonMissionBridge(harness.config, async (_executable, args) => {
+      const input = JSON.parse(fs.readFileSync(args[args.indexOf('--request') + 1]!, 'utf8'))
+      assert.equal(input.include_owner_failure_diagnostic, true)
+      fs.writeFileSync(args[args.indexOf('--response') + 1]!, JSON.stringify({
+        schema_version: 'tool_result.v1', tool_id: 'tool.mathematical_research.rh_mission',
+        verb: 'host-bridge', status: 'error', summary: 'Owner unavailable.', data: {},
+        errors: ownerErrors, warnings: [], owner_failure_diagnostic: diagnostic,
+      }), { flag: 'wx', mode: 0o600 })
+      return { exitCode: 2, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+    })
+    rejectedCalls += 1
+    return bridge.executeSemanticOperation(request, binding, signal, query, warning, timing, failure)
+  }
+  const create = harness.boundaryFactory.create.bind(harness.boundaryFactory)
+  let checked = false
+  harness.boundaryFactory.create = (workspace, callbacks) => {
+    const invoke = callbacks.onDynamicToolCall
+    callbacks.onDynamicToolCall = async (call, context) => {
+      if (!checked) {
+        checked = true
+        const selected = { ...call, callId: 'busy-diagnostic-read', tool: 'rh_mission',
+          arguments: { operation: 'retrieve', input: { mode: 'history_read', purpose: 'BUSY fixture read' } } }
+        const rejected = await invoke(selected, context)
+        assert.equal(rejected.success, false)
+        const publicResult = JSON.parse((rejected.contentItems[0] as { text: string }).text)
+        assert.deepEqual(publicResult.error.owner_errors, ownerErrors)
+        assert.doesNotMatch(JSON.stringify(rejected), /owner_failure_diagnostic|sqlite_error|SQLITE_BUSY_SNAPSHOT|owner_open/)
+        const observe = observer.observe.bind(observer)
+        observer.observe = (event, epoch) => {
+          if (event.source_method === 'rh_mission/owner_failure_diagnostic') throw new Error('private activity unavailable')
+          return observe(event, epoch)
+        }
+        try {
+          const repeated = await invoke({ ...selected, callId: 'busy-diagnostic-observer-failure' }, context)
+          assert.deepEqual(repeated, rejected)
+        } finally { observer.observe = observe }
+      }
+      return invoke(call, context)
+    }
+    return create(workspace, callbacks)
+  }
+  try {
+    assert.equal((await createHost(harness, null, undefined, undefined, observer).run()).status, 'stopped_semantically')
+    assert.equal(rejectedCalls, 2, 'one owner invocation per deliberately submitted fixture call; no retry')
+    await observer.flush()
+    const { observations: rows } = await readRhObservationRows(harness.config.runtimeDir, observer.incarnation)
+    const failures = rows.filter((row) => row.source_method === 'rh_mission/owner_failure_diagnostic')
+    assert.equal(failures.length, 1)
+    const row = failures[0]!
+    if (row.kind !== 'tool') assert.fail('owner failure observation must be a tool row')
+    assert.equal(row.identity.epoch_id, 'epoch.0')
+    assert.equal(row.identity.root_thread_id, 'thread.0')
+    assert.equal(row.identity.thread_id, 'thread.0')
+    assert.equal(row.identity.operation_id, 'busy-diagnostic-read')
+    assert.doesNotMatch(JSON.stringify(row.details), /sqlite_error|owner_failure_diagnostic/)
+    assert.equal(row.content.length, 1)
+    const handle = row.content[0]!
+    assert.equal(handle.field, 'result')
+    assert.equal(handle.update_mode, 'snapshot')
+    assert.equal(handle.complete, true)
+    const content = await readRhObservationContent(harness.config.runtimeDir, handle)
+    assert.equal(content.has_more, false)
+    assert.equal(Buffer.byteLength(content.text, 'utf8'), handle.total_bytes)
+    assert.equal(createHash('sha256').update(content.text, 'utf8').digest('hex'), handle.sha256)
+    assert.deepEqual(JSON.parse(content.text), { owner_failure_diagnostic: diagnostic })
   } finally { await observer.close(); await cleanup(harness) }
 })
 

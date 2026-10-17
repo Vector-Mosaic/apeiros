@@ -29,6 +29,28 @@ export type OwnerOperationStageTimings = Record<string, {
 }>
 export type OwnerOperationTimingObserver = (timings: OwnerOperationStageTimings) => void
 
+export interface OwnerFailureDiagnostic {
+  stage: 'owner_open' | 'host_binding' | 'owner_execution'
+  sqlite_errorcode: number
+  sqlite_errorname: 'SQLITE_BUSY' | 'SQLITE_BUSY_RECOVERY' | 'SQLITE_BUSY_SNAPSHOT' | 'SQLITE_BUSY_TIMEOUT' | null
+}
+export type OwnerFailureDiagnosticObserver = (diagnostic: OwnerFailureDiagnostic) => unknown
+
+function validatedOwnerFailureDiagnostic(value: unknown): OwnerFailureDiagnostic | null {
+  if (!isRecord(value) || Object.keys(value).sort().join(',') !==
+    'sqlite_errorcode,sqlite_errorname,stage') return null
+  if (typeof value.stage !== 'string' || !['owner_open', 'host_binding', 'owner_execution'].includes(value.stage) ||
+    typeof value.sqlite_errorcode !== 'number' || !Number.isSafeInteger(value.sqlite_errorcode) ||
+    value.sqlite_errorcode <= 0 || value.sqlite_errorcode % 256 !== 5) return null
+  const names: Record<number, string> = {
+    5: 'SQLITE_BUSY', 261: 'SQLITE_BUSY_RECOVERY',
+    517: 'SQLITE_BUSY_SNAPSHOT', 773: 'SQLITE_BUSY_TIMEOUT',
+  }
+  if (value.sqlite_errorname !== null && (typeof value.sqlite_errorname !== 'string' ||
+    value.sqlite_errorname !== names[value.sqlite_errorcode])) return null
+  return structuredClone(value) as unknown as OwnerFailureDiagnostic
+}
+
 /** Private bridge metadata only; scientific payload and public observation schema stay unchanged. */
 function validatedOwnerStageTimings(value: unknown): OwnerOperationStageTimings | null {
   if (!isRecord(value) || Object.keys(value).some((stage) => !OWNER_TIMING_STAGES.has(stage))) return null
@@ -270,12 +292,14 @@ export interface MissionOwnerBridge {
     rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
     warningObserver?: CheckpointSourceFailureWarningObserver,
     timingObserver?: OwnerOperationTimingObserver,
+    failureObserver?: OwnerFailureDiagnosticObserver,
   ): Promise<JsonObject>
   executeResearchRead(
     request: unknown,
     binding: ResearchReadBinding,
     signal: AbortSignal | undefined,
     researchQueryContext: Readonly<{ cursor_mac_key: string }>,
+    failureObserver?: OwnerFailureDiagnosticObserver,
   ): Promise<JsonObject>
   issueCandidateA1ReviewGrant(
     request: unknown,
@@ -325,6 +349,7 @@ export interface MissionOwnerBridge {
     binding: ExecutiveEpochBinding,
     signal?: AbortSignal,
     timingObserver?: OwnerOperationTimingObserver,
+    failureObserver?: OwnerFailureDiagnosticObserver,
   ): Promise<JsonObject>
   fenceMission(context: GoalStopContext, binding: ExecutiveEpochBinding, signal?: AbortSignal): Promise<JsonObject>
   recordDirectFailedExecutiveEpoch(
@@ -539,7 +564,8 @@ function assertClosedToolResult(
     )
   }
   const expectedKeys = ['data', 'errors', 'schema_version', 'status', 'summary', 'tool_id', 'verb', 'warnings']
-  const actualKeys = Object.keys(value).filter((key) => key !== 'owner_stage_timings').sort()
+  const actualKeys = Object.keys(value).filter((key) =>
+    key !== 'owner_stage_timings' && key !== 'owner_failure_diagnostic').sort()
   if (
     actualKeys.length !== expectedKeys.length ||
     actualKeys.some((key, index) => key !== expectedKeys[index]) ||
@@ -857,6 +883,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     callerSignal?: AbortSignal,
     warningObserver?: CheckpointSourceFailureWarningObserver,
     timingObserver?: OwnerOperationTimingObserver,
+    failureObserver?: OwnerFailureDiagnosticObserver,
   ): Promise<JsonObject> {
     if (callerSignal?.aborted) {
       return Promise.reject(new MissionBridgeCancelledError(callerSignal.reason))
@@ -891,6 +918,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       warningObserver,
       runtimeReady,
       timingObserver,
+      failureObserver,
     ).finally(() => {
       callerSignal?.removeEventListener('abort', relayAbort)
       this.activeInvocations.delete(invocation)
@@ -908,6 +936,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     warningObserver?: CheckpointSourceFailureWarningObserver,
     runtimeReady: Promise<void> = Promise.resolve(),
     timingObserver?: OwnerOperationTimingObserver,
+    failureObserver?: OwnerFailureDiagnosticObserver,
   ): Promise<JsonObject> {
     let preserveCheckpointOutcome = false
     const checkpointInvocation = exactCheckpointInvocation(action, payload)
@@ -920,6 +949,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       },
       payload,
       ...(timingObserver ? { include_owner_stage_timings: true } : {}),
+      ...(failureObserver ? { include_owner_failure_diagnostic: true } : {}),
     }
     const encoded = `${JSON.stringify(request)}\n`
     await runtimeReady
@@ -1050,6 +1080,17 @@ export class PythonMissionBridge implements MissionOwnerBridge {
             if (timings !== null) timingObserver(timings)
           }
           catch { /* Diagnostic delivery does not own scientific success. */ }
+        }
+        if (failureObserver && parsed.status === 'error' && Object.hasOwn(parsed, 'owner_failure_diagnostic')) {
+          try {
+            const diagnostic = validatedOwnerFailureDiagnostic(parsed.owner_failure_diagnostic)
+            if (diagnostic !== null) {
+              const observation = failureObserver(diagnostic)
+              if (observation && typeof (observation as Promise<unknown>).then === 'function') {
+                void Promise.resolve(observation).catch(() => undefined)
+              }
+            }
+          } catch { /* Private observation cannot replace the original public rejection. */ }
         }
         warning = checkpointSourceFailureWarning(parsed, result, action, payload)
         committedCheckpoint = checkpointCommittedSourceHandoffFailure(
@@ -1221,6 +1262,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
     warningObserver?: CheckpointSourceFailureWarningObserver,
     timingObserver?: OwnerOperationTimingObserver,
+    failureObserver?: OwnerFailureDiagnosticObserver,
   ): Promise<JsonObject> {
     if (rootQueryContext !== undefined && !/^[0-9a-f]{64}$/.test(rootQueryContext.cursor_mac_key)) {
       throw new Error('Private root query signing context is invalid')
@@ -1232,7 +1274,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         executiveEpochId: binding.executiveEpochId,
       },
       ...(rootQueryContext === undefined ? {} : { root_query_context: rootQueryContext }),
-    }, signal, warningObserver, timingObserver)
+    }, signal, warningObserver, timingObserver, failureObserver)
   }
 
   issueCandidateA1ReviewGrant(
@@ -1257,6 +1299,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     binding: ResearchReadBinding,
     signal: AbortSignal | undefined,
     researchQueryContext: Readonly<{ cursor_mac_key: string }>,
+    failureObserver?: OwnerFailureDiagnosticObserver,
   ): Promise<JsonObject> {
     return this.invoke('execute_research_read', {
       request,
@@ -1268,7 +1311,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         parentThreadId: binding.parentThreadId,
         depth: binding.depth,
       },
-    }, signal)
+    }, signal, undefined, undefined, failureObserver)
   }
 
   executeCandidateA1Review(
@@ -1409,6 +1452,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     binding: ExecutiveEpochBinding,
     signal?: AbortSignal,
     timingObserver?: OwnerOperationTimingObserver,
+    failureObserver?: OwnerFailureDiagnosticObserver,
   ): Promise<JsonObject> {
     return this.invoke('capture_native_material_observation', {
       observation,
@@ -1416,7 +1460,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         rootThreadId: binding.rootThreadId,
         executiveEpochId: binding.executiveEpochId,
       },
-    }, signal, undefined, timingObserver)
+    }, signal, undefined, timingObserver, failureObserver)
   }
 
   fenceMission(

@@ -16,6 +16,7 @@ import {
   type JsonObject,
   type MissionAuthorizationCut,
   type MissionBridgeConfig,
+  type OwnerFailureDiagnosticObserver,
 } from './mission-bridge.js'
 
 const TEST_AUTHORIZATION_CUT: MissionAuthorizationCut = {
@@ -209,6 +210,90 @@ test('Python bridge preflights through the pure owner route and keeps diagnostic
     assert.equal(timingRequests.at(-1), true)
     assert.deepEqual([...observed], [timings, timings, timings])
     assert.equal(actions[0], 'validate_semantic_request')
+  } finally { fs.rmSync(fixture.root, { recursive: true, force: true }) }
+})
+
+test('Python bridge keeps closed BUSY diagnostics private and preserves read rejection on observer failure', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-busy-diagnostic-')
+  const ownerErrors = [{ code: 'mission_owner_unavailable', message: 'Owner unavailable.' }]
+  let diagnostic: unknown = { stage: 'owner_open', sqlite_errorcode: 517, sqlite_errorname: 'SQLITE_BUSY_SNAPSHOT' }
+  let ownerFailed = true
+  const observed: unknown[] = []
+  const requests: JsonObject[] = []
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    const request = JSON.parse(fs.readFileSync(args[args.indexOf('--request') + 1]!, 'utf8'))
+    requests.push(request)
+    assert.equal(Object.hasOwn(request.payload, 'include_owner_failure_diagnostic'), false)
+    writeResponse(args, { ...ownerEnvelope({ exact: 'unchanged' }),
+      ...(ownerFailed ? { status: 'error', errors: ownerErrors } : {}),
+      owner_failure_diagnostic: diagnostic })
+    return { exitCode: ownerFailed ? 2 : 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+  const binding = { rootThreadId: 'root', executiveEpochId: 'epoch' }
+  const read = (observer?: OwnerFailureDiagnosticObserver) => bridge.executeSemanticOperation(
+    { operation: 'retrieve', input: { mode: 'history_read' } }, binding,
+    undefined, undefined, undefined, undefined, observer)
+  const unchangedRejection = (error: unknown): boolean => {
+    assert.ok(error instanceof MissionBridgeError)
+    assert.equal(error.exitCode, 2)
+    assert.deepEqual(error.ownerErrors, ownerErrors)
+    assert.deepEqual(error.processDiagnostic, { exitCode: 2, terminationSignal: null,
+      stderrTail: '', stderrTruncated: false, responseError: null })
+    assert.equal(Object.hasOwn(error, 'owner_failure_diagnostic'), false)
+    assert.doesNotMatch(JSON.stringify(error), /sqlite_error|owner_open|owner_execution/)
+    return true
+  }
+  try {
+    await assert.rejects(read(), unchangedRejection)
+    assert.equal(Object.hasOwn(requests.at(-1)!, 'include_owner_failure_diagnostic'), false)
+    const observe: OwnerFailureDiagnosticObserver = (value) => { observed.push(value) }
+    for (const value of [
+      { stage: 'owner_open', sqlite_errorcode: 5, sqlite_errorname: 'SQLITE_BUSY' },
+      { stage: 'host_binding', sqlite_errorcode: 261, sqlite_errorname: 'SQLITE_BUSY_RECOVERY' },
+      { stage: 'owner_execution', sqlite_errorcode: 517, sqlite_errorname: 'SQLITE_BUSY_SNAPSHOT' },
+      { stage: 'owner_execution', sqlite_errorcode: 773, sqlite_errorname: 'SQLITE_BUSY_TIMEOUT' },
+      { stage: 'owner_open', sqlite_errorcode: 1029, sqlite_errorname: null },
+      { stage: 'owner_open', sqlite_errorcode: 4294967301, sqlite_errorname: null },
+      { stage: 'host_binding', sqlite_errorcode: 5, sqlite_errorname: null },
+    ]) {
+      diagnostic = value
+      const before = observed.length
+      await assert.rejects(read(observe), (error) => {
+        assert.equal(observed.length, before + 1, 'private observation precedes public rejection')
+        return unchangedRejection(error)
+      })
+      assert.deepEqual(observed.at(-1), value)
+      assert.equal(requests.at(-1)!.include_owner_failure_diagnostic, true)
+    }
+    const validCount = observed.length
+    for (const invalid of [
+      null, [], {}, { stage: 'owner_open', sqlite_errorcode: 5 },
+      { stage: ['owner_open'], sqlite_errorcode: 5, sqlite_errorname: null },
+      { stage: 'sql_text', sqlite_errorcode: 5, sqlite_errorname: null },
+      { stage: 'owner_open', sqlite_errorcode: 6, sqlite_errorname: null },
+      { stage: 'owner_open', sqlite_errorcode: -251, sqlite_errorname: null },
+      { stage: 'owner_open', sqlite_errorcode: 5.5, sqlite_errorname: null },
+      { stage: 'owner_open', sqlite_errorcode: '5', sqlite_errorname: null },
+      { stage: 'owner_open', sqlite_errorcode: Number.MAX_SAFE_INTEGER + 1, sqlite_errorname: null },
+      { stage: 'owner_open', sqlite_errorcode: 5, sqlite_errorname: 'SQLITE_BUSY_SNAPSHOT' },
+      { stage: 'owner_open', sqlite_errorcode: 1029, sqlite_errorname: 'SQLITE_BUSY' },
+      { stage: 'owner_open', sqlite_errorcode: 5, sqlite_errorname: null, sql: 'private statement' },
+    ]) {
+      diagnostic = invalid
+      await assert.rejects(read(observe), unchangedRejection)
+      assert.equal(observed.length, validCount)
+    }
+    diagnostic = { stage: 'owner_open', sqlite_errorcode: 5, sqlite_errorname: 'SQLITE_BUSY' }
+    await assert.rejects(read(() => { throw new Error('private observer unavailable') }), unchangedRejection)
+    await assert.rejects(read(async () => { throw new Error('private async observer unavailable') }), unchangedRejection)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    await assert.rejects(bridge.executeResearchRead({}, { ...binding, callerThreadId: 'child',
+      parentThreadId: 'root', depth: 1 }, undefined, { cursor_mac_key: 'a'.repeat(64) }, observe), unchangedRejection)
+    await assert.rejects(bridge.captureNativeMaterialObservation({}, binding, undefined, undefined, observe), unchangedRejection)
+    assert.equal(observed.length, validCount + 2)
+    ownerFailed = false
+    assert.deepEqual(await read(observe), { exact: 'unchanged' })
+    assert.equal(observed.length, validCount + 2, 'a success cannot acquire an owner failure diagnostic')
   } finally { fs.rmSync(fixture.root, { recursive: true, force: true }) }
 })
 
