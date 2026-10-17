@@ -1074,7 +1074,8 @@ def _asr0a_store() -> WorkspaceStore:
 
 def _run_owner_asr0a_export(arguments, options, *, action):
     from research_core.workspace_backup_transfer import (
-        prepare_claimed_checkpoint_export, complete_checkpoint_manifest, MAX_METADATA,
+        ClaimedCheckpointPreparation, complete_checkpoint_manifest,
+        finalize_claimed_checkpoint_export, MAX_CHUNK, MAX_METADATA,
     )
     from systems.mathematical_research.packages.operational_backup import contract as framing
     verb = {"prepare": "owner-prepare-asr0a-export", "accept": "owner-accept-asr0a-receiver",
@@ -1092,10 +1093,41 @@ def _run_owner_asr0a_export(arguments, options, *, action):
     operation_root = MISSION_STATE_ROOT / "backup-transfer" / mission
     operation_id = hashlib.sha256(canonical_json_bytes({"mission_id": mission, "generation_id": generation})).hexdigest()[:32]
     if action == "prepare":
-        source = store.inspect_claimed_checkpoint_source_for_pending(mission_id=mission, claim_id="asr0a." + generation)
-        export = prepare_claimed_checkpoint_export(store=store, cas=EvidenceCAS(store.paths), checkpoint_source=source,
-            operation_root=operation_root, installed_release_root=REPO_ROOT,
-            executing_release_sha=_read_owner_release_commit(), operation_id=operation_id)
+        from research_core import native_store, workspace_schema
+        # The root source owner has durably journaled this request before entry.
+        # Reentry admits only that pending generation's same immutable claim.
+        admission = store.claim_checkpoint_source_admission_for_pending(
+            mission_id=mission, claim_id="asr0a." + generation)
+        stopped = False
+        handlers = {}
+
+        def request_stop(_signum, _frame):
+            nonlocal stopped
+            stopped = True
+
+        try:
+            for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                handlers[signum] = signal.signal(signum, request_stop)
+            with closing(sqlite3.connect(":memory:", isolation_level=None,
+                    factory=workspace_schema._WorkspaceConnection)) as hashes:
+                # main() has already authenticated this installed release's
+                # explicit native binding. This connection holds no Store DB.
+                hashes._native_store_bridge = native_store.NativeConnection(hashes)
+                preparation = ClaimedCheckpointPreparation(store=store, cas=EvidenceCAS(store.paths),
+                    checkpoint_admission=admission, operation_root=operation_root,
+                    installed_release_root=REPO_ROOT, executing_release_sha=_read_owner_release_commit(),
+                    operation_id=operation_id, hash_connection=hashes)
+                while True:
+                    if stopped:
+                        raise CheckpointSourceError("checkpoint_source_preparation_stopped",
+                            "Checkpoint preparation stopped at a durable boundary; retain the same pending request.")
+                    progress = preparation.step(byte_budget=MAX_CHUNK)
+                    if progress["phase"] == "complete":
+                        break
+                source, export = preparation.source, preparation.export
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
         raw = canonical_json_bytes(export)
         return {"export_sha256": hashlib.sha256(raw).hexdigest(), "export_bytes": len(raw),
             "operation_id": operation_id, "checkpoint": _asr0a_checkpoint(source),
@@ -1111,17 +1143,18 @@ def _run_owner_asr0a_export(arguments, options, *, action):
     export = framing.parse_json(raw, maximum_bytes=MAX_METADATA)
     if (canonical_json_bytes(export) != raw or export["operation_id"] != operation_id
             or export["claim_id"] != "asr0a." + generation
+            or export["checkpoint_source"].get("mission_id") != mission
             or export["checkpoint_source"]["source_root_identity"] != store.paths.root_identity
             or export["release"]["sha"] != _read_owner_release_commit()):
         raise ValueError("ASR borrowed export identity differs")
+    if action == "finalize":
+        manifest, disposition = finalize_claimed_checkpoint_export(
+            store=store, export=export, receipt=request["receiver"])
+        return {"manifest_sha256": manifest.manifest_sha256, "disposition": disposition}
     manifest = complete_checkpoint_manifest(export, request["receiver"])
     source = manifest.checkpoint_source
     if source is None or source.mission_id != mission:
         raise ValueError("ASR receiver has no genuine checkpoint binding")
-    if action == "finalize":
-        disposition = store.finalize_claimed_checkpoint_source(mission_id=mission,
-            expected_source_incarnation=source.source_incarnation, claim_id=manifest.backup_id)
-        return {"manifest_sha256": manifest.manifest_sha256, "disposition": disposition}
     # These facts describe the source-authenticated receiver copy. They are not
     # a PortableBackupVerificationReport and do not claim a native/SQLite audit.
     owner = {"schema_version": "mathematical_research.borrowed_received_checkpoint.v1",

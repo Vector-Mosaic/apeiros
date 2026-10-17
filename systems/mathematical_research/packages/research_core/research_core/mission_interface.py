@@ -8730,11 +8730,11 @@ class MissionInterface:
             lease=self._writer_lease(),
             actor=_ACTOR,
         )
-        persisted = read_raw_capture(
-            self._store, capture_id=record.capture_id
-        )
+        # The capture owner has authenticated this exact identity, verified CAS
+        # custody and committed (or reconciled an exact replay). A fresh read
+        # only to recover the same ID can fail BUSY after durable success.
         return {
-            "material_id": self._record_id("capture", persisted.capture_id),
+            "material_id": self._record_id("capture", record.capture_id),
             "revision": 1,
             "custody_status": "store_cas_verified",
             "canonical_effect": "none",

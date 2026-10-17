@@ -51,7 +51,11 @@ from research_core.candidate_revision import (  # noqa: E402
     prepare_candidate_revision,
 )
 from research_core.complete_claim_admission import AdmissionEvidenceRef  # noqa: E402
-from research_core.evidence_store import EvidenceCAS, EvidenceItemRevision  # noqa: E402
+from research_core.evidence_store import (  # noqa: E402
+    EvidenceCAS,
+    EvidenceItemRevision,
+    EvidenceStoreError,
+)
 from research_core.formal_session import (  # noqa: E402
     _current_formal_request,
     commit_formal_session_creation,
@@ -6626,6 +6630,161 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             ),
             ("authorized", "bound", "checkpointed"),
         )
+
+    def test_native_capture_acknowledges_committed_identity_without_fresh_read(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        observation = {
+            "observationId": "observation.capture-committed-ack",
+            "materialKind": "output",
+            "content": "One exact committed native observation.",
+            "rootThreadId": self.goal_thread_id,
+            "parentThreadId": self.goal_thread_id,
+            "childThreadId": "thread.capture-committed-ack",
+        }
+        before = int(self.store.read_metadata()["current_project_commit"])
+        busy = sqlite3.OperationalError("post-commit read is busy")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        with (
+            mock.patch(
+                "research_core.mission_interface.read_raw_capture",
+                side_effect=busy,
+            ) as fresh_read,
+            mock.patch(
+                "research_core.mission_interface.commit_raw_capture",
+                wraps=commit_raw_capture,
+            ) as committed,
+        ):
+            result = self.interface.capture_native_material_observation(
+                observation, executive_epoch_id=epoch_id,
+            )
+        committed.assert_called_once()
+        fresh_read.assert_not_called()
+        record = committed.call_args.kwargs["record"]
+        self.assertEqual(result, {
+            "material_id": f"capture:{record.capture_id}",
+            "revision": 1,
+            "custody_status": "store_cas_verified",
+            "canonical_effect": "none",
+        })
+        self.assertEqual(
+            self.store.read_metadata()["current_project_commit"], before + 1,
+        )
+        cold = MissionInterface.open(
+            self.store.paths.root, "project.rh", "mission.1",
+        )
+        persisted = read_raw_capture(cold._store, capture_id=record.capture_id)
+        self.assertEqual(persisted.capture_id, record.capture_id)
+        self.assertEqual(persisted.observation_id, observation["observationId"])
+        artifact = read_raw_capture_artifact(
+            cold._store, cas=EvidenceCAS(cold._store.paths), mission_id="mission.1",
+            capture_id=record.capture_id, artifact_ordinal=0,
+        )
+        self.assertEqual(artifact.content_bytes, observation["content"].encode("utf-8"))
+        replay = cold.capture_native_material_observation(
+            observation, executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(replay, result)
+        self.assertEqual(
+            cold._store.read_metadata()["current_project_commit"], before + 1,
+        )
+
+    def test_native_capture_commit_and_acknowledgement_failures_propagate(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        observation = {
+            "observationId": "observation.capture-failed-ack",
+            "materialKind": "output",
+            "content": "Preserve the actual command disposition.",
+            "rootThreadId": self.goal_thread_id,
+            "parentThreadId": self.goal_thread_id,
+            "childThreadId": "thread.capture-failed-ack",
+        }
+        before = int(self.store.read_metadata()["current_project_commit"])
+        busy = sqlite3.OperationalError("writer acquisition is busy")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        with mock.patch.object(
+            self.store, "_apply_successor_storage_transaction_authoritative",
+            side_effect=busy,
+        ) as transaction:
+            with self.assertRaises(sqlite3.OperationalError) as rejected:
+                self.interface.capture_native_material_observation(
+                    observation, executive_epoch_id=epoch_id,
+                )
+        self.assertIs(rejected.exception, busy)
+        transaction.assert_called_once()
+        self.assertEqual(self.store.read_metadata()["current_project_commit"], before)
+
+        failure = RuntimeError("forced local committed acknowledgement failure")
+        with mock.patch.object(
+            self.store, "_after_commit", side_effect=failure,
+        ) as after_commit:
+            with self.assertRaises(CommittedCommandAcknowledgementError) as raised:
+                self.interface.capture_native_material_observation(
+                    observation, executive_epoch_id=epoch_id,
+                )
+        after_commit.assert_called_once()
+        self.assertIs(raised.exception.original_error, failure)
+        self.assertFalse(raised.exception.outcome.replayed)
+        self.assertEqual(raised.exception.outcome.project_commit, before + 1)
+        self.assertEqual(
+            self.store.read_metadata()["current_project_commit"], before + 1,
+        )
+        # Only this explicit later call reconciles the retained committed result.
+        replay = self.interface.capture_native_material_observation(
+            observation, executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(replay["custody_status"], "store_cas_verified")
+        self.assertEqual(
+            self.store.read_metadata()["current_project_commit"], before + 1,
+        )
+
+    def test_native_capture_replay_rejects_cas_mismatch(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        observation = {
+            "observationId": "observation.capture-cas-replay",
+            "materialKind": "output",
+            "content": "Exact captured bytes must remain verified.",
+            "rootThreadId": self.goal_thread_id,
+            "parentThreadId": self.goal_thread_id,
+            "childThreadId": "thread.capture-cas-replay",
+        }
+        result = self.interface.capture_native_material_observation(
+            observation, executive_epoch_id=epoch_id,
+        )
+        capture_id = str(result["material_id"]).partition(":")[2]
+        capture = read_raw_capture(self.store, capture_id=capture_id)
+        path = self.cas.path_for_digest(capture.artifacts[0].blob_sha256)
+        original = path.read_bytes()
+        mode = stat.S_IMODE(path.stat().st_mode)
+        before = int(self.store.read_metadata()["current_project_commit"])
+        with self.assertRaises(StaleCommandError):
+            self.interface.capture_native_material_observation(
+                {**observation, "content": "Different facts under the same observation."},
+                executive_epoch_id=epoch_id,
+            )
+        self.assertEqual(self.store.read_metadata()["current_project_commit"], before)
+        try:
+            path.chmod(mode | stat.S_IWUSR)
+            path.write_bytes(b"X" * len(original))
+            path.chmod(mode)
+            with self.assertRaises(EvidenceStoreError) as raised:
+                self.interface.capture_native_material_observation(
+                    observation, executive_epoch_id=epoch_id,
+                )
+            self.assertEqual(raised.exception.code, "blob_corrupt")
+            self.assertEqual(
+                self.store.read_metadata()["current_project_commit"], before,
+            )
+        finally:
+            path.chmod(mode | stat.S_IWUSR)
+            path.write_bytes(original)
+            path.chmod(mode)
 
     def test_native_helper_lineage_survives_capture_retrieval_and_recovery(
         self,

@@ -1073,38 +1073,135 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             self.assertEqual(second.source.path, first_path)
             self.assertNotEqual(second.source.source_incarnation, first_incarnation)
             claim_id = self.checkpoint_source_claim_id(second.source)
-            projected = self.store.inspect_checkpoint_source_preflight(
-                mission_id=self.mission_id,
-                pending_claim_id=None,
-            )
-            self.assertEqual(
-                set(projected),
-                {
-                    "schema_version",
-                    "mission_id",
-                    "current",
-                    "latest_checkpoint",
-                    "unclaimed_source",
-                    "claimed_source",
-                },
-            )
-            self.assertEqual(projected["unclaimed_source"], projected["latest_checkpoint"])
-            self.assertIsNone(projected["claimed_source"])
-            with self.assertRaises(CheckpointSourceError) as mismatched:
-                self.store.inspect_checkpoint_source_preflight(
+            unclaimed_bytes = second.source.path.read_bytes()
+            # Discovery and metadata admission must not read the entire database.
+            # The full source returned below still earns its digest separately.
+            with patch.object(
+                WorkspaceStore,
+                "_checkpoint_source_digest",
+                side_effect=AssertionError("metadata source operation hashed the database"),
+            ):
+                projected = self.store.inspect_checkpoint_source_preflight(
                     mission_id=self.mission_id,
-                    pending_claim_id="asr0a.checkpoint-1-" + "0" * 64,
+                    pending_claim_id=None,
                 )
-            self.assertEqual(
-                mismatched.exception.code,
-                "checkpoint_source_pending_conflict",
-            )
+                self.assertEqual(
+                    set(projected),
+                    {
+                        "schema_version",
+                        "mission_id",
+                        "current",
+                        "latest_checkpoint",
+                        "unclaimed_source",
+                        "claimed_source",
+                    },
+                )
+                self.assertEqual(projected["unclaimed_source"], projected["latest_checkpoint"])
+                self.assertIsNone(projected["claimed_source"])
+                with self.assertRaises(CheckpointSourceError) as mismatched:
+                    self.store.inspect_checkpoint_source_preflight(
+                        mission_id=self.mission_id,
+                        pending_claim_id="asr0a.checkpoint-1-" + "0" * 64,
+                    )
+                self.assertEqual(
+                    mismatched.exception.code,
+                    "checkpoint_source_pending_conflict",
+                )
+
+                claimed_path = self.store._checkpoint_source_path(claimed=True)
+                sync_directory = self.store._fsync_checkpoint_source_directory
+
+                def fail_claim_sync(directory):
+                    self.assertEqual(directory, self.paths.recovery)
+                    self.assertFalse(second.source.path.exists())
+                    self.assertTrue(claimed_path.exists())
+                    raise OSError("fixture interruption after claim rename before directory sync")
+
+                with patch.object(
+                    WorkspaceStore,
+                    "_fsync_checkpoint_source_directory",
+                    side_effect=fail_claim_sync,
+                ) as failed_sync:
+                    with self.assertRaisesRegex(OSError, "after claim rename"):
+                        self.store.claim_checkpoint_source_admission_for_pending(
+                            mission_id=self.mission_id,
+                            claim_id=claim_id,
+                        )
+                    renamed_pin = self.store._checkpoint_source_pin(claimed_path)
+                    failed_sync.assert_called_once_with(self.paths.recovery)
+                    # The same claim is already visible, but replay cannot
+                    # authorize hashing until publication durability is earned.
+                    with self.assertRaisesRegex(OSError, "after claim rename"):
+                        self.store.claim_checkpoint_source_admission_for_pending(
+                            mission_id=self.mission_id,
+                            claim_id=claim_id,
+                        )
+                    self.assertEqual(failed_sync.call_count, 2)
+                    self.assertEqual(self.store._checkpoint_source_pin(claimed_path), renamed_pin)
+
+                with patch.object(
+                    WorkspaceStore,
+                    "_fsync_checkpoint_source_directory",
+                    wraps=sync_directory,
+                ) as replay_sync:
+                    admitted = self.store.claim_checkpoint_source_admission_for_pending(
+                        mission_id=self.mission_id,
+                        claim_id=claim_id,
+                    )
+                    replay_sync.assert_called_once_with(self.paths.recovery)
+                    replayed_admission = self.store.claim_checkpoint_source_admission_for_pending(
+                        mission_id=self.mission_id,
+                        claim_id=claim_id,
+                    )
+                    self.assertEqual(replay_sync.call_count, 2)
+                    # Durable hash-step verification is read-only and must not
+                    # acquire another directory-sync cost per chunk.
+                    self.store.verify_checkpoint_source_admission(admitted)
+                    self.assertEqual(replay_sync.call_count, 2)
+                self.assertEqual(admitted.file_identity, renamed_pin)
+                self.assertEqual(replayed_admission.metadata, admitted.metadata)
+                self.assertEqual(replayed_admission.file_identity, admitted.file_identity)
+                admitted_stat = os.lstat(admitted.metadata.path)
+                self.assertEqual(
+                    admitted.file_identity,
+                    (
+                        admitted_stat.st_dev,
+                        admitted_stat.st_ino,
+                        admitted_stat.st_size,
+                        admitted_stat.st_mtime_ns,
+                        admitted_stat.st_ctime_ns,
+                        admitted_stat.st_mode,
+                        admitted_stat.st_nlink,
+                    ),
+                )
+                orphaned = self.store.inspect_checkpoint_source_preflight(
+                    mission_id=self.mission_id,
+                    pending_claim_id=None,
+                )
+                self.assertIsNone(orphaned["unclaimed_source"])
+                self.assertEqual(orphaned["claimed_source"], orphaned["latest_checkpoint"])
+                with self.assertRaises(CheckpointSourceError) as wrong_claim:
+                    self.store.inspect_checkpoint_source_preflight(
+                        mission_id=self.mission_id,
+                        pending_claim_id="asr0a.checkpoint-1-" + "0" * 64,
+                    )
+                self.assertEqual(
+                    wrong_claim.exception.code,
+                    "checkpoint_source_pending_conflict",
+                )
 
             claimed = self.store.claim_checkpoint_source_for_pending(
                 mission_id=self.mission_id,
                 claim_id=claim_id,
             )
+            for field in fields(admitted.metadata):
+                self.assertEqual(
+                    getattr(claimed, field.name),
+                    getattr(admitted.metadata, field.name),
+                    field.name,
+                )
             claimed_bytes = claimed.path.read_bytes()
+            self.assertEqual(claimed_bytes, unclaimed_bytes)
             replayed = self.store.claim_checkpoint_source_for_pending(
                 mission_id=self.mission_id,
                 claim_id=claim_id,
@@ -1114,21 +1211,6 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             self.assertFalse(
                 stat.S_IMODE(os.lstat(claimed.path).st_mode)
                 & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
-            )
-            orphaned = self.store.inspect_checkpoint_source_preflight(
-                mission_id=self.mission_id,
-                pending_claim_id=None,
-            )
-            self.assertIsNone(orphaned["unclaimed_source"])
-            self.assertEqual(orphaned["claimed_source"], orphaned["latest_checkpoint"])
-            with self.assertRaises(CheckpointSourceError) as wrong_claim:
-                self.store.inspect_checkpoint_source_preflight(
-                    mission_id=self.mission_id,
-                    pending_claim_id="asr0a.checkpoint-1-" + "0" * 64,
-                )
-            self.assertEqual(
-                wrong_claim.exception.code,
-                "checkpoint_source_pending_conflict",
             )
             self.assertEqual(
                 self.store.finalize_claimed_checkpoint_source(

@@ -1775,13 +1775,12 @@ class OwnerContentStorageMaintenanceReport:
 
 
 @dataclass(frozen=True, slots=True)
-class WorkspaceCheckpointSource:
-    """One reverified fixed-slot database source from a checkpoint handoff."""
+class WorkspaceCheckpointSourceMetadata:
+    """Validated checkpoint metadata, deliberately not a database byte proof."""
 
     path: Path
     state: str
     claim_id: str | None
-    source_incarnation: str
     mission_id: str
     checkpoint_id: str
     checkpoint_sha256: str
@@ -1799,7 +1798,6 @@ class WorkspaceCheckpointSource:
     root_digest_version: int
     migration_digest: str
     schema_object_digest: str
-    database_sha256: str
     byte_length: int
 
     def __post_init__(self) -> None:
@@ -1812,14 +1810,12 @@ class WorkspaceCheckpointSource:
         ):
             raise ValueError("checkpoint source claim identity is not portable")
         for value, label in (
-            (self.source_incarnation, "source incarnation"),
             (self.checkpoint_sha256, "checkpoint digest"),
             (self.source_root_identity, "source root identity"),
             (self.canonical_authority_digest, "canonical authority digest"),
             (self.root_digest, "root digest"),
             (self.migration_digest, "migration digest"),
             (self.schema_object_digest, "schema object digest"),
-            (self.database_sha256, "database digest"),
         ):
             if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
                 raise ValueError(f"checkpoint source {label} must be lowercase SHA-256")
@@ -1851,6 +1847,34 @@ class WorkspaceCheckpointSource:
         ):
             raise ValueError("checkpoint source numeric bindings are invalid")
 
+    def bind_database_digest(self, database_sha256: str) -> WorkspaceCheckpointSource:
+        """Bind a digest earned by the owning byte verifier, not a metadata read."""
+        body = {
+            "schema_version": "mathematical_research.checkpoint_source_incarnation.v1",
+            "database_sha256": database_sha256, "database_length": self.byte_length,
+            **{name: getattr(self, name) for name in (
+                "mission_id", "checkpoint_id", "checkpoint_sha256", "checkpoint_project_commit",
+                "project_id", "source_root_identity", "canonical_authority_digest",
+                "prior_writer_epoch", "prior_writer_owner", "project_commit", "root_digest",
+                "transition_head_digest")},
+        }
+        return WorkspaceCheckpointSource(**asdict(self), database_sha256=database_sha256,
+            source_incarnation=_digest(canonical_json_bytes(body)))
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceCheckpointSource(WorkspaceCheckpointSourceMetadata):
+    """One byte-verified fixed-slot database source from a checkpoint handoff."""
+
+    source_incarnation: str
+    database_sha256: str
+
+    def __post_init__(self) -> None:
+        WorkspaceCheckpointSourceMetadata.__post_init__(self)
+        for value in (self.source_incarnation, self.database_sha256):
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError("checkpoint source byte bindings must be lowercase SHA-256")
+
     def source_binding_payload(self) -> dict[str, Any]:
         """Return the path-free binding retained by pending ASR state and BackupSet."""
 
@@ -1872,6 +1896,40 @@ class WorkspaceCheckpointSource:
             "database_sha256": self.database_sha256,
             "database_length": self.byte_length,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceCheckpointSourceAdmission:
+    """Exact immutable claimed-file custody before its resumable byte proof."""
+
+    metadata: WorkspaceCheckpointSourceMetadata
+    file_identity: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if (type(self.metadata) is not WorkspaceCheckpointSourceMetadata
+                or self.metadata.state != "claimed" or not self.metadata.claim_id
+                or type(self.file_identity) is not tuple or len(self.file_identity) != 7
+                or any(type(value) is not int for value in self.file_identity)
+                or self.file_identity[2] != self.metadata.byte_length
+                or self.file_identity[6] != 1
+                or not stat.S_ISREG(self.file_identity[5])
+                or self.file_identity[5] & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)):
+            raise ValueError("checkpoint source admission requires exact immutable file custody")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {"schema": "research_core.checkpoint_source_admission.v1",
+            "metadata": {**asdict(self.metadata), "path": str(self.metadata.path)},
+            "file_identity": list(self.file_identity)}
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> WorkspaceCheckpointSourceAdmission:
+        if (set(value) != {"schema", "metadata", "file_identity"}
+                or value["schema"] != "research_core.checkpoint_source_admission.v1"
+                or not isinstance(value["metadata"], dict) or type(value["file_identity"]) is not list):
+            raise ValueError("checkpoint source admission has an invalid closed shape")
+        metadata = dict(value["metadata"])
+        metadata["path"] = Path(metadata["path"])
+        return cls(WorkspaceCheckpointSourceMetadata(**metadata), tuple(value["file_identity"]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -39025,7 +39083,14 @@ class WorkspaceStore:
     def _require_plain_checkpoint_source_file(path: Path) -> tuple[int, int]:
         return WorkspaceStore._checkpoint_source_file_identity(path)
 
-    def _checkpoint_source_from_file(
+    @staticmethod
+    def _checkpoint_source_pin(path: Path) -> tuple[int, ...]:
+        WorkspaceStore._checkpoint_source_file_identity(path)
+        entry = os.lstat(path)
+        return (entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns,
+                entry.st_ctime_ns, entry.st_mode, entry.st_nlink)
+
+    def _checkpoint_source_metadata_from_file(
         self,
         path: Path,
         *,
@@ -39033,8 +39098,9 @@ class WorkspaceStore:
         mission_id: str,
         claim_id: str | None,
         require_claimed_read_only: bool = True,
-    ) -> WorkspaceCheckpointSource:
+    ) -> WorkspaceCheckpointSourceMetadata:
         file_identity = self._require_plain_checkpoint_source_file(path)
+        pin = self._checkpoint_source_pin(path)
         connection = open_snapshot_connection(path)
         try:
             schema = verify_schema_contract(
@@ -39096,36 +39162,12 @@ class WorkspaceStore:
         finally:
             connection.close()
         self._checkpoint_source_file_identity(path, expected=file_identity)
-        database_sha256, byte_length = self._checkpoint_source_digest(
-            path,
-            expected_identity=file_identity,
-        )
-        source_body = {
-            "schema_version": "mathematical_research.checkpoint_source_incarnation.v1",
-            "database_sha256": database_sha256,
-            "database_length": byte_length,
-            "mission_id": mission_id,
-            "checkpoint_id": checkpoint_id,
-            "checkpoint_sha256": checkpoint_sha256,
-            "checkpoint_project_commit": checkpoint_commit,
-            "project_id": self.project_id,
-            "source_root_identity": str(metadata["root_identity"]),
-            "canonical_authority_digest": str(metadata["canonical_authority_digest"]),
-            "prior_writer_epoch": int(tail["epoch"]),
-            "prior_writer_owner": str(tail["owner"]),
-            "project_commit": int(metadata["current_project_commit"]),
-            "root_digest": str(metadata["current_root_digest"]),
-            "transition_head_digest": (
-                str(metadata["transition_head_digest"])
-                if metadata["transition_head_digest"] is not None
-                else None
-            ),
-        }
-        source = WorkspaceCheckpointSource(
+        if self._checkpoint_source_pin(path) != pin:
+            raise CheckpointSourceError("checkpoint_source_changed", "checkpoint source changed during metadata inspection")
+        source = WorkspaceCheckpointSourceMetadata(
             path=path.absolute(),
             state=state,
             claim_id=claim_id,
-            source_incarnation=_digest(canonical_json_bytes(source_body)),
             mission_id=mission_id,
             checkpoint_id=checkpoint_id,
             checkpoint_sha256=checkpoint_sha256,
@@ -39137,14 +39179,14 @@ class WorkspaceStore:
             prior_writer_owner=str(tail["owner"]),
             project_commit=int(metadata["current_project_commit"]),
             root_digest=str(metadata["current_root_digest"]),
-            transition_head_digest=source_body["transition_head_digest"],
+            transition_head_digest=(str(metadata["transition_head_digest"])
+                if metadata["transition_head_digest"] is not None else None),
             schema_version=schema.schema_version,
             operating_mode=str(metadata["operating_mode"]),
             root_digest_version=int(metadata["root_digest_version"]),
             migration_digest=schema.migration_digest,
             schema_object_digest=schema.schema_object_digest,
-            database_sha256=database_sha256,
-            byte_length=byte_length,
+            byte_length=pin[2],
         )
         self._checkpoint_source_file_identity(path, expected=file_identity)
         if state == "claimed" and require_claimed_read_only:
@@ -39156,9 +39198,23 @@ class WorkspaceStore:
                 )
         return source
 
+    def _checkpoint_source_from_file(
+        self, path: Path, *, state: str, mission_id: str, claim_id: str | None,
+        require_claimed_read_only: bool = True,
+    ) -> WorkspaceCheckpointSource:
+        """Full independent byte verification; metadata preflight does not call it."""
+        pin = self._checkpoint_source_pin(path)
+        metadata = self._checkpoint_source_metadata_from_file(path, state=state,
+            mission_id=mission_id, claim_id=claim_id,
+            require_claimed_read_only=require_claimed_read_only)
+        database_sha256, byte_length = self._checkpoint_source_digest(path, expected_identity=pin[:2])
+        if self._checkpoint_source_pin(path) != pin or byte_length != metadata.byte_length:
+            raise CheckpointSourceError("checkpoint_source_changed", "checkpoint source changed during byte verification")
+        return metadata.bind_database_digest(database_sha256)
+
     def _require_checkpoint_source_safe_in_live_store(
         self,
-        source: WorkspaceCheckpointSource,
+        source: WorkspaceCheckpointSourceMetadata,
     ) -> None:
         """Reject a published cut whose prior writer remained live after interruption."""
 
@@ -40290,7 +40346,7 @@ class WorkspaceStore:
         return source
 
     @staticmethod
-    def _checkpoint_source_claim_id(source: WorkspaceCheckpointSource) -> str:
+    def _checkpoint_source_claim_id(source: WorkspaceCheckpointSourceMetadata) -> str:
         return (
             f"asr0a.checkpoint-{source.checkpoint_project_commit}-"
             f"{source.checkpoint_sha256}"
@@ -40385,7 +40441,7 @@ class WorkspaceStore:
             latest_source = None
             claimed_source = None
             if latest_path.exists() or latest_path.is_symlink():
-                latest_source = self._checkpoint_source_from_file(
+                latest_source = self._checkpoint_source_metadata_from_file(
                     latest_path,
                     state="latest_unclaimed",
                     mission_id=mission_id,
@@ -40395,7 +40451,7 @@ class WorkspaceStore:
             if claimed_path.exists() or claimed_path.is_symlink():
                 effective_claim_id = pending_claim_id
                 if effective_claim_id is None:
-                    unbound_claimed = self._checkpoint_source_from_file(
+                    unbound_claimed = self._checkpoint_source_metadata_from_file(
                         claimed_path,
                         state="latest_unclaimed",
                         mission_id=mission_id,
@@ -40404,7 +40460,7 @@ class WorkspaceStore:
                     effective_claim_id = self._checkpoint_source_claim_id(
                         unbound_claimed
                     )
-                claimed_source = self._checkpoint_source_from_file(
+                claimed_source = self._checkpoint_source_metadata_from_file(
                     claimed_path,
                     state="claimed",
                     mission_id=mission_id,
@@ -40441,7 +40497,7 @@ class WorkspaceStore:
             # matches and exposes ``latest_source`` for deterministic replay.
 
             def projection(
-                source: WorkspaceCheckpointSource | None,
+                source: WorkspaceCheckpointSourceMetadata | None,
             ) -> Mapping[str, Any] | None:
                 if source is None:
                     return None
@@ -40503,6 +40559,99 @@ class WorkspaceStore:
                 expected_source_incarnation=None,
             )
 
+    def claim_checkpoint_source_admission_for_pending(
+        self, *, mission_id: str, claim_id: str,
+    ) -> WorkspaceCheckpointSourceAdmission:
+        """Claim validated metadata/custody; the export owner must still hash bytes.
+
+        The short source lease covers metadata, chmod, atomic rename and sync.
+        It is not held while the export owner advances its durable hash cursor.
+        """
+        if not _CHECKPOINT_SOURCE_CLAIM_RE.fullmatch(claim_id):
+            raise ValueError("checkpoint source claim identity is not portable")
+        with self._checkpoint_source_operation():
+            claimed = self._checkpoint_source_path(claimed=True)
+            existing_claim = claimed.exists() or claimed.is_symlink()
+            if not existing_claim:
+                latest = self._checkpoint_source_metadata_from_file(
+                    self._checkpoint_source_path(claimed=False), state="latest_unclaimed",
+                    mission_id=mission_id, claim_id=None)
+                if claim_id != self._checkpoint_source_claim_id(latest):
+                    raise CheckpointSourceError("checkpoint_source_claim_binding_mismatch",
+                        "checkpoint source claim differs from its deterministic checkpoint identity")
+                self._require_checkpoint_source_safe_in_live_store(latest)
+                before = self._checkpoint_source_pin(latest.path)
+                self._move_checkpoint_source_to_claimed(latest.path, claimed)
+                after = self._checkpoint_source_pin(claimed)
+                if before[:4] != after[:4]:
+                    raise CheckpointSourceError("checkpoint_source_changed", "checkpoint source bytes changed during claim")
+                current = self._checkpoint_source_metadata_from_file(claimed, state="claimed",
+                    mission_id=mission_id, claim_id=claim_id)
+                if current != replace(latest, path=claimed.absolute(), state="claimed", claim_id=claim_id):
+                    raise CheckpointSourceError("checkpoint_source_changed", "checkpoint source metadata changed during claim")
+            admission = self._inspect_claimed_checkpoint_source_admission_locked(mission_id=mission_id, claim_id=claim_id)
+            if existing_claim:
+                # The prior atomic rename may have preceded a failed directory
+                # sync. Authenticate the same claim, then earn its durability.
+                self._fsync_checkpoint_source_directory(self.paths.recovery)
+            return admission
+
+    def _inspect_claimed_checkpoint_source_admission_locked(
+        self, *, mission_id: str, claim_id: str,
+    ) -> WorkspaceCheckpointSourceAdmission:
+        path = self._checkpoint_source_path(claimed=True)
+        pin = self._checkpoint_source_pin(path)
+        metadata = self._checkpoint_source_metadata_from_file(path, state="claimed",
+            mission_id=mission_id, claim_id=claim_id)
+        if claim_id != self._checkpoint_source_claim_id(metadata):
+            raise CheckpointSourceError("checkpoint_source_claim_binding_mismatch",
+                "claimed checkpoint source differs from its deterministic pending identity")
+        self._require_checkpoint_source_safe_in_live_store(metadata)
+        if self._checkpoint_source_pin(path) != pin:
+            raise CheckpointSourceError("checkpoint_source_changed", "claimed source changed during admission")
+        return WorkspaceCheckpointSourceAdmission(metadata, pin)
+
+    def inspect_claimed_checkpoint_source_admission_for_pending(
+        self, *, mission_id: str, claim_id: str,
+    ) -> WorkspaceCheckpointSourceAdmission:
+        if not _CHECKPOINT_SOURCE_CLAIM_RE.fullmatch(claim_id):
+            raise ValueError("checkpoint source claim identity is not portable")
+        with self._checkpoint_source_operation():
+            return self._inspect_claimed_checkpoint_source_admission_locked(mission_id=mission_id, claim_id=claim_id)
+
+    def verify_checkpoint_source_admission(self, admission: WorkspaceCheckpointSourceAdmission) -> None:
+        """Revalidate retained exact claim metadata/custody without rehashing it."""
+        if type(admission) is not WorkspaceCheckpointSourceAdmission:
+            raise ValueError("checkpoint source admission has another type")
+        current = self.inspect_claimed_checkpoint_source_admission_for_pending(
+            mission_id=admission.metadata.mission_id, claim_id=admission.metadata.claim_id)
+        if current != admission:
+            raise CheckpointSourceError("checkpoint_source_changed", "retained checkpoint source admission changed")
+
+    def _move_checkpoint_source_to_claimed(self, latest: Path, claimed: Path) -> None:
+        """The sole chmod/noreplace-rename owner, shared by both claim paths."""
+        latest_identity = self._require_plain_checkpoint_source_file(latest)
+        mode = stat.S_IMODE(os.lstat(latest).st_mode)
+        os.chmod(latest, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+        self._checkpoint_source_file_identity(latest, expected=latest_identity)
+        try:
+            if claimed.exists() or claimed.is_symlink():
+                raise CheckpointSourceError("checkpoint_source_claim_conflict",
+                    "claimed checkpoint source appeared during atomic claim")
+            self._checkpoint_source_file_identity(latest, expected=latest_identity)
+            self._rename_checkpoint_source_noreplace(latest, claimed)
+        except BaseException:
+            if latest.exists() or latest.is_symlink():
+                try:
+                    self._checkpoint_source_file_identity(latest, expected=latest_identity)
+                except CheckpointSourceError:
+                    pass
+                else:
+                    os.chmod(latest, mode | stat.S_IWUSR)
+            raise
+        self._checkpoint_source_file_identity(claimed, expected=latest_identity)
+        self._fsync_checkpoint_source_directory(self.paths.recovery)
+
     def _claim_checkpoint_source_locked(
         self,
         *,
@@ -40555,32 +40704,7 @@ class WorkspaceStore:
             )
         self._require_checkpoint_source_safe_in_live_store(latest_source)
         latest = latest_source.path
-        latest_identity = self._require_plain_checkpoint_source_file(latest)
-        mode = stat.S_IMODE(os.lstat(latest).st_mode)
-        os.chmod(latest, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
-        self._checkpoint_source_file_identity(latest, expected=latest_identity)
-        try:
-            if claimed.exists() or claimed.is_symlink():
-                raise CheckpointSourceError(
-                    "checkpoint_source_claim_conflict",
-                    "claimed checkpoint source appeared during atomic claim",
-                )
-            self._checkpoint_source_file_identity(latest, expected=latest_identity)
-            self._rename_checkpoint_source_noreplace(latest, claimed)
-        except BaseException:
-            if latest.exists() or latest.is_symlink():
-                try:
-                    self._checkpoint_source_file_identity(
-                        latest,
-                        expected=latest_identity,
-                    )
-                except CheckpointSourceError:
-                    pass
-                else:
-                    os.chmod(latest, mode | stat.S_IWUSR)
-            raise
-        self._checkpoint_source_file_identity(claimed, expected=latest_identity)
-        self._fsync_checkpoint_source_directory(self.paths.recovery)
+        self._move_checkpoint_source_to_claimed(latest, claimed)
         source = self._checkpoint_source_from_file(
             claimed,
             state="claimed",
@@ -40684,6 +40808,60 @@ class WorkspaceStore:
                 expected=source_identity,
             )
             source.path.unlink()
+            self._fsync_checkpoint_source_directory(self.paths.recovery)
+            return "finalized"
+
+    def finalize_claimed_checkpoint_source_from_verified_export(
+        self, *, mission_id: str, claim_id: str, source_binding: Mapping[str, Any],
+        expected_file_identity: Sequence[int],
+        fault_hook: Callable[[str, Path, Any], None] | None = None,
+    ) -> str:
+        """Finalize an accepted byte-verified export without rereading its payload.
+
+        The transfer owner authenticates the completed receiver and retained
+        export before calling here. Only that export's exact immutable file pin
+        may reuse its earned digest. This is not a general digest-cache lookup.
+        Windows interrupted read-only-bit removal retains the independent
+        byte-verification fallback; the ASR source host is POSIX.
+        """
+        if (not _CHECKPOINT_SOURCE_CLAIM_RE.fullmatch(claim_id)
+                or source_binding.get("mission_id") != mission_id
+                or source_binding.get("project_id") != self.project_id
+                or source_binding.get("source_root_identity") != self.paths.root_identity
+                or not isinstance(source_binding.get("source_incarnation"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", source_binding["source_incarnation"]) is None
+                or not isinstance(source_binding.get("database_sha256"), str)
+                or re.fullmatch(r"[0-9a-f]{64}", source_binding["database_sha256"]) is None
+                or len(expected_file_identity) != 7
+                or any(type(value) is not int for value in expected_file_identity)
+                or expected_file_identity[2] != source_binding.get("database_length")
+                or expected_file_identity[6] != 1
+                or not stat.S_ISREG(expected_file_identity[5])
+                or expected_file_identity[5] & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)):
+            raise ValueError("finalized checkpoint requires one exact verified export binding")
+        if os.name == "nt":
+            return self.finalize_claimed_checkpoint_source(mission_id=mission_id,
+                expected_source_incarnation=source_binding["source_incarnation"], claim_id=claim_id,
+                fault_hook=fault_hook)
+        with self._checkpoint_source_operation():
+            claimed = self._checkpoint_source_path(claimed=True)
+            if not claimed.exists() and not claimed.is_symlink():
+                # A prior unlink may have succeeded before its directory sync
+                # failed. Replay must earn deletion durability before success.
+                self._fsync_checkpoint_source_directory(self.paths.recovery)
+                return "already_absent"
+            admission = self._inspect_claimed_checkpoint_source_admission_locked(
+                mission_id=mission_id, claim_id=claim_id)
+            source = admission.metadata.bind_database_digest(source_binding["database_sha256"])
+            if (admission.file_identity != tuple(expected_file_identity)
+                    or source.source_binding_payload() != dict(source_binding)):
+                raise CheckpointSourceError("checkpoint_source_identity_mismatch",
+                    "claimed source differs from the accepted immutable export")
+            if fault_hook is not None:
+                fault_hook("before_checkpoint_source_finalize_unlink", claimed, source)
+            if self._checkpoint_source_pin(claimed) != admission.file_identity:
+                raise CheckpointSourceError("checkpoint_source_changed", "claimed source changed before finalization")
+            claimed.unlink()
             self._fsync_checkpoint_source_directory(self.paths.recovery)
             return "finalized"
 

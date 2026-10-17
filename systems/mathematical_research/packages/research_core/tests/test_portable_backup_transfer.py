@@ -4,6 +4,8 @@ Select the named method explicitly: the small native fixture is inherited only
 to prepare real source history, not to add another qualification matrix.
 """
 import hashlib
+from contextlib import closing
+from dataclasses import replace
 import os
 from pathlib import Path
 import sqlite3
@@ -15,6 +17,7 @@ from research_core import native_store as native
 from research_core import workspace_backup_transfer as transfer
 from research_core import workspace_recovery as recovery
 from research_core import workspace_store as store_module
+from research_core import workspace_schema as schema
 from research_core.evidence_store import EvidenceCAS
 from research_core.json_support import canonical_json_bytes, loads_strict_json_object
 from research_core.workspace_paths import attest_current_principal, stable_principal_owner_binding
@@ -40,12 +43,15 @@ class PortableBackupTransferTests(_NativeFixture):
                 handoff = self.fixture.publish_checkpoint_source(writer, checkpoint)
                 self.assertIsNotNone(handoff.source)
                 claim_id = self.fixture.checkpoint_source_claim_id(handoff.source)
-                source = store.claim_checkpoint_source_for_pending(mission_id=self.fixture.mission_id,
-                    claim_id=claim_id)
+                reference_source = handoff.source
+                with patch.object(store_module.WorkspaceStore, "_checkpoint_source_digest",
+                        side_effect=AssertionError("metadata claim hashed the database")):
+                    admission = store.claim_checkpoint_source_admission_for_pending(
+                        mission_id=self.fixture.mission_id, claim_id=claim_id)
                 self.fixture.release_writer(handoff.successor_lease)
                 release_root, release_sha = self.fixture.installed_release_fixture()
 
-            source_pin = transfer._identity(transfer._plain(source.path, protected=True))
+            source_pin = transfer._identity(transfer._plain(admission.metadata.path, protected=True))
             # The tested source owner must borrow the real claim, never invoke
             # either prior source-side database-copy route or a broad audit.
             with (patch.object(store_module.WorkspaceStore, "export_checkpoint_source",
@@ -55,11 +61,95 @@ class PortableBackupTransferTests(_NativeFixture):
                   patch.object(store_module.WorkspaceStore, "verify_integrity",
                     side_effect=AssertionError("borrowed source ran a full Store audit")),
                   patch.object(recovery, "_sqlite_integrity",
-                    side_effect=AssertionError("borrowed source ran SQLite integrity audit"))):
-                export = transfer.prepare_claimed_checkpoint_export(store=store, cas=cas,
-                    checkpoint_source=source, operation_root=source_operation,
-                    installed_release_root=release_root, executing_release_sha=release_sha,
-                    operation_id=uuid.uuid4().hex)
+                    side_effect=AssertionError("borrowed source ran SQLite integrity audit")),
+                  patch.object(store_module.WorkspaceStore, "_checkpoint_source_digest",
+                    side_effect=AssertionError("borrowed prepare repeated whole-file hashing")),
+                  closing(sqlite3.connect(":memory:", isolation_level=None,
+                    factory=schema._WorkspaceConnection)) as hashes):
+                hashes._native_store_bridge = native.NativeConnection(hashes,
+                    library_binding=(os.environ["RH_NATIVE_INDEX_LIBRARY"], os.environ["RH_NATIVE_INDEX_SHA256"]))
+                operation_id = uuid.uuid4().hex
+
+                def prepare_session():
+                    return transfer.ClaimedCheckpointPreparation(store=store, cas=cas,
+                        checkpoint_admission=admission, operation_root=source_operation,
+                        installed_release_root=release_root, executing_release_sha=release_sha,
+                        operation_id=operation_id, hash_connection=hashes)
+
+                hash_step = transfer.sha256_step
+                hashed_bytes = []
+
+                def counted_step(connection, state, chunk, final):
+                    hashed_bytes.append(len(chunk))
+                    return hash_step(connection, state, chunk, final)
+
+                with patch.object(transfer, "sha256_step", side_effect=counted_step):
+                    preparation = prepare_session()
+                    initial = loads_strict_json_object((source_operation / "progress.json").read_bytes())
+                    self.assertEqual((initial["phase"], initial["completed_bytes"]), ("source_hash", 0))
+                    self.assertEqual(initial["repeated_work_scope"], "one_source_hash_chunk")
+                    self.assertNotIn("hash_state", initial)
+                    with self.assertRaises(recovery.RecoveryError):
+                        _ = preparation.source
+                    with self.assertRaises(recovery.RecoveryError):
+                        preparation.step(byte_budget=transfer.MAX_CHUNK + 1)
+                    first_hash = preparation.step(byte_budget=4096)
+                    self.assertEqual(first_hash["completed_bytes"], 4096)
+                    self.assertEqual(first_hash["total_bytes"], admission.metadata.byte_length)
+                    with self.assertRaises(store_module.CheckpointSourceError):
+                        store.verify_checkpoint_source_admission(replace(admission,
+                            file_identity=(admission.file_identity[0], admission.file_identity[1] + 1,
+                                *admission.file_identity[2:])))
+                    cursor_path = source_operation / "hash-cursor.json"
+                    saved_cursor = loads_strict_json_object(cursor_path.read_bytes())
+                    transfer._save(cursor_path, {**saved_cursor, "binding_sha256": "0" * 64})
+                    with self.assertRaises(recovery.RecoveryError):
+                        preparation.step(byte_budget=4096)
+                    transfer._save(cursor_path, saved_cursor)
+                    with self.assertRaises(recovery.RecoveryError):
+                        transfer.ClaimedCheckpointPreparation(store=store, cas=cas,
+                            checkpoint_admission=admission, operation_root=source_operation,
+                            installed_release_root=release_root, executing_release_sha=release_sha,
+                            operation_id=uuid.uuid4().hex, hash_connection=hashes)
+                    save = transfer._save
+                    interrupted_hash = []
+
+                    def interrupt_hash(path, value):
+                        if (Path(path) == source_operation / "hash-cursor.json"
+                                and value.get("offset", 0) > 4096 and not interrupted_hash):
+                            interrupted_hash.append(True)
+                            raise RuntimeError("fixture hash interruption before cursor")
+                        return save(path, value)
+
+                    with patch.object(transfer, "_save", side_effect=interrupt_hash):
+                        with self.assertRaisesRegex(RuntimeError, "fixture hash interruption"):
+                            preparation.step(byte_budget=4096)
+                    self.assertEqual(interrupted_hash, [True])
+                    preparation = prepare_session()
+                    progress_records = []
+
+                    def observe_progress(path, value):
+                        if Path(path) == source_operation / "progress.json":
+                            progress_records.append(dict(value))
+                        return save(path, value)
+
+                    with patch.object(transfer, "_save", side_effect=observe_progress):
+                        for _ in range(2 + admission.metadata.byte_length // transfer.MAX_CHUNK):
+                            if preparation.step()["phase"] == "complete":
+                                break
+                        else:
+                            self.fail("finite claimed source hash did not complete")
+                    metadata_progress = [item for item in progress_records if item["phase"] == "source_metadata"]
+                    self.assertEqual(len(metadata_progress), 1)
+                    self.assertIsNone(metadata_progress[0]["maximum_repeated_bytes"])
+                    self.assertEqual(metadata_progress[0]["repeated_work_scope"], "closure_and_cas_verification_phase")
+                    source, export = preparation.source, preparation.export
+                    # One source pass, plus only the interrupted 4-KiB unit.
+                    self.assertEqual(sum(hashed_bytes), source.byte_length + 4096)
+                    self.assertEqual(source.source_binding_payload(), reference_source.source_binding_payload())
+                    self.assertEqual(source.database_sha256, reference_source.database_sha256)
+                    self.assertEqual(prepare_session().step()["phase"], "complete")
+                    self.assertEqual(sum(hashed_bytes), source.byte_length + 4096)
             export_sha = hashlib.sha256(canonical_json_bytes(export)).hexdigest()
             sender = transfer.ClaimedCheckpointExport(store=store, operation_root=source_operation,
                 expected_export_sha256=export_sha)
@@ -126,7 +216,63 @@ class PortableBackupTransferTests(_NativeFixture):
                 forged["backup_manifest_sha256"] = hashlib.sha256(canonical_json_bytes(forged_body)).hexdigest()
                 with self.assertRaises(recovery.RecoveryError):
                     transfer.complete_checkpoint_manifest(export, forged)
+                with self.assertRaises(recovery.RecoveryError):
+                    transfer.finalize_claimed_checkpoint_export(store=store, export=export, receipt=forged)
                 with self._changed_small_file(receiver.final / "workspace.sqlite3"):
                     with self.assertRaises(recovery.RecoveryError):
                         receiver.step(sender.read_chunk)
             self.assertEqual(transfer._identity(transfer._plain(source.path, protected=True)), source_pin)
+            # Source finalization deliberately uses Core metadata readers; the
+            # portable receiver's no-SQLite restriction above does not apply.
+            with patch.object(store_module.WorkspaceStore, "_checkpoint_source_digest",
+                    side_effect=AssertionError("finalization repeated full source hashing")):
+                wrong_pin = [*source_pin]
+                wrong_pin[1] += 1
+                with self.assertRaises(store_module.CheckpointSourceError):
+                    store.finalize_claimed_checkpoint_source_from_verified_export(
+                        mission_id=source.mission_id, claim_id=source.claim_id,
+                        source_binding=source.source_binding_payload(), expected_file_identity=wrong_pin)
+
+                def interrupt_finalize(_phase, _path, _source):
+                    raise RuntimeError("fixture interruption before source unlink")
+
+                with self.assertRaisesRegex(RuntimeError, "before source unlink"):
+                    store.finalize_claimed_checkpoint_source_from_verified_export(
+                        mission_id=source.mission_id, claim_id=source.claim_id,
+                        source_binding=source.source_binding_payload(), expected_file_identity=source_pin,
+                        fault_hook=interrupt_finalize)
+                self.assertTrue(source.path.exists())
+                sync_directory = store._fsync_checkpoint_source_directory
+
+                def fail_deletion_sync(directory):
+                    self.assertEqual(directory, paths.recovery)
+                    self.assertFalse(source.path.exists())
+                    raise OSError("fixture interruption after source unlink before directory sync")
+
+                with patch.object(store_module.WorkspaceStore, "_fsync_checkpoint_source_directory",
+                        side_effect=fail_deletion_sync) as failed_sync:
+                    # The accepted source is unlinked, but success is withheld
+                    # until the containing directory has actually been synced.
+                    with self.assertRaisesRegex(OSError, "after source unlink"):
+                        transfer.finalize_claimed_checkpoint_export(
+                            store=store, export=export, receipt=receipt)
+                    self.assertFalse(source.path.exists())
+                    failed_sync.assert_called_once_with(paths.recovery)
+                    # An absent-file replay must retry durability, not turn
+                    # the same failed sync into an already_absent success.
+                    with self.assertRaisesRegex(OSError, "after source unlink"):
+                        transfer.finalize_claimed_checkpoint_export(
+                            store=store, export=export, receipt=receipt)
+                    self.assertEqual(failed_sync.call_count, 2)
+
+                with patch.object(store_module.WorkspaceStore, "_fsync_checkpoint_source_directory",
+                        wraps=sync_directory) as replay_sync:
+                    accepted, disposition = transfer.finalize_claimed_checkpoint_export(
+                        store=store, export=export, receipt=receipt)
+                    self.assertEqual(accepted.manifest_sha256, manifest.manifest_sha256)
+                    self.assertEqual(disposition, "already_absent")
+                    replay_sync.assert_called_once_with(paths.recovery)
+                    self.assertEqual(transfer.finalize_claimed_checkpoint_export(
+                        store=store, export=export, receipt=receipt)[1], "already_absent")
+                    self.assertEqual(replay_sync.call_count, 2)
+            self.assertFalse(source.path.exists())

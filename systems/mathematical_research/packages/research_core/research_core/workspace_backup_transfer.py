@@ -36,13 +36,14 @@ from .retained_rebuild_native import sha256_step
 from .workspace_operation_lease import acquire_kernel_lease
 from .workspace_paths import WorkspacePaths, normalize_logical_path
 from .workspace_schema import open_immutable_snapshot_connection
-from .workspace_store import WorkspaceCheckpointSource, WorkspaceStore
+from .workspace_store import WorkspaceCheckpointSource, WorkspaceCheckpointSourceAdmission, WorkspaceStore
 
 EXPORT_SCHEMA = "research_core.workspace_backup_export.v1"
 RECEIPT_SCHEMA = "research_core.workspace_backup_transfer.v1"
 ADMISSION_SCHEMA = "research_core.workspace_backup_export_admission.v1"
 CHECKPOINT_EXPORT_SCHEMA = "research_core.workspace_checkpoint_export.v1"
 PORTABLE_RECEIPT_SCHEMA = "research_core.workspace_backup_portable_receive.v1"
+CHECKPOINT_PREPARE_SCHEMA = "research_core.workspace_checkpoint_prepare.v1"
 MAX_CHUNK = 64 * 1024 * 1024
 MAX_METADATA = 32 * 1024 * 1024
 RESERVE = 2 * 1024 ** 3
@@ -625,10 +626,141 @@ class BackupReceiver:
         self._save_state(state)
 
 
+class ClaimedCheckpointPreparation:
+    """One exact immutable claimed-file hash, checkpointed in <=64 MiB units.
+
+    This operation borrows the fixed claimed artifact, not a stopped live Store.
+    Its private admission/cursor are computation custody, not a source digest
+    cache. A completed, byte-bound source and offer exist only after the real
+    SHA-256 is complete. Neither an interruption nor replay reclaims a new file.
+    """
+    def __init__(self, *, store: WorkspaceStore, cas: EvidenceCAS,
+            checkpoint_admission: WorkspaceCheckpointSourceAdmission,
+            operation_root: Path | str, installed_release_root: Path | str,
+            executing_release_sha: str, operation_id: str, hash_connection: sqlite3.Connection):
+        from .mission_attempt_runtime import installed_release_source_digest
+        validate_id(operation_id)
+        if not isinstance(store, WorkspaceStore) or cas.root != store.paths.root:
+            _fail("checkpoint preparation requires its owning Store and CAS")
+        store.verify_checkpoint_source_admission(checkpoint_admission)
+        self.store, self.cas, self.admission = store, cas, checkpoint_admission
+        self.root, self.release = _path(operation_root), _path(installed_release_root)
+        self.root_identity = _private_root(self.root)
+        _disjoint(self.root, store.paths.root)
+        self.release_sha, self.operation_id, self.connection = executing_release_sha, operation_id, hash_connection
+        self._source: WorkspaceCheckpointSource | None = None
+        self._export: dict[str, Any] | None = None
+        self._custody()
+        record = self.release / ".vector-mosaic-rh-mission-release.json"
+        self.prepared = {"schema": CHECKPOINT_PREPARE_SCHEMA, "operation_id": operation_id,
+            "operation_root_identity": self.root_identity, "admission": checkpoint_admission.to_mapping(),
+            "release": {"root": str(self.release), "sha": executing_release_sha,
+                "record_sha256": recovery._sha256_file(record)[0],
+                "bundle_sha256": installed_release_source_digest(self.release, executing_release_sha)}}
+        self.binding = _sha(self.prepared)
+        with acquire_kernel_lease(self.root / "operation.lock", format_name=CHECKPOINT_EXPORT_SCHEMA,
+                                  scope={"operation_id": operation_id}):
+            _write_once(self.root / "prepared.json", canonical_json_bytes(self.prepared))
+            if not (self.root / "progress.json").exists():
+                cursor_path = self.root / "hash-cursor.json"
+                cursor = _small(cursor_path) if cursor_path.exists() else {"binding_sha256": self.binding, "offset": 0}
+                if (cursor.get("binding_sha256") != self.binding or type(cursor.get("offset")) is not int
+                        or not 0 <= cursor["offset"] <= self.admission.metadata.byte_length):
+                    _fail("checkpoint progress cursor differs from its admission")
+                published = (self.root / "export.json").exists()
+                self._progress("source_metadata" if published or cursor.get("digest") is not None else "source_hash",
+                    self.admission.metadata.byte_length if published else cursor["offset"])
+
+    def _custody(self) -> None:
+        self.store.paths.revalidate_physical(require_root=True, require_database=True)
+        if (_private_root(self.root) != self.root_identity
+                or self.admission.metadata.path != self.store._checkpoint_source_path(claimed=True)
+                or tuple(_identity(_plain(self.admission.metadata.path, protected=True))) != self.admission.file_identity):
+            _fail("claimed checkpoint custody changed")
+        _sidecar_free(self.admission.metadata.path)
+
+    def _progress(self, phase: str, offset: int) -> dict[str, Any]:
+        progress = {"schema": CHECKPOINT_PREPARE_SCHEMA, "operation_id": self.operation_id,
+            "binding_sha256": self.binding, "phase": phase, "completed_bytes": offset,
+            "total_bytes": self.admission.metadata.byte_length,
+            "maximum_repeated_bytes": MAX_CHUNK if phase == "source_hash" else 0 if phase == "complete" else None,
+            "repeated_work_scope": ("one_source_hash_chunk" if phase == "source_hash" else "none"
+                if phase == "complete" else "closure_and_cas_verification_phase"),
+            "source_export_sha256": _sha(self._export) if self._export is not None else None}
+        _save(self.root / "progress.json", progress)
+        return progress
+
+    @property
+    def source(self) -> WorkspaceCheckpointSource:
+        if self._source is None:
+            _fail("checkpoint preparation has no completed byte-bound source")
+        return self._source
+
+    @property
+    def export(self) -> dict[str, Any]:
+        if self._export is None:
+            _fail("checkpoint preparation has no completed source offer")
+        return self._export
+
+    def step(self, *, byte_budget: int = MAX_CHUNK) -> dict[str, Any]:
+        if type(byte_budget) is not int or not 1 <= byte_budget <= MAX_CHUNK:
+            _fail("invalid checkpoint hash byte budget")
+        self._custody()
+        if _small(self.root / "prepared.json") != self.prepared:
+            _fail("checkpoint preparation binding changed")
+        length = self.admission.metadata.byte_length
+        export_path = self.root / "export.json"
+        with acquire_kernel_lease(self.root / "operation.lock", format_name=CHECKPOINT_EXPORT_SCHEMA,
+                                  scope={"operation_id": self.operation_id}):
+            if export_path.exists():
+                existing = _small(export_path)
+                digest, offset = existing["files"][0]["sha256"], length
+            else:
+                cursor_path = self.root / "hash-cursor.json"
+                state = _small(cursor_path) if cursor_path.exists() else {
+                    "binding_sha256": self.binding, "offset": 0, "hash_state": None, "digest": None}
+                if (set(state) != {"binding_sha256", "offset", "hash_state", "digest"}
+                        or state["binding_sha256"] != self.binding or type(state["offset"]) is not int
+                        or not 0 <= state["offset"] <= length
+                        or (state["hash_state"] is None) != (state["offset"] == 0)
+                        or state["digest"] is not None and state["offset"] != length):
+                    _fail("checkpoint hash cursor differs from its admitted extent")
+                offset = state["offset"]
+                raw_state = None if state["hash_state"] is None else bytes.fromhex(state["hash_state"])
+                if raw_state is not None and int.from_bytes(raw_state[16:24], "big") != offset:
+                    _fail("checkpoint hash cursor offset differs from native state")
+                if state["digest"] is None:
+                    amount = min(byte_budget, length - offset)
+                    raw = _read_chunk(self.admission.metadata.path, offset, amount,
+                        list(self.admission.file_identity), protected=True)
+                    new_state, final = sha256_step(self.connection, raw_state, raw, final=offset + amount == length)
+                    offset += amount
+                    state.update(offset=offset, hash_state=new_state.hex(),
+                        digest=None if final is None else final.hex())
+                    _save(cursor_path, state)
+                else:
+                    # The native owner supports terminal empty readback and
+                    # validates the retained state, without rereading payload.
+                    _validated, final = sha256_step(self.connection, raw_state, b"", final=True)
+                    if final is None or final.hex() != state["digest"]:
+                        _fail("checkpoint hash terminal digest differs")
+                digest = state["digest"]
+        if digest is not None:
+            self._progress("source_metadata", offset)
+            self.store.verify_checkpoint_source_admission(self.admission)
+            self._source = self.admission.metadata.bind_database_digest(digest)
+            self._export = prepare_claimed_checkpoint_export(store=self.store, cas=self.cas,
+                checkpoint_source=self._source, operation_root=self.root, installed_release_root=self.release,
+                executing_release_sha=self.release_sha, operation_id=self.operation_id,
+                _verified_admission=self.admission, _verified_hash_connection=self.connection)
+        return self._progress("complete" if self._export is not None else "source_hash", offset)
+
+
 def prepare_claimed_checkpoint_export(*, store: WorkspaceStore, cas: EvidenceCAS,
         checkpoint_source: WorkspaceCheckpointSource, operation_root: Path | str,
         installed_release_root: Path | str, executing_release_sha: str,
-        operation_id: str) -> dict[str, Any]:
+        operation_id: str, _verified_admission: WorkspaceCheckpointSourceAdmission | None = None,
+        _verified_hash_connection: sqlite3.Connection | None = None) -> dict[str, Any]:
     """Borrow the real pending-bound checkpoint; create no source-side DB copy.
 
     The source owner retains its claimed artifact until the ordinary backup
@@ -665,9 +797,34 @@ def prepare_claimed_checkpoint_export(*, store: WorkspaceStore, cas: EvidenceCAS
                 if _identity(_plain(Path(item["source_path"]), protected=True)) != item["identity"]:
                     _fail("claimed export source changed before replay")
             return export
-        source = store.inspect_checkpoint_source(mission_id=checkpoint_source.mission_id,
-            expected_source_incarnation=checkpoint_source.source_incarnation,
-            claim_id=checkpoint_source.claim_id)
+        if _verified_admission is None:
+            source = store.inspect_checkpoint_source(mission_id=checkpoint_source.mission_id,
+                expected_source_incarnation=checkpoint_source.source_incarnation,
+                claim_id=checkpoint_source.claim_id)
+        else:
+            prepared = _small(root / "prepared.json")
+            cursor = _small(root / "hash-cursor.json")
+            if (prepared.get("schema") != CHECKPOINT_PREPARE_SCHEMA
+                    or prepared.get("operation_id") != operation_id
+                    or prepared.get("operation_root_identity") != _private_root(root)
+                    or prepared.get("admission") != _verified_admission.to_mapping()
+                    or prepared.get("release", {}).get("root") != str(release)
+                    or prepared.get("release", {}).get("sha") != executing_release_sha
+                    or cursor.get("binding_sha256") != _sha(prepared)
+                    or cursor.get("offset") != checkpoint_source.byte_length
+                    or cursor.get("digest") != checkpoint_source.database_sha256
+                    or not isinstance(cursor.get("hash_state"), str) or _verified_hash_connection is None):
+                _fail("claimed export has no exact completed hash computation")
+            state = bytes.fromhex(cursor["hash_state"])
+            if int.from_bytes(state[16:24], "big") != checkpoint_source.byte_length:
+                _fail("completed native hash extent differs from the source")
+            _state, digest = sha256_step(_verified_hash_connection, state, b"", final=True)
+            if digest is None or digest.hex() != checkpoint_source.database_sha256:
+                _fail("completed native hash state differs from the source digest")
+            store.verify_checkpoint_source_admission(_verified_admission)
+            source = _verified_admission.metadata.bind_database_digest(checkpoint_source.database_sha256)
+            if source != checkpoint_source:
+                _fail("completed hash differs from its source admission")
         if source.source_binding_payload() != checkpoint_source.source_binding_payload():
             _fail("checkpoint source changed before borrowed export")
         database = source.path
@@ -751,6 +908,27 @@ class ClaimedCheckpointExport:
         if item is None:
             _fail("chunk does not name an exported member")
         return _export_chunk(item, offset, length)
+
+
+def finalize_claimed_checkpoint_export(*, store: WorkspaceStore, export: Mapping[str, Any],
+        receipt: Mapping[str, Any]) -> tuple[recovery.BackupManifest, str]:
+    """Use accepted receiver proof plus unchanged source custody, not another scan.
+
+    The caller must load the retained export through its independently pinned
+    pending offer, as for acceptance. Source deletion stays in the Store owner.
+    """
+    manifest = complete_checkpoint_manifest(export, receipt)
+    source = manifest.checkpoint_source
+    item = export["files"][0]
+    if (source is None or item["path"] != "workspace.sqlite3"
+            or item["source_path"] != str(store._checkpoint_source_path(claimed=True))
+            or item["sha256"] != manifest.sqlite_sha256 or item["length"] != manifest.sqlite_length
+            or export["claim_id"] != manifest.backup_id):
+        _fail("accepted checkpoint export names another source artifact")
+    disposition = store.finalize_claimed_checkpoint_source_from_verified_export(
+        mission_id=source.mission_id, claim_id=export["claim_id"],
+        source_binding=source.to_payload(), expected_file_identity=item["identity"])
+    return manifest, disposition
 
 
 def complete_checkpoint_manifest(export: Mapping[str, Any], receipt: Mapping[str, Any]) -> recovery.BackupManifest:
