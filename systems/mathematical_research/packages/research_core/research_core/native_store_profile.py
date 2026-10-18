@@ -8,8 +8,10 @@ activates a production database, builds an index or qualifies a corpus.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import closing
-from dataclasses import replace
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import hashlib
 import json
@@ -51,6 +53,97 @@ _SOURCE_TAIL_FIELDS = frozenset({
     "schema_version", "root_digest_version", "current_dependency_root_digest", "current_dependency_entry_count",
     "capture_coverage_root_digest", "capture_coverage_entry_count",
 })
+
+
+@dataclass(slots=True)
+class _DirectReadProofs:
+    connection: sqlite3.Connection
+    bridge: object
+    runtime_binding: tuple
+    total_changes: int
+    physical: dict = field(default_factory=dict)
+    introduction: Mapping | None = None
+
+
+_DIRECT_READ_PROOFS: ContextVar[_DirectReadProofs | None] = ContextVar(
+    "native_store_direct_read_proofs", default=None,
+)
+_READ_PRAGMAS = frozenset({
+    "application_id", "busy_timeout", "cache_size", "collation_list", "compile_options",
+    "database_list", "data_version", "encoding", "foreign_keys", "freelist_count",
+    "function_list", "journal_mode", "locking_mode", "module_list", "page_count",
+    "page_size", "pragma_list", "query_only", "read_uncommitted", "schema_version",
+    "synchronous", "temp_store", "trusted_schema", "user_version",
+})
+_ARGUMENT_READ_PRAGMAS = frozenset({
+    "foreign_key_check", "foreign_key_list", "index_info", "index_list", "index_xinfo",
+    "integrity_check", "quick_check", "table_info", "table_list", "table_xinfo",
+})
+
+
+def _immutable_read_authorizer(action, first, second, _database, _trigger):
+    """Keep the owning read transaction and its connection facts immutable.
+
+    This is installed only on the fresh private direct-read connection, after
+    BEGIN and its first read. In particular, an outside WAL writer is unaffected.
+    Read PRAGMAs with arguments are not mistaken for assignments.
+    """
+    if action == sqlite3.SQLITE_PRAGMA:
+        name = str(first).casefold()
+        return (sqlite3.SQLITE_OK if name in _ARGUMENT_READ_PRAGMAS
+                or (second is None and name in _READ_PRAGMAS) else sqlite3.SQLITE_DENY)
+    return (sqlite3.SQLITE_OK if action in (
+        sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION,
+        sqlite3.SQLITE_RECURSIVE,
+    ) else sqlite3.SQLITE_DENY)
+
+
+@contextmanager
+def _direct_read_snapshot_proofs(connection):
+    """Reuse prerequisites only inside the Store owner's exact held snapshot.
+
+    No audit, writer, migration or arbitrary explicit-history cache opts in.
+    WorkspaceStore supplies a newly opened private connection: its connection
+    factory installs no authorizer, and this scope relinquishes its authorizer
+    before the owner's rollback/close. No data_version check observes unrelated
+    commits from other connections as a change to this already pinned snapshot.
+    """
+    if not has_profile(connection):
+        yield
+        return
+    bridge = bridge_for(connection)
+    if bridge.writer_admission is not None:
+        # A writer admission has filesystem-target checks outside SQLite's read
+        # snapshot. This optimization never replaces their repeated validation.
+        yield
+        return
+    active = _DIRECT_READ_PROOFS.get()
+    if (not schema._is_read_only_workspace_snapshot(connection)
+            or not connection.in_transaction or (active is not None and active.connection is connection)):
+        _fail("native proof reuse requires one owned read-only snapshot")
+    proofs = _DirectReadProofs(connection, bridge,
+        (bridge.library_sha256, bridge.profile_digest, deepcopy(bridge.reader_admission)),
+        connection.total_changes)
+    connection.set_authorizer(_immutable_read_authorizer)
+    token = _DIRECT_READ_PROOFS.set(proofs)
+    try:
+        yield
+    finally:
+        _DIRECT_READ_PROOFS.reset(token)
+        connection.set_authorizer(None)
+
+
+def _direct_read_proofs(connection):
+    proofs = _DIRECT_READ_PROOFS.get()
+    if proofs is None or proofs.connection is not connection:
+        return None
+    bridge = getattr(connection, "_native_store_bridge", None)
+    if (not connection.in_transaction or connection.total_changes != proofs.total_changes
+            or bridge is not proofs.bridge or bridge.connection is not connection
+            or bridge.writer_admission is not None
+            or (bridge.library_sha256, bridge.profile_digest, bridge.reader_admission) != proofs.runtime_binding):
+        _fail("native proof reuse lost its owned read snapshot")
+    return proofs
 
 
 def _fail(message):
@@ -126,6 +219,16 @@ def expected_schema_objects():
 
 
 def physical_contract(connection, *, allow_sealed_delete=False):
+    proofs = _direct_read_proofs(connection)
+    if proofs is not None and allow_sealed_delete in proofs.physical:
+        return proofs.physical[allow_sealed_delete]
+    verified = _verify_physical_contract(connection, allow_sealed_delete=allow_sealed_delete)
+    if proofs is not None:
+        proofs.physical[allow_sealed_delete] = verified
+    return verified
+
+
+def _verify_physical_contract(connection, *, allow_sealed_delete=False):
     main, temporary = expected_schema_objects()
     if _objects(connection) != main or _objects(connection, temporary=True) not in ([], temporary):
         _fail("physical schema differs from its complete declaration")
@@ -268,6 +371,24 @@ def _verify_source_root_link(connection, value):
 
 def witness(connection):
     """Authenticate introduction independently of the ordinary cut selector."""
+    # The public result remains caller-owned. Internal read consumers borrow
+    # the private proved value rather than copying/recanonicalizing the entire
+    # migration history once per selected Capture.
+    value = _authenticated_witness(connection)
+    return deepcopy(value) if _direct_read_proofs(connection) is not None else value
+
+
+def _authenticated_witness(connection):
+    proofs = _direct_read_proofs(connection)
+    if proofs is not None and proofs.introduction is not None:
+        return proofs.introduction
+    value = _verify_witness(connection)
+    if proofs is not None:
+        proofs.introduction = value
+    return value
+
+
+def _verify_witness(connection):
     from . import workspace_store as store
     bridge = bridge_for(connection)
     rows = tuple(connection.execute("SELECT * FROM rhx_store_profile LIMIT 2"))
@@ -475,13 +596,13 @@ def verify_schema_contract(connection, *, allow_sealed_delete=False, schema_vers
     if schema_version != 12:
         _fail("native physical profile requires scientific schema12")
     verified = physical_contract(connection, allow_sealed_delete=allow_sealed_delete)
-    if witness(connection)["target_schema_contract"] != contract_value(verified):
+    if _authenticated_witness(connection)["target_schema_contract"] != contract_value(verified):
         _fail("current physical schema differs from the introduction")
     return verified
 
 
 def schema_at_cut(connection, project_commit_no, physical_schema):
-    value = witness(connection)
+    value = _authenticated_witness(connection)
     if project_commit_no <= value["source_project_commit"]:
         original = value["source_schema_contract"]
         return replace(physical_schema, migration_digest=original["migration_set_digest"],
@@ -494,7 +615,7 @@ def validate_cut_descriptor(connection, project_commit_no, descriptor):
         if is_native_descriptor(descriptor):
             _fail("native descriptor has no persisted physical profile")
         return
-    value = witness(connection)
+    value = _authenticated_witness(connection)
     native = is_native_descriptor(descriptor)
     if native != (project_commit_no > value["source_project_commit"]):
         _fail("descriptor format differs from the authenticated introduction cut")
@@ -505,7 +626,7 @@ def validate_cut_descriptor(connection, project_commit_no, descriptor):
 def index(connection, descriptor, *, source_cut=None):
     if not has_profile(connection):
         _fail("native index has no persisted physical profile")
-    witness(connection)
+    _authenticated_witness(connection)
     from .native_store import NativeIndex
     return NativeIndex(bridge_for(connection), descriptor, source_cut=source_cut)
 

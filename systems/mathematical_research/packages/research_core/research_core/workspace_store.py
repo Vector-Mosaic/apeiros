@@ -28432,7 +28432,9 @@ class WorkspaceStore:
             epoch_proofs_token = _ACTIVE_DIRECT_RECOVERY_EPOCH_PROOFS.set(
                 (connection, {})
             )
-            yield
+            from .native_store_profile import _direct_read_snapshot_proofs
+            with _direct_read_snapshot_proofs(connection):
+                yield
         finally:
             try:
                 if connection.in_transaction:

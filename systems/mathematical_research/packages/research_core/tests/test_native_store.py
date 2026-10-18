@@ -21,6 +21,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 import uuid
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -424,6 +425,163 @@ class NativeStoreColdOpenTests(unittest.TestCase):
         self.addCleanup(unprotect)
         self.assertFalse(any(os.path.lexists(str(paths.database) + suffix)
                              for suffix in ("-wal", "-shm", "-journal")))
+
+    def _profile_read_fixture(self):
+        fixture = self.fixture()
+        fixture._commit_context(context_id="context.profile-read", payload={"purpose": "original snapshot"},
+            command_id="native.profile-read.original", expected_revision=None, expected_digest=None)
+        self.quiesce(fixture)
+        introduction = self.introduce(fixture)
+        fixture.store = store_module.WorkspaceStore.open(fixture.store.paths)
+        return fixture, introduction
+
+    def test_direct_snapshot_profile_reuses_proof_without_mutable_aliases(self):
+        fixture, introduction = self._profile_read_fixture()
+        other_store = store_module.WorkspaceStore.open(fixture.store.paths)
+        with (
+            mock.patch.object(profile, "_verify_witness", wraps=profile._verify_witness) as witnesses,
+            mock.patch.object(profile, "_verify_physical_contract", wraps=profile._verify_physical_contract) as physical,
+        ):
+            with fixture.store.direct_recovery_read_scope():
+                connection = fixture.store._direct_recovery_read_connection.get()
+                for _ in range(3):
+                    verified = profile.verify_schema_contract(connection)
+                    for cut, expected in (
+                        (introduction["source_project_commit"], introduction["source_schema_contract"]),
+                        (introduction["source_project_commit"] + 1, introduction["target_schema_contract"]),
+                    ):
+                        self.assertEqual(profile.contract_value(profile.schema_at_cut(connection, cut, verified)), expected)
+                    profile.validate_cut_descriptor(connection, introduction["source_project_commit"] + 1,
+                                                    introduction["initial_index_descriptor"])
+                    profile.index(connection, introduction["initial_index_descriptor"])
+                caller_value = profile.witness(connection)
+                caller_value["source_tail"]["root_digest"] = "0" * 64
+                self.assertEqual(profile.witness(connection), introduction)
+                self.assertEqual((witnesses.call_count, physical.call_count), (1, 1))
+                # Permission for DELETE-mode validation is not borrowed from
+                # the ordinary WAL key, even on this valid WAL fixture.
+                with self.assertRaises(store_module.WorkspaceIntegrityError):
+                    profile.physical_contract(connection, allow_sealed_delete=True)
+                self.assertEqual(physical.call_count, 2)
+                self.assertEqual(profile.verify_schema_contract(connection), verified)
+                # Another exact connection has no proof from this scope.
+                with closing(schema.open_snapshot_connection(fixture.store.paths.database)) as other:
+                    other.execute("BEGIN")
+                    self.assertEqual(profile.witness(other), introduction)
+                self.assertEqual(witnesses.call_count, 2)
+                outer_proofs = profile._DIRECT_READ_PROOFS.get()
+                with other_store.direct_recovery_read_scope():
+                    other = other_store._direct_recovery_read_connection.get()
+                    self.assertIsNot(other, connection)
+                    self.assertEqual(profile.witness(other), introduction)
+                self.assertIs(profile._DIRECT_READ_PROOFS.get(), outer_proofs)
+                self.assertEqual(profile.witness(connection), introduction)
+                self.assertEqual(witnesses.call_count, 3)
+            self.assertIsNone(profile._DIRECT_READ_PROOFS.get())
+            with fixture.store.direct_recovery_read_scope():
+                self.assertEqual(profile.witness(fixture.store._direct_recovery_read_connection.get()), introduction)
+            self.assertEqual(witnesses.call_count, 4)
+            # A writer connection never receives this read-only reuse.
+            with closing(schema._connect_workspace(fixture.store.paths.database)) as writer:
+                writer.execute("BEGIN")
+                self.assertEqual(profile.witness(writer), introduction)
+                self.assertEqual(profile.witness(writer), introduction)
+                writer.execute("ROLLBACK")
+            self.assertEqual(witnesses.call_count, 6)
+
+    def test_direct_snapshot_profile_guard_and_exception_teardown(self):
+        fixture, introduction = self._profile_read_fixture()
+        with mock.patch.object(profile, "_verify_witness", wraps=profile._verify_witness) as witnesses:
+            with self.assertRaisesRegex(RuntimeError, "fixture scope exit"):
+                with fixture.store.direct_recovery_read_scope():
+                    connection = fixture.store._direct_recovery_read_connection.get()
+                    self.assertEqual(profile.witness(connection), introduction)
+                    for statement in (
+                        "PRAGMA trusted_schema=ON", "PRAGMA foreign_keys=OFF", "PRAGMA query_only=OFF",
+                        "PRAGMA busy_timeout=5000", "PRAGMA user_version=13", "PRAGMA temp_store=MEMORY",
+                        "CREATE TEMP TABLE changed(value)", "ATTACH DATABASE ':memory:' AS changed",
+                        "SAVEPOINT changed", "COMMIT", "ROLLBACK",
+                        "UPDATE workspace_metadata SET updated_at='changed'",
+                    ):
+                        with self.subTest(statement=statement), self.assertRaises(sqlite3.DatabaseError):
+                            connection.execute(statement)
+                        self.assertTrue(connection.in_transaction)
+                    self.assertTrue(tuple(connection.execute("PRAGMA table_info(workspace_metadata)")))
+                    self.assertTrue(tuple(connection.execute("PRAGMA index_list(raw_capture)")))
+                    self.assertEqual(profile.witness(connection), introduction)
+                    self.assertEqual(witnesses.call_count, 1)
+                    raise RuntimeError("fixture scope exit")
+            self.assertIsNone(profile._DIRECT_READ_PROOFS.get())
+            self.assertIsNone(fixture.store._direct_recovery_read_connection.get())
+            # Both the connection and its authorizer were released on error.
+            with fixture.store.direct_recovery_read_scope():
+                self.assertEqual(profile.witness(fixture.store._direct_recovery_read_connection.get()), introduction)
+            self.assertEqual(witnesses.call_count, 2)
+
+    def test_direct_snapshot_profile_preserves_external_wal_commit(self):
+        fixture, introduction = self._profile_read_fixture()
+        reader = store_module.WorkspaceStore.open(fixture.store.paths)
+        prior = fixture.store.read_context_revision("context.profile-read")
+        metadata = fixture.store.read_metadata()
+        fixture.lease = fixture.store.claim_writer(owner="successor-writer-test", creation_basis="snapshot-proof-test",
+            expected_project_commit=metadata["current_project_commit"], expected_root_digest=metadata["current_root_digest"],
+            expected_canonical_authority_digest=metadata["canonical_authority_digest"])
+        with reader.direct_recovery_read_scope():
+            connection = reader._direct_recovery_read_connection.get()
+            with mock.patch.object(profile, "_verify_witness", wraps=profile._verify_witness) as witnesses:
+                self.assertEqual(profile.witness(connection), introduction)
+                before = reader.read_metadata()
+                fixture._commit_context(context_id="context.profile-read", payload={"purpose": "new committed snapshot"},
+                    command_id="native.profile-read.successor", expected_revision=prior["revision"],
+                    expected_digest=prior["payload_digest"])
+                self.assertEqual(reader.read_metadata(), before)
+                self.assertEqual(reader.read_context_revision("context.profile-read"), prior)
+                self.assertEqual(profile.witness(connection), introduction)
+                self.assertEqual(sum(call.args[0] is connection for call in witnesses.call_args_list), 1)
+        # The next owner scope observes and validates the real successor cut.
+        with reader.direct_recovery_read_scope():
+            self.assertEqual(reader.read_metadata()["current_project_commit"], before["current_project_commit"] + 1)
+            self.assertEqual(reader.read_context_revision("context.profile-read")["revision"], prior["revision"] + 1)
+            self.assertEqual(profile.witness(reader._direct_recovery_read_connection.get()), introduction)
+
+    def test_direct_snapshot_profile_reauthenticates_corruption_after_exit(self):
+        fixture, introduction = self._profile_read_fixture()
+        with fixture.store.direct_recovery_read_scope():
+            self.assertEqual(profile.witness(fixture.store._direct_recovery_read_connection.get()), introduction)
+        with closing(sqlite3.connect(fixture.store.paths.database)) as connection:
+            saved = connection.execute("SELECT witness_sha256 FROM rhx_store_profile WHERE singleton=1").fetchone()[0]
+            connection.execute("UPDATE rhx_store_profile SET witness_sha256=? WHERE singleton=1", ("0" * 64,))
+            connection.commit()
+        with fixture.store.direct_recovery_read_scope():
+            connection = fixture.store._direct_recovery_read_connection.get()
+            with mock.patch.object(profile, "_verify_witness", wraps=profile._verify_witness) as witnesses:
+                for _ in range(2):
+                    with self.assertRaises(store_module.WorkspaceIntegrityError):
+                        profile.witness(connection)
+                self.assertEqual(witnesses.call_count, 2)  # Failed proof is never cached.
+        with closing(sqlite3.connect(fixture.store.paths.database)) as connection:
+            connection.execute("UPDATE rhx_store_profile SET witness_sha256=? WHERE singleton=1", (saved,))
+            connection.execute("CREATE TABLE undeclared_profile_state(value)")
+            connection.commit()
+        with fixture.store.direct_recovery_read_scope(), self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "physical schema"):
+            profile.verify_schema_contract(fixture.store._direct_recovery_read_connection.get())
+
+    def test_direct_snapshot_profile_rejects_changed_native_binding(self):
+        fixture, introduction = self._profile_read_fixture()
+        with fixture.store.direct_recovery_read_scope():
+            connection = fixture.store._direct_recovery_read_connection.get()
+            bridge = native.bridge_for(connection)
+            self.assertEqual(profile.witness(connection), introduction)
+            for field, value in (("library_sha256", "0" * 64), ("profile_digest", "0" * 64),
+                                 ("reader_admission", {}), ("writer_admission", {}), ("connection", object())):
+                original = getattr(bridge, field)
+                try:
+                    setattr(bridge, field, value)
+                    with self.subTest(field=field), self.assertRaises(store_module.WorkspaceIntegrityError):
+                        profile.witness(connection)
+                finally:
+                    setattr(bridge, field, original)
+            self.assertEqual(profile.witness(connection), introduction)
 
     def test_explicit_sealed_reader_uses_public_reads_and_rejects_writes(self):
         fixture = self.fixture()

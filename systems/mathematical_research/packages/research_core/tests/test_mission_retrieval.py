@@ -786,6 +786,7 @@ class RootRetrievalTests(unittest.TestCase):
     def test_native_checkpoint_summary_matches_authenticated_historical_sections(self):
         from test_native_store import NativeStoreColdOpenTests
         from research_core.operation_timing import capture_operation_timing
+        from research_core import native_store_profile as native_profile
 
         epoch = self._start()
         self._capture(epoch, "native-summary-one")
@@ -814,15 +815,26 @@ class RootRetrievalTests(unittest.TestCase):
             expected_mission_id="mission.1", canonical_snapshot=self.canonical)
         self.store = self.interface._store
         successor = self._successor("native-checkpoint-summary")
+        full_snapshot_proofs = []
+        verify_witness = native_profile._verify_witness
+
+        def observe_full_witness(connection):
+            scope = native_profile._DIRECT_READ_PROOFS.get()
+            if scope is not None and scope.connection is connection:
+                full_snapshot_proofs.append(connection)
+            return verify_witness(connection)
+
         with (
             capture_operation_timing() as timings,
             mock.patch.object(self.store, "read_continuation_checkpoint_sections", side_effect=AssertionError("unused sections")),
             mock.patch("research_core.owner_content_access.capture_source_projections", side_effect=AssertionError("unused search projections")),
+            mock.patch.object(native_profile, "_verify_witness", side_effect=observe_full_witness),
         ):
             summary = self._query(successor, "checkpoint", checkpoint_id=checkpoint_id, section="summary")
         self.assertEqual(summary["items"][0]["counts"], expected)
         self.assertEqual(expected["pending_capture_locators"], 2)
         self.assertGreater(timings.snapshot()["native_read"]["calls"], 0)
+        self.assertEqual(len(full_snapshot_proofs), 1)
 
     def test_capture_custody_matches_projection_and_rejects_source_corruption(self):
         from research_core import owner_content_access as access
