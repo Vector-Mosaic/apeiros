@@ -592,6 +592,17 @@ def _checkpoint_items(service: Any, checkpoint: Mapping[str, Any] | None, sectio
     if checkpoint is None:
         return
     document = checkpoint["document"]
+    fields = ("transitive_owner_refs", "causal_pointers", "unresolved_pointers", "pending_capture_locators")
+    if section == "summary":
+        counts = (
+            {field: len(document[field]) for field in fields}
+            if document["schema_version"] == 1
+            else dict(service._store.read_continuation_checkpoint_counts(checkpoint))
+        )
+        yield {"checkpoint_id": checkpoint["checkpoint_id"], "mission_root_handle": _ref_handle(document["mission_root"]), "strategy_root_handle": _ref_handle(document["strategy_root"]),
+               "predecessor_checkpoint_id": None if document["predecessor_checkpoint"] is None else document["predecessor_checkpoint"]["checkpoint_id"],
+               "counts": counts}
+        return
     if document["schema_version"] == 1:
         sections = {
             field: document[field]
@@ -604,16 +615,9 @@ def _checkpoint_items(service: Any, checkpoint: Mapping[str, Any] | None, sectio
         }
     else:
         sections = service._store.read_continuation_checkpoint_sections(
-            checkpoint, sections=(
-                ("transitive_owner_refs", "causal_pointers", "unresolved_pointers", "pending_capture_locators")
-                if section == "summary" else (section,)
-            ),
+            checkpoint, sections=(section,),
         )
-    if section == "summary":
-        yield {"checkpoint_id": checkpoint["checkpoint_id"], "mission_root_handle": _ref_handle(document["mission_root"]), "strategy_root_handle": _ref_handle(document["strategy_root"]),
-               "predecessor_checkpoint_id": None if document["predecessor_checkpoint"] is None else document["predecessor_checkpoint"]["checkpoint_id"],
-               "counts": {field: len(sections[field]) for field in ("transitive_owner_refs", "causal_pointers", "unresolved_pointers", "pending_capture_locators")}}
-    elif section == "transitive_owner_refs":
+    if section == "transitive_owner_refs":
         for ref in sections[section]:
             yield {"id": _handle(str(ref["kind"]), str(ref["identity"])), "revision": int(ref["revision"]), "handle": _ref_handle(ref)}
     elif section in {"causal_pointers", "unresolved_pointers"}:

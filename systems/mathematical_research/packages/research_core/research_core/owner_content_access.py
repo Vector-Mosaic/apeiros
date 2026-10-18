@@ -23,6 +23,7 @@ from .owner_content_projection import (
     current_checkpoint_fields, project_delegated_artifact_fields,
     project_delegated_capture_fields, project_delegated_owner_fields,
     project_root_capture_fields, project_root_owner_fields,
+    validate_capture_custody_metadata,
 )
 
 
@@ -536,15 +537,13 @@ def query_capture_descriptor_page(
                 continue
             if len(items) == page_size:
                 return {"items": items, "next_after": list(last_key), "has_more": True}
-            source = read_authenticated_source(
+            capture, source_origin = read_authenticated_capture_custody(
                 connection, project_id=project_id, reference=reference,
-                indexed_origin_commit=origin,
             )
             if (
-                source.project_id != project_id or source.mission_id != mission_id
-                or source.reference != reference or source.origin_commit != origin
-                or source.document.get("capture_kind") != selected["capture_kind"]
-                or source.document.get("executive_epoch_id") != selected["origin_epoch_id"]
+                capture["mission_id"] != mission_id or source_origin != origin
+                or capture.get("capture_kind") != selected["capture_kind"]
+                or capture.get("executive_epoch_id") != selected["origin_epoch_id"]
             ):
                 _integrity("Capture descriptor differs from exact source custody")
             items.append(item)
@@ -651,6 +650,34 @@ def capture_source_projections(
             origin_commit,
         ))
     return tuple(sources)
+
+
+def read_authenticated_capture_custody(
+    connection: sqlite3.Connection, *, project_id: str, reference: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], int]:
+    """Authenticate one exact Capture, without unused search projections."""
+    from . import workspace_store as store
+
+    identity = str(reference["identity"])
+    proved = store._validated_raw_capture_payload_and_origin_from_connection(
+        connection, project_id=project_id, capture_id=identity,
+    )
+    if proved is None:
+        _integrity("indexed Capture source is unavailable")
+    payload, origin = proved
+    capture = {**dict(payload["record"]), "artifacts": [dict(a) for a in payload["artifacts"]]}
+    validate_capture_custody_metadata(capture)
+    if not all(isinstance(value, str) and value for value in (project_id, capture["mission_id"], capture["capture_id"])):
+        raise ValueError("owner-content source requires exact scope and identity")
+    if type(origin) is not int or origin < 0:
+        raise ValueError("owner-content revision/origin must be nonnegative integers")
+    # Hash the original combined payload, not the normalized metadata which
+    # may add derived native_lineage for outward projection.
+    exact = {"kind": "capture", "identity": capture["capture_id"], "revision": 0,
+             "payload_sha256": hashlib.sha256(canonical_json_bytes(capture)).hexdigest()}
+    if exact != dict(reference):
+        _integrity("indexed Capture descriptor differs from exact custody")
+    return capture, origin
 
 
 def read_authenticated_source(

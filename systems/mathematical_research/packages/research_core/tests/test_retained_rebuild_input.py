@@ -15,7 +15,9 @@ import sqlite3
 import stat
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 TEST_ROOT = Path(__file__).resolve().parent
@@ -24,6 +26,74 @@ for path in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(path))
 
 from research_core.retained_rebuild_input import InputMaterializationError, InputMaterializer
+from research_core import retained_rebuild_input as input_module
+
+
+class FileIdentityUnitTests(unittest.TestCase):
+    @staticmethod
+    def _entry(**changes):
+        return SimpleNamespace(**{
+            "st_dev": 3, "st_ino": 17, "st_size": 12,
+            "st_mtime_ns": 200, "st_ctime_ns": 100, "st_birthtime_ns": 100,
+            "st_mode": stat.S_IFREG | stat.S_IRUSR | stat.S_IWUSR, "st_nlink": 1,
+            **changes,
+        })
+
+    def test_windows_readback_normalizes_path_and_descriptor_ctime(self):
+        payload = b"copied range"
+        path_entry = self._entry()
+        descriptor_entry = self._entry(st_ctime_ns=300)
+        windows_os = SimpleNamespace(**vars(os))
+        windows_os.name = "nt"
+        windows_os.fstat = Mock(return_value=descriptor_entry)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "copied.part"
+            path.write_bytes(payload)
+            # Model the observed Windows stat representations while exercising
+            # the real open/read/close path; do not change the process platform.
+            with (patch.object(input_module, "os", windows_os),
+                  patch.object(input_module, "_plain", return_value=path_entry)):
+                expected = input_module._identity(path_entry)
+                self.assertEqual(expected, [3, 17, 12, 200, 100, path_entry.st_mode, 1])
+                self.assertEqual(input_module._identity(descriptor_entry), expected)
+                self.assertEqual(input_module._read_chunk(
+                    path, 0, len(payload), expected, protected=False), payload)
+        self.assertEqual(windows_os.fstat.call_count, 2)
+
+    def test_windows_readback_still_rejects_changed_canonical_identity(self):
+        path_entry = self._entry()
+        windows_os = SimpleNamespace(**vars(os))
+        windows_os.name = "nt"
+        windows_os.fstat = Mock()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "copied.part"
+            path.write_bytes(b"copied range")
+            with (patch.object(input_module, "os", windows_os),
+                  patch.object(input_module, "_plain", return_value=path_entry)):
+                expected = input_module._identity(path_entry)
+                for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns",
+                              "st_birthtime_ns", "st_mode", "st_nlink"):
+                    with self.subTest(field=field):
+                        windows_os.fstat.return_value = self._entry(
+                            st_ctime_ns=300, **{field: getattr(path_entry, field) + 1})
+                        with self.assertRaisesRegex(InputMaterializationError, "changed while opening"):
+                            input_module._read_chunk(path, 0, 12, expected, protected=False)
+
+    def test_windows_identity_rejects_missing_or_noninteger_birth_time(self):
+        missing = self._entry()
+        del missing.st_birthtime_ns
+        with patch.object(input_module, "os", SimpleNamespace(name="nt")):
+            for entry in (missing, *(self._entry(st_birthtime_ns=value)
+                                    for value in (None, True, 100.0, "100"))):
+                with self.subTest(birth=getattr(entry, "st_birthtime_ns", "missing")):
+                    with self.assertRaisesRegex(InputMaterializationError, "integer birth timestamp"):
+                        input_module._identity(entry)
+
+    def test_posix_identity_preserves_ctime_and_existing_field_order(self):
+        entry = self._entry(st_ctime_ns=300, st_birthtime_ns=None)
+        with patch.object(input_module, "os", SimpleNamespace(name="posix")):
+            self.assertEqual(input_module._identity(entry),
+                [3, 17, 12, 200, 300, entry.st_mode, 1])
 
 
 class InputCopyUnitTests(unittest.TestCase):

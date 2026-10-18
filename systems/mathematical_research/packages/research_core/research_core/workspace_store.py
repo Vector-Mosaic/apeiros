@@ -4837,16 +4837,30 @@ def _require_raw_capture_epoch_before_origin(
 ) -> None:
     """Prove one Capture's authored Epoch was already bound at its origin."""
 
-    chain = _read_executive_epoch_events_from_connection(
-        connection,
-        executive_epoch_id=executive_epoch_id,
-    )
+    executive_epoch_id = _require_text(executive_epoch_id, "executive_epoch_id")
     failure = StaleCommandError if stale else WorkspaceIntegrityError
     message = (
         "raw capture Executive Epoch is absent, cross-Mission, or was not "
         "bound before capture"
         if stale
         else "raw Capture lost its exact prior bound Executive Epoch"
+    )
+    # Only this Store-held immutable read snapshot can reuse an authenticated
+    # Epoch proof. The generic history cache is also used by migration/audit;
+    # it is deliberately not sufficient authority for this reuse.
+    scope = _ACTIVE_DIRECT_RECOVERY_EPOCH_PROOFS.get()
+    proofs = (
+        scope[1] if not stale and scope is not None
+        and scope[0] is connection and connection.in_transaction else None
+    )
+    key = (project_id, mission_id, executive_epoch_id)
+    if proofs is not None and key in proofs:
+        if proofs[key] >= origin_commit:
+            raise failure(message)
+        return
+    chain = _read_executive_epoch_events_from_connection(
+        connection,
+        executive_epoch_id=executive_epoch_id,
     )
     if not chain or any(
         str(item["mission_id"]) != mission_id for item in chain
@@ -4870,6 +4884,8 @@ def _require_raw_capture_epoch_before_origin(
         or int(bound_events[0]["project_commit_no"]) >= origin_commit
     ):
         raise failure(message)
+    if proofs is not None:
+        proofs[key] = int(bound_events[0]["project_commit_no"])
 
 
 def _scientific_evidence_source(source: _SuccessorStorageCommandSource) -> _SuccessorStorageCommandSource | None:
@@ -7095,6 +7111,34 @@ def _validated_raw_capture_read_from_connection(
         capture_ids=(capture_id,),
         journal_index=journal_index,
     )[capture_id]
+
+
+def _validated_raw_capture_payload_and_origin_from_connection(
+    connection: sqlite3.Connection, *, project_id: str, capture_id: str,
+) -> tuple[Mapping[str, Any], int] | None:
+    """Return full custody and its proved origin, not an indexed assertion.
+
+    The full Capture validator emits both entries together in a held history
+    scope. Outside that scope, retain the independent exact-origin reader.
+    """
+    payload = _validated_raw_capture_read_from_connection(
+        connection, project_id=project_id, capture_id=capture_id,
+    )
+    if payload is None:
+        return None
+    scope = _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.get()
+    if scope is not None and scope[0] is connection:
+        origin = scope[1].get(("raw_capture_origin", project_id, capture_id))
+        if type(origin) is not int or origin <= 0:
+            raise WorkspaceIntegrityError("authenticated Capture lost its exact origin")
+    else:
+        origin_row = _validated_raw_capture_origin_row_from_connection(
+            connection, project_id=project_id, capture_id=capture_id,
+        )
+        if origin_row is None:
+            raise WorkspaceIntegrityError("authenticated Capture lost its exact origin")
+        origin = origin_row[1]
+    return payload, origin
 
 
 def _validated_raw_capture_origin_row_from_connection(
@@ -21137,6 +21181,11 @@ _ACTIVE_EXPLICIT_HISTORY_READ_CACHE: ContextVar[
 ] = ContextVar("workspace_store_active_explicit_history_read_cache", default=None)
 
 
+_ACTIVE_DIRECT_RECOVERY_EPOCH_PROOFS: ContextVar[
+    tuple[sqlite3.Connection, dict[tuple[str, str, str], int]] | None
+] = ContextVar("workspace_store_active_direct_recovery_epoch_proofs", default=None)
+
+
 def _root5_auxiliary_cutover_project_commit(
     validated_journals: Sequence[_ValidatedTransitionJournalRow],
 ) -> int | None:
@@ -28362,6 +28411,7 @@ class WorkspaceStore:
         token = None
         history_cache_token = None
         commit_cache_token = None
+        epoch_proofs_token = None
         try:
             if connection.in_transaction and self._sealed_read_only_identity is None:
                 raise WorkspaceIntegrityError(
@@ -28379,17 +28429,24 @@ class WorkspaceStore:
             commit_cache_token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set(
                 (connection, {})
             )
+            epoch_proofs_token = _ACTIVE_DIRECT_RECOVERY_EPOCH_PROOFS.set(
+                (connection, {})
+            )
             yield
         finally:
-            if connection.in_transaction:
-                connection.execute("ROLLBACK")
-            if commit_cache_token is not None:
-                _ACTIVE_COMMIT_ENVELOPE_CACHE.reset(commit_cache_token)
-            if history_cache_token is not None:
-                _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.reset(history_cache_token)
-            if token is not None:
-                self._direct_recovery_read_connection.reset(token)
-            read_scope.close()
+            try:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+            finally:
+                if epoch_proofs_token is not None:
+                    _ACTIVE_DIRECT_RECOVERY_EPOCH_PROOFS.reset(epoch_proofs_token)
+                if commit_cache_token is not None:
+                    _ACTIVE_COMMIT_ENVELOPE_CACHE.reset(commit_cache_token)
+                if history_cache_token is not None:
+                    _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.reset(history_cache_token)
+                if token is not None:
+                    self._direct_recovery_read_connection.reset(token)
+                read_scope.close()
 
     def read_direct_recovery_facts(
         self,
@@ -30025,11 +30082,31 @@ class WorkspaceStore:
     ) -> Mapping[str, Any]:
         """Read only named exact checkpoint sections at the checkpoint's cut.
 
-        Schema12 uses the existing sealed owner and Capture projections. Exact
-        transitive and pending counts still require their complete selected
-        sections, but unrelated history/recovery facts are not reconstructed.
+        Schema12 uses the existing sealed owner and Capture projections.
         Older schemas and pre-index cuts retain the explicit historical reader.
         """
+        return self._read_continuation_checkpoint_projection(
+            checkpoint, sections=sections, counts_only=False,
+        )
+
+    def read_continuation_checkpoint_counts(
+        self, checkpoint: Mapping[str, Any],
+    ) -> Mapping[str, int]:
+        """Count the same authenticated populations without building locators.
+
+        This still traverses the selected closure and pending Capture inventory;
+        the counts are neither cached checkpoint estimates nor constant-time.
+        """
+        return self._read_continuation_checkpoint_projection(
+            checkpoint,
+            sections=("transitive_owner_refs", "causal_pointers", "unresolved_pointers", "pending_capture_locators"),
+            counts_only=True,
+        )
+
+    def _read_continuation_checkpoint_projection(
+        self, checkpoint: Mapping[str, Any], *, sections: Sequence[str],
+        counts_only: bool,
+    ) -> Mapping[str, Any]:
         fields = {"transitive_owner_refs", "causal_pointers", "unresolved_pointers", "pending_capture_locators"}
         if isinstance(sections, (str, bytes)) or not isinstance(sections, Sequence):
             raise TypeError("checkpoint sections must be an ordered sequence")
@@ -30047,12 +30124,15 @@ class WorkspaceStore:
             raise WorkspaceIntegrityError("checkpoint section selection differs from its exact persisted checkpoint")
         document = persisted["document"]
         if document.get("schema_version") == 1:
-            return deep_freeze({field: deep_thaw(document[field]) for field in selected})
+            return deep_freeze({field: len(document[field]) if counts_only else deep_thaw(document[field]) for field in selected})
         if document.get("schema_version") != 2:
             raise WorkspaceIntegrityError("continuation checkpoint schema version is unsupported")
         result: dict[str, Any] = {}
         if "unresolved_pointers" in selected:
-            result["unresolved_pointers"] = deep_thaw(document["unresolved_pointers"])
+            result["unresolved_pointers"] = (
+                len(document["unresolved_pointers"]) if counts_only
+                else deep_thaw(document["unresolved_pointers"])
+            )
         if set(selected) <= {"unresolved_pointers"}:
             return deep_freeze(result)
         mission_id = str(persisted["mission_id"])
@@ -30067,7 +30147,7 @@ class WorkspaceStore:
             materialized = self.materialize_continuation_checkpoint_sections(
                 persisted, recovery_facts=self.read_direct_recovery_facts(cut_project_commit=cut),
             )
-            return deep_freeze({field: deep_thaw(materialized[field]) for field in selected})
+            return deep_freeze({field: len(materialized[field]) if counts_only else deep_thaw(materialized[field]) for field in selected})
 
         from .mission_executive import _owner_closure, owner_revision_ref_from_mapping
         from .owner_content_access import _index, query_capture_descriptor_page
@@ -30087,9 +30167,12 @@ class WorkspaceStore:
                         mission_id=mission_id, require_current_roots=False,
                     )
                     root_keys = {mission_root.revision_identity, strategy_root.revision_identity}
-                    result["transitive_owner_refs"] = tuple(
-                        reference.to_mapping() for reference in closure
-                        if reference.revision_identity not in root_keys
+                    result["transitive_owner_refs"] = (
+                        sum(reference.revision_identity not in root_keys for reference in closure)
+                        if counts_only else tuple(
+                            reference.to_mapping() for reference in closure
+                            if reference.revision_identity not in root_keys
+                        )
                     )
                     strategy = resolved[strategy_root.revision_identity]
                 else:
@@ -30101,12 +30184,15 @@ class WorkspaceStore:
                 causal_inputs = strategy.validated_document.get("causal_inputs")
                 if not isinstance(causal_inputs, (list, tuple)):
                     raise WorkspaceIntegrityError("compact checkpoint Strategy causal inputs are not an ordered sequence")
-                result["causal_pointers"] = tuple(
-                    {"owner_ref": strategy_root.to_mapping(), "json_pointer": f"/causal_inputs/{ordinal}"}
-                    for ordinal, _item in enumerate(causal_inputs)
+                result["causal_pointers"] = (
+                    len(causal_inputs) if counts_only else tuple(
+                        {"owner_ref": strategy_root.to_mapping(), "json_pointer": f"/causal_inputs/{ordinal}"}
+                        for ordinal, _item in enumerate(causal_inputs)
+                    )
                 )
         if "pending_capture_locators" in selected:
             pending: list[Mapping[str, Any]] = []
+            pending_count = 0
             after = None
             while True:
                 page = query_capture_descriptor_page(
@@ -30118,17 +30204,22 @@ class WorkspaceStore:
                     matches=lambda item: any(artifact["pending"] for artifact in item["artifacts"]),
                 )
                 for item in page["items"]:
-                    capture_id = item["id"].removeprefix("capture:")
-                    pending.extend(
-                        {"capture_id": capture_id, "artifact_ordinal": artifact["ordinal"]}
-                        for artifact in item["artifacts"] if artifact["pending"]
-                    )
+                    if counts_only:
+                        pending_count += sum(1 for artifact in item["artifacts"] if artifact["pending"])
+                    else:
+                        capture_id = item["id"].removeprefix("capture:")
+                        pending.extend(
+                            {"capture_id": capture_id, "artifact_ordinal": artifact["ordinal"]}
+                            for artifact in item["artifacts"] if artifact["pending"]
+                        )
                 if not page["has_more"]:
                     break
                 after = page["next_after"]
-            result["pending_capture_locators"] = tuple(sorted(
-                pending, key=lambda item: (item["capture_id"], item["artifact_ordinal"]),
-            ))
+            result["pending_capture_locators"] = (
+                pending_count if counts_only else tuple(sorted(
+                    pending, key=lambda item: (item["capture_id"], item["artifact_ordinal"]),
+                ))
+            )
         return deep_freeze({field: result[field] for field in selected})
 
     def materialize_continuation_checkpoint_sections(

@@ -275,6 +275,15 @@ manifest and source/receiver receipts. Cross-principal activation remains a
 separate explicitly authorized Recovery operation; physical copying is not
 takeover or database/runtime selection.
 
+Resumable file identities retain device, inode, extent, content mtime, one
+platform-defined timestamp, mode and link count. On POSIX that timestamp remains
+ctime. On Windows it is the explicit integer birth time for both path and open
+descriptor observations: Python's path/descriptor ctime representations can
+disagree after a write. Missing or noninteger Windows birth time is rejected,
+not replaced by a weaker identity. This preserves existing Windows path-derived
+pins, exact same-incarnation recovery, and every other identity/custody check;
+remote source pins are not rewritten into receiver-local identities.
+
 [Private operational or separate-project material omitted.]
 
 Native copy/hash cursors bound chunk replay; a restarted portable receiver

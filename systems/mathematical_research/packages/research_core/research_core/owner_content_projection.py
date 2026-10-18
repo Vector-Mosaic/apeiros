@@ -317,6 +317,25 @@ def project_delegated_capture_fields(capture: Mapping[str, Any]) -> dict[str, st
     }, authoritative_document=document)
 
 
+def validate_capture_custody_metadata(capture: Mapping[str, Any]) -> None:
+    """Keep Capture metadata rejection behavior without rendering search fields.
+
+    Custody consumers do not need readable-content/relationship strings or one
+    search projection per artifact. Retain the existing closed metadata and
+    lineage validation, including handle/reference parsing formerly performed
+    incidentally while constructing those projections.
+    """
+    from .mission_interface import MissionInterface
+
+    document = _capture_metadata(capture)
+    identity = _text(document["capture_id"], "Capture identity")
+    MissionInterface._historical_explicit_edges(
+        {"id": f"capture:{identity}"}, (), authoritative_document=document,
+    )
+    for artifact in document["artifacts"]:
+        MissionInterface._parse_retrieval_id(f"capture-artifact:{identity}#{artifact['ordinal']}")
+
+
 def project_delegated_artifact_fields(
     capture_id: str, artifact: Mapping[str, Any],
 ) -> dict[str, str]:

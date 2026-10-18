@@ -304,13 +304,19 @@ class RootRetrievalTests(unittest.TestCase):
             # not just counts that could hide a membership or ordering change.
             with mock.patch.object(self.store, "read_direct_recovery_facts", side_effect=forbidden):
                 selected = deep_thaw(self.store.read_continuation_checkpoint_sections(checkpoint, sections=fields))
+                counts = dict(self.store.read_continuation_checkpoint_counts(checkpoint))
             self.assertEqual(selected, expected)
+            self.assertEqual(counts, {name: len(expected[name]) for name in fields})
         with (
             mock.patch.object(self.store, "read_direct_recovery_facts", side_effect=forbidden),
             mock.patch.object(self.store, "materialize_continuation_checkpoint_sections", side_effect=forbidden),
             mock.patch.object(store_module, "_validated_journal_index", side_effect=forbidden),
         ):
-            summary = self._query(epoch, "checkpoint", checkpoint_id=checkpoint_id, section="summary")
+            with (
+                mock.patch.object(self.store, "read_continuation_checkpoint_sections", side_effect=AssertionError("summary built unused sections")),
+                mock.patch("research_core.owner_content_access.capture_source_projections", side_effect=AssertionError("summary built unused Capture search projections")),
+            ):
+                summary = self._query(epoch, "checkpoint", checkpoint_id=checkpoint_id, section="summary")
             self.assertEqual(summary["items"][0]["counts"], {name: len(expected[name]) for name in fields})
             with self.store.direct_recovery_read_scope():
                 for section in fields:
@@ -335,6 +341,12 @@ class RootRetrievalTests(unittest.TestCase):
                 {**deep_thaw(checkpoint), "project_commit_no": int(checkpoint["project_commit_no"]) + 1},
                 sections=("unresolved_pointers",),
             )
+        with self.store.direct_recovery_read_scope(), self.assertRaises(WorkspaceIntegrityError):
+            self.store.read_continuation_checkpoint_counts(
+                {**deep_thaw(checkpoint), "project_commit_no": int(checkpoint["project_commit_no"]) + 1},
+            )
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "held read snapshot"):
+            self.store.read_continuation_checkpoint_counts(checkpoint)
         strategy_ref = checkpoint["document"]["strategy_root"]
         with closing(sqlite3.connect(self.store.paths.database)) as connection:
             original = connection.execute("SELECT payload_json FROM strategy_revision WHERE object_id=? AND revision=?",
@@ -564,8 +576,10 @@ class RootRetrievalTests(unittest.TestCase):
                 retained_sections = deep_thaw(self.store.read_continuation_checkpoint_sections(
                     pre_index, sections=tuple(old_sections),
                 ))
+                retained_counts = dict(self.store.read_continuation_checkpoint_counts(pre_index))
             self.assertEqual(retained_sections, old_sections)
-            self.assertEqual(fallback.call_count, 1)
+            self.assertEqual(retained_counts, {field: len(value) for field, value in old_sections.items()})
+            self.assertEqual(fallback.call_count, 2)
         self._exercise_migrated_owner_inventory(active)
         with closing(sqlite3.connect(self.store.paths.database)) as connection:
             inherited_origin = connection.execute(
@@ -613,8 +627,8 @@ class RootRetrievalTests(unittest.TestCase):
                 side_effect=AssertionError("Capture query scanned all Evidence coverage")))
             guards.enter_context(mock.patch.object(self.store, "read_raw_capture_artifact_bytes",
                 side_effect=AssertionError("Capture descriptors loaded artifact bodies")))
-            reads = guards.enter_context(mock.patch.object(content_access, "read_authenticated_source",
-                wraps=content_access.read_authenticated_source))
+            reads = guards.enter_context(mock.patch.object(content_access, "read_authenticated_capture_custody",
+                wraps=content_access.read_authenticated_capture_custody))
             first = self._query(active, "captures", page_size=1, **query)
             self.assertEqual([item["id"] for item in first["items"]], expected[:1])
             self.assertIsNotNone(first["next_cursor"])
@@ -681,7 +695,7 @@ class RootRetrievalTests(unittest.TestCase):
             )
         self.assertTrue(historical["items"])
         self.assertTrue(all(item["origin_epoch_state"] == "epoch_not_terminal" for item in historical["items"]))
-        with self.store.direct_recovery_read_scope(), mock.patch.object(content_access, "read_authenticated_source",
+        with self.store.direct_recovery_read_scope(), mock.patch.object(content_access, "read_authenticated_capture_custody",
                 side_effect=WorkspaceIntegrityError("selected Capture custody changed")):
             with self.assertRaisesRegex(WorkspaceIntegrityError, "custody changed"):
                 self.store.read_owner_content_capture_page(
@@ -754,6 +768,119 @@ class RootRetrievalTests(unittest.TestCase):
         self.assertEqual(checkpoint["status"], "completed", checkpoint)
         successor = self._successor("selected-checkpoint-sections")
         self._exercise_selected_checkpoint_sections(successor, checkpoint["result"]["checkpoint_id"])
+
+    def test_checkpoint_summary_counts_without_section_or_capture_search_materialization(self):
+        epoch = self._start()
+        self._capture(epoch, "checkpoint-count-one")
+        self._capture(epoch, "checkpoint-count-two")
+        checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch)
+        self.assertEqual(checkpoint["status"], "completed", checkpoint)
+        successor = self._successor("checkpoint-counts")
+        before = deep_thaw(self.store.read_metadata())
+        counts = self._exercise_selected_checkpoint_sections(successor, checkpoint["result"]["checkpoint_id"])
+        self.assertEqual(counts["pending_capture_locators"], 2)
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before)
+
+    @unittest.skipUnless(os.environ.get("RH_NATIVE_INDEX_LIBRARY") and os.environ.get("RH_NATIVE_INDEX_SHA256"),
+                         "requires the exact staging-admitted native library")
+    def test_native_checkpoint_summary_matches_authenticated_historical_sections(self):
+        from test_native_store import NativeStoreColdOpenTests
+        from research_core.operation_timing import capture_operation_timing
+
+        epoch = self._start()
+        self._capture(epoch, "native-summary-one")
+        self._capture(epoch, "native-summary-two")
+        checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch)
+        self.assertEqual(checkpoint["status"], "completed", checkpoint)
+        checkpoint_id = checkpoint["result"]["checkpoint_id"]
+        with self.store.direct_recovery_read_scope():
+            persisted = self.store.read_continuation_checkpoint(checkpoint_id=checkpoint_id)
+            sections = self.store.materialize_continuation_checkpoint_sections(
+                persisted, recovery_facts=self.store.read_direct_recovery_facts(
+                    cut_project_commit=int(persisted["project_commit_no"])),
+            )
+            expected = {field: len(value) for field, value in sections.items()}
+
+        # Reuse the existing tiny real freeze/import/publication fixture. This
+        # is a native runtime read test, not another bulk-construction campaign.
+        native_fixture = NativeStoreColdOpenTests(methodName="runTest")
+        self.addCleanup(native_fixture.doCleanups)
+        fixture = SimpleNamespace(store=self.store, temporary=self.temporary)
+        if self.store.read_metadata()["current_writer_epoch"] is not None:
+            fixture.lease = self.interface._writer_lease()
+            native_fixture.quiesce(fixture)
+        native_fixture.introduce(fixture)
+        self.interface = MissionInterface.open(self.store.paths.root, expected_project_id="project.rh",
+            expected_mission_id="mission.1", canonical_snapshot=self.canonical)
+        self.store = self.interface._store
+        successor = self._successor("native-checkpoint-summary")
+        with (
+            capture_operation_timing() as timings,
+            mock.patch.object(self.store, "read_continuation_checkpoint_sections", side_effect=AssertionError("unused sections")),
+            mock.patch("research_core.owner_content_access.capture_source_projections", side_effect=AssertionError("unused search projections")),
+        ):
+            summary = self._query(successor, "checkpoint", checkpoint_id=checkpoint_id, section="summary")
+        self.assertEqual(summary["items"][0]["counts"], expected)
+        self.assertEqual(expected["pending_capture_locators"], 2)
+        self.assertGreater(timings.snapshot()["native_read"]["calls"], 0)
+
+    def test_capture_custody_matches_projection_and_rejects_source_corruption(self):
+        from research_core import owner_content_access as access
+        from research_core.owner_content_projection import validate_capture_custody_metadata
+
+        epoch = self._start()
+        capture_id = self._capture(epoch, "custody-only").removeprefix("capture:")
+        with self.store.direct_recovery_read_scope():
+            connection = self.store._direct_recovery_read_connection.get()
+            # Indexed custody hashes the stored payload, not the public read's
+            # added created_at field. Derive the reference through its existing
+            # projection owner so both readers receive the actual indexed shape.
+            payload = store_module._validated_raw_capture_read_from_connection(
+                connection, project_id="project.rh", capture_id=capture_id)
+            origin_row = store_module._validated_raw_capture_origin_row_from_connection(
+                connection, project_id="project.rh", capture_id=capture_id)
+            capture = {**deep_thaw(payload["record"]), "artifacts": deep_thaw(payload["artifacts"])}
+            source = next(source for source in access.capture_source_projections(
+                project_id="project.rh", capture=capture, origin_commit=origin_row[1])
+                if source.kind == "capture" and source.revision == 0)
+            reference = source.reference
+            previous = access.read_authenticated_source(connection, project_id="project.rh", reference=reference)
+            with (
+                mock.patch.object(access, "capture_source_projections", side_effect=AssertionError("unused search projection")),
+                mock.patch.object(store_module, "_validated_raw_capture_origin_row_from_connection", side_effect=AssertionError("repeated emitted origin proof")),
+            ):
+                actual, origin = access.read_authenticated_capture_custody(connection, project_id="project.rh", reference=reference)
+            self.assertEqual(deep_thaw(actual), deep_thaw(previous.document))
+            self.assertEqual(origin, previous.origin_commit)
+            with self.assertRaisesRegex(WorkspaceIntegrityError, "differs from exact custody"):
+                access.read_authenticated_capture_custody(connection, project_id="project.rh",
+                    reference={**reference, "payload_sha256": "0" * 64})
+        # These are metadata validation examples, not fabricated Store custody.
+        # Keep the incidental handle/reference failures formerly inherited from
+        # search rendering as well as the closed shape and lineage checks.
+        malformed = []
+        for field, value in (("ordinal", True), ("role", ""), ("logical_name", ""), ("extra", "not-closed")):
+            changed = deep_thaw(capture)
+            changed["artifacts"][0][field] = value
+            malformed.append(changed)
+        malformed.extend([
+            {**capture, "capture_id": ""}, {**capture, "native_lineage": {"wrong": "lineage"}},
+            {**capture, "provenance": {"kind": "context", "identity": "bad", "revision": "not-an-int", "payload_sha256": "0" * 64}},
+        ])
+        for number, changed in enumerate(malformed):
+            with self.subTest(malformed=number):
+                with self.assertRaises(ValueError):
+                    access.capture_source_projections(project_id="project.rh", capture=changed, origin_commit=origin)
+                with self.assertRaises(ValueError):
+                    validate_capture_custody_metadata(changed)
+        # A fresh query must reauthenticate actual rows, not reuse the previous
+        # read scope's full custody proof.
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.execute("UPDATE raw_capture_artifact SET logical_name='changed.txt' WHERE capture_id=?", (capture_id,))
+            connection.commit()
+        with self.store.direct_recovery_read_scope(), self.assertRaises(WorkspaceIntegrityError):
+            access.read_authenticated_capture_custody(self.store._direct_recovery_read_connection.get(),
+                project_id="project.rh", reference=reference)
 
     def test_history_numeric_revision_pages_keep_cut_without_checkpoint_replay(self):
         epoch = self._start()
@@ -4421,6 +4548,73 @@ class RootRetrievalTests(unittest.TestCase):
                 actor="coordinating-codex",
             )
         self.assertEqual(deep_thaw(self.store.read_metadata()), before)
+
+    def test_capture_epoch_proof_reuse_is_exact_snapshot_scoped(self):
+        epoch = self._start()
+        chain = self.store.read_executive_epoch_events(executive_epoch_id=epoch)
+        bound = next(int(item["project_commit_no"]) for item in chain if item["event_kind"] == "bound")
+        arguments = {"project_id": "project.rh", "mission_id": "mission.1",
+                     "executive_epoch_id": epoch, "origin_commit": bound + 1, "stale": False}
+        prove = store_module._require_raw_capture_epoch_before_origin
+        read_chain = store_module._read_executive_epoch_events_from_connection
+        authenticate = store_module._require_root_retrieval_epoch_chain_origins
+        with self.store.direct_recovery_read_scope():
+            connection = self.store._direct_recovery_read_connection.get()
+            with mock.patch.object(store_module, "_read_executive_epoch_events_from_connection", wraps=read_chain) as reads, \
+                    mock.patch.object(store_module, "_require_root_retrieval_epoch_chain_origins", wraps=authenticate) as origins:
+                prove(connection, **arguments)
+                prove(connection, **{**arguments, "origin_commit": bound + 2})
+                self.assertEqual((reads.call_count, origins.call_count), (1, 1))
+                with self.assertRaisesRegex(WorkspaceIntegrityError, "prior bound Executive Epoch"):
+                    prove(connection, **{**arguments, "origin_commit": bound})
+                self.assertEqual((reads.call_count, origins.call_count), (1, 1))
+                # A writer admission and distinct scopes cannot consume this
+                # read-only proof, even while the same ContextVar is installed.
+                prove(connection, **{**arguments, "stale": True})
+                self.assertEqual((reads.call_count, origins.call_count), (2, 2))
+                with self.assertRaisesRegex(WorkspaceIntegrityError, "prior bound Executive Epoch"):
+                    prove(connection, **{**arguments, "mission_id": "mission.other"})
+                with self.assertRaises(WorkspaceIntegrityError):
+                    prove(connection, **{**arguments, "project_id": "project.other"})
+                self.assertEqual(reads.call_count, 4)
+                with closing(store_module.open_snapshot_connection(self.store.paths.database)) as another:
+                    another.execute("BEGIN")
+                    prove(another, **arguments)
+                    prove(another, **arguments)
+                self.assertEqual(reads.call_count, 6)
+        self.assertIsNone(store_module._ACTIVE_DIRECT_RECOVERY_EPOCH_PROOFS.get())
+
+        # Generic audit/migration history caches are not immutable read-scope
+        # proof authority. Both calls must still validate the exact Epoch.
+        with self.store.snapshot_connection() as connection, \
+                mock.patch.object(store_module, "_read_executive_epoch_events_from_connection", wraps=read_chain) as reads:
+            token = store_module._ACTIVE_EXPLICIT_HISTORY_READ_CACHE.set((connection, {}))
+            try:
+                prove(connection, **arguments)
+                prove(connection, **arguments)
+            finally:
+                store_module._ACTIVE_EXPLICIT_HISTORY_READ_CACHE.reset(token)
+            self.assertEqual(reads.call_count, 2)
+
+        # A failed proof is never cached. A fresh snapshot after normal exit
+        # redoes authentication, and exceptional exit clears its proof too.
+        with self.assertRaisesRegex(RuntimeError, "fixture snapshot exit"):
+            with self.store.direct_recovery_read_scope(), \
+                    mock.patch.object(store_module, "_require_root_retrieval_epoch_chain_origins",
+                        side_effect=[WorkspaceIntegrityError("fixture origin failure"), None]) as origins:
+                connection = self.store._direct_recovery_read_connection.get()
+                with self.assertRaisesRegex(WorkspaceIntegrityError, "fixture origin failure"):
+                    prove(connection, **arguments)
+                prove(connection, **arguments)
+                self.assertEqual(origins.call_count, 2)
+                raise RuntimeError("fixture snapshot exit")
+        self.assertIsNone(store_module._ACTIVE_DIRECT_RECOVERY_EPOCH_PROOFS.get())
+        self.assertIsNone(self.store._direct_recovery_read_connection.get())
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.execute("DELETE FROM executive_epoch_event WHERE executive_epoch_id=?", (epoch,))
+            connection.commit()
+        with self.store.direct_recovery_read_scope(), self.assertRaisesRegex(WorkspaceIntegrityError, "prior bound Executive Epoch"):
+            prove(self.store._direct_recovery_read_connection.get(), **arguments)
 
     def test_capture_epoch_binding_rejects_nonmonotonic_terminal_history(self):
         impossible_chain = (

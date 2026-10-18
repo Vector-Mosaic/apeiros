@@ -52,8 +52,16 @@ def _fail(message: str) -> None:
 
 
 def _identity(entry: os.stat_result) -> list[int]:
+    # Windows path stat and descriptor stat can disagree about whether ctime
+    # means birth or metadata-change time. Use their shared explicit birth time,
+    # preserving the path-derived identity already saved by Windows receivers.
+    timestamp = entry.st_ctime_ns
+    if os.name == "nt":
+        timestamp = getattr(entry, "st_birthtime_ns", None)
+        if type(timestamp) is not int:
+            _fail("Windows file identity requires an integer birth timestamp")
     return [entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns,
-            entry.st_ctime_ns, entry.st_mode, entry.st_nlink]
+            timestamp, entry.st_mode, entry.st_nlink]
 
 
 def _plain(path: Path, *, directory: bool = False, protected: bool = False) -> os.stat_result:
