@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import dataclass
+import ctypes
 import hashlib
 import os
 from pathlib import Path
@@ -129,6 +130,40 @@ def _flush_file(path: Path) -> None:
         os.close(descriptor)
 
 
+def _windows_move_write_through(source: Path, destination: Path) -> None:
+    """Publish an already-flushed file without copy or replacement."""
+    move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    move.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    move.restype = ctypes.c_int
+    if not move(str(source), str(destination), 0x8):  # MOVEFILE_WRITE_THROUGH
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _move_protected_file(source: Path, destination: Path, expected: list[int]) -> None:
+    if source.parent != destination.parent:
+        _fail("materialization publication must remain in its owned directory")
+    if (_identity(_plain(source)) != expected
+            or recovery._write_bit_present((expected[5],))):
+        _fail("protected materialization differs from its authenticated identity")
+    if os.path.lexists(destination):
+        _fail("materialization publication destination already exists")
+    _windows_move_write_through(source, destination)
+    if _identity(_plain(destination)) != expected:
+        _fail("protected materialization identity changed during publication")
+
+
+def _publish_read_only_part(part: Path, destination: Path, expected: list[int]) -> None:
+    if os.name == "nt":
+        # Data was fsynced through the writable descriptor before protection.
+        # FlushFileBuffers rejects the read-only handle formerly opened here.
+        # Preserve protection and earn publication through the native barrier.
+        _move_protected_file(part, destination, expected)
+    else:
+        _flush_file(part)
+        os.replace(part, destination)
+        recovery._fsync_directory(destination.parent)
+
+
 @dataclass(frozen=True)
 class InputStep:
     cursor: dict[str, Any]
@@ -187,8 +222,16 @@ class ResumableFileTarget:
                 _fail("published materialization file is writable")
             if _read_chunk(path, offset, len(chunk), _identity(entry), protected=False) != chunk:
                 _fail("resumed published tail differs")
-            # The earlier call may have died after rename but before fsync.
-            recovery._fsync_directory(destination.parent)
+            if os.name == "nt":
+                # A prior native move may have taken effect without a collected
+                # successful return. Re-earn its barrier through only the two
+                # already-owned, recoverable names; never unseal or rewrite.
+                expected = _identity(entry)
+                _move_protected_file(destination, part, expected)
+                _move_protected_file(part, destination, expected)
+            else:
+                # The earlier call may have died after rename but before fsync.
+                recovery._fsync_directory(destination.parent)
             return
         if not recovery._write_bit_present((entry.st_mode,)):
             # chmod completed but rename/catalog commit did not. A frozen part
@@ -197,9 +240,7 @@ class ResumableFileTarget:
             if (not final or entry.st_size != offset + len(chunk)
                     or _read_chunk(path, offset, len(chunk), _identity(entry), protected=False) != chunk):
                 _fail("sealed part differs from resumed final chunk")
-            _flush_file(part)
-            os.replace(part, destination)
-            recovery._fsync_directory(destination.parent)
+            _publish_read_only_part(part, destination, _identity(entry))
             return
         descriptor = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
         with os.fdopen(descriptor, "r+b") as stream:
@@ -212,11 +253,24 @@ class ResumableFileTarget:
             stream.write(chunk)
             stream.flush()
             os.fsync(stream.fileno())
+            written_identity = _identity(os.fstat(stream.fileno()))
         if final:
+            closed_identity = _identity(_plain(part))
+            # Windows can finalize the last-write timestamp on handle close.
+            # Bind that closed file through the descriptor's identity/extent,
+            # not a pre-close timestamp; do not adopt a replacement pathname.
+            if (closed_identity[:3] != written_identity[:3]
+                    or closed_identity[5:] != written_identity[5:]
+                    or os.name == "nt" and closed_identity[4] != written_identity[4]):
+                _fail("materialized part changed before read-only protection")
             os.chmod(part, stat.S_IMODE(entry.st_mode) & ~0o222)
-            _flush_file(part)
-            os.replace(part, destination)
-            recovery._fsync_directory(destination.parent)
+            sealed_identity = _identity(_plain(part))
+            expected_mode = stat.S_IFMT(written_identity[5]) | (stat.S_IMODE(entry.st_mode) & ~0o222)
+            if (sealed_identity[:4] != closed_identity[:4]
+                    or sealed_identity[5:] != [expected_mode, written_identity[6]]
+                    or os.name == "nt" and sealed_identity[4] != closed_identity[4]):
+                _fail("materialized part changed while applying read-only protection")
+            _publish_read_only_part(part, destination, sealed_identity)
 
 
 class InputMaterializer(ResumableFileTarget):

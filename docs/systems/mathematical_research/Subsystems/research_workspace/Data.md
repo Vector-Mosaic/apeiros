@@ -284,6 +284,20 @@ not replaced by a weaker identity. This preserves existing Windows path-derived
 pins, exact same-incarnation recovery, and every other identity/custody check;
 remote source pins are not rewritten into receiver-local identities.
 
+File publication preserves the successful writable-handle data flush before
+read-only protection. On Windows, the protected same-directory part is renamed
+with native write-through semantics, without copy or replacement; it is never
+reopened writable to repeat a flush through an invalid read-only handle. The
+caller-authenticated identity is checked before and after publication. A final
+name surviving an uncertain prior call is not itself a publication barrier:
+after exact identity, extent, protection and tail reconciliation, the owner
+re-earns that barrier by write-through moves back to its existing part name and
+forward to the final name. Both cuts retain the same protected file and existing
+resume identity. A collision fails without replacing either entry. POSIX retains
+file and directory fsync behavior. The caller advances its durable cursor only
+after publication and byte readback; this does not promise survival of arbitrary
+hardware or filesystem failure.
+
 [Private operational or separate-project material omitted.]
 
 Native copy/hash cursors bound chunk replay; a restarted portable receiver

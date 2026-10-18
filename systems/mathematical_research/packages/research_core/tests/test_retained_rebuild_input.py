@@ -6,7 +6,7 @@ and a file rename whose final catalog write was lost. No mock runtime profile.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -180,6 +180,209 @@ class InputCopyUnitTests(unittest.TestCase):
             self.assertFalse(part.exists())
             self.assertEqual((instance.target / relative).read_bytes(), b"prefixtail")
             os.chmod(instance.target / relative, stat.S_IRUSR | stat.S_IWUSR)
+
+
+class WindowsFilePublicationUnitTests(unittest.TestCase):
+    @contextmanager
+    def windows_fixture(self):
+        """Exercise real files; Linux models only Windows stat/API boundaries."""
+        real_move = input_module._windows_move_write_through
+        windows_os = SimpleNamespace(**vars(os))
+        windows_os.name = "nt"
+
+        def identity(entry):
+            # The separate identity tests cover normalization. Linux has no
+            # birth timestamp, so use a stable model value, never its ctime.
+            birth = entry.st_birthtime_ns if os.name == "nt" else 0
+            return [entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns,
+                    birth, entry.st_mode, entry.st_nlink]
+
+        def move(source, destination):
+            if os.name == "nt":
+                return real_move(source, destination)
+            if os.path.lexists(destination):
+                raise FileExistsError("fixture move cannot replace")
+            os.rename(source, destination)
+
+        with TemporaryDirectory() as directory:
+            instance = input_module.ResumableFileTarget(Path(directory))
+            with (patch.object(input_module, "os", windows_os),
+                  patch.object(input_module, "_identity", side_effect=identity),
+                  patch.object(input_module, "_windows_move_write_through", side_effect=move) as moves):
+                try:
+                    yield instance, windows_os, moves, move
+                finally:
+                    for path in instance.target.iterdir():
+                        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+
+    def test_windows_final_write_flushes_before_sealing_and_uses_write_through(self):
+        with self.windows_fixture() as (instance, windows_os, moves, _):
+            cursor = {}
+            instance._open_part("payload", cursor)
+            expected = list(cursor["target_identity"])
+            events = []
+            descriptor_reads = 0
+
+            def fstat(descriptor):
+                nonlocal descriptor_reads
+                descriptor_reads += 1
+                entry = os.fstat(descriptor)
+                if descriptor_reads == 2:
+                    # Windows may expose its final last-write time only after
+                    # close; descriptor identity/extent still bind that file.
+                    return SimpleNamespace(st_dev=entry.st_dev, st_ino=entry.st_ino,
+                        st_size=entry.st_size, st_mtime_ns=entry.st_mtime_ns - 1,
+                        st_birthtime_ns=getattr(entry, "st_birthtime_ns", 0),
+                        st_mode=entry.st_mode, st_nlink=entry.st_nlink)
+                return entry
+
+            def fsync(descriptor):
+                self.assertTrue(os.fstat(descriptor).st_mode & stat.S_IWUSR)
+                events.append("data_fsync")
+                return os.fsync(descriptor)
+
+            def chmod(path, mode):
+                events.append("protect")
+                return os.chmod(path, mode)
+
+            with (patch.object(windows_os, "fsync", side_effect=fsync),
+                  patch.object(windows_os, "fstat", side_effect=fstat),
+                  patch.object(windows_os, "chmod", side_effect=chmod),
+                  patch.object(input_module, "_flush_file", side_effect=AssertionError("readonly fsync"))):
+                instance._write_chunk("payload", cursor, b"prefixtail", 0, final=True)
+            self.assertEqual(events, ["data_fsync", "protect"])
+            self.assertEqual(moves.call_count, 1)
+            final = instance.target / "payload"
+            self.assertEqual(final.read_bytes(), b"prefixtail")
+            self.assertEqual([final.stat().st_dev, final.stat().st_ino], expected)
+            self.assertFalse(final.stat().st_mode & 0o222)
+            self.assertFalse(instance._part("payload").exists())
+
+    def test_windows_sealed_part_replay_never_reopens_writable(self):
+        with self.windows_fixture() as (instance, windows_os, moves, _):
+            cursor = {}
+            instance._open_part("payload", cursor)
+            instance._write_chunk("payload", cursor, b"prefixtail", 0, final=False)
+            os.chmod(instance._part("payload"), stat.S_IRUSR)
+            opens = []
+
+            def open_file(path, flags, *args):
+                opens.append(flags)
+                return os.open(path, flags, *args)
+
+            with (patch.object(windows_os, "open", side_effect=open_file),
+                  patch.object(input_module, "_flush_file", side_effect=AssertionError("readonly fsync"))):
+                instance._write_chunk("payload", cursor, b"tail", 6, final=True)
+            self.assertTrue(opens)
+            self.assertTrue(all(not flags & (os.O_WRONLY | os.O_RDWR) for flags in opens))
+            self.assertEqual(moves.call_count, 1)
+            self.assertEqual((instance.target / "payload").read_bytes(), b"prefixtail")
+
+    def test_windows_ambiguous_move_recovers_each_publication_boundary(self):
+        for published, move_number, after_effect in (
+                (False, 1, False), (False, 1, True),
+                (True, 1, False), (True, 1, True),
+                (True, 2, False), (True, 2, True)):
+            with self.subTest(published=published, move=move_number, after=after_effect):
+                with self.windows_fixture() as (instance, _, moves, real_move):
+                    cursor = {}
+                    instance._open_part("payload", cursor)
+                    instance._write_chunk("payload", cursor, b"prefix", 0, final=False)
+                    if published:
+                        instance._write_chunk("payload", cursor, b"tail", 6, final=True)
+                    calls = 0
+
+                    def interrupted(source, destination):
+                        nonlocal calls
+                        calls += 1
+                        if calls == move_number and not after_effect:
+                            raise OSError("fixture before move")
+                        real_move(source, destination)
+                        if calls == move_number and after_effect:
+                            raise OSError("fixture after move")
+
+                    moves.side_effect = interrupted
+                    with self.assertRaises(OSError):
+                        instance._write_chunk("payload", cursor, b"tail", 6, final=True)
+                    locations = [path for path in (instance._part("payload"), instance.target / "payload")
+                                 if path.exists()]
+                    self.assertEqual(len(locations), 1)
+                    retained = locations[0]
+                    self.assertEqual(retained.read_bytes(), b"prefixtail")
+                    self.assertEqual([retained.stat().st_dev, retained.stat().st_ino], cursor["target_identity"])
+                    self.assertFalse(retained.stat().st_mode & 0o222)
+                    moves.side_effect = real_move
+                    instance._write_chunk("payload", cursor, b"tail", 6, final=True)
+                    self.assertFalse(instance._part("payload").exists())
+                    self.assertEqual((instance.target / "payload").read_bytes(), b"prefixtail")
+
+    def test_windows_publication_rejects_collision_and_identity_substitution(self):
+        with self.windows_fixture() as (instance, _, moves, _):
+            cursor = {}
+            instance._open_part("payload", cursor)
+            instance._write_chunk("payload", cursor, b"prefixtail", 0, final=True)
+            collision = instance._part("payload")
+            collision.write_bytes(b"foreign")
+            os.chmod(collision, stat.S_IRUSR)
+            moves.reset_mock()
+            with self.assertRaisesRegex(InputMaterializationError, "destination already exists"):
+                instance._write_chunk("payload", cursor, b"tail", 6, final=True)
+            self.assertEqual(moves.call_count, 0)
+            self.assertEqual(collision.read_bytes(), b"foreign")
+            self.assertEqual((instance.target / "payload").read_bytes(), b"prefixtail")
+        with self.windows_fixture() as (instance, _, moves, _):
+            cursor = {}
+            instance._open_part("payload", cursor)
+            instance._write_chunk("payload", cursor, b"prefixtail", 0, final=False)
+            part = instance._part("payload")
+            os.chmod(part, stat.S_IRUSR)
+            publish = input_module._publish_read_only_part
+
+            def substitute(source, destination, expected):
+                os.rename(source, instance.target / "retained-original")
+                source.write_bytes(b"prefixtail")
+                os.chmod(source, stat.S_IRUSR)
+                return publish(source, destination, expected)
+
+            with patch.object(input_module, "_publish_read_only_part", side_effect=substitute):
+                with self.assertRaisesRegex(InputMaterializationError, "authenticated identity"):
+                    instance._write_chunk("payload", cursor, b"tail", 6, final=True)
+            self.assertEqual(moves.call_count, 0)
+            self.assertFalse((instance.target / "payload").exists())
+            self.assertEqual((instance.target / "retained-original").read_bytes(), b"prefixtail")
+
+    def test_windows_native_move_preserves_flags_and_numeric_failure(self):
+        move = Mock(return_value=1)
+        native_error = OSError(5, "fixture native failure")
+        native_error.winerror = 5
+        with (patch.object(input_module.ctypes, "WinDLL", create=True,
+                           return_value=SimpleNamespace(MoveFileExW=move)) as library,
+              patch.object(input_module.ctypes, "get_last_error", create=True, return_value=5),
+              patch.object(input_module.ctypes, "WinError", create=True, return_value=native_error)):
+            input_module._windows_move_write_through(Path("part"), Path("final"))
+            library.assert_called_with("kernel32", use_last_error=True)
+            move.assert_called_with("part", "final", 0x8)
+            move.return_value = 0
+            with self.assertRaises(OSError) as caught:
+                input_module._windows_move_write_through(Path("part"), Path("final"))
+            self.assertIs(caught.exception, native_error)
+            self.assertEqual(caught.exception.winerror, 5)
+
+    def test_posix_publication_preserves_flush_replace_directory_order(self):
+        events = []
+        posix_os = SimpleNamespace(**vars(os))
+        posix_os.name = "posix"
+        posix_os.replace = Mock(side_effect=lambda *_: events.append("replace"))
+        with (patch.object(input_module, "os", posix_os),
+              patch.object(input_module, "_flush_file", side_effect=lambda *_: events.append("flush")) as flush,
+              patch.object(input_module.recovery, "_fsync_directory", side_effect=lambda *_: events.append("directory"))):
+            input_module._publish_read_only_part(Path("part"), Path("final"), [])
+            self.assertEqual(events, ["flush", "replace", "directory"])
+            events.clear()
+            flush.side_effect = OSError("fixture flush failure")
+            with self.assertRaises(OSError):
+                input_module._publish_read_only_part(Path("part"), Path("final"), [])
+            self.assertEqual(events, [])
 
 
 @unittest.skipUnless(os.environ.get("RH_NATIVE_INDEX_LIBRARY") and os.environ.get("RH_NATIVE_INDEX_SHA256"),
