@@ -481,6 +481,11 @@ def _workspace_paths_for_backup(
 
 def _make_owner_read_only(path: Path) -> None:
     mode = stat.S_IMODE(path.stat().st_mode)
+    if os.name == "nt" and not mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
+        # Replayed protection must not rewrite an already-read-only attribute:
+        # the earned ACL denies WRITE_ATTRIBUTES. Keep that protection intact;
+        # the enclosing protection operation still applies/verifies its ACLs.
+        return
     os.chmod(path, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
 
 
@@ -510,46 +515,253 @@ def _windows_acl_principal() -> str:
     return principal
 
 
-def _apply_windows_write_deny(root: Path, *, deny_delete: bool = True) -> None:
+class _WindowsRecoveryAcl:
+    """One process-user SID and native ACL adapter for one permission batch."""
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self.ctypes = ctypes
+        self.wintypes = wintypes
+        self.security = ctypes.WinDLL("advapi32", use_last_error=True)
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        pointer = ctypes.c_void_p
+        pointer_out = ctypes.POINTER(pointer)
+
+        class Trustee(ctypes.Structure):
+            _fields_ = [
+                ("multiple", pointer), ("operation", ctypes.c_int),
+                ("form", ctypes.c_int), ("kind", ctypes.c_int), ("name", pointer),
+            ]
+
+        class ExplicitAccess(ctypes.Structure):
+            _fields_ = [
+                ("permissions", wintypes.DWORD), ("mode", ctypes.c_int),
+                ("inheritance", wintypes.DWORD), ("trustee", Trustee),
+            ]
+
+        class Acl(ctypes.Structure):
+            _fields_ = [
+                ("revision", wintypes.BYTE), ("unused", wintypes.BYTE),
+                ("size", wintypes.WORD), ("count", wintypes.WORD),
+                ("unused2", wintypes.WORD),
+            ]
+
+        self.ExplicitAccess, self.Trustee, self.Acl = ExplicitAccess, Trustee, Acl
+        self.kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        self.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        self.kernel.CloseHandle.restype = wintypes.BOOL
+        self.kernel.LocalFree.argtypes = [pointer]
+        self.kernel.LocalFree.restype = pointer
+        self.security.OpenProcessToken.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+        ]
+        self.security.OpenProcessToken.restype = wintypes.BOOL
+        self.security.GetTokenInformation.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, pointer, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        self.security.GetTokenInformation.restype = wintypes.BOOL
+        self.security.GetNamedSecurityInfoW.argtypes = [
+            wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+            pointer_out, pointer_out, pointer_out, pointer_out, pointer_out,
+        ]
+        self.security.GetNamedSecurityInfoW.restype = wintypes.DWORD
+        self.security.SetNamedSecurityInfoW.argtypes = [
+            wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+            pointer, pointer, pointer, pointer,
+        ]
+        self.security.SetNamedSecurityInfoW.restype = wintypes.DWORD
+        self.security.SetEntriesInAclW.argtypes = [
+            wintypes.ULONG, ctypes.POINTER(ExplicitAccess), pointer, pointer_out,
+        ]
+        self.security.SetEntriesInAclW.restype = wintypes.DWORD
+        self.security.GetAce.argtypes = [pointer, wintypes.DWORD, pointer_out]
+        self.security.GetAce.restype = wintypes.BOOL
+        self.security.DeleteAce.argtypes = [pointer, wintypes.DWORD]
+        self.security.DeleteAce.restype = wintypes.BOOL
+        self.security.IsValidAcl.argtypes = [pointer]
+        self.security.IsValidAcl.restype = wintypes.BOOL
+        self.security.IsValidSid.argtypes = [pointer]
+        self.security.IsValidSid.restype = wintypes.BOOL
+        self.security.EqualSid.argtypes = [pointer, pointer]
+        self.security.EqualSid.restype = wintypes.BOOL
+
+        token = wintypes.HANDLE()
+        try:
+            # Preserve the process-user principal previously obtained by whoami;
+            # effective-thread access remains independently checked below.
+            if not self.security.OpenProcessToken(
+                self.kernel.GetCurrentProcess(), 0x0008, ctypes.byref(token),
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            needed = wintypes.DWORD()
+            if (self.security.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+                    or ctypes.get_last_error() != 122
+                    or not 0 < needed.value <= 65536):
+                raise OSError("unable to size recovery process TokenUser")
+            self._token_user = ctypes.create_string_buffer(needed.value)
+            if not self.security.GetTokenInformation(
+                token, 1, self._token_user, needed, ctypes.byref(needed),
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.sid = ctypes.cast(self._token_user, pointer_out)[0]
+            if not self.sid or not self.security.IsValidSid(self.sid):
+                raise OSError("recovery process TokenUser SID is invalid")
+        finally:
+            if token.value:
+                self.kernel.CloseHandle(token)
+
+    def _without_principal_denies(self, dacl: Any) -> Any | None:
+        """Delete matching deny ACEs in a copy, preserving other ACE bytes/order."""
+        ctypes, security = self.ctypes, self.security
+        header = ctypes.cast(dacl, ctypes.POINTER(self.Acl)).contents
+        copied = ctypes.create_string_buffer(ctypes.string_at(dacl, header.size), header.size)
+        base, limit = ctypes.addressof(copied), ctypes.addressof(copied) + header.size
+        changed = False
+        for index in reversed(range(header.count)):
+            ace = ctypes.c_void_p()
+            if not security.GetAce(copied, index, ctypes.byref(ace)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not ace.value or not base <= ace.value <= limit - 4:
+                raise OSError("recovery ACL contains an invalid ACE address")
+            prefix = ctypes.string_at(ace, 4)
+            ace_size = int.from_bytes(prefix[2:4], "little")
+            if ace_size < 4 or ace.value + ace_size > limit:
+                raise OSError("recovery ACL contains an invalid ACE extent")
+            # Ordinary and callback deny ACEs have SID at +8. Object variants
+            # add Flags and zero, one, or two optional GUIDs before their SID.
+            if prefix[0] not in {0x01, 0x06, 0x0A, 0x0C}:
+                continue
+            raw = ctypes.string_at(ace, ace_size)
+            offset = 8
+            if prefix[0] in {0x06, 0x0C}:
+                if ace_size < 12:
+                    raise OSError("recovery object deny ACE is truncated")
+                flags = int.from_bytes(raw[8:12], "little")
+                if flags & ~0x03:
+                    raise OSError("recovery object deny ACE flags are invalid")
+                offset = 12 + (16 if flags & 1 else 0) + (16 if flags & 2 else 0)
+            if offset + 8 > ace_size:
+                raise OSError("recovery deny ACE SID is truncated")
+            sid_size = 8 + 4 * raw[offset + 1]
+            if offset + sid_size > ace_size:
+                raise OSError("recovery deny ACE SID exceeds its ACE")
+            sid = ace.value + offset
+            if not security.IsValidSid(sid):
+                raise OSError("recovery deny ACE SID is invalid")
+            if security.EqualSid(sid, self.sid):
+                if not security.DeleteAce(copied, index):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                changed = True
+        return copied if changed else None
+
+    def edit(self, path: Path, *, deny_mask: int | None) -> None:
+        ctypes, security = self.ctypes, self.security
+        before = path.lstat()
+        if (stat.S_ISLNK(before.st_mode)
+                or getattr(before, "st_file_attributes", 0) & 0x400):
+            raise OSError("recovery ACL target is a link or reparse point")
+        dacl, descriptor, replacement = (ctypes.c_void_p() for _ in range(3))
+        try:
+            code = security.GetNamedSecurityInfoW(
+                str(path), 1, 4, None, None, ctypes.byref(dacl), None,
+                ctypes.byref(descriptor),
+            )
+            if code:
+                raise ctypes.WinError(code)
+            if not dacl or not security.IsValidAcl(dacl):
+                raise OSError("recovery ACL is absent or invalid")
+            if deny_mask is None:
+                edited = self._without_principal_denies(dacl)
+                if edited is None:
+                    return
+            else:
+                # Add an explicit deny without trimming existing grants. Files
+                # need their own deny even when a parent currently supplies one:
+                # conversion unseals directories while payloads stay protected.
+                # Keep exact WD/AD/WEA/WA and optional DC/DE, not GENERIC_WRITE.
+                entry = self.ExplicitAccess(
+                    deny_mask, 3, 0x03 if stat.S_ISDIR(before.st_mode) else 0,
+                    self.Trustee(None, 0, 0, 1, self.sid),
+                )
+                code = security.SetEntriesInAclW(
+                    1, ctypes.byref(entry), dacl, ctypes.byref(replacement),
+                )
+                if code:
+                    raise ctypes.WinError(code)
+                edited = replacement
+            if not security.IsValidAcl(edited):
+                raise OSError("edited recovery ACL is invalid")
+            # Only DACL information changes; owner, group, SACL and the existing
+            # protected/unprotected setting retain their current ownership.
+            code = security.SetNamedSecurityInfoW(str(path), 1, 4, None, None, edited, None)
+            if code:
+                raise ctypes.WinError(code)
+            after = path.lstat()
+            if ((before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+                    or stat.S_ISLNK(after.st_mode)
+                    or getattr(after, "st_file_attributes", 0) & 0x400):
+                raise OSError("recovery ACL target identity changed")
+        finally:
+            if replacement.value:
+                self.kernel.LocalFree(replacement)
+            if descriptor.value:
+                self.kernel.LocalFree(descriptor)
+
+
+def _apply_windows_paths_write_deny(
+    paths: Sequence[Path], *, deny_delete: bool = True,
+    after_entry: Callable[[int, int], None] | None = None,
+) -> None:
     if os.name != "nt":
         return
-    principal = _windows_acl_principal()
-    denied_rights = "WD,AD,WEA,WA,DC,DE" if deny_delete else "WD,AD,WEA,WA"
-    result = subprocess.run(
-        [
-            "icacls",
-            str(root),
-            "/deny",
-            f"{principal}:(OI)(CI)({denied_rights})",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
+    entries = tuple(paths)
+    if after_entry is not None:
+        after_entry(0, len(entries))
+    if not entries:
+        return
+    try:
+        acl = _WindowsRecoveryAcl()
+    except OSError as exc:
         raise RecoveryError(
             "restore_not_physically_read_only",
             "unable to install the recovery-owned Windows write-deny ACL",
-        )
+        ) from exc
+    mask = 0x0116 | (0x00010040 if deny_delete else 0)
+    for completed, path in enumerate(entries, 1):
+        try:
+            acl.edit(path, deny_mask=mask)
+        except OSError as exc:
+            raise RecoveryError(
+                "restore_not_physically_read_only",
+                "unable to install the recovery-owned Windows write-deny ACL",
+            ) from exc
+        # A progress/cancellation callback is not an ACL failure and must retain
+        # its own exception, including an operator-requested interruption.
+        if after_entry is not None:
+            after_entry(completed, len(entries))
+
+
+def _apply_windows_write_deny(root: Path, *, deny_delete: bool = True) -> None:
+    _apply_windows_paths_write_deny((root,), deny_delete=deny_delete)
 
 
 def _remove_windows_write_deny(root: Path, *, recursive: bool = False) -> None:
     if os.name != "nt" or not root.exists():
         return
-    command = ["icacls", str(root), "/remove:d", _windows_acl_principal()]
-    if recursive:
-        command.extend(["/T", "/C", "/Q"])
-    result = subprocess.run(
-        command,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
+    try:
+        acl = _WindowsRecoveryAcl()
+        # Parent-first removal retains normal inheritance propagation. A caller
+        # requesting one directory must not unseal its explicitly denied files.
+        for path in ((root, *root.rglob("*")) if recursive else (root,)):
+            acl.edit(path, deny_mask=None)
+    except OSError as exc:
         raise RecoveryError(
             "takeover_unseal_forbidden",
             "unable to remove the recovery-owned Windows write-deny ACL",
-        )
+        ) from exc
 
 
 def _verify_windows_write_denied(root: Path, *, deny_delete: bool = True) -> None:
@@ -560,6 +772,7 @@ def _verify_windows_write_denied(root: Path, *, deny_delete: bool = True) -> Non
 
 def _verify_windows_paths_write_denied(
     paths: Iterable[Path], *, deny_delete: bool = True,
+    after_entry: Callable[[int, int], None] | None = None,
 ) -> None:
     if os.name != "nt":
         return
@@ -606,6 +819,10 @@ def _verify_windows_paths_write_denied(
         dword_pointer,
         ctypes.POINTER(wintypes.BOOL),
     ]
+    paths = tuple(paths)
+    if after_entry is not None:
+        after_entry(0, len(paths))
+    callback_error = None
     token = wintypes.HANDLE()
     effective = wintypes.HANDLE()
     try:
@@ -623,7 +840,7 @@ def _verify_windows_paths_write_denied(
         if not advapi.DuplicateToken(token, 2, ctypes.byref(effective)):
             raise ctypes.WinError(ctypes.get_last_error())
         mapping = GenericMapping(0x120089, 0x120116, 0x1200A0, 0x1F01FF)
-        for path in paths:
+        for index, path in enumerate(paths, 1):
             size = wintypes.DWORD()
             # OWNER | GROUP | DACL; AccessCheck requires all three.
             if (
@@ -675,7 +892,15 @@ def _verify_windows_paths_write_denied(
                     "restore_not_physically_read_only",
                     "recovery-owned Windows tree still grants write access",
                 )
+            if after_entry is not None:
+                try:
+                    after_entry(index, len(paths))
+                except Exception as exc:
+                    callback_error = exc
+                    raise
     except OSError as exc:
+        if exc is callback_error:
+            raise
         raise RecoveryError(
             "restore_not_physically_read_only",
             "unable to verify the recovery Windows access rights",
@@ -724,25 +949,29 @@ def _force_owner_read_only_tree(root: Path, *, apply_windows_acl: bool = True) -
 
 
 def _protect_closed_tree(root: Path, *, deny_delete: bool = True,
-                         explicit_windows_acl: bool = False) -> None:
-    for item in root.rglob("*"):
-        if item.is_file():
-            _make_owner_read_only(item)
-    for directory in sorted(
-        (item for item in root.rglob("*") if item.is_dir()),
+                         explicit_windows_acl: bool = False,
+                         entry_progress: Callable[[str, int, int], None] | None = None) -> None:
+    entries = tuple(root.rglob("*"))
+    mode_paths = (*(item for item in entries if item.is_file()), *sorted(
+        (item for item in entries if item.is_dir()),
         key=lambda item: len(item.parts),
         reverse=True,
-    ):
-        _make_owner_read_only(directory)
-    _make_owner_read_only(root)
-    _apply_windows_write_deny(root, deny_delete=deny_delete)
-    if explicit_windows_acl and os.name == "nt":
-        # Private extracted directories may carry explicit grants, which precede
-        # inherited denies in Windows access checks. Materialization therefore
-        # installs the deny at each independently validated ordinary entry.
-        for item in root.rglob("*"):
-            _apply_windows_write_deny(item, deny_delete=deny_delete)
-    _verify_closed_tree_protection(root, deny_delete=deny_delete)
+    ), root)
+    acl_paths = ((root, *entries) if explicit_windows_acl else (root,)) if os.name == "nt" else ()
+    total = len(mode_paths) + len(acl_paths)
+    if entry_progress is not None:
+        entry_progress("protect", 0, total)
+    for index, item in enumerate(mode_paths, 1):
+        _make_owner_read_only(item)
+        if entry_progress is not None:
+            entry_progress("protect", index, total)
+    if acl_paths:
+        # Explicit child grants precede inherited denies. Apply the same deny to
+        # every admitted entry, sharing only the native process-principal lookup.
+        _apply_windows_paths_write_deny(acl_paths, deny_delete=deny_delete,
+            after_entry=(None if entry_progress is None else
+                         lambda done, _total: entry_progress("protect", len(mode_paths) + done, total)))
+    _verify_closed_tree_protection(root, deny_delete=deny_delete, entry_progress=entry_progress)
 
 
 def _strictly_protect_closed_tree_or_force(root: Path) -> None:
@@ -761,23 +990,28 @@ def _strictly_protect_closed_tree_or_force(root: Path) -> None:
         raise
 
 
-def _verify_closed_tree_protection(root: Path, *, deny_delete: bool = True) -> None:
-    if _write_bit_present(
-        item.stat().st_mode for item in root.rglob("*") if item.is_file()
-    ):
-        raise RecoveryError(
-            "recovery_tree_mutable",
-            "recovery-owned closed tree contains an owner-writable file",
-        )
-    if os.name != "nt":
-        directories = (root, *(item for item in root.rglob("*") if item.is_dir()))
-        if _write_bit_present(path.stat().st_mode for path in directories):
+def _verify_closed_tree_protection(root: Path, *, deny_delete: bool = True,
+                                  entry_progress: Callable[[str, int, int], None] | None = None) -> None:
+    entries = tuple(root.rglob("*"))
+    files = tuple(item for item in entries if item.is_file())
+    directories = (root, *(item for item in entries if item.is_dir()))
+    mode_paths = files if os.name == "nt" else (*files, *directories)
+    total = len(mode_paths) + (len(entries) + 1 if os.name == "nt" else 0)
+    if entry_progress is not None:
+        entry_progress("verify", 0, total)
+    for index, path in enumerate(mode_paths, 1):
+        if _write_bit_present((path.stat().st_mode,)):
             raise RecoveryError(
                 "recovery_tree_mutable",
-                "recovery-owned closed tree contains an owner-writable directory",
+                "recovery-owned closed tree contains an owner-writable "
+                + ("file" if index <= len(files) else "directory"),
             )
-    else:
-        _verify_windows_write_denied(root, deny_delete=deny_delete)
+        if entry_progress is not None:
+            entry_progress("verify", index, total)
+    if os.name == "nt":
+        _verify_windows_paths_write_denied((root, *entries), deny_delete=deny_delete,
+            after_entry=(None if entry_progress is None else
+                         lambda done, _total: entry_progress("verify", len(mode_paths) + done, total)))
 
 
 def _read_only_seal_payload(

@@ -981,7 +981,9 @@ class PortableBackupReceiver:
     """
     def __init__(self, *, export: Mapping[str, Any], expected_export_sha256: str,
                  operation_root: Path | str, backup_root: Path | str,
-                 disk_reserve_bytes: int = RESERVE):
+                 disk_reserve_bytes: int = RESERVE,
+                 cancel_requested: Callable[[], bool] | None = None,
+                 progress: Callable[[str, int, int], None] | None = None):
         self.export = loads_strict_json_bytes(canonical_json_bytes(export))
         if (self.export.get("schema") != CHECKPOINT_EXPORT_SCHEMA or self.export.get("status") != "complete"
                 or _sha(self.export) != expected_export_sha256 or self.export.get("canonical_effect") != "none"):
@@ -1022,6 +1024,37 @@ class PortableBackupReceiver:
         self._hash_key = None
         self._hash_offset = 0
         self._copy_failure = None
+        self.cancel_requested = cancel_requested
+        self.progress = progress
+
+    def _check_cancel(self) -> None:
+        callback = getattr(self, "cancel_requested", None)
+        if callback is not None and callback():
+            raise TransferStopped("portable receive stopped at a recoverable boundary")
+
+    def _emit(self, phase: str, completed: int, total: int) -> None:
+        self._check_cancel()
+        callback = getattr(self, "progress", None)
+        if callback is not None:
+            callback(phase, completed, total)
+        self._check_cancel()
+
+    def _entries(self, phase: str, entries):
+        """Count actual metadata visits; an interrupted pass may repeat on resume."""
+        entries = tuple(entries)
+        self._emit(phase, 0, len(entries))
+        for index, entry in enumerate(entries, 1):
+            yield entry
+            self._emit(phase, index, len(entries))
+
+    def _file_closure(self, location: Path, phase: str) -> set[str]:
+        return {path.relative_to(location).as_posix()
+                for path in self._entries(phase, location.rglob("*")) if path.is_file()}
+
+    def _protect(self, location: Path, prefix: str) -> None:
+        recovery._protect_closed_tree(location, deny_delete=False, explicit_windows_acl=True,
+            entry_progress=lambda phase, completed, total:
+                self._emit(f"{prefix}_{phase}_entries", completed, total))
 
     @contextmanager
     def _copy_boundary(self, stage: str):
@@ -1068,13 +1101,14 @@ class PortableBackupReceiver:
         return state
 
     def _pins(self, state: Mapping[str, Any], *, permission_replay: bool = False) -> None:
-        for relative, expected in state["pins"].items():
+        for relative, expected in self._entries("portable_restore_validate_entries", state["pins"].items()):
             actual = _identity(_plain(self.stage / relative))
             if (actual[:4] != expected[:4] if permission_replay else actual != expected):
                 _fail("portable completed payload changed")
 
     def step(self, read_chunk: Callable[[str, int, int], bytes], *, byte_budget: int = MAX_CHUNK) -> dict[str, Any]:
         self._copy_failure = None
+        self._check_cancel()
         if type(byte_budget) is not int or not 1 <= byte_budget <= MAX_CHUNK:
             _fail("invalid portable copy budget")
         with acquire_kernel_lease(self.root / "operation.lock", format_name=PORTABLE_RECEIPT_SCHEMA,
@@ -1094,17 +1128,21 @@ class PortableBackupReceiver:
                 else:
                     rehash = self._copy_step(state, items[state["index"]], read_chunk, byte_budget)
             elif state["phase"] == "seal_restore":
-                self._seal(state)
+                with self._copy_boundary("seal_restore"):
+                    self._seal(state)
             elif state["phase"] == "convert":
-                self._convert(state)
+                with self._copy_boundary("convert"):
+                    self._convert(state)
             elif state["phase"] == "publish":
-                self._publish_portable(state)
+                with self._copy_boundary("publish"):
+                    self._publish_portable(state)
             elif state["phase"] == "complete":
-                for relative, expected in state["completed_pins"].items():
-                    if _identity(_plain(self.final / relative, protected=True)) != expected:
-                        _fail("completed portable BackupSet changed before archive custody")
-                if {p.relative_to(self.final).as_posix() for p in self.final.rglob("*") if p.is_file()} != set(state["completed_pins"]):
-                    _fail("completed portable BackupSet closure changed")
+                with self._copy_boundary("completed_validation"):
+                    for relative, expected in self._entries("portable_complete_verify_entries", state["completed_pins"].items()):
+                        if _identity(_plain(self.final / relative, protected=True)) != expected:
+                            _fail("completed portable BackupSet changed before archive custody")
+                    if self._file_closure(self.final, "portable_complete_closure_entries") != set(state["completed_pins"]):
+                        _fail("completed portable BackupSet closure changed")
             else:
                 _fail("unknown portable receiver phase")
             progress = {"phase": "rehash_prefix" if rehash else state["phase"],
@@ -1180,15 +1218,16 @@ class PortableBackupReceiver:
         seal_path = self.stage / recovery._READ_ONLY_SEAL
         self._pins(state, permission_replay=seal_path.exists())
         protected, digest, fence_digest, count = recovery._expected_restored_materialization(self.manifest)
-        actual = {path.relative_to(self.stage).as_posix() for path in self.stage.rglob("*") if path.is_file()}
+        actual = self._file_closure(self.stage, "portable_restore_closure_entries")
         if actual != set(protected) | ({recovery._READ_ONLY_SEAL} if seal_path.exists() else set()):
             _fail("portable restore closure contains unexpected files")
         seal = recovery._read_only_seal_payload(self.stage, protected, verified_root_sha256=digest)
         _write_once(seal_path, canonical_json_bytes(seal))
-        recovery._protect_closed_tree(self.stage, deny_delete=False, explicit_windows_acl=True)
+        self._protect(self.stage, "portable_restore")
         verification = recovery.RestoreVerification(digest, fence_digest, _sha(seal), "not_run", count, recovery._now())
         state["restore_test"] = recovery._restore_test_record(verification).to_payload()
-        state["pins"] = {name: _identity(_plain(self.stage / name, protected=True)) for name in state["pins"]}
+        state["pins"] = {name: _identity(_plain(self.stage / name, protected=True))
+                         for name in self._entries("portable_restore_pin_entries", state["pins"])}
         state["phase"] = "convert"
         self._save(state)
 
@@ -1196,13 +1235,14 @@ class PortableBackupReceiver:
         # The actual completed restore test is durable before its two temporary
         # metadata files are removed. No DB/CAS payload is deleted or rewritten.
         payload_pins = {name: pin for name, pin in state["pins"].items() if name != "deletion_fence.json"}
-        for name, pin in payload_pins.items():
+        for name, pin in self._entries("portable_convert_validate_entries", payload_pins.items()):
             # An interrupted directory ACL transition may change inherited ACL
             # bookkeeping/ctime, but never the independently denied payload's
             # incarnation, extent or content mtime.
             if _identity(_plain(self.stage / name, protected=True))[:4] != pin[:4]:
                 _fail("tested portable payload changed before backup publication")
-        for directory in (self.stage, *(p for p in self.stage.rglob("*") if p.is_dir())):
+        for directory in self._entries("portable_convert_permissions_entries",
+                (self.stage, *(p for p in self.stage.rglob("*") if p.is_dir()))):
             # Retain the explicit per-file denies earned by _seal. Removing all
             # ACLs recursively would unnecessarily expose the tested payloads.
             recovery._remove_windows_write_deny(directory)
@@ -1210,7 +1250,7 @@ class PortableBackupReceiver:
         protected, digest, _fence, _count = recovery._expected_restored_materialization(self.manifest)
         metadata = {"deletion_fence.json": self.fence, recovery._READ_ONLY_SEAL: canonical_json_bytes(
             recovery._read_only_seal_payload(self.stage, protected, verified_root_sha256=digest))}
-        for name, expected in metadata.items():
+        for name, expected in self._entries("portable_convert_metadata_entries", metadata.items()):
             path = self.stage / name
             if path.exists():
                 pin = _identity(_plain(path))
@@ -1221,7 +1261,8 @@ class PortableBackupReceiver:
                     recovery._make_owner_writable(path)
                 path.unlink()
                 recovery._fsync_directory(self.stage)
-        payload_pins = {name: _identity(_plain(self.stage / name, protected=True)) for name in payload_pins}
+        payload_pins = {name: _identity(_plain(self.stage / name, protected=True))
+                       for name in self._entries("portable_convert_pin_entries", payload_pins)}
         state.update(pins=payload_pins, phase="extra_copy", index=0, file=None)
         self._save(state)
 
@@ -1235,7 +1276,7 @@ class PortableBackupReceiver:
         location = self.final if self.final.exists() else self.stage
         manifest_path = location / "manifest.json"
         permission_replay = manifest_path.exists()
-        for name, pin in state["pins"].items():
+        for name, pin in self._entries("portable_publish_validate_entries", state["pins"].items()):
             # Additional fenced CAS members were copied only after the restore
             # test and have not acquired the enclosing BackupSet ACL yet. Check
             # earned byte identities first, then protect and verify the complete
@@ -1244,23 +1285,28 @@ class PortableBackupReceiver:
             if (actual_pin[:4] != pin[:4] if permission_replay else actual_pin != pin):
                 _fail("portable verified member changed before publication")
         expected = {item["path"] for item in self.files}
-        actual = {p.relative_to(location).as_posix() for p in location.rglob("*") if p.is_file()}
+        actual = self._file_closure(location, "portable_publish_closure_entries")
         if actual != expected | ({"manifest.json"} if manifest_path.exists() else set()):
             _fail("portable BackupSet closure differs")
         _write_once(manifest_path, canonical_json_bytes(manifest.to_payload()))
-        recovery._protect_closed_tree(location, deny_delete=False, explicit_windows_acl=True)
+        self._protect(location, "portable_publish")
+        self._emit("portable_publish_commit", 0, 3)
         if location == self.stage:
             if self.final.exists():
                 _fail("portable final target appeared concurrently")
             os.rename(self.stage, self.final)
         recovery._fsync_directory(self.backup_root)
+        self._emit("portable_publish_commit", 1, 3)
         receipt = {"schema": PORTABLE_RECEIPT_SCHEMA, "operation_id": self.export["operation_id"],
             "source_export_sha256": self.export_sha, "backup_manifest_sha256": manifest.manifest_sha256,
             "restore_test": state["restore_test"], "copied_bytes": state["copied_bytes"], "total_bytes": self.total,
             "maximum_repeated_bytes": self.maximum_repeated, "status": "complete", "canonical_effect": "none"}
         complete_checkpoint_manifest(self.export, receipt)
         _write_once(self.root / "receipt.json", canonical_json_bytes(receipt))
+        self._emit("portable_publish_commit", 2, 3)
         state["completed_pins"] = {name: _identity(_plain(self.final / name, protected=True))
-            for name in sorted({"manifest.json", *(item["path"] for item in self.files)})}
+            for name in self._entries("portable_publish_pin_entries",
+                sorted({"manifest.json", *(item["path"] for item in self.files)}))}
         state["phase"] = "complete"
         self._save(state)
+        self._emit("portable_publish_commit", 3, 3)

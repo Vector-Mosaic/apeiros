@@ -142,6 +142,105 @@ class PortableReceiverFailureStageTests(unittest.TestCase):
             cleanup.__cause__ = failure
             self.assertEqual(receiver.failure_stage(cleanup), "unclassified")
 
+    def test_metadata_phase_callbacks_preserve_errors_and_stop_before_work(self):
+        for phase, method in (("seal_restore", "_seal"), ("convert", "_convert"),
+                              ("publish", "_publish_portable")):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory(prefix="portable-phase-") as directory:
+                receiver = self._receiver(Path(directory))
+                state = {"phase": phase, "stage_identity": transfer._pair(receiver.stage, directory=True)}
+                failure = OSError(5, "fixture callback failure")
+                receiver.progress = Mock(side_effect=failure)
+                operation = Mock(side_effect=lambda _state: list(receiver._entries("fixture_entries", (1, 2))))
+                with patch.object(receiver, "_state", return_value=state), patch.object(receiver, method, operation):
+                    with self.assertRaises(OSError) as caught:
+                        receiver.step(Mock())
+                self.assertIs(caught.exception, failure)
+                self.assertEqual(receiver.failure_stage(failure), phase)
+                self.assertEqual(receiver.progress.call_args.args, ("fixture_entries", 0, 2))
+                receiver.cancel_requested = lambda: True
+                with patch.object(receiver, "_state", return_value=state), patch.object(receiver, method) as body:
+                    with self.assertRaises(transfer.TransferStopped):
+                        receiver.step(Mock())
+                body.assert_not_called()
+                self.assertEqual(receiver.failure_stage(failure), "unclassified")
+                # A caller-owned cancellation exception is never converted into
+                # a Core/local failure or replaced by a different instance.
+                receiver.cancel_requested = Mock(side_effect=failure)
+                with self.assertRaises(OSError) as caught:
+                    receiver.step(Mock())
+                self.assertIs(caught.exception, failure)
+
+        with tempfile.TemporaryDirectory(prefix="portable-complete-stage-") as directory:
+            receiver = self._receiver(Path(directory))
+            receiver.stage.rename(receiver.final)
+            state = {"phase": "complete", "stage_identity": transfer._pair(receiver.final, directory=True),
+                     "completed_pins": {"missing": []}}
+            with patch.object(receiver, "_state", return_value=state), self.assertRaises(Exception) as caught:
+                receiver.step(Mock())
+            self.assertEqual(receiver.failure_stage(caught.exception), "completed_validation")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX protection path runs on Linux staging")
+    def test_closed_tree_progress_cancels_between_entries_and_replays(self):
+        with tempfile.TemporaryDirectory(prefix="portable-permission-progress-") as directory:
+            root = Path(directory)
+            receiver = self._receiver(root)
+            child = receiver.stage / "child"
+            child.mkdir(mode=0o700)
+            payloads = (child / "one", child / "two")
+            for payload in payloads:
+                payload.write_bytes(b"fixture")
+            identities = {path: transfer._identity(transfer._plain(path))[:4] for path in payloads}
+            events, stop = [], [False]
+
+            def observe(phase, completed, total):
+                events.append((phase, completed, total))
+                if phase == "portable_restore_protect_entries" and completed == 1:
+                    stop[0] = True
+
+            receiver.progress, receiver.cancel_requested = observe, lambda: stop[0]
+            try:
+                with self.assertRaises(transfer.TransferStopped):
+                    receiver._protect(receiver.stage, "portable_restore")
+                self.assertEqual(events[0], ("portable_restore_protect_entries", 0, 4))
+                self.assertEqual(events[-1], ("portable_restore_protect_entries", 1, 4))
+                self.assertFalse((receiver.root / "receipt.json").exists())
+                stop[0] = False
+                receiver.progress = lambda *event: events.append(event)
+                receiver._protect(receiver.stage, "portable_restore")
+                self.assertEqual(events[-1], ("portable_restore_verify_entries", 4, 4))
+                self.assertEqual({path: transfer._identity(transfer._plain(path))[:4] for path in payloads}, identities)
+                self.assertTrue(all(not recovery._write_bit_present((path.stat().st_mode,))
+                                    for path in (*payloads, child, receiver.stage)))
+                failure = OSError(5, "fixture progress callback")
+                with self.assertRaises(OSError) as caught:
+                    recovery._verify_closed_tree_protection(receiver.stage,
+                        entry_progress=Mock(side_effect=failure))
+                self.assertIs(caught.exception, failure)
+            finally:
+                for path in (receiver.stage, child, *payloads):
+                    recovery._make_owner_writable(path)
+
+    def test_windows_acl_batch_reuses_principal_and_preserves_callback_failure(self):
+        paths = (Path("fixture-root"), Path("fixture-root/child"))
+        for deny_delete, mask in ((False, 0x116), (True, 0x10156)):
+            with self.subTest(deny_delete=deny_delete), patch.object(recovery.os, "name", "nt"), patch.object(
+                    recovery, "_WindowsRecoveryAcl") as adapter, patch.object(recovery.subprocess, "run",
+                    side_effect=AssertionError("per-entry ACL process")):
+                progress = Mock()
+                recovery._apply_windows_paths_write_deny(paths, deny_delete=deny_delete, after_entry=progress)
+                adapter.assert_called_once_with()
+                self.assertEqual(adapter.return_value.edit.call_args_list,
+                    [unittest.mock.call(path, deny_mask=mask) for path in paths])
+                self.assertEqual(progress.call_args_list,
+                    [unittest.mock.call(0, 2), unittest.mock.call(1, 2), unittest.mock.call(2, 2)])
+        failure = OSError(5, "fixture callback must not become ACL failure")
+        with patch.object(recovery.os, "name", "nt"), patch.object(recovery, "_WindowsRecoveryAcl") as adapter:
+            progress = Mock(side_effect=(None, failure))
+            with self.assertRaises(OSError) as caught:
+                recovery._apply_windows_paths_write_deny(paths, after_entry=progress)
+            self.assertIs(caught.exception, failure)
+            adapter.return_value.edit.assert_called_once_with(paths[0], deny_mask=0x10156)
+
 
 class PortableBackupTransferTests(_NativeFixture):
     @unittest.skipUnless(os.name == "posix", "actual source fixture runs on Linux staging")
@@ -273,13 +372,32 @@ class PortableBackupTransferTests(_NativeFixture):
             sender = transfer.ClaimedCheckpointExport(store=store, operation_root=source_operation,
                 expected_export_sha256=export_sha)
 
+            metadata_events, stopped_phases, stop_requested = [], set(), [False]
+            from systems.mathematical_research.packages.operational_backup.tests.test_failure_diagnostics import load_entrypoint
+            scheduled = load_entrypoint("rh_asr0a_scheduled_backup")
+            scheduled_progress_path = self.case_root / "portable-scheduled-progress.jsonl"
+            stop_at = {"portable_restore_protect_entries": "seal_restore",
+                       "portable_convert_permissions_entries": "convert",
+                       "portable_publish_protect_entries": "publish",
+                       "portable_publish_commit": "publish"}
+
+            def metadata_progress(phase, completed, total):
+                scheduled_progress.report(phase, completed, total)
+                metadata_events.append((phase, completed, total))
+                if phase in stop_at and phase not in stopped_phases and completed == 1:
+                    stopped_phases.add(phase)
+                    stop_requested[0] = True
+
             def receiver_session():
                 return transfer.PortableBackupReceiver(export=export, expected_export_sha256=export_sha,
-                    operation_root=receive_operation, backup_root=backup_parent)
+                    operation_root=receive_operation, backup_root=backup_parent,
+                    progress=metadata_progress, cancel_requested=lambda: stop_requested[0])
 
             # This is the exact portable data-custody path used off host. No
             # SQLite/native reader can accidentally satisfy its copy proof.
-            with (patch.object(sqlite3, "connect", side_effect=AssertionError("portable receiver opened SQLite")),
+            with (scheduled._ProgressLog(scheduled_progress_path, run_id=operation_id,
+                    source_commit="1" * 40) as scheduled_progress,
+                  patch.object(sqlite3, "connect", side_effect=AssertionError("portable receiver opened SQLite")),
                   patch.object(native, "NativeConnection", side_effect=AssertionError("portable receiver loaded native")),
                   patch.object(recovery, "inspect_portable_backup_set",
                     side_effect=AssertionError("portable receiver invoked native-capable inspection"))):
@@ -306,12 +424,30 @@ class PortableBackupTransferTests(_NativeFixture):
                 self.assertEqual(rehash["phase"], "rehash_prefix")
                 self.assertEqual(rehash["copied_bytes"], 4096)
                 self.assertEqual(rehash["current_file_hash_bytes"], 4096)
-                bound = 12 + sum(1 + item["length"] // transfer.MAX_CHUNK for item in receiver.restore_files + receiver.extra_files)
+                bound = 16 + sum(1 + item["length"] // transfer.MAX_CHUNK for item in receiver.restore_files + receiver.extra_files)
                 for _ in range(bound):
-                    if receiver.step(sender.read_chunk)["phase"] == "complete":
+                    before_step_copied = transfer._small(receive_operation / "portable-cursor.json")["copied_bytes"]
+                    try:
+                        observed = receiver.step(sender.read_chunk)
+                    except transfer.TransferStopped as exc:
+                        event = metadata_events[-1][0]
+                        self.assertEqual(receiver.failure_stage(exc), stop_at[event])
+                        retained = transfer._small(receive_operation / "portable-cursor.json")
+                        self.assertEqual(retained["phase"], stop_at[event])
+                        self.assertEqual(retained["copied_bytes"], before_step_copied)
+                        self.assertFalse((receive_operation / "receipt.json").exists())
+                        if event == "portable_publish_commit":
+                            self.assertTrue(receiver.final.is_dir())
+                            self.assertFalse(receiver.stage.exists())
+                        stop_requested[0] = False
+                        receiver = receiver_session()
+                        continue
+                    if observed["phase"] == "complete":
                         break
                 else:
                     self.fail("finite portable receive did not complete")
+                self.assertEqual(stopped_phases, set(stop_at))
+                self.assertTrue(all(0 <= done <= total for _phase, done, total in metadata_events))
                 receipt = loads_strict_json_object((receive_operation / "receipt.json").read_bytes())
                 manifest = transfer.complete_checkpoint_manifest(export, receipt)
                 self.assertEqual(manifest.restore_test.status, "passed")
@@ -324,6 +460,20 @@ class PortableBackupTransferTests(_NativeFixture):
                 self.assertFalse((receiver.final / recovery._READ_ONLY_SEAL).exists())
                 receiver = receiver_session()
                 self.assertEqual(receiver.step(sender.read_chunk)["phase"], "complete")
+                observed_phases = {phase for phase, _done, _total in metadata_events}
+                self.assertEqual(observed_phases, {
+                    "portable_restore_validate_entries", "portable_restore_closure_entries",
+                    "portable_restore_protect_entries", "portable_restore_verify_entries", "portable_restore_pin_entries",
+                    "portable_convert_validate_entries", "portable_convert_permissions_entries",
+                    "portable_convert_metadata_entries", "portable_convert_pin_entries",
+                    "portable_publish_validate_entries", "portable_publish_closure_entries",
+                    "portable_publish_protect_entries", "portable_publish_verify_entries", "portable_publish_pin_entries",
+                    "portable_publish_commit", "portable_complete_verify_entries", "portable_complete_closure_entries",
+                })
+                logged = [loads_strict_json_object(line) for line in scheduled_progress_path.read_bytes().splitlines()]
+                self.assertEqual({item["phase"] for item in logged}, observed_phases)
+                self.assertTrue(all(item["unit"] == ("steps" if item["phase"] == "portable_publish_commit" else "entries")
+                                    for item in logged))
 
                 # A self-consistent receipt for another closure is not enough
                 # to earn source-claim completion or deletion authority.
