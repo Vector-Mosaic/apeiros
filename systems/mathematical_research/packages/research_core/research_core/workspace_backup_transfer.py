@@ -18,7 +18,7 @@ restart rehashes the copied current-file prefix without recopying its bytes.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -1021,9 +1021,27 @@ class PortableBackupReceiver:
         self._hasher = None
         self._hash_key = None
         self._hash_offset = 0
+        self._copy_failure = None
+
+    @contextmanager
+    def _copy_boundary(self, stage: str):
+        """Remember only the exact failing call, without changing its exception."""
+        try:
+            yield
+        except Exception as exc:
+            try:
+                self._copy_failure = (exc, stage)
+            except Exception:
+                pass  # Diagnostics must never replace the operational failure.
+            raise
+
+    def failure_stage(self, exc: Exception) -> str:
+        failure = self._copy_failure
+        return failure[1] if failure is not None and failure[0] is exc else "unclassified"
 
     def _save(self, state: Mapping[str, Any]) -> None:
-        _save(self.root / "portable-cursor.json", state)
+        with self._copy_boundary("cursor_save"):
+            _save(self.root / "portable-cursor.json", state)
 
     def _state(self) -> dict[str, Any]:
         path = self.root / "portable-cursor.json"
@@ -1056,6 +1074,7 @@ class PortableBackupReceiver:
                 _fail("portable completed payload changed")
 
     def step(self, read_chunk: Callable[[str, int, int], bytes], *, byte_budget: int = MAX_CHUNK) -> dict[str, Any]:
+        self._copy_failure = None
         if type(byte_budget) is not int or not 1 <= byte_budget <= MAX_CHUNK:
             _fail("invalid portable copy budget")
         with acquire_kernel_lease(self.root / "operation.lock", format_name=PORTABLE_RECEIPT_SCHEMA,
@@ -1093,50 +1112,60 @@ class PortableBackupReceiver:
                 "current_file_hash_bytes": self._hash_offset, "current_file_prefix_bytes": state["file"]["offset"] if state["file"] else 0,
                 "maximum_repeated_bytes": self.maximum_repeated,
                 "backup_manifest_sha256": state["manifest"]["manifest_sha256"] if state["manifest"] else None}
-            _save(self.root / "progress.json", progress)
+            with self._copy_boundary("progress_save"):
+                _save(self.root / "progress.json", progress)
             return progress
 
     def _copy_step(self, state: dict[str, Any], item: Mapping[str, Any], reader: Callable,
                    budget: int) -> bool:
-        copier = ResumableFileTarget(self.stage)
+        with self._copy_boundary("target_open"):
+            copier = ResumableFileTarget(self.stage)
         if state["file"] is None:
             state["file"] = {"offset": 0, "last_identity": None}
-            copier._open_part(item["path"], state["file"])
+            with self._copy_boundary("target_open"):
+                copier._open_part(item["path"], state["file"])
             self._save(state)
         cursor = state["file"]
         offset = cursor["offset"]
         destination = self.stage / item["path"]
-        current = destination if destination.exists() else copier._part(item["path"])
-        actual = _identity(_plain(current))
-        if actual[:2] != cursor["target_identity"] or actual[2] < offset:
-            _fail("portable partial file incarnation or extent changed")
-        if cursor["last_identity"] is not None and actual != cursor["last_identity"] and actual[2] == offset:
-            _fail("portable committed prefix changed")
+        with self._copy_boundary("target_metadata"):
+            current = destination if destination.exists() else copier._part(item["path"])
+            actual = _identity(_plain(current))
+            if actual[:2] != cursor["target_identity"] or actual[2] < offset:
+                _fail("portable partial file incarnation or extent changed")
+            if cursor["last_identity"] is not None and actual != cursor["last_identity"] and actual[2] == offset:
+                _fail("portable committed prefix changed")
         key = (state["phase"], state["index"], tuple(cursor["target_identity"]))
         if key != self._hash_key or self._hash_offset > offset:
             self._hasher, self._hash_key, self._hash_offset = hashlib.sha256(), key, 0
         if self._hash_offset < offset:
             length = min(budget, offset - self._hash_offset)
-            self._hasher.update(_read_chunk(current, self._hash_offset, length, actual, protected=False))
+            with self._copy_boundary("prefix_read"):
+                self._hasher.update(_read_chunk(current, self._hash_offset, length, actual, protected=False))
             self._hash_offset += length
             return True
         length = min(budget, item["length"] - offset)
-        if shutil.disk_usage(self.stage).free < self.reserve + length:
-            _fail("portable copy would cross its disk reserve")
-        raw = (self.fence[offset:offset + length] if item["path"] == "deletion_fence.json"
-               else reader(item["path"], offset, length))
-        if type(raw) is not bytes or len(raw) != length:
-            _fail("portable transport returned a different byte range")
-        candidate = self._hasher.copy()
-        candidate.update(raw)
-        final = offset + length == item["length"]
-        if final and candidate.hexdigest() != item["sha256"]:
-            _fail("portable file SHA256 differs from authenticated source")
-        copier._write_chunk(item["path"], cursor, raw, offset, final=final)
-        written = destination if final else copier._part(item["path"])
-        pin = _identity(_plain(written))
-        if _read_chunk(written, offset, length, pin, protected=False) != raw:
-            _fail("portable fsynced readback differs")
+        with self._copy_boundary("target_metadata"):
+            if shutil.disk_usage(self.stage).free < self.reserve + length:
+                _fail("portable copy would cross its disk reserve")
+        with self._copy_boundary("source_read"):
+            raw = (self.fence[offset:offset + length] if item["path"] == "deletion_fence.json"
+                   else reader(item["path"], offset, length))
+        with self._copy_boundary("source_validation"):
+            if type(raw) is not bytes or len(raw) != length:
+                _fail("portable transport returned a different byte range")
+            candidate = self._hasher.copy()
+            candidate.update(raw)
+            final = offset + length == item["length"]
+            if final and candidate.hexdigest() != item["sha256"]:
+                _fail("portable file SHA256 differs from authenticated source")
+        with self._copy_boundary("target_write_publish"):
+            copier._write_chunk(item["path"], cursor, raw, offset, final=final)
+        with self._copy_boundary("target_readback"):
+            written = destination if final else copier._part(item["path"])
+            pin = _identity(_plain(written))
+            if _read_chunk(written, offset, length, pin, protected=False) != raw:
+                _fail("portable fsynced readback differs")
         state["copied_bytes"] += length
         if final:
             state["pins"][item["path"]] = pin

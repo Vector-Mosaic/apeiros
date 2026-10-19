@@ -9,9 +9,10 @@ from dataclasses import replace
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 import unittest
 import uuid
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from research_core import native_store as native
 from research_core import workspace_backup_transfer as transfer
@@ -22,6 +23,124 @@ from research_core.evidence_store import EvidenceCAS
 from research_core.json_support import canonical_json_bytes, loads_strict_json_object
 from research_core.workspace_paths import attest_current_principal, stable_principal_owner_binding
 from test_native_backup_lifecycle import NativeBackupLifecycleTests as _NativeFixture
+
+
+class PortableReceiverFailureStageTests(unittest.TestCase):
+    """Tiny real copy boundaries, not another native source qualification."""
+
+    def _receiver(self, root):
+        # Constructor/export authentication is unchanged. Isolate the actual
+        # native-free copy owner using eight fixture bytes and private roots.
+        receiver = object.__new__(transfer.PortableBackupReceiver)
+        receiver.root = root / "operation"
+        receiver.backup_root = root / "backups"
+        receiver.stage = receiver.backup_root / "stage"
+        receiver.final = receiver.backup_root / "final"
+        for path in (receiver.root, receiver.backup_root, receiver.stage):
+            path.mkdir(mode=0o700)
+        receiver.reserve = transfer.RESERVE
+        receiver._hasher, receiver._hash_key, receiver._hash_offset = None, None, 0
+        receiver._copy_failure = None
+        receiver.export = {"operation_id": "a" * 32}
+        receiver.root_identity = transfer._private_root(receiver.root)
+        receiver.parent_identity = transfer._pair(receiver.backup_root, directory=True)
+        receiver.total, receiver.maximum_repeated = 8, transfer.MAX_CHUNK
+        return receiver
+
+    @staticmethod
+    def _input():
+        raw = b"fixture!"
+        return raw, {"path": "payload", "length": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}, {
+            "phase": "restore_copy", "index": 0, "file": None, "pins": {}, "copied_bytes": 0,
+        }
+
+    def test_copy_boundaries_identify_original_failure(self):
+        for stage in ("target_open", "target_metadata", "prefix_read", "source_read",
+                      "source_validation", "target_write_publish", "target_readback", "cursor_save"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory(prefix="portable-stage-") as directory:
+                receiver = self._receiver(Path(directory))
+                raw, item, state = self._input()
+                reader = Mock(side_effect=lambda _path, offset, length: raw[offset:offset + length])
+                failure = OSError(5, "private fixture body/path must not be projected")
+                if stage == "prefix_read":
+                    receiver._copy_step(state, item, reader, 4)
+                    receiver._hasher, receiver._hash_key, receiver._hash_offset = None, None, 0
+                if stage == "target_open":
+                    failing = patch.object(transfer.ResumableFileTarget, "_open_part", side_effect=failure)
+                elif stage == "target_metadata":
+                    failing = patch.object(transfer, "_identity", side_effect=failure)
+                elif stage in {"prefix_read", "target_readback"}:
+                    failing = patch.object(transfer, "_read_chunk", side_effect=failure)
+                elif stage == "source_read":
+                    failing = patch.object(reader, "side_effect", failure)
+                elif stage == "source_validation":
+                    reader.side_effect = None
+                    reader.return_value = b"wrong-length"
+                    failing = patch.object(transfer, "_fail", side_effect=failure)
+                elif stage == "target_write_publish":
+                    failing = patch.object(transfer.ResumableFileTarget, "_write_chunk", side_effect=failure)
+                else:
+                    failing = patch.object(transfer, "_save", side_effect=failure)
+                with failing, self.assertRaises(OSError) as caught:
+                    receiver._copy_step(state, item, reader, 8)
+                self.assertIs(caught.exception, failure)
+                self.assertEqual(receiver.failure_stage(failure), stage)
+                self.assertEqual(receiver.failure_stage(OSError(5, "different instance")), "unclassified")
+
+    def test_cursor_failure_preserves_durable_prefix_and_resumes(self):
+        with tempfile.TemporaryDirectory(prefix="portable-cursor-stage-") as directory:
+            receiver = self._receiver(Path(directory))
+            raw, item, state = self._input()
+            reader = lambda _path, offset, length: raw[offset:offset + length]
+            save = transfer._save
+            failure = PermissionError(13, "private fixture metadata path")
+
+            def interrupted(path, value):
+                if value.get("copied_bytes", 0):
+                    raise failure
+                return save(path, value)
+
+            with patch.object(transfer, "_save", side_effect=interrupted), self.assertRaises(PermissionError) as caught:
+                receiver._copy_step(state, item, reader, 8)
+            self.assertIs(caught.exception, failure)
+            self.assertEqual(receiver.failure_stage(failure), "cursor_save")
+            durable = transfer._small(receiver.root / "portable-cursor.json")
+            self.assertEqual(durable["copied_bytes"], 0)
+            self.assertEqual(durable["file"]["offset"], 0)
+            published = receiver.stage / item["path"]
+            before = transfer._identity(transfer._plain(published))
+            self.assertEqual(before[:2], durable["file"]["target_identity"])
+            self.assertEqual(published.read_bytes(), raw)
+            self.assertFalse(recovery._write_bit_present((before[5],)))
+            receiver._hasher, receiver._hash_key, receiver._hash_offset = None, None, 0
+            self.assertFalse(receiver._copy_step(durable, item, reader, 8))
+            self.assertEqual(transfer._identity(transfer._plain(published)), before)
+            self.assertEqual(transfer._small(receiver.root / "portable-cursor.json")["copied_bytes"], 8)
+            self.assertEqual(published.read_bytes(), raw)
+
+    def test_failure_stage_is_exception_scoped_and_resets_before_step(self):
+        with tempfile.TemporaryDirectory(prefix="portable-reset-stage-") as directory:
+            receiver = self._receiver(Path(directory))
+            previous = OSError(5, "previous failure")
+            with self.assertRaises(OSError), receiver._copy_boundary("cursor_save"):
+                raise previous
+            with self.assertRaises(recovery.RecoveryError) as caught:
+                receiver.step(Mock(), byte_budget=0)
+            self.assertEqual(receiver.failure_stage(previous), "unclassified")
+            self.assertEqual(receiver.failure_stage(caught.exception), "unclassified")
+            state = {"phase": "complete", "stage_identity": transfer._pair(receiver.stage, directory=True),
+                     "completed_pins": {}, "copied_bytes": 0, "file": None, "manifest": None}
+            failure = PermissionError(13, "private progress path")
+            with patch.object(receiver, "_state", return_value=state), patch.object(
+                    transfer, "_save", side_effect=failure), self.assertRaises(PermissionError) as caught:
+                receiver.step(Mock())
+            self.assertIs(caught.exception, failure)
+            self.assertEqual(receiver.failure_stage(failure), "progress_save")
+            # An exception from a subsequent lease release must not inherit the
+            # stage of another exception, even when that exception was chained.
+            cleanup = RuntimeError("private lease failure")
+            cleanup.__cause__ = failure
+            self.assertEqual(receiver.failure_stage(cleanup), "unclassified")
 
 
 class PortableBackupTransferTests(_NativeFixture):
