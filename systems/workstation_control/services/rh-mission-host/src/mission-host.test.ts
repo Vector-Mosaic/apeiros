@@ -12149,6 +12149,8 @@ test('private bridge timings reach the Host activity reader without changing sci
     ...Object.fromEntries([
       'index_event_preimages', 'index_page_pack', 'index_page_persist', 'index_lifetime_edges',
       'native_apply', 'native_finalize', 'native_read',
+      'checkpoint_source_handoff', 'checkpoint_source_copy',
+      'checkpoint_source_readback', 'checkpoint_source_verify',
     ].map((name) => [name, { calls: 3, failed_calls: 0,
       wall_inclusive_seconds: 0.25, cpu_inclusive_seconds: 0.2 }])) }
   let compared = 0

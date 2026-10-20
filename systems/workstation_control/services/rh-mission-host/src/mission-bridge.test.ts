@@ -147,6 +147,8 @@ test('Python bridge preflights through the pure owner route and keeps diagnostic
     ...Object.fromEntries([
       'index_event_preimages', 'index_page_pack', 'index_page_persist', 'index_lifetime_edges',
       'native_apply', 'native_finalize', 'native_read',
+      'checkpoint_source_handoff', 'checkpoint_source_copy',
+      'checkpoint_source_readback', 'checkpoint_source_verify',
     ].map((stage) => [stage, { calls: 2, failed_calls: 0,
       wall_inclusive_seconds: 0.125, cpu_inclusive_seconds: 0.1 }])) }
   let diagnostic: unknown = timings
@@ -179,6 +181,8 @@ test('Python bridge preflights through the pure owner route and keeps diagnostic
     assert.deepEqual([...observed], [timings])
     for (const invalid of [
       { arbitrary_scientific_text: 'must not pass as diagnostics' },
+      { ...timings, checkpoint_source_unlisted: { ...timings.semantic_dispatch } },
+      { ...timings, checkpoint_source_verify: { ...timings.semantic_dispatch, failed_calls: 2 } },
       { semantic_dispatch: { ...timings.semantic_dispatch, calls: '1' } },
       { semantic_dispatch: { ...timings.semantic_dispatch, calls: 0 } },
       { semantic_dispatch: { ...timings.semantic_dispatch, failed_calls: 2 } },

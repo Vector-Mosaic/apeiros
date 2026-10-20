@@ -5288,19 +5288,20 @@ class MissionInterface:
                     raise
                 assert result is not None and handoff is not None
                 try:
-                    self._store.publish_checkpoint_source_handoff(
-                        lease=lease,
-                        mission_id=self._mission_id,
-                        checkpoint_id=str(handoff["checkpoint_id"]),
-                        checkpoint_sha256=str(handoff["checkpoint_sha256"]),
-                        expected_project_commit=int(handoff["project_commit"]),
-                        expected_root_digest=str(handoff["root_digest"]),
-                        expected_canonical_authority_digest=(
-                            authority.canonical_authority_digest
-                        ),
-                        successor_owner=lease.owner,
-                        successor_creation_basis=str(handoff["creation_basis"]),
-                    )
+                    with operation_timing_stage("checkpoint_source_handoff"):
+                        self._store.publish_checkpoint_source_handoff(
+                            lease=lease,
+                            mission_id=self._mission_id,
+                            checkpoint_id=str(handoff["checkpoint_id"]),
+                            checkpoint_sha256=str(handoff["checkpoint_sha256"]),
+                            expected_project_commit=int(handoff["project_commit"]),
+                            expected_root_digest=str(handoff["root_digest"]),
+                            expected_canonical_authority_digest=(
+                                authority.canonical_authority_digest
+                            ),
+                            successor_owner=lease.owner,
+                            successor_creation_basis=str(handoff["creation_basis"]),
+                        )
                 except Exception as exc:
                     raise CheckpointCommittedSourceHandoffError(
                         semantic_result=result,

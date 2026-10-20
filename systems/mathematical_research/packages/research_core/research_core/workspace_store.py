@@ -1899,6 +1899,16 @@ class WorkspaceCheckpointSource(WorkspaceCheckpointSourceMetadata):
 
 
 @dataclass(frozen=True, slots=True)
+class _CheckpointSourceCopyProof:
+    """One publisher's verified stage bytes; never persisted or reused after rename."""
+
+    path: Path
+    pin: tuple[int, ...]
+    byte_length: int
+    database_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
 class WorkspaceCheckpointSourceAdmission:
     """Exact immutable claimed-file custody before its resumable byte proof."""
 
@@ -39180,8 +39190,21 @@ class WorkspaceStore:
     def _checkpoint_source_pin(path: Path) -> tuple[int, ...]:
         WorkspaceStore._checkpoint_source_file_identity(path)
         entry = os.lstat(path)
+        return WorkspaceStore._checkpoint_source_stat_pin(entry)
+
+    @staticmethod
+    def _checkpoint_source_stat_pin(entry: os.stat_result) -> tuple[int, ...]:
         return (entry.st_dev, entry.st_ino, entry.st_size, entry.st_mtime_ns,
                 entry.st_ctime_ns, entry.st_mode, entry.st_nlink)
+
+    def _require_checkpoint_source_copy_pin(
+        self, stage: Path, proof: _CheckpointSourceCopyProof,
+    ) -> None:
+        if stage.absolute() != proof.path or self._checkpoint_source_pin(stage) != proof.pin:
+            raise CheckpointSourceError(
+                "checkpoint_source_changed",
+                "checkpoint source stage changed after its independent readback",
+            )
 
     def _checkpoint_source_metadata_from_file(
         self,
@@ -39539,14 +39562,17 @@ class WorkspaceStore:
         expected_project_commit: int,
         expected_root_digest: str,
         expected_canonical_authority_digest: str,
-    ) -> None:
+    ) -> _CheckpointSourceCopyProof:
         """Stream one quiesced SQLite image through already-verified handles.
 
         The live Store is writer-quiesced and the source-operation lease excludes
         every ordinary writer transition.  Checkpoint its WAL completely, then
         copy through fixed descriptors so SQLite never reopens the writable
         stage by pathname.  The two SQLite header bytes are normalized from WAL
-        (2/2) to rollback mode (1/1) in the copied image only.
+        (2/2) to rollback mode (1/1) in the copied image only. Return the digest
+        earned by the independent readback, bound to its unchanged stage pin.
+        Only this publisher invocation may consume it before atomic publication;
+        the published file still receives independent full byte verification.
         """
 
         checkpoint = self.checkpoint_wal(
@@ -39626,60 +39652,72 @@ class WorkspaceStore:
                 stage,
                 expected=stage_identity,
             )
-            os.lseek(stage_descriptor, 0, os.SEEK_SET)
-            os.ftruncate(stage_descriptor, 0)
-            copied = 0
-            copied_digest = hashlib.sha256()
-            while True:
-                chunk = os.read(source_descriptor, 1024 * 1024)
-                if not chunk:
-                    break
-                if copied == 0:
-                    if len(chunk) < 100 or chunk[:16] != b"SQLite format 3\x00":
-                        raise CheckpointSourceError(
-                            "checkpoint_source_invalid",
-                            "live Store is not one complete SQLite image",
-                        )
-                    transformed = bytearray(chunk)
-                    if (transformed[18], transformed[19]) != (2, 2):
-                        raise CheckpointSourceError(
-                            "checkpoint_source_invalid",
-                            "live Store is not one WAL-mode SQLite main image",
-                        )
-                    transformed[18] = 1
-                    transformed[19] = 1
-                    chunk = bytes(transformed)
-                view = memoryview(chunk)
-                while view:
-                    written = os.write(stage_descriptor, view)
-                    if written < 1:
-                        raise OSError(errno.EIO, "checkpoint source stage write stalled")
-                    view = view[written:]
-                copied += len(chunk)
-                copied_digest.update(chunk)
-            if copied != int(source_metadata.st_size) or copied < 100:
-                raise CheckpointSourceError(
-                    "checkpoint_source_changed",
-                    "live Store size changed during checkpoint-source copy",
-                )
-            os.fsync(stage_descriptor)
-            os.lseek(stage_descriptor, 0, os.SEEK_SET)
-            verified = 0
-            verified_digest = hashlib.sha256()
-            while True:
-                chunk = os.read(stage_descriptor, 1024 * 1024)
-                if not chunk:
-                    break
-                verified += len(chunk)
-                verified_digest.update(chunk)
-            if (
-                verified != copied
-                or verified_digest.digest() != copied_digest.digest()
-            ):
-                raise CheckpointSourceError(
-                    "checkpoint_source_changed",
-                    "checkpoint source stage readback differs from copied bytes",
-                )
+            with operation_timing_stage("checkpoint_source_copy"):
+                os.lseek(stage_descriptor, 0, os.SEEK_SET)
+                os.ftruncate(stage_descriptor, 0)
+                copied = 0
+                copied_digest = hashlib.sha256()
+                while True:
+                    chunk = os.read(source_descriptor, 1024 * 1024)
+                    if not chunk:
+                        break
+                    if copied == 0:
+                        if len(chunk) < 100 or chunk[:16] != b"SQLite format 3\x00":
+                            raise CheckpointSourceError(
+                                "checkpoint_source_invalid",
+                                "live Store is not one complete SQLite image",
+                            )
+                        transformed = bytearray(chunk)
+                        if (transformed[18], transformed[19]) != (2, 2):
+                            raise CheckpointSourceError(
+                                "checkpoint_source_invalid",
+                                "live Store is not one WAL-mode SQLite main image",
+                            )
+                        transformed[18] = 1
+                        transformed[19] = 1
+                        chunk = bytes(transformed)
+                    view = memoryview(chunk)
+                    while view:
+                        written = os.write(stage_descriptor, view)
+                        if written < 1:
+                            raise OSError(errno.EIO, "checkpoint source stage write stalled")
+                        view = view[written:]
+                    copied += len(chunk)
+                    copied_digest.update(chunk)
+                if copied != int(source_metadata.st_size) or copied < 100:
+                    raise CheckpointSourceError(
+                        "checkpoint_source_changed",
+                        "live Store size changed during checkpoint-source copy",
+                    )
+                os.fsync(stage_descriptor)
+            with operation_timing_stage("checkpoint_source_readback"):
+                # The exact descriptor AND pathname pin brackets the byte proof.
+                # Capturing it only after readback could bless a concurrent write.
+                readback_pin = self._checkpoint_source_stat_pin(os.fstat(stage_descriptor))
+                if self._checkpoint_source_pin(stage) != readback_pin:
+                    raise CheckpointSourceError(
+                        "checkpoint_source_changed",
+                        "checkpoint source stage path differs from its readback handle",
+                    )
+                os.lseek(stage_descriptor, 0, os.SEEK_SET)
+                verified = 0
+                verified_digest = hashlib.sha256()
+                while True:
+                    chunk = os.read(stage_descriptor, 1024 * 1024)
+                    if not chunk:
+                        break
+                    verified += len(chunk)
+                    verified_digest.update(chunk)
+                if (
+                    verified != copied
+                    or verified_digest.digest() != copied_digest.digest()
+                    or self._checkpoint_source_stat_pin(os.fstat(stage_descriptor)) != readback_pin
+                    or self._checkpoint_source_pin(stage) != readback_pin
+                ):
+                    raise CheckpointSourceError(
+                        "checkpoint_source_changed",
+                        "checkpoint source stage readback differs from copied bytes or pin",
+                    )
             final_source = os.fstat(source_descriptor)
             final_stage = os.fstat(stage_descriptor)
             if (
@@ -39709,6 +39747,10 @@ class WorkspaceStore:
             self._checkpoint_source_file_identity(
                 stage,
                 expected=stage_identity,
+            )
+            return _CheckpointSourceCopyProof(
+                path=stage.absolute(), pin=readback_pin,
+                byte_length=verified, database_sha256=verified_digest.hexdigest(),
             )
         finally:
             os.close(source_descriptor)
@@ -39777,7 +39819,7 @@ class WorkspaceStore:
                     stage,
                     expected=stage_identity,
                 )
-                self._copy_quiesced_store_to_checkpoint_source_stage(
+                copy_proof = self._copy_quiesced_store_to_checkpoint_source_stage(
                     stage=stage,
                     stage_descriptor=descriptor,
                     stage_identity=stage_identity,
@@ -39807,15 +39849,26 @@ class WorkspaceStore:
                         expected=sidecar_identity,
                     )
                     sidecar.unlink()
-            staged = self._checkpoint_source_from_file(
+            # Reuse only the independently read-back bytes from this exact
+            # stage. Metadata inspection remains mandatory and cannot silently
+            # rebind a changed stage; inspection/claim callers still hash fully.
+            self._require_checkpoint_source_copy_pin(stage, copy_proof)
+            staged_metadata = self._checkpoint_source_metadata_from_file(
                 stage,
                 state="latest_unclaimed",
                 mission_id=mission_id,
                 claim_id=None,
             )
+            self._require_checkpoint_source_copy_pin(stage, copy_proof)
+            if staged_metadata.byte_length != copy_proof.byte_length:
+                raise CheckpointSourceError(
+                    "checkpoint_source_changed",
+                    "checkpoint source metadata differs from its verified copy length",
+                )
+            staged = staged_metadata.bind_database_digest(copy_proof.database_sha256)
             if fault_hook is not None:
                 fault_hook("after_checkpoint_source_copy_before_publish", stage, staged)
-            self._checkpoint_source_file_identity(stage, expected=stage_identity)
+            self._require_checkpoint_source_copy_pin(stage, copy_proof)
             # Windows requires a writable descriptor for FlushFileBuffers;
             # POSIX fsync accepts the read-only verification handle.
             flags = (
@@ -39839,6 +39892,7 @@ class WorkspaceStore:
                     (int(opened.st_dev), int(opened.st_ino)) != stage_identity
                     or not stat.S_ISREG(opened.st_mode)
                     or int(opened.st_nlink) != 1
+                    or self._checkpoint_source_stat_pin(opened) != copy_proof.pin
                 ):
                     raise CheckpointSourceError(
                         "checkpoint_source_changed",
@@ -39856,6 +39910,7 @@ class WorkspaceStore:
                     )
             else:
                 self._checkpoint_source_file_identity(latest, expected=latest_identity)
+            self._require_checkpoint_source_copy_pin(stage, copy_proof)
             try:
                 os.replace(stage, latest)
             except OSError as exc:
@@ -39868,17 +39923,20 @@ class WorkspaceStore:
                 raise
             created = False
             self._fsync_checkpoint_source_directory(recovery)
-            published = self._checkpoint_source_from_file(
-                latest,
-                state="latest_unclaimed",
-                mission_id=mission_id,
-                claim_id=None,
-            )
-            if published.source_binding_payload() != staged.source_binding_payload():
-                raise CheckpointSourceError(
-                    "checkpoint_source_changed",
-                    "published checkpoint source differs from its copied cut",
+            # Rename legitimately changes ctime. Do not weaken the pin or carry
+            # its proof across that boundary: verify the published bytes anew.
+            with operation_timing_stage("checkpoint_source_verify"):
+                published = self._checkpoint_source_from_file(
+                    latest,
+                    state="latest_unclaimed",
+                    mission_id=mission_id,
+                    claim_id=None,
                 )
+                if published.source_binding_payload() != staged.source_binding_payload():
+                    raise CheckpointSourceError(
+                        "checkpoint_source_changed",
+                        "published checkpoint source differs from its copied cut",
+                    )
             return published
         except BaseException as primary_error:
             cleanup_error: BaseException | None = None

@@ -50,6 +50,7 @@ from research_core import workspace_store as store_module
 from research_core.evidence_store import EvidenceCAS
 from research_core.json_support import canonical_json_bytes
 from research_core.mission_evidence import CaptureScope
+from research_core.operation_timing import capture_operation_timing
 from research_core.research_model import deep_thaw
 from research_core.workspace_store import canonical_raw_capture_id
 import test_mission_interface_direct as direct_fixture
@@ -897,6 +898,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             mock.patch.object(self.store, "_copy_quiesced_store_to_checkpoint_source_stage", side_effect=observed_copy),
             mock.patch.object(self.store, "_checkpoint_source_digest", side_effect=observed_digest),
             mock.patch.object(self.store, "publish_checkpoint_source_handoff", side_effect=observed_handoff),
+            capture_operation_timing() as checkpoint_timings,
         ):
             (epoch, snapshot), phases["strategy_checkpoint_handoff_successor_snapshot"] = self._phase(
                 lambda: _ResearchFixtureSupport._checkpoint_successor(self, epoch, size),
@@ -915,8 +917,16 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         self.assertEqual(transfer["copy_calls"], 1)
         for key in ("database_copy_read_bytes", "stage_written_bytes", "stage_readback_bytes"):
             self.assertEqual(transfer[key], handoff.database_bytes)
-        self.assertGreaterEqual(transfer["snapshot_digest_calls"], 1)
-        self.assertGreaterEqual(transfer["snapshot_digest_verified_bytes"], handoff.database_bytes)
+        # The independent copy/readback digest is reused only for the unchanged
+        # staged metadata. The renamed image still earns one complete digest.
+        self.assertEqual(transfer["snapshot_digest_calls"], 1)
+        self.assertEqual(transfer["snapshot_digest_verified_bytes"], handoff.database_bytes)
+        owner_timings = checkpoint_timings.snapshot()
+        for stage in ("checkpoint_source_handoff", "checkpoint_source_copy",
+                      "checkpoint_source_readback", "checkpoint_source_verify"):
+            self.assertEqual(owner_timings[stage]["calls"], 1)
+            self.assertEqual(owner_timings[stage]["failed_calls"], 0)
+        phases["strategy_checkpoint_handoff_successor_snapshot"]["owner_stage_timings"] = owner_timings
         checkpoint = self.store.read_continuation_checkpoint(executive_epoch_id=checkpoint_epoch)
         self.assertEqual(checkpoint["checkpoint_id"], handoff.source.checkpoint_id)
         self.assertEqual(checkpoint["payload_digest"], handoff.source.checkpoint_sha256)

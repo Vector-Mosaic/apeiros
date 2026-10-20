@@ -53,11 +53,43 @@ class OperationTimingTests(unittest.TestCase):
             "wall_inclusive_seconds": 1.0, "cpu_inclusive_seconds": 1.0,
         } for stage in substages})
 
+    def test_checkpoint_source_stages_are_inclusive_and_accumulate(self) -> None:
+        with mock.patch.object(operation_timing.time, "perf_counter",
+                               side_effect=[10, 12, 16, 17, 21, 22, 25, 26, 28, 30]), \
+                mock.patch.object(operation_timing.time, "process_time",
+                                  side_effect=[100, 101, 103, 104, 105, 106, 108, 109, 110, 112]):
+            with capture_operation_timing() as timings:
+                with operation_timing_stage("checkpoint_source_handoff"):
+                    for stage in ("checkpoint_source_copy", "checkpoint_source_readback",
+                                  "checkpoint_source_verify", "checkpoint_source_verify"):
+                        with operation_timing_stage(stage):
+                            pass
+        self.assertEqual(timings.snapshot(), {
+            "checkpoint_source_handoff": {
+                "calls": 1, "failed_calls": 0,
+                "wall_inclusive_seconds": 20.0, "cpu_inclusive_seconds": 12.0,
+            },
+            "checkpoint_source_copy": {
+                "calls": 1, "failed_calls": 0,
+                "wall_inclusive_seconds": 4.0, "cpu_inclusive_seconds": 2.0,
+            },
+            "checkpoint_source_readback": {
+                "calls": 1, "failed_calls": 0,
+                "wall_inclusive_seconds": 4.0, "cpu_inclusive_seconds": 1.0,
+            },
+            "checkpoint_source_verify": {
+                "calls": 2, "failed_calls": 0,
+                "wall_inclusive_seconds": 5.0, "cpu_inclusive_seconds": 3.0,
+            },
+        })
+
     def test_scopes_are_isolated_and_inactive_stages_do_not_read_clocks(self) -> None:
         with mock.patch.object(operation_timing.time, "perf_counter") as inactive_wall, \
                 mock.patch.object(operation_timing.time, "process_time") as inactive_cpu:
             for stage in ("index_event_preimages", "index_page_pack", "index_page_persist", "index_lifetime_edges",
-                          "native_apply", "native_finalize", "native_read"):
+                          "native_apply", "native_finalize", "native_read",
+                          "checkpoint_source_handoff", "checkpoint_source_copy",
+                          "checkpoint_source_readback", "checkpoint_source_verify"):
                 with operation_timing_stage(stage):
                     pass
         inactive_wall.assert_not_called()
@@ -129,6 +161,35 @@ class OperationTimingTests(unittest.TestCase):
                         "wall_inclusive_seconds": 4.0, "cpu_inclusive_seconds": 1.0,
                     },
                 })
+
+    def test_checkpoint_source_stages_preserve_the_original_failure(self) -> None:
+        failure = ValueError("checkpoint source owner failure must propagate unchanged")
+        for stage in ("checkpoint_source_handoff", "checkpoint_source_copy",
+                      "checkpoint_source_readback", "checkpoint_source_verify"):
+            with self.subTest(stage=stage), \
+                    mock.patch.object(operation_timing.time, "perf_counter", side_effect=[10, 14]), \
+                    mock.patch.object(operation_timing.time, "process_time", side_effect=[50, 51]):
+                with self.assertRaises(ValueError) as caught:
+                    with capture_operation_timing() as timings:
+                        with operation_timing_stage(stage):
+                            raise failure
+                self.assertIs(caught.exception, failure)
+                self.assertEqual(timings.snapshot(), {
+                    stage: {
+                        "calls": 1, "failed_calls": 1,
+                        "wall_inclusive_seconds": 4.0, "cpu_inclusive_seconds": 1.0,
+                    },
+                })
+            with self.subTest(stage=stage, clock="unavailable"), \
+                    mock.patch.object(operation_timing.time, "perf_counter",
+                                      side_effect=[10, RuntimeError("clock unavailable")]), \
+                    mock.patch.object(operation_timing.time, "process_time", return_value=1):
+                with self.assertRaises(ValueError) as caught:
+                    with capture_operation_timing() as unavailable:
+                        with operation_timing_stage(stage):
+                            raise failure
+                self.assertIs(caught.exception, failure)
+                self.assertEqual(unavailable.snapshot(), {})
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,8 @@ OPERATION_TIMING_STAGES = frozenset({
     "page_retirement", "publication_readback", "history_checkpoint",
     "history_page", "history_origin", "history_materialize",
     "native_apply", "native_finalize", "native_read",
+    "checkpoint_source_handoff", "checkpoint_source_copy",
+    "checkpoint_source_readback", "checkpoint_source_verify",
 })
 
 _current: ContextVar[OperationTimings | None] = ContextVar(

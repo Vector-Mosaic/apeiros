@@ -47,6 +47,7 @@ from research_core.observability import (  # noqa: E402
     EventKind,
     ObservationEnvironment,
 )
+from research_core.operation_timing import capture_operation_timing  # noqa: E402
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_paths import (  # noqa: E402
@@ -1046,6 +1047,208 @@ class WorkspaceRecoveryTests(unittest.TestCase):
 
         self.rewrite_manifest(root, bind)
         _protect_closed_tree(root, deny_delete=False)
+
+    def test_checkpoint_source_copy_proof_removes_only_stage_rehash(self) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        original_copy = self.store._copy_quiesced_store_to_checkpoint_source_stage
+        original_digest = self.store._checkpoint_source_digest
+        copies = []
+        digests = []
+        transfer = {"source": 0, "written": 0, "readback": 0}
+
+        def observed_copy(**kwargs):
+            stage_descriptor = kwargs["stage_descriptor"]
+            source_descriptors = set()
+            original_open, original_read, original_write = os.open, os.read, os.write
+
+            def opened(path, *args, **options):
+                descriptor = original_open(path, *args, **options)
+                if Path(path) == self.paths.database:
+                    source_descriptors.add(descriptor)
+                return descriptor
+
+            def read(descriptor, count):
+                raw = original_read(descriptor, count)
+                if descriptor in source_descriptors:
+                    transfer["source"] += len(raw)
+                elif descriptor == stage_descriptor:
+                    transfer["readback"] += len(raw)
+                return raw
+
+            def write(descriptor, data):
+                written = original_write(descriptor, data)
+                if descriptor == stage_descriptor:
+                    transfer["written"] += written
+                return written
+
+            with patch.object(os, "open", opened), patch.object(os, "read", read), patch.object(os, "write", write):
+                proof = original_copy(**kwargs)
+            self.assertEqual(proof.pin, self.store._checkpoint_source_pin(kwargs["stage"]))
+            self.assertEqual(proof.byte_length, proof.pin[2])
+            copies.append(proof)
+            # Every pin field is significant, not only device/inode/size.
+            for field in range(7):
+                changed = list(proof.pin)
+                changed[field] += 1
+                with patch.object(self.store, "_checkpoint_source_pin", return_value=tuple(changed)):
+                    with self.assertRaises(CheckpointSourceError):
+                        self.store._require_checkpoint_source_copy_pin(kwargs["stage"], proof)
+            with self.assertRaises(CheckpointSourceError):
+                self.store._require_checkpoint_source_copy_pin(kwargs["stage"].with_name("another-stage"), proof)
+            return proof
+
+        def observed_digest(path, **kwargs):
+            value = original_digest(path, **kwargs)
+            digests.append((path, value))
+            return value
+
+        with (
+            patch.object(self.store, "_copy_quiesced_store_to_checkpoint_source_stage", side_effect=observed_copy),
+            patch.object(self.store, "_checkpoint_source_digest", side_effect=observed_digest),
+            capture_operation_timing() as timings,
+        ):
+            handoff = self.publish_checkpoint_source(lease, checkpoint)
+        try:
+            self.assertEqual(handoff.status, "published")
+            source = handoff.source
+            assert source is not None
+            self.assertEqual(len(copies), 1)
+            self.assertEqual(digests, [(source.path, (source.database_sha256, source.byte_length))])
+            self.assertEqual(copies[0].database_sha256, source.database_sha256)
+            self.assertEqual(transfer, {name: source.byte_length for name in transfer})
+            self.assertEqual(hashlib.sha256(source.path.read_bytes()).hexdigest(), source.database_sha256)
+            for stage in ("checkpoint_source_copy", "checkpoint_source_readback", "checkpoint_source_verify"):
+                self.assertEqual(timings.snapshot()[stage]["calls"], 1)
+                self.assertEqual(timings.snapshot()[stage]["failed_calls"], 0)
+        finally:
+            self.release_writer(handoff.successor_lease)
+
+    def test_checkpoint_source_copy_proof_rejects_stage_changes_before_publish(self) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        first = self.publish_checkpoint_source(lease, checkpoint)
+        assert first.source is not None
+        protected_bytes = first.source.path.read_bytes()
+        current_lease = first.successor_lease
+        original_copy = self.store._copy_quiesced_store_to_checkpoint_source_stage
+        original_metadata = self.store._checkpoint_source_metadata_from_file
+
+        def mutate(path):
+            before = path.stat()
+            with path.open("r+b") as stream:
+                stream.seek(-1, 2)
+                value = stream.read(1)[0]
+                stream.seek(-1, 2)
+                stream.write(bytes([value ^ 1]))
+            # Deliberate mtime drift works on supported platforms even where
+            # st_ctime is creation time. POSIX restored-mtime coverage is below.
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+
+        for boundary in ("before_metadata", "after_metadata", "fault_hook"):
+            with self.subTest(boundary=boundary):
+                def copied(**kwargs):
+                    proof = original_copy(**kwargs)
+                    if boundary == "before_metadata":
+                        mutate(kwargs["stage"])
+                    return proof
+
+                def metadata(path, **kwargs):
+                    value = original_metadata(path, **kwargs)
+                    if boundary == "after_metadata" and path.name == ".checkpoint-source-stage.sqlite3":
+                        mutate(path)
+                    return value
+
+                def fault(phase, path, _value):
+                    if boundary == "fault_hook" and phase == "after_checkpoint_source_copy_before_publish":
+                        mutate(path)
+
+                with (
+                    patch.object(self.store, "_copy_quiesced_store_to_checkpoint_source_stage", side_effect=copied),
+                    patch.object(self.store, "_checkpoint_source_metadata_from_file", side_effect=metadata),
+                    patch.object(self.store, "_checkpoint_source_digest", side_effect=AssertionError("changed stage reached publication hash")),
+                    self.assertRaises(CheckpointSourceFailureWithSafeWriterError) as caught,
+                ):
+                    self.publish_checkpoint_source(current_lease, checkpoint, fault_hook=fault)
+                current_lease = caught.exception.successor_lease
+                self.assertEqual(caught.exception.code, "checkpoint_source_changed")
+                self.assertEqual(first.source.path.read_bytes(), protected_bytes)
+                self.assertFalse((self.paths.recovery / ".checkpoint-source-stage.sqlite3").exists())
+        self.release_writer(current_lease)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ctime detects writes with restored mtime")
+    def test_checkpoint_source_readback_pin_rejects_restored_mtime_write(self) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        original_copy = self.store._copy_quiesced_store_to_checkpoint_source_stage
+        mutated = []
+
+        def observed_copy(**kwargs):
+            stage = kwargs["stage"]
+            original_read = os.read
+
+            def read(descriptor, count):
+                raw = original_read(descriptor, count)
+                if descriptor == kwargs["stage_descriptor"] and raw and not mutated:
+                    before = stage.stat()
+                    with stage.open("r+b") as stream:
+                        # Change a byte already returned by this read. Digest
+                        # equality alone cannot detect this later write.
+                        stream.write(bytes([raw[0] ^ 1]))
+                    os.utime(stage, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    mutated.append(True)
+                return raw
+
+            with patch.object(os, "read", read):
+                return original_copy(**kwargs)
+
+        with (
+            patch.object(self.store, "_copy_quiesced_store_to_checkpoint_source_stage", side_effect=observed_copy),
+            patch.object(self.store, "_checkpoint_source_metadata_from_file", side_effect=AssertionError("changed readback reached metadata")),
+            capture_operation_timing() as timings,
+            self.assertRaises(CheckpointSourceFailureWithSafeWriterError) as caught,
+        ):
+            self.publish_checkpoint_source(lease, checkpoint)
+        try:
+            self.assertEqual(mutated, [True])
+            self.assertEqual(caught.exception.code, "checkpoint_source_changed")
+            self.assertEqual(timings.snapshot()["checkpoint_source_readback"]["failed_calls"], 1)
+            self.assertNotIn("checkpoint_source_verify", timings.snapshot())
+        finally:
+            self.release_writer(caught.exception.successor_lease)
+
+    def test_checkpoint_source_retains_full_verification_after_rename(self) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        original_replace = os.replace
+        original_digest = self.store._checkpoint_source_digest
+        digests = []
+
+        def replace_stage(source, target, *args, **kwargs):
+            result = original_replace(source, target, *args, **kwargs)
+            if Path(source).name == ".checkpoint-source-stage.sqlite3":
+                # SQLite ignores a trailing byte outside its allocated pages;
+                # semantic metadata remains valid but the complete image differs.
+                with Path(target).open("ab") as stream:
+                    stream.write(b"x")
+            return result
+
+        def observed_digest(path, **kwargs):
+            value = original_digest(path, **kwargs)
+            digests.append((path, value))
+            return value
+
+        with (
+            patch.object(os, "replace", side_effect=replace_stage),
+            patch.object(self.store, "_checkpoint_source_digest", side_effect=observed_digest),
+            capture_operation_timing() as timings,
+            self.assertRaises(CheckpointSourceFailureWithSafeWriterError) as caught,
+        ):
+            self.publish_checkpoint_source(lease, checkpoint)
+        try:
+            self.assertEqual(caught.exception.code, "checkpoint_source_changed")
+            self.assertEqual(len(digests), 1)
+            self.assertEqual(digests[0][0], self.store._checkpoint_source_path(claimed=False))
+            self.assertEqual(digests[0][1][1], digests[0][0].stat().st_size)
+            self.assertEqual(timings.snapshot()["checkpoint_source_verify"]["failed_calls"], 1)
+        finally:
+            self.release_writer(caught.exception.successor_lease)
 
     def test_checkpoint_source_latest_replacement_and_preflight_finalize_replay(
         self,

@@ -23,6 +23,8 @@ const OWNER_TIMING_STAGES = new Set([
   'page_retirement', 'publication_readback', 'history_checkpoint',
   'history_page', 'history_origin', 'history_materialize',
   'native_apply', 'native_finalize', 'native_read',
+  'checkpoint_source_handoff', 'checkpoint_source_copy',
+  'checkpoint_source_readback', 'checkpoint_source_verify',
 ])
 export type OwnerOperationStageTimings = Record<string, {
   calls: number; failed_calls: number; wall_inclusive_seconds: number; cpu_inclusive_seconds: number
