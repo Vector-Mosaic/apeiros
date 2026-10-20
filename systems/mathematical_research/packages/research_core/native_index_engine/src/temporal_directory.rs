@@ -29,6 +29,9 @@ type PageDigest = [u8; 32];
 /// independently of the temporal bodies they authenticate.
 struct DirectoryIo<'a, I: OwnerKeyIo + ?Sized>(&'a mut I);
 impl<I: OwnerKeyIo + ?Sized> PageIo for DirectoryIo<'_, I> {
+    // Ordinary directory pages use the same callback's physical-page namespace.
+    // Temporal body authentication itself remains independent below.
+    fn write_cache(&mut self) -> Option<&mut pages::WriteCache> { self.0.write_cache() }
     fn get(&mut self, id: u64) -> PageResult<Vec<u8>> {
         let raw = self.0.get(id)?;
         self.0.count("temporal_directory_node_loads", 1);

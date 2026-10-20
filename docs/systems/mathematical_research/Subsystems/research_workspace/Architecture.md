@@ -278,6 +278,21 @@ other database, nor select production software.
 
 [Private operational or separate-project material omitted.]
 
+[Private operational or separate-project material omitted.]
+
+Raw page reuse is separately callback-local (512 entries/8 MiB accounted): every
+consumer retains its expected digest and structural-reference checks;
+successful writes replace cached bytes, retirement removes them and failed I/O
+clears residency. Compact owner-custody reuse (2 MiB charged bytes)
+binds both dictionary roots, full-owner root, allocator and profile, authenticates
+first touch, and invalidates on binding changes or errors. It complements the
+read-only temporal decoded-node cache (1,024 entries/8 MiB accounted), which never
+serves a writer. Both compact owner custody and temporal canonical-key residency
+charge payload plus 128 bytes per entry within their separate 2-MiB budgets;
+their item ceilings follow that charge instead of evicting small working sets
+at 1,024 entries. These are separate bounds on retained entries, not a combined
+process-RSS guarantee or a change to on-disk format.
+
 Temporal mutation scratch reuses seven closed SQL templates only within one
 callback's connection-bound View. Each operation resets the cursor and clears
 bindings before returning, including exhausted-prefix lookahead; any SQL,
@@ -285,6 +300,20 @@ guard or accounting error discards every template. No cursor or prepared
 statement survives into another callback, connection or rollback/reopen.
 This changes statement preparation cost, not scratch content, preimage checks,
 transaction ownership or whole-cut atomicity.
+
+One temporal mutation batch additionally retains authenticated immutable pre-cut
+original nodes and their fixed predecessor/target-cut eligibility and selected
+router facts (1,024 entries/8 MiB charged residency, second-chance eviction).
+The cache binds its exact configuration, cuts and original-root role. First
+touch still authenticates through the directory and validates the complete node;
+the existing operation-local `O` scratch record remains the eviction fallback.
+Shared originals and routers are not deep-copied for navigation. Edited `L`
+candidates, same-ID successor pages and published replacements are separate and
+retain their complete validation. Residency ends on batch success or error,
+before directory publication; read/audit/genesis paths do not install it. Numeric
+counters distinguish actual original decodes, cache hits/evictions and fixed-cut
+eligibility validations/reuse. This is not cross-cut trust, an in-memory corpus
+map, altered history/density semantics or deferred indexing work.
 
 Leaf mutation additionally defers per-row TEMP materialization while an edited
 leaf still fits its existing physical capacity. It retains the authenticated

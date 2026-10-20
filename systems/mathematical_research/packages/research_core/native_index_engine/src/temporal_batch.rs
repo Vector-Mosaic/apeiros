@@ -1,8 +1,106 @@
 //! Whole-cut, bottom-up range editing. Scratch rows are operation-local transport;
 //! authenticated original pages and published temporal pages retain their usual
-//! codecs. Only a page, one output group and bounded navigation frames are held
-//! in memory. Complete touched parent ranges are closed before the next level.
+//! codecs. Original-node/proof residency is byte/item bounded within one batch;
+//! TEMP remains the fallback. One output group and bounded navigation frames
+//! are held independently. Complete touched ranges close before the next level.
 use super::*;
+use std::rc::Rc;
+
+const ORIGINAL_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const ORIGINAL_CACHE_ENTRIES: usize = 1024;
+
+struct OriginalEntry {
+    node: Rc<Node>,
+    selected: Option<Rc<Vec<Router>>>,
+    charge: usize,
+    used: bool,
+}
+
+/// Only `apply` installs this in its borrowed Work. O scratch and these nodes
+/// describe the immutable PRE-CUT original, never an edited L candidate/current
+/// same-ID page. Config, cuts and original-root role cannot change in this scope.
+/// A miss still goes through authenticated first load or the existing O codec.
+pub(super) struct Originals {
+    config: Config,
+    previous: u64,
+    cut: u64,
+    root: u64,
+    values: BTreeMap<u64, OriginalEntry>,
+    order: VecDeque<u64>,
+    bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
+}
+impl Originals {
+    fn new(config: Config, previous: u64, cut: u64, root: u64) -> Self {
+        Self { config, previous, cut, root, values: BTreeMap::new(),
+            order: VecDeque::new(), bytes: 0, max_bytes: ORIGINAL_CACHE_BYTES,
+            max_entries: ORIGINAL_CACHE_ENTRIES }
+    }
+    fn check(&self, config: &Config, cut: u64) -> Result<()> {
+        if &self.config != config || self.cut != cut {
+            return Err(fail("original cache escaped its fixed batch config/cut"));
+        }
+        Ok(())
+    }
+    fn check_selection(&self, config: &Config, cut: u64, previous: u64,
+                       node: &Node, root: bool) -> Result<()> {
+        self.check(config, cut)?;
+        if self.previous != previous || root != (node.id == self.root) {
+            return Err(fail("original cache escaped its predecessor/root role"));
+        }
+        Ok(())
+    }
+    fn node(&mut self, id: u64) -> Option<Rc<Node>> {
+        let entry = self.values.get_mut(&id)?;
+        entry.used = true;
+        Some(Rc::clone(&entry.node))
+    }
+    fn selected(&mut self, node: &Rc<Node>) -> Result<Option<Rc<Vec<Router>>>> {
+        let Some(entry) = self.values.get_mut(&node.id) else { return Ok(None); };
+        // A different object with the same stable ID is not the cached original.
+        if !Rc::ptr_eq(&entry.node, node) {
+            return Err(fail("eligibility requested for a different original object"));
+        }
+        entry.used = true;
+        Ok(entry.selected.as_ref().map(Rc::clone))
+    }
+    fn insert(&mut self, node: Rc<Node>, selected: Option<Rc<Vec<Router>>>) -> u64 {
+        let id = node.id;
+        if let Some(prior) = self.values.remove(&id) {
+            self.bytes -= prior.charge;
+            self.order.retain(|old| *old != id);
+        }
+        let decoded = match &node.body {
+            Body::Leaf(rows) => rows.capacity() * std::mem::size_of::<Leaf>(),
+            Body::Branch(rows) => rows.capacity() * std::mem::size_of::<Router>(),
+        };
+        // Charge owned Vec capacity, shared allocations and conservative map /
+        // queue bookkeeping. Transient caller Rc handles do not copy bodies.
+        let charge = decoded + selected.as_ref().map_or(0, |rows|
+            rows.capacity() * std::mem::size_of::<Router>()
+                + std::mem::size_of::<Vec<Router>>() + 2 * std::mem::size_of::<usize>())
+            + std::mem::size_of::<Node>() + 2 * std::mem::size_of::<usize>()
+            + std::mem::size_of::<(u64, OriginalEntry)>() + 128;
+        if charge > self.max_bytes || self.max_entries == 0 { return 0; }
+        let mut evicted = 0;
+        while self.bytes + charge > self.max_bytes || self.values.len() >= self.max_entries {
+            let old = self.order.pop_front().expect("original cache accounting");
+            let entry = self.values.get_mut(&old).expect("original cache entry");
+            if entry.used {
+                entry.used = false;
+                self.order.push_back(old);
+                continue;
+            }
+            self.bytes -= self.values.remove(&old).unwrap().charge;
+            evicted += 1;
+        }
+        self.bytes += charge;
+        self.order.push_back(id);
+        self.values.insert(id, OriginalEntry { node, selected, charge, used: false });
+        evicted
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Window {
@@ -64,16 +162,27 @@ fn count<I: OwnerKeyIo + ?Sized>(w: &mut Work<'_, I>, key: &str, n: u64) -> Resu
     w.dir.raw_io()?.count(key, n);
     Ok(())
 }
-fn original<I: OwnerKeyIo + ?Sized>(w: &mut Work<'_, I>, id: u64) -> Result<Node> {
+fn original<I: OwnerKeyIo + ?Sized>(w: &mut Work<'_, I>, id: u64) -> Result<Rc<Node>> {
+    let cache = w.originals.as_mut().ok_or_else(|| fail("original outside batch scope"))?;
+    cache.check(&w.config, w.cut)?;
+    if let Some(node) = cache.node(id) {
+        count(w, "temporal_batch_original_cache_hits", 1)?;
+        return Ok(node);
+    }
     count(w, "temporal_batch_original_decodes", 1)?;
     let key = id_key(id);
-    if let Some(raw) = w.dir.raw_io()?.batch_get(&key)? {
-        return decode(id, &raw, &w.config);
-    }
-    let (n, raw) = w.load_with_bytes(id)?;
-    w.dir.raw_io()?.batch_put(&key, &raw)?;
-    count(w, "temporal_batch_unique_original_nodes", 1)?;
-    Ok(n)
+    let n = if let Some(raw) = w.dir.raw_io()?.batch_get(&key)? {
+        decode(id, &raw, &w.config)?
+    } else {
+        let (n, raw) = w.load_with_bytes(id)?;
+        w.dir.raw_io()?.batch_put(&key, &raw)?;
+        count(w, "temporal_batch_unique_original_nodes", 1)?;
+        n
+    };
+    let node = Rc::new(n);
+    let evicted = w.originals.as_mut().unwrap().insert(Rc::clone(&node), None);
+    count(w, "temporal_batch_original_cache_evictions", evicted)?;
+    Ok(node)
 }
 
 // Nibble encoding keeps arbitrary owner bytes prefix-free and memcomparable.
@@ -245,10 +354,17 @@ impl Entries {
 
 fn eligible<I: OwnerKeyIo + ?Sized>(
     w: &mut Work<'_, I>,
-    n: &Node,
+    n: &Rc<Node>,
     previous: u64,
     root: bool,
-) -> Result<Vec<Router>> {
+) -> Result<Rc<Vec<Router>>> {
+    let cache = w.originals.as_mut().ok_or_else(|| fail("eligibility outside batch scope"))?;
+    cache.check_selection(&w.config, w.cut, previous, n, root)?;
+    if let Some(selected) = cache.selected(n)? {
+        count(w, "temporal_batch_eligibility_cache_hits", 1)?;
+        return Ok(selected);
+    }
+    count(w, "temporal_batch_eligibility_validations", 1)?;
     let selected = w.selected(n, previous, root)?;
     w.selected(n, w.cut, root)?;
     let future = match &n.body {
@@ -262,6 +378,10 @@ fn eligible<I: OwnerKeyIo + ?Sized>(
     if future || n.end != INF {
         return Err(fail("original page exceeds committed horizon"));
     }
+    let selected = Rc::new(selected);
+    let evicted = w.originals.as_mut().unwrap()
+        .insert(Rc::clone(n), Some(Rc::clone(&selected)));
+    count(w, "temporal_batch_original_cache_evictions", evicted)?;
     Ok(selected)
 }
 
@@ -274,7 +394,12 @@ fn locate<I: OwnerKeyIo + ?Sized>(
     height: u8,
     bound: Bound,
     left: bool,
-) -> Result<Node> {
+) -> Result<Rc<Node>> {
+    let cache = w.originals.as_ref().ok_or_else(|| fail("navigation outside batch scope"))?;
+    cache.check(&w.config, w.cut)?;
+    if cache.previous != previous || cache.root != root {
+        return Err(fail("navigation escaped original batch root/cut"));
+    }
     let mut n = original(w, root)?;
     loop {
         let selected = eligible(w, &n, previous, n.id == root)?;
@@ -285,7 +410,7 @@ fn locate<I: OwnerKeyIo + ?Sized>(
             return Err(fail("batch navigation height"));
         }
         let mut chosen = None;
-        for r in selected {
+        for r in selected.iter() {
             let low = w.bounds(r.lo, bound)?;
             let high = w.bounds(bound, r.hi)?;
             let owns = if left {
@@ -620,7 +745,7 @@ fn close_originals<I: OwnerKeyIo + ?Sized>(w: &mut Work<'_, I>, h: u8, win: Wind
                 .map_err(|_| fail("batch original ID shape"))?,
         );
         let n = original(w, id)?;
-        w.close_or_retire(n)?;
+        w.close_or_retire((*n).clone())?;
         count(w, "temporal_batch_closed_original_pages", 1)?;
         closed += 1;
         item = w.dir.raw_io()?.batch_seek(&prefix, Some(&key))?;
@@ -684,23 +809,25 @@ fn publish_level<I: OwnerKeyIo + ?Sized>(
                     .try_into()
                     .map_err(|_| fail("batch stable ID shape"))?,
             );
-            let mut n = original(w, id)?;
+            let original = original(w, id)?;
             let candidate = if h == 0 {
-                take_leaf_candidate(w, &n)?
+                take_leaf_candidate(w, &original)?
             } else {
                 None
             };
             let candidate_used = candidate.is_some();
-            if let Some(candidate) = candidate {
-                n = candidate;
+            let n = if let Some(candidate) = candidate {
+                candidate
             } else {
                 let mut cursor = Entries::new(w, h, win.lo, win.hi)?;
                 let mut entries = Vec::with_capacity(win.physical as usize);
                 while let Some(entry) = cursor.next(w, false)? {
                     entries.push(entry);
                 }
-                n.body = body(entries, h)?;
-            }
+                Node { id: original.id, height: original.height, lo: original.lo,
+                    hi: original.hi, born: original.born, end: original.end,
+                    body: body(entries, h)? }
+            };
             if n.len() as u64 != win.physical || n.live(w.cut) as u64 != win.live {
                 return Err(fail("batch stable physical count"));
             }
@@ -1084,6 +1211,20 @@ pub(super) fn apply<I: OwnerKeyIo + ?Sized>(
     previous: u64,
     next: &mut impl FnMut(&mut I) -> Result<Option<Change>>,
 ) -> Result<u64> {
+    if w.originals.is_some() || w.read_nodes.is_some() {
+        return Err(fail("batch original residency requires a fresh writer scope"));
+    }
+    w.originals = Some(Originals::new(w.config.clone(), previous, w.cut, root));
+    let result = apply_inner(w, root, previous, next);
+    // No proof survives success, an error, directory publication or rollback.
+    w.originals = None;
+    result
+}
+
+fn apply_inner<I: OwnerKeyIo + ?Sized>(
+    w: &mut Work<'_, I>, root: u64, previous: u64,
+    next: &mut impl FnMut(&mut I) -> Result<Option<Change>>,
+) -> Result<u64> {
     let n = original(w, root)?;
     if n.lo != Bound::Minus || n.hi != Bound::Plus {
         return Err(fail("batch original root keyspace"));
@@ -1113,6 +1254,18 @@ pub(super) fn apply<I: OwnerKeyIo + ?Sized>(
 #[cfg(test)]
 mod leaf_candidate_tests {
     use super::*;
+
+    fn batch_work<'a>(io: &'a mut Memory, tree: &Tree) -> Work<'a, Memory> {
+        io.batch_clear().unwrap();
+        Work { dir: Directory::new_batch(io, tree.directory.clone()).unwrap(),
+            config: tree.config.clone(), keys: Keys::default(), cut: tree.latest_cut + 1,
+            loaded: 0, read_nodes: None, originals: None }
+    }
+
+    fn install_originals(w: &mut Work<'_, Memory>, tree: &Tree) {
+        w.originals = Some(Originals::new(
+            w.config.clone(), tree.latest_cut, w.cut, tree.current_root));
+    }
 
     fn fixture() -> (Memory, Tree, Vec<Row>, [u64; 2]) {
         let rows: Vec<_> = (0..16)
@@ -1169,6 +1322,122 @@ mod leaf_candidate_tests {
         assert_eq!(scan_at(io, tree, 1, 1, None, 100).unwrap().0, wanted);
         assert!(io.batch.is_empty());
         assert!(io.temporal_writes.values().all(|&count| count == 1));
+    }
+
+    #[test]
+    fn temporal_batch_original_proof_reuses_shared_fixed_scope_only() {
+        let (mut io, tree, _, ids) = fixture();
+        let mut w = batch_work(&mut io, &tree);
+        install_originals(&mut w, &tree);
+        let root = original(&mut w, tree.current_root).unwrap();
+        let routers = eligible(&mut w, &root, 0, true).unwrap();
+        for _ in 0..8 {
+            let reused = original(&mut w, tree.current_root).unwrap();
+            assert!(Rc::ptr_eq(&root, &reused));
+            let selected = eligible(&mut w, &reused, 0, true).unwrap();
+            assert!(Rc::ptr_eq(&routers, &selected));
+        }
+        assert_eq!(w.dir.raw_io().unwrap().metrics["temporal_batch_original_decodes"], 1);
+        assert_eq!(w.dir.raw_io().unwrap().metrics["temporal_batch_eligibility_validations"], 1);
+        assert_eq!(w.dir.raw_io().unwrap().metrics["temporal_batch_original_cache_hits"], 8);
+        assert_eq!(w.dir.raw_io().unwrap().metrics["temporal_batch_eligibility_cache_hits"], 8);
+        assert!(eligible(&mut w, &root, 0, false).is_err());
+        assert!(eligible(&mut w, &root, 1, true).is_err());
+        assert!(eligible(&mut w, &Rc::new((*root).clone()), 0, true).is_err());
+        assert!(locate(&mut w, ids[0], 0, 0, Bound::Minus, false).is_err());
+        w.cut += 1;
+        assert!(original(&mut w, tree.current_root).is_err());
+        w.cut -= 1;
+        w.config.leaf_q += 1;
+        assert!(original(&mut w, tree.current_root).is_err());
+    }
+
+    #[test]
+    fn temporal_batch_original_eviction_falls_back_to_precut_scratch() {
+        let (mut io, tree, _, ids) = fixture();
+        let mut w = batch_work(&mut io, &tree);
+        install_originals(&mut w, &tree);
+        w.originals.as_mut().unwrap().max_entries = 1;
+        let root = original(&mut w, tree.current_root).unwrap();
+        let leaf = original(&mut w, ids[0]).unwrap();
+        let mut edited = (*leaf).clone();
+        let Body::Leaf(rows) = &mut edited.body else { unreachable!() };
+        rows[0].end = w.cut;
+        w.save(&edited).unwrap();
+        let root_again = original(&mut w, tree.current_root).unwrap();
+        assert!(!Rc::ptr_eq(&root, &root_again));
+        assert_eq!(*root, *root_again);
+        let leaf_again = original(&mut w, ids[0]).unwrap();
+        assert_eq!(*leaf, *leaf_again);
+        assert_ne!(*leaf_again, w.load(ids[0]).unwrap());
+        let cache = w.originals.as_ref().unwrap();
+        assert!(cache.values.len() <= cache.max_entries && cache.bytes <= cache.max_bytes);
+        assert_eq!(w.dir.raw_io().unwrap().metrics["temporal_batch_unique_original_nodes"], 2);
+        assert_eq!(w.dir.raw_io().unwrap().metrics["temporal_batch_original_decodes"], 4);
+        assert_eq!(w.dir.raw_io().unwrap().metrics["temporal_batch_original_cache_evictions"], 3);
+        // An individually oversized entry is not retained; O remains readable.
+        let cache = w.originals.as_mut().unwrap();
+        cache.values.clear(); cache.order.clear(); cache.bytes = 0; cache.max_bytes = 1;
+        original(&mut w, tree.current_root).unwrap();
+        assert!(w.originals.as_ref().unwrap().values.is_empty());
+        assert_eq!(w.originals.as_ref().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn temporal_batch_original_clock_keeps_reused_navigation() {
+        let (mut io, tree, _, ids) = fixture();
+        let mut w = batch_work(&mut io, &tree);
+        install_originals(&mut w, &tree);
+        w.originals.as_mut().unwrap().max_entries = 2;
+        let root = original(&mut w, tree.current_root).unwrap();
+        original(&mut w, ids[0]).unwrap();
+        original(&mut w, tree.current_root).unwrap();
+        original(&mut w, ids[1]).unwrap();
+        let cache = w.originals.as_ref().unwrap();
+        assert!(cache.values.contains_key(&tree.current_root));
+        assert!(!cache.values.contains_key(&ids[0]));
+        assert!(cache.bytes <= cache.max_bytes && cache.values.len() <= 2);
+        assert!(Rc::ptr_eq(&root, &original(&mut w, tree.current_root).unwrap()));
+    }
+
+    #[test]
+    fn temporal_batch_original_proof_never_validates_an_edited_candidate() {
+        let (mut io, tree, _, ids) = fixture();
+        let mut w = batch_work(&mut io, &tree);
+        install_originals(&mut w, &tree);
+        let leaf = original(&mut w, ids[0]).unwrap();
+        eligible(&mut w, &leaf, 0, false).unwrap();
+        let win = register_original(&mut w, &leaf).unwrap();
+        let mut candidate = (*leaf).clone();
+        let Body::Leaf(rows) = &mut candidate.body else { unreachable!() };
+        rows[0].key.owner = OwnerId(9999);
+        let raw = encode(&candidate, &w.config).unwrap();
+        w.dir.raw_io().unwrap().batch_put(&leaf_candidate_key(leaf.id), &raw).unwrap();
+        assert!(materialize_leaf_window(&mut w, win).is_err());
+        assert!(w.save(&candidate).is_err());
+    }
+
+    #[test]
+    fn temporal_batch_original_residency_drops_on_return_error_and_new_view() {
+        let (mut io, tree, _, _) = fixture();
+        {
+            let mut w = batch_work(&mut io, &tree);
+            assert_eq!(super::apply(&mut w, tree.current_root, 0,
+                &mut |_| Ok(None)).unwrap(), tree.current_root);
+            assert!(w.originals.is_none());
+        }
+        {
+            let mut w = batch_work(&mut io, &tree);
+            let result = super::apply(&mut w, tree.current_root, 0,
+                &mut |_| Err(fail("injected input failure")));
+            assert!(result.unwrap_err().contains("injected input failure"));
+            assert!(w.originals.is_none());
+        }
+        // Neither the successful nor failed batch grants trust to a fresh view.
+        io.pages.get_mut(&tree.current_root).unwrap()[0] ^= 1;
+        let mut w = batch_work(&mut io, &tree);
+        assert!(super::apply(&mut w, tree.current_root, 0, &mut |_| Ok(None)).is_err());
+        assert!(w.originals.is_none());
     }
 
     #[test]

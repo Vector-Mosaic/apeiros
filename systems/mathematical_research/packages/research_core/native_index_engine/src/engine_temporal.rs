@@ -203,6 +203,7 @@ impl KeyView<'_, '_> {
 }
 impl PageIo for KeyView<'_, '_> {
     fn read_cache(&mut self) -> Option<&mut pages::ReadCache> { self.view.read_cache() }
+    fn write_cache(&mut self) -> Option<&mut pages::WriteCache> { self.view.write_cache() }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         self.view.get(id)
     }
@@ -516,6 +517,7 @@ impl State {
                 work: None,
                 pages: page_cache::Cache::default(),
                 read_pages: None,
+                write_pages: None,
                 temporal_scratch: scratch::Pool::default(),
             };
             let mut keys = None;

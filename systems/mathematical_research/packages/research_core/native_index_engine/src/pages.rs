@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 pub type PageResult<T> = Result<T, String>;
 pub type Entry = (Vec<u8>, Vec<u8>);
@@ -68,8 +69,14 @@ pub trait PageIo {
     fn put(&mut self, id: u64, raw: Vec<u8>) -> PageResult<()>;
     fn retire(&mut self, id: u64) -> PageResult<()>;
     /// Only an immutable, single-query owner may supply authenticated residency.
-    /// Mutable operations and audits use the default uncached path.
+    /// Mutable operations use the separate write_cache capability; audits use
+    /// the default uncached path.
     fn read_cache(&mut self) -> Option<&mut ReadCache> { None }
+    /// ONE callback's mutable overlay, never an audit or immutable read.
+    /// The adapter MUST invalidate the ID before every put/retire (including
+    /// raw writes outside this module), clear on IO failure, and discard the
+    /// cache with that callback. This is not a cross-version trust capability.
+    fn write_cache(&mut self) -> Option<&mut WriteCache> { None }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,19 +93,20 @@ const READ_CACHE_ITEMS: usize = 1024;
 /// Whole Root authority is checked on every hit, not merely the physical ID.
 #[derive(Default)]
 pub struct ReadCache {
-    pages: BTreeMap<u64, (Root, Page, usize, bool)>,
+    pages: BTreeMap<u64, (Root, Arc<Page>, usize, bool)>,
     order: VecDeque<u64>,
     bytes: usize,
     hits: u64,
     misses: u64,
     evictions: u64,
+    peak_bytes: usize,
 }
 impl ReadCache {
     pub fn clear(&mut self) {
         self.pages.clear(); self.order.clear(); self.bytes = 0;
     }
     pub fn metrics(&self) -> (u64, u64, u64) { (self.hits, self.misses, self.evictions) }
-    fn get(&mut self, root: &Root) -> PageResult<Option<Page>> {
+    fn get(&mut self, root: &Root) -> PageResult<Option<Arc<Page>>> {
         let Some((authority, page, _, used)) = self.pages.get_mut(&root.id) else {
             self.misses += 1;
             return Ok(None);
@@ -111,11 +119,18 @@ impl ReadCache {
         self.hits += 1;
         Ok(Some(page.clone()))
     }
-    fn insert(&mut self, root: &Root, page: &Page) {
+    fn remove(&mut self, id: u64) -> bool {
+        if let Some((_, _, charge, _)) = self.pages.remove(&id) {
+            self.bytes -= charge;
+            self.order.retain(|old| *old != id);
+            true
+        } else { false }
+    }
+    fn insert(&mut self, root: &Root, page: &Arc<Page>) {
         let root = root.clone();
         let page = page.clone();
         let root_bytes = |root: &Root| root.first.capacity() + root.last.capacity();
-        let payload = match &page {
+        let payload = match page.as_ref() {
             Page::Leaf(rows) => rows.capacity() * std::mem::size_of::<Entry>()
                 + rows.iter().map(|(key, value)| key.capacity() + value.capacity()).sum::<usize>(),
             Page::Branch { children, .. } => children.capacity() * std::mem::size_of::<Root>()
@@ -124,7 +139,8 @@ impl ReadCache {
         // Charge actual owned Vec capacities plus entry/queue/tree storage;
         // this is a charged residency bound, not a process RSS claim.
         let charge = payload + root_bytes(&root)
-            + std::mem::size_of::<(u64, (Root, Page, usize, bool))>() + 128;
+            + std::mem::size_of::<(u64, (Root, Arc<Page>, usize, bool))>()
+            + std::mem::size_of::<Page>() + 2 * std::mem::size_of::<usize>() + 128;
         if charge > READ_CACHE_BYTES || self.pages.contains_key(&root.id) { return; }
         while self.bytes + charge > READ_CACHE_BYTES || self.pages.len() >= READ_CACHE_ITEMS {
             let old = self.order.pop_front().expect("ordinary read cache accounting");
@@ -138,8 +154,37 @@ impl ReadCache {
             self.bytes -= size; self.evictions += 1;
         }
         self.bytes += charge;
+        self.peak_bytes = self.peak_bytes.max(self.bytes);
         self.order.push_back(root.id);
         self.pages.insert(root.id, (root, page, charge, false));
+    }
+}
+
+/// Authenticated decoded ordinary-page residency for ONE mutable callback.
+/// Shared objects are immutable; a mutation takes a private owned copy. The
+/// stored authority is the entire current Root, not a stable physical ID alone.
+/// Storage/eviction accounting is shared with ReadCache, but the two public
+/// capabilities and lifetimes remain distinct. No audit installs either one.
+#[derive(Default)]
+pub struct WriteCache {
+    resident: ReadCache,
+    decodes: u64,
+    decoded_bytes: u64,
+    invalidations: u64,
+}
+impl WriteCache {
+    pub fn clear(&mut self) { self.resident.clear(); }
+    pub fn invalidate(&mut self, id: u64) {
+        if self.resident.remove(id) { self.invalidations += 1; }
+    }
+    pub fn metrics(&self) -> [(&'static str, u64); 7] {
+        [("ordinary_write_page_cache_hits", self.resident.hits),
+         ("ordinary_write_page_cache_misses", self.resident.misses),
+         ("ordinary_write_page_cache_evictions", self.resident.evictions),
+         ("ordinary_write_page_cache_invalidations", self.invalidations),
+         ("ordinary_write_page_decodes", self.decodes),
+         ("ordinary_write_page_decoded_bytes", self.decoded_bytes),
+         ("ordinary_write_page_cache_peak_bytes", self.resident.peak_bytes as u64)]
     }
 }
 
@@ -374,13 +419,20 @@ fn digest(raw: &[u8]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn load<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Page> {
+fn load_shared<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Arc<Page>> {
     let result = (|| {
     validate_root(root)?;
     if let Some(cache) = io.read_cache() {
         if let Some(page) = cache.get(root)? { return Ok(page); }
     }
+    if let Some(cache) = io.write_cache() {
+        if let Some(page) = cache.resident.get(root)? { return Ok(page); }
+    }
     let raw = io.get(root.id)?;
+    if let Some(cache) = io.write_cache() {
+        cache.decodes += 1;
+        cache.decoded_bytes += raw.len() as u64;
+    }
     // The decoder bounds, parses and validates this body once, derives its
     // summary from that validation, and hashes the exact supplied bytes once.
     // No persistent "already trusted" flag can bypass a later body's checks.
@@ -393,13 +445,22 @@ fn load<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Page> {
             return Err(fail("self-referencing branch"));
         }
     }
+    let page = Arc::new(page);
     if let Some(cache) = io.read_cache() { cache.insert(root, &page); }
+    if let Some(cache) = io.write_cache() { cache.resident.insert(root, &page); }
     Ok(page)
     })();
     if result.is_err() {
         if let Some(cache) = io.read_cache() { cache.clear(); }
+        if let Some(cache) = io.write_cache() { cache.clear(); }
     }
     result
+}
+
+// Editing needs owned mutable vectors; ordinary reads below keep the shared
+// authenticated object and copy only the selected return rows, not whole pages.
+fn load<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Page> {
+    Ok(Arc::unwrap_or_clone(load_shared(io, root)?))
 }
 
 /// One authenticated physical page for a resumable graph walk. This does not
@@ -449,11 +510,11 @@ where F: FnMut(&[u8], &[u8]) -> PageResult<()> {
 pub fn get<I: PageIo + ?Sized>(io: &mut I, root: Option<&Root>, key: &[u8]) -> PageResult<Option<Vec<u8>>> {
     check_key(key)?;
     let Some(root) = root else { return Ok(None) };
-    let page = load(io, root)?;
+    let page = load_shared(io, root)?;
     if key < root.first.as_slice() || key > root.last.as_slice() {
         return Ok(None);
     }
-    match page {
+    match page.as_ref() {
         Page::Leaf(rows) => Ok(rows.binary_search_by(|row| row.0.as_slice().cmp(key)).ok().map(|i| rows[i].1.clone())),
         Page::Branch { children, .. } => {
             let i = children.partition_point(|child| child.last.as_slice() < key);
@@ -475,7 +536,7 @@ fn visit_keys_page<I: PageIo + ?Sized, F>(
 where
     F: FnMut(&[u8], Option<&[u8]>) -> PageResult<()>,
 {
-    match load(io, root)? {
+    match load_shared(io, root)?.as_ref() {
         Page::Leaf(rows) => {
             let mut at = 0;
             for key in keys {
@@ -491,7 +552,7 @@ where
         }
         Page::Branch { children, .. } => {
             let mut start = 0;
-            for child in &children {
+            for child in children {
                 // The authenticated parent's disjoint fences prove these gaps;
                 // no child body is needed for a key outside its complete range.
                 let first =
@@ -561,8 +622,8 @@ pub fn seek<I: PageIo + ?Sized>(
 ) -> PageResult<Option<Entry>> {
     if let Some(key) = bound { check_key(key)?; }
     let Some(root) = root else { return Ok(None) };
-    let page = load(io, root)?;
-    match page {
+    let page = load_shared(io, root)?;
+    match page.as_ref() {
         Page::Leaf(rows) => {
             let index = match bound {
                 None => if reverse { rows.len() - 1 } else { 0 },
@@ -586,7 +647,7 @@ pub fn seek<I: PageIo + ?Sized>(
                     if let Some(row) = seek(io, Some(child), bound, reverse, strict)? { return Ok(Some(row)); }
                 }
             } else {
-                for child in &children {
+                for child in children {
                     if bound.is_some_and(|key| child.last.as_slice() < key || (strict && child.last.as_slice() == key)) { continue; }
                     if let Some(row) = seek(io, Some(child), bound, reverse, strict)? { return Ok(Some(row)); }
                 }
@@ -606,23 +667,23 @@ fn scan_page<I: PageIo + ?Sized>(
     io: &mut I, root: &Root, lower: Option<&[u8]>, upper: Option<&[u8]>,
     after: Option<&[u8]>, limit: usize, bytes: &mut usize, output: &mut Vec<Entry>,
 ) -> PageResult<()> {
-    let page = load(io, root)?;
+    let page = load_shared(io, root)?;
     if !intersects(root, lower, upper, after) { return Ok(()); }
-    match page {
+    match page.as_ref() {
         Page::Leaf(rows) => {
             for (key, value) in rows {
                 if lower.is_some_and(|x| key.as_slice() < x) || after.is_some_and(|x| key.as_slice() <= x) { continue; }
                 if upper.is_some_and(|x| key.as_slice() >= x) { break; }
                 *bytes = bytes.checked_add(key.len() + value.len()).ok_or_else(|| fail("scan size overflow"))?;
                 if *bytes > MAX_SCAN_BYTES { return Err(fail("scan result exceeds the explicit 16-MiB limit")); }
-                output.push((key, value));
+                output.push((key.clone(), value.clone()));
                 if output.len() == limit { break; }
             }
         }
         Page::Branch { children, .. } => {
             for child in children {
-                if intersects(&child, lower, upper, after) {
-                    scan_page(io, &child, lower, upper, after, limit, bytes, output)?;
+                if intersects(child, lower, upper, after) {
+                    scan_page(io, child, lower, upper, after, limit, bytes, output)?;
                     if output.len() == limit { break; }
                 }
             }
@@ -658,16 +719,16 @@ pub fn visit_after<I:PageIo+?Sized,F:FnMut(&[u8],&[u8])->PageResult<bool>>(
     if let Some(after)=after{check_key(after)?;}
     let Some(root)=root else{return Ok(true);};
     if after.is_some_and(|after|root.last.as_slice()<=after){return Ok(true);}
-    match load(io,root)? {
+    match load_shared(io,root)?.as_ref() {
         Page::Leaf(rows)=>{
             for(key,value)in rows {
                 if after.is_some_and(|after|key.as_slice()<=after){continue;}
-                if !emit(&key,&value)?{return Ok(false);}
+                if !emit(key,value)?{return Ok(false);}
             }
         },
         Page::Branch{children,..}=>{
             for child in children {
-                if !visit_after(io,Some(&child),after,emit)?{return Ok(false);}
+                if !visit_after(io,Some(child),after,emit)?{return Ok(false);}
             }
         },
     }Ok(true)
@@ -985,6 +1046,15 @@ fn edit_node<I: PageIo + ?Sized>(io: &mut I, root: &Root, changes: &[Change], st
 /// indivisible values can leave a legal, unavoidably uneven sibling pair.
 /// The caller discards all staged state if any preimage/IO/limit check fails.
 pub fn edit<I: PageIo + ?Sized>(io: &mut I, root: Option<&Root>, changes: &[Change]) -> PageResult<Option<Root>> {
+    let result = edit_inner(io, root, changes);
+    if result.is_err() {
+        if let Some(cache) = io.read_cache() { cache.clear(); }
+        if let Some(cache) = io.write_cache() { cache.clear(); }
+    }
+    result
+}
+
+fn edit_inner<I: PageIo + ?Sized>(io: &mut I, root: Option<&Root>, changes: &[Change]) -> PageResult<Option<Root>> {
     for (i, change) in changes.iter().enumerate() {
         check_key(&change.key)?;
         if let Some(value) = &change.expected { check_value(value)?; }
@@ -1111,6 +1181,178 @@ mod tests {
             assert!(held.cache.pages.is_empty() && held.cache.order.is_empty());
             assert_eq!(held.cache.bytes, 0);
         }
+    }
+
+    struct WriteMemory {
+        inner: Memory,
+        cache: WriteCache,
+        reads: usize,
+        fail: Option<&'static str>,
+    }
+    impl WriteMemory {
+        fn new(inner: Memory) -> Self {
+            Self { inner, cache: WriteCache::default(), reads: 0, fail: None }
+        }
+        fn check(&mut self, operation: &'static str) -> PageResult<()> {
+            if self.fail == Some(operation) {
+                self.fail = None;
+                self.cache.clear();
+                Err(fail("injected overlay IO failure"))
+            } else { Ok(()) }
+        }
+    }
+    impl PageIo for WriteMemory {
+        fn get(&mut self, id: u64) -> PageResult<Vec<u8>> {
+            self.check("get")?;
+            self.reads += 1;
+            let result = self.inner.get(id);
+            if result.is_err() { self.cache.clear(); }
+            result
+        }
+        fn allocate(&mut self) -> PageResult<u64> {
+            self.check("allocate")?;
+            self.inner.allocate()
+        }
+        fn put(&mut self, id: u64, raw: Vec<u8>) -> PageResult<()> {
+            self.cache.invalidate(id);
+            self.check("put")?;
+            self.inner.put(id, raw)
+        }
+        fn retire(&mut self, id: u64) -> PageResult<()> {
+            self.cache.invalidate(id);
+            self.check("retire")?;
+            let result = self.inner.retire(id);
+            if result.is_err() { self.cache.clear(); }
+            result
+        }
+        fn write_cache(&mut self) -> Option<&mut WriteCache> { Some(&mut self.cache) }
+    }
+
+    #[test]
+    fn ordinary_write_cache_reuses_shared_authenticated_pages_and_rejects_wrong_root() {
+        let (memory, root) = cache_fixture();
+        let mut io = WriteMemory::new(memory);
+        let first = load_shared(&mut io, &root).unwrap();
+        let second = load_shared(&mut io, &root).unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "a hit must not deep-copy the page");
+        assert_eq!(io.reads, 1);
+        assert_eq!(io.cache.decodes, 1);
+        let mut returned = get(&mut io, Some(&root), b"d").unwrap().unwrap();
+        returned[0] = 99;
+        assert_eq!(get(&mut io, Some(&root), b"d").unwrap(), Some(vec![2]));
+        assert_eq!(get(&mut io, Some(&root), b"outside").unwrap(), None);
+        let mut wrong = Vec::new();
+        let mut r = root.clone(); r.digest[0] ^= 1; wrong.push(r);
+        let mut r = root.clone(); r.count += 1; wrong.push(r);
+        let mut r = root.clone(); r.height += 1; wrong.push(r);
+        let mut r = root.clone(); r.first = b"a".to_vec(); wrong.push(r);
+        let mut r = root.clone(); r.last = b"g".to_vec(); wrong.push(r);
+        for authority in wrong {
+            get(&mut io, Some(&root), b"d").unwrap();
+            assert!(get(&mut io, Some(&authority), b"d").is_err());
+            assert!(io.cache.resident.pages.is_empty());
+        }
+        let mut cold = WriteMemory::new(io.inner);
+        *cold.inner.pages.get_mut(&root.id).unwrap().last_mut().unwrap() ^= 1;
+        assert!(get(&mut cold, Some(&root), b"outside").is_err());
+        assert_eq!(cold.cache.decodes, 1);
+        assert!(cold.cache.resident.pages.is_empty());
+    }
+
+    #[test]
+    fn ordinary_write_cache_invalidates_raw_replacement_retire_and_all_failures() {
+        let (memory, root) = cache_fixture();
+        let mut io = WriteMemory::new(memory);
+        let previous = load_shared(&mut io, &root).unwrap();
+        let new_page = Page::Leaf(vec![(b"d".to_vec(), vec![9])]);
+        let (raw, next) = encode(root.id, &new_page).unwrap();
+        io.put(root.id, raw.clone()).unwrap();
+        assert!(io.cache.resident.pages.is_empty());
+        assert_eq!(get(&mut io, Some(&next), b"d").unwrap(), Some(vec![9]));
+        assert_ne!(previous.as_ref(), &new_page, "old borrowers are immutable");
+        assert!(get(&mut io, Some(&root), b"d").is_err());
+        for operation in ["put", "retire", "allocate", "get"] {
+            get(&mut io, Some(&next), b"d").unwrap();
+            io.fail = Some(operation);
+            let result = match operation {
+                "put" => io.put(next.id, raw.clone()),
+                "retire" => io.retire(next.id),
+                "allocate" => io.allocate().map(|_| ()),
+                _ => io.get(next.id + 1).map(|_| ()),
+            };
+            assert!(result.is_err());
+            assert!(io.cache.resident.pages.is_empty(), "{operation}");
+        }
+        get(&mut io, Some(&next), b"d").unwrap();
+        assert!(edit(&mut io, Some(&next), &[Change {
+            key: b"d".to_vec(), expected: Some(vec![8]), new: Some(vec![7]),
+        }]).is_err());
+        assert!(io.cache.resident.pages.is_empty(), "preimage failure drops proof residency");
+        get(&mut io, Some(&next), b"d").unwrap();
+        io.retire(next.id).unwrap();
+        assert!(get(&mut io, Some(&next), b"d").is_err());
+        assert!(io.cache.resident.pages.is_empty());
+    }
+
+    #[test]
+    fn ordinary_write_cache_is_bounded_and_evicted_versions_reauthenticate() {
+        for payload in [1, 100_000] {
+            let mut io = WriteMemory::new(Memory::default());
+            let count = if payload == 1 { READ_CACHE_ITEMS + 3 } else { 100 };
+            let mut first = None;
+            for id in 1..=count as u64 {
+                let (raw, root) = encode(id, &Page::Leaf(vec![(b"one".to_vec(), vec![7; payload])])).unwrap();
+                io.inner.pages.insert(id, raw);
+                get(&mut io, Some(&root), b"one").unwrap();
+                if first.is_none() { first = Some(root); }
+                assert!(io.cache.resident.pages.len() <= READ_CACHE_ITEMS);
+                assert!(io.cache.resident.bytes <= READ_CACHE_BYTES);
+                assert_eq!(io.cache.resident.order.len(), io.cache.resident.pages.len());
+            }
+            let first = first.unwrap();
+            assert!(io.cache.resident.evictions > 0);
+            assert!(!io.cache.resident.pages.contains_key(&first.id));
+            *io.inner.pages.get_mut(&first.id).unwrap().last_mut().unwrap() ^= 1;
+            assert!(get(&mut io, Some(&first), b"one").is_err());
+            assert!(io.cache.resident.pages.is_empty());
+            assert_eq!(io.cache.resident.bytes, 0);
+        }
+    }
+
+    #[test]
+    fn ordinary_write_cache_preserves_mutation_bytes_and_read_results() {
+        let mut uncached = Memory::default();
+        let mut cached = WriteMemory::new(Memory::default());
+        let mut plain = None;
+        let mut warm = None;
+        let batches = [
+            (0..800).map(|i| Change { key: key(i), expected: None, new: Some(vec![i as u8; 80]) }).collect::<Vec<_>>(),
+            (100..700).map(|i| Change { key: key(i), expected: Some(vec![i as u8; 80]), new: None }).collect(),
+            (50..100).map(|i| Change { key: key(i), expected: Some(vec![i as u8; 80]), new: Some(vec![1; 120]) }).collect(),
+        ];
+        for changes in batches {
+            plain = edit(&mut uncached, plain.as_ref(), &changes).unwrap();
+            warm = edit(&mut cached, warm.as_ref(), &changes).unwrap();
+            assert_eq!(plain, warm);
+            assert_eq!(uncached.next, cached.inner.next);
+            assert_eq!(uncached.pages, cached.inner.pages, "cache cannot change output bytes");
+            let root = warm.as_ref();
+            assert_eq!(scan(&mut uncached, plain.as_ref(), None, None, None, 1000).unwrap(),
+                scan(&mut cached, root, None, None, None, 1000).unwrap());
+            for i in [0, 50, 150, 699, 799, 900] {
+                assert_eq!(get(&mut uncached, plain.as_ref(), &key(i)).unwrap(), get(&mut cached, root, &key(i)).unwrap());
+                for reverse in [false, true] {
+                    assert_eq!(seek(&mut uncached, plain.as_ref(), Some(&key(i)), reverse, true).unwrap(),
+                        seek(&mut cached, root, Some(&key(i)), reverse, true).unwrap());
+                }
+            }
+        }
+        assert!(cached.cache.resident.hits > 0);
+        assert!(cached.cache.invalidations > 0);
+        // A fresh callback earns its own proof; cache contents are not durable.
+        let mut fresh = WriteMemory::new(cached.inner);
+        get(&mut fresh, warm.as_ref(), &key(50)).unwrap();
+        assert!(fresh.cache.decodes > 0 && fresh.reads > 0);
     }
     fn key(i: u32) -> Vec<u8> { i.to_be_bytes().to_vec() }
     fn changes(start: u32, end: u32) -> Vec<Change> {

@@ -338,6 +338,7 @@ impl State {
             }
             let mut view = View { db, overlay:true, next_page:&mut stage.next_page,
                 metrics:&mut self.metrics, work:None, pages:page_cache::Cache::default(), read_pages:None,
+                write_pages:Some(pages::WriteCache::default()),
                 temporal_scratch:temporal_index::scratch::Pool::default() };
             let folder = self.folder.as_ref().unwrap();
             let mut response = if begin {
@@ -370,6 +371,9 @@ struct View<'a> {
     pages:page_cache::Cache,
     // Present only for ONE immutable ordinary read, never writes or audit proof.
     read_pages:Option<pages::ReadCache>,
+    // Present only for this mutable save/apply callback. Full Root authority
+    // matches on every hit; raw put/retire invalidate before changing the view.
+    write_pages:Option<pages::WriteCache>,
     // Fixed closed TEMP templates. No statement or cursor survives the callback.
     temporal_scratch:temporal_index::scratch::Pool,
 }
@@ -381,6 +385,13 @@ impl Drop for View<'_> {
                 ("ordinary_read_page_cache_misses", misses),
                 ("ordinary_read_page_cache_evictions", evictions)] {
                 *self.metrics.entry(name.into()).or_default() += value;
+            }
+        }
+        if let Some(cache) = &self.write_pages {
+            for (name, value) in cache.metrics() {
+                let total = self.metrics.entry(name.into()).or_default();
+                if name == "ordinary_write_page_cache_peak_bytes" { *total = (*total).max(value); }
+                else { *total += value; }
             }
         }
     }
@@ -502,11 +513,12 @@ impl View<'_> {
 }
 impl pages::PageIo for View<'_> {
     fn read_cache(&mut self) -> Option<&mut pages::ReadCache> { self.read_pages.as_mut() }
+    fn write_cache(&mut self) -> Option<&mut pages::WriteCache> { self.write_pages.as_mut() }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         self.count("page_read_requests",1);
         let db = self.db;
         let overlay = self.overlay;
-        let (body, cached) = self.pages.read(id, || {
+        let result = self.pages.read(id, || {
             let mut found = None;
             if overlay {
                 let mut q = db.prepare("SELECT body,removed FROM temp.rhx_stage_pages WHERE id=?", &[Bind::Int(id)])?;
@@ -520,7 +532,14 @@ impl pages::PageIo for View<'_> {
                 if q.step()? { found = Some(q.blob(0)?); }
             }
             found.ok_or_else(|| "referenced native page missing".into())
-        })?;
+        });
+        let (body, cached) = match result {
+            Ok(found) => found,
+            Err(error) => {
+                if let Some(cache) = self.write_pages.as_mut() { cache.clear(); }
+                return Err(error);
+            }
+        };
         if cached {
             self.count("page_callback_cache_hits",1);
             self.count("page_callback_cache_bytes_reused",body.len() as u64);
@@ -533,21 +552,33 @@ impl pages::PageIo for View<'_> {
         if let Some(cache) = self.read_pages.as_mut() { cache.clear(); return Err("held read attempted allocation".into()); }
         if !self.overlay { return Err("read view attempted allocation".into()); }
         let result = *self.next_page;
-        *self.next_page = result.checked_add(1).filter(|n| *n <= i64::MAX as u64).ok_or("physical page allocator exhausted")?;
+        let Some(next) = result.checked_add(1).filter(|n| *n <= i64::MAX as u64) else {
+            if let Some(cache) = self.write_pages.as_mut() { cache.clear(); }
+            return Err("physical page allocator exhausted".into());
+        };
+        *self.next_page = next;
         Ok(result)
     }
     fn put(&mut self, id: u64, raw: Vec<u8>) -> Result<()> {
+        if let Some(cache) = self.write_pages.as_mut() { cache.invalidate(id); }
         if let Some(cache) = self.read_pages.as_mut() { cache.clear(); return Err("held read attempted page write".into()); }
         if !self.overlay { return Err("read view attempted page write".into()); }
         let db = self.db;
-        self.pages.write(id, &raw, || db.execute_exact("INSERT OR REPLACE INTO temp.rhx_stage_pages VALUES(?,?,0)", &[Bind::Int(id), Bind::Blob(&raw)],1))?;
+        if let Err(error) = self.pages.write(id, &raw, || db.execute_exact("INSERT OR REPLACE INTO temp.rhx_stage_pages VALUES(?,?,0)", &[Bind::Int(id), Bind::Blob(&raw)],1)) {
+            if let Some(cache) = self.write_pages.as_mut() { cache.clear(); }
+            return Err(error);
+        }
         self.count("page_writes_staged",1); self.count("page_bytes_staged",raw.len() as u64); Ok(())
     }
     fn retire(&mut self, id: u64) -> Result<()> {
+        if let Some(cache) = self.write_pages.as_mut() { cache.invalidate(id); }
         if let Some(cache) = self.read_pages.as_mut() { cache.clear(); return Err("held read attempted retirement".into()); }
         if !self.overlay { return Err("read view attempted retirement".into()); }
         let db = self.db;
-        self.pages.retire(id, || db.execute_exact("INSERT OR REPLACE INTO temp.rhx_stage_pages VALUES(?,?,1)", &[Bind::Int(id), Bind::Blob(&[])],1))?;
+        if let Err(error) = self.pages.retire(id, || db.execute_exact("INSERT OR REPLACE INTO temp.rhx_stage_pages VALUES(?,?,1)", &[Bind::Int(id), Bind::Blob(&[])],1)) {
+            if let Some(cache) = self.write_pages.as_mut() { cache.clear(); }
+            return Err(error);
+        }
         self.count("page_retirements_staged",1); Ok(())
     }
 }
@@ -888,7 +919,7 @@ impl State {
         if manifest.temporal.is_none()&&object.contains_key("store_cut"){return Err("Store-cut apply requires a completed temporal import".into());}
         let before_manifest = manifest.clone();
         let folder = self.folder.as_ref().unwrap();
-        let mut view = View { db, overlay:true, next_page:&mut stage.next_page, metrics:&mut self.metrics,work:Some(ApplyWork::default()),pages:page_cache::Cache::default(),read_pages:None,temporal_scratch:temporal_index::scratch::Pool::default() };
+        let mut view = View { db, overlay:true, next_page:&mut stage.next_page, metrics:&mut self.metrics,work:Some(ApplyWork::default()),pages:page_cache::Cache::default(),read_pages:None,write_pages:Some(pages::WriteCache::default()),temporal_scratch:temporal_index::scratch::Pool::default() };
         let mut actions: BTreeMap<Vec<u8>,Action> = BTreeMap::new();
         let mut fields=model::FieldPreparation::new(folder);
         let mut prepared_records=Vec::new();
@@ -1263,7 +1294,7 @@ impl State {
         };
         let op=request.get("op").and_then(Value::as_str).ok_or("read operation missing")?;
         if op.starts_with("audit_")&&(overlay||self.stage.is_some()) {return Err("complete audit/export requires a committed view without a pending native writer".into());}
-        let mut view=View{db,overlay,next_page:&mut next_page,metrics:&mut self.metrics,work:None,pages:page_cache::Cache::default(),read_pages:(!op.starts_with("audit_")).then(pages::ReadCache::default),temporal_scratch:temporal_index::scratch::Pool::default()};
+        let mut view=View{db,overlay,next_page:&mut next_page,metrics:&mut self.metrics,work:None,pages:page_cache::Cache::default(),read_pages:(!op.starts_with("audit_")).then(pages::ReadCache::default),write_pages:None,temporal_scratch:temporal_index::scratch::Pool::default()};
         if matches!(op,"audit_graph_roots"|"audit_graph_node"|"audit_graph_inventory") {
             return graph_audit::read(&mut view,&manifest,request,&mut self.graph_audit_cache);
         }

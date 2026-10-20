@@ -233,6 +233,8 @@ struct Work<'a, I: OwnerKeyIo + ?Sized> {
     cut: u64,
     loaded: u64,
     read_nodes: Option<ReadNodes>,
+    // Installed only by batch::apply; immutable originals are not current nodes.
+    originals: Option<batch::Originals>,
 }
 impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
     fn cmp(&mut self, a: Key, b: Key) -> Result<Ordering> {
@@ -607,6 +609,7 @@ pub fn create_with_genesis_stream<I: OwnerKeyIo + ?Sized>(
         cut: 0,
         loaded: 0,
         read_nodes: None,
+        originals: None,
     };
     let mut previous = None;
     let root_id = batch::genesis(&mut work, &mut |io: &mut I| {
@@ -723,6 +726,7 @@ pub fn apply_stream<I: OwnerKeyIo + ?Sized>(
         cut,
         loaded: 0,
         read_nodes: None,
+        originals: None,
     };
     let mut previous = None;
     let root_id = batch::apply(
@@ -791,6 +795,7 @@ fn read_view<'a, I: OwnerKeyIo + ?Sized>(
         cut,
         loaded: 0,
         read_nodes: None,
+        originals: None,
     };
     let root = work.load(id)?;
     if root.lo != Bound::Minus || root.hi != Bound::Plus {
@@ -1337,6 +1342,7 @@ where
         cut: tree.latest_cut,
         loaded: 0,
         read_nodes: None,
+        originals: None,
     };
     let mut leaf_rows = 0u64;
     let mut router_rows = 0usize;
@@ -1599,6 +1605,7 @@ pub fn export_fragments<I: OwnerKeyIo + ?Sized>(
         cut: tree.latest_cut,
         loaded: 0,
         read_nodes: None,
+        originals: None,
     };
     let mut seek_after = after.map(|(id, _)| id.to_be_bytes());
     let mut pending = if let Some((id, index)) = after {
