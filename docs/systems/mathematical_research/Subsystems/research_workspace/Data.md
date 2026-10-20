@@ -300,10 +300,25 @@ hardware or filesystem failure.
 
 [Private operational or separate-project material omitted.]
 
+Consecutive complete small files in one portable copy phase share a private
+durable batch intent under the existing lease, bounded by 128 files, 64 MiB and
+the caller's byte budget. The intent records the exact ordered inventory slice,
+starting counters and each precreated file's identity before payload work. It
+does not add a second payload or defer the per-file SHA-256, fsync, readback or
+protected-publication barriers. One atomic completion cursor records all earned
+pins and byte counters. On interruption, already-published files retain their
+incarnations and are reconciled within that bounded slice; counters advance only
+once. A malformed, substituted, cross-phase or over-budget intent fails before
+payload access. Ordinary single-file cursors remain compatible; an older reader
+fails closed on a pending new tagged intent, so its partial must remain for a
+batch-capable owner. Public progress phases and completed receipt meaning are
+unchanged. This metadata batching is not evidence of a measured speedup.
+
 Native copy/hash cursors bound chunk replay; a restarted portable receiver
 rehashes only the current copied file prefix in visible bounded steps without
 recopying it. Its repeated-hash bound is the largest declared file, not a
-64-MiB guarantee. Source preparation can perform an existing whole-checkpoint
+64-MiB guarantee; a pending small-file batch has a separate additional bound of
+128 files/64 MiB. Source preparation can perform an existing whole-checkpoint
 verification, and native final restore/publication verification can repeat full
 payload reads; those costs remain explicit in admission and progress instead of
 being described as chunk-resumable work. Native final verification reports the

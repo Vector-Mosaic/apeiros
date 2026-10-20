@@ -978,7 +978,13 @@ class PortableBackupReceiver:
     hashlib state stays in memory. On restart only the current file's already
     copied prefix is rehashed, in bounded visible steps; copied bytes are retained.
     This maximum repeated work is the exact largest file, not a 64-MiB promise.
+    Complete small files share one bounded durable intent and completion cursor.
+    Interrupted batches replay at most MAX_CHUNK bytes and BATCH_FILES files;
+    that additional bound does not replace the large-file prefix-rehash bound.
     """
+    BATCH_FILES = 128
+    BATCH_KIND = "portable_small_files_v1"
+
     def __init__(self, *, export: Mapping[str, Any], expected_export_sha256: str,
                  operation_root: Path | str, backup_root: Path | str,
                  disk_reserve_bytes: int = RESERVE,
@@ -1122,9 +1128,14 @@ class PortableBackupReceiver:
             rehash = False
             if state["phase"] in {"restore_copy", "extra_copy"}:
                 items = self.restore_files if state["phase"] == "restore_copy" else self.extra_files
-                if state["index"] == len(items):
+                active_batch = isinstance(state["file"], dict) and "kind" in state["file"]
+                if active_batch:
+                    self._copy_batch(state, items, read_chunk, byte_budget)
+                elif state["index"] == len(items):
                     state.update(phase="seal_restore" if state["phase"] == "restore_copy" else "publish", index=0, file=None)
                     self._save(state)
+                elif state["file"] is None and self._copy_batch(state, items, read_chunk, byte_budget):
+                    pass
                 else:
                     rehash = self._copy_step(state, items[state["index"]], read_chunk, byte_budget)
             elif state["phase"] == "seal_restore":
@@ -1154,8 +1165,93 @@ class PortableBackupReceiver:
                 _save(self.root / "progress.json", progress)
             return progress
 
+    def _copy_batch(self, state: dict[str, Any], items: list[Mapping[str, Any]],
+                    reader: Callable, budget: int) -> bool:
+        """Bind every target before payload, then checkpoint one whole batch.
+
+        ``file`` is a tagged active transfer, deliberately without the legacy
+        ``offset`` field: old readers fail before writing a pending new batch.
+        Prior completed pins/index/bytes remain unchanged until its commit.
+        """
+        intent = state["file"]
+        if intent is None:
+            selected, total = [], 0
+            for item in items[state["index"]:state["index"] + self.BATCH_FILES]:
+                if total + item["length"] > budget:
+                    break
+                selected.append(item)
+                total += item["length"]
+            if len(selected) < 2:
+                return False
+            targets = []
+            with self._copy_boundary("target_open"):
+                copier = ResumableFileTarget(self.stage)
+                for item in selected:
+                    self._check_cancel()
+                    cursor = {}
+                    copier._open_part(item["path"], cursor)
+                    targets.append({"path": item["path"], "target_identity": cursor["target_identity"]})
+                    self._check_cancel()
+            intent = {"kind": self.BATCH_KIND, "phase": state["phase"],
+                      "index": state["index"], "copied_bytes": state["copied_bytes"], "targets": targets}
+            state["file"] = intent
+            self._save(state)
+
+        with self._copy_boundary("target_metadata"):
+            if (not isinstance(intent, dict)
+                    or set(intent) != {"kind", "phase", "index", "copied_bytes", "targets"}
+                    or intent["kind"] != self.BATCH_KIND
+                    or intent["phase"] not in {"restore_copy", "extra_copy"}
+                    or intent["phase"] != state["phase"]
+                    or type(intent["index"]) is not int or intent["index"] != state["index"]
+                    or not 0 <= intent["index"] < len(items)
+                    or type(intent["copied_bytes"]) is not int or intent["copied_bytes"] < 0
+                    or intent["copied_bytes"] != state["copied_bytes"]
+                    or not isinstance(intent["targets"], list)
+                    or not 2 <= len(intent["targets"]) <= self.BATCH_FILES):
+                _fail("invalid portable batch intent")
+            selected = items[state["index"]:state["index"] + len(intent["targets"])]
+            if (len(selected) != len(intent["targets"])
+                    or sum(item["length"] for item in selected) > min(budget, MAX_CHUNK)
+                    or len({item["path"] for item in selected}) != len(selected)):
+                _fail("portable batch exceeds its current phase or byte budget")
+            copier = ResumableFileTarget(self.stage)
+            for item, target in zip(selected, intent["targets"]):
+                self._check_cancel()
+                if (not isinstance(target, dict) or set(target) != {"path", "target_identity"}
+                        or target["path"] != item["path"]
+                        or not isinstance(target["target_identity"], list)
+                        or len(target["target_identity"]) != 2
+                        or any(type(value) is not int or value < 0 for value in target["target_identity"])):
+                    _fail("portable batch target differs from its ordered inventory")
+                destination, part = self.stage / item["path"], copier._part(item["path"])
+                published = os.path.lexists(destination)
+                if published and os.path.lexists(part):
+                    _fail("portable batch has conflicting publication names")
+                actual = _identity(_plain(destination if published else part))
+                writable = recovery._write_bit_present((actual[5],))
+                if (actual[:2] != target["target_identity"] or actual[2] > item["length"]
+                        or (published or not writable) and actual[2] != item["length"]
+                        or published and writable):
+                    _fail("portable batch target incarnation, extent or protection changed")
+                self._check_cancel()
+
+        # Only this private working value advances during the batch. The saved
+        # intent remains replayable after any exception, including a lost final
+        # snapshot return. Existing file publication owns all replay barriers.
+        working = {**state, "pins": dict(state["pins"])}
+        for item, target in zip(selected, intent["targets"]):
+            self._check_cancel()
+            working["file"] = {"offset": 0, "last_identity": None,
+                               "target_identity": target["target_identity"]}
+            self._copy_step(working, item, reader, budget, checkpoint=False)
+            self._check_cancel()
+        self._save(working)
+        state.update(working)
+        return True
+
     def _copy_step(self, state: dict[str, Any], item: Mapping[str, Any], reader: Callable,
-                   budget: int) -> bool:
+                   budget: int, *, checkpoint: bool = True) -> bool:
         with self._copy_boundary("target_open"):
             copier = ResumableFileTarget(self.stage)
         if state["file"] is None:
@@ -1179,7 +1275,10 @@ class PortableBackupReceiver:
         if self._hash_offset < offset:
             length = min(budget, offset - self._hash_offset)
             with self._copy_boundary("prefix_read"):
-                self._hasher.update(_read_chunk(current, self._hash_offset, length, actual, protected=False))
+                self._check_cancel()
+                prefix = _read_chunk(current, self._hash_offset, length, actual, protected=False)
+                self._check_cancel()
+                self._hasher.update(prefix)
             self._hash_offset += length
             return True
         length = min(budget, item["length"] - offset)
@@ -1187,8 +1286,10 @@ class PortableBackupReceiver:
             if shutil.disk_usage(self.stage).free < self.reserve + length:
                 _fail("portable copy would cross its disk reserve")
         with self._copy_boundary("source_read"):
+            self._check_cancel()
             raw = (self.fence[offset:offset + length] if item["path"] == "deletion_fence.json"
                    else reader(item["path"], offset, length))
+            self._check_cancel()
         with self._copy_boundary("source_validation"):
             if type(raw) is not bytes or len(raw) != length:
                 _fail("portable transport returned a different byte range")
@@ -1198,19 +1299,24 @@ class PortableBackupReceiver:
             if final and candidate.hexdigest() != item["sha256"]:
                 _fail("portable file SHA256 differs from authenticated source")
         with self._copy_boundary("target_write_publish"):
+            self._check_cancel()
             copier._write_chunk(item["path"], cursor, raw, offset, final=final)
+            self._check_cancel()
         with self._copy_boundary("target_readback"):
+            self._check_cancel()
             written = destination if final else copier._part(item["path"])
             pin = _identity(_plain(written))
             if _read_chunk(written, offset, length, pin, protected=False) != raw:
                 _fail("portable fsynced readback differs")
+            self._check_cancel()
         state["copied_bytes"] += length
         if final:
             state["pins"][item["path"]] = pin
             state.update(index=state["index"] + 1, file=None)
         else:
             cursor.update(offset=offset + length, last_identity=pin)
-        self._save(state)
+        if checkpoint:
+            self._save(state)
         self._hasher, self._hash_offset = candidate, offset + length
         return False
 
