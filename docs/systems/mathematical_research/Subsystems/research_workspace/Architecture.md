@@ -101,6 +101,65 @@ instruction delivery plus representative tool-use qualification before deploymen
 Backup, restore, observers and other affected consumers are included in actual
 format compatibility; a benchmark alone does not qualify them.
 
+### Installed format-compatible native runtime
+
+An immutable installed release has a distinct format-compatible read/write
+contract, owned by `research_core.release_native_runtime`. It does not broaden
+the experimental exact-target derivative admission described below. The existing
+`research_core.release_native_runtime.v1` descriptor remains valid for
+equal-producer operation. `research_core.release_native_runtime.v2` retains its
+five fields (`schema`, `release_sha`, `library`, `library_sha256`,
+`qualification_sha256`) and adds one closed `compatibility` object containing
+exactly `mode`, `producer_native_sha256`, `format_id`, `projection_digest`,
+`projection_profile_digest` and `qualification_sha256`. Its mode is
+`format_compatible_read_write`. The top-level qualification identifies the
+native build/algorithm evidence; the nested qualification identifies the
+additional installed-compatibility lifecycle evidence. Neither a wildcard
+producer nor a matching format string alone establishes compatibility.
+
+The existing release owner authenticates canonical bounded descriptor bytes,
+the immutable release identity, root custody, sealed directories/files, no-link
+boundaries and actual library hash. Installed v1 and v2 reject ambient staging
+reader/writer admissions and conflicting explicit library selections. There is
+no environment-delivered compatibility JSON, alternate path search or per-copy
+grant. `release_native_environment` binds the selected library and a frozen
+invocation-local compatibility context, restoring both after success, failure
+and nested scopes. Ordinary implicit-binding `NativeConnection` instances
+snapshot that authenticated context; separately bound graph or other explicit
+`library_binding` connections do not inherit it. Admission checks the exact
+library, format and semantic projection, then the loaded native projection
+profile. Mixed installed compatibility and experimental admissions fail closed.
+
+Equal producer/runtime operation retains its ordinary path. A differing runtime
+must match the explicitly admitted producer and profiles. Runtime compatibility
+does not change the stored producer into a last-writer field: construction
+requests, introduction witnesses, migration/catch-up provenance and journal
+history remain exact. It does not claim writer custody, start a Mission or
+Executive Epoch, authorize a semantic command, activate a restore, or bypass
+physical path/incarnation, incomplete-takeover, predecessor or authority checks.
+Ordinary Store/Mission/recovery owners still control these operations and their
+atomic native apply/finalization plus outer COMMIT/rollback.
+
+This release-scoped contract serves genuine read-only checkpoint/claimed-source
+readers, ordinary live writers, audited backup copies opened writable for
+verification/normalization, and separately authorized restored incarnations.
+The backup and restore owners retain their actual custody and activation
+requirements; a copy need not impersonate the live workspace's target-bound
+experimental grant. A genuine read-only connection remains read-only and rejects
+native mutation. The portable receiver remains native-free. Direct Core
+operators outside the normal `rh_mission` dispatch must enter the same release
+owner explicitly; setting library environment variables alone does not confer
+installed compatibility.
+
+Held-read prerequisite proofs include the immutable installed-compatibility
+identity in their runtime binding and reject a changed bridge/context. This adds
+no per-page filesystem/hash work or invalidation for unrelated external commits
+against an unchanged held snapshot. Qualification of these boundaries is
+separate from existing native build and derivative-Capture evidence; see
+[installed-runtime qualification](Testing.md#installed-format-compatible-native-runtime-qualification).
+Packaging, selection, readiness/start and production observation remain distinct
+from this contract and its source implementation.
+
 ### Construction is a separate algorithm and operation
 
 The builder constructs from a complete immutable, authenticated live-Mission
@@ -266,7 +325,7 @@ The initial replacement route is limited to genuine Store read-only snapshots,
 including the existing immutable sealed opener. It enforces query-only operation
 and rejects native mutations. It does not reinterpret a nonempty WAL as an
 immutable main file. Writer admission and any on-disk format/projection change
-remain distinct decisions. A separately qualified compatible writer requires its
+remain distinct decisions. The experimental compatible-writer route requires its
 own sealed, root-issued admission: exact original producer and replacement hashes,
 format and both projection profiles, qualification digest, project, and canonical
 workspace/database paths and incarnations. Reader and writer admissions cannot be

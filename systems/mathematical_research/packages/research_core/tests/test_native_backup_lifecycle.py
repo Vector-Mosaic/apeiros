@@ -19,12 +19,14 @@ from unittest.mock import patch
 
 from research_core import native_store_profile as profile
 from research_core import native_store as native
+from research_core import release_native_runtime as runtime
 from research_core import workspace_backup_transfer as transfer
 from research_core import workspace_recovery as recovery
 from research_core import workspace_schema as schema
 from research_core import workspace_store as store_module
 from research_core.evidence_store import EvidenceCAS
 from research_core.json_support import canonical_json_bytes, loads_strict_json_object
+from research_core.owner_content_projection import projection_profile_digest
 from research_core.workspace_paths import (
     WorkspacePaths, attest_current_principal, stable_principal_owner_binding,
 )
@@ -48,6 +50,70 @@ class NativeBackupLifecycleTests(_Fixture):
         )
         with patch.dict(os.environ, environment, clear=True):
             yield
+
+    @contextmanager
+    def _installed_compatible_runtime(self, published):
+        """Use an actual replacement binary through the sealed release owner."""
+        replacement = Path(os.environ["RH_NATIVE_INDEX_INSTALLED_TEST_LIBRARY"])
+        replacement_sha = os.environ["RH_NATIVE_INDEX_INSTALLED_TEST_SHA256"]
+        qualification_sha = os.environ["RH_NATIVE_INDEX_INSTALLED_TEST_QUALIFICATION_SHA256"]
+        self.assertNotEqual(replacement_sha, published["native_sha256"])
+        release_root, release_sha = self.fixture.installed_release_fixture()
+        library = release_root / runtime.LIBRARY_NAME
+        library.parent.mkdir()
+        shutil.copyfile(replacement, library)
+        library.chmod(0o444)
+        record = release_root / runtime.BINDING_NAME
+        record.write_bytes(canonical_json_bytes({
+            "schema": runtime.COMPATIBLE_SCHEMA,
+            "release_sha": release_sha,
+            "library": runtime.LIBRARY_NAME,
+            "library_sha256": replacement_sha,
+            "qualification_sha256": qualification_sha,
+            "compatibility": {
+                "mode": native.INSTALLED_COMPATIBILITY_MODE,
+                "producer_native_sha256": published["native_sha256"],
+                "format_id": published["format_id"],
+                "projection_digest": projection_profile_digest(),
+                "projection_profile_digest": published["initial_index_descriptor"]["projection_profile_digest"],
+                "qualification_sha256": qualification_sha,
+            },
+        }))
+        record.chmod(0o444)
+        library.parent.chmod(0o555)
+        release_root.chmod(0o555)
+        environment = dict(os.environ)
+        for name in (*runtime._LIBRARY_ENV, *runtime._ADMISSION_ENV):
+            environment.pop(name, None)
+        try:
+            # As in the existing unprivileged admission fixtures, only issuer
+            # root custody is substituted; sealed bytes, paths, hashes, actual
+            # loading, format and profile validation remain genuine.
+            # The checkpoint fixture asks for its installed release again;
+            # reuse this sealed instance instead of rewriting fixture files.
+            with patch.dict(os.environ, environment, clear=True), \
+                    patch.object(self.fixture, "installed_release_fixture", return_value=(release_root, release_sha)), \
+                    patch.object(native, "_admission_custody"), \
+                    runtime.release_native_environment(release_root):
+                self.assertEqual(os.environ["RH_NATIVE_INDEX_LIBRARY"], str(library))
+                self.assertEqual(os.environ["RH_NATIVE_INDEX_SHA256"], replacement_sha)
+                self.assertFalse(any(name in os.environ for name in runtime._ADMISSION_ENV))
+                yield release_root, release_sha
+        finally:
+            release_root.chmod(0o755)
+            library.parent.chmod(0o755)
+            record.chmod(0o600)
+            library.chmod(0o600)
+
+    def _assert_installed_bridge(self, connection, published):
+        bridge = native.bridge_for(connection)
+        self.assertEqual(bridge.library_sha256, os.environ["RH_NATIVE_INDEX_INSTALLED_TEST_SHA256"])
+        self.assertNotEqual(bridge.library_sha256, published["native_sha256"])
+        self.assertIsNone(bridge.reader_admission)
+        self.assertIsNone(bridge.writer_admission)
+        self.assertEqual(bridge.installed_compatibility.producer_native_sha256, published["native_sha256"])
+        self.assertEqual(bridge.installed_compatibility.qualification_sha256,
+                         os.environ["RH_NATIVE_INDEX_INSTALLED_TEST_QUALIFICATION_SHA256"])
 
     def _publish_for_backup(self):
         paths, _backup, binding, result = self._caught_up()
@@ -326,12 +392,26 @@ class NativeBackupLifecycleTests(_Fixture):
         and os.geteuid() != 0 and Path("/usr/bin/test").is_file(),
         "requires the unprivileged Linux staging principal")
     def test_migrated_checkpoint_backup_pinned_restore_takeover_and_save(self):
+        self._checkpoint_backup_restore_and_save(installed=False)
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "geteuid")
+        and os.geteuid() != 0 and Path("/usr/bin/test").is_file(),
+        "requires the unprivileged Linux staging principal")
+    def test_installed_compatible_runtime_checkpoint_backup_restore_and_cold_save(self):
+        for name in ("RH_NATIVE_INDEX_INSTALLED_TEST_LIBRARY", "RH_NATIVE_INDEX_INSTALLED_TEST_SHA256",
+                     "RH_NATIVE_INDEX_INSTALLED_TEST_QUALIFICATION_SHA256"):
+            self.assertTrue(os.environ.get(name), f"the selected installed-runtime fixture requires {name}")
+        self._checkpoint_backup_restore_and_save(installed=True)
+
+    def _checkpoint_backup_restore_and_save(self, *, installed):
         paths, endpoint, published = self._publish_for_backup()
         principal = attest_current_principal()
         owner = stable_principal_owner_binding(principal)
         target = self.case_root / "restored-native"
         portable = self.case_root / "portable-native-backup"
-        with self._same_producer_runtime():
+        selected_runtime = (self._installed_compatible_runtime(published) if installed
+                            else self._same_producer_runtime())
+        with selected_runtime as installed_release:
             original = store_module.WorkspaceStore.open(paths)
             base = self.request["source"]["project_commit"]
             cases = ((base, "strasse", "current_at_cut"),
@@ -339,8 +419,27 @@ class NativeBackupLifecycleTests(_Fixture):
                      (endpoint, "strasse", "retained_history"))
             expected = {case: self._ordinary_matches(original, *case) for case in cases}
             with original.snapshot_connection() as connection:
+                if installed:
+                    self._assert_installed_bridge(connection, published)
                 history = self._source_history(connection, endpoint)
                 construction = connection.execute("SELECT state_json FROM rhx_rebuild_job WHERE singleton=1").fetchone()[0]
+
+            if installed:
+                # The audited backup owner writes only its new copy while
+                # normalizing WAL to DELETE. Installed format compatibility
+                # must work there without a copied derivative target grant.
+                before = original.read_metadata()
+                audited_path = self.case_root / "installed-audited-copy.sqlite3"
+                audited = original.export_verified_backup(audited_path)
+                self.assertEqual(audited.project_commit, before["current_project_commit"])
+                self.assertEqual(audited.root_digest, before["current_root_digest"])
+                self.assertEqual(original.read_metadata(), before)
+                with closing(schema.open_immutable_snapshot_connection(audited_path)) as connection:
+                    self._assert_installed_bridge(connection, published)
+                    self.assertEqual(str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "delete")
+                    self.assertEqual(profile.witness(connection), published)
+                    self.assertEqual(self._source_history(connection, endpoint), history)
+                    self.assertEqual(connection.execute("SELECT state_json FROM rhx_rebuild_job WHERE singleton=1").fetchone()[0], construction)
 
             # Reuse the real checkpoint/source fixture methods on this native
             # store; preserve the class's original serial fixture unchanged.
@@ -362,7 +461,8 @@ class NativeBackupLifecycleTests(_Fixture):
                 )
                 self.fixture.release_writer(successor)
                 source_metadata = original.read_metadata()
-                release_root, release_sha = self.fixture.installed_release_fixture()
+                release_root, release_sha = (installed_release if installed_release is not None
+                                             else self.fixture.installed_release_fixture())
                 self.assertEqual(backup.manifest.integrity_result, "checkpoint_copy_verified")
                 self.assertEqual(backup.manifest.restore_test.sqlite_integrity, "not_run")
                 self.assertEqual(backup.manifest.sqlite_sha256, claimed.database_sha256)
@@ -442,6 +542,8 @@ class NativeBackupLifecycleTests(_Fixture):
                 for case, matches in expected.items():
                     self.assertEqual(self._ordinary_matches(cold, *case), matches)
                 with cold.snapshot_connection() as connection:
+                    if installed:
+                        self._assert_installed_bridge(connection, published)
                     self.assertEqual(profile.witness(connection), published)
                     self.assertEqual(self._source_history(connection, endpoint), history)
                     self.assertEqual(connection.execute("SELECT state_json FROM rhx_rebuild_job WHERE singleton=1").fetchone()[0], construction)
@@ -468,6 +570,8 @@ class NativeBackupLifecycleTests(_Fixture):
                 for case, matches in expected.items():
                     self.assertEqual(self._ordinary_matches(reopened, *case), matches)
                 with reopened.snapshot_connection() as connection:
+                    if installed:
+                        self._assert_installed_bridge(connection, published)
                     self.assertEqual(profile.witness(connection), published)
                     self.assertEqual(self._source_history(connection, endpoint), history)
                     self.assertEqual(connection.execute("SELECT state_json FROM rhx_rebuild_job WHERE singleton=1").fetchone()[0], construction)

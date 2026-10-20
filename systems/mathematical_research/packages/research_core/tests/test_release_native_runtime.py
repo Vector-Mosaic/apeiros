@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+from dataclasses import FrozenInstanceError
 import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from research_core import release_native_runtime as runtime
 from research_core.json_support import canonical_json_bytes
+from research_core.owner_content_projection import projection_profile_digest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
@@ -67,6 +70,86 @@ class ReleaseNativeRuntimeTests(unittest.TestCase):
         self.assertEqual(os.environ["RH_NATIVE_INDEX_LIBRARY"], str(self.library))
         self.assertEqual(os.environ["RH_NATIVE_INDEX_SHA256"], self.digest)
         self.assertFalse(any(key in os.environ for key in runtime._ADMISSION_ENV))
+
+    def _compatible_binding(self):
+        return {**self.binding, "schema": runtime.COMPATIBLE_SCHEMA,
+                "compatibility": {"mode": runtime.native_store.INSTALLED_COMPATIBILITY_MODE,
+                    "producer_native_sha256": "d" * 64, "format_id": runtime.native_store.FORMAT_ID,
+                    "projection_digest": projection_profile_digest(),
+                    "projection_profile_digest": "c" * 64, "qualification_sha256": "e" * 64}}
+
+    def test_installed_v2_contract_is_closed_and_keeps_v1_scope(self):
+        native = runtime.native_store
+        value = self._compatible_binding()
+        self._write_binding(value)
+        with runtime.release_native_environment(self.root):
+            self._assert_runtime()
+            binding = native._INSTALLED_RUNTIME_COMPATIBILITY.get()
+            bridge = SimpleNamespace(library_sha256=self.digest, profile_digest="c" * 64,
+                reader_admission=None, writer_admission=None, installed_compatibility=binding)
+            native.validate_reader_for_producer(bridge, "d" * 64)
+            native.validate_reader_for_producer(bridge, self.digest)
+            with self.assertRaisesRegex(ValueError, "producer differs"):
+                native.validate_reader_for_producer(bridge, "f" * 64)
+            for field, changed in (("library_sha256", "f" * 64), ("profile_digest", "f" * 64)):
+                prior = getattr(bridge, field)
+                setattr(bridge, field, changed)
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "loaded projection differs"):
+                    native.validate_reader_for_producer(bridge, "d" * 64)
+                setattr(bridge, field, prior)
+            bridge.writer_admission = {"not": "an installed grant"}
+            with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+                native.validate_reader_for_producer(bridge, "d" * 64)
+        for field, changed in (("mode", "derivative_read_write"), ("format_id", "unknown"),
+                ("producer_native_sha256", "bad"), ("projection_digest", "f" * 64),
+                ("projection_profile_digest", "bad"), ("qualification_sha256", "")):
+            self._write_binding({**value, "compatibility": {**value["compatibility"], field: changed}})
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                with runtime.release_native_environment(self.root):
+                    self.fail("invalid installed compatibility was admitted")
+        for changed in ({**value, "compatibility": {**value["compatibility"], "any_producer": True}},
+                        {key: item for key, item in value.items() if key != "compatibility"},
+                        {**value, "schema": runtime.SCHEMA}):
+            self._write_binding(changed)
+            with self.assertRaises(ValueError):
+                with runtime.release_native_environment(self.root):
+                    self.fail("open or mismatched descriptor shape was admitted")
+        self._write_binding(value)
+        for key in runtime._ADMISSION_ENV:
+            with patch.dict(os.environ, {key: "ambient-staging-grant"}), self.assertRaises(ValueError):
+                with runtime.release_native_environment(self.root):
+                    self.fail("installed release inherited staging permission")
+        self._write_binding(self.binding)
+        with runtime.release_native_environment(self.root):
+            self.assertIsNone(native._INSTALLED_RUNTIME_COMPATIBILITY.get())
+            bridge = SimpleNamespace(library_sha256=self.digest, reader_admission=None, writer_admission=None)
+            with self.assertRaisesRegex(ValueError, "differs"):
+                native.validate_reader_for_producer(bridge, "d" * 64)
+
+    def test_installed_v2_scope_is_immutable_isolated_and_restored(self):
+        native = runtime.native_store
+        value = self._compatible_binding()
+        self._write_binding(value)
+        with self.assertRaisesRegex(RuntimeError, "dispatch failed"):
+            with runtime.release_native_environment(self.root):
+                binding = native._INSTALLED_RUNTIME_COMPATIBILITY.get()
+                with self.assertRaises(FrozenInstanceError):
+                    binding.producer_native_sha256 = "f" * 64
+                value["compatibility"]["producer_native_sha256"] = "f" * 64
+                self.assertEqual(binding.producer_native_sha256, "d" * 64)
+                # Uninstalled nested dispatch cannot borrow installed authority.
+                with runtime.release_native_environment(Path(self.temporary.name)):
+                    self.assertIsNone(native._INSTALLED_RUNTIME_COMPATIBILITY.get())
+                    self._assert_runtime()
+                self.assertIs(native._INSTALLED_RUNTIME_COMPATIBILITY.get(), binding)
+                # Likewise v1 never borrows a surrounding v2 declaration.
+                self._write_binding(self.binding)
+                with runtime.release_native_environment(self.root):
+                    self.assertIsNone(native._INSTALLED_RUNTIME_COMPATIBILITY.get())
+                self.assertIs(native._INSTALLED_RUNTIME_COMPATIBILITY.get(), binding)
+                raise RuntimeError("dispatch failed")
+        self.assertIsNone(native._INSTALLED_RUNTIME_COMPATIBILITY.get())
+        self.assertEqual(dict(os.environ), {})
 
     def test_cleared_host_observer_and_backup_cli_dispatch_receive_only_bound_runtime(self):
         for verb, owner in (("host-bridge", "_run_host_bridge"),

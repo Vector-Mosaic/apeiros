@@ -122,7 +122,8 @@ def _direct_read_snapshot_proofs(connection):
             or not connection.in_transaction or (active is not None and active.connection is connection)):
         _fail("native proof reuse requires one owned read-only snapshot")
     proofs = _DirectReadProofs(connection, bridge,
-        (bridge.library_sha256, bridge.profile_digest, deepcopy(bridge.reader_admission)),
+        (bridge.library_sha256, bridge.profile_digest, deepcopy(bridge.reader_admission),
+         getattr(bridge, "installed_compatibility", None)),
         connection.total_changes)
     connection.set_authorizer(_immutable_read_authorizer)
     token = _DIRECT_READ_PROOFS.set(proofs)
@@ -141,7 +142,8 @@ def _direct_read_proofs(connection):
     if (not connection.in_transaction or connection.total_changes != proofs.total_changes
             or bridge is not proofs.bridge or bridge.connection is not connection
             or bridge.writer_admission is not None
-            or (bridge.library_sha256, bridge.profile_digest, bridge.reader_admission) != proofs.runtime_binding):
+            or (bridge.library_sha256, bridge.profile_digest, bridge.reader_admission,
+                getattr(bridge, "installed_compatibility", None)) != proofs.runtime_binding):
         _fail("native proof reuse lost its owned read snapshot")
     return proofs
 

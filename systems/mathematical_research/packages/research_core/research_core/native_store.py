@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import json
@@ -38,6 +39,69 @@ _WRITER_TARGET_FIELDS = frozenset({
     "workspace_root", "workspace_identity", "database_path", "database_identity",
     "project_id", "root_identity",
 })
+INSTALLED_COMPATIBILITY_MODE = "format_compatible_read_write"
+_INSTALLED_COMPATIBILITY_FIELDS = frozenset({
+    "mode", "producer_native_sha256", "format_id", "projection_digest",
+    "projection_profile_digest", "qualification_sha256",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class InstalledRuntimeCompatibility:
+    """Authenticated release capability, not a Store or Mission write grant."""
+
+    runtime_native_sha256: str
+    producer_native_sha256: str
+    format_id: str
+    projection_digest: str
+    projection_profile_digest: str
+    qualification_sha256: str
+
+
+_INSTALLED_RUNTIME_COMPATIBILITY = ContextVar("installed_native_runtime_compatibility", default=None)
+
+
+def validate_installed_compatibility(value, *, runtime_native_sha256):
+    """Validate the closed release declaration; its owner authenticates custody.
+
+    Unlike the staging derivative grant, this is format compatibility across
+    ordinary live, snapshot and recovery owners. It grants no target authority.
+    The original producer and its construction history remain unchanged.
+    """
+    from .owner_content_projection import projection_profile_digest as semantic_projection
+    if (not isinstance(value, Mapping) or set(value) != _INSTALLED_COMPATIBILITY_FIELDS
+            or value["mode"] != INSTALLED_COMPATIBILITY_MODE or value["format_id"] != FORMAT_ID
+            or type(runtime_native_sha256) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", runtime_native_sha256) is None
+            or any(type(value[key]) is not str or re.fullmatch(r"[0-9a-f]{64}", value[key]) is None
+                   for key in ("producer_native_sha256", "projection_digest",
+                               "projection_profile_digest", "qualification_sha256"))
+            or value["projection_digest"] != semantic_projection()):
+        raise ValueError("installed native compatibility identity, format or projection differs")
+    return InstalledRuntimeCompatibility(runtime_native_sha256=runtime_native_sha256,
+        **{key: value[key] for key in _INSTALLED_COMPATIBILITY_FIELDS - {"mode"}})
+
+
+@contextmanager
+def _installed_compatibility_scope(binding):
+    """Entered only after the immutable release owner authenticates its bytes."""
+    if binding is not None and type(binding) is not InstalledRuntimeCompatibility:
+        raise ValueError("installed native compatibility must be an immutable validated binding")
+    token = _INSTALLED_RUNTIME_COMPATIBILITY.set(binding)
+    try:
+        yield
+    finally:
+        _INSTALLED_RUNTIME_COMPATIBILITY.reset(token)
+
+
+def _validate_installed_connection(bridge, binding):
+    from .owner_content_projection import projection_profile_digest as semantic_projection
+    if (type(binding) is not InstalledRuntimeCompatibility
+            or binding.runtime_native_sha256 != bridge.library_sha256
+            or binding.format_id != FORMAT_ID
+            or binding.projection_digest != semantic_projection()
+            or binding.projection_profile_digest != bridge.profile_digest):
+        raise ValueError("installed native runtime or loaded projection differs")
 
 
 def is_native_descriptor(value):
@@ -262,6 +326,14 @@ def validate_reader_for_producer(bridge, producer_native_sha256):
         raise ValueError("native producer digest is invalid")
     admission = getattr(bridge, "reader_admission", None)
     writer = getattr(bridge, "writer_admission", None)
+    installed = getattr(bridge, "installed_compatibility", None)
+    if installed is not None:
+        if admission is not None or writer is not None:
+            raise ValueError("installed native compatibility and staging admissions are mutually exclusive")
+        _validate_installed_connection(bridge, installed)
+        if producer_native_sha256 not in (bridge.library_sha256, installed.producer_native_sha256):
+            raise ValueError("installed native compatibility producer differs")
+        return
     if writer is not None:
         if admission is not None:
             raise ValueError("native reader and writer admissions are mutually exclusive")
@@ -494,6 +566,19 @@ class NativeConnection:
                                  if library_binding is None else None)
         self.writer_admission = (admitted_writer(writer_native_sha256=self.library_sha256)
                                  if library_binding is None else None)
+        self.installed_compatibility = (_INSTALLED_RUNTIME_COMPATIBILITY.get()
+                                       if library_binding is None else None)
+        if self.installed_compatibility is not None and (
+                self.reader_admission is not None or self.writer_admission is not None):
+            raise ValueError("installed native compatibility and staging admissions are mutually exclusive")
+        from .workspace_schema import _is_read_only_workspace_snapshot
+        self._installed_read_only = (self.installed_compatibility is not None
+                                     and _is_read_only_workspace_snapshot(connection))
+        if self.installed_compatibility is not None:
+            if self.installed_compatibility.runtime_native_sha256 != self.library_sha256:
+                raise ValueError("installed native compatibility runtime differs")
+            if self._installed_read_only:
+                connection.execute("PRAGMA query_only=ON")
         if self.reader_admission is not None and self.writer_admission is not None:
             raise ValueError("native reader and writer admissions are mutually exclusive")
         if self.writer_admission is not None:
@@ -521,9 +606,11 @@ class NativeConnection:
         if self.writer_admission is not None:
             validate_writer_admission(self.writer_admission, writer_native_sha256=self.library_sha256,
                                       projection_profile_digest=self.profile_digest)
+        if self.installed_compatibility is not None:
+            _validate_installed_connection(self, self.installed_compatibility)
 
     def call(self, name, *arguments):
-        if self.reader_admission is not None and name not in {"rhx_configure", "rhx_read", "rhx_stats", "rhx_temporal_guard"}:
+        if (self.reader_admission is not None or self._installed_read_only) and name not in {"rhx_configure", "rhx_read", "rhx_stats", "rhx_temporal_guard"}:
             raise ValueError("compatible native reader does not admit native writes")
         arity = {"rhx_configure": 1, "rhx_apply_delta": 2, "rhx_read": 2,
                  "rhx_finalize": 2, "rhx_abort": 0, "rhx_stats": 0,
@@ -537,7 +624,7 @@ class NativeConnection:
 
     def save_content(self, previous, control, chunk=b""):
         """One closed SQL operation with raw bytes outside its JSON controls."""
-        if self.reader_admission is not None:
+        if self.reader_admission is not None or self._installed_read_only:
             raise ValueError("compatible native reader does not admit native writes")
         if type(chunk) is not bytes:
             raise ValueError("native save content requires a byte chunk")

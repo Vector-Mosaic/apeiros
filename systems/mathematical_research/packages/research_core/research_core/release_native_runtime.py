@@ -2,7 +2,9 @@
 
 The release publisher owns qualification and includes this bounded descriptor
 and the sealed library in the existing authenticated built product. This owner
-does not infer compatibility or issue a reader/writer grant. It gives genuine
+does not infer compatibility or issue a Store/Mission writer grant. A v2 release
+can explicitly declare qualified format-compatible execution while preserving
+the database's original producer. It gives genuine
 Core CLI children the same explicit library binding even when their caller
 correctly clears the process environment.
 """
@@ -20,6 +22,7 @@ from . import native_store
 
 
 SCHEMA = "research_core.release_native_runtime.v1"
+COMPATIBLE_SCHEMA = "research_core.release_native_runtime.v2"
 BINDING_NAME = ".vector-mosaic-rh-native-runtime.json"
 LIBRARY_NAME = "native/librh_index_engine_prototype.so"
 _FIELDS = {"schema", "release_sha", "library", "library_sha256", "qualification_sha256"}
@@ -64,8 +67,10 @@ def _read_binding(root: Path):
     finally:
         os.close(descriptor)
     value = loads_strict_json_object(bytes(raw))
-    if (canonical_json_bytes(value) != bytes(raw) or set(value) != _FIELDS
-            or value["schema"] != SCHEMA or value["release_sha"] != root.name
+    compatible = value.get("schema") == COMPATIBLE_SCHEMA
+    if (canonical_json_bytes(value) != bytes(raw)
+            or set(value) != (_FIELDS | {"compatibility"} if compatible else _FIELDS)
+            or value["schema"] not in (SCHEMA, COMPATIBLE_SCHEMA) or value["release_sha"] != root.name
             or value["library"] != LIBRARY_NAME
             or any(type(value[key]) is not str or re.fullmatch(r"[0-9a-f]{64}", value[key]) is None
                    for key in ("library_sha256", "qualification_sha256"))):
@@ -73,16 +78,18 @@ def _read_binding(root: Path):
     library = root / LIBRARY_NAME
     native_store._admission_custody(library, kind="release runtime")
     native_store.admitted_library(binding=(str(library), value["library_sha256"]))
-    return str(library), value["library_sha256"]
+    compatibility = (native_store.validate_installed_compatibility(value["compatibility"],
+        runtime_native_sha256=value["library_sha256"]) if compatible else None)
+    return (str(library), value["library_sha256"]), compatibility
 
 
 @contextmanager
 def release_native_environment(root: Path):
     """Bind only this CLI dispatch; retain explicit uninstalled staging callers.
 
-    Installed equal-producer operation must not inherit staging's target-bound
-    derivative grants. A different future runtime needs its own qualified
-    release contract, not an ambient override of this sealed selection.
+    Neither installed version inherits staging's target-bound derivative grants.
+    Only v2 declares cross-producer compatibility. The immutable release owner
+    authenticates that declaration, not an ambient process override.
     """
     selected = _read_binding(Path(root))
     explicit = tuple(os.environ.get(key) for key in _LIBRARY_ENV)
@@ -91,8 +98,12 @@ def release_native_environment(root: Path):
             native_store.admitted_library(binding=explicit)
         elif any(key in os.environ for key in _ADMISSION_ENV):
             raise ValueError("native compatibility admission has no explicit runtime")
-        yield
+        # An uninstalled dispatch must not inherit a surrounding installed
+        # compatibility declaration; its existing explicit staging lane stands.
+        with native_store._installed_compatibility_scope(None):
+            yield
         return
+    selected, compatibility = selected
     if any(key in os.environ for key in _ADMISSION_ENV):
         raise ValueError("installed native runtime cannot inherit a staging compatibility admission")
     if any(item is not None for item in explicit) and explicit != selected:
@@ -100,7 +111,8 @@ def release_native_environment(root: Path):
     try:
         for key, value in zip(_LIBRARY_ENV, selected):
             os.environ[key] = value
-        yield
+        with native_store._installed_compatibility_scope(compatibility):
+            yield
     finally:
         for key, value in zip(_LIBRARY_ENV, explicit):
             if value is None:
