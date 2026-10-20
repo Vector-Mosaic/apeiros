@@ -7387,6 +7387,67 @@ test('explicit checkpoint-stop intent exits after the committed checkpoint witho
   }
 })
 
+test('checkpoint-stop retains workspace and intent until final boundary stop completes', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  let enteredStop!: () => void
+  const stopEntered = new Promise<void>((resolve) => { enteredStop = resolve })
+  let releaseStop!: () => void
+  const stopReleased = new Promise<void>((resolve) => { releaseStop = resolve })
+  harness.boundaryFactory.onCreate = (boundary) => {
+    const stop = boundary.stop.bind(boundary)
+    boundary.stop = async () => {
+      await stop()
+      enteredStop()
+      await stopReleased
+    }
+  }
+  let pending = true
+  let consumeCalls = 0
+  let settled = false
+  const running = createHost(harness, null, async () => {
+    consumeCalls += 1
+    if (!pending) return false
+    pending = false
+    return true
+  }).run().then((result) => {
+    settled = true
+    return result
+  })
+  try {
+    await Promise.race([
+      stopEntered,
+      running.then(() => { throw new Error('Host returned before final boundary stop was entered') }),
+    ])
+    await new Promise<void>((resolve) => setImmediate(resolve))
+
+    assert.equal(settled, false)
+    assert.equal(pending, true)
+    assert.equal(consumeCalls, 0)
+    assert.equal(harness.store.state.activeGoal?.phase, 'checkpointed')
+    assert.equal(harness.store.state.activeGoal?.workspaceRoot, harness.allocatedWorkspaces[0])
+    assert.equal(fs.existsSync(harness.allocatedWorkspaces[0]!), true)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+
+    releaseStop()
+    const result = await running
+    assert.equal(result.status, 'operator_stopped_after_checkpoint')
+    assert.equal(pending, false)
+    assert.equal(consumeCalls, 1)
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(fs.existsSync(harness.allocatedWorkspaces[0]!), false)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+  } finally {
+    releaseStop()
+    await running.catch(() => undefined)
+    await cleanup(harness)
+  }
+})
+
 test('maintenance stop consumes a failed epoch without a successor or a fabricated checkpoint', async () => {
   const harness = await createHarness([
     { kind: 'blocked_without_checkpoint' },

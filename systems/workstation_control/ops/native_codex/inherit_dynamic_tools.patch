@@ -46,3 +46,309 @@ index cfa619697f..18e2409b32 100644
              metrics_service_name,
              environments,
              client_mcp_extensions,
+diff --git a/codex-rs/linux-sandbox/src/linux_run_main.rs b/codex-rs/linux-sandbox/src/linux_run_main.rs
+--- a/codex-rs/linux-sandbox/src/linux_run_main.rs
++++ b/codex-rs/linux-sandbox/src/linux_run_main.rs
+@@ -40,6 +40,9 @@ use codex_sandboxing::landlock::CODEX_LINUX_SANDBOX_ARG0;
+ 
+ static BWRAP_CHILD_PID: AtomicI32 = AtomicI32::new(0);
+ static PENDING_FORWARDED_SIGNAL: AtomicI32 = AtomicI32::new(0);
++// -1 is the legacy/preflight signal target; -2 is a closed control channel.
++static BWRAP_CONTROL_FD: AtomicI32 = AtomicI32::new(-1);
++static BWRAP_CONTROL_FAILED: AtomicBool = AtomicBool::new(false);
+ 
+ const FORWARDED_SIGNALS: &[libc::c_int] =
+     &[libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
+@@ -122,6 +125,10 @@ pub struct LandlockCommand {
+     #[arg(long = "apply-seccomp-then-exec", hide = true, default_value_t = false)]
+     pub apply_seccomp_then_exec: bool,
+ 
++    /// Private signal/lifetime pipe from the outer sandbox supervisor.
++    #[arg(long = "parent-control-fd", hide = true)]
++    pub parent_control_fd: Option<libc::c_int>,
++
+     /// Internal compatibility flag.
+     ///
+     /// By default, restricted-network sandboxing uses isolated networking.
+@@ -163,6 +170,7 @@ pub fn run_main() -> ! {
+         permission_profile,
+         use_legacy_landlock,
+         apply_seccomp_then_exec,
++        parent_control_fd,
+         allow_network_for_proxy,
+         proxy_route_spec,
+         verify_fd_mounts,
+@@ -176,6 +184,9 @@ pub fn run_main() -> ! {
+     if !apply_seccomp_then_exec && !verify_fd_mounts.is_empty() {
+         panic!("--verify-fd-mount is only supported in the inner sandbox stage");
+     }
++    if parent_control_fd.is_some() && !apply_seccomp_then_exec {
++        panic!("--parent-control-fd is only supported in the inner sandbox stage");
++    }
+     ensure_inner_stage_mode_is_valid(apply_seccomp_then_exec, use_legacy_landlock);
+     let EffectivePermissions {
+         permission_profile,
+@@ -239,6 +250,9 @@ pub fn run_main() -> ! {
+             panic!("error applying Linux sandbox restrictions: {e:?}");
+         }
+ 
++        if let Some(fd) = parent_control_fd {
++            validate_parent_control_reader(fd);
++        }
+         let signal_mask = ForwardedSignalMask::block();
+         let command_pid = unsafe { libc::fork() };
+         if command_pid < 0 {
+@@ -247,12 +261,33 @@ pub fn run_main() -> ! {
+         }
+ 
+         if command_pid == 0 {
++            if let Some(fd) = parent_control_fd {
++                unsafe { libc::close(fd) };
++            }
++            // The namespace-init supervisor is a different group. Establish the
++            // command's group before unblocking signals or executing user code.
++            if unsafe { libc::setpgid(0, 0) } < 0 {
++                let err = std::io::Error::last_os_error();
++                panic!("failed to place sandboxed command in its own process group: {err}");
++            }
+             reset_forwarded_signal_handlers_to_default();
+             signal_mask.restore();
+             exec_or_panic(command);
+         }
+ 
++        // Also establish it from the parent, excluding the fork scheduling race.
++        // EACCES means the child already exec'd after its own setpgid; ESRCH means
++        // it exited. Its PID cannot be reused before this supervisor reaps it.
++        if unsafe { libc::setpgid(command_pid, command_pid) } < 0 {
++            let err = std::io::Error::last_os_error();
++            if !matches!(err.raw_os_error(), Some(libc::EACCES) | Some(libc::ESRCH)) {
++                panic!("failed to establish sandboxed command process group: {err}");
++            }
++        }
+         let signal_forwarders = install_bwrap_signal_forwarders(command_pid);
++        if let Some(fd) = parent_control_fd {
++            start_parent_control_reader(fd);
++        }
+         signal_mask.restore();
+         loop {
+             let mut status = 0;
+@@ -553,22 +588,35 @@ fn resolve_true_command() -> String {
+ }
+ 
+ fn run_or_exec_bwrap(bwrap_args: crate::bwrap::BwrapArgs) -> ! {
+-    if bwrap_args.synthetic_mount_targets.is_empty()
+-        && bwrap_args.protected_create_targets.is_empty()
+-    {
+-        exec_bwrap(bwrap_args.args, bwrap_args.preserved_files);
+-    }
++    // Even without temporary mounts, retain the supervisor that owns command
++    // cancellation and lifetime across bubblewrap's separate session and exec.
+     run_bwrap_in_child_with_synthetic_mount_cleanup(bwrap_args);
+ }
+ 
+ fn run_bwrap_in_child_with_synthetic_mount_cleanup(bwrap_args: crate::bwrap::BwrapArgs) -> ! {
+     let crate::bwrap::BwrapArgs {
+-        args,
+-        preserved_files,
++        mut args,
++        mut preserved_files,
+         synthetic_mount_targets,
+         protected_create_targets,
+     } = bwrap_args;
+     let setup_signal_mask = ForwardedSignalMask::block();
++    let (control_read, control_write) = create_parent_control_pipe();
++    let control_read_fd = control_read.as_raw_fd();
++    let separator = args.iter().position(|arg| arg == "--").expect("bubblewrap command separator");
++    assert!(!args[..separator].iter().any(|arg| arg == "--sync-fd"));
++    let inner_flag = args[separator + 1..]
++        .iter()
++        .position(|arg| arg == "--apply-seccomp-then-exec")
++        .map(|index| separator + 1 + index)
++        .expect("trusted inner sandbox command");
++    args.splice(inner_flag + 1..inner_flag + 1, [
++        "--parent-control-fd".to_string(), control_read_fd.to_string(),
++    ]);
++    // --as-pid-1 deliberately preserves this existing bubblewrap FD into the
++    // inner executable. It is not a host PID or a caller-selected signal target.
++    args.splice(1..1, ["--sync-fd".to_string(), control_read_fd.to_string()]);
++    preserved_files.push(control_read);
+     let synthetic_mount_registrations = register_synthetic_mount_targets(&synthetic_mount_targets);
+     let protected_create_registrations =
+         register_protected_create_targets(&protected_create_targets);
+@@ -581,6 +629,7 @@ fn run_bwrap_in_child_with_synthetic_mount_cleanup(bwrap_args: crate::bwrap::Bwr
+     }
+ 
+     if pid == 0 {
++        unsafe { libc::close(control_write) };
+         reset_forwarded_signal_handlers_to_default();
+         setup_signal_mask.restore();
+         let setpgid_res = unsafe { libc::setpgid(0, 0) };
+@@ -594,6 +643,7 @@ fn run_bwrap_in_child_with_synthetic_mount_cleanup(bwrap_args: crate::bwrap::Bwr
+     }
+ 
+     drop(preserved_files);
++    BWRAP_CONTROL_FD.store(control_write, Ordering::SeqCst);
+     close_child_exec_start_read(exec_start_pipe[0]);
+     let protected_create_monitor = ProtectedCreateMonitor::start(&protected_create_targets);
+     let signal_forwarders = install_bwrap_signal_forwarders(pid);
+@@ -610,9 +660,72 @@ fn run_bwrap_in_child_with_synthetic_mount_cleanup(bwrap_args: crate::bwrap::Bwr
+         || cleanup_protected_create_targets(&protected_create_registrations);
+     signal_forwarders.restore();
+     cleanup_signal_mask.restore();
++    if BWRAP_CONTROL_FAILED.load(Ordering::SeqCst) {
++        panic!("sandbox signal/lifetime control channel failed");
++    }
+     exit_with_wait_status_or_policy_violation(status, protected_create_violation);
+ }
+ 
++fn create_parent_control_pipe() -> (File, libc::c_int) {
++    let mut fds = [-1; 2];
++    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
++        panic!("failed to create sandbox control pipe: {}", std::io::Error::last_os_error());
++    }
++    if unsafe { libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
++        let err = std::io::Error::last_os_error();
++        unsafe { libc::close(fds[0]); libc::close(fds[1]); }
++        panic!("failed to make sandbox control writer nonblocking: {err}");
++    }
++    (unsafe { File::from_raw_fd(fds[0]) }, fds[1])
++}
++
++fn close_parent_control_writer() {
++    let fd = BWRAP_CONTROL_FD.load(Ordering::SeqCst);
++    if fd >= 0 && BWRAP_CONTROL_FD.compare_exchange(fd, -2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
++        unsafe { libc::close(fd) };
++    }
++}
++
++fn validate_parent_control_reader(fd: libc::c_int) {
++    let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
++    if unsafe { libc::getpid() } != 1
++        || fd <= libc::STDERR_FILENO
++        || unsafe { libc::fstat(fd, &mut metadata) } < 0
++        || metadata.st_mode & libc::S_IFMT != libc::S_IFIFO
++        || unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_ACCMODE != libc::O_RDONLY
++    {
++        panic!("invalid private sandbox control pipe");
++    }
++}
++
++fn start_parent_control_reader(fd: libc::c_int) {
++    // Spawn only after fork/group/handlers are ready, while signals remain
++    // blocked. The sole reader owns this FD; the user command never inherits it.
++    // Validation preceded fork. A spawn failure exits namespace init and thus
++    // cannot leave the command alive outside its owning supervisor.
++    thread::spawn(move || {
++        let mut byte = 0_u8;
++        loop {
++            let count = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
++            if count < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
++                continue;
++            }
++            let signal = if count == 1 && FORWARDED_SIGNALS.contains(&(byte as libc::c_int)) {
++                byte as libc::c_int
++            } else {
++                // EOF is loss of the owning supervisor. Invalid data/read error
++                // also fails closed, without imposing a new SIGKILL policy.
++                libc::SIGTERM
++            };
++            unsafe { libc::kill(libc::getpid(), signal) };
++            if count != 1 || signal != byte as libc::c_int {
++                break;
++            }
++        }
++        unsafe { libc::close(fd) };
++    });
++}
++
+ impl ProtectedCreateMonitor {
+     fn start(targets: &[crate::bwrap::ProtectedCreateTarget]) -> Option<Self> {
+         if targets.is_empty() {
+@@ -859,6 +972,7 @@ fn terminate_with_parent(parent_pid: libc::pid_t) {
+ impl ForwardedSignalHandlers {
+     fn restore(self) {
+         BWRAP_CHILD_PID.store(0, Ordering::SeqCst);
++        close_parent_control_writer();
+         PENDING_FORWARDED_SIGNAL.store(0, Ordering::SeqCst);
+         for (signal, previous_action) in self.previous {
+             unsafe {
+@@ -874,12 +988,31 @@ impl ForwardedSignalHandlers {
+ fn install_bwrap_signal_forwarders(pid: libc::pid_t) -> ForwardedSignalHandlers {
+     BWRAP_CHILD_PID.store(pid, Ordering::SeqCst);
+     let mut previous = Vec::with_capacity(FORWARDED_SIGNALS.len());
++    if BWRAP_CONTROL_FD.load(Ordering::SeqCst) >= 0 {
++        // Only the outer parent owns the writer; it has already forked, so this
++        // disposition cannot leak into the command. EPIPE must reach our error
++        // handling even if the caller did not inherit Rust's usual SIGPIPE ignore.
++        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
++        let mut previous_action: libc::sigaction = unsafe { std::mem::zeroed() };
++        action.sa_sigaction = libc::SIG_IGN;
++        unsafe {
++            libc::sigemptyset(&mut action.sa_mask);
++            if libc::sigaction(libc::SIGPIPE, &action, &mut previous_action) < 0 {
++                panic!("failed to ignore sandbox control SIGPIPE: {}", std::io::Error::last_os_error());
++            }
++        }
++        previous.push((libc::SIGPIPE, previous_action));
++    }
+     for signal in FORWARDED_SIGNALS {
+         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+         let mut previous_action: libc::sigaction = unsafe { std::mem::zeroed() };
+         action.sa_sigaction = forward_signal_to_bwrap_child as *const () as libc::sighandler_t;
+         unsafe {
+             libc::sigemptyset(&mut action.sa_mask);
++            // Signal-channel writes/close are one non-reentrant operation.
++            for forwarded in FORWARDED_SIGNALS {
++                libc::sigaddset(&mut action.sa_mask, *forwarded);
++            }
+             if libc::sigaction(*signal, &action, &mut previous_action) < 0 {
+                 let err = std::io::Error::last_os_error();
+                 panic!("failed to install bubblewrap signal forwarder for {signal}: {err}");
+@@ -892,11 +1025,13 @@ fn install_bwrap_signal_forwarders(pid: libc::pid_t) -> ForwardedSignalHandlers
+ }
+ 
+ extern "C" fn forward_signal_to_bwrap_child(signal: libc::c_int) {
++    let saved_errno = unsafe { *libc::__errno_location() };
+     PENDING_FORWARDED_SIGNAL.store(signal, Ordering::SeqCst);
+     let pid = BWRAP_CHILD_PID.load(Ordering::SeqCst);
+     if pid > 0 {
+         send_signal_to_bwrap_child(pid, signal);
+     }
++    unsafe { *libc::__errno_location() = saved_errno };
+ }
+ 
+ fn replay_pending_forwarded_signal(pid: libc::pid_t) {
+@@ -907,6 +1042,33 @@ fn replay_pending_forwarded_signal(pid: libc::pid_t) {
+ }
+ 
+ fn send_signal_to_bwrap_child(pid: libc::pid_t, signal: libc::c_int) {
++    let fd = BWRAP_CONTROL_FD.load(Ordering::SeqCst);
++    if fd >= 0 {
++        let byte = signal as u8;
++        loop {
++            let count = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
++            if count == 1 {
++                return;
++            }
++            let error = std::io::Error::last_os_error().raw_os_error();
++            if error == Some(libc::EINTR) {
++                continue;
++            }
++            // Never block a signal handler. Closing the sole writer on full or
++            // broken transport causes the inner reader to observe EOF after
++            // any queued signals and terminate the owned group. EPIPE simply
++            // means the inner stage already closed; other failures reject the
++            // outer result after its ordinary wait and mount cleanup.
++            if error != Some(libc::EPIPE) {
++                BWRAP_CONTROL_FAILED.store(true, Ordering::SeqCst);
++            }
++            close_parent_control_writer();
++            return;
++        }
++    }
++    if fd == -2 {
++        return;
++    }
+     unsafe {
+         libc::kill(-pid, signal);
+         libc::kill(pid, signal);
