@@ -1050,7 +1050,7 @@ def _require_private_asr0a_invocation(
         raise ValueError(f"{verb} derives all workspace and project selectors")
 
 
-def _asr0a_store() -> WorkspaceStore:
+def _selected_mission_workspace_root(*, allow_missing_leaf: bool = False) -> Path:
     # The paired release/database selection may name a new physical Store.
     # The root-owned installed binding, never a caller path, selects that root.
     from systems.mathematical_research.packages.operational_backup import contract as framing
@@ -1065,10 +1065,38 @@ def _asr0a_store() -> WorkspaceStore:
             or binding["release_sha"] != _read_owner_release_commit()
             or binding["runtime_dir"] != str(MISSION_STATE_ROOT / "runtime" / DOT6_MISSION_ID)):
         raise ValueError("ASR installed binding differs from the executing Mission release")
-    workspace_root = Path(binding["workspace_root"])
-    if (workspace_root != workspace_root.resolve(strict=True)
+    workspace_root = Path(_require_exact_text(
+        binding["workspace_root"], location="installed binding.workspace_root"
+    ))
+    if (not workspace_root.is_absolute()
             or workspace_root.parent != MISSION_STATE_ROOT / "projects"):
         raise ValueError("ASR workspace is outside the exact installed projects parent")
+    # An imported BackupSet can recover a lost selected leaf, never a missing
+    # parent or an unselected old root. Resolve only paths; do not open the Store.
+    for parent in reversed(workspace_root.parents):
+        framing.plain(parent, directory=True)
+    if workspace_root.parent != workspace_root.parent.resolve(strict=True):
+        raise ValueError("ASR workspace parent differs from its installed path")
+    try:
+        framing.plain(workspace_root, directory=True)
+    except FileNotFoundError:
+        if not allow_missing_leaf:
+            raise
+        for parent in (
+            workspace_root.parent, MISSION_STATE_ROOT, MISSION_STATE_ROOT.parent
+        ):
+            info = parent.stat()
+            if (os.name != "posix" or info.st_uid != 0 or info.st_gid != 0
+                    or info.st_mode & 0o022):
+                raise ValueError("absent selected workspace lacks protected ancestors")
+    else:
+        if workspace_root != workspace_root.resolve(strict=True):
+            raise ValueError("ASR workspace differs from its installed path")
+    return workspace_root
+
+
+def _asr0a_store() -> WorkspaceStore:
+    workspace_root = _selected_mission_workspace_root()
     return WorkspaceStore(WorkspacePaths.from_root(workspace_root), DOT6_PROJECT_ID)
 
 
@@ -2707,7 +2735,9 @@ def _run_owner_recover_checkpoint_source(
         raise ValueError(
             "checkpoint-source recovery materialization must be source or imported"
         )
-    source_root = MISSION_STATE_ROOT / "projects" / mission_id
+    source_root = _selected_mission_workspace_root(
+        allow_missing_leaf=backup_materialization == "imported"
+    )
     backup_directory = (
         source_root / "backups" / backup_id
         if backup_materialization == "source"

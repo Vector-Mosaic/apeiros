@@ -43,6 +43,47 @@ def _no_repeated_preparation_audits():
         yield
 
 
+@contextmanager
+def _installed_mission_binding(
+    state_root: Path, workspace_root: Path, release_sha: str
+):
+    """Use real JSON/path topology, substituting only installed POSIX custody."""
+    binding_path = state_root.parent / "active-mission.json"
+    binding = {
+        "schema": "wc.rh_mission_host_binding.v1",
+        "mission_id": TOOL.DOT6_MISSION_ID,
+        "release_sha": release_sha,
+        "workspace_root": str(workspace_root),
+        "runtime_dir": str(state_root / "runtime" / TOOL.DOT6_MISSION_ID),
+    }
+    binding_path.write_text(json.dumps(binding), encoding="utf-8")
+    custody_paths = {
+        binding_path, *binding_path.parents,
+        state_root / "projects", state_root, state_root.parent,
+    }
+    actual_stat = Path.stat
+
+    def installed_stat(path: Path, *args, **kwargs):
+        info = actual_stat(path, *args, **kwargs)
+        if path not in custody_paths:
+            return info
+        # Unprivileged staging cannot create root-owned configuration or
+        # ancestors. Preserve real type/link/existence checks; this is not a
+        # test of the OS custody or Core's source-exclusion proof.
+        fields = list(info)
+        fields[0] &= ~0o022
+        fields[4] = fields[5] = 0
+        return os.stat_result(fields)
+
+    with (
+        patch.object(TOOL, "MISSION_STATE_ROOT", state_root),
+        patch.object(TOOL, "MISSION_BINDING_PATH", binding_path),
+        patch.object(TOOL, "_read_owner_release_commit", return_value=release_sha),
+        patch.object(Path, "stat", installed_stat),
+    ):
+        yield binding_path, binding
+
+
 def _request(operation: str, payload: dict[str, object]) -> dict[str, object]:
     return {
         "schema_version": TOOL.MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
@@ -1415,134 +1456,227 @@ class RhMissionCliTests(unittest.TestCase):
             )
             self.assertEqual(TOOL._sqlite_journal_mode(live_database), "wal")
 
+    @unittest.skipUnless(os.name == "posix", "installed Mission binding is POSIX-only")
     def test_checkpoint_source_recovery_owner_derives_every_path_and_identity(self) -> None:
         release_sha = "2" * 40
         manifest_sha256 = "3" * 64
         source_incarnation = "4" * 64
         backup_id = "asr0a.checkpoint-fixture"
+        command_id = TOOL._checkpoint_source_recovery_command_id(
+            mission_id=TOOL.DOT6_MISSION_ID,
+            executing_release_sha=release_sha,
+            backup_id=backup_id,
+            backup_manifest_sha256=manifest_sha256,
+            source_incarnation=source_incarnation,
+        )
+        owner_result = {
+            "schema_version": TOOL.CHECKPOINT_SOURCE_TAKEOVER_OWNER_RESULT_SCHEMA_VERSION,
+            "status": "active", "disposition": "new_fixed_target",
+            "project_id": TOOL.DOT6_PROJECT_ID, "mission_id": TOOL.DOT6_MISSION_ID,
+            "backup_id": backup_id, "backup_manifest_sha256": manifest_sha256,
+            "source_incarnation": source_incarnation,
+            "source_root_identity": "5" * 64, "target_root_identity": "6" * 64,
+            "project_commit": 12, "root_digest": "7" * 64, "transition_head": "8" * 64,
+            "writer_epoch": 4, "writer_owner": "principal:research-user",
+            "command_id": command_id,
+        }
+        options = {
+            "workspace_root": None, "project_id": None, "mission_id": None,
+            "format": "json",
+        }
+        for old_present in (False, True):
+            for selected_present in (False, True):
+                with self.subTest(old_present=old_present, selected_present=selected_present), tempfile.TemporaryDirectory() as temporary:
+                    state_root = Path(temporary).resolve() / "state"
+                    source_root = state_root / "projects" / (TOOL.DOT6_MISSION_ID + "-native-fixture")
+                    source_root.parent.mkdir(parents=True)
+                    old_root = source_root.parent / TOOL.DOT6_MISSION_ID
+                    if old_present:
+                        (old_root / "backups" / backup_id).mkdir(parents=True)
+                    if selected_present:
+                        (source_root / "backups" / backup_id).mkdir(parents=True)
+                    imported = state_root / "checkpoint-source-import" / TOOL.DOT6_MISSION_ID / "materialized" / backup_id
+                    imported.mkdir(parents=True)
+                    request = {
+                        "schema_version": TOOL.CHECKPOINT_SOURCE_TAKEOVER_OWNER_REQUEST_SCHEMA_VERSION,
+                        "mission_id": TOOL.DOT6_MISSION_ID,
+                        "executing_release_sha": release_sha,
+                        "backup_id": backup_id, "backup_manifest_sha256": manifest_sha256,
+                        "source_incarnation": source_incarnation, "command_id": command_id,
+                        "backup_materialization": "source",
+                    }
+                    request_path = Path(temporary) / "checkpoint-source-recovery.json"
+                    arguments = SimpleNamespace(request=str(request_path))
+                    with (
+                        _installed_mission_binding(state_root, source_root, release_sha),
+                        patch.object(TOOL, "WorkspaceStore", side_effect=AssertionError("recovery must not open a Store")),
+                        patch.object(
+                            TOOL, "activate_portable_checkpoint_source_takeover_from_owner",
+                            return_value=owner_result,
+                        ) as recover,
+                    ):
+                        for materialization in ("source", "imported"):
+                            request["backup_materialization"] = materialization
+                            if materialization == "imported":
+                                request["reuse_completed_verification"] = True
+                            else:
+                                request.pop("reuse_completed_verification", None)
+                            request_path.write_text(json.dumps(request), encoding="utf-8")
+                            recover.reset_mock()
+                            if materialization == "source" and not selected_present:
+                                with self.assertRaises(FileNotFoundError):
+                                    TOOL._run_owner_recover_checkpoint_source(arguments, options)
+                                recover.assert_not_called()
+                                continue
+                            result = TOOL._run_owner_recover_checkpoint_source(arguments, options)
+                            self.assertEqual(result["command_id"], command_id)
+                            recover.assert_called_once_with(
+                                backup_directory=source_root / "backups" / backup_id
+                                if materialization == "source" else imported,
+                                source_root=source_root,
+                                target_root=state_root / "recovery" / TOOL.DOT6_MISSION_ID / "checkpoint-source-successor",
+                                installed_release_root=TOOL.REPO_ROOT,
+                                executing_release_sha=release_sha,
+                                expected_manifest_sha256=manifest_sha256,
+                                mission_id=TOOL.DOT6_MISSION_ID,
+                                command_id=command_id,
+                                reuse_completed_verification=materialization == "imported",
+                            )
+                        for invalid in (None, 0, 1, "true"):
+                            request["reuse_completed_verification"] = invalid
+                            request_path.write_text(json.dumps(request), encoding="utf-8")
+                            recover.reset_mock()
+                            with self.subTest(reuse=invalid), self.assertRaisesRegex(ValueError, "explicit boolean"):
+                                TOOL._run_owner_recover_checkpoint_source(arguments, options)
+                            recover.assert_not_called()
+                        request["reuse_completed_verification"] = True
+                        for selector in ("workspace_root", "source_root", "backup_directory"):
+                            request_path.write_text(json.dumps({
+                                **request, selector: str(old_root),
+                            }), encoding="utf-8")
+                            recover.reset_mock()
+                            with self.subTest(request_selector=selector), self.assertRaisesRegex(ValueError, "closed shape"):
+                                TOOL._run_owner_recover_checkpoint_source(arguments, options)
+                            recover.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "installed Mission binding is POSIX-only")
+    def test_selected_mission_workspace_root_preserves_authenticated_legacy_selection(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             state_root = Path(temporary).resolve() / "state"
-            source_root = state_root / "projects" / TOOL.DOT6_MISSION_ID
-            (source_root / "backups" / backup_id).mkdir(parents=True)
-            command_id = TOOL._checkpoint_source_recovery_command_id(
-                mission_id=TOOL.DOT6_MISSION_ID,
-                executing_release_sha=release_sha,
-                backup_id=backup_id,
-                backup_manifest_sha256=manifest_sha256,
-                source_incarnation=source_incarnation,
-            )
-            request = {
-                "schema_version": (
-                    TOOL.CHECKPOINT_SOURCE_TAKEOVER_OWNER_REQUEST_SCHEMA_VERSION
-                ),
-                "mission_id": TOOL.DOT6_MISSION_ID,
-                "executing_release_sha": release_sha,
-                "backup_id": backup_id,
-                "backup_manifest_sha256": manifest_sha256,
-                "source_incarnation": source_incarnation,
-                "command_id": command_id,
-                "backup_materialization": "source",
-            }
-            request_path = Path(temporary) / "checkpoint-source-recovery.json"
-            request_path.write_text(json.dumps(request), encoding="utf-8")
-            calls: list[dict[str, object]] = []
-
-            def recover(**kwargs: object) -> dict[str, object]:
-                calls.append(dict(kwargs))
-                return {
-                    "schema_version": (
-                        TOOL.CHECKPOINT_SOURCE_TAKEOVER_OWNER_RESULT_SCHEMA_VERSION
-                    ),
-                    "status": "active",
-                    "disposition": "new_fixed_target",
-                    "project_id": TOOL.DOT6_PROJECT_ID,
-                    "mission_id": TOOL.DOT6_MISSION_ID,
-                    "backup_id": backup_id,
-                    "backup_manifest_sha256": manifest_sha256,
-                    "source_incarnation": source_incarnation,
-                    "source_root_identity": "5" * 64,
-                    "target_root_identity": "6" * 64,
-                    "project_commit": 12,
-                    "root_digest": "7" * 64,
-                    "transition_head": "8" * 64,
-                    "writer_epoch": 4,
-                    "writer_owner": "principal:research-user",
-                    "command_id": command_id,
-                }
-
-            options = {
-                "workspace_root": None,
-                "project_id": None,
-                "mission_id": None,
-                "format": "json",
-            }
+            selected = state_root / "projects" / TOOL.DOT6_MISSION_ID
+            selected.mkdir(parents=True)
             with (
-                patch.object(TOOL, "MISSION_STATE_ROOT", state_root),
-                patch.object(
-                    TOOL, "_read_owner_release_commit", return_value=release_sha
-                ),
-                patch.object(
-                    TOOL,
-                    "activate_portable_checkpoint_source_takeover_from_owner",
-                    side_effect=recover,
-                ),
+                _installed_mission_binding(state_root, selected, "2" * 40),
+                patch.object(TOOL, "WorkspaceStore") as store,
             ):
-                result = TOOL._run_owner_recover_checkpoint_source(
-                    SimpleNamespace(request=str(request_path)), options
-                )
+                self.assertEqual(TOOL._selected_mission_workspace_root(), selected)
+                store.assert_not_called()
+                self.assertIs(TOOL._asr0a_store(), store.return_value)
+                store.assert_called_once()
+                paths, project_id = store.call_args.args
+                self.assertEqual(paths.root, selected)
+                self.assertEqual(project_id, TOOL.DOT6_PROJECT_ID)
 
-            self.assertEqual(result["command_id"], command_id)
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(
-                calls[0]["backup_directory"], source_root / "backups" / backup_id
-            )
-            self.assertEqual(calls[0]["source_root"], source_root)
-            self.assertEqual(
-                calls[0]["target_root"],
-                state_root
-                / "recovery"
-                / TOOL.DOT6_MISSION_ID
-                / "checkpoint-source-successor",
-            )
-            self.assertEqual(calls[0]["installed_release_root"], TOOL.REPO_ROOT)
-            self.assertIs(calls[0]["reuse_completed_verification"], False)
-
-            imported = (
-                state_root
-                / "checkpoint-source-import"
-                / TOOL.DOT6_MISSION_ID
-                / "materialized"
-                / backup_id
-            )
-            imported.mkdir(parents=True)
-            request["backup_materialization"] = "imported"
-            request["reuse_completed_verification"] = True
-            request_path.write_text(json.dumps(request), encoding="utf-8")
-            calls.clear()
+    @unittest.skipUnless(os.name == "posix", "installed Mission binding is POSIX-only")
+    def test_selected_mission_workspace_root_rejects_invalid_or_missing_binding_without_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state_root = Path(temporary).resolve() / "state"
+            selected = state_root / "projects" / (TOOL.DOT6_MISSION_ID + "-native-fixture")
+            selected.mkdir(parents=True)
+            (selected.parent / TOOL.DOT6_MISSION_ID).mkdir()
             with (
-                patch.object(TOOL, "MISSION_STATE_ROOT", state_root),
-                patch.object(
-                    TOOL, "_read_owner_release_commit", return_value=release_sha
-                ),
-                patch.object(
-                    TOOL,
-                    "activate_portable_checkpoint_source_takeover_from_owner",
-                    side_effect=recover,
-                ),
+                _installed_mission_binding(state_root, selected, "2" * 40) as (binding_path, binding),
+                patch.object(TOOL, "WorkspaceStore", side_effect=AssertionError("invalid binding must not open a Store")),
             ):
-                TOOL._run_owner_recover_checkpoint_source(
-                    SimpleNamespace(request=str(request_path)), options
+                for changes in (
+                    {"schema": "wrong"}, {"mission_id": "mission.other"},
+                    {"release_sha": "3" * 40}, {"runtime_dir": str(state_root / "runtime" / "other")},
+                    {"caller_root": str(selected)}, {"workspace_root": None},
+                ):
+                    binding_path.write_text(json.dumps({**binding, **changes}), encoding="utf-8")
+                    with self.subTest(changes=changes), self.assertRaises(ValueError):
+                        TOOL._selected_mission_workspace_root(allow_missing_leaf=True)
+                binding_path.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    TOOL._selected_mission_workspace_root(allow_missing_leaf=True)
+
+    @unittest.skipUnless(os.name == "posix", "installed Mission binding is POSIX-only")
+    def test_selected_mission_workspace_root_rejects_unsafe_path_topology(self) -> None:
+        for case in ("relative", "outside", "nested", "leaf_link", "parent_link", "missing_parent"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                fixture_root = Path(temporary).resolve()
+                state_root = fixture_root / "state"
+                projects = state_root / "projects"
+                selected = projects / (TOOL.DOT6_MISSION_ID + "-native-fixture")
+                state_root.mkdir()
+                if case == "parent_link":
+                    actual_projects = fixture_root / "actual-projects"
+                    actual_projects.mkdir()
+                    projects.symlink_to(actual_projects, target_is_directory=True)
+                elif case != "missing_parent":
+                    projects.mkdir()
+                if case == "relative":
+                    selected = Path("projects") / selected.name
+                elif case == "outside":
+                    selected = fixture_root / selected.name
+                    selected.mkdir()
+                elif case == "nested":
+                    selected = projects / "nested" / selected.name
+                    selected.mkdir(parents=True)
+                elif case == "leaf_link":
+                    target = fixture_root / "actual-workspace"
+                    target.mkdir()
+                    selected.symlink_to(target, target_is_directory=True)
+                with _installed_mission_binding(state_root, selected, "2" * 40):
+                    with self.assertRaises((ValueError, FileNotFoundError)):
+                        TOOL._selected_mission_workspace_root(allow_missing_leaf=True)
+
+    @unittest.skipUnless(os.name == "posix", "installed Mission binding is POSIX-only")
+    def test_selected_mission_workspace_root_missing_leaf_requires_protected_ancestors(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state_root = Path(temporary).resolve() / "state"
+            selected = state_root / "projects" / (TOOL.DOT6_MISSION_ID + "-native-fixture")
+            selected.parent.mkdir(parents=True)
+            with (
+                _installed_mission_binding(state_root, selected, "2" * 40),
+                patch.object(TOOL, "WorkspaceStore", side_effect=AssertionError("missing source must not open a Store")),
+            ):
+                self.assertEqual(
+                    TOOL._selected_mission_workspace_root(allow_missing_leaf=True), selected,
                 )
-            self.assertEqual(calls[0]["backup_directory"], imported)
-            self.assertEqual(calls[0]["source_root"], source_root)
-            self.assertIs(calls[0]["reuse_completed_verification"], True)
-            for invalid in (None, 0, 1, "true"):
-                request["reuse_completed_verification"] = invalid
-                request_path.write_text(json.dumps(request), encoding="utf-8")
-                with self.subTest(reuse=invalid), self.assertRaisesRegex(ValueError, "explicit boolean"):
+                with self.assertRaises(FileNotFoundError):
+                    TOOL._asr0a_store()
+                installed_stat = Path.stat
+                for unsafe_field, unsafe_value in ((0, 0o40777), (4, 12345), (5, 12345)):
+                    def unsafe_stat(path: Path, *args, **kwargs):
+                        info = installed_stat(path, *args, **kwargs)
+                        if path != state_root:
+                            return info
+                        fields = list(info)
+                        fields[unsafe_field] = unsafe_value
+                        return os.stat_result(fields)
+
+                    with self.subTest(field=unsafe_field), patch.object(Path, "stat", unsafe_stat):
+                        with self.assertRaisesRegex(ValueError, "protected ancestors"):
+                            TOOL._selected_mission_workspace_root(allow_missing_leaf=True)
+
+    def test_checkpoint_source_recovery_owner_rejects_caller_selectors_before_selection(self) -> None:
+        options = {"workspace_root": None, "project_id": None, "mission_id": None}
+        with (
+            patch.object(TOOL, "_read_request", side_effect=AssertionError("caller selector must fail before request access")),
+            patch.object(TOOL, "_selected_mission_workspace_root", side_effect=AssertionError("caller selector must not select a root")),
+            patch.object(TOOL, "activate_portable_checkpoint_source_takeover_from_owner") as recover,
+        ):
+            for selector, value in (
+                ("workspace_root", str(TOOL.MISSION_STATE_ROOT / "projects" / TOOL.DOT6_MISSION_ID)),
+                ("project_id", TOOL.DOT6_PROJECT_ID),
+                ("mission_id", TOOL.DOT6_MISSION_ID),
+            ):
+                with self.subTest(selector=selector), self.assertRaises(ValueError):
                     TOOL._run_owner_recover_checkpoint_source(
-                        SimpleNamespace(request=str(request_path)), options
+                        SimpleNamespace(request="unused.json"), {**options, selector: value},
                     )
+            recover.assert_not_called()
 
     def test_store_root6_exchange_replays_crash_after_hardlink_publication(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
