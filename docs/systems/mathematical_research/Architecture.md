@@ -445,6 +445,17 @@ sequence. The release contains their complete linked owners. They do not import
 repository engineering procedures, add scientific paperwork, or turn framework
 concepts into new records, validators, quotas or services.
 
+All work started by the executive, researchers, or other Mission workers that
+could exceed ten minutes of runtime must maximize effective use of available
+compute for speed and efficiency. The common
+[compute-use instruction](Instructions/AGENTS.md#use-available-compute-efficiently)
+owns its application to every role and descendant: estimate the complete job,
+choose efficient algorithms and useful parallelism, account for concurrent host
+demand and actual resource limits, and explain a genuinely necessary serial or
+smaller allocation. This is an execution-efficiency obligation, not a new
+scientific method, worker quota, scheduler, spending grant, or relaxation of
+precision, validation, custody, and interruption/recovery requirements.
+
 Every Mission worker has default full shared-research read/search access,
 including researchers, helpers, Scouts, Historians, A1 reviewers and Admission
 participants. The shared reader reuses existing current/history discovery,
