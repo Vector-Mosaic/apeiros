@@ -1,9 +1,13 @@
-"""One reusable kernel-backed lease primitive for workspace operations.
+"""Kernel-backed ownership for workspace operations and connection lifecycle.
 
 The lock file carries safe reconciliation metadata, but its existence is never
 authority.  Exclusivity comes from the live descriptor-held kernel lock.  A
 ``HeldKernelLease`` is therefore usable only while its issuing context remains
 entered; a lease id by itself is not proof of ownership.
+
+``DirectoryKernelMutex`` instead coordinates brief Linux connection-lifecycle
+sections on an existing directory inode.  It creates no reconciliation metadata
+and does not grant workspace-operation authority.
 """
 
 from __future__ import annotations
@@ -12,6 +16,8 @@ import errno
 import hashlib
 import os
 import stat
+import sys
+import threading
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -29,6 +35,146 @@ class KernelLeaseError(RuntimeError):
         super().__init__(message)
         self.code = code
         self.path = path
+
+
+class DirectoryKernelMutex:
+    """Retain one Linux directory descriptor for short, blocking mutex scopes.
+
+    The caller owns deterministic ``close()`` after its final scope.  The
+    descriptor is a directory, never the SQLite database: closing an extra
+    database descriptor could discard SQLite's process-owned record locks.
+    Separate instances/processes acquire independent descriptors and contend;
+    only nesting on this same instance and thread is reentrant.  Construct a
+    fresh instance after fork rather than sharing an inherited flock owner.
+
+    Normal entry authenticates the retained inode against the path before and
+    after waiting.  ``hold(validate_path=False)`` is solely for closing resources
+    already bound to that inode after the pathname has changed or disappeared;
+    it still authenticates the descriptor and never adopts the replacement.
+    Existing workspace admission owns parent-chain and filesystem validation.
+    """
+
+    def __init__(self, directory: str | os.PathLike[str]) -> None:
+        self._path = Path(directory)
+        if not sys.platform.startswith("linux"):
+            raise KernelLeaseError(
+                "directory_mutex_unsupported",
+                "directory kernel mutex is supported only on Linux",
+                path=self._path,
+            )
+        if not self._path.is_absolute():
+            raise KernelLeaseError(
+                "directory_mutex_unsafe",
+                "directory kernel mutex path must be absolute",
+                path=self._path,
+            )
+        self._process_id = os.getpid()
+        self._thread_lock = threading.RLock()
+        self._depth = 0
+        self._descriptor: int | None = None
+        try:
+            initial = os.lstat(self._path)
+            if not stat.S_ISDIR(initial.st_mode):
+                raise KernelLeaseError(
+                    "directory_mutex_unsafe",
+                    "directory kernel mutex requires an existing plain directory",
+                    path=self._path,
+                )
+            self._identity = (initial.st_dev, initial.st_ino)
+            self._descriptor = os.open(
+                self._path,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            )
+            self._assert_directory(validate_path=True)
+        except BaseException:
+            if self._descriptor is not None:
+                descriptor, self._descriptor = self._descriptor, None
+                os.close(descriptor)
+            raise
+
+    def _assert_process(self) -> None:
+        if os.getpid() != self._process_id:
+            raise KernelLeaseError(
+                "directory_mutex_inherited",
+                "directory kernel mutex cannot be used after fork",
+                path=self._path,
+            )
+
+    def _assert_directory(self, *, validate_path: bool) -> None:
+        if self._descriptor is None:
+            raise KernelLeaseError(
+                "directory_mutex_closed",
+                "directory kernel mutex is closed",
+                path=self._path,
+            )
+        try:
+            opened = os.fstat(self._descriptor)
+            linked = os.lstat(self._path) if validate_path else None
+        except OSError as exc:
+            raise KernelLeaseError(
+                "directory_mutex_unsafe",
+                "directory kernel mutex identity cannot be authenticated",
+                path=self._path,
+            ) from exc
+        if (
+            not stat.S_ISDIR(opened.st_mode)
+            or (opened.st_dev, opened.st_ino) != self._identity
+            or (
+                linked is not None
+                and (
+                    not stat.S_ISDIR(linked.st_mode)
+                    or (linked.st_dev, linked.st_ino) != self._identity
+                )
+            )
+        ):
+            raise KernelLeaseError(
+                "directory_mutex_unsafe",
+                "directory kernel mutex identity changed",
+                path=self._path,
+            )
+
+    @contextmanager
+    def hold(self, *, validate_path: bool = True) -> Iterator[DirectoryKernelMutex]:
+        """Hold the retained inode; do not retry or serialize domain operations."""
+
+        if type(validate_path) is not bool:
+            raise TypeError("validate_path must be a boolean")
+        self._assert_process()
+        import fcntl
+
+        with self._thread_lock:
+            self._assert_directory(validate_path=validate_path)
+            locked = False
+            try:
+                if self._depth == 0:
+                    fcntl.flock(self._descriptor, fcntl.LOCK_EX)
+                    locked = True
+                self._assert_directory(validate_path=validate_path)
+                self._depth += 1
+                try:
+                    yield self
+                finally:
+                    self._depth -= 1
+            finally:
+                # A forked child shares the open-file-description lock.  Its
+                # inherited context must not unlock the parent's live scope.
+                if locked and os.getpid() == self._process_id:
+                    fcntl.flock(self._descriptor, fcntl.LOCK_UN)
+
+    def close(self) -> None:
+        """Close once, after the outermost held scope has exited."""
+
+        self._assert_process()
+        with self._thread_lock:
+            if self._depth:
+                raise KernelLeaseError(
+                    "directory_mutex_held",
+                    "directory kernel mutex cannot close inside a held scope",
+                    path=self._path,
+                )
+            if self._descriptor is not None:
+                descriptor, self._descriptor = self._descriptor, None
+                os.close(descriptor)
 
 
 @dataclass(frozen=True, slots=True)
@@ -636,6 +782,7 @@ def acquire_kernel_lease(
 
 
 __all__ = [
+    "DirectoryKernelMutex",
     "HeldKernelLease",
     "KernelLeaseError",
     "ReleasedKernelLeaseVerification",

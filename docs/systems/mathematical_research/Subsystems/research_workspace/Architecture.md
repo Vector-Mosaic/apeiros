@@ -826,6 +826,19 @@ and temporary schemas, user version, migration history, required objects, and
 schema-object digest; it performs no whole-database SQLite integrity or
 foreign-key sweep.
 
+On Linux, the central non-immutable connection opener coordinates physical
+open, initial WAL admission and explicit owner close with a kernel mutex on the
+existing workspace directory inode. It retains a read-only directory descriptor,
+not a database descriptor or a new lock file. Initial connection setup failures
+close under that same scope; explicit close finalizes outstanding Python cursors
+before SQLite teardown can escape the scope. The mutex ends before ordinary
+operations or transactions begin, so admitted readers and the authorized writer
+remain concurrent. SQLite busy timeout stays zero and an operation is never
+automatically replayed. This addresses overlapping connection-lifecycle recovery,
+not every possible BUSY cause, crash or unowned/GC-driven close. Immutable sealed
+snapshots and non-Linux connections retain their existing behavior. Directory
+coordination grants no writer, scientific or workspace-operation authority.
+
 Every operation validates the exact row and authority it uses. Head reads bind
 the projection to its revision, payload and row digests, and owner project
 commit. Writer claim/reissue identifies schema10 from the physical schema,

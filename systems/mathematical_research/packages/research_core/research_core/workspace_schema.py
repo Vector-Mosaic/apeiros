@@ -10,6 +10,9 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
+import sys
+import weakref
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
@@ -388,7 +391,29 @@ def migration_set_digest(migrations: Iterable[Migration] | None = None) -> str:
 class _WorkspaceConnection(sqlite3.Connection):
     """Marker for connections that surface contention to the operation owner."""
 
-    def close(self):
+    def cursor(self, *args, **kwargs):
+        cursor = super().cursor(*args, **kwargs)
+        cursors = getattr(self, "_workspace_lifecycle_cursors", None)
+        if cursors is not None:
+            cursors.add(cursor)
+        return cursor
+
+    def execute(self, *args, **kwargs):
+        if getattr(self, "_workspace_lifecycle_cursors", None) is None:
+            return super().execute(*args, **kwargs)
+        return self.cursor().execute(*args, **kwargs)
+
+    def executemany(self, *args, **kwargs):
+        if getattr(self, "_workspace_lifecycle_cursors", None) is None:
+            return super().executemany(*args, **kwargs)
+        return self.cursor().executemany(*args, **kwargs)
+
+    def executescript(self, *args, **kwargs):
+        if getattr(self, "_workspace_lifecycle_cursors", None) is None:
+            return super().executescript(*args, **kwargs)
+        return self.cursor().executescript(*args, **kwargs)
+
+    def _close_owned_connection(self):
         # Only the actual connection owner closes it. Borrowed Store scopes do
         # not snapshot cumulative native work early or replace outcome evidence.
         try:
@@ -401,7 +426,40 @@ class _WorkspaceConnection(sqlite3.Connection):
             # or prevent the genuine SQLite connection from being closed.
             pass
         finally:
+            # sqlite3_close_v2 otherwise leaves physical WAL teardown deferred
+            # until a retained cursor finalizes its statement, outside the gate.
+            cursors = getattr(self, "_workspace_lifecycle_cursors", None)
+            drain_error = None
+            if cursors is not None:
+                for cursor in tuple(cursors):
+                    try:
+                        # Connection teardown must finalize the real statement,
+                        # not invoke a custom cursor's optional close override.
+                        sqlite3.Cursor.close(cursor)
+                    except BaseException as exc:
+                        if drain_error is None:
+                            drain_error = exc
+            if drain_error is not None:
+                # Keep the live handle and its mutex attached for its owner;
+                # close_v2 with an undrained statement would defer WAL teardown.
+                raise drain_error
             super().close()
+            self._workspace_lifecycle_closed = True
+
+    def close(self):
+        mutex = getattr(self, "_workspace_lifecycle_mutex", None)
+        if mutex is None:
+            return self._close_owned_connection()
+        # Cleanup belongs to the originally opened directory, even if an
+        # invalid external replacement has since changed its path binding.
+        try:
+            with mutex.hold(validate_path=False):
+                self._close_owned_connection()
+        finally:
+            if getattr(self, "_workspace_lifecycle_closed", False):
+                self._workspace_lifecycle_mutex = None
+                self._workspace_lifecycle_cursors = None
+                mutex.close()
 
 
 def _connect_workspace(
@@ -417,45 +475,74 @@ def _connect_workspace(
     assert_no_private_restore(database.resolve(strict=False).parent)
     if immutable and not read_only:
         raise WorkspaceSchemaError("immutable workspace connections must be read-only")
-    if read_only:
-        query = "mode=ro&immutable=1" if immutable else "mode=ro"
-        uri = f"{database.resolve(strict=False).as_uri()}?{query}"
-        connection = sqlite3.connect(
-            uri,
-            uri=True,
-            timeout=0,
-            isolation_level=None,
-            factory=_WorkspaceConnection,
-        )
-    else:
-        connection = sqlite3.connect(
-            database,
-            timeout=0,
-            isolation_level=None,
-            factory=_WorkspaceConnection,
-        )
-    connection._workspace_read_only_snapshot = read_only
-    connection._workspace_immutable_snapshot = immutable
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute("PRAGMA busy_timeout = 0")
-    connection.execute("PRAGMA trusted_schema = OFF")
-    if not read_only:
-        mode = str(connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]).casefold()
-        if mode != "wal":
-            connection.close()
-            raise WorkspaceSchemaError(f"workspace requires WAL journal mode, received {mode}")
-        connection.execute("PRAGMA synchronous = FULL")
-    # Physical profile presence routes loading only. Authentication remains the
-    # exact schema/witness check inside the caller's held snapshot.
+    mutex = None
+    if sys.platform.startswith("linux") and not immutable:
+        from .workspace_operation_lease import DirectoryKernelMutex
+        # The directory inode is independent of SQLite's database byte locks.
+        # No new file is needed, including for protected read-only snapshots.
+        mutex = DirectoryKernelMutex(database.resolve(strict=False).parent)
+    connection = None
     try:
-        from .native_store_profile import requires_runtime
-        if requires_runtime(connection):
-            from .native_store import attach
-            attach(connection)
+        with mutex.hold() if mutex is not None else nullcontext():
+            resolved = database.resolve(strict=False)
+            before = resolved.stat() if mutex is not None and resolved.exists() else None
+            if read_only:
+                query = "mode=ro&immutable=1" if immutable else "mode=ro"
+                connection = sqlite3.connect(
+                    f"{resolved.as_uri()}?{query}", uri=True, timeout=0,
+                    isolation_level=None, factory=_WorkspaceConnection,
+                )
+            else:
+                connection = sqlite3.connect(
+                    database, timeout=0, isolation_level=None,
+                    factory=_WorkspaceConnection,
+                )
+            try:
+                if mutex is not None:
+                    connection._workspace_lifecycle_mutex = mutex
+                    connection._workspace_lifecycle_cursors = weakref.WeakSet()
+                connection._workspace_read_only_snapshot = read_only
+                connection._workspace_immutable_snapshot = immutable
+                connection.row_factory = sqlite3.Row
+                connection.execute("PRAGMA foreign_keys = ON")
+                connection.execute("PRAGMA busy_timeout = 0")
+                connection.execute("PRAGMA trusted_schema = OFF")
+                if not read_only:
+                    mode = str(connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]).casefold()
+                    if mode != "wal":
+                        raise WorkspaceSchemaError(f"workspace requires WAL journal mode, received {mode}")
+                    connection.execute("PRAGMA synchronous = FULL")
+                # First physical reads establish WAL admission under the short
+                # lifecycle gate. This is not transaction admission or retry.
+                # Authentication still occurs inside the caller's held snapshot.
+                from .native_store_profile import requires_runtime
+                if requires_runtime(connection):
+                    from .native_store import attach
+                    attach(connection)
+                if mutex is not None:
+                    after = resolved.stat()
+                    if before is not None and (
+                        before.st_dev, before.st_ino
+                    ) != (after.st_dev, after.st_ino):
+                        raise WorkspaceSchemaError("workspace database identity changed during open")
+            except BaseException:
+                # The gate is already held. Include failures in initial PRAGMAs,
+                # not only native attachment; no half-open handle escapes to GC.
+                try:
+                    connection._close_owned_connection()
+                finally:
+                    if getattr(connection, "_workspace_lifecycle_closed", False):
+                        connection._workspace_lifecycle_mutex = None
+                        connection._workspace_lifecycle_cursors = None
+                raise
     except BaseException:
-        connection.close()
+        if mutex is not None and (
+            connection is None or getattr(connection, "_workspace_lifecycle_closed", False)
+        ):
+            mutex.close()
         raise
+    # Connections/transactions remain concurrent after admission. SQL BUSY is
+    # still returned on its first attempt, with no deadline or semantic replay.
     return connection
 
 
