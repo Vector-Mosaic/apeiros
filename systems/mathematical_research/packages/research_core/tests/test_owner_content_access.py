@@ -764,6 +764,146 @@ class OwnerContentAccessTests(unittest.TestCase):
         self.assertLessEqual(len(calls), len(items) + 2)
         self.assertEqual(len({item["handle"] for item in items}), 3)
 
+    def test_lexical_page_demand_does_not_open_later_kind_or_advance_lookahead(self):
+        contexts = tuple(self._source(f"context.{number:03}", kind="context",
+            content="abcde", title="ABCDE") for number in range(12))
+        evidence = self._source("evidence.later", content="abcde", title="ABCDE")
+        sources = (*contexts, evidence)
+        by_handle = {source.handle: source for source in sources}
+        descriptor = self._bootstrap(sources)
+        original = OwnerContentIndex.search_field
+        opened, pulled, closed = [], [], []
+
+        def observed(owner, **kwargs):
+            label = tuple(kwargs["directory_prefix"][-2:])
+            opened.append(label)
+            inner = iter(original(owner, **kwargs))
+            try:
+                for posting in inner:
+                    pulled.append((label, tuple(posting.key)))
+                    yield posting
+            finally:
+                inner.close()
+                closed.append(label)
+
+        for page_size in (1, 10):
+            for failure in (None, "exception", "scope", "field"):
+                with self.subTest(page_size=page_size, failure=failure):
+                    opened.clear()
+                    pulled.clear()
+                    closed.clear()
+                    authenticated = []
+                    injected = RuntimeError("authenticated lookahead failed")
+
+                    def authenticate(item):
+                        authenticated.append(item["reference"])
+                        source = by_handle[item["handle"]]
+                        if source == contexts[page_size]:
+                            if failure == "exception":
+                                raise injected
+                            if failure == "scope":
+                                return replace(source, mission_id="mission.other")
+                            if failure == "field":
+                                return replace(source, fields={**source.fields,
+                                    "root": {**source.fields["root"], "title": "unrelated"}})
+                        return source
+
+                    with patch.object(OwnerContentIndex, "search_field", observed):
+                        arguments = dict(kinds=("evidence", "context"),
+                            fields=("title", "content", "title"), query="AbCdE",
+                            page_size=page_size, authenticated_source=authenticate)
+                        if failure == "exception":
+                            with self.assertRaises(RuntimeError) as caught:
+                                self._query(descriptor, **arguments)
+                            self.assertIs(caught.exception, injected)
+                        elif failure is not None:
+                            with self.assertRaisesRegex(WorkspaceIntegrityError,
+                                    "source/scope" if failure == "scope" else "positional match"):
+                                self._query(descriptor, **arguments)
+                        else:
+                            page = self._query(descriptor, **arguments)
+                            self.assertEqual([item["reference"] for item in page["items"]],
+                                [source.reference for source in contexts[:page_size]])
+                            self.assertEqual([item["matched_fields"] for item in page["items"]],
+                                [["title", "content"]] * page_size)
+                            self.assertTrue(page["has_more"])
+                            self.assertEqual(page["next_after"],
+                                ["context", contexts[page_size - 1].identity, 1])
+                    self.assertEqual(authenticated,
+                        [source.reference for source in contexts[:page_size + 1]])
+                    self.assertEqual(opened, [("context", "title"), ("context", "content")])
+                    self.assertCountEqual(closed, opened)
+                    for field in ("title", "content"):
+                        self.assertEqual([key for label, key in pulled
+                            if label == ("context", field)],
+                            [("context", source.identity, 1)
+                             for source in contexts[:page_size + 1]])
+        # Lazy traversal does not defer validation of a later selected kind or
+        # field until its turn: invalid public arguments open no streams.
+        opened.clear()
+        with patch.object(OwnerContentIndex, "search_field", observed):
+            with self.assertRaises(ValueError):
+                self._query(descriptor, kinds=("context", "invalid"), query="abcde")
+            with self.assertRaises(ValueError):
+                self._query(descriptor, kinds=("context", "evidence"),
+                    fields=("content", "invalid"), query="abcde")
+        self.assertEqual(opened, [])
+
+    def test_lexical_kind_boundary_and_filters_preserve_complete_pages(self):
+        false_match = self._source("context.000", kind="context",
+            content="abc--bcd--cde", title="unrelated")
+        future = self._source("context.001", kind="context",
+            content="abcde", title="ABCDE", origin=8)
+        contexts = tuple(self._source(f"context.{number:03}", kind="context",
+            content="abcde" if number % 3 != 0 else "unrelated",
+            title="ABCDE" if number % 3 != 1 else "unrelated")
+            for number in range(2, 14))
+        evidence = self._source("evidence.later", content="abcde", title="ABCDE")
+        sources = (false_match, future, *contexts, evidence)
+        descriptor = self._bootstrap(sources)
+        options = dict(kinds=("evidence", "context"), fields=("title", "content", "title"),
+            query="AbCdE", source_project_commit=5, revision_scope="retained_history")
+        expected = (*contexts, evidence)
+        for size in (1, 10):
+            with self.subTest(page_size=size):
+                calls = []
+                items = self._all_pages(descriptor, sources, page_size=size, calls=calls, **options)
+                self.assertEqual([item["reference"] for item in items],
+                    [source.reference for source in expected])
+                self.assertEqual([item["matched_fields"] for item in items], [
+                    [field for field in ("title", "content")
+                     if "abcde" in source.fields["root"][field].casefold()]
+                    for source in expected])
+                self.assertEqual(len({item["handle"] for item in items}), len(expected))
+                self.assertFalse({false_match.identity, future.identity}.intersection(
+                    item["reference"]["identity"] for item in calls))
+        # Historical head rejection must advance, not spend a fixed raw-row
+        # budget. Exactly ten accepted Contexts require a later Evidence match
+        # to establish continuation, and its absence must establish exhaustion.
+        selected = contexts[2:]
+        for include_evidence in (True, False):
+            with self.subTest(include_evidence=include_evidence):
+                eligible = {source.handle for source in selected}
+                if include_evidence:
+                    eligible.add(evidence.handle)
+                historical = {**options, "revision_scope": "current_at_cut",
+                    "historical_current": True,
+                    "head_at_cut": lambda reference, _cut:
+                        f'{reference["kind"]}:{reference["identity"]}@{reference["revision"]}' in eligible}
+                page = self._query(descriptor, sources, page_size=10, **historical)
+                self.assertEqual([item["reference"] for item in page["items"]],
+                    [source.reference for source in selected])
+                self.assertEqual(page["has_more"], include_evidence)
+                self.assertEqual(page["next_after"],
+                    ["context", selected[-1].identity, 1] if include_evidence else None)
+                if include_evidence:
+                    final = self._query(descriptor, sources, page_size=10,
+                        after=page["next_after"], **historical)
+                    self.assertEqual([item["reference"] for item in final["items"]],
+                        [evidence.reference])
+                    self.assertFalse(final["has_more"])
+                    self.assertIsNone(final["next_after"])
+
     def test_inventory_never_loads_source_bodies_and_applies_origin_cut(self):
         sources = (self._source("evidence.a", origin=2), self._source("evidence.b", origin=4))
         # Real Branch projection records its selection commit. Creation alone

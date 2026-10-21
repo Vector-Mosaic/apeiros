@@ -339,6 +339,8 @@ other database, nor select production software.
 
 [Private operational or separate-project material omitted.]
 
+[Private operational or separate-project material omitted.]
+
 Raw page reuse is separately callback-local (512 entries/8 MiB accounted): every
 consumer retains its expected digest and structural-reference checks;
 successful writes replace cached bytes, retirement removes them and failed I/O
@@ -1150,6 +1152,28 @@ families. That selection never changes ordinary default coverage or silently
 omits another supported family. Mixed-family search cannot label a partial
 result exhausted. Null continuation proves only its exact query boundary,
 not absence of scientifically useful history.
+
+The shared query owner traverses source kinds in canonical ordered-key order,
+opening a later kind only when earlier kinds cannot supply the required page
+or eligible lookahead. Within each kind, all selected field streams still
+participate in the exact-key merge, preserving unique references and the full
+ordered `matched_fields`. Argument validation covers every selected kind/field,
+scope, cut and continuation before lazy traversal begins. Source, origin,
+privacy/projection and exact substring checks apply before deciding whether a
+candidate is the eligible lookahead. Only then may the public page return,
+without advancing that candidate's streams again; rejected candidates still
+advance and all opened generators close on return or error.
+
+An internal native batching hint follows remaining public-page capacity plus
+one lookahead, capped by the existing 128-row adapter envelope. It changes
+neither public page defaults nor native continuation semantics: native paging
+retains its own lookahead, and filtering or multi-field deduplication can require
+more batches. It is not a raw-candidate budget or permission to truncate discovery.
+The cursor remains the last returned key, never a scanned or lookahead key;
+later kinds must still be examined when needed to establish truthful exhaustion.
+Unhinted direct callers retain their existing batching. Body-free inventory
+shares ordered lazy traversal, without the lexical batching hint or a change
+to its result/cursor meaning. Held-cut and historical-head selection are unchanged.
 
 Root and shared-worker current semantic text comes from
 `executive_orientation.semantic_owner_document`. Historical read text comes

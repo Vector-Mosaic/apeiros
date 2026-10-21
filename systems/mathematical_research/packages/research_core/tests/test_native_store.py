@@ -88,6 +88,55 @@ class NativeDescriptorTests(unittest.TestCase):
             with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "no persisted"):
                 profile.index(connection, value)
 
+    def test_lexical_fetch_limit_tracks_remaining_demand(self):
+        descriptor = dict(contract_version=1, prototype="rhx-index-v1",
+            projection_profile_digest="1" * 64, generation=1, root_digest="2" * 64)
+        rows = [{"key": ["context", f"context.{number}", 1], "value": {
+            "reference": f"context:context.{number}@1", "payload_digest": "3" * 64,
+            "origin_commit": 1, "source_origin_commit": None, "metadata": {},
+            "positions": [0], "field_length": 6}} for number in range(3)]
+        requests = []
+
+        def read(name, actual_descriptor, request):
+            self.assertEqual(name, "rhx_read")
+            self.assertEqual(actual_descriptor, descriptor)
+            requests.append(dict(request))
+            remaining = [row for row in rows if request["after"] is None
+                or tuple(row["key"]) > tuple(request["after"])]
+            page = remaining[:request["limit"]]
+            more = len(remaining) > len(page)
+            return {"items": page, "has_more": more,
+                "next_after": page[-1]["key"] if more else None}
+
+        bridge = SimpleNamespace(connection=None, profile_digest="1" * 64, call=read)
+        index = native.NativeIndex(bridge, descriptor, source_cut=5)
+        arguments = dict(directory_prefix=("lexical", "project", "mission",
+            "current_at_cut", "root", "context", "content"),
+            query="needle", origin_commit_at_most=5)
+        demand = 2
+        with closing(index.search_field(**arguments, fetch_limit=lambda: demand)) as stream:
+            first = next(stream)
+            self.assertEqual(len(requests), 1)
+            demand = 1
+            second = next(stream)
+            self.assertEqual(len(requests), 1)  # consume the buffered second row
+            third = next(stream)
+            self.assertEqual([request["limit"] for request in requests], [2, 1])
+            self.assertEqual(requests[-1]["after"], rows[1]["key"])
+            self.assertIsNone(next(stream, None))
+        expected = (first, second, third)
+        self.assertTrue(all(request["op"] == "search_field_at_cut"
+            and request["origin_commit_at_most"] == 5 for request in requests))
+        for hint in (None, lambda: 1001):
+            requests.clear()
+            self.assertEqual(tuple(index.search_field(**arguments, fetch_limit=hint)), expected)
+            self.assertEqual([request["limit"] for request in requests], [128])
+        for invalid in (0, -1, True):
+            requests.clear()
+            with self.subTest(demand=invalid), self.assertRaisesRegex(ValueError, "fetch demand"):
+                tuple(index.search_field(**arguments, fetch_limit=lambda: invalid))
+            self.assertEqual(requests, [])
+
     def test_schema_omits_only_the_derived_index_and_is_closed(self):
         scientific = profile.scientific_schema_objects()
         self.assertFalse(any(row["name"].startswith("rhx_") for row in scientific))
@@ -742,6 +791,18 @@ class NativeStoreColdOpenTests(unittest.TestCase):
         self.assertEqual([item["reference"]["identity"] for item in page["items"]], ["context.native-cold"])
         self.assertGreater(read_timings.snapshot()["native_read"]["calls"], 0)
         self.assertEqual(read_timings.snapshot()["native_read"]["failed_calls"], 0)
+        # The same real successor write is also visible at the current cut;
+        # immutable read reuse never substitutes the earlier source occurrence.
+        current_cut = reopened.read_metadata()["current_project_commit"]
+        with reopened.direct_recovery_read_scope():
+            current = reopened.read_owner_content_search_page(mission_id=fixture.mission_id,
+                projection_variant="root", kinds=("context",), fields=("content",),
+                query="native replacement", source_project_commit=current_cut,
+                revision_scope="current_at_cut")
+        self.assertEqual([item["reference"]["identity"] for item in current["items"]],
+            ["context.native-cold"])
+        self.assertEqual(current["items"][0]["reference"]["revision"], prior["revision"] + 1)
+        self.assertNotEqual(current["items"][0]["reference"]["payload_sha256"], prior["payload_digest"])
         with reopened.snapshot_connection() as connection:
             verified = schema.verify_schema_contract(connection)
             selected = store_module._root6_schema_contract_at_cut(connection, project_commit_no=cut, physical_schema=verified)
@@ -777,9 +838,154 @@ class NativeStoreColdOpenTests(unittest.TestCase):
                 directory_prefix=("lexical", fixture.store.project_id, fixture.mission_id,
                                   "current_at_cut", "root", "context", "content"),
                 query="needle", origin_commit_at_most=introduction["source_project_commit"]))
+            with mock.patch.object(index.bridge, "call", wraps=index.bridge.call) as calls:
+                hinted = tuple(index.search_field(
+                    directory_prefix=("lexical", fixture.store.project_id, fixture.mission_id,
+                                      "current_at_cut", "root", "context", "content"),
+                    query="needle", origin_commit_at_most=introduction["source_project_commit"],
+                    fetch_limit=lambda: 1))
+            lexical = [call.args[2] for call in calls.call_args_list
+                if call.args[0] == "rhx_read" and call.args[2]["op"] == "search_field_at_cut"]
+            self.assertEqual([request["limit"] for request in lexical], [1])
+            self.assertEqual(hinted, postings)
         self.assertEqual(len(postings), 1)
         self.assertEqual(len(postings[0].positions), 1200)
         self.assertEqual(postings[0].positions, tuple(sorted(set(postings[0].positions))))
+
+    def test_lexical_public_page_uses_one_demanded_batch_per_field(self):
+        fixture = self.fixture()
+        identities = [f"context.needle.{number:03}" for number in range(12)]
+        for number, identity in enumerate(identities):
+            fixture._commit_context(context_id=identity, payload={"purpose": "needle"},
+                command_id=f"native.page-demand.{number}",
+                expected_revision=None, expected_digest=None)
+        expected = [fixture.store.read_context_revision(identity) for identity in identities]
+        self.quiesce(fixture)
+        introduction = self.introduce(fixture)
+        reopened = store_module.WorkspaceStore.open(fixture.store.paths)
+        for page_size in (1, 10):
+            with self.subTest(page_size=page_size), reopened.direct_recovery_read_scope():
+                connection = reopened._direct_recovery_read_connection.get()
+                bridge = native.bridge_for(connection)
+                with mock.patch.object(bridge, "call", wraps=bridge.call) as calls:
+                    page = reopened.read_owner_content_search_page(mission_id=fixture.mission_id,
+                        projection_variant="root", kinds=("evidence", "context"),
+                        fields=("title", "content", "title"), query="needle",
+                        source_project_commit=introduction["source_project_commit"],
+                        revision_scope="retained_history", page_size=page_size)
+                lexical = [call.args[2] for call in calls.call_args_list
+                    if call.args[0] == "rhx_read" and call.args[2]["op"] == "search_field"]
+                self.assertEqual([(request["directory_prefix"][-2:], request["limit"],
+                    request["after"]) for request in lexical], [
+                    (["context", "title"], page_size + 1, None),
+                    (["context", "content"], page_size + 1, None)])
+                self.assertEqual([dict(item["reference"]) for item in page["items"]], [
+                    {"kind": "context", "identity": identity, "revision": row["revision"],
+                     "payload_sha256": row["payload_digest"]}
+                    for identity, row in zip(identities[:page_size], expected[:page_size])])
+                self.assertEqual([list(item["matched_fields"]) for item in page["items"]],
+                    [["title", "content"]] * page_size)
+                self.assertTrue(page["has_more"])
+                self.assertEqual(list(page["next_after"]),
+                    ["context", identities[page_size - 1], expected[page_size - 1]["revision"]])
+
+    def test_ordinary_content_cache_reauthenticates_each_callback(self):
+        import hashlib
+
+        fixture = self.fixture()
+        fixture._commit_context(context_id="context.native-content-cache",
+            payload={"purpose": "quasarneedle " * 1200},
+            command_id="native.content-cache.original",
+            expected_revision=None, expected_digest=None)
+        self.quiesce(fixture)
+        introduction = self.introduce(fixture)
+        descriptor = introduction["initial_index_descriptor"]
+        request = {"op": "search_field",
+            "directory_prefix": ["lexical", fixture.store.project_id, fixture.mission_id,
+                "retained_history", "root", "context", "content"],
+            "query": "quasarneedle", "after": None,
+            "origin_commit_at_most": introduction["source_project_commit"], "limit": 1}
+
+        with closing(schema._connect_workspace(fixture.store.paths.database)) as connection:
+            bridge = native.attach(connection)
+
+            def query():
+                return bridge.call("rhx_read", descriptor, request)
+
+            def body(digest):
+                row = connection.execute(
+                    "SELECT body FROM rhx_index_blobs WHERE digest=?", (digest,)).fetchone()
+                self.assertIsNotNone(row)
+                self.assertIs(type(row[0]), bytes)
+                self.assertEqual(hashlib.sha256(row[0]).hexdigest(), digest)
+                return row[0]
+
+            before = bridge.call("rhx_stats")["counters"]
+            expected = query()
+            after = bridge.call("rhx_stats")["counters"]
+            self.assertEqual(len(expected["items"]), 1)
+            row = expected["items"][0]
+            self.assertEqual(row["key"][:2], ["context", "context.native-content-cache"])
+            continuation = row["native_positions"]
+            self.assertIsNotNone(continuation)
+            for name in ("ordinary_read_content_cache_hits", "ordinary_read_content_cache_misses",
+                         "blob_bytes_authenticated"):
+                self.assertGreater(after.get(name, 0), before.get(name, 0), name)
+            self.assertGreater(after["ordinary_read_content_cache_peak_bytes"], 0)
+            self.assertLessEqual(after["ordinary_read_content_cache_peak_bytes"], 8 * 1024 * 1024)
+
+            # Follow the actual native result's exact source/field bindings to
+            # a touched content TreeRef; no corpus scan or fabricated digest.
+            source = json.loads(body(continuation["source"]))
+            field = json.loads(body(source["fields"]["content"]))
+            digest = field["grams"]["digest"]
+            original = body(digest)
+            self.assertTrue(original.startswith(b"RHXBLK02"))
+            refs = connection.execute(
+                "SELECT refs FROM rhx_index_blob_refs WHERE digest=?", (digest,)).fetchone()
+            self.assertIsNotNone(refs)
+            self.assertGreater(refs[0], 0)
+
+            # Complete-audit/export callbacks must not use ordinary residency.
+            audit_before = bridge.call("rhx_stats")["counters"]
+            audited = bridge.call("rhx_read", descriptor, {"op": "audit_content",
+                "source": continuation["source"], "kind": "positions", "field": "content",
+                "after": None, "limit_bytes": 1024})
+            self.assertGreater(audited["scanned_records"], 0)
+            audit_after = bridge.call("rhx_stats")["counters"]
+            for name in ("ordinary_read_content_cache_hits", "ordinary_read_content_cache_misses",
+                         "ordinary_read_content_cache_evictions", "ordinary_read_content_cache_peak_bytes"):
+                self.assertEqual(audit_after.get(name, 0), audit_before.get(name, 0), name)
+
+            faults = (
+                ("body", "UPDATE rhx_index_blobs SET body=? WHERE digest=?",
+                 (original[:-1] + bytes([original[-1] ^ 1]), digest), "content hash differs"),
+                ("reference", "DELETE FROM rhx_index_blob_refs WHERE digest=?",
+                 (digest,), "referenced native source/field count is absent"),
+            )
+            for label, statement, arguments, error in faults:
+                with self.subTest(fault=label):
+                    # Even immediately after success on the SAME loaded
+                    # connection, the next native callback authenticates cold.
+                    prior = bridge.call("rhx_stats")["counters"]
+                    self.assertEqual(query(), expected)
+                    again = bridge.call("rhx_stats")["counters"]
+                    self.assertGreater(again["ordinary_read_content_cache_misses"],
+                        prior["ordinary_read_content_cache_misses"])
+                    self.assertGreater(again["blob_bytes_authenticated"], prior["blob_bytes_authenticated"])
+                    connection.execute("SAVEPOINT content_cache_fault")
+                    try:
+                        changed = connection.execute(statement, arguments)
+                        self.assertEqual(changed.rowcount, 1)
+                        with self.assertRaisesRegex(sqlite3.DatabaseError, error):
+                            query()
+                    finally:
+                        connection.execute("ROLLBACK TO content_cache_fault")
+                        connection.execute("RELEASE content_cache_fault")
+                    self.assertEqual(body(digest), original)
+                    self.assertEqual(connection.execute(
+                        "SELECT refs FROM rhx_index_blob_refs WHERE digest=?", (digest,)).fetchone()[0], refs[0])
+                    self.assertEqual(query(), expected)
 
     def test_json_typed_residency_rechecks_summary_and_cold_body(self):
         """Loaded reducer guard, not full construction or scale qualification."""

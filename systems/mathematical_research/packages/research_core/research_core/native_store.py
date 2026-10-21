@@ -723,8 +723,13 @@ class NativeIndex:
         if work is not None:
             work.finalized(self.bridge)
 
-    def _pages(self, request):
+    def _pages(self, request, *, fetch_limit=None):
         while True:
+            if fetch_limit is not None:
+                demand = fetch_limit()
+                if type(demand) is not int or demand < 1:
+                    raise ValueError("native fetch demand must be a positive integer")
+                request = {**request, "limit": min(128, demand)}
             page = self.bridge.call("rhx_read", self.descriptor, request)
             yield from (self._posting(row) for row in page["items"])
             if not page["has_more"]:
@@ -817,7 +822,8 @@ class NativeIndex:
     def posting_at_or_before(self, directory, key):
         return self._posting(self.bridge.call("rhx_read", self.descriptor, {"op": "posting_at_or_before", "directory": list(directory), "key": list(key)})["item"])
 
-    def search_field(self, *, directory_prefix, query, after=None, origin_commit_at_most=None):
+    def search_field(self, *, directory_prefix, query, after=None, origin_commit_at_most=None,
+                     fetch_limit=None):
         if origin_commit_at_most is None:
             raise ValueError("native lexical read requires an exact Store cut")
         temporal = self.source_cut is not None and directory_prefix[3] == "current_at_cut"
@@ -825,7 +831,7 @@ class NativeIndex:
             raise ValueError("native temporal query changed its source cut")
         return self._pages({"op": "search_field_at_cut" if temporal else "search_field",
             "directory_prefix": list(directory_prefix), "query": query, "after": after,
-            "origin_commit_at_most": origin_commit_at_most, "limit": 128})
+            "origin_commit_at_most": origin_commit_at_most, "limit": 128}, fetch_limit=fetch_limit)
 
     def audit_sources(self, sources):
         from .retained_rebuild_verify import VerificationError, audit_sources

@@ -334,46 +334,67 @@ def query_index_candidates(
         if getattr(index, "supports_historical_current", False):
             historical_current = False
         scope = "retained_history" if historical_current else revision_scope
-        heap: list[Any] = []
-        streams: list[Iterator[Any]] = []
-        for kind in selected_kinds:
-            for field in ("",) if inventory else selected_fields:
-                from .owner_content_index import inventory_directory_key
-                stream = iter(index.postings(inventory_directory_key(
-                    project_id, mission_id, scope, variant, kind), after=after_key
-                ) if inventory else index.search_field(
-                    directory_prefix=("lexical", project_id, mission_id, scope, variant, kind, field),
-                    query=query, after=after_key, origin_commit_at_most=source_project_commit,
-                ))
-                ordinal = len(streams)
-                streams.append(stream)
-                operations.callback(stream.close)
-                posting = next(stream, None)
-                if posting is not None:
-                    heappush(heap, (tuple(posting.key), ordinal, field, posting))
         result: list[Mapping[str, Any]] = []
         returned_key: tuple[Any, ...] | None = None
-        while heap:
-            key = heap[0][0]
-            matches: list[str] = []
-            reference_posting = None
-            while heap and heap[0][0] == key:
-                _, ordinal, field, posting = heappop(heap)
-                if reference_posting is not None and (
-                    posting.reference != reference_posting.reference or
-                    posting.payload_digest != reference_posting.payload_digest or
-                    posting.origin_commit != reference_posting.origin_commit or
-                    posting.source_origin_commit != reference_posting.source_origin_commit or
-                    dict(posting.metadata) != dict(reference_posting.metadata)
-                ):
-                    _integrity("owner-content field streams disagree about their exact source")
-                reference_posting = posting
-                matches.append(field)
-                next_posting = next(streams[ordinal], None)
-                if next_posting is not None:
-                    heappush(heap, (tuple(next_posting.key), ordinal, field, next_posting))
-            assert reference_posting is not None
-            posting = reference_posting
+
+        from .owner_content_index import inventory_directory_key
+
+        def candidates():
+            # Kind is the first ordered-key component. A later kind cannot
+            # contribute to this page until the preceding kind is exhausted.
+            # All selected fields within one kind still participate in the
+            # merge, preserving complete matched_fields for each exact owner.
+            for kind in selected_kinds:
+                if after_key is not None and kind < after_key[0]:
+                    continue
+                with ExitStack() as streams_scope:
+                    heap: list[Any] = []
+                    streams: list[Iterator[Any]] = []
+                    for field in ("",) if inventory else selected_fields:
+                        stream = iter(index.postings(inventory_directory_key(
+                            project_id, mission_id, scope, variant, kind), after=after_key
+                        ) if inventory else index.search_field(
+                            directory_prefix=("lexical", project_id, mission_id, scope, variant, kind, field),
+                            query=query, after=after_key, origin_commit_at_most=source_project_commit,
+                            fetch_limit=lambda: page_size - len(result) + 1,
+                        ))
+                        ordinal = len(streams)
+                        streams.append(stream)
+                        streams_scope.callback(stream.close)
+                        posting = next(stream, None)
+                        if posting is not None:
+                            heappush(heap, (tuple(posting.key), ordinal, field, posting))
+                    while heap:
+                        key = heap[0][0]
+                        matches: list[str] = []
+                        consumed: list[tuple[int, str]] = []
+                        reference_posting = None
+                        while heap and heap[0][0] == key:
+                            _, ordinal, field, posting = heappop(heap)
+                            if reference_posting is not None and (
+                                posting.reference != reference_posting.reference or
+                                posting.payload_digest != reference_posting.payload_digest or
+                                posting.origin_commit != reference_posting.origin_commit or
+                                posting.source_origin_commit != reference_posting.source_origin_commit or
+                                dict(posting.metadata) != dict(reference_posting.metadata)
+                            ):
+                                _integrity("owner-content field streams disagree about their exact source")
+                            reference_posting = posting
+                            matches.append(field)
+                            consumed.append((ordinal, field))
+                        assert reference_posting is not None
+                        yield key, matches, reference_posting
+                        # Advance only if the caller needs another candidate.
+                        # An authenticated public lookahead ends the page here,
+                        # without fetching the next native batch or later kind.
+                        for ordinal, field in consumed:
+                            next_posting = next(streams[ordinal], None)
+                            if next_posting is not None:
+                                heappush(heap, (tuple(next_posting.key), ordinal, field, next_posting))
+
+        candidate_stream = candidates()
+        operations.callback(candidate_stream.close)
+        for key, matches, posting in candidate_stream:
             if posting.origin_commit > source_project_commit:
                 continue
             reference = dict(posting.metadata.get("reference", {}))

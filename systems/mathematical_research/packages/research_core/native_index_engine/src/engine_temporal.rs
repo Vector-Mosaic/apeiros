@@ -517,6 +517,7 @@ impl State {
                 work: None,
                 pages: page_cache::Cache::default(),
                 read_pages: None,
+                read_content: None,
                 write_pages: None,
                 temporal_scratch: scratch::Pool::default(),
             };

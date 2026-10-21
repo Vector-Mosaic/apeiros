@@ -217,14 +217,15 @@ class _TemporalQueryIndex(_StoreNativeIndex):
             return self.inventory_at_cut(directory, self.cut, after=after)
         return super().postings(directory, after=after, reverse=reverse)
 
-    def search_field(self, *, directory_prefix, query, after=None, origin_commit_at_most=None):
+    def search_field(self, *, directory_prefix, query, after=None, origin_commit_at_most=None,
+                     fetch_limit=None):
         if directory_prefix[3] == "current_at_cut":
             if origin_commit_at_most != self.cut:
                 _fail("temporal query changed its exact source cut")
             return self.search_field_at_cut(directory_prefix=directory_prefix, query=query,
-                after=after, origin_commit_at_most=self.cut)
+                after=after, origin_commit_at_most=self.cut, fetch_limit=fetch_limit)
         return super().search_field(directory_prefix=directory_prefix, query=query,
-            after=after, origin_commit_at_most=origin_commit_at_most)
+            after=after, origin_commit_at_most=origin_commit_at_most, fetch_limit=fetch_limit)
 
     def posting(self, directory, key):
         if directory[0] == "owner_inventory" and directory[3] == "current_at_cut":

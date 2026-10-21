@@ -344,8 +344,13 @@ class RustOwnerContentIndex:
         self.bridge.finalize(previous, self.descriptor)
         self._previous = None
 
-    def _pages(self, request):
+    def _pages(self, request, *, fetch_limit=None):
         while True:
+            if fetch_limit is not None:
+                demand = fetch_limit()
+                if type(demand) is not int or demand < 1:
+                    raise ValueError("native fetch demand must be a positive integer")
+                request = {**request, "limit": min(128, demand)}
             page = self.bridge._call("rhx_read", self.descriptor, request)
             for row in page["items"]:
                 yield self._posting(row)
@@ -418,12 +423,13 @@ class RustOwnerContentIndex:
         return self._posting(self.bridge._call("rhx_read", self.descriptor,
             {"op": "posting_at_or_before", "directory": list(directory), "key": list(key)})["item"])
 
-    def search_field(self, *, directory_prefix, query, after=None, origin_commit_at_most=None):
+    def search_field(self, *, directory_prefix, query, after=None, origin_commit_at_most=None,
+                     fetch_limit=None):
         if origin_commit_at_most is None:
             raise ValueError("native fixture lexical read requires its exact source cut")
         return self._pages({"op": "search_field", "directory_prefix": list(directory_prefix),
             "query": query, "after": None if after is None else list(after),
-            "origin_commit_at_most": origin_commit_at_most, "limit": 128})
+            "origin_commit_at_most": origin_commit_at_most, "limit": 128}, fetch_limit=fetch_limit)
 
     def temporal_info(self):
         return self.bridge._call("rhx_read", self.descriptor, {"op": "temporal_info"})
@@ -436,14 +442,15 @@ class RustOwnerContentIndex:
         return self._pages({"op": "inventory_at_cut", "directory": list(directory),
             "cut": cut, "after": None if after is None else list(after), "limit": 128})
 
-    def search_field_at_cut(self, *, directory_prefix, query, after=None, origin_commit_at_most=None):
+    def search_field_at_cut(self, *, directory_prefix, query, after=None, origin_commit_at_most=None,
+                            fetch_limit=None):
         cut = _scientific_cut(origin_commit_at_most)
         if (len(directory_prefix) != 7 or directory_prefix[0] != "lexical"
                 or directory_prefix[3] != "current_at_cut"):
             raise ValueError("native temporal lexical read requires the current-at-cut directory")
         return self._pages({"op": "search_field_at_cut", "directory_prefix": list(directory_prefix),
             "query": query, "after": None if after is None else list(after),
-            "origin_commit_at_most": cut, "limit": 128})
+            "origin_commit_at_most": cut, "limit": 128}, fetch_limit=fetch_limit)
 
     def audit_structure(self):
         return self.bridge._call("rhx_read", self.descriptor, {"op": "audit_structure"})

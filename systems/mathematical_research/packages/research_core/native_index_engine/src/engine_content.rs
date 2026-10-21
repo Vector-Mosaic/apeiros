@@ -2,7 +2,92 @@
 //! The outer Store transaction owns visibility; this module never commits.
 use super::*;
 use crate::{native_blocks as blocks, native_fields as fields};
+use std::collections::VecDeque;
 use std::io::Write;
+
+const READ_CONTENT_BYTES: usize = 8 * 1024 * 1024;
+const READ_CONTENT_ITEMS: usize = 1024;
+
+/// ONE immutable View's verified content, never a connection-wide authority.
+/// native_blocks::load still compares the complete requested TreeRef on hits.
+#[derive(Default)]
+pub(super) struct ReadCache {
+    blocks: BTreeMap<String, (blocks::VerifiedBlock, usize, bool)>,
+    order: VecDeque<String>,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    peak_bytes: usize,
+    authenticated_bytes: u64,
+}
+impl ReadCache {
+    fn clear(&mut self) {
+        self.blocks.clear();
+        self.order = VecDeque::new();
+        self.bytes = 0;
+    }
+    pub(super) fn metrics(&self) -> (u64, u64, u64, u64) {
+        (self.hits, self.misses, self.evictions, self.peak_bytes as u64)
+    }
+    fn retain(&mut self, block: blocks::VerifiedBlock) {
+        let digest = block.digest().to_owned();
+        // Charge decoded capacities/Arc storage, both owned digest keys and
+        // tree bookkeeping. The retained queue allocation is charged separately.
+        // This is charged residency, not allocator overhead or process RSS.
+        let overhead = 2 * digest.capacity()
+            + std::mem::size_of::<(String, (blocks::VerifiedBlock, usize, bool))>()
+            + 128;
+        let Some(charge) = block.resident_bytes().checked_add(overhead) else { return; };
+        if charge > READ_CONTENT_BYTES || self.blocks.contains_key(&digest) { return; }
+        if self.order.capacity() == 0 {
+            // Reserve only on the first retained block, then never grow the
+            // queue. Capacity survives eviction, so live-entry count is not
+            // an adequate charge for this allocation.
+            let order = VecDeque::with_capacity(READ_CONTENT_ITEMS);
+            let queue_bytes = order.capacity() * std::mem::size_of::<String>();
+            if charge > READ_CONTENT_BYTES.saturating_sub(queue_bytes) { return; }
+            self.order = order;
+            self.bytes = queue_bytes;
+        }
+        let queue_bytes = self.order.capacity() * std::mem::size_of::<String>();
+        if charge > READ_CONTENT_BYTES.saturating_sub(queue_bytes) { return; }
+        // Second chance: hits update one flag; they neither scan nor grow order.
+        while self.bytes + charge > READ_CONTENT_BYTES || self.blocks.len() >= READ_CONTENT_ITEMS {
+            let oldest = self.order.pop_front().expect("content read cache accounting");
+            let entry = self.blocks.get_mut(&oldest).expect("content read cache entry");
+            if entry.2 {
+                entry.2 = false;
+                self.order.push_back(oldest);
+                continue;
+            }
+            let (_, size, _) = self.blocks.remove(&oldest).unwrap();
+            self.bytes -= size;
+            self.evictions += 1;
+        }
+        self.bytes += charge;
+        self.peak_bytes = self.peak_bytes.max(self.bytes);
+        self.order.push_back(digest.clone());
+        self.blocks.insert(digest, (block, charge, false));
+    }
+    fn read(&mut self, digest: &str, fetch: impl FnOnce() -> Result<Vec<u8>>) -> Result<blocks::VerifiedBlock> {
+        if let Some((block, _, used)) = self.blocks.get_mut(digest) {
+            *used = true;
+            self.hits += 1;
+            return Ok(block.clone());
+        }
+        self.misses += 1;
+        let checked = fetch().and_then(|raw| {
+            let block = blocks::verified_tree_block(digest, &raw)?;
+            self.authenticated_bytes += raw.len() as u64;
+            Ok(block)
+        });
+        match checked {
+            Ok(block) => { self.retain(block.clone()); Ok(block) }
+            Err(error) => { self.clear(); Err(error) }
+        }
+    }
+}
 
 impl blocks::BlockIo for View<'_> {
     fn read_block(&mut self, digest: &str) -> Result<Vec<u8>> {
@@ -17,6 +102,148 @@ impl blocks::BlockIo for View<'_> {
             return Err("content block exceeds physical envelope".into());
         }
         self.prepare_blob(raw)
+    }
+    fn verified_block(&mut self, digest: &str) -> Result<blocks::VerifiedBlock> {
+        let Some(mut cache) = self.read_content.take() else {
+            // Writers and complete audits retain their independent read path.
+            return blocks::verified_tree_block(digest, &self.read_block(digest)?);
+        };
+        let before = cache.authenticated_bytes;
+        let result = cache.read(digest, || {
+            self.blob_body_limited(digest, blocks::BLOCK_BYTES).map(|(raw, _)| raw)
+        });
+        self.count("blob_bytes_authenticated", cache.authenticated_bytes - before);
+        self.read_content = Some(cache);
+        result
+    }
+}
+
+#[cfg(test)]
+mod read_cache_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Memory {
+        bodies: BTreeMap<String, Vec<u8>>,
+    }
+    impl blocks::BlockIo for Memory {
+        fn read_block(&mut self, digest: &str) -> Result<Vec<u8>> {
+            self.bodies.get(digest).cloned().ok_or_else(|| "fixture block absent".into())
+        }
+        fn write_block(&mut self, raw: &[u8]) -> Result<String> {
+            let digest = model::digest(raw);
+            self.bodies.insert(digest.clone(), raw.to_vec());
+            Ok(digest)
+        }
+    }
+    fn fixture(identity: u64, payload_bytes: usize) -> (blocks::TreeRef, Vec<u8>) {
+        let mut memory = Memory::default();
+        let mut builder = blocks::Builder::default();
+        builder.push(&mut memory, identity.to_be_bytes().to_vec(), vec![7; payload_bytes]).unwrap();
+        let root = builder.finish(&mut memory).unwrap().unwrap();
+        let raw = memory.bodies.remove(&root.digest).unwrap();
+        (root, raw)
+    }
+
+    #[test]
+    fn content_cache_authenticates_first_touch_and_clears_after_error() {
+        let (root, raw) = fixture(1, 32);
+        let mut cache = ReadCache::default();
+        assert_eq!(cache.read(&root.digest, || Ok(raw.clone())).unwrap().digest(), root.digest);
+        assert_eq!(cache.authenticated_bytes, raw.len() as u64);
+        cache.read(&root.digest, || panic!("a verified hit must not fetch or decode again")).unwrap();
+        assert_eq!(cache.authenticated_bytes, raw.len() as u64);
+        assert_eq!(cache.hits, 1);
+
+        let (other, mut corrupt) = fixture(2, 32);
+        corrupt[0] ^= 1;
+        assert!(cache.read(&other.digest, || Ok(corrupt)).is_err());
+        assert!(cache.blocks.is_empty());
+        assert!(cache.order.is_empty());
+        assert_eq!(cache.order.capacity(), 0);
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.read(&root.digest, || Err("active reference is absent".into())).is_err());
+        assert!(cache.blocks.is_empty());
+        cache.read(&root.digest, || Ok(raw.clone())).unwrap();
+
+        let mut next_callback = ReadCache::default();
+        assert!(next_callback.read(&root.digest, || Err("new callback must reauthenticate".into())).is_err());
+        let malformed = b"not a content tree".to_vec();
+        assert!(cache.read(&model::digest(&malformed), || Ok(malformed)).is_err());
+        assert!(cache.blocks.is_empty());
+    }
+
+    #[test]
+    fn content_cache_bounds_entries_and_decoded_bytes_and_reauthenticates_evictions() {
+        let mut cache = ReadCache::default();
+        for identity in 0..(READ_CONTENT_ITEMS as u64 + 8) {
+            let (root, raw) = fixture(identity, 1);
+            cache.read(&root.digest, || Ok(raw)).unwrap();
+            assert!(cache.blocks.len() <= READ_CONTENT_ITEMS);
+            assert!(cache.bytes <= READ_CONTENT_BYTES);
+            assert_eq!(cache.order.len(), cache.blocks.len());
+        }
+        let (evicted, raw) = fixture(0, 1);
+        assert!(!cache.blocks.contains_key(&evicted.digest));
+        let misses = cache.misses;
+        cache.read(&evicted.digest, || Ok(raw)).unwrap();
+        assert_eq!(cache.misses, misses + 1);
+
+        for identity in 10_000..10_080 {
+            let (root, raw) = fixture(identity, blocks::CHUNK_BYTES);
+            cache.read(&root.digest, || Ok(raw)).unwrap();
+            assert!(cache.blocks.len() <= READ_CONTENT_ITEMS);
+            assert!(cache.bytes <= READ_CONTENT_BYTES);
+            assert_eq!(cache.order.len(), cache.blocks.len());
+            assert_eq!(cache.bytes, cache.blocks.values().map(|(_, size, _)| size).sum::<usize>()
+                + cache.order.capacity() * std::mem::size_of::<String>());
+        }
+        assert!(cache.evictions > 0);
+        assert!(cache.peak_bytes <= READ_CONTENT_BYTES);
+    }
+
+    #[test]
+    fn actual_view_reuses_content_and_rechecks_every_requested_summary() {
+        let (root, raw) = fixture(1, 32);
+        let mut cache = ReadCache::default();
+        cache.read(&root.digest, || Ok(raw)).unwrap();
+        let mut next_page = 1;
+        let mut metrics = BTreeMap::new();
+        {
+            // All calls below are guaranteed warm: no SQLite API is invoked.
+            // Loaded-native tests own cold SQL/ref checks and callback lifetime.
+            let mut view = View {
+                db: Db(std::ptr::null_mut()), overlay: false, next_page: &mut next_page,
+                metrics: &mut metrics, work: None, pages: page_cache::Cache::default(),
+                read_pages: None, read_content: Some(cache), write_pages: None,
+                temporal_scratch: temporal_index::scratch::Pool::default(),
+            };
+            for _ in 0..2 {
+                let row = blocks::seek(&mut view, Some(&root), None, false).unwrap().unwrap();
+                assert_eq!(row.key, 1u64.to_be_bytes().to_vec());
+                assert_eq!(row.value, vec![7; 32]);
+            }
+            let mut wrong_count = root.clone(); wrong_count.count += 1;
+            let mut wrong_height = root.clone(); wrong_height.height += 1;
+            let mut wrong_first = root.clone(); wrong_first.first = 0u64.to_be_bytes().to_vec();
+            let mut wrong_last = root.clone(); wrong_last.last = 2u64.to_be_bytes().to_vec();
+            for wrong in [wrong_count, wrong_height, wrong_first, wrong_last] {
+                assert!(blocks::seek(&mut view, Some(&wrong), None, false)
+                    .unwrap_err().contains("content summary differs"));
+            }
+            // Even an incorrectly keyed cache value cannot authorize another digest.
+            let (other, raw) = fixture(2, 32);
+            view.read_content.as_mut().unwrap().blocks.get_mut(&root.digest).unwrap().0 =
+                blocks::verified_tree_block(&other.digest, &raw).unwrap();
+            assert!(blocks::seek(&mut view, Some(&root), None, false)
+                .unwrap_err().contains("content summary differs"));
+            let cache = view.read_content.as_ref().unwrap();
+            assert_eq!(cache.misses, 1);
+            assert_eq!(cache.hits, 7);
+        }
+        assert_eq!(metrics["ordinary_read_content_cache_hits"], 7);
+        assert_eq!(metrics["ordinary_read_content_cache_misses"], 1);
+        assert_eq!(metrics.get("blob_bytes_authenticated").copied().unwrap_or(0), 0);
     }
 }
 

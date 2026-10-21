@@ -566,7 +566,10 @@ class OwnerContentIndex:
     def search_field(
         self, *, directory_prefix: DirectoryKey, query: str,
         after=None, origin_commit_at_most: int | None = None,
+        fetch_limit: Callable[[], int] | None = None,
     ) -> Iterator[Posting]:
+        # This engine already yields one match at a time. The private demand
+        # hint is used only by adapters whose native transport batches rows.
         yield from self._engine.search_field(self._required_root(), directory_prefix, query,
             after=after, origin_commit_at_most=origin_commit_at_most)
 

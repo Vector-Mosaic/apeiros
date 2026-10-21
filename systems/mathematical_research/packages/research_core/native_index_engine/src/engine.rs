@@ -337,7 +337,7 @@ impl State {
                 return Err("native operation=save_content reason=binding_mismatch; predecessor or stage kind differs".into());
             }
             let mut view = View { db, overlay:true, next_page:&mut stage.next_page,
-                metrics:&mut self.metrics, work:None, pages:page_cache::Cache::default(), read_pages:None,
+                metrics:&mut self.metrics, work:None, pages:page_cache::Cache::default(), read_pages:None, read_content:None,
                 write_pages:Some(pages::WriteCache::default()),
                 temporal_scratch:temporal_index::scratch::Pool::default() };
             let folder = self.folder.as_ref().unwrap();
@@ -371,6 +371,8 @@ struct View<'a> {
     pages:page_cache::Cache,
     // Present only for ONE immutable ordinary read, never writes or audit proof.
     read_pages:Option<pages::ReadCache>,
+    // Verified immutable content for this read callback only, never writes/audits.
+    read_content:Option<content::ReadCache>,
     // Present only for this mutable save/apply callback. Full Root authority
     // matches on every hit; raw put/retire invalidate before changing the view.
     write_pages:Option<pages::WriteCache>,
@@ -386,6 +388,16 @@ impl Drop for View<'_> {
                 ("ordinary_read_page_cache_evictions", evictions)] {
                 *self.metrics.entry(name.into()).or_default() += value;
             }
+        }
+        if let Some(cache) = &self.read_content {
+            let (hits, misses, evictions, peak_bytes) = cache.metrics();
+            for (name, value) in [("ordinary_read_content_cache_hits", hits),
+                ("ordinary_read_content_cache_misses", misses),
+                ("ordinary_read_content_cache_evictions", evictions)] {
+                *self.metrics.entry(name.into()).or_default() += value;
+            }
+            let peak = self.metrics.entry("ordinary_read_content_cache_peak_bytes".into()).or_default();
+            *peak = (*peak).max(peak_bytes);
         }
         if let Some(cache) = &self.write_pages {
             for (name, value) in cache.metrics() {
@@ -434,6 +446,15 @@ impl View<'_> {
         self.blob_limited(digest,MAX_BLOB)
     }
     fn blob_limited(&mut self, digest: &str, limit: usize) -> Result<(Vec<u8>, u64)> {
+        let (body, refs) = self.blob_body_limited(digest, limit)?;
+        if model::digest(&body) != digest { return Err("native source/field block integrity failure".into()); }
+        self.count("blob_bytes_authenticated", body.len() as u64);
+        Ok((body, refs))
+    }
+    // Only the caller's immediate verifier may consume these bounded raw bytes.
+    // Source/field manifests retain blob_limited; content trees authenticate and
+    // decode together through native_blocks::verified_tree_block.
+    fn blob_body_limited(&mut self, digest: &str, limit: usize) -> Result<(Vec<u8>, u64)> {
         if limit>MAX_BLOB{return Err("native blob read limit exceeds physical envelope".into());}
         let mut selected = None;
         if self.overlay {
@@ -446,8 +467,7 @@ impl View<'_> {
         }
         let body = selected.ok_or("referenced native source/field block is absent")?;
         let refs=self.blob_refs(digest)?.ok_or("referenced native source/field count is absent")?;
-        if body.len() > limit || model::digest(&body) != digest { return Err("native source/field block integrity failure".into()); }
-        self.count("blob_bytes_authenticated", body.len() as u64);
+        if body.len() > limit { return Err("native source/field block integrity failure".into()); }
         Ok((body, refs))
     }
     fn prepare_blob(&mut self, body: &[u8]) -> Result<String> {
@@ -919,7 +939,7 @@ impl State {
         if manifest.temporal.is_none()&&object.contains_key("store_cut"){return Err("Store-cut apply requires a completed temporal import".into());}
         let before_manifest = manifest.clone();
         let folder = self.folder.as_ref().unwrap();
-        let mut view = View { db, overlay:true, next_page:&mut stage.next_page, metrics:&mut self.metrics,work:Some(ApplyWork::default()),pages:page_cache::Cache::default(),read_pages:None,write_pages:Some(pages::WriteCache::default()),temporal_scratch:temporal_index::scratch::Pool::default() };
+        let mut view = View { db, overlay:true, next_page:&mut stage.next_page, metrics:&mut self.metrics,work:Some(ApplyWork::default()),pages:page_cache::Cache::default(),read_pages:None,read_content:None,write_pages:Some(pages::WriteCache::default()),temporal_scratch:temporal_index::scratch::Pool::default() };
         let mut actions: BTreeMap<Vec<u8>,Action> = BTreeMap::new();
         let mut fields=model::FieldPreparation::new(folder);
         let mut prepared_records=Vec::new();
@@ -1294,7 +1314,7 @@ impl State {
         };
         let op=request.get("op").and_then(Value::as_str).ok_or("read operation missing")?;
         if op.starts_with("audit_")&&(overlay||self.stage.is_some()) {return Err("complete audit/export requires a committed view without a pending native writer".into());}
-        let mut view=View{db,overlay,next_page:&mut next_page,metrics:&mut self.metrics,work:None,pages:page_cache::Cache::default(),read_pages:(!op.starts_with("audit_")).then(pages::ReadCache::default),write_pages:None,temporal_scratch:temporal_index::scratch::Pool::default()};
+        let mut view=View{db,overlay,next_page:&mut next_page,metrics:&mut self.metrics,work:None,pages:page_cache::Cache::default(),read_pages:(!op.starts_with("audit_")).then(pages::ReadCache::default),read_content:(!op.starts_with("audit_")).then(content::ReadCache::default),write_pages:None,temporal_scratch:temporal_index::scratch::Pool::default()};
         if matches!(op,"audit_graph_roots"|"audit_graph_node"|"audit_graph_inventory") {
             return graph_audit::read(&mut view,&manifest,request,&mut self.graph_audit_cache);
         }
