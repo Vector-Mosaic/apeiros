@@ -42,6 +42,8 @@ import {
   type CandidateA1ReviewGrantBinding,
   type CheckpointSourceFailureWarning,
   type CheckpointSourceFailureWarningObserver,
+  type CheckpointSourceFinalizerObservation,
+  type CheckpointSourceObserver,
   type DirectFailedExecutiveEpochInput,
   type ExecutiveEpochBinding,
   type FormalAttemptRequest,
@@ -7562,6 +7564,231 @@ test('maintenance stop remains pending if failed-epoch boundary cleanup fails', 
     await cleanup(harness)
   }
 })
+
+// These tests use the existing Host/owner/boundary fixture and the established
+// private-method seam. They inject a collected finalizer observation, not a
+// fabricated public checkpoint result or a second provider execution harness.
+function checkpointFinalizerHostAccessForTest(host: MissionHost) {
+  return host as unknown as {
+    state: MissionHostState | null
+    bridge: MissionOwnerBridge | null
+    activeGoal: MissionHostState['activeGoal']
+    activeBoundary: CodexEpochBoundary | null
+    finalizerFailure: Error | null
+    finalizerContainment: Promise<void> | null
+    callbacks(): CodexEpochBoundaryCallbacks
+    checkpointSourceObserver(binding: ExecutiveEpochBinding, context: GoalEpochOperationContext,
+      operationId: string): CheckpointSourceObserver
+    requireCheckpointFinalizersSafe(): void
+    awaitCheckpointFinalizersSafe(): Promise<void>
+    authorizeEpoch(active: NonNullable<MissionHostState['activeGoal']>,
+      expectedCut: MissionAuthorizationCut, signal?: AbortSignal): Promise<void>
+    runEpoch(reconstruction: JsonObject, signal?: AbortSignal): Promise<unknown>
+  }
+}
+
+function checkpointFinalizerObservationForTest(
+  safety: CheckpointSourceFinalizerObservation['continuationSafety'],
+  status: 'published' | 'failed' | 'skipped' = 'failed',
+): CheckpointSourceFinalizerObservation {
+  return {
+    receipt: {
+      status, checkpoint_id: 'checkpoint.source-predecessor', project_commit: 1,
+      reason_code: status === 'published' ? null : 'checkpoint_source_copy_failed',
+    },
+    process: { exitCode: status === 'published' ? 0 : 2, terminationSignal: null,
+      stdout: '', stderr: '', stderrTruncated: false },
+    continuationSafety: safety,
+    error: status === 'published' ? null : new Error('fixture collected source finalizer failure'),
+  }
+}
+
+test('safe checkpoint source finalizers remain private observations without blocking successor admission', async (t) => {
+  const harness = await createHarness([])
+  const activity = new MissionExecutionObserver(harness.config, { limits: { diskReserveBytes: 0 } })
+  const observations: Array<Parameters<MissionExecutionObserver['observe']>> = []
+  t.mock.method(activity, 'observe', (...args: Parameters<MissionExecutionObserver['observe']>) => {
+    observations.push(args)
+  })
+  const host = createHost(harness, null, undefined, undefined, activity)
+  const access = checkpointFinalizerHostAccessForTest(host)
+  access.state = await harness.store.load()
+  access.bridge = harness.bridge
+  const binding = { rootThreadId: 'thread.source-predecessor', executiveEpochId: 'epoch.source-predecessor' }
+  const observer = access.checkpointSourceObserver(binding, rootGoalOperationContext(binding.rootThreadId), 'source-call')
+  assert.ok(observer.finalizer)
+  try {
+    const before = structuredClone(harness.store.state)
+    const terminalTimings = { checkpoint_source_copy: { calls: 1, failed_calls: 0,
+      wall_inclusive_seconds: 2.5, cpu_inclusive_seconds: 0.25 } }
+    for (const status of ['published', 'failed', 'skipped'] as const) {
+      await observer.finalizer({ ...checkpointFinalizerObservationForTest('safe', status),
+        ...(status === 'published' ? { ownerStageTimings: terminalTimings } : {}) })
+      assert.equal(access.finalizerFailure, null)
+      assert.equal(access.finalizerContainment, null)
+      assert.doesNotThrow(() => access.requireCheckpointFinalizersSafe())
+      await access.awaitCheckpointFinalizersSafe()
+    }
+    const timings = observations.filter(([row]) => row.source_method === 'rh_mission/owner_operation_timing')
+    assert.equal(timings.length, 1)
+    const [timing, timingEpoch] = timings[0]!
+    assert.equal(timing.kind, 'tool')
+    assert.equal(timingEpoch, binding.executiveEpochId)
+    assert.equal(timing.identity?.root_thread_id, binding.rootThreadId)
+    assert.equal(timing.identity?.operation_id, 'source-call')
+    assert.deepEqual(timing.details, { tool_name: 'rh_mission', timing_scope: 'checkpoint_invocation_terminal' })
+    assert.deepEqual(timing.contents, [{
+      content_key: `${binding.executiveEpochId}:${binding.rootThreadId}:source-call:owner-stage-timings:checkpoint_invocation_terminal`,
+      field: 'result', text: JSON.stringify({ owner_stage_timings: terminalTimings }),
+      update_mode: 'snapshot', complete: true,
+    }])
+    assert.deepEqual(harness.store.state, before)
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.authorizations, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries, [])
+  } finally { await activity.close(); await cleanup(harness) }
+})
+
+for (const phase of ['none', 'planned', 'authorized'] as const) {
+  test(`late unsafe source finalizer blocks admission with ${phase} successor and no live boundary`, async () => {
+    const harness = await createHarness([])
+    const host = createHost(harness)
+    const access = checkpointFinalizerHostAccessForTest(host)
+    access.state = await harness.store.load()
+    access.bridge = harness.bridge
+    const planned: NonNullable<MissionHostState['activeGoal']> = {
+      phase: 'planned', threadId: null, executiveEpochId: null,
+      objective: MISSION_OBJECTIVE, workspaceRoot: path.join(harness.config.goalsRoot, 'finalizer-successor'),
+      failureReason: null,
+    }
+    if (phase !== 'none') {
+      const active = { ...planned }
+      if (phase === 'authorized') {
+        const admitted = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
+        active.phase = 'authorized'
+        active.executiveEpochId = String(admitted.executive_epoch_id)
+      }
+      access.activeGoal = active
+      access.state.activeGoal = active
+    }
+    const binding = { rootThreadId: 'thread.source-predecessor', executiveEpochId: 'epoch.source-predecessor' }
+    const observer = access.checkpointSourceObserver(binding, rootGoalOperationContext(binding.rootThreadId), 'source-call')
+    assert.ok(observer.finalizer)
+    try {
+      const stateBefore = structuredClone(access.state)
+      const authorizationsBefore = [...harness.bridge.authorizations]
+      const finalizer = checkpointFinalizerObservationForTest('unsafe')
+      await observer.finalizer(finalizer)
+      assert.equal(access.finalizerFailure, finalizer.error)
+      assert.equal(access.finalizerContainment, null)
+      assert.throws(() => access.requireCheckpointFinalizersSafe(), GoalEpochMissionConsistencyError)
+      await assert.rejects(access.awaitCheckpointFinalizersSafe(), GoalEpochMissionConsistencyError)
+      await assert.rejects(access.authorizeEpoch(planned, harness.bridge.authorizationCut()), GoalEpochMissionConsistencyError)
+      await assert.rejects(host.onEpochIdentityMaterialized({
+        threadId: 'thread.not-admitted', workspaceRoot: planned.workspaceRoot,
+      }), GoalEpochMissionConsistencyError)
+      await assert.rejects(access.runEpoch(await harness.bridge.reconstruct()), GoalEpochMissionConsistencyError)
+      assert.deepEqual(access.state, stateBefore)
+      assert.deepEqual(harness.bridge.authorizations, authorizationsBefore)
+      assert.deepEqual(harness.bridge.bindings, [])
+      assert.deepEqual(harness.bridge.fences, [])
+      assert.deepEqual(harness.boundaryFactory.requests, [])
+      assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
+      assert.deepEqual(harness.boundaryFactory.boundaries, [])
+    } finally { await cleanup(harness) }
+  })
+}
+
+for (const mode of ['fresh_fence', 'cached_stop', 'false_success_fence'] as const) {
+  test(`late source finalizer contains the current bound successor through ${mode}`, async () => {
+    const harness = await createHarness([{ kind: 'recovery', stoppedStatus: 'paused', goalAbsent: true }])
+    const host = createHost(harness)
+    const access = checkpointFinalizerHostAccessForTest(host)
+    access.state = await harness.store.load()
+    access.bridge = harness.bridge
+    const source = { rootThreadId: 'thread.source-predecessor', executiveEpochId: 'epoch.source-predecessor' }
+    // Create the source observer before a different successor becomes current.
+    const observer = access.checkpointSourceObserver(source, rootGoalOperationContext(source.rootThreadId), 'old-source-call')
+    assert.ok(observer.finalizer)
+    try {
+      const current = await seedStoppedBoundEpoch(harness)
+      access.state = await harness.store.load()
+      access.activeGoal = access.state.activeGoal
+      assert.ok(access.activeGoal)
+      access.activeGoal.failureReason = null
+      const callbacks = access.callbacks()
+      const boundary = harness.boundaryFactory.create(access.activeGoal.workspaceRoot, callbacks)
+      access.activeBoundary = boundary
+      const owner: MissionOwnerBridge = harness.bridge
+      const fenceBindings: ExecutiveEpochBinding[] = []
+      const fence = owner.fenceMission.bind(owner)
+      owner.fenceMission = async (context, binding) => {
+        fenceBindings.push(structuredClone(binding))
+        if (mode === 'false_success_fence') {
+          harness.bridge.fences.push(structuredClone(context))
+          return { mission_id: harness.config.missionId, state: 'fenced' }
+        }
+        return fence(context, binding)
+      }
+      const stop = boundary.stopBoundedGoalEpoch.bind(boundary)
+      const selectedStops: Array<{ threadId: string; reason: GoalEpochStopReason }> = []
+      if (mode === 'fresh_fence') {
+        boundary.stopBoundedGoalEpoch = async (threadId, reason, recovery) => {
+          selectedStops.push({ threadId, reason })
+          // This recovery fixture has a bound stopped Goal, but no live turn.
+          await callbacks.onMissionFence({ threadId, turnId: null, reason, containmentScope: 'mission_fence' })
+          return stop(threadId, reason, recovery)
+        }
+      } else {
+        // This is an earned old local stop, deliberately reused without firing
+        // another callback. Its success flags do not establish a Mission fence.
+        const cached = await stop(current.rootThreadId, 'operator_stop')
+        boundary.stopBoundedGoalEpoch = async (threadId, reason) => {
+          selectedStops.push({ threadId, reason })
+          return cached
+        }
+      }
+      const finalizer = checkpointFinalizerObservationForTest(mode === 'fresh_fence' ? 'unsafe' : 'unverified')
+      const notification = Promise.resolve(observer.finalizer(finalizer))
+      if (mode === 'false_success_fence') {
+        await assert.rejects(notification, /durable Mission fence/)
+        await assert.rejects(access.awaitCheckpointFinalizersSafe(), /durable Mission fence/)
+        assert.equal(access.activeGoal?.threadId, current.rootThreadId)
+        assert.equal(access.activeGoal?.executiveEpochId, current.executiveEpochId)
+      } else {
+        await notification
+        await access.finalizerContainment
+        const reconstruction = await harness.bridge.reconstruct()
+        const opening = reconstruction.recovery_opening as JsonObject
+        const missionDelta = (opening.owner_deltas as JsonObject[]).find((delta) =>
+          (delta.current_reference as JsonObject).kind === 'mission')
+        assert.ok(missionDelta)
+        const mission = missionDelta.summary as JsonObject
+        assert.equal(mission.lifecycle, 'held')
+        assert.equal(mission.effective, false)
+        assert.equal(mission.fence_reason, 'revoked')
+      }
+      assert.deepEqual(selectedStops, [{ threadId: current.rootThreadId, reason: 'mission_consistency_failure' }])
+      assert.deepEqual(fenceBindings, [current])
+      assert.deepEqual(harness.bridge.fences, [{
+        threadId: current.rootThreadId, reason: 'mission_consistency_failure', containmentScope: 'mission_fence',
+      }])
+      assert.notEqual(current.rootThreadId, source.rootThreadId)
+      assert.notEqual(current.executiveEpochId, source.executiveEpochId)
+      assert.equal(access.finalizerFailure, finalizer.error)
+      assert.throws(() => access.requireCheckpointFinalizersSafe(), GoalEpochMissionConsistencyError)
+      assert.equal(harness.bridge.authorizations.length, 1)
+      assert.equal(harness.bridge.bindings.length, 1)
+      assert.deepEqual(harness.boundaryFactory.requests, [])
+      assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
+      assert.deepEqual(harness.bridge.semantics, [])
+    } finally {
+      await access.finalizerContainment?.catch(() => undefined)
+      await cleanup(harness)
+    }
+  })
+}
 
 test('checkpoint-source observation failure cannot change the checkpoint result or Host phase', async (t) => {
   const harness = await createHarness([

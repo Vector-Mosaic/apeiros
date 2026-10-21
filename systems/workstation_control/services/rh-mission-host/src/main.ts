@@ -81,7 +81,8 @@ const SAFE_SCIENTIFIC_CONTENT_FIELDS = new Set([
   'context.restrictions',
 ])
 
-type PendingForceStopReconciler = Pick<MissionHost, 'reconcilePendingExplicitForceStop'>
+type PendingForceStopReconciler = Pick<MissionHost, 'reconcilePendingExplicitForceStop'> &
+  Partial<Pick<MissionHost, 'close'>>
 
 export async function consumePendingForceStop(
   runtimeDir: string,
@@ -96,7 +97,22 @@ export async function consumePendingForceStop(
     }
     throw error
   }
-  await createHost().reconcilePendingExplicitForceStop()
+  const host = createHost()
+  let failure: unknown
+  let failed = false
+  try {
+    await host.reconcilePendingExplicitForceStop()
+  } catch (error) {
+    failed = true
+    failure = error
+  }
+  try {
+    await host.close?.()
+  } catch (error) {
+    failure = failed ? new AggregateError([failure, error], 'force-stop reconciliation and bridge close failed') : error
+    failed = true
+  }
+  if (failed) throw failure
   await fs.promises.unlink(markerPath)
 }
 
@@ -351,7 +367,7 @@ export function parseMissionHostInvocation(argv: readonly string[]): null | Read
 }
 
 export async function reconcileStoppedEpochAndReleaseLock(
-  host: Pick<MissionHost, 'reconcileStoppedEpoch'>,
+  host: Pick<MissionHost, 'reconcileStoppedEpoch'> & Partial<Pick<MissionHost, 'close'>>,
   expected: Parameters<MissionHost['reconcileStoppedEpoch']>[0],
   lock: Readonly<{ release(): Promise<void> }>,
 ): ReturnType<MissionHost['reconcileStoppedEpoch']> {
@@ -363,6 +379,12 @@ export async function reconcileStoppedEpochAndReleaseLock(
   } catch (error) {
     failed = true
     failure = error
+  }
+  try {
+    await host.close?.()
+  } catch (error) {
+    failure = failed ? new AggregateError([failure, error], 'stopped reconciliation and bridge close failed') : error
+    failed = true
   }
   try {
     await lock.release()
@@ -560,6 +582,14 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
   process.off('SIGINT', requestStop)
   process.off('SIGTERM', requestStop)
   process.off('SIGUSR2', requestForceStop)
+  // Owner children, including post-response checkpoint finalizers, outlive neither
+  // this transport nor the runtime lock. Diagnostics drain only after their terminal.
+  try {
+    await host.close()
+  } catch (error) {
+    failure = failed ? new AggregateError([failure, error], 'RH Mission Host failed during bridge close') : error
+    failed = true
+  }
   // Research and required containment have finished; diagnostic drain is bounded
   // independently and cannot turn their outcome into a Mission failure.
   let observationDrainTimer: NodeJS.Timeout | undefined

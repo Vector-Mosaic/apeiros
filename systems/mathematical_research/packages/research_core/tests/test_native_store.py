@@ -137,6 +137,162 @@ class NativeDescriptorTests(unittest.TestCase):
                 tuple(index.search_field(**arguments, fetch_limit=lambda: invalid))
             self.assertEqual(requests, [])
 
+    def _capture_batch_fixture(self, bodies, *, fragment_limit=65536, response_items=128, mutate=None):
+        # Transport fixture only: native tree/source authentication is covered
+        # separately by loaded-native tests, not this deliberately mocked bridge.
+        descriptor = dict(contract_version=1, prototype="rhx-index-v1",
+            projection_profile_digest="1" * 64, generation=1, root_digest="2" * 64)
+        references = [{"type": "json-value-v2", "utf8_bytes": len(body),
+            "sha256": native.hashlib.sha256(body).hexdigest(), "tree": {
+                "digest": "4" * 64, "height": 0, "count": 1, "first": [0] * 8, "last": [0] * 8}}
+            for body in bodies]
+        rows = [{"key": ["capture", f"capture.{number}", 1], "value": {
+            "reference": f"capture:capture.{number}@1", "payload_digest": "3" * 64,
+            "origin_commit": 1, "source_origin_commit": None,
+            "metadata": {"capture_descriptor": reference}, "positions": [], "field_length": 0}}
+            for number, reference in enumerate(references)]
+        by_digest = {reference["sha256"]: body for reference, body in zip(references, bodies)}
+        calls = []
+
+        def read(name, actual_descriptor, request):
+            self.assertEqual((name, actual_descriptor), ("rhx_read", descriptor))
+            calls.append(deepcopy(request))
+            if request["op"] in {"postings", "inventory_at_cut"}:
+                remaining = [row for row in rows if request["after"] is None
+                    or tuple(row["key"]) > tuple(request["after"])]
+                selected = remaining[:request["limit"]]
+                more = len(remaining) > len(selected)
+                return {"items": deepcopy(selected), "has_more": more,
+                    "next_after": selected[-1]["key"] if more else None}
+            if request["op"] == "field_positions":
+                return {"positions": [1], "has_more": False, "next_after": None}
+            self.assertEqual(set(request), {"op", "requests", "max_output_bytes"})
+            self.assertEqual((request["op"], request["max_output_bytes"]), ("json_values", 1048576))
+            self.assertTrue(1 <= len(request["requests"]) <= 128)
+            items, cursor = [], None
+            for number, selected in enumerate(request["requests"]):
+                self.assertEqual(set(selected), {"reference", "offset"})
+                reference, offset = selected["reference"], selected["offset"]
+                raw = by_digest[reference["sha256"]][offset:offset + fragment_limit]
+                following = offset + len(raw)
+                more = following < reference["utf8_bytes"]
+                items.append({"request_index": number, "offset": offset, "body_hex": raw.hex(),
+                    "total_bytes": reference["utf8_bytes"], "sha256": reference["sha256"],
+                    "has_more": more, "next_offset": following if more else None})
+                cursor = ({"request_index": number, "offset": following} if more else
+                    {"request_index": number + 1, "offset": request["requests"][number + 1]["offset"]}
+                    if number + 1 < len(request["requests"]) else None)
+                if more or len(items) == response_items:
+                    break
+            result = {"items": items, "next": cursor}
+            if mutate is not None:
+                mutate(result)
+            return result
+
+        bridge = SimpleNamespace(connection=None, profile_digest="1" * 64, call=read)
+        return native.NativeIndex(bridge, descriptor, source_cut=5), calls, rows, references
+
+    def test_capture_descriptor_postings_batches_and_resumes_json_fragments(self):
+        small = b'{"kind":"small"}'
+        # The 64 KiB transport boundary splits the UTF-8 scalar, not its value.
+        large = b'{"text":"' + b'x' * 65526 + '\u03b1'.encode() + b'"}'
+        self.assertEqual(large[65535:65537], '\u03b1'.encode())
+        bodies = [small, large, small, b'{"kind":"last"}']
+        index, calls, rows, _ = self._capture_batch_fixture(bodies)
+        rows[-1]["value"].update(positions=[0], field_length=3)
+        rows[-1]["native_positions"] = {"source": "4" * 64, "field": "content", "query": "xx", "after": 0}
+        directory = ("owner_inventory", "project", "mission", "current_at_cut", "root", "capture")
+        demand = 3
+        with closing(index.capture_descriptor_postings(directory, fetch_limit=lambda: demand)) as stream:
+            first = next(stream)
+            self.assertEqual([call["op"] for call in calls], ["inventory_at_cut", "json_values"])
+            demand = 1
+            observed = [first, *stream]
+        self.assertEqual([row.metadata["capture_descriptor"] for row in observed],
+            [json.loads(body) for body in bodies])
+        self.assertEqual(observed[-1].positions, (0, 1))
+        inventory = [call for call in calls if call["op"] == "inventory_at_cut"]
+        self.assertEqual([call["limit"] for call in inventory], [3, 1])
+        self.assertTrue(all(call["cut"] == 5 for call in inventory))
+        self.assertEqual(inventory[1]["after"], rows[2]["key"])
+        batches = [call["requests"] for call in calls if call["op"] == "json_values"]
+        self.assertEqual([len(batch) for batch in batches], [3, 2, 1])
+        self.assertEqual(batches[1][0], {"reference": batches[0][1]["reference"], "offset": 65536})
+        self.assertEqual(batches[1][1], batches[0][2])
+
+        # A completed-prefix byte-budget stop resumes at the next original
+        # request, which becomes ordinal zero in the following request array.
+        index, calls, _, _ = self._capture_batch_fixture([small, small], response_items=1)
+        self.assertEqual(len(tuple(index.capture_descriptor_postings(directory))), 2)
+        self.assertEqual([len(call["requests"]) for call in calls if call["op"] == "json_values"], [2, 1])
+        index, calls, _, _ = self._capture_batch_fixture(bodies)
+        with closing(index.capture_descriptor_postings(directory, fetch_limit=lambda: 1)) as stream:
+            next(stream)
+        self.assertEqual([call["op"] for call in calls], ["inventory_at_cut", "json_values"])
+        index, calls, _, _ = self._capture_batch_fixture([small])
+        index.source_cut = None
+        self.assertEqual(len(tuple(index.capture_descriptor_postings(directory, fetch_limit=lambda: 1000))), 1)
+        self.assertEqual((calls[0]["op"], calls[0]["limit"]), ("postings", 128))
+        for invalid in (0, -1, True):
+            index, calls, _, _ = self._capture_batch_fixture([small])
+            with self.subTest(demand=invalid), self.assertRaisesRegex(ValueError, "fetch demand"):
+                tuple(index.capture_descriptor_postings(directory, fetch_limit=lambda: invalid))
+            self.assertEqual(calls, [])
+
+    def test_capture_descriptor_postings_rejects_invalid_json_value_responses(self):
+        body = b'{"kind":"small"}'
+        changes = [
+            ("ordinal", {"request_index": 1}), ("boolean ordinal", {"request_index": False}),
+            ("offset", {"offset": 1}), ("boolean offset", {"offset": False}),
+            ("total", {"total_bytes": len(body) + 1}), ("boolean total", {"total_bytes": True}),
+            ("sha", {"sha256": "0" * 64}),
+            ("empty", {"body_hex": ""}), ("oversized", {"body_hex": "00" * 65537}),
+            ("malformed hex", {"body_hex": "gg"}), ("spaced hex", {"body_hex": "7b 7d"}),
+            ("uppercase hex", {"body_hex": body.hex().upper()}),
+            ("boolean flag", {"has_more": 0}), ("completed offset", {"next_offset": len(body)}),
+            ("corrupt bytes", {"body_hex": (b' ' + body[1:]).hex()}),
+        ]
+        for label, change in changes:
+            with self.subTest(fault=label):
+                index, _, _, references = self._capture_batch_fixture([body],
+                    mutate=lambda page, change=change: page["items"][0].update(change))
+                with self.assertRaises(ValueError):
+                    tuple(index._json_values(references))
+        for label, mutate in (
+                ("empty response", lambda page: page.update(items=[], next={"request_index": 0, "offset": 0})),
+                ("extra envelope", lambda page: page.update(extra=True)),
+                ("extra item", lambda page: page["items"][0].update(extra=True)),
+                ("wrong next", lambda page: page.update(next={"request_index": 0, "offset": 0})),
+                ("boolean next", lambda page: page.update(next={"request_index": False, "offset": 0}))):
+            with self.subTest(fault=label):
+                index, _, _, references = self._capture_batch_fixture([body], mutate=mutate)
+                with self.assertRaises(ValueError):
+                    tuple(index._json_values(references))
+        # Preserve the shared decoder's distinct failures, also exposed by
+        # the existing single-descriptor _posting path; do not normalize them.
+        from research_core.json_support import DuplicateKeyError
+        for invalid, expected_error in (
+                (b'{"a":1,"a":2}', DuplicateKeyError),
+                (b'[]', TypeError),
+                (b'{"a":"\xff"}', UnicodeDecodeError)):
+            with self.subTest(invalid_json=invalid):
+                index, _, _, references = self._capture_batch_fixture([invalid])
+                with self.assertRaises(expected_error):
+                    tuple(index._json_values(references))
+        index, _, _, references = self._capture_batch_fixture([body, body], fragment_limit=1,
+            mutate=lambda page: page["items"].append({**page["items"][0], "request_index": 1}))
+        with self.assertRaisesRegex(ValueError, "item cursor"):
+            tuple(index._json_values(references))
+        index, _, _, references = self._capture_batch_fixture([body], fragment_limit=1,
+            mutate=lambda page: page["items"][0].update(next_offset=True))
+        with self.assertRaisesRegex(ValueError, "item cursor"):
+            tuple(index._json_values(references))
+        maximum_fragment = b'{"x":"' + b'x' * 65528 + b'"}'
+        self.assertEqual(len(maximum_fragment), 65536)
+        index, _, _, references = self._capture_batch_fixture([maximum_fragment] * 8)
+        with self.assertRaisesRegex(ValueError, "byte budget"):
+            tuple(index._json_values(references))
+
     def test_schema_omits_only_the_derived_index_and_is_closed(self):
         scientific = profile.scientific_schema_objects()
         self.assertFalse(any(row["name"].startswith("rhx_") for row in scientific))
@@ -566,6 +722,62 @@ class NativeStoreColdOpenTests(unittest.TestCase):
             with fixture.store.direct_recovery_read_scope():
                 self.assertEqual(profile.witness(fixture.store._direct_recovery_read_connection.get()), introduction)
             self.assertEqual(witnesses.call_count, 2)
+
+    def test_host_setup_snapshot_is_single_connection_and_releases_before_next_cut(self):
+        fixture, _introduction = self._profile_read_fixture()
+        prior = fixture.store.read_context_revision("context.profile-read")
+        metadata = fixture.store.read_metadata()
+        fixture.lease = fixture.store.claim_writer(
+            owner="setup-snapshot-test", creation_basis="setup-snapshot-test",
+            expected_project_commit=metadata["current_project_commit"],
+            expected_root_digest=metadata["current_root_digest"],
+            expected_canonical_authority_digest=metadata["canonical_authority_digest"],
+        )
+        with mock.patch.object(store_module, "open_snapshot_connection",
+                               wraps=store_module.open_snapshot_connection) as opened:
+            with store_module.WorkspaceStore.open_read_setup(fixture.store.paths) as reader:
+                connection = reader._direct_recovery_read_connection.get()
+                self.assertIsNotNone(connection)
+                before = reader.read_metadata()
+                self.assertEqual(reader.read_context_revision("context.profile-read"), prior)
+                self.assertEqual(reader.read_metadata(), before)
+                self.assertEqual(opened.call_count, 1)
+                with self.assertRaises(store_module.WorkspaceIntegrityError):
+                    with reader._connection(read_only=False):
+                        self.fail("setup admitted a write")
+                with self.assertRaises(store_module.WorkspaceIntegrityError):
+                    with reader.direct_recovery_read_scope():
+                        self.fail("setup admitted nested semantic snapshot")
+                fixture._commit_context(
+                    context_id="context.profile-read", payload={"purpose": "fresh later cut"},
+                    command_id="native.setup-snapshot.successor",
+                    expected_revision=prior["revision"], expected_digest=prior["payload_digest"],
+                )
+                self.assertEqual(reader.read_metadata(), before)
+                self.assertEqual(reader.read_context_revision("context.profile-read"), prior)
+            self.assertIsNone(reader._direct_recovery_read_connection.get())
+            self.assertIsNone(profile._DIRECT_READ_PROOFS.get())
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+            with reader.direct_recovery_read_scope():
+                self.assertEqual(reader.read_metadata()["current_project_commit"],
+                                 before["current_project_commit"] + 1)
+                self.assertEqual(reader.read_context_revision("context.profile-read")["revision"],
+                                 prior["revision"] + 1)
+
+    def test_host_setup_snapshot_closes_after_binding_exception(self):
+        fixture, _introduction = self._profile_read_fixture()
+        with self.assertRaisesRegex(RuntimeError, "binding failed"):
+            with store_module.WorkspaceStore.open_read_setup(fixture.store.paths) as reader:
+                connection = reader._direct_recovery_read_connection.get()
+                reader.read_metadata()
+                raise RuntimeError("binding failed")
+        self.assertIsNone(reader._direct_recovery_read_connection.get())
+        self.assertIsNone(profile._DIRECT_READ_PROOFS.get())
+        with self.assertRaises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+        with reader.direct_recovery_read_scope():
+            self.assertTrue(reader.read_metadata())
 
     def test_direct_snapshot_profile_preserves_external_wal_commit(self):
         fixture, introduction = self._profile_read_fixture()
@@ -1126,6 +1338,265 @@ class NativeStoreColdOpenTests(unittest.TestCase):
             connection.execute("COMMIT")
         self.assertEqual(frozen.connection.execute(
             "SELECT utf8 FROM rebuild_source_field WHERE source_id=? AND field_no=2", (source_id,)).fetchone()[0], raw)
+
+
+@unittest.skipUnless(os.environ.get("RH_NATIVE_INDEX_LIBRARY") and os.environ.get("RH_NATIVE_INDEX_SHA256"),
+                     "requires the exact staging-admitted native library")
+class NativePageSqlLoadedTests(unittest.TestCase):
+    """Loaded page SQL lifetime guards, not a full Store/scale qualification.
+
+    Reuse the disposable native import fixture and the serving save producer.
+    The enclosing SQLite transaction remains the test's owner; no production
+    test opcode, alternate SQL implementation or invented Store cut is used.
+    """
+    _PREFIX = "ordinary_page_sql_statement_"
+    _TABLES = ("rhx_index_meta", "rhx_index_pages", "rhx_index_blobs", "rhx_index_blob_refs")
+
+    def _connection(self, path):
+        connection = schema._connect_workspace(path)
+        self.addCleanup(connection.close)
+        return connection, native.attach(connection)
+
+    def _fixture(self, count=4):
+        from test_owner_content_rust_engine_prototype import _source
+
+        temporary = tempfile.TemporaryDirectory(prefix="native-page-sql-")
+        self.addCleanup(temporary.cleanup)
+        path = Path(temporary.name) / "fixture.sqlite3"
+        connection, bridge = self._connection(path)
+        sources = [_source(f"page-sql-{number:03}-" + "x" * 96, 1,
+            "shared page SQL fixture original") for number in range(count)]
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            def send(value):
+                return json.loads(connection.execute(
+                    "SELECT rhx_import(?)", (json.dumps(value),)).fetchone()[0])
+            send({"action": "begin"})
+            for offset in range(0, count, 8):
+                batch = [native._source(source) for source in sources[offset:offset + 8]]
+                descriptor = send({"action": "append", "retained": batch, "current": batch})
+            bridge.call("rhx_finalize", None, descriptor)
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            bridge.call("rhx_abort")
+            raise
+        return path, connection, bridge, descriptor, sources
+
+    def _stats(self, bridge):
+        counters = bridge.call("rhx_stats")["counters"]
+        values = {name: counters.get(self._PREFIX + name, 0)
+                  for name in ("prepares", "reuses", "errors", "finalizes")}
+        for value in values.values():
+            self.assertIs(type(value), int)
+            self.assertGreaterEqual(value, 0)
+        # Every callback has returned before this ordinary stats call. This
+        # includes error exits: no SQL handle may remain on Stage or State.
+        self.assertEqual(values["prepares"], values["finalizes"])
+        return values
+
+    def _query(self, bridge, descriptor):
+        return bridge.call("rhx_read", descriptor, {"op": "postings",
+            "directory": ["owner_inventory", "project", "mission", "current_at_cut", "root", "context"],
+            "after": None, "reverse": False, "limit": 128})
+
+    def _keys(self, page):
+        self.assertFalse(page["has_more"])
+        self.assertIsNone(page["next_after"])
+        return [tuple(row["key"]) for row in page["items"]]
+
+    def _snapshot(self, connection):
+        return {table: tuple(tuple(row) for row in connection.execute(
+            f"SELECT * FROM {table} ORDER BY 1")) for table in self._TABLES}
+
+    def _replacement(self, source):
+        from test_owner_content_rust_engine_prototype import _source
+        from research_core.owner_content_access import OwnerContentDelta
+
+        new = _source(source.identity, 2, "shared page SQL fixture replacement")
+        return new, OwnerContentDelta(removed_current=(source,),
+            added_current=(new,), added_retained=(new,))
+
+    def test_page_sql_reuses_within_callback_and_isolates_connections(self):
+        # A bounded multi-leaf inventory gives the same durable-select template
+        # multiple different IDs in ONE actual rhx_read callback.
+        path, connection, bridge, descriptor, sources = self._fixture(count=48)
+        before = self._stats(bridge)
+        expected = self._query(bridge, descriptor)
+        self.assertEqual(self._keys(expected), sorted(
+            (source.kind, source.identity, source.revision) for source in sources))
+        after = self._stats(bridge)
+        self.assertEqual(after["prepares"] - before["prepares"], 1)
+        self.assertGreater(after["reuses"], before["reuses"])
+        self.assertEqual(after["errors"], before["errors"])
+        for _ in range(2):
+            previous = self._stats(bridge)
+            self.assertEqual(self._query(bridge, descriptor), expected)
+            current = self._stats(bridge)
+            # Same connection does not retain a prepared statement between
+            # callbacks, even after successful repeated reads of identical IDs.
+            self.assertEqual(current["prepares"] - previous["prepares"], 1)
+            self.assertGreater(current["reuses"], previous["reuses"])
+            self.assertEqual(current["errors"], previous["errors"])
+        _, cold = self._connection(path)
+        self.assertEqual(self._stats(cold), dict(prepares=0, reuses=0, errors=0, finalizes=0))
+        self.assertEqual(self._query(cold, descriptor), expected)
+        cold_stats = self._stats(cold)
+        self.assertEqual(cold_stats["prepares"], 1)
+        self.assertGreater(cold_stats["reuses"], 0)
+        self.assertEqual(cold_stats["errors"], 0)
+        self.assertEqual(self._stats(bridge), current)
+
+    def test_page_sql_overlay_and_tombstone_precedence(self):
+        _, connection, bridge, descriptor, sources = self._fixture()
+        initial_rows = self._snapshot(connection)
+        original_page = self._query(bridge, descriptor)
+        manifest = json.loads(connection.execute(
+            "SELECT manifest FROM rhx_index_meta WHERE singleton=1").fetchone()[0])
+        ordinary_root = manifest["roots"]["ordinary"]["id"]
+        durable_body = connection.execute(
+            "SELECT body FROM rhx_index_pages WHERE id=?", (ordinary_root,)).fetchone()[0]
+        new, delta = self._replacement(sources[0])
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            successor = native._apply_delta_stream(bridge.save_content, descriptor, delta, store_cut=None)
+            staged = connection.execute(
+                "SELECT body,removed FROM temp.rhx_stage_pages WHERE id=?", (ordinary_root,)).fetchone()
+            self.assertIsNotNone(staged)
+            self.assertEqual(staged[1], 0)
+            self.assertNotEqual(staged[0], durable_body)
+            expected = self._query(bridge, successor)
+            self.assertEqual(self._keys(expected), sorted(
+                (source.kind, source.identity, source.revision) for source in [new, *sources[1:]]))
+            self._stats(bridge)
+            # The real successor can read its staged root despite corrupted
+            # durable bytes under the SAME physical ID. A predecessor read must
+            # still authenticate those durable bytes, not borrow the overlay.
+            connection.execute("SAVEPOINT page_sql_durable_fault")
+            try:
+                self.assertEqual(connection.execute(
+                    "UPDATE rhx_index_pages SET body=x'000102' WHERE id=?", (ordinary_root,)).rowcount, 1)
+                self.assertEqual(self._query(bridge, successor), expected)
+                with self.assertRaises(sqlite3.DatabaseError):
+                    self._query(bridge, descriptor)
+                self._stats(bridge)
+            finally:
+                connection.execute("ROLLBACK TO page_sql_durable_fault")
+                connection.execute("RELEASE page_sql_durable_fault")
+            connection.execute("SAVEPOINT page_sql_tombstone_fault")
+            try:
+                self.assertEqual(connection.execute(
+                    "UPDATE temp.rhx_stage_pages SET body=x'',removed=1 WHERE id=?",
+                    (ordinary_root,)).rowcount, 1)
+                before_error = self._stats(bridge)
+                with self.assertRaisesRegex(sqlite3.DatabaseError, "retired native page"):
+                    self._query(bridge, successor)
+                after_error = self._stats(bridge)
+                self.assertEqual(after_error["errors"] - before_error["errors"], 1)
+                self.assertGreater(after_error["prepares"], before_error["prepares"])
+                # Durable data remains valid: the tombstone cannot fall back to
+                # it merely because the prepared overlay SELECT returned a row.
+                self.assertEqual(self._query(bridge, descriptor), original_page)
+            finally:
+                connection.execute("ROLLBACK TO page_sql_tombstone_fault")
+                connection.execute("RELEASE page_sql_tombstone_fault")
+            self.assertEqual(self._query(bridge, successor), expected)
+            self._stats(bridge)
+        finally:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            bridge.call("rhx_abort")
+        self.assertEqual(self._snapshot(connection), initial_rows)
+        self.assertEqual(self._query(bridge, descriptor), original_page)
+        self._stats(bridge)
+
+    def test_page_sql_failed_write_clears_and_rolls_back(self):
+        path, connection, bridge, descriptor, sources = self._fixture()
+        initial_rows = self._snapshot(connection)
+        original_page = self._query(bridge, descriptor)
+        new, delta = self._replacement(sources[0])
+        before_error = self._stats(bridge)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            # Existing SQLite fault injection, not a native test-only opcode.
+            # Returning SQLITE_DONE with zero changed rows must still fail the
+            # ordinary fixed-template stage write's exact-rowcount contract.
+            connection.execute("CREATE TEMP TRIGGER refuse_page_sql BEFORE INSERT ON temp.rhx_stage_pages "
+                "BEGIN SELECT RAISE(IGNORE); END")
+            with self.assertRaisesRegex(sqlite3.DatabaseError, "affected 0 rows"):
+                native._apply_delta_stream(bridge.save_content, descriptor, delta, store_cut=None)
+            failed = self._stats(bridge)
+            self.assertEqual(failed["errors"] - before_error["errors"], 1)
+            self.assertGreater(failed["prepares"], before_error["prepares"])
+        finally:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            bridge.call("rhx_abort")
+        self.assertEqual(self._snapshot(connection), initial_rows)
+        self.assertEqual(self._query(bridge, descriptor), original_page)
+        self.assertFalse(bridge.call("rhx_stats")["staged"])
+        from research_core.owner_content_access import OwnerContentDelta
+        removal = OwnerContentDelta(removed_current=tuple(sources), removed_retained=tuple(sources))
+        for reject_retire in (False, True):
+            with self.subTest(reject_retire=reject_retire):
+                retirement_before = self._stats(bridge)
+                retired_before = bridge.call("rhx_stats")["counters"].get("page_retirements_staged", 0)
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    if reject_retire:
+                        # Put remains allowed. Only the genuine Retire template
+                        # can encounter this zero-row result for a tombstone.
+                        connection.execute("CREATE TEMP TRIGGER refuse_page_sql_retire "
+                            "BEFORE INSERT ON temp.rhx_stage_pages WHEN NEW.removed=1 "
+                            "BEGIN SELECT RAISE(IGNORE); END")
+                        with self.assertRaisesRegex(sqlite3.DatabaseError, "affected 0 rows"):
+                            native._apply_delta_stream(bridge.save_content, descriptor, removal, store_cut=None)
+                    else:
+                        emptied = native._apply_delta_stream(
+                            bridge.save_content, descriptor, removal, store_cut=None)
+                        self.assertEqual(self._keys(self._query(bridge, emptied)), [])
+                        self.assertGreater(connection.execute(
+                            "SELECT count(*) FROM temp.rhx_stage_pages WHERE removed=1").fetchone()[0], 0)
+                        self.assertGreater(bridge.call("rhx_stats")["counters"].get(
+                            "page_retirements_staged", 0), retired_before)
+                    retirement_after = self._stats(bridge)
+                    self.assertGreater(retirement_after["prepares"], retirement_before["prepares"])
+                    self.assertEqual(retirement_after["errors"] - retirement_before["errors"],
+                                     int(reject_retire))
+                finally:
+                    if connection.in_transaction:
+                        connection.execute("ROLLBACK")
+                    bridge.call("rhx_abort")
+                # Neither successful staged retirement nor a failed Retire can
+                # escape the enclosing rollback or contaminate the next call.
+                self.assertEqual(self._snapshot(connection), initial_rows)
+                self.assertEqual(self._query(bridge, descriptor), original_page)
+                self._stats(bridge)
+        retry_before = self._stats(bridge)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            successor = native._apply_delta_stream(bridge.save_content, descriptor, delta, store_cut=None)
+            expected = self._query(bridge, successor)
+            self.assertEqual(self._keys(expected), sorted(
+                (source.kind, source.identity, source.revision) for source in [new, *sources[1:]]))
+            self._stats(bridge)
+            bridge.call("rhx_finalize", descriptor, successor)
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            bridge.call("rhx_abort")
+            raise
+        completed = self._stats(bridge)
+        self.assertGreater(completed["prepares"], retry_before["prepares"])
+        self.assertGreater(completed["reuses"], retry_before["reuses"])
+        self.assertEqual(completed["errors"], retry_before["errors"])
+        _, cold = self._connection(path)
+        self.assertEqual(self._stats(cold), dict(prepares=0, reuses=0, errors=0, finalizes=0))
+        self.assertEqual(self._query(cold, successor), expected)
+        self._stats(cold)
+        self.assertFalse(cold.call("rhx_stats")["staged"])
 
 
 if __name__ == "__main__":

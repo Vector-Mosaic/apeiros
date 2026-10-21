@@ -166,3 +166,21 @@ pub unsafe extern "C" fn rhx_buffer_free(pointer: *mut u8, length: usize) {
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer, length)) });
     }
 }
+
+/// Internal C-shim helper: one fixed checkpoint witness block, never a database
+/// handle or a whole-file allocation. The shim supplies 4096 readable bytes and
+/// 32 writable output bytes; its hidden ELF declaration keeps this DSO-local.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rhx_checkpoint_block_sha256(block: *const u8, digest: *mut u8) -> c_int {
+    if block.is_null() || digest.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        use sha2::{Digest, Sha256};
+        let bytes = unsafe { std::slice::from_raw_parts(block, 4096) };
+        let hashed = Sha256::digest(bytes);
+        unsafe { std::ptr::copy_nonoverlapping(hashed.as_ptr(), digest, 32) };
+        1
+    }))
+    .unwrap_or(0)
+}

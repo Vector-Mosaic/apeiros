@@ -146,6 +146,9 @@ for (const operationFails of [false, true]) {
           if (operationFails) throw operationError
           return result
         },
+        async close() {
+          calls.push('close')
+        },
       }, expected, {
         async release() {
           calls.push('release')
@@ -166,9 +169,76 @@ for (const operationFails of [false, true]) {
           return true
         })
       }
-      assert.deepEqual(calls, ['reconcile', 'release'])
+      assert.deepEqual(calls, ['reconcile', 'close', 'release'])
     })
   }
+}
+
+test('stopped reconciliation waits for bridge close before releasing its runtime lock', async () => {
+  const expected = { executiveEpochId: `epoch:${'a'.repeat(64)}`, rootThreadId: 'feedface-a381-7d82-88c1-5e3efff4d96f' }
+  const result = { ...expected, state: 'failed_before_checkpoint' as const,
+    checkpointId: null, failureReason: 'mission_consistency_failure' }
+  const calls: string[] = []
+  let enteredClose!: () => void
+  const closeEntered = new Promise<void>((resolve) => { enteredClose = resolve })
+  let finishClose!: () => void
+  const mayClose = new Promise<void>((resolve) => { finishClose = resolve })
+  let settled = false
+  const pending = reconcileStoppedEpochAndReleaseLock({
+    async reconcileStoppedEpoch(actual) {
+      assert.deepEqual(actual, expected)
+      calls.push('reconcile')
+      return result
+    },
+    async close() {
+      calls.push('close-start')
+      enteredClose()
+      await mayClose
+      calls.push('close-finished')
+    },
+  }, expected, {
+    async release() { calls.push('release') },
+  }).then((value) => { settled = true; return value })
+  await closeEntered
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(settled, false)
+  assert.deepEqual(calls, ['reconcile', 'close-start'])
+  finishClose()
+  assert.equal(await pending, result)
+  assert.deepEqual(calls, ['reconcile', 'close-start', 'close-finished', 'release'])
+})
+
+for (const operationFails of [false, true]) {
+  test(`stopped reconciliation preserves bridge close failure after operation failure=${operationFails}`, async () => {
+    const expected = { executiveEpochId: `epoch:${'a'.repeat(64)}`, rootThreadId: 'feedface-a381-7d82-88c1-5e3efff4d96f' }
+    const result = { ...expected, state: 'failed_before_checkpoint' as const,
+      checkpointId: null, failureReason: 'mission_consistency_failure' }
+    const operationError = new GoalEpochMissionConsistencyError('PRIVATE_RECONCILIATION_FAILURE')
+    const closeError = new Error('PRIVATE_BRIDGE_CLOSE_FAILURE')
+    const calls: string[] = []
+    await assert.rejects(reconcileStoppedEpochAndReleaseLock({
+      async reconcileStoppedEpoch() {
+        calls.push('reconcile')
+        if (operationFails) throw operationError
+        return result
+      },
+      async close() {
+        calls.push('close')
+        throw closeError
+      },
+    }, expected, {
+      async release() { calls.push('release') },
+    }), (error: unknown) => {
+      if (operationFails) {
+        assert.ok(error instanceof AggregateError)
+        assert.deepEqual(error.errors, [operationError, closeError])
+      } else {
+        assert.equal(error, closeError)
+      }
+      return true
+    })
+    assert.deepEqual(calls, ['reconcile', 'close', 'release'])
+  })
 }
 
 test('fatal containment aggregate logs retain original typed failure and safe owner code without private content', () => {
@@ -504,6 +574,86 @@ test('failed pending force reconciliation retains the marker and does not create
     await fs.promises.rm(root, { recursive: true, force: true })
   }
 })
+
+test('pending force reconciliation retains its marker until bridge close finishes', async () => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-force-close-order-'))
+  const markerPath = path.join(root, 'force-stop.pending')
+  const calls: string[] = []
+  let enteredClose!: () => void
+  const closeEntered = new Promise<void>((resolve) => { enteredClose = resolve })
+  let finishClose!: () => void
+  const mayClose = new Promise<void>((resolve) => { finishClose = resolve })
+  let settled = false
+  await fs.promises.writeFile(markerPath, '', { flag: 'wx' })
+  try {
+    const pending = consumePendingForceStop(root, () => {
+      calls.push('create')
+      return {
+        async reconcilePendingExplicitForceStop() {
+          calls.push('reconcile')
+        },
+        async close() {
+          calls.push('close-start')
+          enteredClose()
+          await mayClose
+          calls.push('close-finished')
+        },
+      }
+    }).then(() => { settled = true })
+    await closeEntered
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(settled, false)
+    assert.deepEqual(calls, ['create', 'reconcile', 'close-start'])
+    assert.equal(fs.existsSync(markerPath), true)
+    finishClose()
+    await pending
+    assert.deepEqual(calls, ['create', 'reconcile', 'close-start', 'close-finished'])
+    assert.equal(fs.existsSync(markerPath), false)
+    await consumePendingForceStop(root, () => assert.fail('consumed marker created another Host'))
+  } finally {
+    finishClose()
+    await fs.promises.rm(root, { recursive: true, force: true })
+  }
+})
+
+for (const operationFails of [false, true]) {
+  test(`pending force reconciliation preserves its marker on bridge close failure after operation failure=${operationFails}`, async () => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-force-close-failure-'))
+    const markerPath = path.join(root, 'force-stop.pending')
+    const operationError = new Error('PRIVATE_FORCE_RECONCILIATION_FAILURE')
+    const closeError = new Error('PRIVATE_BRIDGE_CLOSE_FAILURE')
+    const calls: string[] = []
+    try {
+      await fs.promises.writeFile(markerPath, '', { flag: 'wx' })
+      await assert.rejects(consumePendingForceStop(root, () => {
+        calls.push('create')
+        return {
+          async reconcilePendingExplicitForceStop() {
+            calls.push('reconcile')
+            if (operationFails) throw operationError
+          },
+          async close() {
+            calls.push('close')
+            throw closeError
+          },
+        }
+      }), (error: unknown) => {
+        if (operationFails) {
+          assert.ok(error instanceof AggregateError)
+          assert.deepEqual(error.errors, [operationError, closeError])
+        } else {
+          assert.equal(error, closeError)
+        }
+        return true
+      })
+      assert.deepEqual(calls, ['create', 'reconcile', 'close'])
+      assert.equal(fs.existsSync(markerPath), true)
+      assert.equal(await fs.promises.readFile(markerPath, 'utf8'), '')
+    } finally {
+      await fs.promises.rm(root, { recursive: true, force: true })
+    }
+  })
+}
 
 test('checkpoint-stop intent is consumed exactly once from a regular marker', async () => {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-checkpoint-stop-intent-'))

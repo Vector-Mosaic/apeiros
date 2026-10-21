@@ -23,7 +23,7 @@ from .owner_content_projection import (
     current_checkpoint_fields, project_delegated_artifact_fields,
     project_delegated_capture_fields, project_delegated_owner_fields,
     project_root_capture_fields, project_root_owner_fields,
-    validate_capture_custody_metadata,
+    validate_capture_custody_metadata, validate_root_capture_descriptor,
 )
 
 
@@ -484,6 +484,7 @@ def query_capture_descriptor_page(
     page_size: int, examination_limit: int,
     prepare_descriptor: Callable[[Mapping[str, Any], int], Mapping[str, Any]],
     matches: Callable[[Mapping[str, Any]], bool],
+    batch_descriptors: bool = False,
 ) -> Mapping[str, Any]:
     """Page existing sealed Capture metadata without reconstructing Mission history.
 
@@ -508,13 +509,54 @@ def query_capture_descriptor_page(
         raise ValueError("Capture descriptor continuation has an invalid identity/cut")
     directory = inventory_directory_key(project_id, mission_id, "current_at_cut", "root", "capture")
     seek = None if after_key is None else ("capture", after_key[1], descriptor_authentication_commit)
+    # Capture identities are immutable and remain in the authenticated current
+    # directory. Keep its ordered walk and select an older occurrence below
+    # only when the current projection crosses the requested cut. Descriptor
+    # batching must not turn this into repeated temporal-population scans.
     index = _index(connection, descriptor)
     items: list[Mapping[str, Any]] = []
+    selected_sources: list[tuple[Mapping[str, Any], int, Mapping[str, Any]]] = []
     last_key = after_key
-    with index.operation(), closing(index.postings(directory, after=seek)) as stream:
+    examined_count = 0
+
+    def finish(*, has_more: bool) -> Mapping[str, Any]:
+        # Both Store callers hold one immutable direct-read snapshot. Populate
+        # its existing full-custody cache in batches, then retain every exact
+        # reference and selected-descriptor check performed by the single read.
+        # Filter misses and the pagination lookahead never enter this batch.
+        if selected_sources:
+            from . import workspace_store as store
+            store._validated_raw_capture_reads_from_connection(
+                connection, project_id=project_id,
+                capture_ids=tuple(reference["identity"] for reference, _, _ in selected_sources),
+            )
+            for reference, origin, selected in selected_sources:
+                capture, source_origin = read_authenticated_capture_custody(
+                    connection, project_id=project_id, reference=reference,
+                )
+                if (
+                    capture["mission_id"] != mission_id or source_origin != origin
+                    or capture.get("capture_kind") != selected["capture_kind"]
+                    or capture.get("executive_epoch_id") != selected["origin_epoch_id"]
+                ):
+                    _integrity("Capture descriptor differs from exact source custody")
+        return {"items": items, "next_after": list(last_key) if has_more else None,
+                "has_more": has_more}
+
+    def fetch_limit() -> int:
+        return min(page_size - len(items) + 1, examination_limit - examined_count + 1, 128)
+
+    from .native_store import is_native_descriptor
+    postings = (
+        index.capture_descriptor_postings(directory, after=seek, fetch_limit=fetch_limit)
+        if batch_descriptors and is_native_descriptor(descriptor)
+        else index.postings(directory, after=seek)
+    )
+    with index.operation(), closing(postings) as stream:
         for examined, current in enumerate(stream):
             if examined == examination_limit:
-                return {"items": items, "next_after": list(last_key), "has_more": True}
+                return finish(has_more=True)
+            examined_count = examined + 1
             identity = current.key[1]
             reference = {"kind": "capture", "identity": identity, "revision": 0,
                          "payload_sha256": current.payload_digest}
@@ -547,7 +589,7 @@ def query_capture_descriptor_page(
             if not isinstance(selected, Mapping):
                 _integrity("Capture inventory has no authenticated descriptor")
             try:
-                project_root_capture_fields(selected)
+                validate_root_capture_descriptor(selected)
             except (TypeError, ValueError, KeyError):
                 _integrity("Capture inventory has an invalid descriptor")
             if selected["id"] != current.reference:
@@ -557,19 +599,11 @@ def query_capture_descriptor_page(
                 last_key = next_key
                 continue
             if len(items) == page_size:
-                return {"items": items, "next_after": list(last_key), "has_more": True}
-            capture, source_origin = read_authenticated_capture_custody(
-                connection, project_id=project_id, reference=reference,
-            )
-            if (
-                capture["mission_id"] != mission_id or source_origin != origin
-                or capture.get("capture_kind") != selected["capture_kind"]
-                or capture.get("executive_epoch_id") != selected["origin_epoch_id"]
-            ):
-                _integrity("Capture descriptor differs from exact source custody")
+                return finish(has_more=True)
             items.append(item)
+            selected_sources.append((reference, origin, selected))
             last_key = next_key
-    return {"items": items, "next_after": None, "has_more": False}
+    return finish(has_more=False)
 
 
 def _mission_id(document: Mapping[str, Any], kind: str) -> str | None:
@@ -701,26 +735,51 @@ def read_authenticated_capture_custody(
     return capture, origin
 
 
-def read_authenticated_source(
+@dataclass(frozen=True)
+class AuthenticatedOwnerDocument:
+    """Exact semantic-owner custody without any discovery text projection.
+
+    The parsed document stays local to this read. SourceProjection and
+    ResolvedOwnerRevision retain their existing final freeze/validation owners.
+    """
+
+    project_id: str
+    mission_id: str
+    kind: str
+    identity: str
+    revision: int
+    payload_digest: str
+    origin_commit: int
+    document: Mapping[str, Any]
+    _row: Any = field(repr=False, compare=False)
+
+    @property
+    def reference(self) -> dict[str, Any]:
+        return {"kind": self.kind, "identity": self.identity,
+                "revision": self.revision, "payload_sha256": self.payload_digest}
+
+    def __post_init__(self) -> None:
+        if not all(isinstance(value, str) and value for value in (
+            self.project_id, self.mission_id, self.kind, self.identity,
+        )):
+            raise ValueError("owner-content source requires exact scope and identity")
+        if (type(self.revision) is not int or self.revision < 0
+                or type(self.origin_commit) is not int or self.origin_commit < 0):
+            raise ValueError("owner-content revision/origin must be nonnegative integers")
+        if len(self.payload_digest) != 64 or any(c not in "0123456789abcdef" for c in self.payload_digest):
+            raise ValueError("owner-content source digest must be SHA-256")
+
+
+def read_authenticated_owner_document(
     connection: sqlite3.Connection, *, project_id: str, reference: Mapping[str, Any],
     allow_legacy_fallback: bool = False, indexed_origin_commit: int | None = None,
-) -> SourceProjection:
-    """Exact keyed immutable-source read; never enumerates candidate owners."""
+) -> AuthenticatedOwnerDocument:
+    """Authenticate an exact semantic owner without rendering search fields."""
     from . import workspace_store as store
     from .workspace_schema import IdentityKind, TypedWorkspaceId
     kind, identity, revision = str(reference["kind"]), str(reference["identity"]), int(reference["revision"])
     if kind in {"capture", "capture-artifact"}:
-        capture_id = identity.rsplit("#", 1)[0] if kind == "capture-artifact" else identity
-        origin_row = store._validated_raw_capture_origin_row_from_connection(connection, project_id=project_id, capture_id=capture_id)
-        payload = store._validated_raw_capture_read_from_connection(connection, project_id=project_id, capture_id=capture_id)
-        if origin_row is None or payload is None:
-            _integrity("indexed Capture source is unavailable")
-        capture = {**dict(payload["record"]), "artifacts": [dict(a) for a in payload["artifacts"]]}
-        sources = capture_source_projections(project_id=project_id, capture=capture, origin_commit=origin_row[1])
-        source = next((s for s in sources if s.kind == kind and s.identity == identity), None)
-        if source is None or source.reference != dict(reference):
-            _integrity("indexed Capture descriptor differs from exact custody")
-        return source
+        raise ValueError("semantic owner document read does not select Capture custody")
     if kind == "evidence":
         row = connection.execute("SELECT * FROM evidence_item_revision WHERE evidence_id=? AND revision=?", (identity, revision)).fetchone()
         if row is None:
@@ -747,17 +806,51 @@ def read_authenticated_source(
         if row is None:
             _integrity("indexed typed owner source is unavailable")
         if indexed_origin_commit is not None:
-            store._validate_typed_revision_row(object_id, row)
+            document = store._validate_typed_revision_row(object_id, row)
             origin = indexed_origin_commit
         else:
             origin = store._require_historical_typed_revision_origin(connection, project_id=project_id, object_id=object_id, row=row, allow_legacy_fallback=allow_legacy_fallback)
-        document = json.loads(str(row["payload_json"]))
-        mission = store._typed_owner_mission_scope(
-            connection, project_id=project_id, object_id=object_id,
-            row=row, origin_commit=origin,
-        )
+            document = json.loads(str(row["payload_json"]))
+        mission = _mission_id(document, kind)
+        if mission is None:
+            mission = store._typed_owner_mission_scope(
+                connection, project_id=project_id, object_id=object_id,
+                row=row, origin_commit=origin,
+            )
     if str(row["payload_digest"]) != reference["payload_sha256"]:
         _integrity("indexed owner exact source digest changed")
+    if mission is None:
+        _integrity("eligible owner-content source lacks its Mission identity")
+    return AuthenticatedOwnerDocument(
+        project_id, mission, kind, identity, revision, str(row["payload_digest"]),
+        origin, document, row,
+    )
+
+
+def read_authenticated_source(
+    connection: sqlite3.Connection, *, project_id: str, reference: Mapping[str, Any],
+    allow_legacy_fallback: bool = False, indexed_origin_commit: int | None = None,
+) -> SourceProjection:
+    """Exact keyed immutable-source read; never enumerates candidate owners."""
+    from . import workspace_store as store
+
+    kind, identity, revision = str(reference["kind"]), str(reference["identity"]), int(reference["revision"])
+    if kind in {"capture", "capture-artifact"}:
+        capture_id = identity.rsplit("#", 1)[0] if kind == "capture-artifact" else identity
+        origin_row = store._validated_raw_capture_origin_row_from_connection(connection, project_id=project_id, capture_id=capture_id)
+        payload = store._validated_raw_capture_read_from_connection(connection, project_id=project_id, capture_id=capture_id)
+        if origin_row is None or payload is None:
+            _integrity("indexed Capture source is unavailable")
+        capture = {**dict(payload["record"]), "artifacts": [dict(a) for a in payload["artifacts"]]}
+        sources = capture_source_projections(project_id=project_id, capture=capture, origin_commit=origin_row[1])
+        source = next((s for s in sources if s.kind == kind and s.identity == identity), None)
+        if source is None or source.reference != dict(reference):
+            _integrity("indexed Capture descriptor differs from exact custody")
+        return source
+    source = read_authenticated_owner_document(
+        connection, project_id=project_id, reference=reference,
+        allow_legacy_fallback=allow_legacy_fallback, indexed_origin_commit=indexed_origin_commit,
+    )
     selection = None
     if kind == "evidence":
         # Predecessor removal reads only the exact current selection. Retained
@@ -767,8 +860,8 @@ def read_authenticated_source(
         if head is not None and int(head["revision"]) == revision:
             selection = int(head["project_commit_no"])
     return owner_source_projection(project_id=project_id, kind=kind, identity=identity,
-        revision=revision, payload_digest=str(row["payload_digest"]), origin_commit=origin,
-        document=document, row=row, mission_id=mission, selected_at_commit=selection)
+        revision=revision, payload_digest=source.payload_digest, origin_commit=source.origin_commit,
+        document=source.document, row=source._row, mission_id=source.mission_id, selected_at_commit=selection)
 
 
 def iter_authenticated_sources(

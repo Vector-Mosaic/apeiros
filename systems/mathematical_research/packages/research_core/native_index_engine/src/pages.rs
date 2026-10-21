@@ -12,6 +12,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
+#[path = "pages_stream.rs"]
+mod stream;
+pub use stream::{edit_stream, EditScratch};
+pub(crate) use stream::{edit_observed_stream, Assignment};
+
 pub type PageResult<T> = Result<T, String>;
 pub type Entry = (Vec<u8>, Vec<u8>);
 

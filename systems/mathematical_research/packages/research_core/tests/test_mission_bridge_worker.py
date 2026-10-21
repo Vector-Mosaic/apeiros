@@ -1,0 +1,432 @@
+"""Real Linux fork-parent tests; execute on staging.example.invalid, never the workstation.
+
+The dispatch fixture owns only private temporary files and short-lived children.
+It exercises the production supervisor, pipes, fork and waitpid, not an RH
+scientific dispatch or native-library load/algorithm qualification.
+"""
+from __future__ import annotations
+
+from contextvars import ContextVar
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+if str(PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_ROOT))
+if sys.platform == "linux":
+    import fcntl
+    from research_core import mission_bridge_worker as worker
+
+_MUTABLE = []
+_CONTEXT = ContextVar("fork_fixture_context", default="fresh")
+_ENV = "RH_BRIDGE_FIXTURE_MUTATION"
+TIMEOUT = 10
+
+
+def _private_json(path, value):
+    raw = json.dumps(value).encode()
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        view = memoryview(raw)
+        while view:
+            view = view[os.write(descriptor, view):]
+    finally:
+        os.close(descriptor)
+
+
+def _await_file(path):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        if path.exists():
+            try:
+                return json.loads(path.read_text())
+            except json.JSONDecodeError:
+                pass
+        time.sleep(0.01)
+    raise AssertionError(f"fixture child did not publish {path.name}")
+
+
+def _dispatch(argv):
+    request = Path(argv[argv.index("--request") + 1])
+    response = Path(argv[argv.index("--response") + 1])
+    value = json.loads(request.read_text())
+    snapshot = {"pid": os.getpid(), "parent": os.getppid(),
+                "prior": list(_MUTABLE), "context": _CONTEXT.get(),
+                "environment": os.environ.get(_ENV)}
+    _MUTABLE.append(value["tag"])
+    _CONTEXT.set(value["tag"])
+    os.environ[_ENV] = value["tag"]
+    _private_json(request.with_suffix(".entered"), snapshot)
+    # Application stdout must never become a private Host control frame.
+    os.write(1, b'{"type":"injected-child-stdout"}\n')
+    diagnostic = value.get("stderr", "").encode()
+    while diagnostic:
+        diagnostic = diagnostic[os.write(2, diagnostic):]
+    if value.get("action") == "partial_child_control":
+        # After the production fork setup, the only nonstdio writable pipe is
+        # the private child-control channel. Inject an incomplete frame and
+        # exit so the real supervisor must reject EOF and still reap siblings.
+        channels = []
+        for name in os.listdir("/proc/self/fd"):
+            descriptor = int(name)
+            if descriptor <= 2:
+                continue
+            try:
+                if (stat.S_ISFIFO(os.fstat(descriptor).st_mode)
+                        and fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY):
+                    channels.append(descriptor)
+            except OSError:
+                pass  # The transient /proc directory descriptor is already closed.
+        if len(channels) != 1:
+            raise AssertionError("child private control descriptor isolation differs")
+        os.write(channels[0], b'{"type":')
+        return 0
+    if value.get("action") == "admission_failure":
+        from research_core.native_store import admitted_library, _request_native_library_admission
+        with _request_native_library_admission():
+            admitted_library(binding=(value["library"], "0" * 64))
+        raise AssertionError("invalid native binding was admitted")
+    if value.get("action") == "early":
+        _private_json(response, snapshot)
+        notify = worker.checkpoint_response_notifier()
+        progress = worker.checkpoint_progress_notifier()
+        if notify is None or progress is None:
+            raise AssertionError("request child lacks its milestone capability")
+        notify()
+        progress("copy", 1, 2)
+    if value.get("action") in {"wait", "early"}:
+        release = request.with_suffix(".release")
+        deadline = time.monotonic() + 30
+        while not release.exists():
+            if time.monotonic() >= deadline:
+                raise AssertionError("fixture release did not arrive")
+            time.sleep(0.01)
+    if not response.exists():
+        _private_json(response, snapshot)
+    return 0
+
+
+def _fixture_main():
+    mode, runtime = sys.argv[1:3]
+    if mode == "--host-fixture":
+        child = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+            "--worker-fixture", runtime, str(os.getpid())])
+        _private_json(Path(runtime) / "host.json",
+                      {"owner": os.getpid(), "worker": child.pid})
+        # A real separate Host lifetime: its SIGKILL must reach the worker via
+        # PR_SET_PDEATHSIG, not through test-driven worker cancellation.
+        while True:
+            signal.pause()
+    _CONTEXT.set("preloader-context-must-not-leak")
+    os.environ.pop(_ENV, None)
+    return worker.run_worker(_dispatch, workspace_root=runtime,
+        project_id="project.fixture", mission_id="mission.fixture",
+        runtime_dir=runtime, parent_pid=int(sys.argv[3]), warm=False)
+
+
+class _Harness:
+    def __init__(self, case, *, proxy=False):
+        self.case = case
+        self.temporary = tempfile.TemporaryDirectory(prefix="rh-fork-parent-")
+        self.runtime = Path(self.temporary.name).resolve()
+        self.runtime.chmod(0o700)
+        mode = "--host-fixture" if proxy else "--worker-fixture"
+        self.process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+            mode, str(self.runtime), str(os.getpid())], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        self.buffer = bytearray()
+        self.child_pids = []
+        self.ordinal = 0
+        self.ordinals = {}
+        self.proxy = proxy
+        case.addCleanup(self.close)
+        if proxy:
+            binding = _await_file(self.runtime / "host.json")
+            self.owner_pid, self.worker_pid = binding["owner"], binding["worker"]
+        else:
+            self.owner_pid, self.worker_pid = os.getpid(), self.process.pid
+        case.assertEqual(self.frame(), {"type": "ready"})
+
+    def raw(self, data):
+        self.process.stdin.write(data)
+        self.process.stdin.flush()
+
+    def send(self, value):
+        self.raw(json.dumps(value, separators=(",", ":")).encode() + b"\n")
+
+    def frame(self):
+        deadline = time.monotonic() + TIMEOUT
+        while b"\n" not in self.buffer:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.process.stdout], [], [], remaining)[0]:
+                raise AssertionError("worker frame timed out")
+            part = os.read(self.process.stdout.fileno(), 65536)
+            if not part:
+                raise AssertionError("worker EOF before expected frame")
+            self.buffer.extend(part)
+            if len(self.buffer) > 2 * worker.MAX_FRAME:
+                raise AssertionError("worker output exceeded bounded fixture envelope")
+        line, _, remaining = self.buffer.partition(b"\n")
+        self.buffer[:] = remaining
+        self.case.assertLessEqual(len(line) + 1, worker.MAX_FRAME)
+        return json.loads(line.decode("utf-8", errors="strict"))
+
+    def invoke(self, tag, **payload):
+        identity = str(uuid.uuid4())
+        self.ordinal += 1
+        self.ordinals[identity] = self.ordinal
+        request = self.runtime / f"mission-bridge-request.{self.owner_pid}.{identity}.json"
+        response = self.runtime / f"mission-bridge-response.{self.owner_pid}.{identity}.json"
+        _private_json(request, {"tag": tag, **payload})
+        frame = {"type": "invoke", "id": identity, "ordinal": self.ordinal,
+                 "requestPath": str(request), "responsePath": str(response)}
+        self.send(frame)
+        return identity, request, response, frame
+
+    def entered(self, invocation):
+        value = _await_file(invocation[1].with_suffix(".entered"))
+        self.child_pids.append(value["pid"])
+        self.case.assertEqual(value["parent"], self.worker_pid)
+        return value
+
+    def released(self, invocation):
+        invocation[1].with_suffix(".release").touch()
+
+    def complete(self, identity, *, code=0, signame=None):
+        frame = self.frame()
+        self.case.assertEqual((frame["type"], frame["id"], frame["ordinal"]),
+                              ("complete", identity, self.ordinals[identity]))
+        self.case.assertEqual((frame["code"], frame["signal"]), (code, signame))
+        self.case.assertEqual(frame["stdout"], "")
+        return frame
+
+    def assert_reaped(self, pid):
+        # Complete is emitted after waitpid, not merely after a response file.
+        self.case.assertFalse(Path(f"/proc/{pid}").exists(), f"unreaped child {pid}")
+
+    def shutdown(self):
+        self.send({"type": "close"})
+        self.case.assertEqual(self.process.wait(timeout=TIMEOUT), 0)
+
+    def close(self):
+        if self.process.stdin and not self.process.stdin.closed:
+            self.process.stdin.close()
+        if self.process.poll() is None:
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                # Test-only rescue of this exact isolated process group. This
+                # is never production cancellation or a passing cleanup result.
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait(timeout=TIMEOUT)
+        for stream in (self.process.stdout, self.process.stderr):
+            stream.close()
+        self.temporary.cleanup()
+
+
+@unittest.skipUnless(sys.platform == "linux" and hasattr(os, "fork"), "Linux staging fork owner")
+class MissionBridgeForkParentTests(unittest.TestCase):
+    def test_fresh_children_are_concurrent_and_do_not_leak_mutable_request_state(self):
+        harness = _Harness(self)
+        first = harness.invoke("first", action="wait")
+        a = harness.entered(first)
+        second = harness.invoke("second", action="wait")
+        b = harness.entered(second)
+        self.assertNotEqual(a["pid"], b["pid"])
+        for value in (a, b):
+            self.assertEqual((value["prior"], value["context"], value["environment"]),
+                             ([], "fresh", None))
+        harness.released(second)
+        harness.complete(second[0])
+        harness.assert_reaped(b["pid"])
+        self.assertFalse(first[2].exists(), "second must finish while first is still gated")
+        harness.released(first)
+        harness.complete(first[0])
+        harness.assert_reaped(a["pid"])
+        third = harness.invoke("third")
+        c = harness.entered(third)
+        harness.complete(third[0])
+        self.assertEqual((c["prior"], c["context"], c["environment"]), ([], "fresh", None))
+        self.assertNotIn(c["pid"], {a["pid"], b["pid"]})
+        harness.assert_reaped(c["pid"])
+        harness.shutdown()
+
+    def test_response_and_progress_are_not_terminal_child_completion(self):
+        self.assertIsNone(worker.checkpoint_response_notifier())
+        self.assertIsNone(worker.checkpoint_progress_notifier())
+        harness = _Harness(self)
+        invocation = harness.invoke("checkpoint", action="early")
+        entered = harness.entered(invocation)
+        self.assertEqual(harness.frame(), {"type": "response", "id": invocation[0],
+                                          "ordinal": invocation[3]["ordinal"]})
+        self.assertEqual(harness.frame(), {"type": "progress", "id": invocation[0],
+                                          "ordinal": invocation[3]["ordinal"], "phase": "copy", "completed": 1, "total": 2})
+        self.assertEqual(json.loads(invocation[2].read_text())["pid"], entered["pid"])
+        self.assertTrue(Path(f"/proc/{entered['pid']}").exists())
+        self.assertFalse(harness.buffer)
+        self.assertFalse(select.select([harness.process.stdout], [], [], 0.05)[0])
+        harness.released(invocation)
+        harness.complete(invocation[0])
+        harness.assert_reaped(entered["pid"])
+        harness.shutdown()
+
+    def test_signals_target_only_the_live_owned_child_and_ignore_completed_ids(self):
+        for signame in ("SIGTERM", "SIGUSR2"):
+            with self.subTest(signal=signame):
+                harness = _Harness(self)
+                first = harness.invoke("cancelled", action="wait")
+                a = harness.entered(first)
+                other = harness.invoke("survives", action="wait")
+                b = harness.entered(other)
+                harness.send({"type": "signal", "id": first[0],
+                              "ordinal": first[3]["ordinal"], "signal": signame})
+                harness.complete(first[0], code=None, signame=signame)
+                harness.assert_reaped(a["pid"])
+                harness.send({"type": "signal", "id": first[0],
+                              "ordinal": first[3]["ordinal"], "signal": signame})
+                self.assertTrue(Path(f"/proc/{b['pid']}").exists())
+                harness.released(other)
+                harness.complete(other[0])
+                harness.assert_reaped(b["pid"])
+                harness.shutdown()
+
+    def test_private_diagnostics_and_real_admission_failure_are_request_scoped(self):
+        harness = _Harness(self)
+        library = harness.runtime / "sealed-fixture.so"
+        library.write_bytes(b"sealed bytes, deliberately not an executable library")
+        library.chmod(0o444)
+        rejected = harness.invoke("rejected", action="admission_failure", library=str(library))
+        rejected_pid = harness.entered(rejected)["pid"]
+        failed = harness.complete(rejected[0], code=1)
+        self.assertIn("closed result", failed["stderr"])
+        self.assertNotIn(str(library), failed["stderr"])
+        self.assertFalse(rejected[2].exists())
+        harness.assert_reaped(rejected_pid)
+        first = harness.invoke("first", stderr="λ" * 100000 + "FIRST")
+        second = harness.invoke("second", stderr="SECOND")
+        pids = [harness.entered(item)["pid"] for item in (first, second)]
+        frames = [harness.frame(), harness.frame()]
+        by_id = {frame["id"]: frame for frame in frames}
+        self.assertEqual(set(by_id), {first[0], second[0]})
+        for frame in frames:
+            self.assertEqual(frame["ordinal"], harness.ordinals[frame["id"]])
+            self.assertEqual((frame["type"], frame["code"], frame["signal"], frame["stdout"]),
+                             ("complete", 0, None, ""))
+        a, b = by_id[first[0]], by_id[second[0]]
+        self.assertTrue(a["stderrTruncated"])
+        self.assertLessEqual(len(a["stderr"]), worker.TAIL_CHARACTERS)
+        self.assertTrue(a["stderr"].endswith("FIRST"))
+        self.assertNotIn("SECOND", a["stderr"])
+        self.assertEqual((b["stderr"], b["stderrTruncated"]), ("SECOND", False))
+        for pid in pids:
+            harness.assert_reaped(pid)
+        harness.shutdown()
+
+    def test_active_eof_collects_each_owned_child_before_worker_exit(self):
+        harness = _Harness(self)
+        active = [harness.invoke(name, action="wait") for name in ("first", "second")]
+        pids = [harness.entered(item)["pid"] for item in active]
+        harness.process.stdin.close()
+        frames = [harness.frame(), harness.frame()]
+        self.assertEqual({frame["id"] for frame in frames}, {item[0] for item in active})
+        for frame in frames:
+            self.assertEqual(frame["ordinal"], harness.ordinals[frame["id"]])
+            self.assertEqual((frame["type"], frame["code"], frame["signal"]),
+                             ("complete", None, "SIGUSR2"))
+        self.assertEqual(harness.process.wait(timeout=TIMEOUT), 0)
+        for pid in pids:
+            harness.assert_reaped(pid)
+
+    def test_bad_control_frames_reject_without_abandoning_active_children(self):
+        with self.assertRaises(UnicodeDecodeError):
+            worker._decode_frame(b'{"value":"\xff"}')
+        cases = ("malformed", "utf8", "duplicate_key", "oversized", "partial_eof",
+                 "replayed_ordinal", "duplicate_active_id", "wrong_signal_ordinal",
+                 "partial_child_control")
+        for fault in cases:
+            with self.subTest(fault=fault):
+                harness = _Harness(self)
+                active = harness.invoke(fault, action="wait")
+                pids = [harness.entered(active)["pid"]]
+                if fault == "malformed":
+                    harness.raw(b"{broken}\n")
+                elif fault == "utf8":
+                    harness.raw(b"\xff\n")
+                elif fault == "duplicate_key":
+                    harness.raw(b'{"type":"close","type":"close"}\n')
+                elif fault == "oversized":
+                    harness.raw(b"x" * worker.MAX_FRAME)
+                elif fault == "partial_eof":
+                    harness.raw(b'{"type":')
+                    harness.process.stdin.close()
+                elif fault == "partial_child_control":
+                    broken = harness.invoke("partial-child-frame", action="partial_child_control")
+                    pids.append(harness.entered(broken)["pid"])
+                elif fault == "duplicate_active_id":
+                    harness.send({**active[3], "ordinal": active[3]["ordinal"] + 1})
+                elif fault == "wrong_signal_ordinal":
+                    harness.send({"type": "signal", "id": active[0], "signal": "SIGTERM",
+                                  "ordinal": active[3]["ordinal"] + 1})
+                else:
+                    harness.send(active[3])
+                self.assertEqual(harness.process.wait(timeout=TIMEOUT), 1)
+                for pid in pids:
+                    harness.assert_reaped(pid)
+                self.assertFalse(active[2].exists())
+
+    def test_host_parent_death_closes_worker_and_reaps_its_active_child(self):
+        # Subreaper status is scoped to this test and restored. It lets the test
+        # collect the orphan worker itself instead of depending on PID 1.
+        libc = ctypes.CDLL(None, use_errno=True)
+        previous = ctypes.c_int()
+        self.assertEqual(libc.prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
+        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
+        harness = None
+        worker_reaped = False
+        try:
+            harness = _Harness(self, proxy=True)
+            active = harness.invoke("parent-death", action="wait")
+            pid = harness.entered(active)["pid"]
+            os.kill(harness.owner_pid, signal.SIGKILL)
+            self.assertEqual(harness.process.wait(timeout=TIMEOUT), -signal.SIGKILL)
+            harness.complete(active[0], code=None, signame="SIGUSR2")
+            deadline = time.monotonic() + TIMEOUT
+            while time.monotonic() < deadline:
+                waited, status = os.waitpid(harness.worker_pid, os.WNOHANG)
+                if waited:
+                    worker_reaped = True
+                    self.assertTrue(os.WIFEXITED(status))
+                    self.assertEqual(os.WEXITSTATUS(status), 0)
+                    break
+                time.sleep(0.01)
+            self.assertTrue(worker_reaped, "orphan worker was not collected")
+            harness.assert_reaped(pid)
+        finally:
+            if harness is not None and not worker_reaped:
+                try:
+                    os.kill(harness.worker_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    os.waitpid(harness.worker_pid, 0)
+                except ChildProcessError:
+                    pass
+            self.assertEqual(libc.prctl(36, previous.value, 0, 0, 0), 0)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in {"--worker-fixture", "--host-fixture"}:
+        raise SystemExit(_fixture_main())
+    unittest.main()

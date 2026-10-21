@@ -85,6 +85,14 @@ def _read_binding(root: Path):
 
 @contextmanager
 def release_native_environment(root: Path):
+    """Fresh byte admission for this dispatch, reused only by its connections."""
+    with native_store._request_native_library_admission():
+        with _release_native_environment(root):
+            yield
+
+
+@contextmanager
+def _release_native_environment(root: Path):
     """Bind only this CLI dispatch; retain explicit uninstalled staging callers.
 
     Neither installed version inherits staging's target-bound derivative grants.

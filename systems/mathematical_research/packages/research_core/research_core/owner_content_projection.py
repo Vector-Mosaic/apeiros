@@ -183,8 +183,8 @@ def project_root_owner_fields(
     }
 
 
-def project_root_capture_fields(descriptor: Mapping[str, Any]) -> dict[str, str]:
-    """Index a complete same-cut descriptor; never infer pending/epoch state."""
+def validate_root_capture_descriptor(descriptor: Mapping[str, Any]) -> None:
+    """Validate authenticated descriptor shape without rendering search text."""
     if not isinstance(descriptor, Mapping) or set(descriptor) != _ROOT_CAPTURE_KEYS:
         raise ValueError("root Capture search requires the closed derived descriptor")
     if descriptor["kind"] != "capture" or descriptor["completeness"] != "descriptor":
@@ -194,9 +194,16 @@ def project_root_capture_fields(descriptor: Mapping[str, Any]) -> dict[str, str]
     for artifact in descriptor["artifacts"]:
         if not isinstance(artifact, Mapping) or set(artifact) != _ROOT_ARTIFACT_KEYS:
             raise ValueError("root Capture search accepts artifact metadata only")
+    _text(descriptor["id"], "Capture id")
+    _text(descriptor["title"], "Capture title")
+
+
+def project_root_capture_fields(descriptor: Mapping[str, Any]) -> dict[str, str]:
+    """Index a complete same-cut descriptor; never infer pending/epoch state."""
+    validate_root_capture_descriptor(descriptor)
     return {
-        "id": _text(descriptor["id"], "Capture id"),
-        "title": _text(descriptor["title"], "Capture title"),
+        "id": descriptor["id"],
+        "title": descriptor["title"],
         "content": _json(descriptor),
         "relationships": _json(descriptor["native_lineage"]),
     }

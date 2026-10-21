@@ -8,7 +8,8 @@
 //!
 //! Ordinary diagnostic writes keep a small bounded pending map. Whole-cut writes
 //! use the callback's ordered TEMP scratch for authenticated preimages and final
-//! digests, then apply bounded ordered edit chunks after temporal ranges settle.
+//! digests, then coalesce their complete ordered delta after temporal ranges
+//! settle, using bounded frontiers and a disjoint private draft namespace.
 //! Only the final directory root escapes the adapter, inside the caller's one
 //! atomic transaction. TEMP spill and total process memory are separate costs.
 //!
@@ -53,6 +54,43 @@ impl<I: OwnerKeyIo + ?Sized> PageIo for DirectoryIo<'_, I> {
         self.0.retire(id)?;
         self.0.count("temporal_directory_node_retirements", 1);
         Ok(())
+    }
+}
+
+// Whole-cut directory mutation borrows a disjoint private draft namespace from
+// the existing temporal transaction workspace. It cannot clear original-node,
+// window, candidate or directory-change records owned by the surrounding cut.
+struct DirectoryEditScratch;
+impl DirectoryEditScratch {
+    fn key(key: &[u8]) -> PageResult<[u8; 9]> {
+        if key.len() != 8 { return Err(fail("directory draft key width differs")); }
+        let mut out = [0; 9];
+        out[0] = b'X';
+        out[1..].copy_from_slice(key);
+        Ok(out)
+    }
+}
+impl<'a, I: OwnerKeyIo + ?Sized> pages::EditScratch<DirectoryIo<'a, I>> for DirectoryEditScratch {
+    fn get(&mut self, io: &mut DirectoryIo<'a, I>, key: &[u8]) -> PageResult<Option<Vec<u8>>> {
+        let value = io.0.batch_get(&Self::key(key)?)?;
+        if value.as_ref().is_some_and(|value| value.len() > pages::MAX_PAGE_BYTES) {
+            return Err(fail("directory draft record exceeds its envelope"));
+        }
+        Ok(value)
+    }
+    fn put(&mut self, io: &mut DirectoryIo<'a, I>, key: &[u8], value: &[u8]) -> PageResult<()> {
+        if value.len() > pages::MAX_PAGE_BYTES { return Err(fail("directory draft record exceeds its envelope")); }
+        io.0.batch_put(&Self::key(key)?, value)
+    }
+    fn clear(&mut self, io: &mut DirectoryIo<'a, I>) -> PageResult<()> {
+        while let Some((key, _)) = io.0.batch_seek(b"X", None)? {
+            if key.len() != 9 { return Err(fail("directory draft key width differs")); }
+            io.0.batch_remove(&key)?;
+        }
+        Ok(())
+    }
+    fn is_empty(&mut self, io: &mut DirectoryIo<'a, I>) -> PageResult<bool> {
+        Ok(io.0.batch_seek(b"X", None)?.is_none())
     }
 }
 
@@ -387,42 +425,30 @@ impl<'a, I: OwnerKeyIo + ?Sized> Directory<'a, I> {
 
     fn flush_batch(&mut self) -> PageResult<()> {
         let mut after: Option<Vec<u8>> = None;
-        let mut changes = Vec::with_capacity(MAX_PENDING_ENTRIES);
         let mut changed = 0u64;
-        while let Some((key, raw)) = self.io.batch_seek(b"D", after.as_deref())? {
-            if key.len() != 9 {
-                return Err(fail("whole-cut directory stable-ID key width differs"));
-            }
-            let id = u64::from_be_bytes(key[1..].try_into().unwrap());
-            check_id(id)?;
-            let pending = Self::decode_pending(&raw)?;
-            if pending.expected != pending.latest {
-                changed = changed
-                    .checked_add(1)
-                    .ok_or_else(|| fail("directory change count overflow"))?;
-                changes.push(pages::Change {
-                    key: id.to_be_bytes().to_vec(),
-                    expected: pending.expected.map(|v| v.to_vec()),
-                    new: pending.latest.map(|v| v.to_vec()),
-                });
-                if changes.len() == MAX_PENDING_ENTRIES {
-                    // These roots remain private to this consuming finalization.
-                    // Unique ordered IDs retain their original exact preimages;
-                    // outer rollback owns any error in a later chunk.
-                    self.root =
-                        pages::edit(&mut DirectoryIo(self.io), self.root.as_ref(), &changes)?;
-                    changes.clear();
-                    self.io.count("temporal_directory_edit_chunks", 1);
+        let next = pages::edit_stream(
+            &mut DirectoryIo(self.io), &mut DirectoryEditScratch, self.root.as_ref(), |io| {
+                while let Some((key, raw)) = io.0.batch_seek(b"D", after.as_deref())? {
+                    if key.len() != 9 { return Err(fail("whole-cut directory stable-ID key width differs")); }
+                    let id = u64::from_be_bytes(key[1..].try_into().unwrap());
+                    check_id(id)?;
+                    let pending = Self::decode_pending(&raw)?;
+                    after = Some(key);
+                    if pending.expected == pending.latest { continue; }
+                    changed = changed.checked_add(1).ok_or_else(|| fail("directory change count overflow"))?;
+                    return Ok(Some(pages::Change {
+                        key: id.to_be_bytes().to_vec(),
+                        expected: pending.expected.map(|v| v.to_vec()),
+                        new: pending.latest.map(|v| v.to_vec()),
+                    }));
                 }
-            }
-            after = Some(key);
-        }
-        if !changes.is_empty() {
-            self.root = pages::edit(&mut DirectoryIo(self.io), self.root.as_ref(), &changes)?;
-            self.io.count("temporal_directory_edit_chunks", 1);
-        }
+                Ok(None)
+            },
+        )?;
+        self.root = next;
         if changed != 0 {
             self.io.count("temporal_directory_changed_entries", changed);
+            self.io.count("temporal_directory_coalesced_edits", 1);
             self.io.count("temporal_directory_publications", 1);
         }
         // The sole whole-cut callers clear all scratch immediately after this

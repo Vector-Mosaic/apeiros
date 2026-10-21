@@ -1,7 +1,9 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { TextDecoder } from 'node:util'
 
 import type { MissionHostConfig } from './config.js'
 
@@ -10,8 +12,9 @@ const TOOL_RESULT_SCHEMA_VERSION = 'tool_result.v1'
 const TOOL_ID = 'tool.mathematical_research.rh_mission'
 const BRIDGE_DIAGNOSTIC_TAIL_CHARACTERS = 32 * 1024
 const MISSION_BRIDGE_PATH = '/usr/bin:/bin'
+const BRIDGE_WORKER_FRAME_BYTES = 256 * 1024
 const MISSION_BRIDGE_RUNTIME_FILE =
-  /^mission-bridge-(?:request|response)\.[1-9]\d*\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/
+  /^mission-bridge-(?:request|response)\.[1-9]\d*\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json(?:\.finalizer)?$/
 
 export type JsonObject = Record<string, unknown>
 const OWNER_TIMING_STAGES = new Set([
@@ -173,6 +176,29 @@ export type CheckpointSourceFailureWarningObserver = (
   warning: CheckpointSourceFailureWarning,
 ) => unknown
 
+export interface CheckpointSourceProgress {
+  phase: 'copy' | 'readback'
+  completed: number
+  total: number
+}
+export interface CheckpointSourceFinalizerReceipt {
+  status: 'published' | 'cancelled' | 'failed' | 'skipped'
+  checkpoint_id: string
+  project_commit: number
+  reason_code: string | null
+}
+export interface CheckpointSourceFinalizerObservation {
+  receipt: CheckpointSourceFinalizerReceipt | null
+  process: BridgeCommandResult
+  continuationSafety: 'safe' | 'unsafe' | 'unverified'
+  error: Error | null
+  ownerStageTimings?: OwnerOperationStageTimings
+}
+export interface CheckpointSourceObserver {
+  progress?(value: CheckpointSourceProgress): unknown
+  finalizer?(value: CheckpointSourceFinalizerObservation): unknown
+}
+
 export interface CandidateA1ReviewGrantBinding extends ExecutiveEpochBinding {
   childThreadId: string
   parentThreadId: string
@@ -281,6 +307,9 @@ export class MissionBridgeCancelledError extends Error {
 
 export interface MissionOwnerBridge {
   cancelOutstanding(reason?: unknown): Promise<void>
+  /** Dispose this Host's transport after its final owner operation has settled. */
+  close?(): Promise<void>
+  assertHealthy?(): void
   reconstruct(signal?: AbortSignal): Promise<JsonObject>
   hostSnapshot(signal?: AbortSignal): Promise<JsonObject>
   authorizeExecutiveEpoch(expectedCut: MissionAuthorizationCut, signal?: AbortSignal): Promise<JsonObject>
@@ -295,6 +324,7 @@ export interface MissionOwnerBridge {
     warningObserver?: CheckpointSourceFailureWarningObserver,
     timingObserver?: OwnerOperationTimingObserver,
     failureObserver?: OwnerFailureDiagnosticObserver,
+    sourceObserver?: CheckpointSourceObserver,
   ): Promise<JsonObject>
   executeResearchRead(
     request: unknown,
@@ -398,13 +428,14 @@ function completedCheckpointResult(
   processResult: BridgeCommandResult,
   action: string,
   payload: JsonObject,
+  durableResponseBeforeExit = false,
 ): JsonObject | null {
   const invocation = exactCheckpointInvocation(action, payload)
   const data = value.data
   const checkpoint = isRecord(data) && isRecord(data.result) ? data.result : null
   if (
     invocation === null ||
-    processResult.exitCode !== 0 ||
+    (!durableResponseBeforeExit && processResult.exitCode !== 0) ||
     processResult.terminationSignal !== null ||
     value.status !== 'ok' ||
     (value.errors as unknown[]).length !== 0 ||
@@ -482,7 +513,7 @@ function rejectedCheckpointResult(
   return data
 }
 
-const defaultCommandRunner: BridgeCommandRunner = (executable, args, options) =>
+export const defaultCommandRunner: BridgeCommandRunner = (executable, args, options) =>
   new Promise((resolve) => {
     const child = spawn(executable, [...args], {
       cwd: options.cwd,
@@ -537,6 +568,296 @@ const defaultCommandRunner: BridgeCommandRunner = (executable, args, options) =>
 
 const defaultRequestWriter: BridgeRequestWriter = async (filePath, encoded) => {
   await fs.promises.writeFile(filePath, encoded, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+}
+
+type BridgeWorkerSpawn = (
+  executable: string,
+  args: readonly string[],
+  options: {
+    cwd: string; env: NodeJS.ProcessEnv; shell: false; windowsHide: true
+    stdio: ['pipe', 'pipe', 'pipe']
+  },
+) => ChildProcessWithoutNullStreams
+
+type WorkerResponse = Readonly<{ kind: 'response' }> |
+  Readonly<{ kind: 'terminal'; result: BridgeCommandResult }>
+
+interface WorkerInvocation {
+  ordinal: number
+  responseSeen: boolean
+  allowEarlyResponse: boolean
+  response: (value: WorkerResponse) => void
+  resolve: (result: BridgeCommandResult) => void
+  reject: (error: Error) => void
+  detach: () => void
+  terminal: Promise<BridgeCommandResult>
+  progress?: (value: CheckpointSourceProgress) => void
+  lastProgress: CheckpointSourceProgress | null
+}
+
+/** One pristine preloader, with a fresh OS child for every invocation. No owner state is pooled. */
+export class ForkedMissionBridgeWorker {
+  private readonly child: ChildProcessWithoutNullStreams
+  private readonly ready: Promise<void>
+  private readonly closed: Promise<void>
+  private readyResolve!: () => void
+  private readyReject!: (error: Error) => void
+  private closedResolve!: () => void
+  private closedReject!: (error: Error) => void
+  private readonly pending = new Map<string, WorkerInvocation>()
+  private frame = Buffer.alloc(0)
+  private readySeen = false
+  private lastOrdinal = 0
+  private closing = false
+  private closeOperation: Promise<void> | null = null
+  private failure: Error | null = null
+  private stderr = ''
+  private stderrTruncated = false
+
+  constructor(
+    config: MissionBridgeConfig,
+    spawnWorker: BridgeWorkerSpawn = (executable, args, options) => spawn(executable, [...args], options),
+  ) {
+    this.ready = new Promise((resolve, reject) => { this.readyResolve = resolve; this.readyReject = reject })
+    this.closed = new Promise((resolve, reject) => { this.closedResolve = resolve; this.closedReject = reject })
+    // Startup failure can precede the first caller attaching its continuation.
+    void this.ready.catch(() => undefined)
+    void this.closed.catch(() => undefined)
+    this.child = spawnWorker(config.pythonPath, [
+      config.missionScriptPath, 'host-bridge-worker',
+      '--workspace-root', config.missionWorkspaceRoot,
+      '--project-id', config.projectId, '--mission-id', config.missionId,
+      '--runtime-dir', config.runtimeDir, '--parent-pid', String(process.pid), '--format', 'json',
+    ], {
+      cwd: config.repoRoot,
+      env: { PATH: MISSION_BRIDGE_PATH, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
+      shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    this.child.stdout.on('data', (chunk: Buffer) => this.readFrames(chunk))
+    this.child.stdout.on('error', () => this.fail('worker control output failed'))
+    this.child.stdout.on('end', () => {
+      if (this.frame.length !== 0 || !this.closing || this.pending.size !== 0) {
+        this.fail('worker control output ended before its collected shutdown')
+      }
+    })
+    this.child.stdin.on('error', () => this.fail('worker control input failed'))
+    this.child.stderr.setEncoding('utf8')
+    this.child.stderr.on('data', (chunk: string) => {
+      const combined = `${this.stderr}${chunk}`
+      this.stderrTruncated ||= combined.length > BRIDGE_DIAGNOSTIC_TAIL_CHARACTERS
+      this.stderr = combined.slice(-BRIDGE_DIAGNOSTIC_TAIL_CHARACTERS)
+    })
+    this.child.on('error', () => this.fail('worker process could not start'))
+    this.child.on('close', (code, signal) => {
+      if (this.frame.length !== 0) this.failure ??= new Error('RH Mission worker ended with a partial control frame')
+      if (!this.closing || !this.readySeen || this.pending.size !== 0 || code !== 0 || signal !== null) {
+        this.failure ??= new MissionBridgeError('RH Mission worker ended unexpectedly', code, [], signal, {
+          exitCode: code, terminationSignal: signal, stderrTail: this.stderr,
+          stderrTruncated: this.stderrTruncated,
+          responseError: 'worker_process_lifetime_unverified',
+        })
+      }
+      if (this.failure !== null) {
+        this.readyReject(this.failure)
+        for (const invocation of this.pending.values()) {
+          invocation.detach()
+          invocation.reject(this.failure)
+        }
+        this.pending.clear()
+        this.closedReject(this.failure)
+      } else {
+        this.closedResolve()
+      }
+    })
+  }
+
+  private fail(message: string): void {
+    if (this.failure !== null) return
+    this.failure = new Error(`RH Mission worker protocol failed: ${message}`)
+    // EOF is the supervisor's stop-admissions, terminate-and-reap boundary.
+    // Do not resolve a request while its owner child may still be using its files.
+    this.child.stdin.end()
+  }
+
+  private send(frame: Record<string, unknown>): void {
+    if (this.failure !== null) throw this.failure
+    const encoded = `${JSON.stringify(frame)}\n`
+    if (Buffer.byteLength(encoded, 'utf8') > BRIDGE_WORKER_FRAME_BYTES) {
+      this.fail('outgoing frame exceeds its bound')
+      throw this.failure
+    }
+    this.child.stdin.write(encoded, 'utf8', (error) => {
+      if (error) this.fail('worker control write failed')
+    })
+  }
+
+  private readFrames(chunk: Buffer): void {
+    if (this.failure !== null) return
+    let start = 0
+    while (start < chunk.length) {
+      const newline = chunk.indexOf(10, start)
+      const end = newline === -1 ? chunk.length : newline
+      if (this.frame.length + end - start + 1 > BRIDGE_WORKER_FRAME_BYTES) {
+        this.fail('incoming frame exceeds its bound')
+        return
+      }
+      this.frame = Buffer.concat([this.frame, chunk.subarray(start, end)])
+      if (newline === -1) return
+      const encoded = this.frame
+      this.frame = Buffer.alloc(0)
+      try {
+        this.acceptFrame(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(encoded)))
+      } catch {
+        this.fail('invalid control frame')
+        return
+      }
+      if (this.failure !== null) return
+      start = newline + 1
+    }
+  }
+
+  private acceptFrame(value: unknown): void {
+    if (!isRecord(value)) throw new Error('control frame is not an object')
+    const keys = Object.keys(value).sort().join(',')
+    if (value.type === 'ready' && keys === 'type' && !this.readySeen && this.pending.size === 0) {
+      this.readySeen = true
+      this.readyResolve()
+      return
+    }
+    if (!this.readySeen || typeof value.id !== 'string') throw new Error('unbound control frame')
+    const invocation = this.pending.get(value.id)
+    if (invocation === undefined || value.ordinal !== invocation.ordinal) throw new Error('unknown or already completed invocation')
+    if (value.type === 'progress' && keys === 'completed,id,ordinal,phase,total,type' &&
+        invocation.allowEarlyResponse && invocation.responseSeen &&
+        (value.phase === 'copy' || value.phase === 'readback') &&
+        Number.isSafeInteger(value.completed) && Number(value.completed) >= 0 &&
+        Number.isSafeInteger(value.total) && Number(value.total) >= Number(value.completed)) {
+      const progress: CheckpointSourceProgress = {
+        phase: value.phase, completed: Number(value.completed), total: Number(value.total),
+      }
+      const previous = invocation.lastProgress
+      if (previous !== null && ((previous.phase === 'readback' && progress.phase === 'copy') ||
+          (previous.phase === progress.phase &&
+            (previous.total !== progress.total || previous.completed > progress.completed)))) {
+        throw new Error('source finalizer progress regressed')
+      }
+      invocation.lastProgress = progress
+      try { invocation.progress?.(progress) } catch { /* Optional progress does not own the checkpoint. */ }
+      return
+    }
+    if (value.type === 'response' && keys === 'id,ordinal,type' && invocation.allowEarlyResponse && !invocation.responseSeen) {
+      invocation.responseSeen = true
+      invocation.response({ kind: 'response' })
+      return
+    }
+    if (value.type !== 'complete' || keys !== 'code,id,ordinal,signal,stderr,stderrTruncated,stdout,type' ||
+        value.stdout !== '' || typeof value.stderr !== 'string' ||
+        Array.from(value.stderr).length > BRIDGE_DIAGNOSTIC_TAIL_CHARACTERS ||
+        typeof value.stderrTruncated !== 'boolean' ||
+        !(value.code === null || (Number.isInteger(value.code) && Number(value.code) >= 0 && Number(value.code) <= 255)) ||
+        !(value.signal === null || (typeof value.signal === 'string' && Object.hasOwn(os.constants.signals, value.signal))) ||
+        ((value.code === null) === (value.signal === null))) throw new Error('invalid child terminal')
+    const result: BridgeCommandResult = {
+      exitCode: value.code as number | null, terminationSignal: value.signal as NodeJS.Signals | null,
+      stdout: '', stderr: value.stderr, stderrTruncated: value.stderrTruncated,
+    }
+    invocation.detach()
+    this.pending.delete(value.id)
+    invocation.response({ kind: 'terminal', result })
+    invocation.resolve(result)
+  }
+
+  async start(
+    requestPath: string,
+    responsePath: string,
+    options: BridgeCommandOptions,
+    allowEarlyResponse = false,
+    progress?: (value: CheckpointSourceProgress) => void,
+    admit?: () => void,
+  ): Promise<Readonly<{ response: Promise<WorkerResponse>; terminal: Promise<BridgeCommandResult> }>> {
+    if (this.closing) throw new Error('RH Mission worker is closing')
+    await this.ready
+    if (this.failure !== null) throw this.failure
+    if (this.closing) throw new Error('RH Mission worker is closing')
+    admit?.()
+    if (options.forceSignal.aborted) throw new MissionBridgeCancelledError(options.forceSignal.reason)
+    if (options.signal.aborted) throw new MissionBridgeCancelledError(options.signal.reason)
+    const prefix = `mission-bridge-request.${process.pid}.`
+    const basename = path.basename(requestPath)
+    const id = basename.slice(prefix.length, -5)
+    if (!basename.startsWith(prefix) || !MISSION_BRIDGE_RUNTIME_FILE.test(basename) ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) ||
+        path.dirname(responsePath) !== path.dirname(requestPath) ||
+        path.basename(responsePath) !== `mission-bridge-response.${process.pid}.${id}.json` ||
+        this.pending.has(id)) throw new Error('RH Mission worker invocation paths are not exact')
+    if (this.lastOrdinal === Number.MAX_SAFE_INTEGER) throw new Error('RH Mission worker ordinal is exhausted')
+    const ordinal = ++this.lastOrdinal
+    let resolveResponse!: (value: WorkerResponse) => void
+    let rejectResponse!: (error: Error) => void
+    const response = new Promise<WorkerResponse>((resolve, reject) => { resolveResponse = resolve; rejectResponse = reject })
+    let resolveTerminal!: (result: BridgeCommandResult) => void
+    let rejectTerminal!: (error: Error) => void
+    const terminal = new Promise<BridgeCommandResult>((resolve, reject) => { resolveTerminal = resolve; rejectTerminal = reject })
+    void response.catch(() => undefined)
+    void terminal.catch(() => undefined)
+    const signal = (name: 'SIGTERM' | 'SIGUSR2'): void => {
+      if (!this.pending.has(id) || this.failure !== null) return
+      try { this.send({ type: 'signal', id, ordinal, signal: name }) } catch { /* close handles an uncertain transport */ }
+    }
+    const stop = (): void => signal('SIGTERM')
+    const force = (): void => signal('SIGUSR2')
+    const detach = (): void => {
+      options.signal.removeEventListener('abort', stop)
+      options.forceSignal.removeEventListener('abort', force)
+    }
+    this.pending.set(id, {
+      ordinal, responseSeen: false, allowEarlyResponse, response: resolveResponse, resolve: resolveTerminal,
+      reject: (error) => { rejectResponse(error); rejectTerminal(error) }, detach, terminal,
+      ...(progress === undefined ? {} : { progress }), lastProgress: null,
+    })
+    options.signal.addEventListener('abort', stop, { once: true })
+    options.forceSignal.addEventListener('abort', force, { once: true })
+    try { this.send({ type: 'invoke', id, ordinal, requestPath, responsePath }) }
+    catch { /* The registered invocation settles only after supervisor shutdown/reap. */ }
+    if (options.forceSignal.aborted) force()
+    else if (options.signal.aborted) stop()
+    return { response, terminal }
+  }
+
+  async run(requestPath: string, responsePath: string, options: BridgeCommandOptions): Promise<BridgeCommandResult> {
+    return (await this.start(requestPath, responsePath, options)).terminal
+  }
+
+  close(): Promise<void> {
+    return this.closeWorker()
+  }
+
+  async stopOutstanding(): Promise<void> {
+    const active = [...this.pending.entries()]
+    for (const [id, invocation] of active) {
+      if (this.failure !== null) break
+      try { this.send({ type: 'signal', id, ordinal: invocation.ordinal, signal: 'SIGUSR2' }) }
+      catch { /* Actual supervisor close/reap owns an uncertain signal outcome. */ }
+    }
+    await Promise.allSettled(active.map(([, invocation]) => invocation.terminal))
+  }
+
+  private closeWorker(): Promise<void> {
+    if (this.closeOperation !== null) return this.closeOperation
+    this.closing = true
+    this.closeOperation = (async () => {
+      try {
+        await this.ready
+        if (this.failure === null) this.send({ type: 'close' })
+      } catch {
+        // Failure is reported by closed, only after the process has reaped its children.
+      } finally {
+        this.child.stdin.end()
+      }
+      await this.closed
+    })()
+    return this.closeOperation
+  }
 }
 
 function processDiagnostic(
@@ -793,16 +1114,23 @@ function checkpointCommittedSourceHandoffFailure(
 
 export class PythonMissionBridge implements MissionOwnerBridge {
   private readonly config: MissionBridgeConfig
+  private worker: ForkedMissionBridgeWorker | null = null
+  private closing = false
+  private closeOperation: Promise<void> | null = null
   private staleFileReconciliation: Promise<void> | null = null
+  private backgroundFailure: Error | null = null
+  private readonly finalizerNotifications = new Set<Promise<void>>()
   private readonly activeInvocations = new Set<Readonly<{
     cancelController: AbortController
     forceController: AbortController
     pending: Promise<unknown>
+    semantic: Promise<unknown>
+    acquired: () => boolean
   }>>()
 
   constructor(
     config: MissionBridgeConfig | MissionHostConfig,
-    private readonly run: BridgeCommandRunner = defaultCommandRunner,
+    private readonly run: BridgeCommandRunner | undefined = undefined,
     private readonly writeRequest: BridgeRequestWriter = defaultRequestWriter,
   ) {
     this.config = {
@@ -828,11 +1156,33 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     for (const invocation of active) {
       if (reason === 'explicit_force_stop') {
         invocation.forceController.abort(reason)
-      } else {
+      } else if (!invocation.acquired()) {
         invocation.cancelController.abort(reason)
       }
     }
-    await Promise.allSettled(active.map(({ pending }) => pending))
+    await Promise.allSettled(active.map((invocation) =>
+      reason === 'explicit_force_stop' ? invocation.pending : invocation.semantic))
+  }
+
+  assertHealthy(): void {
+    if (this.backgroundFailure !== null) throw this.backgroundFailure
+  }
+
+  close(): Promise<void> {
+    if (this.closeOperation !== null) return this.closeOperation
+    this.closing = true
+    this.closeOperation = (async () => {
+      // Keep the supervisor available for exact fence/readback if a stopping
+      // finalizer reports a fatal owner outcome. Close it only after observers.
+      let closeFailure: unknown
+      try { await this.worker?.stopOutstanding() } catch (error) { closeFailure = error }
+      await Promise.allSettled([...this.activeInvocations].map(({ pending }) => pending))
+      await Promise.allSettled([...this.finalizerNotifications])
+      try { await this.worker?.close() } catch (error) { closeFailure ??= error }
+      if (this.backgroundFailure !== null) throw this.backgroundFailure
+      if (closeFailure !== undefined) throw closeFailure
+    })()
+    return this.closeOperation
   }
 
   private prepareRuntimeAndStaleFileReconciliation(mayStart: boolean): Promise<void> {
@@ -886,7 +1236,13 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     warningObserver?: CheckpointSourceFailureWarningObserver,
     timingObserver?: OwnerOperationTimingObserver,
     failureObserver?: OwnerFailureDiagnosticObserver,
+    sourceObserver?: CheckpointSourceObserver,
   ): Promise<JsonObject> {
+    const recoveryAction = [
+      'reconstruct', 'host_snapshot', 'fence_mission', 'record_direct_failed_executive_epoch',
+    ].includes(action)
+    if (this.closing && !recoveryAction) return Promise.reject(new Error('RH Mission bridge is closed'))
+    if (this.backgroundFailure !== null && !recoveryAction) return Promise.reject(this.backgroundFailure)
     if (callerSignal?.aborted) {
       return Promise.reject(new MissionBridgeCancelledError(callerSignal.reason))
     }
@@ -911,8 +1267,13 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       cancelController: AbortController
       forceController: AbortController
       pending: Promise<unknown>
+      semantic: Promise<unknown>
+      acquired: () => boolean
     }>
-    const pending = this.invokeOnce(
+    let retained: Promise<unknown> = Promise.resolve()
+    let acquired = false
+    let notification: (() => Promise<void>) | null = null
+    const semantic = this.invokeOnce(
       action,
       payload,
       cancelController.signal,
@@ -921,13 +1282,26 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       runtimeReady,
       timingObserver,
       failureObserver,
-    ).finally(() => {
+      sourceObserver,
+      (lifetime) => { retained = lifetime },
+      () => { acquired = true },
+      (notify) => { notification = notify },
+    )
+    const pending = semantic.then(() => undefined, () => undefined).then(() => retained).finally(() => {
       callerSignal?.removeEventListener('abort', relayAbort)
       this.activeInvocations.delete(invocation)
     })
-    invocation = { cancelController, forceController, pending }
+    // Remove the reaped child before a fatal observer can invoke containment:
+    // containment's cancellation must never await the callback that called it.
+    const notify = pending.then(async () => { if (notification !== null) await notification() })
+      .catch((error: unknown) => {
+        this.backgroundFailure ??= error instanceof Error ? error : new Error('checkpoint finalizer observation failed')
+      })
+    this.finalizerNotifications.add(notify)
+    void notify.finally(() => this.finalizerNotifications.delete(notify))
+    invocation = { cancelController, forceController, pending, semantic, acquired: () => acquired }
     this.activeInvocations.add(invocation)
-    return pending
+    return semantic
   }
 
   private async invokeOnce(
@@ -939,8 +1313,16 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     runtimeReady: Promise<void> = Promise.resolve(),
     timingObserver?: OwnerOperationTimingObserver,
     failureObserver?: OwnerFailureDiagnosticObserver,
+    sourceObserver?: CheckpointSourceObserver,
+    retainUntil: (lifetime: Promise<unknown>) => void = () => undefined,
+    markAcquired: () => void = () => undefined,
+    notifyAfterLifetime: (notify: () => Promise<void>) => void = () => undefined,
   ): Promise<JsonObject> {
     let preserveCheckpointOutcome = false
+    let durableResponseBeforeExit = false
+    let childTerminal: Promise<BridgeCommandResult> | null = null
+    let earlyCheckpoint: JsonObject | null = null
+    const recoveryAction = ['reconstruct', 'host_snapshot', 'fence_mission', 'record_direct_failed_executive_epoch'].includes(action)
     const checkpointInvocation = exactCheckpointInvocation(action, payload)
     const request = {
       schema_version: BRIDGE_REQUEST_SCHEMA_VERSION,
@@ -955,6 +1337,10 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     }
     const encoded = `${JSON.stringify(request)}\n`
     await runtimeReady
+    if (this.closing && !recoveryAction) {
+      throw new Error('RH Mission bridge closed before owner dispatch')
+    }
+    if (this.backgroundFailure !== null && !recoveryAction) throw this.backgroundFailure
     if (forceSignal.aborted) {
       throw new MissionBridgeCancelledError(forceSignal.reason)
     }
@@ -969,6 +1355,10 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     const responsePath = path.join(this.config.runtimeDir, `mission-bridge-response.${invocationId}.json`)
     try {
       await this.writeRequest(requestPath, encoded)
+      if (this.closing && !recoveryAction) {
+        throw new Error('RH Mission bridge closed before owner dispatch')
+      }
+      if (this.backgroundFailure !== null && !recoveryAction) throw this.backgroundFailure
       if (forceSignal.aborted) {
         throw new MissionBridgeCancelledError(forceSignal.reason)
       }
@@ -1000,7 +1390,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         : new AbortController().signal
       let result: BridgeCommandResult
       try {
-        result = await this.run(this.config.pythonPath, args, {
+        const commandOptions: BridgeCommandOptions = {
           cwd: this.config.repoRoot,
           encoding: 'utf8',
           env: {
@@ -1012,7 +1402,36 @@ export class PythonMissionBridge implements MissionOwnerBridge {
           windowsHide: true,
           signal: commandSignal,
           forceSignal,
-        })
+        }
+        if (this.run !== undefined) {
+          // Keep the existing injected one-shot seam; production always uses the
+          // pristine fork supervisor rather than a mutable interpreter pool.
+          result = await this.run(this.config.pythonPath, args, commandOptions)
+        } else {
+          this.worker ??= new ForkedMissionBridgeWorker(this.config)
+          const child = await this.worker.start(requestPath, responsePath, commandOptions,
+            checkpointInvocation !== null,
+            (progress) => {
+              const observation = sourceObserver?.progress?.(progress)
+              if (observation && typeof (observation as Promise<unknown>).then === 'function') {
+                void Promise.resolve(observation).catch(() => undefined)
+              }
+            }, () => {
+              if (!recoveryAction && this.closing) throw new Error('RH Mission bridge closed before owner dispatch')
+              if (!recoveryAction && this.backgroundFailure !== null) throw this.backgroundFailure
+            })
+          childTerminal = child.terminal
+          retainUntil(child.terminal.then(() => undefined, () => undefined))
+          const response = await child.response
+          if (response.kind === 'terminal') result = response.result
+          else {
+            durableResponseBeforeExit = true
+            markAcquired()
+            // No synthetic exit0: the semantic owner response is independently
+            // verified while the exact source child remains alive and tracked.
+            result = { exitCode: null, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+          }
+        }
       } catch (error) {
         if (forceSignal.aborted) {
           if (checkpointInvocation !== null) preserveCheckpointOutcome = true
@@ -1101,7 +1520,11 @@ export class PythonMissionBridge implements MissionOwnerBridge {
           action,
           payload,
         )
-        completedCheckpoint = completedCheckpointResult(parsed, result, action, payload)
+        completedCheckpoint = completedCheckpointResult(parsed, result, action, payload, durableResponseBeforeExit)
+        if (durableResponseBeforeExit) {
+          if (completedCheckpoint === null) throw new Error('early response did not prove the exact completed checkpoint')
+          earlyCheckpoint = completedCheckpoint
+        }
         rejectedCheckpoint = rejectedCheckpointResult(parsed, result, action, payload)
       } catch (error) {
         if (forceSignal.aborted) {
@@ -1175,7 +1598,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         // This is the one exact owner-proven precommit result; it may remain a
         // normal model-facing rejection/unavailability when not cancelled.
       }
-      if (result.exitCode !== 0 || parsed.status !== 'ok') {
+      if ((!durableResponseBeforeExit && result.exitCode !== 0) || parsed.status !== 'ok') {
         throw new MissionBridgeError(
           `RH Mission owner rejected host action ${action}`,
           result.exitCode,
@@ -1194,7 +1617,8 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       }
       return parsed.data as JsonObject
     } finally {
-      const cleanupPaths = [requestPath, responsePath]
+      const cleanupPaths = [requestPath, responsePath, `${responsePath}.finalizer`]
+      const cleanupFiles = async (): Promise<void> => {
       const cleanup = await Promise.allSettled(
         cleanupPaths.map(async (filePath) => {
           try {
@@ -1218,6 +1642,98 @@ export class PythonMissionBridge implements MissionOwnerBridge {
           throw cleanupFailure.reason
         }
       }
+      }
+      if (durableResponseBeforeExit && childTerminal !== null) {
+        let observation: CheckpointSourceFinalizerObservation | null = null
+        const lifetime = childTerminal.then(async (terminal) => {
+          observation = await this.readCheckpointFinalizer(
+            `${responsePath}.finalizer`, terminal, action, payload, earlyCheckpoint,
+          )
+        }, (error: unknown) => {
+          observation = {
+            receipt: null, continuationSafety: 'unverified',
+            process: { exitCode: null, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false },
+            error: error instanceof Error ? error : new Error('checkpoint child lifetime was not collected'),
+          }
+        }).then(() => {
+          if (observation?.continuationSafety !== 'safe' && observation?.error !== null && observation?.error !== undefined) {
+            this.backgroundFailure ??= observation.error
+          }
+        }).finally(cleanupFiles).catch((error: unknown) => {
+          const failure = error instanceof Error ? error : new Error('checkpoint finalizer cleanup failed')
+          this.backgroundFailure ??= failure
+          observation = {
+            receipt: observation?.receipt ?? null, continuationSafety: 'unverified', error: failure,
+            ...(observation?.ownerStageTimings === undefined ? {} : { ownerStageTimings: observation.ownerStageTimings }),
+            process: observation?.process ?? {
+              exitCode: null, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false,
+            },
+          }
+        })
+        retainUntil(lifetime)
+        notifyAfterLifetime(async () => {
+          if (observation !== null) await sourceObserver?.finalizer?.(observation)
+        })
+      } else {
+        if (childTerminal !== null) await childTerminal.catch(() => undefined)
+        await cleanupFiles()
+      }
+    }
+  }
+
+  private async readCheckpointFinalizer(
+    finalizerPath: string,
+    terminal: BridgeCommandResult,
+    action: string,
+    payload: JsonObject,
+    earlyCheckpoint: JsonObject | null,
+  ): Promise<CheckpointSourceFinalizerObservation> {
+    let receipt: CheckpointSourceFinalizerReceipt | null = null
+    let ownerStageTimings: OwnerOperationStageTimings | null = null
+    try {
+      const value: unknown = JSON.parse(await fs.promises.readFile(finalizerPath, 'utf8'))
+      if (!isRecord(value)) throw new Error('checkpoint finalizer is not an object')
+      const { checkpoint_source_finalizer: rawReceipt, ...envelope } = value
+      assertClosedToolResult(envelope, terminal)
+      // This is the actual terminal invocation timing, including asynchronous
+      // source work; it is not the earlier semantic acknowledgement latency.
+      ownerStageTimings = validatedOwnerStageTimings(envelope.owner_stage_timings)
+      const completed = completedCheckpointResult(envelope, terminal, action, payload)
+      const committedFailure = checkpointCommittedSourceHandoffFailure(envelope, terminal, action, payload)
+      if (rawReceipt !== undefined) {
+        if (!isRecord(rawReceipt) || Object.keys(rawReceipt).sort().join(',') !==
+            'checkpoint_id,project_commit,reason_code,status' ||
+            !['published', 'cancelled', 'failed', 'skipped'].includes(String(rawReceipt.status)) ||
+            rawReceipt.checkpoint_id !== earlyCheckpoint?.checkpoint_id ||
+            !Number.isSafeInteger(rawReceipt.project_commit) || Number(rawReceipt.project_commit) < 0 ||
+            !(rawReceipt.reason_code === null || (typeof rawReceipt.reason_code === 'string' &&
+              /^[a-z][a-z0-9_]{0,127}$/.test(rawReceipt.reason_code)))) {
+          throw new Error('checkpoint finalizer receipt differs from its exact owner call')
+        }
+        receipt = rawReceipt as unknown as CheckpointSourceFinalizerReceipt
+      }
+      if (committedFailure !== null) {
+        if (committedFailure.checkpoint.checkpoint_id !== earlyCheckpoint?.checkpoint_id) {
+          throw new Error('post-response checkpoint failure names another checkpoint')
+        }
+        const error = new CheckpointCommittedSourceHandoffBridgeError(
+          terminal.exitCode, envelope.errors as readonly unknown[], terminal.terminationSignal,
+          processDiagnostic(terminal), committedFailure.checkpoint, committedFailure.continuationSafety,
+          committedFailure.sourcePublicationState, committedFailure.sourceHandoffFailureCode,
+        )
+        return { receipt, process: terminal, continuationSafety: committedFailure.continuationSafety,
+          error, ...(ownerStageTimings === null ? {} : { ownerStageTimings }) }
+      }
+      if (receipt === null || completed === null || completed.checkpoint_id !== earlyCheckpoint?.checkpoint_id) {
+        throw new Error('checkpoint finalizer has no exact terminal owner disposition')
+      }
+      // A receipt, not exit0 or the semantic response, owns publication status.
+      return { receipt, process: terminal, continuationSafety: 'safe', error: null,
+        ...(ownerStageTimings === null ? {} : { ownerStageTimings }) }
+    } catch (error) {
+      return { receipt, process: terminal, continuationSafety: 'unverified',
+        error: error instanceof Error ? error : new Error('checkpoint finalizer result is unverified'),
+        ...(ownerStageTimings === null ? {} : { ownerStageTimings }) }
     }
   }
 
@@ -1265,6 +1781,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     warningObserver?: CheckpointSourceFailureWarningObserver,
     timingObserver?: OwnerOperationTimingObserver,
     failureObserver?: OwnerFailureDiagnosticObserver,
+    sourceObserver?: CheckpointSourceObserver,
   ): Promise<JsonObject> {
     if (rootQueryContext !== undefined && !/^[0-9a-f]{64}$/.test(rootQueryContext.cursor_mac_key)) {
       throw new Error('Private root query signing context is invalid')
@@ -1276,7 +1793,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         executiveEpochId: binding.executiveEpochId,
       },
       ...(rootQueryContext === undefined ? {} : { root_query_context: rootQueryContext }),
-    }, signal, warningObserver, timingObserver, failureObserver)
+    }, signal, warningObserver, timingObserver, failureObserver, sourceObserver)
   }
 
   issueCandidateA1ReviewGrant(

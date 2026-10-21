@@ -137,6 +137,24 @@ def casefold_configuration():
     return {"unicode_version": unicodedata.unidata_version, "mappings": mappings}
 
 
+_REQUEST_LIBRARY_ADMISSION = ContextVar("request_native_library_admission", default=None)
+
+
+@contextmanager
+def _request_native_library_admission():
+    """Share authenticated immutable bytes only within one owner invocation.
+
+    Every borrower still opens and checks the sealed physical file. No token
+    survives the request, crosses a fork, admits another binding, or proves DB
+    state, an Epoch, a writer grant, or compatibility by itself.
+    """
+    token = _REQUEST_LIBRARY_ADMISSION.set((os.getpid(), {}))
+    try:
+        yield
+    finally:
+        _REQUEST_LIBRARY_ADMISSION.reset(token)
+
+
 def admitted_library(*, binding=None):
     """Verify explicit artifact bytes, not mutable source-tree provenance.
 
@@ -159,15 +177,25 @@ def admitted_library(*, binding=None):
         if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
                 or before.st_mode & 0o222):
             raise ValueError("native library must be a sealed single-link ordinary file")
-        digest = hashlib.sha256()
-        while chunk := os.read(descriptor, 1024 * 1024):
-            digest.update(chunk)
+        identity = lambda item: (
+            item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_ctime_ns,
+            item.st_mode, item.st_uid, item.st_gid, item.st_nlink,
+        )
+        scope = _REQUEST_LIBRARY_ADMISSION.get()
+        cache = scope[1] if scope is not None and scope[0] == os.getpid() else None
+        key = (str(path), expected)
+        reused = cache is not None and cache.get(key) == identity(before)
+        if not reused:
+            digest = hashlib.sha256()
+            while chunk := os.read(descriptor, 1024 * 1024):
+                digest.update(chunk)
+            if digest.hexdigest() != expected:
+                raise ValueError("native library digest differs from its binding")
         after = os.fstat(descriptor)
-        identity = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
-        if identity(before) != identity(after) or identity(after) != identity(path.stat()):
+        if identity(before) != identity(after) or identity(after) != identity(path.lstat()):
             raise ValueError("native library changed during admission")
-        if digest.hexdigest() != expected:
-            raise ValueError("native library digest differs from its binding")
+        if cache is not None:
+            cache[key] = identity(after)
     finally:
         os.close(descriptor)
     return path, expected
@@ -631,6 +659,93 @@ class NativeConnection:
         row = self.connection.execute("SELECT rhx_save_content(?,?,?)",
             (_json(previous), _json(control), chunk)).fetchone()
         return json.loads(row[0])
+    def _checkpoint_call(self, name, *arguments):
+        """Closed typed FD transport; source remains read-only throughout.
+
+        The checkpoint owner admits and exclusively retains both unpublished
+        files. Reader compatibility is not a grant to create or publish them.
+        No destination name, SQL, handle or transaction control crosses here.
+        """
+        arity = {"rhx_checkpoint_backup_begin": 6, "rhx_checkpoint_backup_step": 1,
+                 "rhx_checkpoint_backup_finish": 0, "rhx_checkpoint_backup_abort": 0}
+        if (arity.get(name) != len(arguments)
+                or any(type(value) is not int or not 0 <= value < 2**63 for value in arguments)):
+            raise ValueError("invalid native checkpoint operation or integer binding")
+        cursor = self.connection.execute(
+            f"SELECT {name}({','.join('?' for _ in arguments)})", arguments)
+        try:
+            row = cursor.fetchone()
+            if row is None or type(row[0]) is not str:
+                raise ValueError("native checkpoint did not return its state")
+            value = json.loads(row[0])
+            if type(value) is not dict:
+                raise ValueError("native checkpoint returned an invalid state")
+            return value
+        finally:
+            cursor.close()
+
+    def checkpoint_backup_begin(self, fd, digest_fd, expected_device, expected_inode,
+                                expected_digest_device, expected_digest_inode):
+        """Begin from this connection's already-pinned explicit main READ txn.
+
+        Both FDs must name distinct, empty, single-link, writable regular files.
+        Native duplicates then validates them, without reopening either path.
+        The caller must not write, roll back/re-BEGIN, or close the source while
+        active, and must always finish/abort before releasing its connection.
+        Witness scratch has no crash-resume or publication authority.
+        """
+        result = self._checkpoint_call("rhx_checkpoint_backup_begin", fd, digest_fd,
+            expected_device, expected_inode, expected_digest_device, expected_digest_inode)
+        if (set(result) != {"active", "done"} or result["active"] is not True
+                or result["done"] is not False):
+            raise ValueError("native checkpoint begin state differs")
+        return result
+
+    def checkpoint_backup_step(self, pages):
+        """Copy a positive bounded page batch; this is not a wall-time bound."""
+        if type(pages) is not int or not 1 <= pages <= 65536:
+            raise ValueError("native checkpoint page batch must be between 1 and 65536")
+        result = self._checkpoint_call("rhx_checkpoint_backup_step", pages)
+        if (set(result) != {"done", "remaining", "pagecount"} or type(result["done"]) is not bool
+                or any(type(result[key]) is not int or result[key] < 0 for key in ("remaining", "pagecount"))
+                or result["remaining"] > result["pagecount"]
+                or (result["done"] and result["remaining"] != 0)):
+            raise ValueError("native checkpoint progress state differs")
+        return result
+
+    def checkpoint_backup_finish(self):
+        """Require DONE, finish, normalize header through witnessed writes, sync.
+
+        Release the source READ transaction immediately after this returns; the
+        independent stage/witness scan and publication belong to the caller.
+        Each 40-byte witness record is uint64 little-endian block_index+1 then
+        SHA-256 of its 4096-byte block (zero padding only beyond final EOF).
+        The caller's whole-file hash excludes that padding.
+        """
+        result = self._checkpoint_call("rhx_checkpoint_backup_finish")
+        fields = {"completed", "done", "remaining", "pagecount", "bytes", "block_size",
+                  "witness_record_bytes", "block_count", "witness_size", "xwrite_calls",
+                  "xwrite_bytes", "stage_pwrite_calls", "digest_pwrite_calls", "digest_pwrite_bytes"}
+        if (set(result) != fields or result["completed"] is not True or result["done"] is not True
+                or any(type(result[key]) is not int or result[key] < 0
+                       for key in fields - {"completed", "done"})
+                or result["remaining"] != 0 or result["bytes"] < 100
+                or result["block_size"] != 4096 or result["witness_record_bytes"] != 40
+                or result["block_count"] != (result["bytes"] + 4095) // 4096
+                or result["witness_size"] != result["block_count"] * 40):
+            raise ValueError("native checkpoint completion state differs")
+        return result
+
+    def checkpoint_backup_abort(self):
+        """Idempotently release native state; partial stage remains unpublished.
+
+        Call in finally before closing the source, including on copy failure.
+        This neither deletes files nor promises rollback of journal-OFF output.
+        """
+        result = self._checkpoint_call("rhx_checkpoint_backup_abort")
+        if set(result) != {"aborted"} or result["aborted"] is not True:
+            raise ValueError("native checkpoint abort state differs")
+        return result
 
 
 def attach(connection):
@@ -777,6 +892,9 @@ class NativeIndex:
                 raise ValueError("native Capture descriptor commitment differs")
             from .json_support import loads_strict_json_object
             value["metadata"]["capture_descriptor"] = loads_strict_json_object(body.decode("utf-8", errors="strict"))
+        return self._finish_posting(row, value)
+
+    def _finish_posting(self, row, value):
         continuation = row.get("native_positions")
         if continuation is not None:
             if (not isinstance(continuation, dict) or set(continuation) != {"source", "field", "query", "after"}
@@ -805,6 +923,112 @@ class NativeIndex:
                 request = {**request, "after": after}
             value["positions"] = positions
         return _posting({"key": row["key"], "value": value})
+
+    def _json_values(self, references):
+        """Hydrate a bounded request batch, retaining only one partial value."""
+        if not 1 <= len(references) <= 128:
+            raise ValueError("native JSON value batch size differs")
+        for reference in references:
+            if (not isinstance(reference, dict) or reference.get("type") != "json-value-v2"
+                    or type(reference.get("utf8_bytes")) is not int or reference["utf8_bytes"] < 1
+                    or type(reference.get("sha256")) is not str
+                    or re.fullmatch(r"[0-9a-f]{64}", reference["sha256"]) is None):
+                raise ValueError("native Capture descriptor reference differs")
+        first, offset = 0, 0
+        body, digest = bytearray(), hashlib.sha256()
+        while first < len(references):
+            requests = [{"reference": reference, "offset": offset if number == 0 else 0}
+                for number, reference in enumerate(references[first:])]
+            page = self.bridge.call("rhx_read", self.descriptor,
+                {"op": "json_values", "requests": requests, "max_output_bytes": 1048576})
+            if (not isinstance(page, dict) or set(page) != {"items", "next"}
+                    or not isinstance(page["items"], list)
+                    or not 1 <= len(page["items"]) <= len(requests)):
+                raise ValueError("native JSON value batch response differs")
+            if len(_json(page).encode("utf-8")) > 1048576:
+                raise ValueError("native JSON value batch exceeds its byte budget")
+            fragments = []
+            expected_next = None
+            for number, item in enumerate(page["items"]):
+                request = requests[number]
+                reference = request["reference"]
+                if (not isinstance(item, dict) or set(item) != {
+                        "request_index", "offset", "body_hex", "total_bytes", "sha256", "has_more", "next_offset"}
+                        or type(item["request_index"]) is not int or item["request_index"] != number
+                        or type(item["offset"]) is not int or item["offset"] != request["offset"]
+                        or type(item["total_bytes"]) is not int or item["total_bytes"] != reference["utf8_bytes"]
+                        or item["sha256"] != reference["sha256"]
+                        or type(item["body_hex"]) is not str
+                        or not 2 <= len(item["body_hex"]) <= 131072
+                        or re.fullmatch(r"(?:[0-9a-f]{2})+", item["body_hex"]) is None):
+                    raise ValueError("native JSON value batch item differs")
+                raw = bytes.fromhex(item["body_hex"])
+                following = item["offset"] + len(raw)
+                more = following < reference["utf8_bytes"]
+                if (following > reference["utf8_bytes"] or item["has_more"] is not more
+                        or (more and (type(item["next_offset"]) is not int or item["next_offset"] != following))
+                        or (not more and item["next_offset"] is not None)
+                        or (more and number != len(page["items"]) - 1)):
+                    raise ValueError("native JSON value batch item cursor differs")
+                fragments.append(raw)
+                if more:
+                    expected_next = {"request_index": number, "offset": following}
+                elif number + 1 < len(requests):
+                    expected_next = {"request_index": number + 1, "offset": requests[number + 1]["offset"]}
+                else:
+                    expected_next = None
+            cursor = page["next"]
+            if (cursor is not None and (not isinstance(cursor, dict)
+                    or set(cursor) != {"request_index", "offset"}
+                    or type(cursor["request_index"]) is not int or type(cursor["offset"]) is not int)):
+                raise ValueError("native JSON value batch cursor differs")
+            if cursor != expected_next:
+                raise ValueError("native JSON value batch cursor differs")
+            for item, raw in zip(page["items"], fragments):
+                body.extend(raw)
+                digest.update(raw)
+                offset += len(raw)
+                if item["has_more"]:
+                    continue
+                if digest.hexdigest() != references[first]["sha256"]:
+                    raise ValueError("native Capture descriptor commitment differs")
+                from .json_support import loads_strict_json_object
+                value = loads_strict_json_object(body.decode("utf-8", errors="strict"))
+                first += 1
+                offset = 0
+                body, digest = bytearray(), hashlib.sha256()
+                yield value
+
+    def capture_descriptor_postings(self, directory, *, after=None, fetch_limit=None):
+        """Batch only selected Capture descriptors inside one bounded index page."""
+        request = {"op": "postings", "directory": list(directory), "after": after, "reverse": False, "limit": 128}
+        if self.source_cut is not None and directory[0] == "owner_inventory" and directory[3] == "current_at_cut":
+            request = {"op": "inventory_at_cut", "directory": list(directory), "cut": self.source_cut,
+                "after": after, "limit": 128}
+        while True:
+            if fetch_limit is not None:
+                demand = fetch_limit()
+                if type(demand) is not int or demand < 1:
+                    raise ValueError("native fetch demand must be a positive integer")
+                request = {**request, "limit": min(128, demand)}
+            page = self.bridge.call("rhx_read", self.descriptor, request)
+            if (not isinstance(page["items"], list) or len(page["items"]) > request["limit"]
+                    or type(page["has_more"]) is not bool):
+                raise ValueError("native Capture descriptor page differs")
+            references = [row["value"]["metadata"]["capture_descriptor"] for row in page["items"]
+                if row["value"]["metadata"].get("capture_descriptor") is not None]
+            values = self._json_values(references) if references else iter(())
+            for row in page["items"]:
+                value = dict(row["value"])
+                value["metadata"] = dict(value["metadata"])
+                if value["metadata"].get("capture_descriptor") is not None:
+                    value["metadata"]["capture_descriptor"] = next(values)
+                yield self._finish_posting(row, value)
+            if not page["has_more"]:
+                return
+            if not page["items"] or page["next_after"] is None or page["next_after"] == request.get("after"):
+                raise ValueError("native continuation failed to advance")
+            request = {**request, "after": page["next_after"]}
 
     def postings(self, directory, *, after=None, reverse=False):
         request = {"op": "postings", "directory": list(directory), "after": after, "reverse": reverse, "limit": 128}

@@ -212,16 +212,29 @@ and external reconciliation facts. Rebackup after a crash retains the same
 operation owner and exact abandoned lease chain.
 
 For ASR-0A, the checkpoint-source owner acts after checkpoint commit and first
-tries the existing source-operation lease nonblockingly. The acquired path
-quiesces the writer, durably publishes one coherent database copy, and
-reacquires writer authority through the ordinary successor claim. It requires
-an exact `TRUNCATE` WAL checkpoint at the committed cut, streams the live main
-database through fixed verified source and exclusive stage descriptors in
-1 MiB chunks, and normalizes only the copied SQLite header from WAL `2/2` to
-standalone rollback `1/1`. Same-descriptor hash/readback/`fsync` keeps memory
-constant in database size and prevents SQLite from opening the stage pathname
-writable. Unsafe or nonempty `-wal`, `-shm`, and `-journal` sidecars are
-rejected; verified empty sidecars are removed before standalone validation.
+tries the existing source-operation lease nonblockingly. The callback-enabled
+Host path quiesces the writer, authenticates its exact cut in a pinned SQLite
+read transaction, and establishes ordinary successor-writer custody plus a durable
+unpublished source intent before returning the normal semantic checkpoint
+result through a private acquired callback. The same child retains source custody
+and performs bounded native SQLite backup outside the ordered-write FIFO while
+the successor may write. Acquisition is not source or backup publication.
+
+The FD-only destination VFS writes the already-open exclusive/no-follow stage,
+with a separate expected SHA-256 witness for every 4096-byte block from actual
+successful writes. Bounded steps check remaining destination/witness space plus
+the existing 2 GiB reserve. `DONE` and successful finish precede immediate release
+of the source read anchor, then independent block/whole-file readback. File flush,
+`0400` protection and closed write access precede publication. A retained read-only
+descriptor binds the same protected object through rename and directory flush,
+allowing the verified digest to be reused without another full published scan.
+Destination pathname writes and unsafe/nonempty sidecars remain forbidden.
+Cancellation or space failure aborts that source attempt, with no automatic retry,
+old-cut reopening or added scientific/WAL-size policy. The
+[system data owner](../../Data.md#backup-restore-and-recovery-data) carries the
+complete source/protection contract; a synchronous no-callback caller retains
+the same owner.
+
 Exact acquisition-phase contention, unavailable measurement, or a failed
 release is a skipped snapshot only after one zero-wait SQLite writer-exclusion
 transaction proves the original writer and checkpoint cut remain current while
@@ -231,7 +244,10 @@ operation remains authoritative. CAS traversal, BackupSet construction,
 transfer, encryption, and portable copy verification occur later
 outside the handoff. The bounded source state is one
 replaceable newest unclaimed copy plus one immutable claimed copy bound to the
-existing ASR pending transaction. The installed current-schema owner selects
+existing ASR pending transaction. These last good slots and keep-two protection
+remain authoritative until verified publication. The unpublished intent is not
+a snapshot or backup; a crash discards its exact partial attempt without resuming
+an old cut. The installed current-schema owner selects
 the checkpoint and qualifying closure only from the claimed copied database and
 emits the existing ordinary BackupSet. For claimed schema12/root6 sources this
 uses exact coherent database bytes, committed-CAS hash/extent, manifest identity

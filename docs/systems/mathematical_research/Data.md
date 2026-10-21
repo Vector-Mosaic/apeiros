@@ -796,30 +796,47 @@ lease history.
 
 The accepted ASR-0A checkpoint-source owner acts only after the Continuation
 Checkpoint has committed. It first attempts the existing source-operation lease
-nonblockingly. On the acquired path, before releasing the writer it measures the
-logical SQLite image (`page_count * page_size`, including committed WAL pages)
-and available space on the recovery destination. Capture requires that image
-extent plus an explicit capture-local 2 GiB reserve; existing latest/claimed
-images are not credited as future deletions. This is an observed admission, not
-a reservation against concurrent filesystem use or a bound on later database
-growth or capture duration. When admitted it quiesces the writer, durably copies only
-`workspace.sqlite3`, publishes the newest unclaimed source, and uses the
-ordinary successor claim path to reacquire writer authority. CAS traversal,
+nonblockingly. Before releasing the writer it retains the existing logical-image
+(`page_count * page_size`, including committed WAL pages) and destination-capacity
+admission, including the 2 GiB reserve without credit for deleting latest/claimed
+sources. This is an observation, not a reservation against concurrent filesystem
+use or a bound on later growth or duration. On the callback-enabled Host path,
+the existing checkpoint child
+quiesces the writer, authenticates the exact committed cut in a pinned SQLite
+read transaction, and uses the ordinary successor claim to reacquire writer
+authority. Both that custody and the durable unpublished intent precede the
+private acquired callback's normal semantic checkpoint result. The same child
+keeps the source lease and copies/finalizes outside the ordered-write FIFO while the successor
+may write. Acquisition is not source publication or backup success. CAS traversal,
 BackupSet creation, transfer, compression, and exact copy/identity/protection
 verification occur later against the frozen copy; routine claimed schema12
-backup does not rederive the complete semantic/history/index audit. That acquired handoff costs
-work proportional to database bytes, not constant work.
+backup does not rederive the complete semantic/history/index audit. The source
+finalizer, not the callback's writer handoff, carries database-sized copy and
+readback work. Callers without the private callback may use the existing
+synchronous handoff through the same source owner.
 
-After release, the copy requires exact `TRUNCATE` WAL checkpoint completion at
-the expected project/root/authority cut. The owner reads the live main database
-through a verified fixed descriptor and writes through the already-open
-exclusive/no-follow stage descriptor in 1 MiB chunks, so auxiliary memory does
-not grow with database size. It changes only the copied SQLite header's
-read/write version bytes from WAL `2/2` to standalone rollback `1/1`, then
-hashes, completely reads back, and `fsync`s that same descriptor. SQLite does
-not open the stage pathname writable. Unsafe or nonempty `-wal`, `-shm`, or
-`-journal` sidecars fail the source; verified empty sidecars are removed before
-standalone validation and atomic publication.
+The pinned read transaction binds the authenticated quiesced project/root/
+authority/checkpoint cut, not an arbitrary snapshot of a running writer. Native
+SQLite backup copies it in bounded steps through an FD-only destination VFS.
+The exclusive/no-follow stage descriptor is never reopened writable by pathname.
+A separate witness descriptor records the expected SHA-256 for every 4096-byte
+destination block from actual successful writes, replacing the witness when a
+block is rewritten. Before each bounded step, available space must cover the
+remaining destination and witness requirements plus the existing 2 GiB reserve.
+Low space or cancellation aborts this source attempt and releases the anchor;
+there is no automatic retry or added scientific/WAL-size cap.
+
+SQLite backup must reach `DONE` and finish successfully. The read anchor is
+released immediately afterward, before independent destination readback checks
+every block witness and computes the whole-file SHA-256. Standalone validation,
+file `fsync`, mode `0400` and closure of the writable descriptor precede atomic
+publication. A read-only descriptor is retained across rename and directory
+`fsync`; reuse of the verified digest requires proof of that exact same protected
+object, not merely a matching pathname or length. With that proof there is no
+second full published-file rehash. Unsafe or nonempty `-wal`, `-shm`, or
+`-journal` sidecars still fail a standalone source. In-memory buffers are bounded;
+the block witnesses occupy a separate temporary file rather than a database-
+sized in-memory digest list.
 
 If acquisition-phase source-operation contention, unavailable database/capacity
 measurement, insufficient capture capacity, or a failed writer release occurs,
@@ -828,8 +845,10 @@ when one zero-wait SQLite writer-exclusion transaction proves the same original
 writer and checkpoint cut while exact marker checks reject incomplete takeover.
 That result carries the preserved original lease. This handoff creates,
 replaces, or deletes no source; any concurrent source operation remains
-authoritative for its own slot effect. Published and post-release
-capture-failed results instead carry the safely reacquired successor lease.
+authoritative for its own slot effect. The acquired callback already has proven
+successor custody; published and post-release capture-failed source outcomes
+carry that safely reacquired successor lease. The callback itself retains the
+normal semantic result rather than adding a public source-result status.
 The insufficient-capacity warning carries the observed required, available and
 reserve byte counts through the existing Core/CLI/Host warning boundary; it does
 not report a capture attempt, change source retention, or erase checkpoint success.
@@ -839,16 +858,25 @@ already committed or turns it into a mathematical rejection. Exact current
 checkpoint replay re-proves the same-principal active writer and checkpoint in
 one zero-wait transaction; historical replay does not acquire writer authority.
 An operation-lease teardown failure after a complete source outcome retains that
-outcome only after the same exact active-writer proof; one bounded warning names
-the teardown and original outcome without claiming source-lock release.
+outcome only after exact active-writer proof; one bounded warning names the
+teardown and original outcome without claiming source-lock release. After the
+acquired callback, finalization permits later successor commits while one pinned
+read transaction authenticates current writer/authority and the original historical
+checkpoint cut. This is not a demand to freeze the live project at the old cut.
 
 The source owner retains at most one replaceable newest unclaimed database copy
 and one immutable claimed copy bound to the existing single ASR pending
 transaction. Claiming consumes the selected newest source identity; later
 checkpoints may replace only the unclaimed copy. Exact finalization releases the
-claimed copy. There is no checkpoint queue, source-history ledger, freshness
-state, or second journal. An active-writer SQLite backup remains useful for
-inspection but is not an activation-qualified recovery source.
+claimed copy. The last good latest/claimed pair and ordinary keep-two protection
+are unchanged by acquisition or unfinished verification. One durable unpublished
+intent binds the in-flight source attempt; it is not a snapshot, BackupSet,
+backup receipt or resumable saved cut. After a crash its exact partial bytes are
+discarded, never reopened as the old cut or promoted. There is no checkpoint
+queue, source-history ledger or freshness state. A SQLite backup of an arbitrary
+active-writer cut remains inspection-only; the selected route instead pins and
+authenticates its exact quiesced cut before successor reacquisition. Neither
+kind of internal coherence proves future source-incarnation exclusion.
 
 The ordinary root-bound BackupSet is derived from the claimed copied database.
 It selects the completed checkpoint and unambiguous current-head journaled

@@ -516,6 +516,7 @@ impl State {
                 metrics: &mut self.metrics,
                 work: None,
                 pages: page_cache::Cache::default(),
+                page_sql: page_sql::Pool::new(db, true),
                 read_pages: None,
                 read_content: None,
                 write_pages: None,

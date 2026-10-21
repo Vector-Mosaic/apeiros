@@ -5,11 +5,12 @@
 //! ordinary scientific save. The Stage owner poisons the Stage on any error.
 //! Immutable positive references are fully propagated before fact consumption;
 //! negative references follow all ordinary and temporal consumers.
-//! Most phases have bounded record/chunk steps. The existing whole-cut temporal
-//! apply is a bounded-memory, single callback, not a qualified wall-time bound.
+//! Planning has bounded record/chunk steps. Coalesced role publication and
+//! whole-cut temporal apply are bounded-memory single callbacks, not qualified
+//! wall-time bounds. Each role seals before its dependent successor phase.
 use super::save_refs::ReferenceFrontier;
 use super::*;
-use crate::native_save_scratch::{ChangeMap, Facts};
+use crate::native_save_scratch::{AssignmentMap, ChangeMap, Facts};
 
 const PROFILE: &str = "rhx-save-apply-v1";
 const SOURCES: &[u8] = b"save.content.sources";
@@ -20,6 +21,8 @@ const BINDINGS: &[u8] = b"save.apply.bindings";
 const HEADS: &[u8] = b"save.apply.heads";
 const TARGETS: &[u8] = b"save.apply.targets";
 const ORDINARY: &[u8] = b"save.apply.ordinary";
+const CURRENT: &[u8] = b"save.apply.current";
+const EVENTS: &[u8] = b"save.apply.events";
 const FACT_SOURCES: &[u8] = b"save.apply.fact-sources";
 const FACT_RESULTS: &[u8] = b"save.apply.fact-results";
 const FACT_COMPLETE: &[u8] = b"save.apply.fact-complete";
@@ -29,7 +32,6 @@ const EMPTY_FACTS: &[u8] = b"save.facts.empty";
 const PLAN_ROW_BYTES: usize = 4 * pages::MAX_VALUE_BYTES + 4096;
 const FACT_BATCH: usize = 256;
 const EDIT_BATCH: usize = 128;
-const EDIT_BYTES: usize = 2 * 1024 * 1024;
 
 fn fail(message: &str) -> String {
     format!("native save apply: {message}")
@@ -274,23 +276,6 @@ fn target_marker(view: &View<'_>, identity: &[Value]) -> Result<()> {
     }
     Ok(())
 }
-fn edit_one(
-    view: &mut View<'_>,
-    manifest: &mut Manifest,
-    role: &str,
-    key: Vec<u8>,
-    before: Option<Value>,
-    after: Option<Value>,
-) -> Result<()> {
-    if before == after {
-        return Ok(());
-    }
-    view.map_edit(
-        manifest,
-        role,
-        [(key, (before, after))].into_iter().collect(),
-    )
-}
 fn as_value<T: Serialize>(value: Option<&T>) -> Result<Option<Value>> {
     value
         .map(serde_json::to_value)
@@ -370,6 +355,8 @@ impl SaveApply {
             HEADS,
             TARGETS,
             ORDINARY,
+            CURRENT,
+            EVENTS,
             FACT_SOURCES,
             FACT_RESULTS,
             FACT_COMPLETE,
@@ -885,24 +872,36 @@ impl SaveApply {
         Ok(())
     }
     fn occurrence(&mut self, view: &mut View<'_>, manifest: &mut Manifest) -> Result<()> {
-        let Some((key, raw)) = next(view, BINDINGS, self.after.as_deref())? else {
-            self.change_phase(Phase::NewHeads);
-            return Ok(());
-        };
-        let change: BindingChange = decode(&raw)?;
-        edit_one(
-            view,
-            manifest,
-            "occurrences",
-            key.clone(),
-            as_value(change.before.as_ref())?,
-            as_value(change.after.as_ref())?,
-        )?;
-        self.after = Some(key);
+        // Reuse the already closed ordered binding plan; no second owner-sized
+        // collection or repeated leaf/ancestor publication. NewHeads must see
+        // this final staged occurrence root, not the pre-save one.
+        let mut after: Option<Vec<u8>> = None;
+        view.map_edit_stream(manifest, "occurrences", |view| {
+            let Some((key, raw)) = next(view, BINDINGS, after.as_deref())? else { return Ok(None); };
+            let change: BindingChange = decode(&raw)?;
+            after = Some(key.clone());
+            Ok(Some(pages::Change { key,
+                expected: as_value(change.before.as_ref())?.as_ref().map(encode).transpose()?,
+                new: as_value(change.after.as_ref())?.as_ref().map(encode).transpose()?,
+            }))
+        })?;
+        self.change_phase(Phase::NewHeads);
         Ok(())
     }
     fn head_after(&mut self, view: &mut View<'_>, manifest: &mut Manifest) -> Result<()> {
         let Some(key) = active_key(self, view, HEADS)? else {
+            // All successor bindings and owner checks are complete. Seal heads
+            // before advancing; later owner derivation never reads a draft.
+            let mut after: Option<Vec<u8>> = None;
+            view.map_edit_stream(manifest, "heads", |view| {
+                let Some((key, raw)) = next(view, HEADS, after.as_deref())? else { return Ok(None); };
+                let change: HeadChange = decode(&raw)?;
+                after = Some(key.clone());
+                Ok(Some(pages::Change { key,
+                    expected: change.before.as_ref().map(encode).transpose()?,
+                    new: change.after.as_ref().map(encode).transpose()?,
+                }))
+            })?;
             self.change_phase(Phase::NewTargets);
             return Ok(());
         };
@@ -956,14 +955,6 @@ impl SaveApply {
         }
         fact_source(view, head.before_binding.as_ref())?;
         fact_source(view, head.after_binding.as_ref())?;
-        edit_one(
-            view,
-            manifest,
-            "heads",
-            key.clone(),
-            head.before.clone(),
-            head.after.clone(),
-        )?;
         put(view, HEADS, &key, &head)?;
         self.finish_item(key);
         Ok(())
@@ -1082,6 +1073,10 @@ impl SaveApply {
     }
     fn current(&mut self, view: &mut View<'_>, manifest: &mut Manifest) -> Result<()> {
         let Some(key) = active_key(self, view, HEADS)? else {
+            // All owner deltas now exist. Publish this one final role root
+            // before any later phase can depend on its staged current view.
+            let changes = ChangeMap::open(view.db, CURRENT.to_vec())?;
+            view.map_edit_spilled(manifest, "current", &changes)?;
             self.change_phase(Phase::Events);
             return Ok(());
         };
@@ -1094,7 +1089,7 @@ impl SaveApply {
             self.finish_item(key);
             return Ok(());
         }
-        let mut changes = BTreeMap::new();
+        let changes = ChangeMap::open(view.db, CURRENT.to_vec())?;
         for pair in pairs {
             let was = before.contains(&pair)?;
             let now = after.contains(&pair)?;
@@ -1104,8 +1099,7 @@ impl SaveApply {
                     &[json!(pair.0), json!(pair.1), head.owner[4].clone()],
                 ]
                 .concat();
-                add_change(
-                    &mut changes,
+                changes.add_change(
                     model::encode_key(&parts)?,
                     was.then(|| json!(true)),
                     now.then(|| json!(true)),
@@ -1113,11 +1107,12 @@ impl SaveApply {
             }
             self.fact_after = Some(pair);
         }
-        view.map_edit(manifest, "current", changes)?;
         Ok(())
     }
     fn events(&mut self, view: &mut View<'_>, manifest: &mut Manifest) -> Result<()> {
         let Some(key) = active_key(self, view, TARGETS)? else {
+            let assignments = AssignmentMap::open(view.db, EVENTS.to_vec())?;
+            view.map_assign_spilled(manifest, "events", &assignments)?;
             self.change_phase(Phase::Ordinary);
             return Ok(());
         };
@@ -1134,7 +1129,7 @@ impl SaveApply {
             self.finish_item(key);
             return Ok(());
         }
-        let mut changes = BTreeMap::new();
+        let assignments = AssignmentMap::open(view.db, EVENTS.to_vec())?;
         for pair in pairs {
             let present = facts[2].contains(&pair)?;
             let now = (target.new_current.is_some() && present != facts[3].contains(&pair)?)
@@ -1149,50 +1144,19 @@ impl SaveApply {
                 ],
             ]
             .concat();
-            // Saved manifest roots are not old page snapshots after TEMP edits.
-            // Distinct target/fact keys cannot overlap this bounded edit batch.
-            let was = view.map_get(manifest, "events", &parts)?;
-            add_change(&mut changes, model::encode_key(&parts)?, was, now)?;
+            // Events remains unchanged until this complete ordered plan is
+            // applied. Observe its actual preimage in that authenticated leaf
+            // visit, preserving indexed-value acceptance without a second
+            // per-key seek or a stricter inferred source-fact preimage.
+            assignments.add_assignment(model::encode_key(&parts)?, now)?;
             self.fact_after = Some(pair);
         }
-        view.map_edit(manifest, "events", changes)?;
         Ok(())
     }
     fn ordinary(&mut self, view: &mut View<'_>, manifest: &mut Manifest) -> Result<()> {
         let changes = ChangeMap::open(view.db, ORDINARY.to_vec())?;
-        let mut edits = BTreeMap::new();
-        let mut bytes = 0;
-        let mut rows = changes.cursor_after(self.after.as_deref())?;
-        for _ in 0..EDIT_BATCH {
-            let Some(row) = rows.next().transpose()? else {
-                break;
-            };
-            let size = row.key.len()
-                + row
-                    .expected
-                    .as_ref()
-                    .map(encode)
-                    .transpose()?
-                    .map_or(0, |b| b.len())
-                + row
-                    .new
-                    .as_ref()
-                    .map(encode)
-                    .transpose()?
-                    .map_or(0, |b| b.len());
-            if !edits.is_empty() && bytes + size > EDIT_BYTES {
-                break;
-            }
-            bytes += size;
-            self.after = Some(row.key.clone());
-            edits.insert(row.key, (row.expected, row.new));
-        }
-        drop(rows);
-        if edits.is_empty() {
-            self.change_phase(Phase::Temporal);
-            return Ok(());
-        }
-        view.map_edit(manifest, "ordinary", edits)?;
+        view.map_edit_spilled(manifest, "ordinary", &changes)?;
+        self.change_phase(Phase::Temporal);
         Ok(())
     }
     fn cleanup(&mut self, view: &View<'_>) -> Result<()> {

@@ -134,6 +134,36 @@ engine, representation transition or production cutover is selected merely by
 this rule. [Status](Status.md) and [Testing](Testing.md) distinguish implemented,
 measured and deployed results from the target.
 
+### Host/Core request lifetime
+
+The Linux Host owns a pristine, single-threaded Python preloader. It warms only
+code and immutable schema/Unicode declarations, then forks a fresh child for
+each owner request. The parent never loads the native database extension or
+opens a workspace. Both Python and operating-system thread counts must be one
+after warm-up and before each fork. This amortizes immutable setup without an
+idle-worker pool, request queue or new research-concurrency policy.
+
+Each child independently admits the selected release and native bytes, opens
+fresh owner state and authenticates current authority. Within that request,
+repeated library admission may reuse a verified digest only while the opened
+file's full identity and custody remain unchanged. The token is process-bound
+and cannot authorize another request or fork. Read-only facade setup and
+current-Epoch binding share one request-local snapshot; that snapshot closes
+before semantic dispatch opens its own current snapshot. Mutable authority,
+connections and transactions are never retained across requests.
+
+Checkpoint acknowledgement and physical source publication have distinct
+lifetimes. Only the checkpoint owner's authenticated acquisition boundary may
+release the original durable semantic response early. The same owned child
+then finishes the source job, writing a separate private finalizer result.
+Goal succession does not cancel that acquired job. Host shutdown retains and
+reaps it through owner cancellation before disposing its files or preloader.
+A late unsafe or unverified outcome blocks new scientific admissions and uses
+the existing containment/readback route for the actually current Goal; it does
+not retroactively replace the committed checkpoint response or fence a stale
+source Epoch. Safe cancellation or source abandonment remains distinct from
+successful publication.
+
 ## Architectural decision
 
 ### Autonomous layered research model

@@ -241,9 +241,15 @@ class RhMissionCliTests(unittest.TestCase):
             path = Path(temporary) / "bridge.json"
             response_path = Path(temporary) / "bridge-response.json"
             path.write_text(json.dumps(request), encoding="utf-8")
+            @contextmanager
+            def read_setup(*_args, **_kwargs):
+                if open_error is not None:
+                    raise open_error
+                yield facade
+
             with patch.object(
                 TOOL.MissionInterface, "open", return_value=facade, side_effect=open_error,
-            ):
+            ), patch.object(TOOL.MissionInterface, "open_read_setup", side_effect=read_setup):
                 stream = io.StringIO()
                 with redirect_stdout(stream):
                     exit_code = TOOL.main(

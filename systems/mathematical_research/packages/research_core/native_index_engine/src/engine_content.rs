@@ -215,6 +215,7 @@ mod read_cache_tests {
             let mut view = View {
                 db: Db(std::ptr::null_mut()), overlay: false, next_page: &mut next_page,
                 metrics: &mut metrics, work: None, pages: page_cache::Cache::default(),
+                page_sql: page_sql::Pool::new(Db(std::ptr::null_mut()), false),
                 read_pages: None, read_content: Some(cache), write_pages: None,
                 temporal_scratch: temporal_index::scratch::Pool::default(),
             };
@@ -244,6 +245,196 @@ mod read_cache_tests {
         assert_eq!(metrics["ordinary_read_content_cache_hits"], 7);
         assert_eq!(metrics["ordinary_read_content_cache_misses"], 1);
         assert_eq!(metrics.get("blob_bytes_authenticated").copied().unwrap_or(0), 0);
+    }
+
+    fn json_fixtures(values: &[Value]) -> (Vec<blocks::JsonValueRef>, Vec<Vec<u8>>, ReadCache) {
+        let mut memory = Memory::default();
+        let mut references = Vec::new();
+        let mut bodies = Vec::new();
+        for value in values {
+            let raw = encode(value).unwrap();
+            let mut builder = blocks::JsonBuilder::default();
+            for (ordinal, chunk) in raw.chunks(blocks::CHUNK_BYTES).enumerate() {
+                builder.append(&mut memory, (ordinal * blocks::CHUNK_BYTES) as u64, chunk).unwrap();
+            }
+            references.push(builder.finish(&mut memory).unwrap());
+            bodies.push(raw);
+        }
+        let mut cache = ReadCache::default();
+        for (digest, body) in memory.bodies {
+            cache.read(&digest, || Ok(body)).unwrap();
+        }
+        (references, bodies, cache)
+    }
+
+    fn with_warm_json_view<T>(cache: ReadCache, check: impl FnOnce(&mut View<'_>) -> T) -> T {
+        let mut next_page = 1;
+        let mut metrics = BTreeMap::new();
+        // Fixtures preload every tree block. These are actual-View warm-path
+        // tests; cold SQLite/custody and callback isolation remain loaded tests.
+        let mut view = View {
+            db: Db(std::ptr::null_mut()), overlay: false, next_page: &mut next_page,
+            metrics: &mut metrics, work: None, pages: page_cache::Cache::default(),
+            page_sql: page_sql::Pool::new(Db(std::ptr::null_mut()), false),
+            read_pages: None, read_content: Some(cache), write_pages: None,
+            temporal_scratch: temporal_index::scratch::Pool::default(),
+        };
+        check(&mut view)
+    }
+
+    fn fragment_bytes(value: &Value) -> Vec<u8> {
+        value["body_hex"].as_str().unwrap().as_bytes().chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn actual_view_json_batch_preserves_order_and_single_value_results() {
+        let values = [json!({"text":"one"}), json!({"text":"二"}), json!({"text":"one"})];
+        let (references, bodies, cache) = json_fixtures(&values);
+        with_warm_json_view(cache, |view| {
+            let misses = view.read_content.as_ref().unwrap().misses;
+            let requests = references.iter().map(|reference| json!({"reference":reference,"offset":0})).collect::<Vec<_>>();
+            let result = json_values(view, &json!({
+                "op":"json_values","requests":requests,"max_output_bytes":JSON_VALUES_MAX_OUTPUT_BYTES,
+            })).unwrap();
+            assert!(result["next"].is_null());
+            assert_eq!(result["items"].as_array().unwrap().len(), values.len());
+            assert!(encode(&result).unwrap().len() <= JSON_VALUES_MAX_OUTPUT_BYTES);
+            for (ordinal, item) in result["items"].as_array().unwrap().iter().enumerate() {
+                assert_eq!(item["request_index"], json!(ordinal));
+                assert_eq!(fragment_bytes(item), bodies[ordinal]);
+                let single = json_value(view, &json!({
+                    "op":"json_value","reference":references[ordinal],"offset":0,"limit_bytes":65536,
+                })).unwrap();
+                let mut batched = item.clone();
+                batched.as_object_mut().unwrap().remove("request_index");
+                assert_eq!(batched, single);
+            }
+            assert_eq!(view.read_content.as_ref().unwrap().misses, misses);
+            assert!(view.read_content.as_ref().unwrap().hits >= values.len() as u64);
+        });
+    }
+
+    #[test]
+    fn actual_view_json_batch_rechecks_warm_full_tree_reference() {
+        let (references, _, cache) = json_fixtures(&[json!({"text":"same digest"})]);
+        let mut wrong = references[0].clone();
+        wrong.tree.height += 1;
+        // The JSON reference shape remains valid; the authenticated tree
+        // summary, not merely its digest, must reject the second request.
+        wrong.check().unwrap();
+        with_warm_json_view(cache, |view| {
+            let before = view.read_content.as_ref().unwrap().hits;
+            let error = json_values(view, &json!({
+                "op":"json_values",
+                "requests":[{"reference":references[0],"offset":0},{"reference":wrong,"offset":0}],
+                "max_output_bytes":JSON_VALUES_MAX_OUTPUT_BYTES,
+            })).unwrap_err();
+            assert!(error.contains("content summary differs"), "{error}");
+            assert!(view.read_content.as_ref().unwrap().hits >= before + 2);
+        });
+    }
+
+    #[test]
+    fn actual_view_json_batch_bounds_output_and_continues_large_values() {
+        let (references, bodies, cache) = json_fixtures(&[
+            json!({"text":"λ".repeat(600_000)}), json!({"after":"large value"}),
+        ]);
+        assert!(bodies[0].len() > JSON_VALUES_MAX_OUTPUT_BYTES);
+        with_warm_json_view(cache, |view| {
+            let first = json_values(view, &json!({
+                "op":"json_values",
+                "requests":[{"reference":references[0],"offset":0},{"reference":references[1],"offset":0}],
+                "max_output_bytes":JSON_VALUES_MIN_OUTPUT_BYTES,
+            })).unwrap();
+            assert!(encode(&first).unwrap().len() <= JSON_VALUES_MIN_OUTPUT_BYTES);
+            assert_eq!(first["items"].as_array().unwrap().len(), 1);
+            assert_eq!(first["next"]["request_index"], json!(0));
+            assert!(first["next"]["offset"].as_u64().unwrap() > 0);
+
+            let mut output = vec![Vec::new(), Vec::new()];
+            let mut offset = 0u64;
+            let mut calls = 0;
+            loop {
+                let result = json_values(view, &json!({
+                    "op":"json_values",
+                    "requests":[{"reference":references[0],"offset":offset},{"reference":references[1],"offset":0}],
+                    "max_output_bytes":JSON_VALUES_MAX_OUTPUT_BYTES,
+                })).unwrap();
+                calls += 1;
+                assert!(calls < 100);
+                assert!(encode(&result).unwrap().len() <= JSON_VALUES_MAX_OUTPUT_BYTES);
+                for item in result["items"].as_array().unwrap() {
+                    let ordinal = item["request_index"].as_u64().unwrap() as usize;
+                    let raw = fragment_bytes(item);
+                    assert!(!raw.is_empty() && raw.len() <= 65536);
+                    assert_eq!(item["offset"].as_u64().unwrap(), output[ordinal].len() as u64);
+                    output[ordinal].extend(raw);
+                }
+                if result["next"].is_null() {
+                    break;
+                }
+                assert_eq!(result["next"]["request_index"], json!(0));
+                let next = result["next"]["offset"].as_u64().unwrap();
+                assert!(next > offset);
+                offset = next;
+                assert!(output[1].is_empty());
+            }
+            assert!(calls > 1);
+            assert_eq!(output, bodies);
+        });
+    }
+
+    #[test]
+    fn actual_view_json_batch_resumes_at_first_unstarted_request() {
+        let (references, _, cache) = json_fixtures(&[json!("x".repeat(300)), json!("later")]);
+        with_warm_json_view(cache, |view| {
+            let result = json_values(view, &json!({
+                "op":"json_values",
+                "requests":[{"reference":references[0],"offset":0},{"reference":references[1],"offset":1}],
+                "max_output_bytes":JSON_VALUES_MIN_OUTPUT_BYTES,
+            })).unwrap();
+            assert!(encode(&result).unwrap().len() <= JSON_VALUES_MIN_OUTPUT_BYTES);
+            assert_eq!(result["items"].as_array().unwrap().len(), 1);
+            assert_eq!(result["items"][0]["has_more"], json!(false));
+            assert_eq!(result["next"], json!({"request_index":1,"offset":1}));
+            let resumed = json_values(view, &json!({
+                "op":"json_values","requests":[{"reference":references[1],"offset":1}],
+                "max_output_bytes":JSON_VALUES_MIN_OUTPUT_BYTES,
+            })).unwrap();
+            assert!(resumed["next"].is_null());
+            assert_eq!(resumed["items"][0]["request_index"], json!(0));
+            assert_eq!(resumed["items"][0]["offset"], json!(1));
+        });
+    }
+
+    #[test]
+    fn actual_view_json_batch_request_bounds_reject_before_read() {
+        let (references, _, cache) = json_fixtures(&[json!({"text":"bounded request"})]);
+        let item = json!({"reference":references[0],"offset":0});
+        let valid = json!({"op":"json_values","requests":[item],"max_output_bytes":1024});
+        let mut cases = Vec::new();
+        for requests in [json!([]), json!(vec![item.clone(); 129]), json!({})] {
+            let mut request = valid.clone(); request["requests"] = requests; cases.push(request);
+        }
+        for budget in [json!(1023), json!(JSON_VALUES_MAX_OUTPUT_BYTES + 1), json!(true)] {
+            let mut request = valid.clone(); request["max_output_bytes"] = budget; cases.push(request);
+        }
+        for offset in [json!(-1), json!(references[0].utf8_bytes), json!(true)] {
+            let mut request = valid.clone(); request["requests"][0]["offset"] = offset; cases.push(request);
+        }
+        let mut extra = valid.clone(); extra["extra"] = json!(1); cases.push(extra);
+        let mut extra_item = valid.clone(); extra_item["requests"][0]["extra"] = json!(1); cases.push(extra_item);
+        let mut missing = valid.clone(); missing["requests"][0].as_object_mut().unwrap().remove("reference"); cases.push(missing);
+        let mut zero = valid.clone(); zero["requests"][0]["reference"]["utf8_bytes"] = json!(0); cases.push(zero);
+        with_warm_json_view(cache, |view| {
+            let before = view.read_content.as_ref().unwrap().hits;
+            for request in cases {
+                assert!(json_values(view, &request).is_err(), "{request}");
+            }
+            assert_eq!(view.read_content.as_ref().unwrap().hits, before);
+        });
     }
 }
 
@@ -600,11 +791,95 @@ pub(super) fn json_value(view: &mut View<'_>, request: &Value) -> Result<Value> 
         .as_u64()
         .filter(|n| (1..=65536).contains(n))
         .ok_or("JSON value budget differs")? as usize;
+    json_value_fragment(view, &reference, offset, limit)
+}
+
+fn json_value_fragment(
+    view: &mut View<'_>, reference: &blocks::JsonValueRef, offset: u64, limit: usize,
+) -> Result<Value> {
     let raw = reference.read(view, offset, limit)?;
-    let next = offset + raw.len() as u64;
+    let next = offset.checked_add(raw.len() as u64).ok_or("JSON value offset overflow")?;
     Ok(
         json!({"offset":offset,"body_hex":hex(&raw),"total_bytes":reference.utf8_bytes,"sha256":reference.sha256,"has_more":next<reference.utf8_bytes,"next_offset":if next<reference.utf8_bytes{json!(next)}else{Value::Null}}),
     )
+}
+
+const JSON_VALUES_MIN_OUTPUT_BYTES: usize = 1024;
+const JSON_VALUES_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+const JSON_VALUES_MAX_REQUESTS: usize = 128;
+
+/// Ordered, bounded transport of already-selected immutable JSON values. This
+/// knows no Capture/pending/count semantics; Python keeps full-value SHA/UTF-8/
+/// strict-JSON validation and its existing exact source/cut/custody checks.
+pub(super) fn json_values(view: &mut View<'_>, request: &Value) -> Result<Value> {
+    if request.as_object().ok_or("JSON values request must be object")?
+        .keys().map(String::as_str).collect::<BTreeSet<_>>()
+        != ["op", "requests", "max_output_bytes"].into_iter().collect()
+        || request["op"] != "json_values"
+    {
+        return Err("JSON values request keys or operation differ".into());
+    }
+    let budget = request["max_output_bytes"].as_u64()
+        .filter(|n| (JSON_VALUES_MIN_OUTPUT_BYTES as u64..=JSON_VALUES_MAX_OUTPUT_BYTES as u64).contains(n))
+        .ok_or("JSON values output budget differs")? as usize;
+    let requests = request["requests"].as_array()
+        .filter(|items| (1..=JSON_VALUES_MAX_REQUESTS).contains(&items.len()))
+        .ok_or("JSON values request count differs")?;
+    let requests = requests.iter().map(|item| {
+        if item.as_object().ok_or("JSON values item must be object")?
+            .keys().map(String::as_str).collect::<BTreeSet<_>>()
+            != ["reference", "offset"].into_iter().collect()
+        {
+            return Err("JSON values item keys differ".into());
+        }
+        let reference: blocks::JsonValueRef = decode(&encode(&item["reference"])?)?;
+        reference.check()?;
+        let offset = item["offset"].as_u64().filter(|offset| *offset < reference.utf8_bytes)
+            .ok_or("JSON values item offset differs")?;
+        Ok((reference, offset))
+    }).collect::<Result<Vec<_>>>()?;
+
+    // Reserve the largest possible response continuation and item numeric
+    // controls. Hex contains only unescaped ASCII: each raw byte adds exactly
+    // two output bytes. Charging these small empty-body envelopes avoids
+    // repeatedly serializing an expanding response merely to count its size.
+    let mut charged = encode(&json!({
+        "items":[], "next":{"request_index":requests.len() - 1,"offset":u64::MAX},
+    }))?.len();
+    let mut items = Vec::new();
+    let mut next = Value::Null;
+    for (ordinal, (reference, offset)) in requests.iter().enumerate() {
+        let envelope = encode(&json!({
+            "request_index":ordinal, "offset":offset, "body_hex":"",
+            "total_bytes":reference.utf8_bytes, "sha256":reference.sha256,
+            "has_more":false, "next_offset":u64::MAX,
+        }))?.len() + usize::from(!items.is_empty());
+        let available = budget.saturating_sub(charged + envelope) / 2;
+        if available == 0 {
+            next = json!({"request_index":ordinal,"offset":offset});
+            break;
+        }
+        let mut item = json_value_fragment(view, reference, *offset, available.min(65536))?;
+        let hex_length = item["body_hex"].as_str().ok_or("JSON values fragment body differs")?.len();
+        if hex_length == 0 {
+            return Err("JSON values fragment did not advance".into());
+        }
+        item["request_index"] = json!(ordinal);
+        charged += envelope + hex_length;
+        let partial = item["has_more"] == true;
+        let next_offset = item["next_offset"].clone();
+        items.push(item);
+        // A batch never starts a later value while this one is unfinished.
+        // Large values retain the existing chunk continuation, not a new cap.
+        if partial {
+            next = json!({"request_index":ordinal,"offset":next_offset});
+            break;
+        }
+    }
+    if items.is_empty() {
+        return Err("JSON values output envelope cannot make progress".into());
+    }
+    Ok(json!({"items":items,"next":next}))
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -231,6 +231,107 @@ class HistoricalRelationshipProjectionTests(unittest.TestCase):
             revision=4, source_project_commit=23,
         )
 
+    def test_checkpoint_document_read_preserves_projection_rejections_without_rendering(self):
+        from research_core import owner_content_access
+        from research_core.mission_executive import OwnerRevisionRef
+        from test_mission_frontier import _neutral_strategy_payload
+
+        row = {"predecessor_revision": 6, "created_actor": "fixture",
+               "created_at": "2026-08-20T13:12:56Z"}
+        modern = dict(_neutral_strategy_payload(
+            mission_id="mission.1", strategy_id="strategy.parity",
+        ))
+        malformed_strategy = dict(modern)
+        del malformed_strategy["selected_bets"]
+        selected_reference = {
+            "kind": "context", "identity": "context.parity", "revision": "invalid",
+            "payload_sha256": "ab" * 32,
+            "selection": {"mode": "treatments", "treatment_ids": ["bridge"]},
+        }
+        cases = (
+            ("strategy", "strategy.parity", malformed_strategy, ValueError),
+            ("context", "context.parity", {
+                "schema_version": 3, "mission_id": "mission.1",
+            }, ValueError),
+            ("context", "context.parity", {
+                "mission_id": "mission.1", "owner_source_references": [{
+                    "reference": {"kind": "branch", "identity": "branch.parity",
+                                  "revision": 1, "payload_sha256": "ab" * 32},
+                }],
+            }, KeyError),
+            ("candidate", "candidate.parity", {
+                "mission_id": "mission.1", "supporting_refs": [selected_reference],
+            }, ValueError),
+            ("strategy", "strategy.parity", {
+                "strategy_id": "strategy.parity", "mission_id": "mission.1",
+                "revision": 1, "placeholder": True,
+            }, None),
+            ("strategy", "strategy.parity", modern, None),
+        )
+        for kind, identity, document, error in cases:
+            with self.subTest(kind=kind, document=document):
+                digest = hashlib.sha256(canonical_json_bytes(document)).hexdigest()
+                reference = OwnerRevisionRef(kind, identity, 7, digest)
+                projection_arguments = dict(
+                    project_id="project.rh", kind=kind, identity=identity,
+                    revision=7, payload_digest=digest, origin_commit=1,
+                    document=document, row=row,
+                )
+                # Establish the rejection/acceptance in the former projection
+                # owner with a matching digest, not a fabricated hash failure.
+                if error is None:
+                    owner_content_access.owner_source_projection(**projection_arguments)
+                else:
+                    with self.assertRaises(error):
+                        owner_content_access.owner_source_projection(**projection_arguments)
+                source = owner_content_access.AuthenticatedOwnerDocument(
+                    project_id="project.rh", mission_id="mission.1", kind=kind,
+                    identity=identity, revision=7, payload_digest=digest,
+                    origin_commit=1, document=document, _row=row,
+                )
+                posting = SimpleNamespace(
+                    key=reference.revision_identity,
+                    reference=f"{kind}:{identity}@7", payload_digest=digest,
+                    source_origin_commit=1, origin_commit=1,
+                    metadata={"reference": reference.to_mapping()},
+                )
+                index = SimpleNamespace(posting=mock.Mock(return_value=posting))
+                with ExitStack() as stack:
+                    reader = stack.enter_context(mock.patch.object(
+                        owner_content_access, "read_authenticated_owner_document",
+                        return_value=source,
+                    ))
+                    for renderer in (
+                        "research_core.owner_content_access.owner_source_projection",
+                        "research_core.owner_content_access.project_root_owner_fields",
+                        "research_core.owner_content_access.project_delegated_owner_fields",
+                        "research_core.executive_orientation.semantic_owner_document",
+                        "research_core.context_revision.context_reference_projection",
+                        "research_core.mission_interface._formal_request_projection",
+                    ):
+                        stack.enter_context(mock.patch(
+                            renderer, side_effect=AssertionError("unused projection rendered"),
+                        ))
+                    arguments = dict(
+                        project_id="project.rh", mission_id="mission.1",
+                        cut_project_commit=23, index=index, include_outgoing=False,
+                    )
+                    if error is None:
+                        resolved = store_module._resolve_indexed_checkpoint_owner_from_connection(
+                            None, reference, **arguments,
+                        )
+                        self.assertEqual(deep_thaw(resolved.validated_document), document)
+                        self.assertEqual(resolved.outgoing_refs, ())
+                    else:
+                        with self.assertRaises(error):
+                            store_module._resolve_indexed_checkpoint_owner_from_connection(
+                                None, reference, **arguments,
+                            )
+                    reader.assert_called_once_with(
+                        None, project_id="project.rh", reference=reference.to_mapping(),
+                        indexed_origin_commit=1,
+                    )
+
     def test_candidate_selected_context_reference_remains_discoverable(self):
         document = {"supporting_refs": [{
             "kind": "context", "id": "scientific-context", "revision": 7,
@@ -315,6 +416,8 @@ class RootRetrievalTests(unittest.TestCase):
             with (
                 mock.patch.object(self.store, "read_continuation_checkpoint_sections", side_effect=AssertionError("summary built unused sections")),
                 mock.patch("research_core.owner_content_access.capture_source_projections", side_effect=AssertionError("summary built unused Capture search projections")),
+                mock.patch("research_core.owner_content_access.owner_source_projection", side_effect=AssertionError("summary built unused owner search projections")),
+                mock.patch("research_core.owner_content_access.project_root_capture_fields", side_effect=AssertionError("summary rendered unused descriptor search fields")),
             ):
                 summary = self._query(epoch, "checkpoint", checkpoint_id=checkpoint_id, section="summary")
             self.assertEqual(summary["items"][0]["counts"], {name: len(expected[name]) for name in fields})
@@ -629,10 +732,15 @@ class RootRetrievalTests(unittest.TestCase):
                 side_effect=AssertionError("Capture descriptors loaded artifact bodies")))
             reads = guards.enter_context(mock.patch.object(content_access, "read_authenticated_capture_custody",
                 wraps=content_access.read_authenticated_capture_custody))
+            batches = guards.enter_context(mock.patch.object(store_module, "_validated_raw_capture_reads_from_connection",
+                wraps=store_module._validated_raw_capture_reads_from_connection))
             first = self._query(active, "captures", page_size=1, **query)
             self.assertEqual([item["id"] for item in first["items"]], expected[:1])
             self.assertIsNotNone(first["next_cursor"])
             self.assertEqual(reads.call_count, 1)
+            self.assertTrue(batches.call_args_list)
+            self.assertTrue(all(tuple(call.kwargs["capture_ids"]) ==
+                (expected[0].removeprefix("capture:"),) for call in batches.call_args_list))
             # Public captures uses its latest checkpoint. Exercise the Store's
             # explicit older-baseline behavior directly, not an unadmitted input.
             with self.store.direct_recovery_read_scope():
@@ -787,10 +895,12 @@ class RootRetrievalTests(unittest.TestCase):
         from test_native_store import NativeStoreColdOpenTests
         from research_core.operation_timing import capture_operation_timing
         from research_core import native_store_profile as native_profile
+        from research_core import owner_content_access as access
+        from research_core.native_store import NativeConnection
 
         epoch = self._start()
-        self._capture(epoch, "native-summary-one")
-        self._capture(epoch, "native-summary-two")
+        captures = [self._capture(epoch, "native-summary-one"),
+                    self._capture(epoch, "native-summary-two")]
         checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch)
         self.assertEqual(checkpoint["status"], "completed", checkpoint)
         checkpoint_id = checkpoint["result"]["checkpoint_id"]
@@ -815,8 +925,25 @@ class RootRetrievalTests(unittest.TestCase):
             expected_mission_id="mission.1", canonical_snapshot=self.canonical)
         self.store = self.interface._store
         successor = self._successor("native-checkpoint-summary")
+        # The summary selects the old checkpoint, not the later inventory or
+        # coverage state. Both are genuine native writes by the fixture owner.
+        later = self._capture(successor, "native-summary-after-checkpoint")
+        covered = self._execute(INTERPRET_MATERIAL, {
+            "judgment": "reviewed_no_current_semantic_delta",
+            "annotation_id": "capture-annotation:native-summary-later-coverage",
+            "captured_material_id": captures[0], "artifact_ordinal": 0,
+            "exact_scope": "Complete fixture artifact after the selected checkpoint.",
+            "coverage": "complete_artifact", "lifecycle": "active",
+        }, executive_epoch_id=successor)
+        self.assertEqual(covered["status"], "completed", covered)
+        before = deep_thaw(self.store.read_metadata())
         full_snapshot_proofs = []
         verify_witness = native_profile._verify_witness
+        native_operations = []
+        custody_events = []
+        native_call = NativeConnection.call
+        raw_batch = store_module._validated_raw_capture_reads_from_connection
+        custody_read = access.read_authenticated_capture_custody
 
         def observe_full_witness(connection):
             scope = native_profile._DIRECT_READ_PROOFS.get()
@@ -824,17 +951,85 @@ class RootRetrievalTests(unittest.TestCase):
                 full_snapshot_proofs.append(connection)
             return verify_witness(connection)
 
+        def observe_native(bridge, name, *arguments):
+            if name == "rhx_read":
+                native_operations.append(arguments[1]["op"])
+            return native_call(bridge, name, *arguments)
+
+        def observe_batch(connection, **selection):
+            custody_events.append(("batch", tuple(selection["capture_ids"])))
+            return raw_batch(connection, **selection)
+
+        def observe_custody(connection, **selection):
+            custody_events.append(("custody", selection["reference"]["identity"]))
+            return custody_read(connection, **selection)
+
         with (
             capture_operation_timing() as timings,
             mock.patch.object(self.store, "read_continuation_checkpoint_sections", side_effect=AssertionError("unused sections")),
             mock.patch("research_core.owner_content_access.capture_source_projections", side_effect=AssertionError("unused search projections")),
+            mock.patch.object(access, "owner_source_projection", side_effect=AssertionError("unused owner search projections")),
+            mock.patch.object(access, "project_root_capture_fields", side_effect=AssertionError("unused descriptor rendering")),
+            mock.patch.object(self.store, "read_raw_capture_artifact_bytes", side_effect=AssertionError("summary loaded artifact bytes")),
             mock.patch.object(native_profile, "_verify_witness", side_effect=observe_full_witness),
+            mock.patch.object(NativeConnection, "call", new=observe_native),
+            mock.patch.object(store_module, "_validated_raw_capture_reads_from_connection", side_effect=observe_batch),
+            mock.patch.object(access, "read_authenticated_capture_custody", side_effect=observe_custody),
+            mock.patch.object(access, "current_inventory_posting_at_cut",
+                wraps=access.current_inventory_posting_at_cut) as historical_occurrences,
         ):
             summary = self._query(successor, "checkpoint", checkpoint_id=checkpoint_id, section="summary")
         self.assertEqual(summary["items"][0]["counts"], expected)
         self.assertEqual(expected["pending_capture_locators"], 2)
         self.assertGreater(timings.snapshot()["native_read"]["calls"], 0)
         self.assertEqual(len(full_snapshot_proofs), 1)
+        self.assertEqual(native_operations.count("json_values"), 1)
+        # Batch unchanged current descriptors without repeatedly validating
+        # temporal owner populations. A changed Capture still takes the exact
+        # retained-occurrence route; this authenticates its historical body
+        # separately rather than substituting today's covered descriptor.
+        self.assertNotIn("inventory_at_cut", native_operations)
+        historical_occurrences.assert_any_call(
+            mock.ANY, project_id="project.rh", mission_id="mission.1",
+            kind="capture", identity=captures[0].removeprefix("capture:"),
+            cut=int(persisted["project_commit_no"]),
+        )
+        self.assertIn("posting_at_or_before", native_operations)
+        self.assertIn("json_value", native_operations)
+        selected_ids = {handle.removeprefix("capture:") for handle in captures}
+        preload = next(index for index, (kind, ids) in enumerate(custody_events)
+                       if kind == "batch" and set(ids) == selected_ids)
+        self.assertLess(preload, next(index for index, event in enumerate(custody_events)
+                                     if event[0] == "custody"))
+        self.assertEqual({value for kind, value in custody_events if kind == "custody"}, selected_ids)
+        self.assertNotIn(later.removeprefix("capture:"), selected_ids)
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before)
+        # A corrupt selected batch member cannot produce partial counts or
+        # inherit a previous read snapshot's successful source proof.
+        corrupted_id = captures[1].removeprefix("capture:")
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            original_name = connection.execute(
+                "SELECT logical_name FROM raw_capture_artifact WHERE capture_id=? AND ordinal=0",
+                (corrupted_id,),
+            ).fetchone()[0]
+            connection.execute(
+                "UPDATE raw_capture_artifact SET logical_name='changed.txt' WHERE capture_id=? AND ordinal=0",
+                (corrupted_id,),
+            )
+            connection.commit()
+        try:
+            corrupted = self.interface.execute_semantic_operation(self._request(RETRIEVE, {
+                "mode": "checkpoint", "purpose": "Reject one corrupt selected member, not return partial counts.",
+                "checkpoint_id": checkpoint_id, "section": "summary",
+            }), executive_epoch_id=successor, root_query_context=self.key)
+        finally:
+            with closing(sqlite3.connect(self.store.paths.database)) as connection:
+                connection.execute(
+                    "UPDATE raw_capture_artifact SET logical_name=? WHERE capture_id=? AND ordinal=0",
+                    (original_name, corrupted_id),
+                )
+                connection.commit()
+        self.assertEqual(corrupted["status"], "unavailable", corrupted)
 
     def test_capture_custody_matches_projection_and_rejects_source_corruption(self):
         from research_core import owner_content_access as access

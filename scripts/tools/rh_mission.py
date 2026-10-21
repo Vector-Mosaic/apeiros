@@ -16,7 +16,7 @@ import time
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -28,6 +28,9 @@ for package_root in (REPO_ROOT, PACKAGE_ROOT, WORKSTATION_PACKAGES_ROOT):
     if str(package_root) not in sys.path:
         sys.path.insert(0, str(package_root))
 
+from research_core.mission_bridge_worker import (  # noqa: E402
+    checkpoint_progress_notifier, checkpoint_response_notifier, run_worker,
+)
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.dot6_successor_conversion import (  # noqa: E402
     DOT6_MISSION_ID,
@@ -833,6 +836,9 @@ def _parser() -> argparse.ArgumentParser:
     bridge = subparsers.add_parser("host-bridge")
     bridge.add_argument("--request", required=True)
     bridge.add_argument("--response", required=True)
+    worker = subparsers.add_parser("host-bridge-worker")
+    worker.add_argument("--runtime-dir", required=True)
+    worker.add_argument("--parent-pid", required=True, type=int)
     for item in _CLI_PROJECTION["verbs"]:
         command = subparsers.add_parser(item["verb"])
         command.add_argument("--request", required=True)
@@ -4291,59 +4297,68 @@ def _dispatch_host_bridge_attempt(
     payload: Mapping[str, Any],
     observer: CaptureWorkspaceObserver | None = None,
     failure_stage: dict[str, str] | None = None,
+    checkpoint_source_acquired: Callable[[Mapping[str, Any]], None] | None = None,
+    checkpoint_source_cancelled: Callable[[], bool] | None = None,
+    checkpoint_source_progress: Callable[[str, int, int], None] | None = None,
 ) -> Mapping[str, Any]:
     """Run one complete owner operation against a freshly opened facade."""
 
     attempt_payload = deep_thaw(payload)
-    if failure_stage is not None:
-        failure_stage["stage"] = "owner_open"
-    if action in {"host_snapshot", "observe_mission"} and "canonical_source" in attempt_payload:
-        source = attempt_payload["canonical_source"]
-        interface = MissionInterface.open(
-            workspace_root, project_id, mission_id,
-            canonical_repo_root=source["repo_root"],
-        )
-    else:
-        with operation_timing_stage("owner_open"), mission_fence_diagnostic_stage(
-            "owner_open" if action == "fence_mission" else None
-        ):
+    read_setup = action == "execute_research_read" or (
+        action == "execute_semantic_operation"
+        and attempt_payload["request"]["operation"] in {"retrieve", "orient"}
+    )
+    with ExitStack() as setup_scope:
+        if failure_stage is not None:
+            failure_stage["stage"] = "owner_open"
+        if action in {"host_snapshot", "observe_mission"} and "canonical_source" in attempt_payload:
+            source = attempt_payload["canonical_source"]
             interface = MissionInterface.open(
-                workspace_root,
-                project_id,
-                mission_id,
-                **(
-                    {
-                        "observer": observer,
-                        "observation_environment": ObservationEnvironment.PROD,
-                    }
-                    if observer is not None
-                    else {}
-                ),
+                workspace_root, project_id, mission_id,
+                canonical_repo_root=source["repo_root"],
             )
-    if failure_stage is not None:
-        failure_stage["stage"] = "host_binding"
-    binding = attempt_payload.get("binding")
-    if isinstance(binding, Mapping) and action != "capture_native_material_observation":
-        with operation_timing_stage("host_binding"), mission_fence_diagnostic_stage(
-            "host_binding" if action == "fence_mission" else None
-        ):
+        else:
+            with operation_timing_stage("owner_open"), mission_fence_diagnostic_stage(
+                "owner_open" if action == "fence_mission" else None
+            ):
+                opened = (MissionInterface.open_read_setup if read_setup else MissionInterface.open)(
+                    workspace_root,
+                    project_id,
+                    mission_id,
+                    **(
+                        {
+                            "observer": observer,
+                            "observation_environment": ObservationEnvironment.PROD,
+                        }
+                        if observer is not None
+                        else {}
+                    ),
+                )
+                interface = setup_scope.enter_context(opened) if read_setup else opened
+        if failure_stage is not None:
+            failure_stage["stage"] = "host_binding"
+        binding = attempt_payload.get("binding")
+        if isinstance(binding, Mapping) and action != "capture_native_material_observation":
+            with operation_timing_stage("host_binding"), mission_fence_diagnostic_stage(
+                "host_binding" if action == "fence_mission" else None
+            ):
+                _validate_current_epoch_causality(
+                    interface,
+                    action=action,
+                    binding=binding,
+                    semantic_operation=(
+                        attempt_payload["request"]["operation"]
+                        if action == "execute_semantic_operation"
+                        else None
+                    ),
+                )
+        elif action in {
+            "bind_executive_epoch",
+            "record_direct_failed_executive_epoch",
+        }:
             _validate_current_epoch_causality(
-                interface,
-                action=action,
-                binding=binding,
-                semantic_operation=(
-                    attempt_payload["request"]["operation"]
-                    if action == "execute_semantic_operation"
-                    else None
-                ),
+                interface, action=action, binding=attempt_payload
             )
-    elif action in {
-        "bind_executive_epoch",
-        "record_direct_failed_executive_epoch",
-    }:
-        _validate_current_epoch_causality(
-            interface, action=action, binding=attempt_payload
-        )
     if failure_stage is not None:
         failure_stage["stage"] = "owner_execution"
     if action == "execute_formal_attempt":
@@ -4424,6 +4439,14 @@ def _dispatch_host_bridge_attempt(
         }
         if "root_query_context" in attempt_payload:
             owner_options["root_query_context"] = attempt_payload["root_query_context"]
+        if attempt_payload["request"]["operation"] == "checkpoint":
+            for name, callback in (
+                ("checkpoint_source_acquired", checkpoint_source_acquired),
+                ("checkpoint_source_cancelled", checkpoint_source_cancelled),
+                ("checkpoint_source_progress", checkpoint_source_progress),
+            ):
+                if callback is not None:
+                    owner_options[name] = callback
         with operation_timing_stage("semantic_dispatch"):
             result = method(attempt_payload["request"], **owner_options)
     elif action == "open_complete_claim_admission_case":
@@ -4572,7 +4595,7 @@ def _checkpoint_source_capture_warning(
     duration_seconds = attributes.get("duration_seconds")
     reason_code_valid = (
         warning_code == "checkpoint_source_capture_failed_writer_reacquired"
-        and reason_code == "checkpoint_source_capture_failed"
+        and reason_code in {"checkpoint_source_capture_failed", "checkpoint_source_cancelled"}
     ) or (
         warning_code == "checkpoint_source_snapshot_skipped_writer_preserved"
         and reason_code in _CHECKPOINT_SOURCE_PRESERVED_WRITER_REASONS
@@ -4637,6 +4660,46 @@ def _checkpoint_source_capture_warning(
     return result
 
 
+def _checkpoint_source_finalizer(
+    observer: CaptureWorkspaceObserver,
+) -> dict[str, Any] | None:
+    """Private physical outcome; never infer publication from process success."""
+    codes = {
+        "checkpoint_source_published",
+        *_CHECKPOINT_SOURCE_WARNING_CODES,
+    }
+    matching = [
+        event.attributes for event in observer.events
+        if event.kind is EventKind.BACKUP_CHANGED
+        and event.attributes.get("status") in codes
+    ]
+    if len(matching) != 1:
+        return None
+    attributes = matching[0]
+    checkpoint_id = attributes.get("checkpoint_id")
+    project_commit = attributes.get("project_commit")
+    reason = attributes.get("reason_code")
+    if (not isinstance(checkpoint_id, str) or not checkpoint_id
+            or type(project_commit) is not int or not 0 <= project_commit < 2**53
+            or (reason is not None and (not isinstance(reason, str) or not reason))):
+        return None
+    code = attributes["status"]
+    if code == "checkpoint_source_published":
+        if reason is not None:
+            return None
+        status = "published"
+    elif code == "checkpoint_source_snapshot_skipped_writer_preserved":
+        status = "skipped"
+    elif reason == "checkpoint_source_cancelled":
+        status = "cancelled"
+    else:
+        status = "failed"
+    return {
+        "status": status, "checkpoint_id": checkpoint_id,
+        "project_commit": project_commit, "reason_code": reason,
+    }
+
+
 def _run_host_bridge(
     arguments: argparse.Namespace,
     options: Mapping[str, str | None],
@@ -4644,6 +4707,10 @@ def _run_host_bridge(
     warnings: list[dict[str, Any]] | None = None,
     owner_stage_timings: dict[str, Any] | None = None,
     owner_failure_diagnostic: dict[str, Any] | None = None,
+    checkpoint_source_acquired: Callable[[Mapping[str, Any]], None] | None = None,
+    checkpoint_source_cancelled: Callable[[], bool] | None = None,
+    checkpoint_source_progress: Callable[[str, int, int], None] | None = None,
+    checkpoint_source_finalizer: dict[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     if owner_failure_diagnostic is not None:
         owner_failure_diagnostic.clear()
@@ -4665,6 +4732,10 @@ def _run_host_bridge(
                 return _run_validated_host_bridge(
                     workspace_root=workspace_root, project_id=project_id, mission_id=mission_id,
                     action=action, payload=payload, warnings=warnings,
+                    checkpoint_source_acquired=checkpoint_source_acquired,
+                    checkpoint_source_cancelled=checkpoint_source_cancelled,
+                    checkpoint_source_progress=checkpoint_source_progress,
+                    checkpoint_source_finalizer=checkpoint_source_finalizer,
                     owner_failure_diagnostic=(
                         owner_failure_diagnostic
                         if raw.get("include_owner_failure_diagnostic", False) else None
@@ -4684,6 +4755,10 @@ def _run_validated_host_bridge(
     payload: Mapping[str, Any],
     warnings: list[dict[str, Any]] | None,
     owner_failure_diagnostic: dict[str, Any] | None = None,
+    checkpoint_source_acquired: Callable[[Mapping[str, Any]], None] | None = None,
+    checkpoint_source_cancelled: Callable[[], bool] | None = None,
+    checkpoint_source_progress: Callable[[str, int, int], None] | None = None,
+    checkpoint_source_finalizer: dict[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     if action == "validate_semantic_request":
         # Pure schema/cross-field validation above deliberately precedes opening
@@ -4710,6 +4785,13 @@ def _run_validated_host_bridge(
             payload=payload,
             observer=capture_observer,
             failure_stage=failure_stage,
+            **{
+                name: callback for name, callback in (
+                    ("checkpoint_source_acquired", checkpoint_source_acquired),
+                    ("checkpoint_source_cancelled", checkpoint_source_cancelled),
+                    ("checkpoint_source_progress", checkpoint_source_progress),
+                ) if callback is not None
+            },
         )
         if capture_observer is not None:
             warning = _checkpoint_source_capture_warning(capture_observer)
@@ -4753,6 +4835,11 @@ def _run_validated_host_bridge(
             "Refresh current owner state and explicitly reissue the operation only "
             "if it is still warranted.",
         ) from exc
+    finally:
+        if capture_observer is not None and checkpoint_source_finalizer is not None:
+            outcome = _checkpoint_source_finalizer(capture_observer)
+            if outcome is not None:
+                checkpoint_source_finalizer.update(outcome)
 
 
 def _run_domain_command(
@@ -4809,7 +4896,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     result_warnings: list[dict[str, Any]] = []
     owner_stage_timings: dict[str, Any] = {}
     owner_failure_diagnostic: dict[str, Any] = {}
+    checkpoint_source_finalizer: dict[str, Any] = {}
+    checkpoint_responded = False
+    checkpoint_cancelled = False
+    checkpoint_handlers: dict[int, Any] = {}
+    response_notifier = checkpoint_response_notifier()
+    progress_notifier = checkpoint_progress_notifier()
     runtime_scope = ExitStack()
+
+    def acquired(result: Mapping[str, Any]) -> None:
+        nonlocal checkpoint_responded
+        if checkpoint_responded or response_path is None or response_notifier is None:
+            raise ValueError("checkpoint response milestone is not available")
+        validated = deep_thaw(validate_semantic_result("checkpoint", result))
+        if validated.get("status") != "completed" or validated.get("error") is not None:
+            raise ValueError("checkpoint acquisition did not return semantic success")
+        # One fsynced original response, unchanged public envelope. Scientific
+        # completion is not finalizer completion; late output has a separate file.
+        _emit(_result(
+            status="ok", verb="host-bridge",
+            summary="Mission interface command completed.", data=validated,
+            warnings=result_warnings,
+        ), output_format, response_path=response_path)
+        checkpoint_responded = True
+
+        def cancel_source(_signum: int, _frame: Any) -> None:
+            nonlocal checkpoint_cancelled
+            checkpoint_cancelled = True
+
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR2):
+            checkpoint_handlers[int(signum)] = signal.signal(signum, cancel_source)
+        response_notifier()
 
     def emit(payload: Mapping[str, Any]) -> None:
         # Private bridge metadata is separate from the scientific result. Readers
@@ -4819,7 +4936,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             emitted["owner_stage_timings"] = owner_stage_timings
         if verb == "host-bridge" and owner_failure_diagnostic:
             emitted["owner_failure_diagnostic"] = owner_failure_diagnostic
-        _emit(emitted, output_format, response_path=response_path)
+        destination = response_path
+        if checkpoint_responded:
+            if checkpoint_source_finalizer:
+                emitted["checkpoint_source_finalizer"] = checkpoint_source_finalizer
+            destination = Path(str(response_path) + ".finalizer")
+        _emit(emitted, output_format, response_path=destination)
 
     try:
         cleaned, options = _extract_global_options(raw)
@@ -4830,6 +4952,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             response_path = _bridge_response_path(
                 arguments.request,
                 arguments.response,
+            )
+            if response_notifier is not None and os.path.lexists(str(response_path) + ".finalizer"):
+                raise ValueError("checkpoint finalizer destination already exists")
+        if verb == "host-bridge-worker":
+            workspace_root, project_id, mission_id = _require_workspace_options(options)
+            # This branch precedes runtime admission and every workspace open.
+            # The single-threaded parent only warms immutable declarations.
+            return run_worker(
+                main, workspace_root=workspace_root, project_id=project_id,
+                mission_id=mission_id, runtime_dir=arguments.runtime_dir,
+                parent_pid=arguments.parent_pid,
             )
         if verb == "usage":
             emit(_usage_contract())
@@ -4897,6 +5030,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arguments, options, warnings=result_warnings,
                 owner_stage_timings=owner_stage_timings,
                 owner_failure_diagnostic=owner_failure_diagnostic,
+                **({
+                    "checkpoint_source_acquired": acquired,
+                    "checkpoint_source_cancelled": lambda: checkpoint_cancelled,
+                    "checkpoint_source_progress": progress_notifier,
+                    "checkpoint_source_finalizer": checkpoint_source_finalizer,
+                } if response_notifier is not None else {}),
             )
         else:
             data = _run_domain_command(arguments, options)
@@ -5023,7 +5162,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         emit(payload)
         return 2
     finally:
-        runtime_scope.close()
+        try:
+            runtime_scope.close()
+        finally:
+            for signum, handler in checkpoint_handlers.items():
+                signal.signal(signum, handler)
 
 
 if __name__ == "__main__":

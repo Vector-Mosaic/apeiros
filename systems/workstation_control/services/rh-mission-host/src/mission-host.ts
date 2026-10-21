@@ -52,6 +52,7 @@ import {
   type CandidateA1ReviewBinding,
   type CandidateA1ReviewGrantBinding,
   type CheckpointSourceFailureWarning,
+  type CheckpointSourceObserver,
   type DirectFailedEpochReconciliation,
   type ExecutiveEpochBinding,
   type FormalAttemptRequest,
@@ -3687,6 +3688,8 @@ export class MissionHost {
   private deferredCheckpointOperationalFailure: DeferredCheckpointOperationalFailure | null = null
   private lastRootErrorDiagnostic: GoalEpochDiagnosticEvent | null = null
   private lastRootTerminalDiagnostic: GoalEpochDiagnosticEvent | null = null
+  private finalizerFailure: Error | null = null
+  private finalizerContainment: Promise<void> | null = null
 
   constructor(
     private readonly config: MissionHostConfig,
@@ -3953,6 +3956,26 @@ export class MissionHost {
     await this.beginExplicitForceStop()
   }
 
+  /** Called after run/reconciliation and force-stop settle, before releasing the Host lock. */
+  async close(): Promise<void> {
+    let containmentFailure: unknown
+    try { await this.finalizerContainment } catch (error) { containmentFailure = error }
+    const bridge = this.bridge
+    if (bridge !== null) {
+      try { await bridge.close?.() } catch (error) {
+        throw containmentFailure === undefined ? error : new AggregateError(
+          [containmentFailure, error], 'source finalizer containment and bridge close failed')
+      }
+      if (this.bridge === bridge) this.bridge = null
+    }
+    if (containmentFailure !== undefined) throw containmentFailure
+  }
+
+  private async replaceBridge(): Promise<void> {
+    await this.close()
+    this.bridge = this.bridgeFactory()
+  }
+
   /** Operator-only recovery. This entry has no path into the research loop. */
   async reconcileStoppedEpoch(expected: Readonly<{
     executiveEpochId: string
@@ -3962,7 +3985,7 @@ export class MissionHost {
     requiredText(expected.rootThreadId, 'recovery root thread id')
     this.state = await this.stateStore.load()
     this.activeGoal = this.state.activeGoal
-    this.bridge = this.bridgeFactory()
+    await this.replaceBridge()
     let reconstruction = await this.readCurrentState()
     const requireExactEpoch = (value: JsonObject): ReconstructedEpoch => {
       const epoch = epochFromReconstruction(value)
@@ -4009,7 +4032,7 @@ export class MissionHost {
     if (this.activeGoal === null) {
       return
     }
-    this.bridge = this.bridgeFactory()
+    await this.replaceBridge()
     const active = this.requireActive()
     const reconstruction = await this.readCurrentState()
     const epoch = epochFromReconstruction(reconstruction)
@@ -5429,6 +5452,7 @@ export class MissionHost {
     expectedCut: MissionAuthorizationCut,
     signal?: AbortSignal,
   ): Promise<void> {
+    this.requireCheckpointFinalizersSafe()
     if (active.phase !== 'planned' || active.executiveEpochId !== null) {
       throw new Error('Mission Host can authorize only its exact planned epoch')
     }
@@ -5448,12 +5472,14 @@ export class MissionHost {
     )
     active.phase = 'authorized'
     await this.saveState()
+    this.requireCheckpointFinalizersSafe()
   }
 
   async onEpochIdentityMaterialized(
     identity: GoalEpochMaterializedIdentity,
     bindingSignal: AbortSignal | null = this.operatorSignal ?? null,
   ): Promise<void> {
+    this.requireCheckpointFinalizersSafe()
     const active = this.requireActive()
     const state = this.requireState()
     if (
@@ -5475,6 +5501,7 @@ export class MissionHost {
     )
     const rootThreadId = boundThreadId(active)
     this.historicalEpochBindings.set(rootThreadId, executiveEpochId)
+    this.requireCheckpointFinalizersSafe()
     const bound = await this.requireBridge().bindExecutiveEpoch(
       {
         executiveEpochId,
@@ -5495,11 +5522,103 @@ export class MissionHost {
     }
   }
 
+  private requireCheckpointFinalizersSafe(): void {
+    this.requireBridge().assertHealthy?.()
+    if (this.finalizerFailure !== null) {
+      throw new GoalEpochMissionConsistencyError(
+        'checkpoint source finalizer requires owner containment; no successor research may start',
+        { cause: this.finalizerFailure },
+      )
+    }
+  }
+
+  private async awaitCheckpointFinalizersSafe(): Promise<void> {
+    await this.finalizerContainment
+    this.requireCheckpointFinalizersSafe()
+  }
+
+  private checkpointSourceObserver(
+    binding: ExecutiveEpochBinding,
+    context: GoalEpochOperationContext,
+    operationId: string,
+  ): CheckpointSourceObserver {
+    const observe = (method: string, value: unknown): void => {
+      try {
+        this.executionObserver?.observe({
+          phase: 'processed', kind: 'tool', source_method: `rh_mission/${method}`,
+          received_at: new Date().toISOString(), source_time: null, caused_by: null,
+          identity: { root_thread_id: binding.rootThreadId, thread_id: context.callerThreadId,
+            parent_thread_id: context.parentThreadId, turn_id: context.turnId,
+            item_id: null, operation_id: operationId },
+          summary: 'Checkpoint source operational lifecycle', details: { tool_name: MISSION_TOOL_NAME },
+          contents: [{ content_key: `${binding.executiveEpochId}:${operationId}:${method}`,
+            field: 'result', text: JSON.stringify(value), update_mode: 'snapshot', complete: true }],
+        }, binding.executiveEpochId)
+      } catch { /* Visibility cannot replace the already-earned checkpoint result. */ }
+    }
+    return {
+      progress: (progress) => observe('checkpoint_source_progress', progress),
+      finalizer: (finalizer) => {
+        const fatal = finalizer.continuationSafety !== 'safe'
+        // Latch before any await. The bridge independently latches before it
+        // releases the lifetime, so an in-flight authorize/start guard cannot race it.
+        if (fatal) this.finalizerFailure ??= finalizer.error ?? new Error('checkpoint source finalizer safety is unverified')
+        if (finalizer.ownerStageTimings !== undefined) {
+          this.ownerTimingObserver(binding, context, operationId, MISSION_TOOL_NAME,
+            'checkpoint_invocation_terminal')(finalizer.ownerStageTimings)
+        }
+        observe('checkpoint_source_finalizer', {
+          receipt: finalizer.receipt, continuation_safety: finalizer.continuationSafety,
+          process_exit_code: finalizer.process.exitCode, process_signal: finalizer.process.terminationSignal,
+          stderr_truncated: finalizer.process.stderrTruncated,
+          error_class: finalizer.error?.name ?? null,
+          owner_error_code: finalizer.error instanceof CheckpointCommittedSourceHandoffBridgeError
+            ? finalizer.error.sourceHandoffFailureCode : null,
+        })
+        if (!fatal || this.finalizerContainment !== null) return this.finalizerContainment
+        const active = this.activeGoal
+        const boundary = this.activeBoundary
+        if (active === null || boundary === null || active.threadId === null ||
+            active.executiveEpochId === null || ['planned', 'authorized'].includes(active.phase)) {
+          // No provider Goal can be fenced here. Every subsequent owner/provider
+          // admission checks the latch; persisted partial startup is left for its owner.
+          return
+        }
+        const threadId = active.threadId
+        const executiveEpochId = active.executiveEpochId
+        this.finalizerContainment = (async () => {
+          const contained = await this.containActive(
+            boundary, 'mission_consistency_failure', 'mission_consistency_failure',
+          )
+          if (!missionIsFenced(contained.reconstruction)) {
+            // An old terminal Goal can return a cached stop without a fresh fence.
+            // Never substitute the source epoch for the actually current Goal.
+            if (this.activeGoal !== active || this.activeBoundary !== boundary ||
+                active.threadId !== threadId || active.executiveEpochId !== executiveEpochId) {
+              throw new GoalEpochMissionConsistencyError('current Goal changed before source-finalizer fence readback')
+            }
+            // Containment has completed; this repairs a durable fence, not a
+            // live-turn stop. The source observer's turn belongs to its old epoch.
+            await this.onMissionFence({
+              threadId, turnId: null, reason: 'mission_consistency_failure', containmentScope: 'mission_fence',
+            })
+            if (!missionIsFenced(await this.readCurrentState())) {
+              throw new GoalEpochMissionConsistencyError('source finalizer containment did not retain the durable Mission fence')
+            }
+          }
+        })()
+        void this.finalizerContainment.catch(() => undefined)
+        return this.finalizerContainment
+      },
+    }
+  }
+
   private ownerTimingObserver(
     binding: ExecutiveEpochBinding,
     context: GoalEpochOperationContext,
     operationId: string,
     tool: string,
+    timingScope?: 'checkpoint_invocation_terminal',
   ): OwnerOperationTimingObserver {
     return (timings) => {
       try {
@@ -5509,9 +5628,10 @@ export class MissionHost {
           identity: { root_thread_id: binding.rootThreadId, thread_id: context.callerThreadId,
             parent_thread_id: context.parentThreadId, turn_id: context.turnId,
             item_id: null, operation_id: operationId },
-          summary: 'Owner operation numeric stage timings',
-          details: { tool_name: tool }, contents: [{
-            content_key: `${binding.executiveEpochId}:${context.callerThreadId}:${operationId}:owner-stage-timings`,
+          summary: timingScope === undefined ? 'Owner operation numeric stage timings'
+            : 'Checkpoint terminal invocation stage timings, after semantic acknowledgement',
+          details: { tool_name: tool, ...(timingScope === undefined ? {} : { timing_scope: timingScope }) }, contents: [{
+            content_key: `${binding.executiveEpochId}:${context.callerThreadId}:${operationId}:owner-stage-timings${timingScope === undefined ? '' : `:${timingScope}`}`,
             field: 'result', text: JSON.stringify({ owner_stage_timings: timings }),
             update_mode: 'snapshot', complete: true,
           }],
@@ -5588,6 +5708,7 @@ export class MissionHost {
       response: DynamicToolCallResult
     }> | null = null
     try {
+      this.requireCheckpointFinalizersSafe()
       const active = this.requireActive()
       if (active.phase !== 'registered') {
         throw new Error('dynamic tool call is outside the registered Executive Epoch')
@@ -5905,6 +6026,7 @@ export class MissionHost {
             },
             this.ownerTimingObserver(semanticBinding, context, call.callId, call.tool),
             this.ownerFailureObserver(semanticBinding, context, call.callId, call.tool),
+            this.checkpointSourceObserver(semanticBinding, context, call.callId),
           )
         } catch (error) {
           if (error instanceof CheckpointCommittedSourceHandoffBridgeError) {
@@ -6916,6 +7038,7 @@ export class MissionHost {
     reconstruction: JsonObject,
     signal?: AbortSignal,
   ): Promise<EpochRunResult> {
+    await this.awaitCheckpointFinalizersSafe()
     if (this.deferredCheckpointOperationalFailure !== null) {
       throw new GoalEpochMissionConsistencyError(
         'RH Mission Host entered an Executive Epoch with an unconsumed post-commit operational failure',
@@ -7039,6 +7162,7 @@ export class MissionHost {
       boundaryCallbackEntered = true
       let identity: BoundedGoalEpochIdentity
       try {
+        this.requireCheckpointFinalizersSafe()
         identity = await boundary.startBoundedGoalEpoch(
           launch.request,
           signal,
@@ -7375,6 +7499,7 @@ export class MissionHost {
         // `registered` opens only the Host-side callback lane. The boundary
         // still denies tools until the resumed Goal emits its next turn/started
         // event. Keep the suspension reason durable until activation succeeds.
+        this.requireCheckpointFinalizersSafe()
         active.phase = 'registered'
         await this.saveState()
         try {
@@ -7407,6 +7532,7 @@ export class MissionHost {
         expectedObjective: active.objective,
       }
       try {
+        this.requireCheckpointFinalizersSafe()
         const identity = await boundary.resumeBoundedGoalEpoch(
           rootThreadId,
           launch.request,
@@ -7770,7 +7896,7 @@ export class MissionHost {
     this.state = await this.stateStore.load()
     this.activeGoal = this.state.activeGoal
     await this.cleanupStalePagedToolResults()
-    this.bridge = this.bridgeFactory()
+    await this.replaceBridge()
     let reconstruction = await this.readCurrentState(signal)
     await this.releaseRecoveredTerminalGoal(reconstruction)
     const initialEpoch = epochFromReconstruction(reconstruction)
@@ -7830,6 +7956,7 @@ export class MissionHost {
     }
     let preEffectStaleRetryAvailable = true
     while (!signal?.aborted) {
+      await this.awaitCheckpointFinalizersSafe()
       const result = await this.runEpoch(reconstruction, signal)
       if (result.status === 'operator_stop') {
         return { status: 'operator_stopped' }

@@ -251,10 +251,13 @@ def _selector(reference: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _references(value: Any) -> Any:
-    """Project known reference-bearing fields, preserving all text literally."""
+def _references(value: Any, *, _validate_only: bool = False) -> Any:
+    """Project references, or retain their rejection checks without output."""
     if isinstance(value, Mapping):
         if set(value) in (_REF_KEYS, _REF_KEYS | {"selection"}):
+            if _validate_only:
+                int(value["revision"])
+                return None
             return {
                 **_selector(value),
                 **({"selection": deep_thaw(value["selection"])} if "selection" in value else {}),
@@ -263,17 +266,23 @@ def _references(value: Any) -> Any:
             {"kind", "id", "revision", "digest_sha256"},
             {"kind", "id", "revision", "digest_sha256", "selection"},
         ):
+            if _validate_only:
+                return None
             return {
                 "id": f"{value['kind']}:{value['id']}",
                 "revision": value["revision"],
                 **({"selection": deep_thaw(value["selection"])} if "selection" in value else {}),
             }
         if set(value) == {"candidate_id", "revision", "digest_sha256"}:
+            if _validate_only:
+                return None
             return {
                 "id": f"candidate:{value['candidate_id']}",
                 "revision": value["revision"],
             }
         if set(value) == {"mission_id", "candidate_id", "revision", "digest_sha256"}:
+            if _validate_only:
+                return None
             return {
                 "id": f"candidate:{value['candidate_id']}",
                 "revision": value["revision"],
@@ -282,22 +291,30 @@ def _references(value: Any) -> Any:
             {"evidence_id", "revision", "payload_sha256"},
             {"mission_id", "evidence_id", "revision", "digest_sha256"},
         ):
+            if _validate_only:
+                return None
             return {
                 "id": f"evidence:{value['evidence_id']}",
                 "revision": value["revision"],
             }
+        if _validate_only:
+            for item in value.values():
+                _references(item, _validate_only=True)
+            return None
         return {str(key): _references(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
+        if _validate_only:
+            for item in value:
+                _references(item, _validate_only=True)
+            return None
         return [_references(item) for item in value]
-    return value
+    return None if _validate_only else value
 
 
-def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str, Any]:
-    """Explicit exact read projection, not an authority-field-name scrubber.
-
-    Free-form semantic objects and strings are copied, never recursively sanitized.
-    Only typed reference fields are converted into digestless selection handles.
-    """
+def _semantic_owner_fields(
+    kind: str, document: Mapping[str, Any],
+) -> tuple[tuple[str, ...], set[str]]:
+    """The shared exact field selection for semantic-owner projection."""
     fields: tuple[str, ...]
     refs: set[str]
     if kind == "mission":
@@ -361,6 +378,28 @@ def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str,
         refs = set()
     else:
         raise ValueError(f"unsupported semantic owner kind {kind!r}")
+    return fields, refs
+
+
+def validate_semantic_owner_references(kind: str, document: Mapping[str, Any]) -> None:
+    """Validate common reference fields and legacy Context source inputs."""
+    fields, refs = _semantic_owner_fields(kind, document)
+    for field in fields:
+        if field in document and field in refs:
+            _references(document[field], _validate_only=True)
+    if kind == "context" and "owner_source_references" in document:
+        for item in document["owner_source_references"]:
+            _references(item["reference"], _validate_only=True)
+            item["retrieval"]
+
+
+def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str, Any]:
+    """Explicit exact read projection, not an authority-field-name scrubber.
+
+    Free-form semantic objects and strings are copied, never recursively sanitized.
+    Only typed reference fields are converted into digestless selection handles.
+    """
+    fields, refs = _semantic_owner_fields(kind, document)
     projected = {
         field: (
             _references(document[field])

@@ -1,0 +1,411 @@
+"""Private Linux Host-owned preloader; each request runs in a fresh process.
+
+The parent retains only code and immutable schema/Unicode declarations. It never
+opens a workspace, loads a native extension, executes an owner request, or holds
+a transaction. Request/response files retain the existing CLI custody protocol.
+"""
+from __future__ import annotations
+
+from contextvars import Context, ContextVar
+import ctypes
+import errno
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import stat
+import sys
+import threading
+
+MAX_FRAME = 256 * 1024
+TAIL_CHARACTERS = 32768
+_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+_LIBC = None
+_CHILD_CONTROL = ContextVar("bridge_child_control", default=None)
+
+
+def checkpoint_response_notifier():
+    """A private capability present only in a freshly forked request child."""
+    sender = _CHILD_CONTROL.get()
+    return None if sender is None else lambda: sender({"type": "response"})
+
+
+def checkpoint_progress_notifier():
+    sender = _CHILD_CONTROL.get()
+    return None if sender is None else lambda phase, completed, total: sender({
+        "type": "progress", "phase": phase, "completed": completed, "total": total,
+    })
+
+
+def _parent_death(expected_parent, signum=signal.SIGTERM):
+    global _LIBC
+    if _LIBC is None:
+        # Ordinary one-shot CLI imports also run on Windows. Only the Linux
+        # supervisor path admits this process-local libc handle.
+        _LIBC = ctypes.CDLL(None, use_errno=True)
+    if _LIBC.prctl(1, int(signum), 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "cannot bind bridge parent lifetime")
+    if os.getppid() != expected_parent:
+        raise RuntimeError("bridge parent changed during lifetime binding")
+
+
+def _require_single_thread():
+    if threading.active_count() != 1 or len(os.listdir("/proc/self/task")) != 1:
+        raise RuntimeError("bridge preloader must have exactly one OS thread")
+
+
+def _warm_immutable_setup():
+    from .native_store import casefold_configuration
+    from .native_store_profile import expected_schema_objects
+    from .workspace_schema import load_migrations
+    load_migrations()
+    casefold_configuration()
+    expected_schema_objects()
+    # All schema builder :memory: connections have closed before any fork.
+
+
+def _write_frame(value):
+    raw = json.dumps(value, ensure_ascii=False, allow_nan=False,
+                     separators=(",", ":")).encode("utf-8") + b"\n"
+    if len(raw) > MAX_FRAME:
+        raise ValueError("bridge completion exceeds private frame bound")
+    view = memoryview(raw)
+    while view:
+        written = os.write(1, view)
+        view = view[written:]
+
+
+def _decode_frame(raw):
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate bridge control key")
+            value[key] = item
+        return value
+    value = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=unique,
+                       parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite control value")))
+    if not isinstance(value, dict):
+        raise ValueError("bridge control frame must be an object")
+    return value
+
+
+def _request_paths(value, runtime, parent_pid):
+    if set(value) != {"type", "id", "ordinal", "requestPath", "responsePath"}:
+        raise ValueError("invalid bridge invoke shape")
+    identity = value["id"]
+    if not isinstance(identity, str) or _ID.fullmatch(identity) is None:
+        raise ValueError("invalid bridge invocation identity")
+    request = runtime / f"mission-bridge-request.{parent_pid}.{identity}.json"
+    response = runtime / f"mission-bridge-response.{parent_pid}.{identity}.json"
+    if value["requestPath"] != str(request) or value["responsePath"] != str(response):
+        raise ValueError("bridge invocation paths differ from their owner")
+    entry = request.lstat()
+    if (not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1
+            or entry.st_mode & 0o077 or entry.st_uid != os.geteuid()):
+        raise ValueError("bridge request is not a private ordinary owner file")
+    if os.path.lexists(response) or os.path.lexists(str(response) + ".finalizer"):
+        raise ValueError("bridge response already exists")
+    return identity, request, response
+
+
+def _child(dispatch, argv, stderr_write, control_write, parent_pid):
+    # Do not retain a sibling's stderr writer or the Host control channel.
+    signal.set_wakeup_fd(-1)
+    for signum in (signal.SIGCHLD, signal.SIGTERM, signal.SIGINT, signal.SIGUSR2):
+        signal.signal(signum, signal.SIG_DFL)
+    null = os.open(os.devnull, os.O_RDWR)
+    os.dup2(null, 0)
+    os.dup2(null, 1)
+    os.dup2(stderr_write, 2)
+    for name in os.listdir("/proc/self/fd"):
+        descriptor = int(name)
+        if descriptor > 2 and descriptor != control_write:
+            try:
+                os.close(descriptor)
+            except OSError as exc:
+                if exc.errno != errno.EBADF:
+                    raise
+    _parent_death(parent_pid, signal.SIGUSR2)
+    def invoke():
+        def send(value):
+            raw = json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8") + b"\n"
+            if len(raw) > 4096:
+                raise ValueError("invalid private child control size")
+            view = memoryview(raw)
+            while view:
+                view = view[os.write(control_write, view):]
+        token = _CHILD_CONTROL.set(send)
+        try:
+            return dispatch(argv)
+        finally:
+            _CHILD_CONTROL.reset(token)
+    try:
+        code = Context().run(invoke)
+        sys.stderr.flush()
+        os._exit(code if type(code) is int and 0 <= code <= 255 else 1)
+    except BaseException:
+        # Never serialize an unknown exception or scientific payload in control.
+        os.write(2, b"bridge request child failed before a closed result\n")
+        os._exit(1)
+
+
+def run_worker(dispatch, *, workspace_root, project_id, mission_id,
+               runtime_dir, parent_pid, warm=True):
+    """Run the private framed supervisor, returning only after child reaping."""
+    if sys.platform != "linux" or not hasattr(os, "fork"):
+        raise RuntimeError("prewarmed bridge requires Linux fork ownership")
+    _require_single_thread()
+    runtime = Path(runtime_dir)
+    if (not runtime.is_absolute() or runtime != runtime.resolve(strict=True)
+            or not runtime.is_dir() or runtime.is_symlink()):
+        raise ValueError("bridge runtime directory must be one physical absolute directory")
+    entry = runtime.stat()
+    if entry.st_uid != os.geteuid() or entry.st_mode & 0o077:
+        raise ValueError("bridge runtime directory is not private to its owner")
+    if type(parent_pid) is not int or parent_pid <= 1 or parent_pid != os.getppid():
+        raise ValueError("bridge preloader parent binding differs")
+    _parent_death(parent_pid)
+    if warm:
+        _warm_immutable_setup()
+    _require_single_thread()
+
+    selector = selectors.DefaultSelector()
+    wake_read, wake_write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+    previous_wakeup = signal.set_wakeup_fd(wake_write)
+    previous_handlers = {}
+    closing = [False]
+    def wake(signum, _frame):
+        if signum != signal.SIGCHLD:
+            closing[0] = True
+    for signum in (signal.SIGCHLD, signal.SIGTERM, signal.SIGINT):
+        previous_handlers[signum] = signal.signal(signum, wake)
+    selector.register(0, selectors.EVENT_READ, "control")
+    selector.register(wake_read, selectors.EVENT_READ, "wake")
+    children = {}
+    last_ordinal = 0
+    buffer = bytearray()
+    failed = False
+    admission_closed = False
+
+    def stop_admission():
+        nonlocal admission_closed
+        closing[0] = True
+        if not admission_closed:
+            admission_closed = True
+            try:
+                selector.unregister(0)
+            except KeyError:
+                pass
+            for item in children.values():
+                if item["status"] is None:
+                    try:
+                        os.kill(item["pid"], signal.SIGUSR2)
+                    except ProcessLookupError:
+                        pass
+
+    def complete_ready():
+        for identity, item in list(children.items()):
+            if item["status"] is None:
+                waited, status = os.waitpid(item["pid"], os.WNOHANG)
+                if waited:
+                    item["status"] = status
+            if item["status"] is None or not item["stderr_closed"] or not item["control_closed"]:
+                continue
+            status = item["status"]
+            code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else None
+            signame = signal.Signals(os.WTERMSIG(status)).name if os.WIFSIGNALED(status) else None
+            # Each child's diagnostics are bounded and never shared with another.
+            text = bytes(item["stderr"]).decode("utf-8", errors="replace")
+            truncated = item["truncated"] or len(text) > TAIL_CHARACTERS
+            _write_frame({"type": "complete", "id": identity, "ordinal": item["ordinal"], "code": code,
+                          "signal": signame, "stdout": "", "stderr": text[-TAIL_CHARACTERS:],
+                          "stderrTruncated": truncated})
+            del children[identity]
+
+    try:
+        _write_frame({"type": "ready"})
+        while not closing[0] or children:
+            if closing[0]:
+                stop_admission()
+            for key, _events in selector.select(0.1 if closing[0] else None):
+                if key.data == "wake":
+                    while True:
+                        try:
+                            if not os.read(wake_read, 4096):
+                                break
+                        except BlockingIOError:
+                            break
+                    continue
+                if key.data != "control":
+                    identity, stream = key.data
+                    item = children[identity]
+                    part = os.read(key.fd, 16384)
+                    if part and stream == "stderr":
+                        item["stderr"].extend(part)
+                        if len(item["stderr"]) > TAIL_CHARACTERS * 4:
+                            del item["stderr"][:-TAIL_CHARACTERS * 4]
+                            item["truncated"] = True
+                    elif part:
+                        item["control"].extend(part)
+                        while b"\n" in item["control"]:
+                            line, _, remainder = item["control"].partition(b"\n")
+                            item["control"][:] = remainder
+                            if len(line) > 4096:
+                                raise ValueError("oversize child milestone")
+                            frame = _decode_frame(line)
+                            if frame == {"type": "response"} and not item["responded"]:
+                                item["responded"] = True
+                            elif (set(frame) == {"type", "phase", "completed", "total"}
+                                  and frame["type"] == "progress"
+                                  and item["responded"]
+                                  and frame["phase"] in {"copy", "readback"}
+                                  and type(frame["completed"]) is int and type(frame["total"]) is int
+                                  and 0 <= frame["completed"] <= frame["total"] < 2**53):
+                                pass
+                            else:
+                                raise ValueError("invalid or repeated child milestone")
+                            _write_frame(dict(frame, id=identity, ordinal=item["ordinal"]))
+                        if len(item["control"]) > 4096:
+                            raise ValueError("oversize partial child milestone")
+                    else:
+                        selector.unregister(key.fd)
+                        os.close(key.fd)
+                        item[stream + "_closed"] = True
+                        if stream == "control" and item["control"]:
+                            raise ValueError("truncated child milestone")
+                    continue
+                part = os.read(0, 65536)
+                if not part:
+                    failed = bool(buffer) or failed
+                    stop_admission()
+                    continue
+                buffer.extend(part)
+                while b"\n" in buffer and not closing[0]:
+                    line, _, remainder = buffer.partition(b"\n")
+                    buffer[:] = remainder
+                    if len(line) + 1 > MAX_FRAME:
+                        raise ValueError("bridge frame exceeds private bound")
+                    value = _decode_frame(line)
+                    kind = value.get("type")
+                    if kind == "close":
+                        if set(value) != {"type"}:
+                            raise ValueError("invalid bridge close shape")
+                        stop_admission()
+                    elif kind == "signal":
+                        if (set(value) != {"type", "id", "ordinal", "signal"}
+                                or value["signal"] not in {"SIGTERM", "SIGUSR2"}
+                                or not isinstance(value["id"], str)
+                                or type(value["ordinal"]) is not int
+                                or not 0 < value["ordinal"] <= last_ordinal):
+                            raise ValueError("signal does not name an admitted invocation")
+                        item = children.get(value["id"])
+                        # An already-sent cancellation may cross a terminal frame.
+                        # Never signal a reaped PID. Ordinals cannot be replayed.
+                        if item is None:
+                            continue
+                        if item["ordinal"] != value["ordinal"]:
+                            raise ValueError("signal differs from its invocation ordinal")
+                        if item["status"] is not None:
+                            continue
+                        try:
+                            os.kill(item["pid"], getattr(signal, value["signal"]))
+                        except ProcessLookupError:
+                            pass
+                    elif kind == "invoke":
+                        identity, request, response = _request_paths(value, runtime, parent_pid)
+                        ordinal = value["ordinal"]
+                        if (type(ordinal) is not int or not last_ordinal < ordinal < 2**53
+                                or identity in children):
+                            raise ValueError("duplicate or stale bridge invocation")
+                        last_ordinal = ordinal
+                        stderr_read, stderr_write = os.pipe2(os.O_CLOEXEC)
+                        try:
+                            control_read, control_write = os.pipe2(os.O_CLOEXEC)
+                        except BaseException:
+                            os.close(stderr_read)
+                            os.close(stderr_write)
+                            raise
+                        sys.stdout.flush()
+                        sys.stderr.flush()
+                        owner_pid = os.getpid()
+                        try:
+                            _require_single_thread()
+                            pid = os.fork()
+                        except BaseException:
+                            for fd in (stderr_read, stderr_write, control_read, control_write):
+                                os.close(fd)
+                            raise
+                        if pid == 0:
+                            argv = ["host-bridge", "--workspace-root", str(workspace_root),
+                                    "--project-id", str(project_id), "--mission-id", str(mission_id),
+                                    "--request", str(request), "--response", str(response),
+                                    "--format", "json"]
+                            try:
+                                _child(dispatch, argv, stderr_write, control_write, owner_pid)
+                            except BaseException:
+                                # A child setup failure must never unwind through
+                                # the parent's inherited sibling-cancellation code.
+                                os._exit(1)
+                            os._exit(1)
+                        os.close(stderr_write)
+                        os.close(control_write)
+                        os.set_blocking(stderr_read, False)
+                        os.set_blocking(control_read, False)
+                        children[identity] = {
+                            "pid": pid, "ordinal": ordinal, "status": None, "stderr": bytearray(),
+                            "stderr_closed": False, "truncated": False,
+                            "control": bytearray(), "control_closed": False, "responded": False,
+                        }
+                        selector.register(stderr_read, selectors.EVENT_READ, (identity, "stderr"))
+                        selector.register(control_read, selectors.EVENT_READ, (identity, "control"))
+                    else:
+                        raise ValueError("unknown bridge control frame")
+                if len(buffer) >= MAX_FRAME:
+                    raise ValueError("partial bridge frame exceeds private bound")
+            complete_ready()
+        return 1 if failed else 0
+    except BaseException:
+        failed = True
+        stop_admission()
+        return 1
+    finally:
+        # Transport loss is not permission to replay or abandon an owned child.
+        # Explicit owner force cancellation retains formal/source cleanup semantics;
+        # no generic timer bypasses those owners with a process-group SIGKILL.
+        stop_admission()
+        # Keep the child diagnostic/control readers open while owner cancellation
+        # executes, so a late progress write cannot abort cleanup with BrokenPipe.
+        while children:
+            for key, _events in selector.select(0.1):
+                if key.data == "wake":
+                    try:
+                        os.read(wake_read, 4096)
+                    except BlockingIOError:
+                        pass
+                elif isinstance(key.data, tuple):
+                    identity, stream = key.data
+                    try:
+                        part = os.read(key.fd, 16384)
+                    except BlockingIOError:
+                        continue
+                    if not part:
+                        selector.unregister(key.fd)
+                        os.close(key.fd)
+                        children[identity][stream + "_closed"] = True
+            for identity, item in list(children.items()):
+                if item["status"] is None:
+                    waited, status = os.waitpid(item["pid"], os.WNOHANG)
+                    if waited:
+                        item["status"] = status
+                if (item["status"] is not None
+                        and item["stderr_closed"] and item["control_closed"]):
+                    del children[identity]
+        selector.close()
+        for descriptor in (wake_read, wake_write):
+            os.close(descriptor)
+        signal.set_wakeup_fd(previous_wakeup)
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)

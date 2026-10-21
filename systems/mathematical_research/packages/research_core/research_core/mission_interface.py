@@ -11,7 +11,7 @@ import base64
 import hashlib
 import re
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -795,6 +795,28 @@ class MissionInterface:
             canonical_snapshot=canonical_snapshot,
             canonical_repo_root=canonical_repo_root,
         )
+
+    @classmethod
+    @contextmanager
+    def open_read_setup(
+        cls,
+        workspace_root: str | Path,
+        expected_project_id: str,
+        expected_mission_id: str,
+        *,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
+    ):
+        """Fresh constructor/Host-binding snapshot; not a semantic result cache."""
+        paths = WorkspacePaths.from_root(workspace_root)
+        with WorkspaceStore.open_read_setup(
+            paths, expected_project_id=expected_project_id,
+            observer=observer, observation_environment=observation_environment,
+        ) as store:
+            yield cls(
+                store=store, cas=EvidenceCAS(store.paths),
+                expected_mission_id=expected_mission_id,
+            )
 
     @classmethod
     def initialize_from_owner(
@@ -4879,6 +4901,9 @@ class MissionInterface:
         *,
         executive_epoch_id: str,
         root_query_context: Mapping[str, Any] | None = None,
+        checkpoint_source_acquired: Callable[[Mapping[str, Any]], None] | None = None,
+        checkpoint_source_cancelled: Callable[[], bool] | None = None,
+        checkpoint_source_progress: Callable[[str, int, int], None] | None = None,
     ) -> Mapping[str, Any]:
         """Execute one canonical executive judgment with mechanics owner-derived."""
 
@@ -5301,6 +5326,12 @@ class MissionInterface:
                             ),
                             successor_owner=lease.owner,
                             successor_creation_basis=str(handoff["creation_basis"]),
+                            checkpoint_source_acquired=(
+                                (lambda: checkpoint_source_acquired(result))
+                                if checkpoint_source_acquired is not None else None
+                            ),
+                            checkpoint_source_cancelled=checkpoint_source_cancelled,
+                            checkpoint_source_progress=checkpoint_source_progress,
                         )
                 except Exception as exc:
                     raise CheckpointCommittedSourceHandoffError(

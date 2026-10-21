@@ -383,6 +383,97 @@ impl ChangeMap {
     }
 }
 
+/// Events assignment plans deliberately do not carry an invented preimage.
+/// Their role stays unchanged until the ordered editor observes its actual
+/// value in the same authenticated visit. Keep a distinct closed private shape
+/// so an explicit ChangeMap cannot silently become an unconditional assignment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredAssignment { new: MaybeValue }
+fn assignment_decode(raw: &[u8]) -> Result<StoredAssignment> {
+    let assignment: StoredAssignment = serde_json::from_value(crate::strict_json::value(raw)?)
+        .map_err(|e| e.to_string())?;
+    value_check(&assignment.new)?;
+    Ok(assignment)
+}
+fn assignment_matches(raw: &[u8], wanted: &StoredAssignment) -> Result<()> {
+    if assignment_decode(raw)? != *wanted {
+        return Err("conflicting duplicate native index delta".into());
+    }
+    Ok(())
+}
+pub(crate) struct AssignmentMap { db: Db, namespace: Vec<u8> }
+pub(crate) struct AssignmentRow { pub key: Vec<u8>, pub new: Option<Value> }
+pub(crate) struct AssignmentCursor { rows: Rows }
+impl Iterator for AssignmentCursor {
+    type Item = Result<AssignmentRow>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let row = self.rows.next_row()?;
+        let result = row.and_then(|(key, raw)| {
+            let value = assignment_decode(&raw)?;
+            Ok(AssignmentRow { key, new: value.new.into_option() })
+        });
+        if result.is_err() { self.rows.done = true; }
+        Some(result)
+    }
+}
+impl std::iter::FusedIterator for AssignmentCursor {}
+impl AssignmentMap {
+    pub fn open(db: Db, namespace: Vec<u8>) -> Result<Self> {
+        open_namespace(db, &namespace)?;
+        Ok(Self { db, namespace })
+    }
+    pub fn add_assignment(&self, key: Vec<u8>, new: Option<Value>) -> Result<()> {
+        transaction(self.db)?;
+        key_check(&key)?;
+        let value = StoredAssignment { new: new.into() };
+        value_check(&value.new)?;
+        if let Some(raw) = get_raw(self.db, &self.namespace, &key, MAX_STORED_CHANGE)? {
+            return assignment_matches(&raw, &value);
+        }
+        let raw = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+        if raw.len() > MAX_STORED_CHANGE { return Err("save assignment wrapper exceeds its row envelope".into()); }
+        self.db.execute_exact(
+            "INSERT INTO temp.rhx_save_scratch(namespace,key,value) VALUES(?,?,?)",
+            &[Bind::Blob(&self.namespace), Bind::Blob(&key), Bind::Blob(&raw)], 1,
+        )
+    }
+    pub fn cursor(&self) -> Result<AssignmentCursor> {
+        Ok(AssignmentCursor { rows: Rows::new(self.db,
+            "SELECT length(key),length(value),key,value FROM temp.rhx_save_scratch WHERE namespace=? ORDER BY key",
+            &[Bind::Blob(&self.namespace)], MAX_STORED_CHANGE)? })
+    }
+}
+
+#[cfg(test)]
+mod assignment_tests {
+    use super::*;
+
+    #[test]
+    fn assignment_rows_preserve_null_and_duplicate_contract() {
+        let values = [None, Some(Value::Null), Some(Value::Bool(false)), Some(Value::Bool(true))];
+        for value in &values {
+            let wanted = StoredAssignment { new: value.clone().into() };
+            let raw = serde_json::to_vec(&wanted).unwrap();
+            assert_eq!(assignment_decode(&raw).unwrap().new.into_option(), *value);
+            assert!(assignment_matches(&raw, &wanted).is_ok());
+            for other in &values {
+                let candidate = StoredAssignment { new: other.clone().into() };
+                assert_eq!(assignment_matches(&raw, &candidate).is_ok(), value == other);
+            }
+        }
+        for raw in [
+            br#"{"new":"Missing","expected":"Missing"}"#.as_slice(),
+            br#"{"new":"Missing","new":{"Present":null}}"#,
+            br#"{"new":null}"#, br#"{"new":{"Other":true}}"#, b"[]", b"{}",
+        ] {
+            assert!(assignment_decode(raw).is_err(), "reject differently typed or malformed assignment");
+        }
+        let oversized = StoredAssignment { new: MaybeValue::Present(Value::String("x".repeat(pages::MAX_VALUE_BYTES))) };
+        assert!(assignment_decode(&serde_json::to_vec(&oversized).unwrap()).is_err());
+    }
+}
+
 /// Small guards for a caller-owned staged transaction and already-created table.
 /// The reserved guard namespaces must be unused; only their own rows are removed.
 pub(crate) fn guard(db: Db) -> Result<()> {

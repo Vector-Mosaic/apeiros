@@ -16,6 +16,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
@@ -9012,12 +9013,13 @@ def _validate_successor_head_key(key: str) -> None:
 def _validate_typed_revision_row(
     object_id: TypedWorkspaceId,
     row: sqlite3.Row,
-) -> None:
+) -> Mapping[str, Any]:
     """Validate exactly one persisted owner revision, without a history scan."""
 
     revision_table, _ = _REVISION_TABLES[object_id.kind]
     try:
-        payload = canonical_payload(loads_strict_json_object(str(row["payload_json"])))
+        document = loads_strict_json_object(str(row["payload_json"]))
+        payload = canonical_payload(document)
         authorization = canonical_payload(
             loads_strict_json_object(str(row["authorization_json"]))
         )
@@ -9050,6 +9052,10 @@ def _validate_typed_revision_row(
         raise WorkspaceIntegrityError(
             f"{object_id.kind.value} revision is not one exact persisted owner row"
         ) from exc
+    # Reuse this exact authenticated value instead of decoding it again. Every
+    # row, authorization and terminal-history check above still runs; this
+    # result grants no trust across reads, connections or transactions.
+    return document
 
 
 def _head_owner_journal(
@@ -25785,7 +25791,7 @@ def _resolve_indexed_checkpoint_owner_from_connection(
     retains its existing source-custody and ordinary-availability checks.
     """
     from .mission_executive import OwnerRevisionRef, ResolvedOwnerRevision
-    from .owner_content_access import read_authenticated_source
+    from .owner_content_access import read_authenticated_owner_document
     from .owner_content_index import inventory_directory_key
 
     if type(reference) is not OwnerRevisionRef:
@@ -25815,7 +25821,7 @@ def _resolve_indexed_checkpoint_owner_from_connection(
             connection, reference, mission_id=mission_id, include_outgoing=include_outgoing,
             _indexed_evidence_origin_commit=origin,
         )
-    source = read_authenticated_source(
+    source = read_authenticated_owner_document(
         connection, project_id=project_id, reference=expected, indexed_origin_commit=origin,
     )
     if (
@@ -25824,6 +25830,38 @@ def _resolve_indexed_checkpoint_owner_from_connection(
     ):
         raise WorkspaceIntegrityError("checkpoint owner index differs from exact source custody")
     document = source.document
+    # The former search projection incidentally validated semantic inputs.
+    # Keep those owner checks without constructing readable/search content.
+    from .mission_interface import MissionInterface
+    if reference.kind == "strategy":
+        from .owner_content_access import is_retained_strategy_document
+        if not is_retained_strategy_document(
+            document, identity=reference.identity, mission_id=source.mission_id,
+        ):
+            from .mission_frontier import PersistedStrategyRevision, _strategy_record
+            from .formal_session import discover_formal_requests
+            discover_formal_requests(PersistedStrategyRevision(
+                record=_strategy_record(document), revision=reference.revision,
+                predecessor_revision=source._row["predecessor_revision"],
+                created_actor=str(source._row["created_actor"]),
+                created_at=str(source._row["created_at"]),
+            ))
+    scientific_context = reference.kind == "context" and document.get("schema_version") == 3
+    if scientific_context:
+        from .context_revision import _validate_first_class_context_document
+        _validate_first_class_context_document(document)
+        MissionInterface._parse_retrieval_id(
+            f"{reference.kind}:{reference.identity}@{reference.revision}",
+        )
+    elif reference.kind != "mission":
+        # Empty relationship selection preserves handle/reference parsing but
+        # emits no navigation edges or search projection.
+        MissionInterface._historical_explicit_edges(
+            {"id": f"{reference.kind}:{reference.identity}@{reference.revision}"},
+            (), authoritative_document=document,
+        )
+    from .executive_orientation import validate_semantic_owner_references
+    validate_semantic_owner_references(reference.kind, document)
     if not include_outgoing or reference.kind == "mission":
         outgoing = ()
     elif reference.kind in {"strategy", "branch"}:
@@ -28047,7 +28085,33 @@ class WorkspaceStore:
         observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
         observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
     ) -> "WorkspaceStore":
-        """Open and verify an existing workspace without migrating it."""
+        """Open and verify an existing workspace without retaining a snapshot."""
+        with cls.open_read_setup(
+            paths, expected_project_id=expected_project_id,
+            expected_canonical_authority=expected_canonical_authority,
+            clock=clock, observer=observer,
+            observation_environment=observation_environment,
+        ) as store:
+            return store
+
+    @classmethod
+    @contextmanager
+    def open_read_setup(
+        cls,
+        paths: WorkspacePaths,
+        *,
+        expected_project_id: str | None = None,
+        expected_canonical_authority: Mapping[str, Any] | None = None,
+        clock: Callable[[], str] = _utc_now,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
+    ) -> Iterator["WorkspaceStore"]:
+        """Hold one fresh setup snapshot, never across semantic execution.
+
+        Constructor/Host binding reads share this exact snapshot. Callers must
+        leave the scope before a semantic reader opens its own snapshot. Store
+        writes and nested recovery scopes remain rejected.
+        """
 
         paths.revalidate_physical(require_root=True, require_database=True)
         takeover_marker = paths.root / _TAKEOVER_UNSEAL_MARKER
@@ -28100,9 +28164,15 @@ class WorkspaceStore:
                 schema=schema,
             ):
                 store.verify_integrity(_connection_override=connection)
+            token = store._direct_recovery_read_connection.set(connection)
+            try:
+                from .native_store_profile import _direct_read_snapshot_proofs
+                with _direct_read_snapshot_proofs(connection):
+                    yield store
+            finally:
+                store._direct_recovery_read_connection.reset(token)
         finally:
             connection.close()
-        return store
 
     @classmethod
     def open_sealed_read_only(
@@ -30214,6 +30284,7 @@ class WorkspaceStore:
                     after=after, page_size=1000, examination_limit=1000,
                     prepare_descriptor=lambda item, _origin: item,
                     matches=lambda item: any(artifact["pending"] for artifact in item["artifacts"]),
+                    batch_descriptors=True,
                 )
                 for item in page["items"]:
                     if counts_only:
@@ -39993,6 +40064,9 @@ class WorkspaceStore:
         successor_owner: str,
         successor_creation_basis: str,
         fault_hook: Callable[[str, Path, Any], None] | None = None,
+        checkpoint_source_acquired: Callable[[], None] | None = None,
+        checkpoint_source_cancelled: Callable[[], bool] | None = None,
+        checkpoint_source_progress: Callable[[str, int, int], None] | None = None,
     ) -> CheckpointSourceHandoffResult:
         """Publish one DB cut or prove a contended pre-release skip is safe.
 
@@ -40018,6 +40092,22 @@ class WorkspaceStore:
             expected_canonical_authority_digest=expected_canonical_authority_digest,
         )
         handoff_started = perf_counter()
+        acquired_response = False
+        anchored = checkpoint_source_acquired is not None and sys.platform.startswith("linux")
+
+        def source_acquired() -> None:
+            nonlocal acquired_response
+            # Set before invoking transport: even an uncertain milestone send
+            # cannot make a later valid scientific commit look like old-cut loss.
+            acquired_response = True
+            assert checkpoint_source_acquired is not None
+            checkpoint_source_acquired()
+
+        def writer_proof_scope(**parameters):
+            if acquired_response:
+                from .checkpoint_source_snapshot import successor_writer_scope
+                return successor_writer_scope(self, **parameters)
+            return self._checkpoint_source_active_writer_scope(**parameters)
 
         def skipped_with_preserved_writer(
             *,
@@ -40030,7 +40120,7 @@ class WorkspaceStore:
             # writer and committed checkpoint cut are re-proven.  Measurement is
             # visibility, not authority, so an unavailable stat cannot erase the
             # already-committed research checkpoint.
-            with self._checkpoint_source_active_writer_scope(
+            with writer_proof_scope(
                 lease=lease,
                 mission_id=mission_id,
                 checkpoint_id=checkpoint_id,
@@ -40122,6 +40212,22 @@ class WorkspaceStore:
                         published_source=None,
                     ) from preservation_error
             captured: WorkspaceCheckpointSource | None = None
+            if anchored:
+                from .checkpoint_source_snapshot import publish_after_release
+                return publish_after_release(
+                    self, predecessor_lease=lease,
+                    successor_owner=successor_owner,
+                    successor_creation_basis=successor_creation_basis,
+                    acquired=source_acquired,
+                    cancelled=checkpoint_source_cancelled,
+                    progress=checkpoint_source_progress,
+                    fault_hook=fault_hook,
+                    mission_id=mission_id, checkpoint_id=checkpoint_id,
+                    checkpoint_sha256=checkpoint_sha256,
+                    expected_project_commit=expected_project_commit,
+                    expected_root_digest=expected_root_digest,
+                    expected_canonical_authority_digest=expected_canonical_authority_digest,
+                )
             capture_error: BaseException | None = None
             try:
                 if fault_hook is not None:
@@ -40232,7 +40338,7 @@ class WorkspaceStore:
                     published_source=captured,
                 )
                 try:
-                    with self._checkpoint_source_active_writer_scope(
+                    with writer_proof_scope(
                         lease=successor,
                         mission_id=mission_id,
                         checkpoint_id=checkpoint_id,
@@ -40309,7 +40415,7 @@ class WorkspaceStore:
                     active_lease = getattr(primary_error, "successor_lease", None)
                     if isinstance(active_lease, WriterLease):
                         try:
-                            with self._checkpoint_source_active_writer_scope(
+                            with writer_proof_scope(
                                 lease=active_lease,
                                 mission_id=mission_id,
                                 checkpoint_id=checkpoint_id,
@@ -40350,7 +40456,7 @@ class WorkspaceStore:
             )
             assert active_lease is not None
             try:
-                with self._checkpoint_source_active_writer_scope(
+                with writer_proof_scope(
                     lease=active_lease,
                     mission_id=mission_id,
                     checkpoint_id=checkpoint_id,
@@ -40387,6 +40493,7 @@ class WorkspaceStore:
         attributes: dict[str, Any] = {
             "project_id": self.project_id,
             "project_commit": expected_project_commit,
+            "checkpoint_id": checkpoint_id,
             "writer_epoch": active_lease.epoch,
             "duration_seconds": handoff_result.handoff_elapsed_ms / 1000,
         }

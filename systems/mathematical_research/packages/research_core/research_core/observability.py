@@ -316,6 +316,7 @@ _ID_KEYS = frozenset(
         "alert_id",
         "hold_id",
         "backup_id",
+        "checkpoint_id",
         "migration_id",
         "correlation_id",
     }

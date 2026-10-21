@@ -424,6 +424,295 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
                 self.assertEqual([row.key for row in matches], new_keys)
             connection.close()
 
+    def _page_coalescing_fixture(self):
+        retained, current, events, expected = _fixture()
+        originals = [_source(f"coalesced-{i:02}", 1,
+            f"shared old-only common owner {i:02}", origin=0,
+            omissions=("old qualification",) if i % 2 == 0 else ()) for i in range(4)]
+        replacements = [_source(source.identity, 2,
+            source.fields["root"]["content"] if i == 1 else f"shared new-only revised owner {i:02}",
+            origin=10, omissions=("new qualification",) if i % 2 else ())
+            for i, source in enumerate(originals[:3])]
+        inserted = _source("coalesced-new", 1, "shared new-only inserted owner", origin=10)
+        retained = [*retained, *originals]
+        current = [*current, *originals]
+        events.extend(event for source in originals for event in _selection(0, source, 1))
+        events.sort(key=lambda event: (event["cut"], tuple(event["owner"])))
+        expected = {cut: [*sources, *originals] for cut, sources in expected.items()}
+        # Four removals and four additions are not a revision-only batch: one
+        # owner is withdrawn, one is inserted, and one revised body is identical.
+        # Shared grams deliberately interleave different owners in Current/Events.
+        added = (*replacements, inserted)
+        delta = OwnerContentDelta(removed_current=tuple(originals),
+            added_current=added, added_retained=added)
+        newest = [source for source in current if source not in originals] + list(added)
+        return retained, current, events, expected, delta, [*retained, *added], newest
+
+    def _assert_save_staging_cleared(self, connection, bridge):
+        self.assertFalse(bridge.stats()["staged"])
+        for table in ("rhx_stage_control", "rhx_stage_pages", "rhx_stage_blobs",
+                "rhx_stage_blob_refs", "rhx_save_scratch", "rhx_temporal_events",
+                "rhx_temporal_scratch"):
+            self.assertEqual(connection.execute(f"SELECT count(*) FROM temp.{table}").fetchone(),
+                (0,), table)
+        self._assert_temporal_scratch_cleared(bridge)
+
+    def _assert_coalesced_ordinary_and_events(self, index, retained, current, *, latest_cut=10):
+        # Derive every nonlexical posting from the source oracle, including
+        # presence qualifiers; seed removed current directories as empty too.
+        ordinary = {}
+        for source in retained:
+            for directory, _ in source_descriptor_entries(source, "current_at_cut"):
+                ordinary.setdefault(directory, {})
+        for scope, sources in (("retained_history", retained), ("current_at_cut", current)):
+            for source in sources:
+                for directory, posting in source_descriptor_entries(source, scope):
+                    ordinary.setdefault(directory, {})[posting.key] = posting.to_mapping()
+        for directory, wanted in ordinary.items():
+            actual = list(index.postings(directory))
+            self.assertEqual([posting.key for posting in actual], sorted(wanted), directory)
+            self.assertEqual({posting.key: posting.to_mapping() for posting in actual}, wanted,
+                directory)
+
+        # This retained lexical route consumes the ordinary Events map, not
+        # the temporal historical-cut tree. Old and equal-text revisions must
+        # retain their distinct exact source and positions.
+        for variant in ("root", "delegated"):
+            for cut in sorted({0, 9, latest_cut}):
+                for query in ("shared", "old-only", "new-only", "absent-query"):
+                    sources = [source for source in retained if source.kind == "context"
+                        and source.origin_commit <= cut
+                        and query in source.fields[variant]["content"].casefold()]
+                    wanted = {(source.kind, source.identity, source.revision): source for source in sources}
+                    actual = list(index.search_field(
+                        directory_prefix=("lexical", "project", "mission", "retained_history",
+                            variant, "context", "content"), query=query, origin_commit_at_most=cut))
+                    self.assertEqual([posting.key for posting in actual], sorted(wanted),
+                        (variant, cut, query))
+                    for posting in actual:
+                        source = wanted[posting.key]
+                        text = source.fields[variant]["content"].casefold()
+                        self.assertEqual(posting.positions, tuple(offset
+                            for offset in range(len(text) - len(query) + 1)
+                            if text.startswith(query, offset)))
+                        self.assertEqual(posting.field_length, len(text))
+                        self.assertEqual(posting.payload_digest, source.payload_digest)
+                        self.assertEqual(posting.origin_commit, source.origin_commit)
+                        self.assertEqual(posting.metadata["reference"], source.reference)
+                        self.assertEqual(posting.metadata["selected_at_commit"], source.selected_at_commit)
+                        self.assertEqual(posting.metadata["retired_at_commit"], source.retired_at_commit)
+
+    def test_loaded_save_page_coalescing_multi_owner_phase_barriers(self):
+        retained, current, events, expected, delta, newest_retained, newest = self._page_coalescing_fixture()
+        with tempfile.TemporaryDirectory(prefix="rhx-save-page-coalescing-") as directory:
+            path = Path(directory) / "coalescing.sqlite3"
+            connection, bridge = self._connection(path)
+            connection.execute("CREATE TABLE scientific_records(cut INTEGER PRIMARY KEY)")
+            connection.execute("INSERT INTO scientific_records VALUES(9)")
+            descriptor = self._import(connection, bridge, retained, current, events)
+            snapshot = self._snapshot(connection)
+            temporary = self._temporary_objects(connection)
+            predecessor = bridge.index(descriptor)
+            phases = []
+            event_plan_steps = 0
+            event_assignments = []
+            native_save = bridge.save_content
+
+            def observe_save(previous, control, chunk=b""):
+                nonlocal event_plan_steps
+                # Use the real serving producer and native save function. A
+                # legal unit budget exposes phase boundaries, not a fake engine.
+                prior_phase = phases[-1] if phases else None
+                page_probes = ("ordinary_write_page_cache_hits",
+                    "ordinary_write_page_cache_misses", "page_read_requests")
+                if control["action"] == "apply_step":
+                    control = {**control, "budget": 1}
+                    before = bridge.stats()["counters"]
+                result = native_save(previous, control, chunk)
+                if control["action"] == "apply_step":
+                    phase = result["apply_phase"]
+                    if prior_phase == phase == "Events":
+                        # Cached point reads count too: a tiny fixture must not
+                        # conceal the old per-key preimage walk behind residency.
+                        # Compare before the independent predecessor readbacks.
+                        after = bridge.stats()["counters"]
+                        self.assertEqual(tuple(after.get(name, 0) for name in page_probes),
+                            tuple(before.get(name, 0) for name in page_probes),
+                            "Events planning must not read indexed preimages")
+                        event_plan_steps += 1
+                    if not phases or phases[-1] != phase:
+                        phases.append(phase)
+                        if phase == "Ordinary":
+                            rows = connection.execute(
+                                "SELECT value FROM temp.rhx_save_scratch "
+                                "WHERE namespace=? ORDER BY key",
+                                (b"save.apply.events",)).fetchall()
+                            self.assertTrue(rows, "the loaded fixture must create Events assignments")
+                            for (raw,) in rows:
+                                assignment = json.loads(raw)
+                                self.assertEqual(set(assignment), {"new"})
+                                wanted = assignment["new"]
+                                self.assertTrue(wanted == "Missing" or (
+                                    isinstance(wanted, dict) and set(wanted) == {"Present"}
+                                    and type(wanted["Present"]) is bool))
+                                event_assignments.append(wanted)
+                        if phase in ("NewHeads", "NewTargets", "Current", "Events", "Ordinary"):
+                            self.assertEqual(self._snapshot(connection), snapshot)
+                            self._assert_cut(predecessor, 9, current)
+                return result
+
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("INSERT INTO scientific_records VALUES(10)")
+            candidate = bridge.index(descriptor)
+            bridge.save_content = observe_save
+            try:
+                candidate.apply_delta(delta, update_lifetime=False,
+                    store_cut={"project_id": "project", "previous": 9, "target": 10})
+            finally:
+                bridge.save_content = native_save
+            # These are the actual native continuation phases. Occurrences
+            # must seal before successor-head derivation; all derived heads
+            # must seal before target derivation. Literal endpoint/history
+            # checks below establish the resulting dependencies' meaning.
+            self.assertLess(phases.index("Occurrences"), phases.index("NewHeads"))
+            self.assertLess(phases.index("NewHeads"), phases.index("NewTargets"))
+            self.assertLess(phases.index("NewTargets"), phases.index("Current"))
+            self.assertLess(phases.index("Current"), phases.index("Events"))
+            self.assertLess(phases.index("Events"), phases.index("Ordinary"))
+            self.assertGreater(event_plan_steps, 0)
+            self.assertIn("Missing", event_assignments)
+            self.assertIn({"Present": True}, event_assignments)
+            self.assertIn({"Present": False}, event_assignments)
+            self.assertEqual(self._snapshot(connection), snapshot)
+            self.assertEqual(connection.execute("SELECT count(*) FROM temp.rhx_save_scratch").fetchone(),
+                (0,), "completed apply must release all plans and binary page drafts")
+            self._assert_cut(candidate, 9, current)
+            self._assert_cut(candidate, 10, newest)
+            self._assert_coalesced_ordinary_and_events(candidate, newest_retained, newest)
+            candidate.retire_previous_root(descriptor)
+            selected = dict(candidate.descriptor)
+            committed = self._snapshot(connection)
+            self._assert_save_staging_cleared(connection, bridge)
+            self.assertEqual(self._temporary_objects(connection), temporary,
+                "coalescing must reuse owner-created TEMP storage, not create another schema")
+            connection.execute("COMMIT")
+            connection.close()
+
+            connection, bridge = self._connection(path)
+            reopened = bridge.index(selected)
+            self.assertEqual(reopened.temporal_info()["latest_cut"], 10)
+            self._assert_all_cuts(reopened, {**expected, 10: newest})
+            self._assert_coalesced_ordinary_and_events(reopened, newest_retained, newest)
+            self.assertEqual(self._snapshot(connection), committed)
+            self.assertEqual(connection.execute("SELECT cut FROM scientific_records ORDER BY cut").fetchall(),
+                [(9,), (10,)])
+
+    def test_loaded_save_page_coalescing_current_delta_failure_rollback_and_retry(self):
+        self._loaded_save_page_coalescing_plan_failure_rollback_and_retry(
+            "current", "Current ordered delta")
+
+    def test_loaded_save_events_assignment_failure_rollback_and_retry(self):
+        self._loaded_save_page_coalescing_plan_failure_rollback_and_retry(
+            "events", "Events ordered assignment")
+
+    def _loaded_save_page_coalescing_plan_failure_rollback_and_retry(self, role, label):
+        retained, current, events, expected, delta, newest_retained, newest = self._page_coalescing_fixture()
+        store_cut = {"project_id": "project", "previous": 9, "target": 10}
+        with tempfile.TemporaryDirectory(prefix=f"rhx-save-{role}-plan-failure-") as directory:
+            path = Path(directory) / "failure.sqlite3"
+            connection, bridge = self._connection(path)
+            connection.execute("CREATE TABLE scientific_records(cut INTEGER PRIMARY KEY)")
+            connection.execute("INSERT INTO scientific_records VALUES(9)")
+            descriptor = self._import(connection, bridge, retained, current, events)
+            snapshot = self._snapshot(connection)
+            temporary = self._temporary_objects(connection)
+
+            # Actual successful control, including late finalization, establishes
+            # exact output bytes. Its outer rollback must also restore science.
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("INSERT INTO scientific_records VALUES(10)")
+            control = bridge.index(descriptor)
+            control.apply_delta(delta, update_lifetime=False, store_cut=store_cut)
+            control.retire_previous_root(descriptor)
+            wanted_descriptor = dict(control.descriptor)
+            wanted_snapshot = self._snapshot(connection)
+            self.assertNotEqual(wanted_snapshot, snapshot)
+            connection.execute("ROLLBACK")
+            bridge.abort()
+            self._assert_save_staging_cleared(connection, bridge)
+            self.assertEqual(self._snapshot(connection), snapshot)
+            self.assertEqual(connection.execute("SELECT cut FROM scientific_records").fetchall(), [(9,)])
+
+            # Small page drafts may remain entirely resident. Inject this
+            # loaded failure in the real ordered role plan instead;
+            # Rust's forced-spill cases separately exercise draft get/put/clear.
+            # No production cache override or enlarged synthetic corpus is needed.
+            namespace = f"save.apply.{role}".encode().hex()
+            connection.execute("CREATE TEMP TABLE current_delta_probe(first_key BLOB NOT NULL)")
+            connection.execute(
+                "CREATE TEMP TRIGGER reject_current_delta BEFORE INSERT ON temp.rhx_save_scratch "
+                f"WHEN NEW.namespace=x'{namespace}' AND EXISTS(SELECT 1 FROM current_delta_probe) "
+                f"BEGIN SELECT RAISE(ABORT,'fixture {label}'); END")
+            connection.execute(
+                "CREATE TEMP TRIGGER remember_current_delta AFTER INSERT ON temp.rhx_save_scratch "
+                f"WHEN NEW.namespace=x'{namespace}' "
+                "BEGIN INSERT INTO current_delta_probe VALUES(NEW.key); END")
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("INSERT INTO scientific_records VALUES(10)")
+            rejected = bridge.index(descriptor)
+            with self.assertRaisesRegex(sqlite3.DatabaseError,
+                    rf"native SQLite step: code={sqlite3.SQLITE_CONSTRAINT} "
+                    rf"extended={sqlite3.SQLITE_CONSTRAINT_TRIGGER}"):
+                rejected.apply_delta(delta, update_lifetime=False, store_cut=store_cut)
+            self.assertTrue(connection.in_transaction, "scratch failure must not own outer rollback")
+            self.assertEqual(connection.execute("SELECT cut FROM scientific_records ORDER BY cut").fetchall(),
+                [(9,), (10,)])
+            self.assertEqual(self._snapshot(connection), snapshot)
+            with self.assertRaises(sqlite3.DatabaseError):
+                bridge.save_content(descriptor, {"action": "apply_step", "budget": 1})
+            connection.execute("ROLLBACK")
+            bridge.abort()
+            self._assert_save_staging_cleared(connection, bridge)
+            self.assertEqual(self._snapshot(connection), snapshot)
+            self.assertEqual(connection.execute("SELECT cut FROM scientific_records").fetchall(), [(9,)])
+            connection.execute("DROP TRIGGER temp.reject_current_delta")
+            connection.execute("DROP TRIGGER temp.remember_current_delta")
+            connection.execute("DROP TABLE temp.current_delta_probe")
+            self.assertEqual(self._temporary_objects(connection), temporary)
+            connection.close()
+
+            # Fresh connection/extension state must see only the old committed
+            # horizon. Retry is a qualification case, not an automatic retry rule.
+            connection, bridge = self._connection(path)
+            reopened = bridge.index(descriptor)
+            self.assertFalse(bridge.stats()["staged"])
+            self.assertEqual(reopened.temporal_info()["latest_cut"], 9)
+            self._assert_all_cuts(reopened, expected)
+            self._assert_coalesced_ordinary_and_events(reopened, retained, current, latest_cut=9)
+            self.assertEqual(self._snapshot(connection), snapshot)
+            with self.assertRaises(sqlite3.DatabaseError):
+                list(reopened.inventory_at_cut(_directory(), 10))
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("INSERT INTO scientific_records VALUES(10)")
+            retry = bridge.index(descriptor)
+            retry.apply_delta(delta, update_lifetime=False, store_cut=store_cut)
+            retry.retire_previous_root(descriptor)
+            self.assertEqual(retry.descriptor, wanted_descriptor)
+            self.assertEqual(self._snapshot(connection), wanted_snapshot)
+            self._assert_save_staging_cleared(connection, bridge)
+            connection.execute("COMMIT")
+            connection.close()
+
+            connection, bridge = self._connection(path)
+            reopened = bridge.index(wanted_descriptor)
+            self.assertEqual(reopened.temporal_info()["latest_cut"], 10)
+            self._assert_cut(reopened, 9, current)
+            self._assert_cut(reopened, 10, newest)
+            self._assert_coalesced_ordinary_and_events(reopened, newest_retained, newest)
+            self.assertEqual(self._snapshot(connection), wanted_snapshot)
+            self.assertEqual(connection.execute("SELECT cut FROM scientific_records ORDER BY cut").fetchall(),
+                [(9,), (10,)])
+
     def _assert_cut(self, index, cut, sources):
         for variant in ("root", "delegated"):
             for kind in ("context", "evidence", "capture"):

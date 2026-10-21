@@ -339,7 +339,119 @@ other database, nor select production software.
 
 [Private operational or separate-project material omitted.]
 
+Checkpoint summary materialization uses the held authenticated serving inventory
+and selects each Capture's exact occurrence at the checkpoint cut.
+Its exhaustive Capture walk batches at most 128 authenticated descriptor
+references per native read, with a 1-MiB serialized response budget and at most
+64-KiB fragments. Ordered continuation permits large descriptors without a new
+value-size limit. Python verifies each complete descriptor's length, digest and
+strict JSON, and preloads only selected returned Captures through the existing
+same-snapshot custody batch before retaining the exact source/Mission/Epoch
+checks. It neither loads captured artifact bytes nor renders discarded search
+fields. Immutable Capture identities are walked in the current directory;
+only a projection newer than the requested cut requires the existing exact
+retained-predecessor read. Batched descriptor hydration does not select the
+temporal inventory algorithm: restarting that population traversal per batch
+would repeatedly authenticate overlapping owner dictionaries. Public Capture
+pagination keeps its existing examination and continuation semantics.
+Exact semantic-owner reads reuse the parsed authenticated
+document without building discovery strings; reference, cut, source, schema and
+closure validation remain authoritative.
+
+This is not a cached cardinality or a new aggregate/index format. Existing
+coverage cardinality counts all artifact identities, not pending artifacts,
+and no authenticated inventory count represents a selected root's reachable
+owner closure. Summary counts therefore still inspect selected metadata and
+authenticate selected custody; each unique closure revision is resolved once.
+Native decoded-block reuse remains callback-local. Existing custody proofs stay
+bound to the held direct-read snapshot; no new cross-snapshot cache is introduced.
+
 [Private operational or separate-project material omitted.]
+
+Ordinary save mutation coalesces each complete ordered role delta before final
+page publication. The binding plan seals Occurrences before successor-head
+derivation; completed successor-head checks seal Heads before later consumers.
+Current collects exact deltas and Events collects desired-value assignments in
+their own spillable plans; each seals at its phase boundary, followed by
+Ordinary. These are required dependency
+barriers, not permission to postpone every root until the end of the save.
+An input key is strictly ordered and unique, its exact expected value or absence
+is authenticated, and even an equal-value assertion is checked. Conflicting
+duplicate planned changes fail instead of becoming last-write-wins updates.
+
+Events keeps its role unchanged while collecting the complete assignment plan.
+Its ordered editor observes each actual indexed preimage in the authenticated
+leaf visit that applies the desired value, eliminating the separate per-key
+point-read pass. This does not infer an expected value from source facts: valid
+canonical indexed values retain their existing acceptance, even when different
+from such an inference. The same strict JSON parse, canonical encoding and exact
+actual-byte comparison still precede no-op detection; malformed or noncanonical
+actual values fail. Present JSON null and absence remain distinct. The private
+new-only TEMP row shape is closed, bounded and separate from explicit-preimage
+ChangeMap rows; identical duplicate assignments coalesce and conflicting ones
+fail. The immutable plan, role barrier, final-page validation and caller-owned
+whole-transaction rollback are unchanged. Other explicit-preimage edit callers
+retain their existing checks; no persistent codec or database format changes.
+
+The shared ordered-page editor distinguishes authenticated untouched subtrees
+from private dirty drafts. It settles leaf splits, adjacent repair, density and
+non-root unary debt before bottom-up encoding/hashing/staging of the reachable
+final pages. Only the final root can collapse a unary level. Unaffected subtrees
+retain their authenticated roots without a whole-tree walk; original stable IDs
+are reused where legal. A run retains at most 2 MiB of encoded row/child
+contributions before spilling; ordinary leaves and bounded child frontiers do
+not first roundtrip every row through TEMP storage. Long insertion or expansion
+runs spill to private records of at most 1 MiB with eight-byte draft identities.
+This bounds the frontier, not total allocator residency or recursive traversal
+memory, and does not keep an owner-sized in-memory map.
+Private draft residency separately retains at most 32,768 typed records and
+256 MiB of charged storage per active ordered edit. The charge includes record
+values, owned vector capacities, nested row/reference slots, Root fences and
+prepared-byte ownership. The entry bound separately limits map overhead; active
+traversal, transient clones/codecs and allocator overhead are not a process-RSS
+bound. Role edits seal sequentially and release their private residency, so this
+is a fixed working-set allowance, not an owner-sized or cross-save cache.
+Replacement coalesces typed resident writes without serializing and decoding
+each hit. Only dirty eviction encodes private scratch; cold reads authenticate
+before retention, and cleanup discards disposable residency without flushing it.
+
+Leaf drafts prepare canonical page bytes and their complete Root, but do not
+publish them. This applies to ordinary edits and split/merge output alike.
+Immutable resident bytes may be shared without re-encoding; a unique final
+seal moves the prepared payload into PageIo without re-reading its predecessor.
+A cold prepared record authenticates the complete actual page and compares the
+full Root, including ID, digest, count, height and both fences. Every use still
+checks the expected summary, underfull status and publication lifecycle.
+Balancing decodes the self-contained prepared leaf before changing it; no old
+Root recipe is reconstructed. If the private full-Root wrapper would exceed
+1 MiB for a valid large singleton, the original full-Node path preserves that
+accepted envelope. Branch drafts retain mutable child references until ordinary
+bottom-up sealing. After a final put, persistent-in-this-edit Sealed metadata
+shadows the draft, including across repeated reads and eviction; it is not
+flushed merely to discard the edit. No subtree is prematurely published on an
+unproven boundary-stability assumption.
+
+This removes resident codec round trips and reconstruction reads introduced by
+thin recipes, not all leaf encoding, forced-spill work or distinct final page
+publication. Prepared bytes for a leaf later changed by balancing may be
+replaced before publication. The whole-save measurement, including scratch and
+page read/write work, determines the benefit; the memory budget is not a speed
+claim.
+Draft data is not a durable page, a substitute hash or a separately resumable
+save. The ordinary editor reuses the existing Store TEMP table under a disjoint
+namespace; the whole-cut temporal stable-page directory uses the same editor
+over its final ordered digest changes with a distinct temporal draft namespace.
+It does not clear or replace the surrounding temporal cut's planning records.
+
+Successful role publication releases its draft scratch. An admission failure
+does not erase a pre-existing foreign namespace; a mutation, input or cleanup
+failure poisons the save and requires the Store owner's whole transaction
+rollback. No private cursor, prepared statement or draft survives the callback.
+The ordinary/temporal codecs, profile and scientific history remain unchanged;
+this neither rebuilds the database nor defers indexing into a growing backlog.
+Page-write/staged-byte and scratch-read/write counters describe software work,
+not distinct durable pages, device I/O or process RSS. Reduced page publication
+must be evaluated with the complete save and scratch costs, not in isolation.
 
 Raw page reuse is separately callback-local (512 entries/8 MiB accounted): every
 consumer retains its expected digest and structural-reference checks;
@@ -353,6 +465,8 @@ charge payload plus 128 bytes per entry within their separate 2-MiB budgets;
 their item ceilings follow that charge instead of evicting small working sets
 at 1,024 entries. These are separate bounds on retained entries, not a combined
 process-RSS guarantee or a change to on-disk format.
+
+[Private operational or separate-project material omitted.]
 
 Temporal mutation scratch reuses seven closed SQL templates only within one
 callback's connection-bound View. Each operation resets the cursor and clears

@@ -8,6 +8,10 @@ use std::sync::Arc;
 use std::time::Instant;
 #[path = "engine_page_cache.rs"]
 mod page_cache;
+#[path = "engine_page_sql.rs"]
+mod page_sql;
+#[path = "engine_page_edit_scratch.rs"]
+mod page_edit_scratch;
 #[path = "engine_temporal.rs"]
 mod temporal_index;
 #[path = "engine_bulk.rs"]
@@ -338,6 +342,7 @@ impl State {
             }
             let mut view = View { db, overlay:true, next_page:&mut stage.next_page,
                 metrics:&mut self.metrics, work:None, pages:page_cache::Cache::default(), read_pages:None, read_content:None,
+                page_sql:page_sql::Pool::new(db, true),
                 write_pages:Some(pages::WriteCache::default()),
                 temporal_scratch:temporal_index::scratch::Pool::default() };
             let folder = self.folder.as_ref().unwrap();
@@ -369,6 +374,9 @@ struct View<'a> {
     // Fixed to this callback's SQLite snapshot/overlay. Page consumers retain
     // their own authentication; writes/retirements update residency below.
     pages:page_cache::Cache,
+    // Closed SQL templates only: no bound row/cursor or authority survives a use.
+    // This pool is constructed with this View's exact connection/overlay mode.
+    page_sql:page_sql::Pool,
     // Present only for ONE immutable ordinary read, never writes or audit proof.
     read_pages:Option<pages::ReadCache>,
     // Verified immutable content for this read callback only, never writes/audits.
@@ -381,6 +389,9 @@ struct View<'a> {
 }
 impl Drop for View<'_> {
     fn drop(&mut self) {
+        for (name, value) in self.page_sql.finish() {
+            *self.metrics.entry(name.into()).or_default() += value;
+        }
         if let Some(cache) = &self.read_pages {
             let (hits, misses, evictions) = cache.metrics();
             for (name, value) in [("ordinary_read_page_cache_hits", hits),
@@ -512,22 +523,37 @@ impl View<'_> {
         manifest.roots.insert(role.into(), root);
         Ok(())
     }
-    fn map_edit_spilled(&mut self, manifest: &mut Manifest, role: &str, changes: &ChangeMap) -> Result<()> {
-        let mut batch = Vec::with_capacity(256);
-        let mut bytes = 0usize;
-        let mut root = manifest.roots[role].clone();
-        for row in changes.cursor()? {
-            let row = row?;
-            if row.expected == row.new { continue; }
-            let change = pages::Change { key:row.key, expected:row.expected.as_ref().map(encode).transpose()?, new:row.new.as_ref().map(encode).transpose()? };
-            let size = change.key.len()+change.expected.as_ref().map_or(0,Vec::len)+change.new.as_ref().map_or(0,Vec::len);
-            if !batch.is_empty() && (batch.len()==256 || bytes+size>2*1024*1024) {
-                root=pages::edit(self,root.as_ref(),&batch)?;batch.clear();bytes=0;
-            }
-            bytes+=size;batch.push(change);
-        }
-        if !batch.is_empty(){root=pages::edit(self,root.as_ref(),&batch)?;}
+    // The immutable ordered plan owns all changes for this role. Draft
+    // topology spills separately; no partial Root is visible to a later
+    // phase before exact preimages, balance and bottom-up sealing succeed.
+    fn map_edit_stream<F>(&mut self, manifest: &mut Manifest, role: &str, next: F) -> Result<()>
+    where F: FnMut(&mut Self) -> Result<Option<pages::Change>> {
+        let mut scratch = page_edit_scratch::Scratch::new(self.db);
+        let root = pages::edit_stream(self, &mut scratch, manifest.roots[role].as_ref(), next)?;
         manifest.roots.insert(role.into(),root);
+        Ok(())
+    }
+    fn map_edit_spilled(&mut self, manifest: &mut Manifest, role: &str, changes: &ChangeMap) -> Result<()> {
+        let mut rows = changes.cursor()?;
+        self.map_edit_stream(manifest, role, |_| {
+            rows.next().transpose()?.map(|row| Ok(pages::Change {
+                key: row.key,
+                expected: row.expected.as_ref().map(encode).transpose()?,
+                new: row.new.as_ref().map(encode).transpose()?,
+            })).transpose()
+        })
+    }
+    fn map_assign_spilled(&mut self, manifest: &mut Manifest, role: &str,
+        assignments: &crate::native_save_scratch::AssignmentMap) -> Result<()> {
+        let mut rows = assignments.cursor()?;
+        let mut scratch = page_edit_scratch::Scratch::new(self.db);
+        let root = pages::edit_observed_stream(self, &mut scratch,
+            manifest.roots[role].as_ref(), |_| {
+                rows.next().transpose()?.map(|row| Ok(pages::Assignment {
+                    key: row.key, new: row.new.as_ref().map(encode).transpose()?,
+                })).transpose()
+            }, |raw| encode(&crate::strict_json::value(raw)?))?;
+        manifest.roots.insert(role.into(), root);
         Ok(())
     }
 }
@@ -536,23 +562,8 @@ impl pages::PageIo for View<'_> {
     fn write_cache(&mut self) -> Option<&mut pages::WriteCache> { self.write_pages.as_mut() }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         self.count("page_read_requests",1);
-        let db = self.db;
-        let overlay = self.overlay;
-        let result = self.pages.read(id, || {
-            let mut found = None;
-            if overlay {
-                let mut q = db.prepare("SELECT body,removed FROM temp.rhx_stage_pages WHERE id=?", &[Bind::Int(id)])?;
-                if q.step()? {
-                    if q.integer(1)? != 0 { return Err("successor references a retired native page".into()); }
-                    found = Some(q.blob(0)?);
-                }
-            }
-            if found.is_none() {
-                let mut q = db.prepare("SELECT body FROM rhx_index_pages WHERE id=?", &[Bind::Int(id)])?;
-                if q.step()? { found = Some(q.blob(0)?); }
-            }
-            found.ok_or_else(|| "referenced native page missing".into())
-        });
+        let page_sql = &mut self.page_sql;
+        let result = self.pages.read(id, || page_sql.get(id));
         let (body, cached) = match result {
             Ok(found) => found,
             Err(error) => {
@@ -583,8 +594,8 @@ impl pages::PageIo for View<'_> {
         if let Some(cache) = self.write_pages.as_mut() { cache.invalidate(id); }
         if let Some(cache) = self.read_pages.as_mut() { cache.clear(); return Err("held read attempted page write".into()); }
         if !self.overlay { return Err("read view attempted page write".into()); }
-        let db = self.db;
-        if let Err(error) = self.pages.write(id, &raw, || db.execute_exact("INSERT OR REPLACE INTO temp.rhx_stage_pages VALUES(?,?,0)", &[Bind::Int(id), Bind::Blob(&raw)],1)) {
+        let page_sql = &mut self.page_sql;
+        if let Err(error) = self.pages.write(id, &raw, || page_sql.put(id, &raw)) {
             if let Some(cache) = self.write_pages.as_mut() { cache.clear(); }
             return Err(error);
         }
@@ -594,8 +605,8 @@ impl pages::PageIo for View<'_> {
         if let Some(cache) = self.write_pages.as_mut() { cache.invalidate(id); }
         if let Some(cache) = self.read_pages.as_mut() { cache.clear(); return Err("held read attempted retirement".into()); }
         if !self.overlay { return Err("read view attempted retirement".into()); }
-        let db = self.db;
-        if let Err(error) = self.pages.retire(id, || db.execute_exact("INSERT OR REPLACE INTO temp.rhx_stage_pages VALUES(?,?,1)", &[Bind::Int(id), Bind::Blob(&[])],1)) {
+        let page_sql = &mut self.page_sql;
+        if let Err(error) = self.pages.retire(id, || page_sql.retire(id)) {
             if let Some(cache) = self.write_pages.as_mut() { cache.clear(); }
             return Err(error);
         }
@@ -939,7 +950,7 @@ impl State {
         if manifest.temporal.is_none()&&object.contains_key("store_cut"){return Err("Store-cut apply requires a completed temporal import".into());}
         let before_manifest = manifest.clone();
         let folder = self.folder.as_ref().unwrap();
-        let mut view = View { db, overlay:true, next_page:&mut stage.next_page, metrics:&mut self.metrics,work:Some(ApplyWork::default()),pages:page_cache::Cache::default(),read_pages:None,read_content:None,write_pages:Some(pages::WriteCache::default()),temporal_scratch:temporal_index::scratch::Pool::default() };
+        let mut view = View { db, overlay:true, next_page:&mut stage.next_page, metrics:&mut self.metrics,work:Some(ApplyWork::default()),pages:page_cache::Cache::default(),page_sql:page_sql::Pool::new(db,true),read_pages:None,read_content:None,write_pages:Some(pages::WriteCache::default()),temporal_scratch:temporal_index::scratch::Pool::default() };
         let mut actions: BTreeMap<Vec<u8>,Action> = BTreeMap::new();
         let mut fields=model::FieldPreparation::new(folder);
         let mut prepared_records=Vec::new();
@@ -1314,12 +1325,13 @@ impl State {
         };
         let op=request.get("op").and_then(Value::as_str).ok_or("read operation missing")?;
         if op.starts_with("audit_")&&(overlay||self.stage.is_some()) {return Err("complete audit/export requires a committed view without a pending native writer".into());}
-        let mut view=View{db,overlay,next_page:&mut next_page,metrics:&mut self.metrics,work:None,pages:page_cache::Cache::default(),read_pages:(!op.starts_with("audit_")).then(pages::ReadCache::default),read_content:(!op.starts_with("audit_")).then(content::ReadCache::default),write_pages:None,temporal_scratch:temporal_index::scratch::Pool::default()};
+        let mut view=View{db,overlay,next_page:&mut next_page,metrics:&mut self.metrics,work:None,pages:page_cache::Cache::default(),page_sql:page_sql::Pool::new(db,overlay),read_pages:(!op.starts_with("audit_")).then(pages::ReadCache::default),read_content:(!op.starts_with("audit_")).then(content::ReadCache::default),write_pages:None,temporal_scratch:temporal_index::scratch::Pool::default()};
         if matches!(op,"audit_graph_roots"|"audit_graph_node"|"audit_graph_inventory") {
             return graph_audit::read(&mut view,&manifest,request,&mut self.graph_audit_cache);
         }
         if op=="audit_content" {return content::audit_content(&mut view,request);}
         if op=="json_value" {return content::json_value(&mut view,request);}
+        if op=="json_values" {return content::json_values(&mut view,request);}
         if op=="field_positions" {
             if request.as_object().ok_or("position request must be object")?.keys().map(String::as_str).collect::<BTreeSet<_>>() != ["op","source","field","query","after"].into_iter().collect(){return Err("position request keys differ".into());}
             let digest=request["source"].as_str().filter(|s|is_digest(s)).ok_or("position source digest differs")?;
