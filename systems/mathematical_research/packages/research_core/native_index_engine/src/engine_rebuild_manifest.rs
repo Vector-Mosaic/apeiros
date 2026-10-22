@@ -500,8 +500,9 @@ fn check_root_identity(root: &pages::Root, next: u64, ids: &mut BTreeSet<u64>) -
     Ok(())
 }
 
-struct RootReadback(Db);
+struct RootReadback(Db, pages::PageFormat);
 impl pages::PageIo for RootReadback {
+    fn page_format(&self) -> pages::PageFormat { self.1 }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         let mut q = self.0.prepare(
             "SELECT length(body),substr(body,1,?) FROM main.rhx_index_pages WHERE id=?",
@@ -526,8 +527,8 @@ impl pages::PageIo for RootReadback {
         Err(fail("closure readback cannot retire"))
     }
 }
-fn authenticate_roots(db: Db, parts: &BTreeMap<Role, Part>) -> Result<()> {
-    let mut io = RootReadback(db);
+fn authenticate_roots(db: Db, page_format: pages::PageFormat, parts: &BTreeMap<Role, Part>) -> Result<()> {
+    let mut io = RootReadback(db, page_format);
     for part in parts.values() {
         match part {
             Part::Ordinary(Some(root)) => {
@@ -606,13 +607,14 @@ fn status(closure: &Closure) -> Value {
 pub(super) fn dispatch(
     db: Db,
     configured_profile: &str,
-    request: &Value,
+    page_format: pages::PageFormat,
+    request: Value,
     assembly: Option<crate::bulk_packed::Shared>,
 ) -> Result<Value> {
     if configured_profile.is_empty() {
         return Err(fail("projection is not configured"));
     }
-    let request: Request = serde_json::from_value(request.clone())
+    let request: Request = serde_json::from_value(request)
         .map_err(|e| rejection("invalid_format", &e.to_string()))?;
     match request {
         Request::Initialize {
@@ -707,7 +709,7 @@ pub(super) fn dispatch(
                 actual_next_page(db)?,
                 &components,
             )?;
-            authenticate_roots(db, &components)?;
+            authenticate_roots(db, page_format, &components)?;
             let descriptor = manifest.descriptor()?;
             closure.sealed = Some(Seal {
                 manifest,
@@ -745,7 +747,7 @@ pub(super) fn dispatch(
             {
                 return Err(fail("sealed construction or actual allocator changed"));
             }
-            authenticate_roots(db, &components)?;
+            authenticate_roots(db, page_format, &components)?;
             db.execute_exact(
                 "INSERT INTO main.rhx_index_meta(singleton,manifest,next_page) VALUES(1,?,?)",
                 &[
@@ -779,7 +781,7 @@ pub(super) fn dispatch(
                     check_root_identity(root, next, &mut identities)?;
                 }
             }
-            authenticate_roots(db, &components)?;
+            authenticate_roots(db, page_format, &components)?;
             Ok(
                 json!({"context":context,"next_term":next_term,"components":DICTIONARY_ROLES.len(),"independent_qualification":"pending"}),
             )

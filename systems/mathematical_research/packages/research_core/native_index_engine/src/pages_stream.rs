@@ -2,7 +2,8 @@
 //! Draft references are NOT authenticated Roots. Only final postorder sealing
 //! publishes their hashes to PageIo; predecessor pages remain untouched until then.
 //! A bounded page-sized frontier stays in memory; genuine long insertion and
-//! expansion runs spill into bounded private records. No persisted codec changes.
+//! expansion runs spill into bounded private records. The admitted PageIo format
+//! selects final page encoding; private scratch does not establish format authority.
 use super::*;
 
 pub trait EditScratch<I: PageIo + ?Sized> {
@@ -18,8 +19,8 @@ pub trait EditScratch<I: PageIo + ?Sized> {
 pub(crate) struct Assignment { pub key: Vec<u8>, pub new: Option<Vec<u8>> }
 type ObservePreimage = fn(&[u8]) -> PageResult<Vec<u8>>;
 
-const RECORD_MAX: usize = 1024 * 1024;
-// Encoded item contributions, not an owner-size or row-count allowance.
+const RECORD_MAX: usize = MAX_EDIT_SCRATCH_BYTES;
+// Expanded item contributions, not an owner-size or row-count allowance.
 // Normal leaves/branches stay here; only genuine expansion spills to disk.
 const FRONTIER_BYTES: usize = 2 * MAX_PAGE_BYTES;
 // Roles seal sequentially; this private budget ends with each edit. The
@@ -68,6 +69,17 @@ impl Item {
     fn size(&self) -> usize {
         match self { Self::Row(row) => row_size(row), Self::Child(child) => child.summary.size() }
     }
+    fn packed_size(&self, format: PageFormat, previous_last: Option<&[u8]>) -> PageResult<usize> {
+        match self {
+            // Keep leaf edit granularity independent of compression ratio.
+            Self::Row(row) => Ok(row_size(row)),
+            Self::Child(child) => branch_entry_bytes(format, previous_last,
+                &child.summary.first, &child.summary.last),
+        }
+    }
+    fn last(&self) -> Option<&[u8]> {
+        match self { Self::Row(_) => None, Self::Child(child) => Some(&child.summary.last) }
+    }
 }
 #[derive(Clone)]
 enum Body { Leaf(Vec<Entry>), Branch { height: u8, children: Vec<Ref> } }
@@ -78,18 +90,18 @@ struct Cell { previous: Option<u64>, next: Option<u64>, settled: bool, item: Ite
 #[derive(Clone)]
 enum Record {
     Cell(Cell),
-    Dense { end: u64, item: Item },
+    Dense { end: u64, expanded_end: u64, reset: u64, item: Item },
     Node(Node),
     // Canonical leaf bytes are prepared, not published. Arc gives immutable
     // resident reuse; the final seal can take ownership without copying rows.
-    PreparedLeaf { root: Root, raw: Arc<Vec<u8>>, published: bool },
+    PreparedLeaf { root: Root, raw: Arc<Vec<u8>>, expanded_len: usize, published: bool },
     Retired { id: u64, next: Option<u64> },
     Sealed(Root),
 }
 #[derive(Clone, Copy, Default)]
 struct Seq { first: Option<u64>, last: Option<u64>, len: u64 }
 #[derive(Clone, Copy)]
-struct Dense { base: u64, len: u64, bytes: u64 }
+struct Dense { base: u64, len: u64, bytes: u64, expanded_bytes: u64 }
 enum Run { Memory { items: Vec<Item>, bytes: usize }, Disk(Seq) }
 impl Run {
     fn empty() -> Self { Self::Memory { items: Vec::new(), bytes: 0 } }
@@ -132,7 +144,10 @@ fn encode_record(record: &Record) -> PageResult<Vec<u8>> {
             push_u64(&mut out, cell.next.unwrap_or(0)); out.push(u8::from(cell.settled));
             push_item(&mut out, &cell.item)?;
         }
-        Record::Dense { end, item } => { out.push(2); push_u64(&mut out, *end); push_item(&mut out, item)?; }
+        Record::Dense { end, expanded_end, reset, item } => {
+            out.push(2); push_u64(&mut out, *end); push_u64(&mut out, *expanded_end);
+            push_u64(&mut out, *reset); push_item(&mut out, item)?;
+        }
         Record::Node(node) => {
             out.push(3); push_u64(&mut out, node.id); out.push(u8::from(node.published));
             match &node.body {
@@ -149,12 +164,13 @@ fn encode_record(record: &Record) -> PageResult<Vec<u8>> {
         }
         Record::Retired { id, next } => { out.push(4); push_u64(&mut out, *id); push_u64(&mut out, next.unwrap_or(0)); }
         Record::Sealed(root) => { out.push(5); push_root(&mut out, root)?; }
-        Record::PreparedLeaf { root, raw, published } => {
+        Record::PreparedLeaf { root, raw, expanded_len, published } => {
             out.push(7); push_root(&mut out, root)?;
-            out.push(u8::from(*published)); push_bytes(&mut out, raw)?;
+            out.push(u8::from(*published)); push_u64(&mut out, *expanded_len as u64);
+            push_bytes(&mut out, raw)?;
         }
     }
-    if out.len() > RECORD_MAX { return Err(fail("edit scratch record exceeds one MiB")); }
+    if out.len() > RECORD_MAX { return Err(fail("edit scratch record exceeds bounded page wrapper")); }
     Ok(out)
 }
 struct Reader<'a> { raw: &'a [u8], at: usize }
@@ -214,7 +230,7 @@ fn decode_record(raw: &[u8]) -> PageResult<Record> {
     let mut r = Reader { raw, at: 0 };
     let result = match r.byte()? {
         1 => Record::Cell(Cell { previous: r.optional()?, next: r.optional()?, settled: r.boolean()?, item: r.item()? }),
-        2 => Record::Dense { end: r.u64()?, item: r.item()? },
+        2 => Record::Dense { end: r.u64()?, expanded_end: r.u64()?, reset: r.u64()?, item: r.item()? },
         3 => {
             let id = r.u64()?; let published = r.boolean()?;
             let body = match r.byte()? {
@@ -231,21 +247,23 @@ fn decode_record(raw: &[u8]) -> PageResult<Record> {
         7 => {
             let root = r.root()?;
             let published = r.boolean()?;
+            let expanded_len = usize::try_from(r.u64()?).map_err(|_| fail("prepared leaf expanded length overflow"))?;
             let raw = r.bytes()?;
             // SQL scratch is not an authenticated page cache. A cold record
             // earns its immutable proof from the actual complete page bytes.
             let (page, actual) = decode(root.id, &raw)?;
-            if actual != root || !matches!(page, Page::Leaf(_)) {
+            if actual != root || !matches!(page, Page::Leaf(_))
+                || expanded_page_bytes(&page)? != expanded_len {
                 return Err(fail("prepared leaf bytes or complete Root differ"));
             }
-            Record::PreparedLeaf { root, raw: Arc::new(raw), published }
+            Record::PreparedLeaf { root, raw: Arc::new(raw), expanded_len, published }
         }
         _ => return Err(fail("unknown edit scratch record")),
     };
     if r.at != raw.len() { return Err(fail("trailing edit scratch bytes")); } Ok(result)
 }
 
-fn summarize(node: &Node) -> PageResult<(Summary, bool)> {
+fn summarize(format: PageFormat, node: &Node) -> PageResult<(Summary, bool)> {
     if node.id == 0 { return Err(fail("zero edit draft ID")); }
     let (height, count, first, last, bytes, entries, leaf) = match &node.body {
         Body::Leaf(rows) => {
@@ -260,7 +278,8 @@ fn summarize(node: &Node) -> PageResult<(Summary, bool)> {
         }
         Body::Branch { height, children } => {
             if *height == 0 || *height > MAX_HEIGHT || children.is_empty() { return Err(fail("invalid branch draft")); }
-            let mut count = 0u64; let mut bytes = HEADER_BYTES; let mut ids = BTreeSet::new();
+            let mut count = 0u64; let mut bytes = HEADER_BYTES;
+            let mut expanded = HEADER_BYTES; let mut ids = BTreeSet::new();
             for (i, child) in children.iter().enumerate() {
                 child.summary.validate()?;
                 if child.summary.height + 1 != *height || !ids.insert(child.summary.id) || child.summary.id == node.id {
@@ -268,8 +287,12 @@ fn summarize(node: &Node) -> PageResult<(Summary, bool)> {
                 }
                 if i != 0 && children[i - 1].summary.last >= child.summary.first { return Err(fail("overlapping draft children")); }
                 count = count.checked_add(child.summary.count).ok_or_else(|| fail("draft count overflow"))?;
-                bytes = bytes.checked_add(child.summary.size()).ok_or_else(|| fail("draft size overflow"))?;
+                expanded = expanded.checked_add(child.summary.size()).ok_or_else(|| fail("draft expanded size overflow"))?;
+                let previous = i.checked_sub(1).map(|at| children[at].summary.last.as_slice());
+                bytes = bytes.checked_add(branch_entry_bytes(format, previous,
+                    &child.summary.first, &child.summary.last)?).ok_or_else(|| fail("draft size overflow"))?;
             }
+            if expanded > MAX_PAGE_BYTES { return Err(fail("draft exceeds expanded page envelope")); }
             (*height, count, children[0].summary.first.clone(), children.last().unwrap().summary.last.clone(), bytes, children.len(), false)
         }
     };
@@ -307,12 +330,12 @@ impl Record {
         } }
         match self {
             Self::Cell(c) => 18 + item(&c.item),
-            Self::Dense { item: i, .. } => 9 + item(i),
+            Self::Dense { item: i, .. } => 25 + item(i),
             Self::Node(n) => match &n.body {
                 Body::Leaf(rows) => 15 + rows.iter().map(row_size).sum::<usize>(),
                 Body::Branch { children, .. } => 16 + children.iter().map(reference).sum::<usize>(),
             },
-            Self::PreparedLeaf { root: r, raw, .. } => 6 + root(r) + raw.len(),
+            Self::PreparedLeaf { root: r, raw, .. } => 14 + root(r) + raw.len(),
             Self::Retired { .. } => 17,
             Self::Sealed(r) => 1 + root(r),
         }
@@ -345,7 +368,7 @@ where I: PageIo + ?Sized, S: EditScratch<I>, F: FnMut(&mut I) -> PageResult<Opti
         Ok(first)
     }
     fn put(&mut self, key: u64, value: Record) -> PageResult<()> {
-        if value.encoded_bytes() > RECORD_MAX { return Err(fail("edit scratch record exceeds one MiB")); }
+        if value.encoded_bytes() > RECORD_MAX { return Err(fail("edit scratch record exceeds bounded page wrapper")); }
         self.remember(key, Resident { value, dirty: true })
     }
     fn remember(&mut self, key: u64, value: Resident) -> PageResult<()> {
@@ -371,6 +394,19 @@ where I: PageIo + ?Sized, S: EditScratch<I>, F: FnMut(&mut I) -> PageResult<Opti
         let record = decode_record(&bytes)?;
         self.remember(key, Resident { value: record.clone(), dirty: false })?;
         Ok(record)
+    }
+    fn dense_metadata(&mut self, key: u64) -> PageResult<(u64, u64, u64)> {
+        fn scalars(record: &Record) -> PageResult<(u64, u64, u64)> {
+            match record {
+                Record::Dense { end, expanded_end, reset, .. } => Ok((*end, *expanded_end, *reset)),
+                _ => Err(fail("edit dense record kind differs")),
+            }
+        }
+        // Split scoring needs only three integers, never owned child fences.
+        // Borrow resident metadata; a cold miss uses the unchanged decode and
+        // bounded-residency owner, without a new cache or altered lifetime.
+        if let Some(value) = self.resident.get(&key) { return scalars(&value.value); }
+        scalars(&self.get(key)?)
     }
     fn take(&mut self, key: u64) -> PageResult<Record> {
         if let Some(value) = self.resident.remove(&key) {
@@ -463,7 +499,7 @@ where I: PageIo + ?Sized, S: EditScratch<I>, F: FnMut(&mut I) -> PageResult<Opti
             Backing::Draft(key) => {
                 let record = self.get(*key)?;
                 let node = self.materialize(record)?;
-                let (summary, underfull) = summarize(&node)?;
+                let (summary, underfull) = summarize(self.io.page_format(), &node)?;
                 if summary != reference.summary || underfull != reference.underfull || node.published != reference.published {
                     return Err(fail("draft summary or lifecycle differs"));
                 }
@@ -484,9 +520,11 @@ where I: PageIo + ?Sized, S: EditScratch<I>, F: FnMut(&mut I) -> PageResult<Opti
     fn materialize(&mut self, record: Record) -> PageResult<Node> {
         match record {
             Record::Node(node) => return Ok(node),
-            Record::PreparedLeaf { root, raw, published } => {
+            Record::PreparedLeaf { root, raw, expanded_len, published } => {
                 let (page, actual) = decode(root.id, &raw)?;
-                if actual != root { return Err(fail("prepared leaf materialization Root differs")); }
+                if actual != root || expanded_page_bytes(&page)? != expanded_len {
+                    return Err(fail("prepared leaf materialization Root or expanded length differs"));
+                }
                 let Page::Leaf(rows) = page else { return Err(fail("prepared leaf kind differs")); };
                 Ok(Node { id: root.id, published, body: Body::Leaf(rows) })
             }
@@ -494,14 +532,15 @@ where I: PageIo + ?Sized, S: EditScratch<I>, F: FnMut(&mut I) -> PageResult<Opti
         }
     }
     fn draft(&mut self, node: Node) -> PageResult<Ref> {
-        let (summary, underfull) = summarize(&node)?; let key = self.reserve(1)?;
+        let (summary, underfull) = summarize(self.io.page_format(), &node)?; let key = self.reserve(1)?;
         let published = node.published;
         let value = match node.body {
             Body::Leaf(rows) => {
                 let page = Page::Leaf(rows);
-                let (raw, root) = encode(node.id, &page)?;
-                let prepared = Record::PreparedLeaf { root, raw: Arc::new(raw), published };
-                if prepared.encoded_bytes() <= RECORD_MAX { prepared } else {
+                let expanded_len = expanded_page_bytes(&page)?;
+                let (raw, root) = encode_for(self.io.page_format(), node.id, &page)?;
+                let prepared = Record::PreparedLeaf { root, raw: Arc::new(raw), expanded_len, published };
+                if prepared.encoded_bytes() <= MAX_PAGE_BYTES { prepared } else {
                     // Adding a private wrapper must not narrow the existing
                     // maximum singleton/value envelope.
                     let Page::Leaf(rows) = page else { unreachable!() };
@@ -516,24 +555,48 @@ where I: PageIo + ?Sized, S: EditScratch<I>, F: FnMut(&mut I) -> PageResult<Opti
     fn dense(&mut self, seq: Seq) -> PageResult<Dense> {
         let base = self.reserve(seq.len)?;
         let mut at = seq.first; let mut index = 0u64; let mut bytes = 0u64;
+        let mut expanded_bytes = 0u64; let mut previous_last = None::<Vec<u8>>;
+        let format = self.io.page_format();
         while let Some(key) = at {
             let cell = self.cell(key)?; at = cell.next;
-            bytes = bytes.checked_add(cell.item.size() as u64).ok_or_else(|| fail("edit spool byte overflow"))?;
-            self.put(base + index, Record::Dense { end: bytes, item: cell.item })?; index += 1;
+            let weight = cell.item.packed_size(format, previous_last.as_deref())?;
+            let reset = cell.item.packed_size(format, None)?.checked_sub(weight)
+                .ok_or_else(|| fail("edit first-key reset underflow"))? as u64;
+            bytes = bytes.checked_add(weight as u64).ok_or_else(|| fail("edit spool byte overflow"))?;
+            expanded_bytes = expanded_bytes.checked_add(cell.item.size() as u64)
+                .ok_or_else(|| fail("edit spool expanded byte overflow"))?;
+            previous_last = cell.item.last().map(<[u8]>::to_vec);
+            self.put(base + index, Record::Dense { end: bytes, expanded_end: expanded_bytes, reset, item: cell.item })?;
+            index += 1;
         }
         if index != seq.len { return Err(fail("edit spool length differs")); }
-        Ok(Dense { base, len: seq.len, bytes })
+        Ok(Dense { base, len: seq.len, bytes, expanded_bytes })
     }
-    fn prefix(&mut self, dense: Dense, n: u64) -> PageResult<u64> {
-        if n == 0 { return Ok(0); }
+    fn prefix(&mut self, dense: Dense, n: u64) -> PageResult<(u64, u64)> {
+        if n == 0 { return Ok((0, 0)); }
         if n > dense.len { return Err(fail("edit prefix outside spool")); }
-        match self.get(dense.base + n - 1)? { Record::Dense { end, .. } => Ok(end), _ => Err(fail("edit dense record kind differs")) }
+        if n == dense.len { return Ok((dense.bytes, dense.expanded_bytes)); }
+        let (end, expanded_end, _) = self.dense_metadata(dense.base + n - 1)?;
+        Ok((end, expanded_end))
+    }
+    fn group_sizes(&mut self, dense: Dense, lo: u64, hi: u64) -> PageResult<(u64, u64)> {
+        if lo >= hi || hi > dense.len { return Err(fail("invalid edit group range")); }
+        let before = self.prefix(dense, lo)?; let end = self.prefix(dense, hi)?;
+        let (_, _, reset) = self.dense_metadata(dense.base + lo)?;
+        let packed = end.0.checked_sub(before.0).and_then(|n| n.checked_add(reset))
+            .and_then(|n| n.checked_add(HEADER_BYTES as u64)).ok_or_else(|| fail("edit packed prefix differs"))?;
+        let expanded = end.1.checked_sub(before.1).and_then(|n| n.checked_add(HEADER_BYTES as u64))
+            .ok_or_else(|| fail("edit expanded prefix differs"))?;
+        Ok((packed, expanded))
+    }
+    fn group_allowed(sizes: (u64, u64), count: u64, leaf: bool) -> bool {
+        sizes.0 <= MAX_PAGE_BYTES as u64 && sizes.1 <= MAX_PAGE_BYTES as u64
+            && usize::try_from(count).is_ok_and(|n| page_size_allowed(sizes.0 as usize, n, leaf))
     }
     fn group(&mut self, dense: Dense, lo: u64, hi: u64, height: u8, ids: &[Identity], used: &mut usize, out: &mut Run) -> PageResult<()> {
-        let bytes = self.prefix(dense, hi)?.checked_sub(self.prefix(dense, lo)?).ok_or_else(|| fail("edit prefix order differs"))?;
-        let total = (HEADER_BYTES as u64).checked_add(bytes).ok_or_else(|| fail("edit group size overflow"))?;
+        let sizes = self.group_sizes(dense, lo, hi)?;
         let n = usize::try_from(hi - lo).map_err(|_| fail("edit group count overflow"))?;
-        if total > MAX_PAGE_BYTES as u64 || !page_size_allowed(total as usize, n, height == 0) {
+        if !Self::group_allowed(sizes, hi - lo, height == 0) {
             return Err(fail("edit group exceeds page envelope"));
         }
         let identity = if *used < ids.len() { ids[*used] } else { Identity { id: self.io.allocate()?, published: false } };
@@ -555,24 +618,42 @@ where I: PageIo + ?Sized, S: EditScratch<I>, F: FnMut(&mut I) -> PageResult<Opti
     }
     fn partition(&mut self, dense: Dense, lo: u64, hi: u64, height: u8, ids: &[Identity], used: &mut usize, out: &mut Run) -> PageResult<()> {
         if lo == hi { return Ok(()); }
-        let before = self.prefix(dense, lo)?; let end = self.prefix(dense, hi)?;
+        let before = self.prefix(dense, lo)?.0; let end = self.prefix(dense, hi)?.0;
         let total = end.checked_sub(before).ok_or_else(|| fail("edit prefix order differs"))?;
+        let sizes = self.group_sizes(dense, lo, hi)?;
         let minimum = if height == 0 { 1 } else { 2 };
-        if hi - lo < 2 * minimum || total <= (PAGE_TARGET_BYTES - HEADER_BYTES) as u64 {
+        if hi - lo < 2 * minimum || (sizes.0 <= PAGE_TARGET_BYTES as u64 && sizes.1 <= MAX_PAGE_BYTES as u64) {
             return self.group(dense, lo, hi, height, ids, used, out);
         }
-        let target = before + total / 2;
-        let mut low = lo + 1; let mut high = hi;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if self.prefix(dense, mid)? < target { low = mid + 1; } else { high = mid; }
-        }
-        let mut cut = low.clamp(lo + minimum, hi - minimum);
-        if cut > lo + minimum {
-            let current = self.prefix(dense, cut)?;
-            let prior = self.prefix(dense, cut - 1)?;
-            if (prior - before).abs_diff(end - prior) <= (current - before).abs_diff(end - current) { cut -= 1; }
-        }
+        let cut = if height != 0 && self.io.page_format() == PageFormat::CompactV3 {
+            // Every candidate right page restores its independent first fence.
+            // An additive midpoint can mistake that one long fence for half
+            // the entire run and repeatedly emit tiny two-child branches.
+            // Score the actual two subgroup bodies; this scans only this local
+            // repacking frontier, not unmodified children or a corpus.
+            let mut best = None;
+            for cut in lo + minimum..=hi - minimum {
+                let left = self.group_sizes(dense, lo, cut)?.0;
+                let right = self.group_sizes(dense, cut, hi)?.0;
+                let difference = left.abs_diff(right);
+                if best.is_none_or(|(_, prior)| difference < prior) { best = Some((cut, difference)); }
+            }
+            best.ok_or_else(|| fail("compact branch has no legal split position"))?.0
+        } else {
+            let target = before + total / 2;
+            let mut low = lo + 1; let mut high = hi;
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if self.prefix(dense, mid)?.0 < target { low = mid + 1; } else { high = mid; }
+            }
+            let mut cut = low.clamp(lo + minimum, hi - minimum);
+            if cut > lo + minimum {
+                let current = self.prefix(dense, cut)?.0;
+                let prior = self.prefix(dense, cut - 1)?.0;
+                if (prior - before).abs_diff(end - prior) <= (current - before).abs_diff(end - current) { cut -= 1; }
+            }
+            cut
+        };
         self.partition(dense, lo, cut, height, ids, used, out)?;
         self.partition(dense, cut, hi, height, ids, used, out)
     }
@@ -581,21 +662,20 @@ where I: PageIo + ?Sized, S: EditScratch<I>, F: FnMut(&mut I) -> PageResult<Opti
         if seq.len != 0 {
             let dense = self.dense(seq)?;
             let mut split = None;
-            let total = dense.bytes.checked_add(HEADER_BYTES as u64).ok_or_else(|| fail("edit page size overflow"))?;
-            let legal = |bytes: u64, count: u64| bytes <= MAX_PAGE_BYTES as u64
-                && usize::try_from(count).is_ok_and(|count| page_size_allowed(bytes as usize, count, height == 0));
+            let sizes = self.group_sizes(dense, 0, dense.len)?;
             let cannot_split = dense.len < if height == 0 { 2 } else { 4 };
-            if pair && (total <= MERGE_BYTES as u64 || (cannot_split && legal(total, dense.len))) {
+            if pair && Self::group_allowed(sizes, dense.len, height == 0)
+                && (sizes.0 <= MERGE_BYTES as u64 || cannot_split) {
                 self.group(dense, 0, dense.len, height, ids, &mut used, &mut out)?;
             } else {
                 if pair {
                     let mut best = None;
                     for cut in 1..dense.len {
                         if height != 0 && (cut < 2 || dense.len - cut < 2) { continue; }
-                        let left = self.prefix(dense, cut)?;
-                        let right = dense.bytes - left;
-                        if legal(left + HEADER_BYTES as u64, cut) && legal(right + HEADER_BYTES as u64, dense.len - cut) {
-                            let difference = left.abs_diff(right);
+                        let left = self.group_sizes(dense, 0, cut)?;
+                        let right = self.group_sizes(dense, cut, dense.len)?;
+                        if Self::group_allowed(left, cut, height == 0) && Self::group_allowed(right, dense.len - cut, height == 0) {
+                            let difference = left.0.abs_diff(right.0);
                             if best.is_none_or(|(_, prior)| difference < prior) { best = Some((cut, difference)); }
                         }
                     }
@@ -619,10 +699,20 @@ where I: PageIo + ?Sized, S: EditScratch<I>, F: FnMut(&mut I) -> PageResult<Opti
             Run::Disk(seq) => return self.pack_disk(seq, height, ids, pair),
         };
         if bytes > FRONTIER_BYTES { return Err(fail("in-memory frontier exceeds bound")); }
-        let sizes = items.iter().map(Item::size).collect::<Vec<_>>();
-        let groups = if sizes.is_empty() { Vec::new() }
-            else if pair { pair_groups(&sizes, height == 0)? }
-            else { partition(&sizes, height == 0)? };
+        let expanded = items.iter().map(Item::size).collect::<Vec<_>>();
+        let format = self.io.page_format();
+        let mut weights = Vec::with_capacity(items.len());
+        let mut resets = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let previous = i.checked_sub(1).and_then(|at| items[at].last());
+            let weight = item.packed_size(format, previous)?;
+            let reset = item.packed_size(format, None)?.checked_sub(weight)
+                .ok_or_else(|| fail("edit first-key reset underflow"))?;
+            weights.push(weight); resets.push(reset);
+        }
+        let groups = if weights.is_empty() { Vec::new() }
+            else if pair { pair_groups_sized(&weights, &expanded, &resets, height == 0)? }
+            else { partition_sized(&weights, &expanded, &resets, height == 0)? };
         let used = groups.len();
         let mut items = items.into_iter();
         let mut out = Run::empty();
@@ -820,9 +910,9 @@ where I: PageIo + ?Sized, S: EditScratch<I>, F: FnMut(&mut I) -> PageResult<Opti
                 self.put(key, Record::Sealed(root.clone()))?;
                 return Ok(root);
             }
-            Record::PreparedLeaf { root, raw, published } => {
+            Record::PreparedLeaf { root, raw, expanded_len, published } => {
                 if Summary::of(&root) != reference.summary || root.height != 0
-                    || (raw.len() < UNDERFULL_BYTES) != reference.underfull || published != reference.published {
+                    || (expanded_len < UNDERFULL_BYTES) != reference.underfull || published != reference.published {
                     return Err(fail("prepared seal summary or lifecycle differs"));
                 }
                 // Fresh preparation or authenticated cold decode earned this
@@ -834,7 +924,7 @@ where I: PageIo + ?Sized, S: EditScratch<I>, F: FnMut(&mut I) -> PageResult<Opti
             }
             record @ Record::Node(_) => {
                 let node = self.materialize(record)?;
-                let (summary, underfull) = summarize(&node)?;
+                let (summary, underfull) = summarize(self.io.page_format(), &node)?;
                 if summary != reference.summary || underfull != reference.underfull || node.published != reference.published {
                     return Err(fail("draft seal summary or lifecycle differs"));
                 }
@@ -850,7 +940,7 @@ where I: PageIo + ?Sized, S: EditScratch<I>, F: FnMut(&mut I) -> PageResult<Opti
                 Page::Branch { height, children: roots }
             }
         };
-        let (raw, root) = encode(node.id, &page)?;
+        let (raw, root) = encode_for(self.io.page_format(), node.id, &page)?;
         if Summary::of(&root) != reference.summary { return Err(fail("final draft summary differs")); }
         self.io.put(node.id, raw)?;
         self.put(key, Record::Sealed(root.clone()))?;

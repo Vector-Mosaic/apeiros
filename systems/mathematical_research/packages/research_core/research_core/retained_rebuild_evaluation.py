@@ -28,6 +28,7 @@ from .retained_rebuild_contract import (
     validate_evaluation_progress, validate_evaluation_result, validate_id,
 )
 from .retained_rebuild_job import RetainedJob, StopControl, StopRequested
+from .retained_rebuild_native import configured_bridge_profile_digest
 from .retained_rebuild_publish import verify_sealed
 from .retained_rebuild_runtime import JobLayout, _plain, open_target, read_request
 from .retained_rebuild_verify import admit_derivation_boundary
@@ -140,12 +141,23 @@ def _bind_files(layout, binding):
         raise RebuildContractError("sealed evaluation artifact changed")
 
 
+def _retained_profile_for_format(bridge, format_id):
+    """Configured identity only; retained admission never grants Store adoption."""
+    return configured_bridge_profile_digest(bridge, format_id)
+
+
 def _bind_target(job, binding):
     if not job.state["built"] or _sha(job.state["completion"]) != binding["completion_sha256"]:
         raise RebuildContractError("evaluation does not name the durable completed build")
     descriptor = job.state["components"]["closure"]["descriptor"]
     bridge = bridge_for(job.connection)
-    validate_descriptor(descriptor, bridge.profile_digest)
+    # The completed artifact's original request selects its physical profile.
+    # A later dual-profile runtime's default is not that durable provenance.
+    try:
+        selected_profile = _retained_profile_for_format(bridge, binding["format_id"])
+        validate_descriptor(descriptor, selected_profile)
+    except ValueError as exc:
+        raise RebuildContractError("evaluation native format or physical profile differs") from exc
     completion = job.state["completion"]
     if (bridge.library_sha256 != binding["native_sha256"]
             or completion["native_sha256"] != binding["native_sha256"]

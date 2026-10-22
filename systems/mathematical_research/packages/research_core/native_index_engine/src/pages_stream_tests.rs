@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Default)]
 struct MemoryPageIo {
+    compact: bool,
     next: u64,
     pages: BTreeMap<u64, Vec<u8>>,
     writes: BTreeMap<u64, usize>,
@@ -34,6 +35,9 @@ impl MemoryPageIo {
 }
 
 impl PageIo for MemoryPageIo {
+    fn page_format(&self) -> PageFormat {
+        if self.compact { PageFormat::CompactV3 } else { PageFormat::LegacyV2 }
+    }
     fn get(&mut self, id: u64) -> PageResult<Vec<u8>> {
         *self.reads.entry(id).or_default() += 1;
         self.pages.get(&id).cloned().ok_or_else(|| format!("missing page {id}"))
@@ -100,8 +104,8 @@ impl<I: PageIo + ?Sized> EditScratch<I> for MemoryScratch {
     fn put(&mut self, _io: &mut I, key: &[u8], value: &[u8]) -> PageResult<()> {
         self.check("put")?;
         Self::key(key)?;
-        if value.len() > pages::MAX_PAGE_BYTES {
-            return Err("scratch record exceeds one MiB".into());
+        if value.len() > RECORD_MAX {
+            return Err("scratch record exceeds bounded page wrapper".into());
         }
         self.max_record = self.max_record.max(value.len());
         self.puts += 1;
@@ -212,7 +216,7 @@ fn compare_edit(
     let mut scratch = MemoryScratch::default();
     let next = run_stream(io, &mut scratch, root.as_ref(), changes).unwrap();
     io.assert_final_writes();
-    assert!(scratch.max_record <= pages::MAX_PAGE_BYTES);
+    assert!(scratch.max_record <= RECORD_MAX);
     assert!(scratch.records.is_empty(), "successful edit must release private scratch");
     assert_contents(io, next.as_ref(), &expected);
     assert_contents(&mut oracle, oracle_root.as_ref(), &expected);
@@ -617,7 +621,7 @@ fn stream_scratch_records_have_fixed_ids_and_bounded_payloads() {
         Ok((n <= 4096).then(|| insert(n, vec![n as u8; 768])))
     }, 0, 0).unwrap().unwrap();
     assert!(scratch.puts > 0, "fixture must exercise the spill owner");
-    assert!(scratch.max_record <= pages::MAX_PAGE_BYTES);
+    assert!(scratch.max_record <= RECORD_MAX);
     assert!(scratch.records.is_empty());
     io.assert_final_writes();
     assert_eq!(root.count, 4096);
@@ -699,7 +703,7 @@ fn stream_bounded_leaf_noop_avoids_scratch_and_update_only_seals_one_node() {
     // Sealed round trip. Private work is discarded, not flushed at cleanup.
     assert!(scratch.put_kinds.is_empty());
     assert_eq!(scratch.puts, 0);
-    assert!(scratch.max_record <= pages::MAX_PAGE_BYTES && scratch.records.is_empty());
+    assert!(scratch.max_record <= RECORD_MAX && scratch.records.is_empty());
     io.assert_final_writes();
     assert_eq!(io.writes.len(), 1);
     assert!(io.retires.is_empty());
@@ -750,9 +754,10 @@ fn stream_prepared_leaf_cold_records_check_full_root_and_preimages() {
     let initial = vec![insert(2, Vec::new()), insert(4, vec![4; 512])];
     let (committed, root, model) = fixture(&initial);
     let root = root.unwrap();
-    for fault in ["body", "digest", "count", "first", "last", "id", "height"] {
+    for fault in ["body", "digest", "count", "first", "last", "id", "height", "expanded"] {
         let mut authority = root.clone();
         let mut raw = committed.pages[&root.id].clone();
+        let mut expanded_len = raw.len();
         match fault {
             "body" => *raw.last_mut().unwrap() ^= 1,
             "digest" => authority.digest[0] ^= 1,
@@ -761,9 +766,10 @@ fn stream_prepared_leaf_cold_records_check_full_root_and_preimages() {
             "last" => authority.last = key(5),
             "id" => authority.id += 1,
             "height" => authority.height = 1,
+            "expanded" => expanded_len += 1,
             _ => unreachable!(),
         }
-        let record = Record::PreparedLeaf { root: authority, raw: Arc::new(raw), published: true };
+        let record = Record::PreparedLeaf { root: authority, raw: Arc::new(raw), expanded_len, published: true };
         let encoded = encode_record(&record).unwrap();
         assert_eq!(record.encoded_bytes(), encoded.len());
         assert!(decode_record(&encoded).is_err(), "cold prepared leaf accepted {fault}");
@@ -785,7 +791,8 @@ fn stream_prepared_leaf_cold_records_check_full_root_and_preimages() {
             "published" => reference.published = false,
             _ => unreachable!(),
         }
-        editor.put(1, Record::PreparedLeaf { root: root.clone(), raw: Arc::new(raw), published: true }).unwrap();
+        let expanded_len = raw.len();
+        editor.put(1, Record::PreparedLeaf { root: root.clone(), raw: Arc::new(raw), expanded_len, published: true }).unwrap();
         assert!(editor.seal(reference).is_err(), "prepared seal accepted {fault}");
         assert!(editor.io.writes.is_empty());
     }
@@ -886,7 +893,7 @@ fn stream_typed_residency_and_prepared_seal_survive_eviction() {
         for n in [1, 2] {
             let mut value = Vec::with_capacity(4096);
             value.push(n);
-            let record = Record::Dense { end: 1, item: Item::Row((vec![n], value)) };
+            let record = Record::Dense { end: 1, expanded_end: 1, reset: 0, item: Item::Row((vec![n], value)) };
             assert!(record.owned_bytes() >= 4096);
             assert_eq!(record.encoded_bytes(), encode_record(&record).unwrap().len());
             if n == 2 && inject_failure { editor.scratch.fail_on = Some("put"); }
@@ -967,5 +974,117 @@ fn stream_prepared_leaf_split_merge_envelope_and_late_failure() {
     drop(overlay);
     let mut predecessor = committed;
     assert_contents(&mut predecessor, root.as_ref(), &model);
+}
+
+#[test]
+fn compact_prepared_leaf_preserves_expanded_edit_granularity_after_cold_spill() {
+    for resident_limit in [0, RESIDENT_BYTES] {
+        let mut io = MemoryPageIo { compact: true, ..Default::default() };
+        let mut scratch = MemoryScratch::default();
+        let mut editor = Editor { io: &mut io, scratch: &mut scratch,
+            next: |_: &mut MemoryPageIo| Ok(None), pending: None, previous_key: None,
+            serial: 1, retired: None, observe_preimage: None,
+            resident: BTreeMap::new(), resident_bytes: 0,
+            resident_limit, resident_entries: RESIDENT_ENTRIES };
+        let rows = (0u32..32).map(|n| {
+            let mut key = vec![b'p'; 192]; key.extend_from_slice(&n.to_be_bytes());
+            (key, vec![n as u8; 64])
+        }).collect::<Vec<_>>();
+        let expanded_len = expanded_page_bytes(&Page::Leaf(rows.clone())).unwrap();
+        assert!(expanded_len >= UNDERFULL_BYTES && expanded_len <= PAGE_TARGET_BYTES);
+        let id = editor.io.allocate().unwrap();
+        let reference = editor.draft(Node { id, published: false, body: Body::Leaf(rows.clone()) }).unwrap();
+        assert!(!reference.underfull, "compressed bytes must not shrink logical leaf granularity");
+        let Backing::Draft(record_id) = &reference.backing else { panic!("expected draft") };
+        let Record::PreparedLeaf { raw, expanded_len: stored, .. } = editor.get(*record_id).unwrap() else {
+            panic!("expected prepared leaf");
+        };
+        assert!(raw.len() < UNDERFULL_BYTES);
+        assert_eq!(stored, expanded_len);
+        let root = editor.seal(reference).unwrap();
+        assert_eq!(pages::load(editor.io, &root).unwrap(), Page::Leaf(rows));
+        assert_eq!(editor.io.writes[&id], 1);
+        if resident_limit == 0 { assert!(editor.scratch.puts > 0); }
+    }
+}
+
+fn compact_branch_pack_groups(prefix_len: usize, count: u32, disk: bool, pair: bool) -> Vec<Vec<Root>> {
+    let mut io = MemoryPageIo { compact: true, next: count as u64, ..Default::default() };
+    let mut scratch = MemoryScratch::default();
+    let mut editor = Editor { io: &mut io, scratch: &mut scratch,
+        next: |_: &mut MemoryPageIo| Ok(None), pending: None, previous_key: None,
+        serial: 1, retired: None, observe_preimage: None,
+        resident: BTreeMap::new(), resident_bytes: 0,
+        resident_limit: 0, resident_entries: 0 };
+    let mut run = Run::empty();
+    for n in 0..count {
+        let mut first = vec![b'p'; prefix_len]; first.extend_from_slice(&(n * 2).to_be_bytes());
+        let mut last = vec![b'p'; prefix_len]; last.extend_from_slice(&(n * 2 + 1).to_be_bytes());
+        let root = Root { id: n as u64 + 1, digest: [n as u8; 32], count: 2, height: 0, first, last };
+        editor.push(&mut run, Item::Child(Ref::old(root))).unwrap();
+    }
+    assert!(matches!(run, Run::Memory { .. }), "test must explicitly compare the same bounded frontier");
+    if disk { run = Run::Disk(editor.into_disk(run).unwrap()); }
+    let packed = editor.pack(run, 1, &[], pair).unwrap();
+    let Run::Memory { items, .. } = packed else { panic!("small output frontier") };
+    let mut groups = Vec::new();
+    for item in items {
+        let Item::Child(reference) = item else { panic!("branch reference") };
+        let Node { body: Body::Branch { height: 1, children }, .. } = editor.node(&reference).unwrap() else {
+            panic!("branch draft");
+        };
+        let roots = children.into_iter().map(|child| match child.backing {
+            Backing::Old(root) => root, _ => panic!("unchanged child"),
+        }).collect::<Vec<_>>();
+        let page = Page::Branch { height: 1, children: roots.clone() };
+        let (raw, _) = encode_for(PageFormat::CompactV3, reference.summary.id, &page).unwrap();
+        assert!(page_size_allowed(raw.len(), roots.len(), false));
+        assert!(expanded_page_bytes(&page).unwrap() <= MAX_PAGE_BYTES);
+        groups.push(roots);
+    }
+    groups
+}
+
+#[test]
+fn compact_stream_branch_splits_reset_first_key_and_bound_expansion_identically_on_disk() {
+    // The whole compact body can fit the physical target while its expanded
+    // fences exceed one MiB; an expansion-only split must still occur.
+    for (prefix_len, count) in [(8192, 100), (12000, 80)] {
+        for pair in [false, true] {
+            let resident = compact_branch_pack_groups(prefix_len, count, false, pair);
+            let spilled = compact_branch_pack_groups(prefix_len, count, true, pair);
+            assert_eq!(resident, spilled, "spilling must preserve exact packing boundaries");
+            assert_eq!(resident.len(), 2, "independent first fences must not force tiny two-child branches");
+            assert_eq!(resident[0].len(), count as usize / 2);
+            assert_eq!(resident[1].len(), count as usize / 2);
+            let flat = resident.into_iter().flatten().collect::<Vec<_>>();
+            assert_eq!(flat.len(), count as usize);
+            assert!(flat.windows(2).all(|pair| pair[0].last < pair[1].first));
+        }
+    }
+}
+
+#[test]
+fn compact_stream_leaf_update_and_delete_preserve_mixed_legacy_paths() {
+    let initial = (1..=1024).map(|n| insert(n * 2, vec![n as u8; 128])).collect::<Vec<_>>();
+    let (legacy, root, model) = fixture(&initial);
+    let changes = (1..=128).map(|n| Change {
+        key: key(n * 2), expected: model.get(&key(n * 2)).cloned(),
+        new: (n % 3 != 0).then(|| vec![71; 132]),
+    }).collect::<Vec<_>>();
+    let expected = model_after(&model, &changes);
+    let mut resident = legacy.clone(); resident.compact = true;
+    let mut spilled = resident.clone();
+    let next = run_stream(&mut resident, &mut MemoryScratch::default(), root.as_ref(), changes.clone()).unwrap();
+    let mut changes = changes.into_iter();
+    let spilled_next = edit_stream_limits(&mut spilled, &mut MemoryScratch::default(), root.as_ref(),
+        |_| Ok(changes.next()), 0, 0).unwrap();
+    assert_eq!(next, spilled_next);
+    assert_eq!(resident.pages, spilled.pages);
+    resident.assert_final_writes();
+    assert_contents(&mut resident, next.as_ref(), &expected);
+    assert_contents(&mut legacy.clone(), root.as_ref(), &model);
+    assert!(resident.pages.values().any(|raw| raw.starts_with(b"RHXMAP02")), "cold legacy pages remain unchanged");
+    assert!(resident.pages.values().any(|raw| raw.starts_with(b"RHXMAP03")), "changed pages use the admitted successor");
 }
 

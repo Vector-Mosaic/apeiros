@@ -201,7 +201,21 @@ impl KeyView<'_, '_> {
         }
     }
 }
+impl Drop for KeyView<'_, '_> {
+    fn drop(&mut self) {
+        if self.cache.shares_writer_owners() {
+            // Sample once, including error return: repeating four map updates
+            // on every custody hit would add work to the path being repaired.
+            // These are residency peaks/bounds, not cumulative work or RSS.
+            for (name, value) in self.cache.owner_residency_metrics() {
+                let peak = self.view.metrics.entry(name.into()).or_default();
+                *peak = (*peak).max(value);
+            }
+        }
+    }
+}
 impl PageIo for KeyView<'_, '_> {
+    fn page_format(&self) -> pages::PageFormat { self.view.page_format() }
     fn read_cache(&mut self) -> Option<&mut pages::ReadCache> { self.view.read_cache() }
     fn write_cache(&mut self) -> Option<&mut pages::WriteCache> { self.view.write_cache() }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
@@ -244,6 +258,12 @@ impl OwnerKeyIo for KeyView<'_, '_> {
         let result = self.cache.owner_bytes(self.compact, self.view, self.keys.as_ref(), id);
         self.record_owner_cache_metrics();
         result
+    }
+    fn writer_owner_key_shared(&mut self, id: OwnerId) -> Option<Result<Arc<[u8]>>> {
+        if !self.cache.shares_writer_owners() { return None; }
+        let result = self.cache.owner_bytes_shared(self.compact, self.view, self.keys.as_ref(), id);
+        self.record_owner_cache_metrics();
+        Some(result)
     }
     fn owner_id(&mut self, digest: &[u8; 32]) -> Result<OwnerId> {
         let result = self.cache.owner_id(self.compact, self.view, self.keys.as_ref(), digest);
@@ -428,7 +448,7 @@ fn apply_planned(
             view,
             keys: &mut state.owner_keys,
             compact: &mut state.compact,
-            cache: ReadCache::default(),
+            cache: ReadCache::for_writer(),
             terms: state.terms.as_ref(),
             targets: state.targets.as_ref(),
         },
@@ -512,6 +532,7 @@ impl State {
             let mut view = View {
                 db,
                 overlay: true,
+                page_format: pages::PageFormat::CompactV3,
                 next_page: &mut stage.next_page,
                 metrics: &mut self.metrics,
                 work: None,

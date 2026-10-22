@@ -244,10 +244,12 @@ impl Cache {
 /// operation on this capability can stage or mutate scientific data.
 struct ReadIo {
     db: Db,
+    page_format: pages::PageFormat,
     next_page: u64,
     loads: u64,
 }
 impl PageIo for ReadIo {
+    fn page_format(&self) -> pages::PageFormat { self.page_format }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         if id == 0 || id >= self.next_page {
             return Err("graph page ID is outside manifest allocator".into());
@@ -1316,6 +1318,7 @@ pub(super) fn read(
     cache.dictionaries.owner_misses = 0;
     let mut io = ReadIo {
         db: view.db,
+        page_format: view.page_format(),
         next_page: manifest.next_page,
         loads: 0,
     };

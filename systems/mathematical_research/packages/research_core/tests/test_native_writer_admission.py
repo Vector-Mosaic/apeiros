@@ -30,7 +30,7 @@ def writer_record(paths, *, project_id, producer="1" * 64, writer="2" * 64,
     identity = lambda path: [path.stat().st_dev, path.stat().st_ino]
     return dict(schema=native.WRITER_ADMISSION_SCHEMA, mode="derivative_read_write",
         producer_native_sha256=producer, writer_native_sha256=writer,
-        format_id=native.FORMAT_ID, projection_digest=projection_profile_digest(),
+        format_id=native.LEGACY_FORMAT_ID, projection_digest=projection_profile_digest(),
         projection_profile_digest=native_profile, qualification_sha256=qualification,
         target=dict(workspace_root=str(paths.root), workspace_identity=identity(paths.root),
             database_path=str(paths.database), database_identity=identity(paths.database),
@@ -80,7 +80,8 @@ class NativeWriterAdmissionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             _, connection, record = self.fixture(directory)
             bridge = SimpleNamespace(connection=connection, library_sha256="2" * 64,
-                profile_digest="3" * 64, reader_admission=None, writer_admission=record)
+                profile_digest="3" * 64, legacy_profile_digest="3" * 64,
+                format_id=native.LEGACY_FORMAT_ID, reader_admission=None, writer_admission=record)
             native.validate_reader_for_producer(bridge, "1" * 64)
             with self.assertRaisesRegex(ValueError, "producer differs"):
                 native.validate_reader_for_producer(bridge, "5" * 64)

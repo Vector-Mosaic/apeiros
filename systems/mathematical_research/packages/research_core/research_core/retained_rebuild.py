@@ -19,7 +19,7 @@ import time
 from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes, loads_strict_json_object
-from .native_store import FORMAT_ID, NativeIndex, attach, bridge_for
+from .native_store import FORMAT_ID, LEGACY_FORMAT_ID, NativeIndex, attach, bridge_for
 from .retained_rebuild_contract import ACTIONS, CAPABILITY_SCHEMA, CONTRACT_VERSION, RECOVERY_VERSION, RebuildContractError, safe_failure, is_sqlite_interrupt
 from .retained_rebuild_job import RetainedJob, RebuildUnitExceeded, StopControl, StopRequested
 from .retained_rebuild_native import NativeBulk, NativeConstruction, sha256_step
@@ -36,6 +36,10 @@ from .owner_content_projection import projection_profile_digest
 def capabilities() -> dict[str, Any]:
     return {"schema": CAPABILITY_SCHEMA, "contract_version": CONTRACT_VERSION, "recovery_version": RECOVERY_VERSION,
         "format_id": FORMAT_ID, "algorithm_id": ALGORITHM_ID, "projection_digest": projection_profile_digest(), "actions": list(ACTIONS),
+        "readable_format_ids": [LEGACY_FORMAT_ID, FORMAT_ID],
+        # Python can retain an original request with its original library;
+        # open_target still requires requested format == actual runtime format.
+        "construction_format_ids": [LEGACY_FORMAT_ID, FORMAT_ID],
         "stop_signals": ["SIGTERM", "SIGINT"], "checkpoint_owners": ["target", "extraction", "verification"],
         "progress_file": "progress.json", "result_file": "result.json", "completion_file": "completion.json",
         "runtime_qualified": False, "qualification_evidence": None,
@@ -206,7 +210,7 @@ def _build(job: RetainedJob, layout: JobLayout) -> None:
             if any(row[1] not in {"main", "temp"} for row in job.connection.execute("PRAGMA database_list")):
                 raise RebuildContractError("target has an unexpected construction attachment")
             plan = resource_plan(job.request)
-            native = NativeConstruction(job.connection)
+            native = NativeConstruction(job.connection, format_id=job.request["software"]["format_id"])
             native.control(assembly_configuration(job.request))
             _bind_bulk_measurements(job, files, native)
             files.bind_residency(job.connection, job.attempt_id, plan["run_cache_bytes"])

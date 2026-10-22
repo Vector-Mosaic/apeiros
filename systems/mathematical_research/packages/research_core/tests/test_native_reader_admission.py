@@ -25,7 +25,7 @@ from research_core.owner_content_projection import projection_profile_digest
 def admission_fixture():
     return dict(schema=native.READER_ADMISSION_SCHEMA, mode="read_only",
         producer_native_sha256="1" * 64, reader_native_sha256="2" * 64,
-        format_id=native.FORMAT_ID, projection_digest=projection_profile_digest(),
+        format_id=native.LEGACY_FORMAT_ID, projection_digest=projection_profile_digest(),
         projection_profile_digest="3" * 64, qualification_sha256="4" * 64)
 
 
@@ -76,7 +76,8 @@ class NativeReaderAdmissionTests(unittest.TestCase):
             with closing(schema.open_snapshot_connection(path)) as connection:
                 connection.execute("PRAGMA query_only=ON")
                 bridge = SimpleNamespace(connection=connection, library_sha256="2" * 64,
-                                         profile_digest="3" * 64, reader_admission=value)
+                    profile_digest="3" * 64, legacy_profile_digest="3" * 64,
+                    format_id=native.LEGACY_FORMAT_ID, reader_admission=value)
                 native.validate_reader_for_producer(bridge, "1" * 64)
                 with self.assertRaises(ValueError):
                     native.validate_reader_for_producer(bridge, "5" * 64)

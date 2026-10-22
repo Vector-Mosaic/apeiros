@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from research_core.json_support import canonical_json_bytes
+from research_core.native_store import FORMAT_ID, LEGACY_FORMAT_ID
 from research_core.owner_content_projection import projection_profile_digest
 from research_core.retained_rebuild_qualification import RetainedQualification, QualificationError, PHASES
 
@@ -94,14 +95,16 @@ class _CompositionHarness(RetainedQualification):
 
 
 class QualificationBindingTests(unittest.TestCase):
-    def test_completion_binds_semantic_projection_and_native_profile_separately(self):
-        # Exercise the production completion admission directly. This is not a
-        # substitute for native artifact/graph/content qualification.
+    @staticmethod
+    def _completion_owner(*, format_id=FORMAT_ID, selected_profile="a" * 64,
+                          runtime_profile="a" * 64):
         digest = lambda value: hashlib.sha256(canonical_json_bytes(value)).hexdigest()
         descriptor = {"contract_version": 1, "prototype": "rhx-index-v1",
-                      "projection_profile_digest": "a" * 64, "generation": 1, "root_digest": "b" * 64}
+                      "projection_profile_digest": selected_profile, "generation": 1, "root_digest": "b" * 64}
         owner = RetainedQualification.__new__(RetainedQualification)
-        owner.index = SimpleNamespace(bridge=SimpleNamespace(profile_digest="a" * 64, library_sha256="c" * 64))
+        owner.target = object()
+        owner.index = SimpleNamespace(profile_digest=selected_profile,
+            bridge=SimpleNamespace(profile_digest=runtime_profile, library_sha256="c" * 64))
         owner.source_binding = {"manifest_sha256": "d" * 64, "database_sha256": "e" * 64,
                                 "project_commit": 17, "project_id": "fixture-project"}
         owner.binding = {"request_sha256": "f" * 64, "target_descriptor": descriptor,
@@ -110,24 +113,72 @@ class QualificationBindingTests(unittest.TestCase):
             "source_manifest_sha256": "d" * 64, "source_database_sha256": "e" * 64,
             "source_commit": 17, "target_commit": 18, "index_descriptor_sha256": digest(descriptor),
             "index_root_digest": "b" * 64, "projection_digest": projection_profile_digest(),
-            "native_sha256": "c" * 64}
+            "native_sha256": "c" * 64, "format_id": format_id}
         owner.binding["completion_sha256"] = digest(owner.completion)
+        return owner
+
+    def test_completion_binds_semantic_projection_and_native_profile_separately(self):
+        # Exercise the production completion admission directly. This is not a
+        # substitute for native artifact/graph/content qualification.
+        digest = lambda value: hashlib.sha256(canonical_json_bytes(value)).hexdigest()
+        owner = self._completion_owner()
+        descriptor = owner.binding["target_descriptor"]
         self.assertNotEqual(owner.completion["projection_digest"], owner.index.bridge.profile_digest)
-        owner._bind_completion()
-        original = deepcopy(owner.completion)
-        # Recompute the enclosing identity so each rejection actually exercises
-        # semantic/physical/artifact admission, not just stale completion hashing.
-        for field, value in (("projection_digest", owner.index.bridge.profile_digest),
-                             ("projection_digest", "0" * 64), ("native_sha256", "0" * 64)):
-            owner.completion = {**original, field: value}
-            owner.binding["completion_sha256"] = digest(owner.completion)
-            with self.subTest(field=field, value=value), self.assertRaises(QualificationError):
-                owner._bind_completion()
-        owner.binding["target_descriptor"] = {**descriptor, "projection_profile_digest": projection_profile_digest()}
-        owner.completion = {**original, "index_descriptor_sha256": digest(owner.binding["target_descriptor"])}
-        owner.binding["completion_sha256"] = digest(owner.completion)
-        with self.assertRaises(QualificationError):
+        with patch("research_core.retained_rebuild_native.configured_profile_digest", return_value="a" * 64) as configured:
             owner._bind_completion()
+            configured.assert_called_once_with(owner.target, FORMAT_ID)
+            original = deepcopy(owner.completion)
+            # Recompute the enclosing identity so each rejection actually exercises
+            # semantic/physical/artifact admission, not just stale completion hashing.
+            for field, value in (("projection_digest", owner.index.bridge.profile_digest),
+                                 ("projection_digest", "0" * 64), ("native_sha256", "0" * 64)):
+                owner.completion = {**original, field: value}
+                owner.binding["completion_sha256"] = digest(owner.completion)
+                with self.subTest(field=field, value=value), self.assertRaises(QualificationError):
+                    owner._bind_completion()
+            owner.binding["target_descriptor"] = {**descriptor, "projection_profile_digest": projection_profile_digest()}
+            owner.completion = {**original, "index_descriptor_sha256": digest(owner.binding["target_descriptor"])}
+            owner.binding["completion_sha256"] = digest(owner.completion)
+            with self.assertRaises(QualificationError):
+                owner._bind_completion()
+
+    def test_completion_format_selects_its_own_profile_not_runtime_current_profile(self):
+        profiles = {LEGACY_FORMAT_ID: "a" * 64, FORMAT_ID: "1" * 64}
+        for format_id, selected in profiles.items():
+            with self.subTest(format_id=format_id):
+                owner = self._completion_owner(format_id=format_id, selected_profile=selected,
+                                               runtime_profile=profiles[FORMAT_ID])
+                with patch("research_core.retained_rebuild_native.configured_profile_digest",
+                           side_effect=lambda connection, requested: profiles[requested]) as configured:
+                    owner._bind_completion()
+                configured.assert_called_once_with(owner.target, format_id)
+                self.assertEqual(owner.binding["target_descriptor"]["projection_profile_digest"], selected)
+                self.assertEqual(owner.completion["format_id"], format_id)
+
+    def test_completion_rejects_cross_format_and_selected_profile_mismatch(self):
+        profiles = {LEGACY_FORMAT_ID: "a" * 64, FORMAT_ID: "1" * 64}
+        for format_id, selected in profiles.items():
+            other = next(value for value in profiles.values() if value != selected)
+            with self.subTest(format_id=format_id, mismatch="descriptor"):
+                owner = self._completion_owner(format_id=format_id, selected_profile=other)
+                with patch("research_core.retained_rebuild_native.configured_profile_digest", return_value=selected), \
+                        self.assertRaises(QualificationError):
+                    owner._bind_completion()
+            with self.subTest(format_id=format_id, mismatch="reader"):
+                owner = self._completion_owner(format_id=format_id, selected_profile=selected)
+                owner.index.profile_digest = other
+                with patch("research_core.retained_rebuild_native.configured_profile_digest", return_value=selected), \
+                        self.assertRaises(QualificationError):
+                    owner._bind_completion()
+
+    def test_completion_rejects_unknown_format_without_relabeling_it(self):
+        owner = self._completion_owner(format_id="unrecognized-format")
+        before = deepcopy(owner.completion)
+        with patch("research_core.retained_rebuild_native.configured_profile_digest",
+                   side_effect=ValueError("unsupported fixture format")), \
+                self.assertRaisesRegex(QualificationError, "native format is not admitted"):
+            owner._bind_completion()
+        self.assertEqual(owner.completion, before)
 
 
 class QualificationCompositionTests(unittest.TestCase):

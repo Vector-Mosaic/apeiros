@@ -296,6 +296,7 @@ def query_index_candidates(
     head_at_cut: Callable[[Mapping[str, Any], int], bool] | None = None,
     historical_current: bool = False,
     root_capture_projection: Callable[[Mapping[str, Any], int, int], Mapping[str, Any]] | None = None,
+    selected_projection: Callable[[Mapping[str, Any], Mapping[str, str]], None] | None = None,
 ) -> Mapping[str, Any]:
     """Merge authenticated positional streams without materializing all matches.
 
@@ -433,9 +434,10 @@ def query_index_candidates(
                 returned_key = key
                 continue
             if authenticated_source is None:
-                source = read_authenticated_source(connection, project_id=project_id,
-                    reference=reference, indexed_origin_commit=item["source_origin_project_commit"])
                 if variant == "root" and reference["kind"] == "capture":
+                    capture, origin = read_authenticated_capture_custody(
+                        connection, project_id=project_id, reference=reference,
+                    )
                     inventory_posting = index.posting(inventory_directory_key(
                         project_id, mission_id, scope, "root", "capture"), key)
                     if inventory_posting is None or (
@@ -450,15 +452,25 @@ def query_index_candidates(
                     if not isinstance(capture_descriptor, Mapping):
                         _integrity("root Capture occurrence has no authenticated metadata descriptor")
                     if root_capture_projection is not None:
-                        independently_projected = root_capture_projection(source.document, source_project_commit, posting.origin_commit)
+                        independently_projected = root_capture_projection(capture, source_project_commit, posting.origin_commit)
                         if canonical_json_bytes(independently_projected) != canonical_json_bytes(capture_descriptor):
                             _integrity("root Capture occurrence differs from independent same-cut projection")
-                    source = next(s for s in capture_source_projections(
-                        project_id=project_id, capture=source.document,
-                        origin_commit=item["source_origin_project_commit"],
-                        root_descriptor=capture_descriptor, projection_commit=posting.origin_commit,
-                    ) if set(s.fields) == {"root"})
+                    from .owner_content_projection import project_selected_capture_fields
+                    source = AuthenticatedSearchProjection(
+                        project_id, str(capture["mission_id"]), reference,
+                        posting.origin_commit, origin,
+                        {variant: project_selected_capture_fields(
+                            capture, variant=variant, fields=selected_fields,
+                            root_descriptor=capture_descriptor,
+                        )},
+                    )
                     item["capture_descriptor"] = dict(capture_descriptor)
+                else:
+                    source = read_authenticated_search_projection(
+                        connection, project_id=project_id, reference=reference,
+                        indexed_origin_commit=item["source_origin_project_commit"],
+                        projection_variant=variant, fields=selected_fields,
+                    )
             else:
                 source = authenticated_source(item)
             if source.project_id != project_id or source.mission_id != mission_id or source.reference != reference:
@@ -472,6 +484,12 @@ def query_index_candidates(
                 _integrity("owner-content positional match differs from its authorized source projection")
             if len(result) == page_size:
                 return {"items": result, "next_after": list(returned_key), "has_more": True}
+            if selected_projection is not None:
+                # A request-local private handoff, not part of the Store result
+                # or continuation. Do not retain authenticated lookahead work.
+                selected_projection(deep_freeze(item), deep_freeze({
+                    field: values[field] for field in selected_fields
+                }))
             result.append(item)
             returned_key = key
         return {"items": result, "next_after": None, "has_more": False}
@@ -768,6 +786,132 @@ class AuthenticatedOwnerDocument:
             raise ValueError("owner-content revision/origin must be nonnegative integers")
         if len(self.payload_digest) != 64 or any(c not in "0123456789abcdef" for c in self.payload_digest):
             raise ValueError("owner-content source digest must be SHA-256")
+
+
+@dataclass(frozen=True)
+class AuthenticatedSearchProjection:
+    """One authenticated read's strings; never a complete writable source."""
+
+    project_id: str
+    mission_id: str
+    reference: Mapping[str, Any]
+    origin_commit: int
+    source_origin_commit: int
+    fields: Mapping[str, Mapping[str, str]]
+
+    def __post_init__(self) -> None:
+        reference = self.reference
+        if set(reference) != {"kind", "identity", "revision", "payload_sha256"}:
+            raise ValueError("search projection requires its exact source reference")
+        if not all(isinstance(value, str) and value for value in (
+            self.project_id, self.mission_id, reference["kind"], reference["identity"],
+        )):
+            raise ValueError("owner-content source requires exact scope and identity")
+        if (type(reference["revision"]) is not int or reference["revision"] < 0
+                or type(self.origin_commit) is not int or self.origin_commit < 0):
+            raise ValueError("owner-content revision/origin must be nonnegative integers")
+        digest = reference["payload_sha256"]
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError("owner-content source digest must be SHA-256")
+        if type(self.source_origin_commit) is not int or not 0 <= self.source_origin_commit <= self.origin_commit:
+            raise ValueError("source origin must precede projection occurrence")
+        if len(self.fields) != 1:
+            raise ValueError("search projection requires one requested variant")
+        for variant, values in self.fields.items():
+            if variant not in PROJECTION_FIELDS or reference["kind"] not in PROJECTION_FIELDS[variant]:
+                raise ValueError("owner-content source has an unsupported projection")
+            if (not values or set(values) - set(PROJECTION_FIELDS[variant][reference["kind"]])
+                    or any(not isinstance(value, str) for value in values.values())):
+                raise ValueError("search projection has unsupported selected fields")
+        object.__setattr__(self, "reference", deep_freeze(reference))
+        object.__setattr__(self, "fields", deep_freeze(self.fields))
+
+
+def read_authenticated_search_projection(
+    connection: sqlite3.Connection, *, project_id: str, reference: Mapping[str, Any],
+    indexed_origin_commit: int, projection_variant: str, fields: Sequence[str],
+) -> AuthenticatedSearchProjection:
+    """Authenticate the selected source, render only its requested variant.
+
+    No source or rendered string survives this query. Save/bootstrap retain
+    read_authenticated_source and the complete SourceProjection contract.
+    """
+    from .owner_content_projection import project_selected_owner_fields, project_selected_capture_fields
+
+    variant = _variant(projection_variant)
+    kind = str(reference["kind"])
+    if kind in {"capture", "capture-artifact"}:
+        if variant != "delegated":
+            raise ValueError("root Capture projection requires its exact indexed descriptor")
+        from . import workspace_store as store
+        identity = str(reference["identity"])
+        capture_id = identity.rsplit("#", 1)[0] if kind == "capture-artifact" else identity
+        proved = store._validated_raw_capture_payload_and_origin_from_connection(
+            connection, project_id=project_id, capture_id=capture_id,
+        )
+        if proved is None:
+            _integrity("indexed Capture source is unavailable")
+        payload, origin = proved
+        capture = {**dict(payload["record"]), "artifacts": [dict(a) for a in payload["artifacts"]]}
+        validate_capture_custody_metadata(capture)
+        artifact = None
+        if kind == "capture-artifact":
+            artifact = next((item for item in capture["artifacts"]
+                if f"{capture_id}#{item['ordinal']}" == identity), None)
+            if artifact is None:
+                _integrity("indexed Capture descriptor differs from exact custody")
+            document = {"capture_id": capture_id, "artifact": artifact}
+        else:
+            document = capture
+        exact = {"kind": kind, "identity": identity, "revision": 0,
+                 "payload_sha256": hashlib.sha256(canonical_json_bytes(document)).hexdigest()}
+        if exact != dict(reference):
+            _integrity("indexed Capture descriptor differs from exact custody")
+        values = project_selected_capture_fields(capture, variant=variant, fields=fields, artifact=artifact)
+        return AuthenticatedSearchProjection(
+            project_id, str(capture["mission_id"]), exact, origin, origin, {variant: values},
+        )
+    source = read_authenticated_owner_document(
+        connection, project_id=project_id, reference=reference,
+        indexed_origin_commit=indexed_origin_commit,
+    )
+    if kind == "evidence":
+        # Former full-source construction also authenticated the optional head.
+        # Its selection metadata is unnecessary here, but a malformed selected
+        # head must not become acceptable merely because strings are narrower.
+        from . import workspace_store as store
+        head = store._validated_evidence_head_from_connection(connection, source.identity)
+        if head is not None and int(head["revision"]) == source.revision:
+            if int(head["project_commit_no"]) < source.origin_commit:
+                raise ValueError("selection/retirement must follow exact source origin")
+    formal = None
+    if kind == "strategy":
+        if is_retained_strategy_document(source.document, identity=source.identity, mission_id=source.mission_id):
+            formal = ()
+        else:
+            from .mission_frontier import PersistedStrategyRevision, _strategy_record
+            from .formal_session import discover_formal_requests
+            from .mission_interface import _formal_request_projection
+            strategy = PersistedStrategyRevision(
+                record=_strategy_record(source.document), revision=source.revision,
+                predecessor_revision=source._row["predecessor_revision"],
+                created_actor=str(source._row["created_actor"]), created_at=str(source._row["created_at"]),
+            )
+            if variant == "delegated" and "content" in fields:
+                formal = _formal_request_projection(strategy)
+            else:
+                # Keep rejection behavior of the formerly rendered delegated
+                # Strategy content, without formatting unused formal selectors.
+                discover_formal_requests(strategy)
+                formal = ()
+    values = project_selected_owner_fields(
+        source.reference, source.document, variant=variant, fields=fields,
+        strategy_formal_requests=formal,
+    )
+    return AuthenticatedSearchProjection(
+        source.project_id, source.mission_id, source.reference,
+        source.origin_commit, source.origin_commit, {variant: values},
+    )
 
 
 def read_authenticated_owner_document(

@@ -65,7 +65,7 @@ class InstalledNativeLoadedTests(unittest.TestCase):
                 "qualification_sha256": qualification, "compatibility": {
                     "mode": native.INSTALLED_COMPATIBILITY_MODE,
                     "producer_native_sha256": introduction["native_sha256"],
-                    "format_id": native.FORMAT_ID, "projection_digest": projection_profile_digest(),
+                    "format_id": native.LEGACY_FORMAT_ID, "projection_digest": projection_profile_digest(),
                     "projection_profile_digest": native_profile, "qualification_sha256": qualification}}
             record = release / runtime.BINDING_NAME
             record.write_bytes(canonical_json_bytes(descriptor))

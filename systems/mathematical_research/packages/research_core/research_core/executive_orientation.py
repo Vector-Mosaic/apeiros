@@ -8,6 +8,7 @@ mathematical text. Exact reads and source corrections use explicit projections.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -206,6 +207,10 @@ _RESERVED_EVIDENCE_SUBJECT_FIELDS = {
         "cited_basis",
     ),
 }
+_EVIDENCE_SUBJECT_TYPED_REFERENCE_FIELDS = frozenset({
+    "dependencies", "owner_refs", "inputs", "interpreted_owner_inputs",
+    "candidate_ref", "triage_ref", "case_ref", "review_ref", "source_closure", "cited_basis",
+})
 _EVIDENCE_QUALIFICATION_SUBJECT_FIELDS = {
     "evidence_meaning": ("statement", "semantic_role", "decision_consequence"),
     # The unverified artifact remains in CAS; routing and digest facts are private.
@@ -381,8 +386,16 @@ def _semantic_owner_fields(
     return fields, refs
 
 
+def _semantic_evidence_subject_items(document: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
+    reserved_fields = _RESERVED_EVIDENCE_SUBJECT_FIELDS.get(str(document.get("subtype")))
+    for key, value in document["subject"].items():
+        if (key in reserved_fields if reserved_fields is not None else
+                key not in {"mission_id", "executive_epoch_id", "source_command_id"}):
+            yield key, value
+
+
 def validate_semantic_owner_references(kind: str, document: Mapping[str, Any]) -> None:
-    """Validate common reference fields and legacy Context source inputs."""
+    """Keep semantic projection's rejection checks without rendering strings."""
     fields, refs = _semantic_owner_fields(kind, document)
     for field in fields:
         if field in document and field in refs:
@@ -391,6 +404,18 @@ def validate_semantic_owner_references(kind: str, document: Mapping[str, Any]) -
         for item in document["owner_source_references"]:
             _references(item["reference"], _validate_only=True)
             item["retrieval"]
+    if kind == "evidence" and isinstance(document.get("subject"), Mapping):
+        for key, value in _semantic_evidence_subject_items(document):
+            if key in _EVIDENCE_SUBJECT_TYPED_REFERENCE_FIELDS:
+                _references(value, _validate_only=True)
+    if kind == "session" and document.get("terminal_binding") is not None:
+        binding = document["terminal_binding"]
+        attempt = binding["attempt_result_ref"]
+        capture = binding["raw_capture_ref"]
+        attempt["attempt_id"]
+        attempt["attempt_state"]
+        if capture is not None:
+            capture["capture_id"]
 
 
 def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str, Any]:
@@ -422,31 +447,9 @@ def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str,
     if kind == "evidence" and isinstance(document.get("subject"), Mapping):
         # Subject mathematical prose/objects remain literal; these are the
         # explicit Mission Evidence envelope fields, not recursive deny-keys.
-        subject = document["subject"]
-        reserved_fields = _RESERVED_EVIDENCE_SUBJECT_FIELDS.get(
-            str(document.get("subtype"))
-        )
-        typed_refs = {
-            "dependencies",
-            "owner_refs",
-            "inputs",
-            "interpreted_owner_inputs",
-            "candidate_ref",
-            "triage_ref",
-            "case_ref",
-            "review_ref",
-            "source_closure",
-            "cited_basis",
-        }
         projected["subject"] = {
-            key: (_references(value) if key in typed_refs else deep_thaw(value))
-            for key, value in subject.items()
-            if (
-                key in reserved_fields
-                if reserved_fields is not None
-                else key
-                not in {"mission_id", "executive_epoch_id", "source_command_id"}
-            )
+            key: (_references(value) if key in _EVIDENCE_SUBJECT_TYPED_REFERENCE_FIELDS else deep_thaw(value))
+            for key, value in _semantic_evidence_subject_items(document)
         }
     if kind == "session" and document.get("terminal_binding") is not None:
         binding = document["terminal_binding"]

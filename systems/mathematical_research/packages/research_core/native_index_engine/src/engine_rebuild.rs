@@ -674,8 +674,9 @@ fn progress(state: &State) -> Value {
 pub(super) fn dispatch(
     db: Db,
     configured_profile: &str,
+    page_format: pages::PageFormat,
     configured_casefold: &str,
-    request: &Value,
+    request: Value,
     assembly: Option<crate::bulk_packed::Shared>,
 ) -> Result<Value> {
     if !db.in_transaction() || configured_profile.is_empty() {
@@ -684,7 +685,7 @@ pub(super) fn dispatch(
             "native rebuild requires bound profile and caller transaction",
         ));
     }
-    let request: Request = serde_json::from_value(request.clone())
+    let request: Request = serde_json::from_value(request)
         .map_err(|_| failure("invalid_format", "rebuild request shape differs"))?;
     match request {
         Request::Prepare => {
@@ -876,7 +877,8 @@ pub(super) fn dispatch(
                     ));
                 }
                 let mut io =
-                    bulk::SqlBulkIo::new(db, &scope, &cancel)?.with_packed(assembly.clone())?;
+                    bulk::SqlBulkIo::new(db, &scope, &cancel)?
+                        .with_page_format(page_format).with_packed(assembly.clone())?;
                 io.set_output_limit(budget.max_output_bytes)?;
                 let report = budget.run(&mut io, |io| normalize::step(db, io, cursor))?;
                 let needed = io.requested_input.clone();
@@ -889,6 +891,7 @@ pub(super) fn dispatch(
             }
             let mut io = ReductionIo::new(
                 db,
+                page_format,
                 &scope,
                 &cancel,
                 budget.max_output_bytes,

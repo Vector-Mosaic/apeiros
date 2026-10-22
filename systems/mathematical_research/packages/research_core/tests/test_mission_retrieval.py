@@ -350,6 +350,96 @@ class HistoricalRelationshipProjectionTests(unittest.TestCase):
         }])
 
 
+class SelectedSearchProjectionHandoffTests(unittest.TestCase):
+    """Private wrapper contract; Store custody has its own real adapter tests."""
+
+    def _fixture(self):
+        interface = object.__new__(MissionInterface)
+        interface._mission_id = "mission.handoff"
+        document = {"mission_id": interface._mission_id, "lifecycle": "open", "selected_bet": "Straße lemma"}
+        digest = hashlib.sha256(canonical_json_bytes(document)).hexdigest()
+        reference = {"kind": "session", "identity": "session.handoff", "revision": 2, "payload_sha256": digest}
+        candidate = {"reference": reference, "origin_project_commit": 4,
+                     "source_origin_project_commit": 4, "projection_commit": 4, "matched_fields": ["content"]}
+        batch = {"items": [candidate], "next_after": None, "has_more": False,
+                 "source_project_commit": 7, "descriptor_authentication_commit": 7,
+                 "owner_content_index": {"projection_profile_digest": "a" * 64}}
+        values = {"content": canonical_json_bytes({"selected_bet": "Straße lemma"}).decode()}
+        def indexed(**selection):
+            selection["selected_projection"](candidate, values)
+            return batch
+        interface._store = SimpleNamespace(
+            get_revision=mock.Mock(return_value=SimpleNamespace(payload=document, payload_digest=digest)),
+            read_owner_content_search_page=mock.Mock(side_effect=indexed),
+        )
+        session = SimpleNamespace(revision=2, record=SimpleNamespace(document=document, payload_sha256=digest))
+        selection = {"kinds": ["session"], "fields": ["content"], "query": "STRASSE", "page_size": 2}
+        return interface, selection, batch, values, session
+
+    def test_handoff_reuses_strings_only_after_exact_root_formal_session_checks(self):
+        interface, selection, batch, values, session = self._fixture()
+        with (
+            mock.patch("research_core.mission_interface.read_formal_session_revision", return_value=session) as formal,
+            mock.patch.object(retrieval_module, "_search_fields", side_effect=AssertionError("duplicate root projection")),
+        ):
+            items, continuation, more = retrieval_module._indexed_search_page(interface, selection, cut=7, position=None)
+        self.assertFalse(more)
+        self.assertIsNone(continuation)
+        self.assertEqual(items[0]["id"], "session:session.handoff@2")
+        self.assertEqual(items[0]["preview"], values["content"])
+        self.assertEqual(items[0]["match_provenance"], [{"field": "content", "query": "STRASSE"}])
+        interface._store.get_revision.assert_called_once()
+        formal.assert_called_once_with(interface._store, mission_id="mission.handoff", session_id="session.handoff", revision=2)
+        self.assertNotIn("selected_projection", batch)
+
+    def test_handoff_does_not_bypass_formal_session_or_mission_failures(self):
+        for changed in ("revision", "digest", "document", "mission", "formal_error"):
+            interface, selection, _batch, _values, session = self._fixture()
+            if changed == "revision":
+                session.revision = 3
+            elif changed == "digest":
+                session.record.payload_sha256 = "b" * 64
+            elif changed == "document":
+                session.record.document = {**session.record.document, "selected_bet": "another"}
+            elif changed == "mission":
+                interface._mission_id = "mission.other"
+            with self.subTest(changed=changed), mock.patch(
+                "research_core.mission_interface.read_formal_session_revision",
+                side_effect=ValueError("noncanonical") if changed == "formal_error" else None,
+                return_value=session,
+            ), self.assertRaises(WorkspaceIntegrityError):
+                retrieval_module._indexed_search_page(interface, selection, cut=7, position=None)
+
+    def test_handoff_rejects_missing_duplicate_mismatched_or_unused_values(self):
+        for changed in ("missing", "duplicate", "fields", "nonstring", "origin", "reference", "match", "unused"):
+            interface, selection, batch, values, session = self._fixture()
+            candidate = batch["items"][0]
+            def indexed(**request):
+                supplied = dict(values)
+                if changed == "fields":
+                    supplied["title"] = "extra"
+                elif changed == "nonstring":
+                    supplied["content"] = None
+                elif changed == "match":
+                    supplied["content"] = "different"
+                if changed != "missing":
+                    request["selected_projection"](deep_thaw(candidate), supplied)
+                if changed == "duplicate":
+                    request["selected_projection"](candidate, supplied)
+                elif changed == "origin":
+                    candidate["projection_commit"] += 1
+                elif changed == "reference":
+                    candidate["reference"]["payload_sha256"] = "c" * 64
+                elif changed == "unused":
+                    batch["items"] = []
+                return batch
+            interface._store.read_owner_content_search_page.side_effect = indexed
+            with self.subTest(changed=changed), mock.patch(
+                "research_core.mission_interface.read_formal_session_revision", return_value=session,
+            ), self.assertRaises(WorkspaceIntegrityError):
+                retrieval_module._indexed_search_page(interface, selection, cut=7, position=None)
+
+
 class RootRetrievalTests(unittest.TestCase):
     setUpClass = classmethod(fixtures.DirectMissionInterfaceTests.setUpClass.__func__)
     setUp = fixtures.DirectMissionInterfaceTests.setUp
@@ -2092,6 +2182,18 @@ class RootRetrievalTests(unittest.TestCase):
             page = self._query(epoch, "search", query="theta", page_size=1)
             self.assertEqual(len(page["items"]), 1)
             self.assertNotIn("readable_content", page["items"][0])
+
+    def test_root_search_reuses_selected_strings_without_weakening_owner_read(self):
+        epoch = self._start()
+        with (
+            mock.patch.object(retrieval_module, "_search_fields", side_effect=AssertionError("duplicate root rendering")),
+            mock.patch("research_core.owner_content_access.project_root_owner_fields", side_effect=AssertionError("full root variant")),
+            mock.patch("research_core.owner_content_access.project_delegated_owner_fields", side_effect=AssertionError("full delegated variant")),
+            mock.patch.object(self.interface, "_read_recovery_owner_revision", wraps=self.interface._read_recovery_owner_revision) as owners,
+        ):
+            result = self._query(epoch, "search", query="theta", kinds=["branch"], fields=["id", "title"])
+        self.assertTrue(result["items"])
+        self.assertEqual(owners.call_count, len(result["items"]))
 
     def test_index_unavailable_is_not_a_partial_default_search_or_scan_fallback(self):
         epoch = self._start()

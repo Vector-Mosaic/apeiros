@@ -33,6 +33,7 @@ from research_core.canonical_snapshot import load_canonical_snapshot
 from research_core.candidate_revision import candidate_a1_requirement, candidate_schema_digest_v4
 from research_core.evidence_store import EvidenceCAS
 from research_core.json_support import canonical_json_bytes, loads_strict_json_object
+from research_core.native_store import FORMAT_ID
 from research_core.mission_executive import (
     OwnerRevisionRef, prepare_direct_executive_epoch_authorized_event,
     prepare_direct_executive_epoch_bound_event,
@@ -816,7 +817,7 @@ def create_fixture(fixture_root: Path, *, job_id: str, release_sha: str, native_
             "canonical_authority_digest": manifest.store.canonical_authority_digest, "captured_at": manifest.created_at,
         },
         "software": {"release_sha": release_sha, "native_sha256": native_sha256,
-            "format_id": "rhx-temporal-compact-v2", "projection_digest": projection_profile_digest(),
+            "format_id": FORMAT_ID, "projection_digest": projection_profile_digest(),
             "algorithm_id": ALGORITHM_ID, "filesystem_capability_sha256": filesystem_capability_sha256},
         "resources": profile["resources"],
     })

@@ -147,7 +147,7 @@ class ConstructionStage:
         self.source_count = closure["work"]["physical_sources"]
         self.field_count = closure["work"]["field_count"]
         self.field_bytes = closure["work"]["field_bytes"]
-        self.native = NativeConstruction(self.connection)
+        self.native = NativeConstruction(self.connection, format_id=job.request["software"]["format_id"])
         self.pump = RunPump(self.connection, files, self.native, frozen=self.frozen, source_files=files,
                             merge_fan_in=merge_fan_in, max_cursor_bytes=max_cursor_bytes)
         self.horizon = job.request["source"]["project_commit"]

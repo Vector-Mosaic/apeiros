@@ -424,6 +424,29 @@ original construction records. New ordinary saves retain their actual existing
 transaction/publication semantics. Compatible runtime selection is not a new
 physical format, conversion, rebuild or permission to mutate the sealed result.
 
+### Compact-page serving-profile adoption
+
+The separate v3 compact-page capability is an explicit physical-profile change,
+not an amendment to the original construction witness. Its closed immutable body
+is part of the authenticated current native Manifest and is bound by one
+eventless `native_compact_page_profile_adoption` journal/result cut. The body
+records exact previous cut/descriptor, original witness SHA, old/new formats and
+profile digests, qualification and the closed operation/writer identity. No new
+table, scientific revision, page rewrite or content copy is part of adoption.
+Old journal descriptors and `rhx_store_profile` bytes remain unchanged; only the
+new serving profile and temporal latest-cut horizon advance atomically with the
+Store's eventless boundary. Subsequent ordinary changes may produce a mixed
+RHXMAP02/RHXMAP03 graph under that explicitly admitted profile.
+
+The [compact-page architecture](Architecture.md#explicit-compact-ordinary-page-profile)
+owns codec bounds, ordinary-writer refusal before adoption and asymmetric
+release admission. Old-format recovery retains its old profile. Adopted backups
+retain the complete immutable adoption body, whose original physical target is
+historical evidence; restore rebinds current custody through the existing
+WorkspacePaths owner, not by rewriting that body. This representation does not
+alter BackupSet transport or grant disposal of the last useful resulting-format
+recovery.
+
 ### Private migration-seed artifact
 
 A retained migration seed is an independently copied staging derivative, not

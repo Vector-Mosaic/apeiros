@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +27,7 @@ from research_core.owner_content_projection import (
     project_delegated_capture_fields, project_delegated_fields,
     project_delegated_owner_fields, project_root_capture_fields,
     project_root_owner_fields, projection_profile_digest,
+    project_selected_owner_fields, project_selected_capture_fields,
 )
 from research_core.research_model import deep_thaw
 from research_core.workspace_store import _DIRECT_CHECKPOINT_UNRESOLVED_FIELDS
@@ -79,6 +82,130 @@ def owner_documents() -> dict[str, dict]:
 
 
 class OwnerContentProjectionTests(unittest.TestCase):
+    def test_selected_owner_projection_matches_complete_variants_for_every_field_subset(self):
+        for kind, original in owner_documents().items():
+            document = {**original, "extra_mathematics": 'Straße αλφα ctxh1/private {"proof":"literal"}'}
+            formal = [{"selected_bet_sha256": "c" * 64, "bet": "Formal Straße",
+                       "discriminator": "α", "purpose": "fixture", "context_retrieval_handle": "context:formal@1"}]
+            for variant in ("root", "delegated"):
+                if kind not in PROJECTION_FIELDS[variant]:
+                    continue
+                complete = (project_root_owner_fields(reference(kind), document) if variant == "root" else
+                    project_delegated_owner_fields(reference(kind), document, strategy_formal_requests=formal))
+                for size in range(1, len(SEARCH_FIELDS) + 1):
+                    for fields in itertools.combinations(SEARCH_FIELDS, size):
+                        with self.subTest(kind=kind, variant=variant, fields=fields):
+                            selected = project_selected_owner_fields(
+                                reference(kind), document, variant=variant, fields=fields,
+                                strategy_formal_requests=formal,
+                            )
+                            self.assertEqual(selected, {field: complete[field] for field in fields})
+
+    def test_selected_capture_projection_matches_metadata_only_complete_variants(self):
+        custody = capture()
+        cases = (
+            ("root", None, root_capture(), project_root_capture_fields(root_capture())),
+            ("delegated", None, None, project_delegated_capture_fields(custody)),
+            ("delegated", artifact(), None, project_delegated_artifact_fields(custody["capture_id"], artifact())),
+        )
+        for variant, selected_artifact, descriptor, complete in cases:
+            for size in range(1, len(SEARCH_FIELDS) + 1):
+                for fields in itertools.combinations(SEARCH_FIELDS, size):
+                    with self.subTest(variant=variant, artifact=selected_artifact, fields=fields):
+                        selected = project_selected_capture_fields(
+                            custody, variant=variant, fields=fields,
+                            root_descriptor=descriptor, artifact=selected_artifact,
+                        )
+                        self.assertEqual(selected, {field: complete[field] for field in fields})
+
+    def test_id_only_projection_validates_but_does_not_render_content(self):
+        with (
+            mock.patch("research_core.executive_orientation.semantic_owner_document", side_effect=AssertionError("root content rendered")),
+            mock.patch("research_core.mission_interface._readable_content", side_effect=AssertionError("delegated content rendered")),
+            mock.patch("research_core.mission_interface._readable_research_value", side_effect=AssertionError("Strategy content rendered")),
+        ):
+            for kind, document in owner_documents().items():
+                for variant in PROJECTION_FIELDS:
+                    if kind in PROJECTION_FIELDS[variant]:
+                        self.assertEqual(project_selected_owner_fields(
+                            reference(kind), document, variant=variant, fields=("id",), strategy_formal_requests=(),
+                        ), {"id": f"{kind}:fixture@2"})
+            for variant in ("root", "delegated"):
+                self.assertEqual(project_selected_capture_fields(
+                    capture(), variant=variant, fields=("id",),
+                    root_descriptor=root_capture() if variant == "root" else None,
+                ), {"id": "capture:fixture-capture"})
+
+    def test_selected_projection_keeps_unselected_source_validation(self):
+        cases = (
+            ("context", {"schema_version": 3}, ValueError),
+            ("context", {"owner_source_references": [{"reference": reference("branch")}]}, KeyError),
+            ("candidate", {"supporting_refs": [{"kind": "context", "identity": "c", "revision": "invalid",
+                "payload_sha256": "a" * 64, "selection": {"mode": "treatments", "treatment_ids": ["bridge"]}}]}, ValueError),
+            ("capture-annotation", {"annotation_id": "fixture"}, KeyError),
+            ("evidence", {"source_navigation": {"items": [{}]}}, KeyError),
+            ("evidence", {"subtype": "evidence_meaning", "subject": {"dependencies": [{
+                "kind": "context", "identity": "c", "revision": "invalid", "payload_sha256": "a" * 64,
+                "selection": {"mode": "treatments", "treatment_ids": ["bridge"]},
+            }]}}, ValueError),
+        )
+        for kind, document, error in cases:
+            for variant in ("root", "delegated"):
+                with self.subTest(kind=kind, variant=variant), self.assertRaises(error):
+                    project_selected_owner_fields(reference(kind), document, variant=variant, fields=("id",))
+        with self.assertRaisesRegex(ValueError, "formal selectors"):
+            project_selected_owner_fields(reference("strategy"), {}, variant="root", fields=("id",))
+        with self.assertRaises(ValueError):
+            project_selected_capture_fields({**capture(), "raw_body": "forbidden"}, variant="delegated", fields=("id",))
+        for binding in ({}, {"attempt_result_ref": {}, "raw_capture_ref": None},
+                        {"attempt_result_ref": {"attempt_id": "attempt", "attempt_state": "completed"}, "raw_capture_ref": {}}):
+            document = {"terminal_binding": binding}
+            with self.subTest(binding=binding), self.assertRaises(KeyError):
+                project_root_owner_fields(reference("session"), document)
+            with self.subTest(binding=binding), self.assertRaises(KeyError):
+                project_selected_owner_fields(reference("session"), document, variant="root", fields=("id",))
+
+    def test_selected_evidence_validation_does_not_expand_reserved_subject_fields(self):
+        document = {"subtype": "candidate_a1_triage", "subject": {"dependencies": [{
+            "kind": "context", "identity": "c", "revision": "invalid", "payload_sha256": "a" * 64,
+            "selection": {"mode": "treatments", "treatment_ids": ["bridge"]},
+        }]}}
+        # dependencies is not in this subtype's semantic subject projection;
+        # its exact reference plus selection is not a delegated edge either.
+        for variant in ("root", "delegated"):
+            complete = (project_root_owner_fields(reference("evidence"), document) if variant == "root" else
+                        project_delegated_owner_fields(reference("evidence"), document))
+            self.assertEqual(project_selected_owner_fields(
+                reference("evidence"), document, variant=variant, fields=("id",),
+            ), {"id": complete["id"]})
+
+    def test_capture_id_only_projection_retains_unselected_metadata_and_relationship_rejections(self):
+        malformed = []
+        empty_identity = capture()
+        empty_identity["capture_id"] = ""
+        malformed.append(empty_identity)
+        wrong_artifact = capture()
+        wrong_artifact["artifacts"][0]["ordinal"] = "invalid"
+        malformed.append(wrong_artifact)
+        broken_reference = capture()
+        broken_reference["completion"]["details"] = {
+            "kind": "evidence", "identity": "proof", "revision": "invalid", "payload_sha256": "a" * 64,
+        }
+        malformed.append(broken_reference)
+        wrong_lineage = capture()
+        wrong_lineage["native_lineage"] = {"parent_thread_id": "another", "child_thread_id": "child"}
+        malformed.append(wrong_lineage)
+        for custody in malformed:
+            # Establish that each is rejected by the former full-source route.
+            with self.subTest(capture=custody), self.assertRaises(ValueError):
+                project_delegated_capture_fields(custody)
+            for variant in ("root", "delegated"):
+                with self.subTest(variant=variant, capture=custody), self.assertRaises(ValueError):
+                    project_selected_capture_fields(
+                        custody, variant=variant, fields=("id",),
+                        root_descriptor=root_capture() if variant == "root" else None,
+                    )
+
     def test_profile_closes_every_existing_kind_field_and_default(self):
         self.assertEqual(ROOT_KINDS, ROOT_RETRIEVAL_KINDS)
         self.assertEqual(SEARCH_FIELDS, HISTORICAL_SEARCH_FIELDS)
@@ -158,6 +285,55 @@ class OwnerContentProjectionTests(unittest.TestCase):
         self.assertIn("evidence:recognized@1", delegated["relationships"])
         self.assertIn("evidence:background@1", delegated["relationships"])
         self.assertIn("/treatments/bridge/sources/0/reference", delegated["relationships"])
+        for variant, complete in (("root", fields), ("delegated", delegated)):
+            for size in range(1, len(SEARCH_FIELDS) + 1):
+                for selection in itertools.combinations(SEARCH_FIELDS, size):
+                    self.assertEqual(project_selected_owner_fields(
+                        reference("context"), document, variant=variant, fields=selection,
+                    ), {field: complete[field] for field in selection})
+
+    def test_selected_evidence_relationships_preserve_readable_navigation(self):
+        # The sealed search source is the owner document, not the exact-read
+        # sidecar. Exact readers add authenticated navigation after semantic
+        # projection, without passing its public handles through the generic
+        # readable-content filter (which deliberately removes internal handles).
+        document = owner_documents()["evidence"]
+        navigation = mission_retrieval.evidence_source_navigation(({
+            "source_ordinal": 0, "capture_id": "capture.fixture", "artifact_ordinal": 0,
+            "exact_scope": {"description": "Straße"},
+        },))
+        for variant in ("root", "delegated"):
+            complete = (project_root_owner_fields(reference("evidence"), document) if variant == "root"
+                        else project_delegated_owner_fields(reference("evidence"), document))
+            self.assertNotIn("source_navigation", complete["content"])
+            self.assertNotIn("capture-artifact:", complete["relationships"])
+            for selection in (("id",), ("relationships",), ("content",), ("content", "relationships")):
+                with self.subTest(variant=variant, selection=selection):
+                    self.assertEqual(project_selected_owner_fields(
+                        reference("evidence"), document, variant=variant, fields=selection,
+                    ), {field: complete[field] for field in selection})
+
+        readable = {**semantic_owner_document("evidence", document), "source_navigation": navigation}
+        item = {"id": "evidence:fixture@2", "kind": "evidence", "title": "fixture",
+                "readable_content": canonical_json_bytes(readable).decode("utf-8")}
+        self.assertEqual(MissionInterface._historical_document(item), readable)
+        self.assertEqual(MissionInterface._historical_explicit_edges(
+            item, ("capture_artifact",), authoritative_document=document,
+        ), ({"relationship_kind": "capture_artifact", "source_id": "evidence:fixture@2",
+             "target_id": "capture-artifact:capture.fixture#0",
+             "source_path": "/source_navigation/items/0/handle"},))
+
+        # Putting that derived sidecar into the sealed owner source is not an
+        # accepted workaround: complete and selected search keep its existing
+        # malformed-navigation rejection rather than indexing new authority.
+        contaminated = {**document, "source_navigation": navigation}
+        with self.assertRaises(KeyError):
+            project_delegated_owner_fields(reference("evidence"), contaminated)
+        for variant in ("root", "delegated"):
+            with self.subTest(contaminated_variant=variant), self.assertRaises(KeyError):
+                project_selected_owner_fields(
+                    reference("evidence"), contaminated, variant=variant, fields=("id",),
+                )
 
     def test_delegated_owner_and_annotation_relationship_parity(self):
         for kind, document in owner_documents().items():

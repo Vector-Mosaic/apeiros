@@ -30,6 +30,16 @@ def digest(value):
     return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
 
 
+def original_bridge(binding, descriptor, *, runtime_format=None):
+    from research_core.native_store import LEGACY_FORMAT_ID
+    runtime_format = binding["format_id"] if runtime_format is None else runtime_format
+    return SimpleNamespace(format_id=runtime_format,
+        profile_digest=descriptor["projection_profile_digest"] if runtime_format == binding["format_id"] else "0" * 64,
+        legacy_profile_digest=descriptor["projection_profile_digest"] if binding["format_id"] == LEGACY_FORMAT_ID else "1" * 64,
+        library_sha256=binding["native_sha256"],
+        profile_digest_for_format=Mock(side_effect=AssertionError("ordinary Store admission is not retained admission")))
+
+
 def completed_fixture():
     request = request_fixture()
     descriptor = {"contract_version": 1, "prototype": "rhx-index-v1",
@@ -51,6 +61,34 @@ def completed_fixture():
 
 
 class RetainedEvaluationTests(unittest.TestCase):
+    def test_target_profile_follows_exact_completed_format_not_runtime_default(self):
+        from research_core.native_store import FORMAT_ID, LEGACY_FORMAT_ID
+        for selected_format, runtime_format in ((LEGACY_FORMAT_ID, LEGACY_FORMAT_ID),
+                (LEGACY_FORMAT_ID, FORMAT_ID), (FORMAT_ID, FORMAT_ID)):
+            with self.subTest(format_id=selected_format, runtime_format=runtime_format):
+                request, descriptor, completion, binding = completed_fixture()
+                request["software"]["format_id"] = selected_format
+                completion.update(format_id=selected_format, request_sha256=request_digest(request))
+                binding.update(format_id=selected_format, request_sha256=request_digest(request),
+                    completion_sha256=digest(completion))
+                owner = SimpleNamespace(state={"built": True, "completion": completion,
+                    "components": {"closure": {"descriptor": descriptor}}}, connection=object())
+                bridge = original_bridge(binding, descriptor, runtime_format=runtime_format)
+                with patch.object(evaluation, "bridge_for", return_value=bridge):
+                    evaluation._bind_target(owner, binding)
+                    bridge.profile_digest_for_format.assert_not_called()
+                    with self.assertRaisesRegex(RebuildContractError, "format or physical profile"):
+                        evaluation._bind_target(owner, {**binding, "format_id": "unknown-format"})
+                    if runtime_format == selected_format:
+                        bridge.profile_digest = "0" * 64
+                    else:
+                        bridge.legacy_profile_digest = "0" * 64
+                    with self.assertRaisesRegex(RebuildContractError, "format or physical profile"):
+                        evaluation._bind_target(owner, binding)
+        with self.assertRaises(RebuildContractError):
+            evaluation._retained_profile_for_format(SimpleNamespace(format_id=LEGACY_FORMAT_ID,
+                profile_digest="b" * 64), FORMAT_ID)
+
     def test_binding_keeps_builder_native_and_evaluator_identity_distinct(self):
         request, descriptor, completion, binding = completed_fixture()
         self.assertNotEqual(binding["evaluator_release_sha"], completion["release_sha"])
@@ -58,7 +96,7 @@ class RetainedEvaluationTests(unittest.TestCase):
         self.assertEqual(validate_evaluation_binding(binding), binding)
         owner = SimpleNamespace(state={"built": True, "completion": completion,
             "components": {"closure": {"descriptor": descriptor}}}, connection=object())
-        bridge = SimpleNamespace(profile_digest=descriptor["projection_profile_digest"], library_sha256=binding["native_sha256"])
+        bridge = original_bridge(binding, descriptor)
         with patch.object(evaluation, "bridge_for", return_value=bridge):
             evaluation._bind_target(owner, binding)
             for key in ("completion_sha256", "index_descriptor_sha256", "native_sha256"):
@@ -99,6 +137,7 @@ class RetainedEvaluationTests(unittest.TestCase):
             stack.enter_context(patch.object(qualification.RetainedQualification, "_guard"))
             stack.enter_context(patch.object(qualification.RetainedQualification, "_bind_completion"))
             index = SimpleNamespace(connection=target, descriptor=descriptor,
+                profile_digest=descriptor["projection_profile_digest"],
                 bridge=SimpleNamespace(profile_digest=descriptor["projection_profile_digest"], library_sha256=binding["native_sha256"]))
             original = {"request_sha256": binding["request_sha256"], "completion_sha256": binding["completion_sha256"],
                 "target_descriptor": descriptor, "project_id": request["source"]["project_id"], "source_cut": 17,
@@ -187,7 +226,7 @@ class RetainedEvaluationTests(unittest.TestCase):
             original_result.write_bytes(b"original build result")
             layout = SimpleNamespace(workspace=SimpleNamespace(root=workspace, database=database),
                                      require_disk_headroom=Mock())
-            bridge = SimpleNamespace(profile_digest=descriptor["projection_profile_digest"], library_sha256=binding["native_sha256"])
+            bridge = original_bridge(binding, descriptor)
             store = SimpleNamespace(read_metadata=Mock(return_value={"project_id": request["source"]["project_id"],
                 "current_project_commit": 18, "canonical_authority_digest": request["source"]["canonical_authority_digest"]}))
             stack.enter_context(patch.object(evaluation, "_admit", return_value=(request, layout, state, binding, {})))
@@ -301,7 +340,7 @@ class RetainedEvaluationTests(unittest.TestCase):
             before = database.read_bytes()
             layout = SimpleNamespace(workspace=SimpleNamespace(root=root, database=database),
                                      work=root / "original-work", require_disk_headroom=Mock())
-            bridge = SimpleNamespace(profile_digest=descriptor["projection_profile_digest"], library_sha256=binding["native_sha256"])
+            bridge = original_bridge(binding, descriptor)
             stack.enter_context(patch.object(evaluation, "_admit", return_value=(request, layout, state, binding, {})))
             stack.enter_context(patch.object(evaluation, "open_target", side_effect=lambda *_a, **_k:
                 sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True, isolation_level=None)))

@@ -164,10 +164,13 @@ def _publication(source: sqlite3.Connection, binding: Mapping[str, Any],
             or not isinstance(binding["project_id"], str) or not binding["project_id"]):
         _fail("binding project or cuts differ")
     intro = dict(introduction)
+    # The authenticated introduction keeps its original construction format;
+    # a newer runtime does not relabel retained v2 publication history as v3.
     if (set(intro) != profile._WITNESS_FIELDS or _sha(intro) != binding["introduction_sha256"]
             or intro["project_id"] != binding["project_id"]
             or intro["source_project_commit"] != binding["source_cut"]
-            or intro["profile"] != profile.TAG or intro["format_id"] != profile.FORMAT_ID
+            or intro["profile"] != profile.TAG
+            or intro["format_id"] not in (profile.LEGACY_FORMAT_ID, profile.FORMAT_ID)
             or type(intro["contract_version"]) is not int or intro["contract_version"] != 1):
         _fail("authenticated introduction binding differs")
     old = _dict_row(source,

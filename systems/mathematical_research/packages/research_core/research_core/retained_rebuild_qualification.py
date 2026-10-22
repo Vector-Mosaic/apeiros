@@ -120,7 +120,7 @@ class RetainedQualification:
                     or "graph_reader" not in self.evaluation or graph_reader.binding != self.evaluation
                     or _raw(graph_reader.descriptor) != _raw(binding["target_descriptor"])
                     or graph_reader.library_sha256 != self.evaluation["graph_reader"]["native_sha256"]
-                    or graph_reader.profile_digest != self.index.bridge.profile_digest):
+                    or graph_reader.profile_digest != self.index.profile_digest):
                 _fail("separate graph reader differs from its exact evaluation")
         self.capability_sha256 = (binding["filesystem_capability_sha256"] if self.evaluation is None
                                   else self.evaluation["filesystem_capability_sha256"])
@@ -232,7 +232,16 @@ class RetainedQualification:
             _fail("qualification frozen extraction provenance differs")
 
     def _bind_completion(self):
+        from .retained_rebuild_native import configured_profile_digest
+
         row, binding, source = self.completion, self.binding, self.source_binding
+        # A retained completion identifies its own physical format. A newer
+        # dual-profile runtime must not reinterpret that history as its current
+        # construction profile, nor admit an arbitrary descriptor profile.
+        try:
+            profile_digest = configured_profile_digest(self.target, row["format_id"])
+        except (KeyError, ValueError):
+            _fail("completion native format is not admitted by the loaded runtime")
         if (_sha(row) != binding["completion_sha256"] or row["request_sha256"] != binding["request_sha256"]
                 or row["source_manifest_sha256"] != source["manifest_sha256"]
                 or row["source_database_sha256"] != source["database_sha256"]
@@ -241,7 +250,8 @@ class RetainedQualification:
                 or row["index_descriptor_sha256"] != _sha(binding["target_descriptor"])
                 or row["index_root_digest"] != binding["target_descriptor"].get("root_digest")
                 or row["projection_digest"] != projection_profile_digest()
-                or binding["target_descriptor"].get("projection_profile_digest") != self.index.bridge.profile_digest
+                or binding["target_descriptor"].get("projection_profile_digest") != profile_digest
+                or self.index.profile_digest != profile_digest
                 or row["native_sha256"] != self.index.bridge.library_sha256):
             _fail("completion differs from the exact request, source or native target")
 
@@ -275,7 +285,7 @@ class RetainedQualification:
         intro, source = self.introduction, self.source_binding
         if (set(intro) != profile._WITNESS_FIELDS or intro["contract_version"] != 1
                 or type(intro["contract_version"]) is not int or intro["profile"] != profile.TAG
-                or intro["format_id"] != profile.FORMAT_ID or self.completion["format_id"] != profile.FORMAT_ID
+                or intro["format_id"] != self.completion["format_id"]
                 or intro["native_sha256"] != self.index.bridge.library_sha256
                 or intro["request_sha256"] != self.binding["request_sha256"]
                 or intro["extraction_closure_sha256"] != self.binding["extraction_closure_sha256"]
@@ -286,7 +296,7 @@ class RetainedQualification:
                 ("canonical_authority_digest", "canonical_authority_digest")):
             if _raw(intro[intro_name]) != _raw(source[source_name]):
                 _fail("introduction differs from independently authenticated source")
-        descriptor = validate_descriptor(intro["initial_index_descriptor"], self.index.bridge.profile_digest)
+        descriptor = validate_descriptor(intro["initial_index_descriptor"], self.index.profile_digest)
         if descriptor["generation"] != 1 or _raw(descriptor) != _raw(self.binding["target_descriptor"]):
             _fail("introduction is not the exact initial native descriptor")
         physical = profile.physical_contract(self.target, allow_sealed_delete=True)
@@ -310,7 +320,8 @@ class RetainedQualification:
             _fail("introduction source tail differs from independent authentication")
         if _raw(self.frozen_extraction.publication_source_tail()["source_tail"]) != _raw(tail):
             _fail("frozen extraction tail differs from independent authentication")
-        request = profile._job_request(self.target, self.binding["request_sha256"], tail, self.index.bridge)
+        request = profile._job_request(self.target, self.binding["request_sha256"], tail, self.index.bridge,
+                                       format_id=intro["format_id"])
         if (_raw(request["source"]) != _raw(self.source_binding)
                 or request["software"]["filesystem_capability_sha256"] != self.binding["filesystem_capability_sha256"]
                 or request["software"]["release_sha"] != self.completion["release_sha"]):

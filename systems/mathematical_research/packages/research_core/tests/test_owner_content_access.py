@@ -18,6 +18,7 @@ from research_core import owner_content_access as access  # noqa: E402
 from research_core import owner_content_index as index  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.owner_content_index import OwnerContentIndex  # noqa: E402
+from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.owner_content_projection import (  # noqa: E402
     DELEGATED_FAMILY_KINDS, PROFILE_DIGEST, PROJECTION_FIELDS, ROOT_KINDS,
 )
@@ -149,6 +150,152 @@ class OwnerContentAccessTests(unittest.TestCase):
             self.assertEqual(len(page["items"]), page_size)
             self.assertNotEqual(page["next_after"], after)
             after = page["next_after"]
+
+    def test_selected_projection_handoff_contains_returned_fields_only_not_lookahead(self):
+        sources = tuple(self._source(f"evidence.{number}", content="Straße lemma") for number in range(3))
+        descriptor = self._bootstrap(sources)
+        for variant, scope in (("root", "current_at_cut"), ("delegated", "retained_history")):
+            handed = []
+            def receive(item, fields):
+                handed.append((item, fields))
+                with self.assertRaises(TypeError):
+                    fields["content"] = "changed"
+                with self.assertRaises(TypeError):
+                    item["reference"]["identity"] = "changed"
+            options = dict(projection_variant=variant, revision_scope=scope, query="STRASSE",
+                           fields=("content", "id"), selected_projection=receive, page_size=1)
+            first = self._query(descriptor, sources, **options)
+            self.assertTrue(first["has_more"])
+            self.assertEqual(len(handed), 1)
+            self.assertEqual(deep_thaw(handed[0][0]), first["items"][0])
+            self.assertEqual(dict(handed[0][1]), {field: sources[0].fields[variant][field]
+                                                for field in ("content", "id")})
+            self.assertNotIn("fields", first["items"][0])
+            self.assertEqual(set(first), {"items", "next_after", "has_more"})
+            continuation = first["next_after"]
+            handed.clear()
+            second = self._query(descriptor, sources, **options, after=continuation)
+            self.assertEqual(len(handed), 1)
+            self.assertEqual(deep_thaw(handed[0][0]), second["items"][0])
+            self.assertNotEqual(first["items"][0]["reference"], second["items"][0]["reference"])
+
+    def test_default_search_authenticates_only_selected_projection(self):
+        source = self._source()
+        descriptor = self._bootstrap((source,))
+        for variant, scope in (("root", "current_at_cut"), ("delegated", "retained_history")):
+            selected = access.AuthenticatedSearchProjection(
+                PROJECT, MISSION, source.reference, 1, 1,
+                {variant: {"content": source.fields[variant]["content"]}},
+            )
+            with (
+                patch.object(access, "read_authenticated_source", side_effect=AssertionError("complete read projection")),
+                patch.object(access, "read_authenticated_search_projection", return_value=selected) as reader,
+            ):
+                page = self._query(descriptor, authenticated_source=None,
+                                   projection_variant=variant, revision_scope=scope)
+            self.assertEqual([item["reference"] for item in page["items"]], [source.reference])
+            reader.assert_called_once_with(
+                self.connection, project_id=PROJECT, reference=source.reference,
+                indexed_origin_commit=1, projection_variant=variant, fields=("content",),
+            )
+
+    def test_selected_projection_handoff_rejects_changed_source_before_delivery(self):
+        source = self._source()
+        descriptor = self._bootstrap((source,))
+        deliveries = []
+        selected = access.AuthenticatedSearchProjection(
+            PROJECT, MISSION, source.reference, 1, 1, {"root": {"content": "different"}},
+        )
+        with patch.object(access, "read_authenticated_search_projection", return_value=selected):
+            with self.assertRaisesRegex(WorkspaceIntegrityError, "authorized source projection"):
+                self._query(descriptor, authenticated_source=None,
+                            selected_projection=lambda *args: deliveries.append(args))
+        self.assertEqual(deliveries, [])
+
+    def test_selected_capture_read_reuses_custody_and_renders_no_other_artifact(self):
+        from research_core import workspace_store
+        from research_core.owner_content_projection import project_delegated_artifact_fields
+
+        capture, _ = self._capture()
+        capture["artifacts"].append({"ordinal": 1, "role": "output", "logical_name": "other.txt", "blob_sha256": "b" * 64})
+        payload = {"record": {key: value for key, value in capture.items() if key != "artifacts"},
+                   "artifacts": capture["artifacts"]}
+        artifact = capture["artifacts"][1]
+        reference = {"kind": "capture-artifact", "identity": f"{capture['capture_id']}#1", "revision": 0,
+            "payload_sha256": hashlib.sha256(canonical_json_bytes({"capture_id": capture["capture_id"], "artifact": artifact})).hexdigest()}
+        expected = project_delegated_artifact_fields(capture["capture_id"], artifact)
+        with (
+            patch.object(workspace_store, "_validated_raw_capture_payload_and_origin_from_connection",
+                         return_value=(payload, 2)) as custody,
+            patch.object(access, "capture_source_projections", side_effect=AssertionError("all artifact projections")),
+        ):
+            result = access.read_authenticated_search_projection(
+                self.connection, project_id=PROJECT, reference=reference,
+                indexed_origin_commit=2, projection_variant="delegated", fields=("title",),
+            )
+        custody.assert_called_once_with(self.connection, project_id=PROJECT, capture_id=capture["capture_id"])
+        self.assertEqual(result.reference, reference)
+        self.assertEqual(result.fields, {"delegated": {"title": expected["title"]}})
+        with patch.object(workspace_store, "_validated_raw_capture_payload_and_origin_from_connection", return_value=(payload, 2)):
+            with self.assertRaisesRegex(WorkspaceIntegrityError, "exact custody"):
+                access.read_authenticated_search_projection(
+                    self.connection, project_id=PROJECT, reference={**reference, "payload_sha256": "0" * 64},
+                    indexed_origin_commit=2, projection_variant="delegated", fields=("title",),
+                )
+
+    def test_selected_strategy_id_read_keeps_formal_validation_without_selector_rendering(self):
+        from research_core import formal_session, mission_interface
+        from test_mission_frontier import _neutral_strategy_payload
+
+        document = dict(_neutral_strategy_payload(mission_id=MISSION, strategy_id="strategy.selected"))
+        row = {"predecessor_revision": 1, "created_actor": "fixture", "created_at": "2026-08-20T13:12:56Z"}
+        for malformed in (False, True):
+            selected_document = dict(document)
+            if malformed:
+                del selected_document["selected_bets"]
+            source = access.AuthenticatedOwnerDocument(
+                PROJECT, MISSION, "strategy", "strategy.selected", 2,
+                hashlib.sha256(canonical_json_bytes(selected_document)).hexdigest(), 4, selected_document, row,
+            )
+            with (
+                patch.object(access, "read_authenticated_owner_document", return_value=source),
+                patch.object(access, "owner_source_projection", side_effect=AssertionError("both full variants")),
+                patch.object(mission_interface, "_formal_request_projection", side_effect=AssertionError("unused selectors")),
+                patch.object(formal_session, "discover_formal_requests", wraps=formal_session.discover_formal_requests) as discover,
+            ):
+                if malformed:
+                    with self.assertRaises(ValueError):
+                        access.read_authenticated_search_projection(
+                            self.connection, project_id=PROJECT, reference=source.reference,
+                            indexed_origin_commit=4, projection_variant="root", fields=("id",),
+                        )
+                else:
+                    result = access.read_authenticated_search_projection(
+                        self.connection, project_id=PROJECT, reference=source.reference,
+                        indexed_origin_commit=4, projection_variant="root", fields=("id",),
+                    )
+                    self.assertEqual(result.fields, {"root": {"id": "strategy:strategy.selected@2"}})
+                    discover.assert_called_once()
+
+    def test_selected_evidence_read_keeps_current_head_origin_rejection(self):
+        from research_core import workspace_store
+
+        document = {"subtype": "evidence_meaning", "subject": {"mission_id": MISSION}}
+        source = access.AuthenticatedOwnerDocument(
+            PROJECT, MISSION, "evidence", "evidence.selected", 2,
+            hashlib.sha256(canonical_json_bytes(document)).hexdigest(), 4, document, {},
+        )
+        with (
+            patch.object(access, "read_authenticated_owner_document", return_value=source),
+            patch.object(workspace_store, "_validated_evidence_head_from_connection",
+                         return_value={"revision": 2, "project_commit_no": 3}) as head,
+            self.assertRaisesRegex(ValueError, "exact source origin"),
+        ):
+            access.read_authenticated_search_projection(
+                self.connection, project_id=PROJECT, reference=source.reference,
+                indexed_origin_commit=4, projection_variant="delegated", fields=("id",),
+            )
+        head.assert_called_once_with(self.connection, source.identity)
 
     @staticmethod
     def _capture(*, pending=True):
@@ -686,7 +833,7 @@ class OwnerContentAccessTests(unittest.TestCase):
             occurrence_reads.append((source_cut, occurrence))
             return pending if occurrence == 2 else covered
 
-        with patch.object(access, "read_authenticated_source", return_value=delegated) as custody_read:
+        with patch.object(access, "read_authenticated_capture_custody", return_value=(delegated.document, 2)) as custody_read:
             default_path = self._query(
                 descriptor, query="current_pending", source_project_commit=4,
                 authenticated_source=None, root_capture_projection=exact_occurrence,
@@ -695,7 +842,6 @@ class OwnerContentAccessTests(unittest.TestCase):
             self.assertEqual(default_path["items"][0]["capture_descriptor"], pending)
             custody_read.assert_called_once_with(
                 self.connection, project_id=PROJECT, reference=delegated.reference,
-                indexed_origin_commit=2,
             )
         self.assertEqual(occurrence_reads, [(4, 2)])
 

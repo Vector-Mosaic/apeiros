@@ -9,9 +9,11 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+#[path = "page_codec.rs"]
+mod codec;
 #[path = "pages_stream.rs"]
 mod stream;
 pub use stream::{edit_stream, EditScratch};
@@ -19,6 +21,16 @@ pub(crate) use stream::{edit_observed_stream, Assignment};
 
 pub type PageResult<T> = Result<T, String>;
 pub type Entry = (Vec<u8>, Vec<u8>);
+
+/// Selected by the authenticated native Manifest/profile, not by an ambient
+/// writer default or an individual stored page. Compact readers retain the
+/// legacy decoder; a legacy view never admits successor-format page bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageFormat {
+    #[default]
+    LegacyV2,
+    CompactV3,
+}
 
 pub const PAGE_TARGET_BYTES: usize = 16 * 1024;
 pub const MAX_PAGE_BYTES: usize = 1024 * 1024;
@@ -38,6 +50,11 @@ pub const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const MAGIC: &[u8; 8] = b"RHXMAP02";
 const HASH_DOMAIN: &[u8] = b"rhx.mutable-ordered-page.v2\0";
 pub const PAGE_HEADER_BYTES: usize = 22;
+// The bounded private edit record repeats the complete child Root and adds a
+// three-byte lifecycle wrapper per reference. Compact fanout may expose this
+// difference even though the final expanded page remains at most one MiB.
+pub const MAX_EDIT_SCRATCH_BYTES: usize = MAX_PAGE_BYTES
+    + 3 * ((MAX_PAGE_BYTES - PAGE_HEADER_BYTES) / 57);
 const HEADER_BYTES: usize = PAGE_HEADER_BYTES;
 const UNDERFULL_BYTES: usize = PAGE_TARGET_BYTES / 3;
 const MERGE_BYTES: usize = PAGE_TARGET_BYTES * 4 / 5;
@@ -73,6 +90,7 @@ pub trait PageIo {
     fn allocate(&mut self) -> PageResult<u64>;
     fn put(&mut self, id: u64, raw: Vec<u8>) -> PageResult<()>;
     fn retire(&mut self, id: u64) -> PageResult<()>;
+    fn page_format(&self) -> PageFormat { PageFormat::LegacyV2 }
     /// Only an immutable, single-query owner may supply authenticated residency.
     /// Mutable operations use the separate write_cache capability; audits use
     /// the default uncached path.
@@ -92,42 +110,95 @@ enum Page {
 
 const READ_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const READ_CACHE_ITEMS: usize = 1024;
+const WRITE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+const WRITE_CACHE_ITEMS: usize = 32 * 1024;
+
+struct CachedPage {
+    authority: Root,
+    page: Arc<Page>,
+    charge: usize,
+    used: bool,
+    previous: Option<u64>,
+    next: Option<u64>,
+}
 
 /// Authenticated ordinary pages for ONE immutable held read. The owner must
 /// discard this on return/error and never install it on a writer or audit.
 /// Whole Root authority is checked on every hit, not merely the physical ID.
-#[derive(Default)]
 pub struct ReadCache {
-    pages: BTreeMap<u64, (Root, Arc<Page>, usize, bool)>,
-    order: VecDeque<u64>,
+    pages: BTreeMap<u64, CachedPage>,
+    selected_format: Option<PageFormat>,
+    // The clock links live in the resident entries themselves. Removing an
+    // overwritten/retired ID is O(log n), not a scan of the whole clock, and
+    // cannot accumulate stale queue IDs under repeated stable-ID replacement.
+    first: Option<u64>,
+    last: Option<u64>,
     bytes: usize,
+    byte_limit: usize,
+    item_limit: usize,
     hits: u64,
     misses: u64,
     evictions: u64,
     peak_bytes: usize,
+    peak_items: usize,
+}
+impl Default for ReadCache {
+    fn default() -> Self { Self::with_limits(READ_CACHE_BYTES, READ_CACHE_ITEMS) }
 }
 impl ReadCache {
+    fn with_limits(byte_limit: usize, item_limit: usize) -> Self {
+        Self {
+            pages: BTreeMap::new(), selected_format: None, first: None, last: None, bytes: 0,
+            byte_limit, item_limit, hits: 0, misses: 0, evictions: 0,
+            peak_bytes: 0, peak_items: 0,
+        }
+    }
     pub fn clear(&mut self) {
-        self.pages.clear(); self.order.clear(); self.bytes = 0;
+        self.pages.clear(); self.selected_format = None; self.first = None; self.last = None; self.bytes = 0;
+    }
+    fn bind_format(&mut self, format: PageFormat) -> PageResult<()> {
+        if self.selected_format.is_some_and(|selected| selected != format) {
+            self.clear();
+            return Err(fail("page cache cannot cross selected storage profiles"));
+        }
+        self.selected_format = Some(format);
+        Ok(())
     }
     pub fn metrics(&self) -> (u64, u64, u64) { (self.hits, self.misses, self.evictions) }
     fn get(&mut self, root: &Root) -> PageResult<Option<Arc<Page>>> {
-        let Some((authority, page, _, used)) = self.pages.get_mut(&root.id) else {
+        let Some(entry) = self.pages.get_mut(&root.id) else {
             self.misses += 1;
             return Ok(None);
         };
-        if authority != root {
+        if entry.authority != *root {
             self.clear();
             return Err(fail("cached page differs from its entire child/root summary"));
         }
-        *used = true;
+        entry.used = true;
         self.hits += 1;
-        Ok(Some(page.clone()))
+        Ok(Some(entry.page.clone()))
+    }
+    fn unlink(&mut self, previous: Option<u64>, next: Option<u64>) {
+        if let Some(id) = previous {
+            self.pages.get_mut(&id).expect("ordinary cache previous entry").next = next;
+        } else { self.first = next; }
+        if let Some(id) = next {
+            self.pages.get_mut(&id).expect("ordinary cache next entry").previous = previous;
+        } else { self.last = previous; }
+    }
+    fn push_back(&mut self, id: u64) {
+        let entry = self.pages.get_mut(&id).expect("ordinary cache appended entry");
+        entry.previous = self.last;
+        entry.next = None;
+        if let Some(last) = self.last {
+            self.pages.get_mut(&last).expect("ordinary cache last entry").next = Some(id);
+        } else { self.first = Some(id); }
+        self.last = Some(id);
     }
     fn remove(&mut self, id: u64) -> bool {
-        if let Some((_, _, charge, _)) = self.pages.remove(&id) {
-            self.bytes -= charge;
-            self.order.retain(|old| *old != id);
+        if let Some(entry) = self.pages.remove(&id) {
+            self.unlink(entry.previous, entry.next);
+            self.bytes -= entry.charge;
             true
         } else { false }
     }
@@ -141,27 +212,33 @@ impl ReadCache {
             Page::Branch { children, .. } => children.capacity() * std::mem::size_of::<Root>()
                 + children.iter().map(root_bytes).sum::<usize>(),
         };
-        // Charge actual owned Vec capacities plus entry/queue/tree storage;
+        // Charge actual owned Vec capacities plus entry/clock/tree storage;
         // this is a charged residency bound, not a process RSS claim.
         let charge = payload + root_bytes(&root)
-            + std::mem::size_of::<(u64, (Root, Arc<Page>, usize, bool))>()
+            + std::mem::size_of::<(u64, CachedPage)>()
             + std::mem::size_of::<Page>() + 2 * std::mem::size_of::<usize>() + 128;
-        if charge > READ_CACHE_BYTES || self.pages.contains_key(&root.id) { return; }
-        while self.bytes + charge > READ_CACHE_BYTES || self.pages.len() >= READ_CACHE_ITEMS {
-            let old = self.order.pop_front().expect("ordinary read cache accounting");
+        if charge > self.byte_limit || self.item_limit == 0 || self.pages.contains_key(&root.id) { return; }
+        while self.bytes > self.byte_limit - charge || self.pages.len() >= self.item_limit {
+            let old = self.first.expect("ordinary cache accounting");
             let entry = self.pages.get_mut(&old).expect("ordinary read cache entry");
-            if entry.3 {
+            if entry.used {
                 // Bounded second chance keeps frequently read dictionary roots
                 // resident without an unbounded hit log or per-hit queue scan.
-                entry.3 = false; self.order.push_back(old); continue;
+                entry.used = false;
+                let (previous, next) = (entry.previous, entry.next);
+                self.unlink(previous, next);
+                self.push_back(old);
+                continue;
             }
-            let (_, _, size, _) = self.pages.remove(&old).unwrap();
-            self.bytes -= size; self.evictions += 1;
+            self.remove(old);
+            self.evictions += 1;
         }
         self.bytes += charge;
         self.peak_bytes = self.peak_bytes.max(self.bytes);
-        self.order.push_back(root.id);
-        self.pages.insert(root.id, (root, page, charge, false));
+        let id = root.id;
+        self.pages.insert(id, CachedPage { authority: root, page, charge, used: false, previous: None, next: None });
+        self.push_back(id);
+        self.peak_items = self.peak_items.max(self.pages.len());
     }
 }
 
@@ -170,26 +247,48 @@ impl ReadCache {
 /// stored authority is the entire current Root, not a stable physical ID alone.
 /// Storage/eviction accounting is shared with ReadCache, but the two public
 /// capabilities and lifetimes remain distinct. No audit installs either one.
-#[derive(Default)]
+/// The writer's larger charged working-set allowance is allocated on demand;
+/// it changes neither the immutable reader's limits nor the storage format.
 pub struct WriteCache {
     resident: ReadCache,
     decodes: u64,
+    // Encoded input bytes passed to the decoder, retained for comparison with
+    // previous releases. Expanded bytes are a distinct reconstruction measure.
     decoded_bytes: u64,
+    expanded_bytes: u64,
     invalidations: u64,
 }
+impl Default for WriteCache {
+    fn default() -> Self {
+        Self {
+            resident: ReadCache::with_limits(WRITE_CACHE_BYTES, WRITE_CACHE_ITEMS),
+            decodes: 0, decoded_bytes: 0, expanded_bytes: 0, invalidations: 0,
+        }
+    }
+}
 impl WriteCache {
+    #[cfg(test)]
+    fn with_limits(bytes: usize, items: usize) -> Self {
+        Self { resident: ReadCache::with_limits(bytes, items), ..Self::default() }
+    }
     pub fn clear(&mut self) { self.resident.clear(); }
     pub fn invalidate(&mut self, id: u64) {
         if self.resident.remove(id) { self.invalidations += 1; }
     }
-    pub fn metrics(&self) -> [(&'static str, u64); 7] {
+    /// Work counters accumulate; peak/limit gauges must be combined by maximum,
+    /// never summed across successive callback-local cache instances.
+    pub fn metrics(&self) -> [(&'static str, u64); 11] {
         [("ordinary_write_page_cache_hits", self.resident.hits),
          ("ordinary_write_page_cache_misses", self.resident.misses),
          ("ordinary_write_page_cache_evictions", self.resident.evictions),
          ("ordinary_write_page_cache_invalidations", self.invalidations),
          ("ordinary_write_page_decodes", self.decodes),
          ("ordinary_write_page_decoded_bytes", self.decoded_bytes),
-         ("ordinary_write_page_cache_peak_bytes", self.resident.peak_bytes as u64)]
+         ("ordinary_write_page_expanded_bytes", self.expanded_bytes),
+         ("ordinary_write_page_cache_peak_bytes", self.resident.peak_bytes as u64),
+         ("ordinary_write_page_cache_peak_entries", self.resident.peak_items as u64),
+         ("ordinary_write_page_cache_limit_bytes", self.resident.byte_limit as u64),
+         ("ordinary_write_page_cache_limit_entries", self.resident.item_limit as u64)]
     }
 }
 
@@ -282,6 +381,39 @@ pub fn bulk_branch_size_allowed(bytes: usize, children: usize) -> bool {
 }
 
 fn encode(id: u64, page: &Page) -> PageResult<(Vec<u8>, Root)> {
+    encode_for(PageFormat::LegacyV2, id, page)
+}
+
+fn expanded_page_bytes(page: &Page) -> PageResult<usize> { codec::expanded_bytes(page) }
+
+fn packing_page_bytes(format: PageFormat, page: &Page) -> PageResult<usize> {
+    if format == PageFormat::CompactV3 && matches!(page, Page::Branch { .. }) {
+        codec::encoded_bytes(page)
+    } else {
+        expanded_page_bytes(page)
+    }
+}
+
+fn encode_for(format: PageFormat, id: u64, page: &Page) -> PageResult<(Vec<u8>, Root)> {
+    if format == PageFormat::CompactV3 {
+        let raw = codec::encode(id, page)?;
+        let (height, count, first, last) = validate_page(page)?;
+        let (entries, leaf) = match page {
+            Page::Leaf(rows) => (rows.len(), true),
+            Page::Branch { children, .. } => (children.len(), false),
+        };
+        // Leaves keep their decoded write granularity. Front coding must not
+        // silently pack many more memberships into every sparsely touched leaf.
+        // Branches use compact bytes to gain fanout, with a separate hard bound
+        // on every fully reconstructed page enforced by the codec.
+        let packing_bytes = if leaf { expanded_page_bytes(page)? } else { raw.len() };
+        if !page_size_allowed(packing_bytes, entries, leaf) {
+            return Err(fail("compact page exceeds its packing envelope"));
+        }
+        let root = Root { id, digest: digest(&raw), count,
+            first: first.to_vec(), last: last.to_vec(), height };
+        return Ok((raw, root));
+    }
     if id == 0 {
         return Err(fail("zero page ID"));
     }
@@ -364,6 +496,21 @@ impl<'a> Decoder<'a> {
 }
 
 fn decode(id: u64, raw: &[u8]) -> PageResult<(Page, Root)> {
+    if raw.starts_with(codec::MAGIC) {
+        let page = codec::decode(id, raw)?;
+        let (height, count, first, last) = validate_page(&page)?;
+        let (entries, leaf) = match &page {
+            Page::Leaf(rows) => (rows.len(), true),
+            Page::Branch { children, .. } => (children.len(), false),
+        };
+        let packing_bytes = if leaf { expanded_page_bytes(&page)? } else { raw.len() };
+        if !page_size_allowed(packing_bytes, entries, leaf) {
+            return Err(fail("compact page exceeds its packing envelope"));
+        }
+        let root = Root { id, digest: digest(raw), count,
+            first: first.to_vec(), last: last.to_vec(), height };
+        return Ok((page, root));
+    }
     if raw.len() < HEADER_BYTES || raw.len() > MAX_PAGE_BYTES {
         return Err(fail("invalid encoded page length"));
     }
@@ -419,7 +566,7 @@ fn decode(id: u64, raw: &[u8]) -> PageResult<(Page, Root)> {
 
 fn digest(raw: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(HASH_DOMAIN);
+    hash.update(if raw.starts_with(codec::MAGIC) { codec::HASH_DOMAIN } else { HASH_DOMAIN });
     hash.update(raw);
     hash.finalize().into()
 }
@@ -427,13 +574,19 @@ fn digest(raw: &[u8]) -> [u8; 32] {
 fn load_shared<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Arc<Page>> {
     let result = (|| {
     validate_root(root)?;
+    let format = io.page_format();
     if let Some(cache) = io.read_cache() {
+        cache.bind_format(format)?;
         if let Some(page) = cache.get(root)? { return Ok(page); }
     }
     if let Some(cache) = io.write_cache() {
+        cache.resident.bind_format(format)?;
         if let Some(page) = cache.resident.get(root)? { return Ok(page); }
     }
     let raw = io.get(root.id)?;
+    if format == PageFormat::LegacyV2 && raw.starts_with(codec::MAGIC) {
+        return Err(fail("compact page is outside the selected legacy profile"));
+    }
     if let Some(cache) = io.write_cache() {
         cache.decodes += 1;
         cache.decoded_bytes += raw.len() as u64;
@@ -442,6 +595,9 @@ fn load_shared<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Arc<Pa
     // summary from that validation, and hashes the exact supplied bytes once.
     // No persistent "already trusted" flag can bypass a later body's checks.
     let (page, actual) = decode(root.id, &raw)?;
+    if let Some(cache) = io.write_cache() {
+        cache.expanded_bytes += expanded_page_bytes(&page)? as u64;
+    }
     if actual != *root {
         return Err(fail("loaded page differs from its entire child/root summary"));
     }
@@ -742,6 +898,29 @@ pub fn visit_after<I:PageIo+?Sized,F:FnMut(&[u8],&[u8])->PageResult<bool>>(
 fn row_size(row: &Entry) -> usize { 8 + row.0.len() + row.1.len() }
 fn child_size(child: &Root) -> usize { 57 + child.first.len() + child.last.len() }
 
+/// Exact compact contribution with the candidate page's predecessor. The
+/// fields are already bounded by Root/Summary validation before packing. A
+/// subgroup's first entry must be charged again with previous_last=None.
+fn branch_entry_bytes(format: PageFormat, previous_last: Option<&[u8]>, first: &[u8], last: &[u8]) -> PageResult<usize> {
+    check_key(first)?; check_key(last)?;
+    if format == PageFormat::LegacyV2 { return Ok(57 + first.len() + last.len()); }
+    codec::branch_fences_bytes(previous_last, first, last)
+}
+
+fn branch_sizes(format: PageFormat, children: &[Root]) -> PageResult<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+    let mut weights = Vec::with_capacity(children.len());
+    let mut expanded = Vec::with_capacity(children.len());
+    let mut resets = Vec::with_capacity(children.len());
+    for (i, child) in children.iter().enumerate() {
+        let prior = i.checked_sub(1).map(|n| children[n].last.as_slice());
+        let weight = branch_entry_bytes(format, prior, &child.first, &child.last)?;
+        let reset = branch_entry_bytes(format, None, &child.first, &child.last)?.checked_sub(weight)
+            .ok_or_else(|| fail("branch first-key reset underflow"))?;
+        weights.push(weight); expanded.push(child_size(child)); resets.push(reset);
+    }
+    Ok((weights, expanded, resets))
+}
+
 /// Checked encoded contribution, excluding the page header. The bulk assembler
 /// uses these same codec sizes to bound its pending page, not a row-count guess.
 pub fn bulk_leaf_entry_bytes(row: &Entry) -> PageResult<usize> {
@@ -769,7 +948,7 @@ pub fn bulk_leaf<I: PageIo + ?Sized>(io: &mut I, rows: Vec<Entry>) -> PageResult
     let page = Page::Leaf(rows);
     validate_page(&page)?;
     let id = io.allocate()?;
-    let (raw, root) = encode(id, &page)?;
+    let (raw, root) = encode_for(io.page_format(), id, &page)?;
     io.put(id, raw)?;
     Ok(root)
 }
@@ -781,12 +960,15 @@ pub fn bulk_branch<I: PageIo + ?Sized>(io: &mut I, children: Vec<Root>) -> PageR
     let bytes = children.iter().try_fold(HEADER_BYTES, |bytes, child| {
         bytes.checked_add(bulk_child_bytes(child)?).ok_or_else(|| fail("bulk branch size overflow"))
     })?;
-    if !bulk_branch_size_allowed(bytes, children.len()) { return Err(fail("bulk branch exceeds physical envelope")); }
     let height = children[0].height.checked_add(1).ok_or_else(|| fail("bulk branch height overflow"))?;
     let page = Page::Branch { height, children };
+    if bytes > MAX_PAGE_BYTES || !bulk_branch_size_allowed(packing_page_bytes(io.page_format(), &page)?,
+        match &page { Page::Branch { children, .. } => children.len(), _ => unreachable!() }) {
+        return Err(fail("bulk branch exceeds physical envelope"));
+    }
     validate_page(&page)?;
     let id = io.allocate()?;
-    let (raw, root) = encode(id, &page)?;
+    let (raw, root) = encode_for(io.page_format(), id, &page)?;
     io.put(id, raw)?;
     Ok(root)
 }
@@ -795,35 +977,87 @@ pub fn bulk_branch<I: PageIo + ?Sized>(io: &mut I, children: Vec<Root>) -> PageR
 /// before entry; each split minimizes the encoded-byte imbalance (lower index
 /// wins a tie). This preserves row order rather than sorting whole query output.
 fn partition(sizes: &[usize], leaf: bool) -> PageResult<Vec<(usize, usize)>> {
-    let mut prefix = Vec::with_capacity(sizes.len() + 1);
-    prefix.push(0usize);
-    for size in sizes {
-        prefix.push(prefix.last().unwrap().checked_add(*size).ok_or_else(|| fail("partition size overflow"))?);
+    partition_sized(sizes, sizes, &vec![0; sizes.len()], leaf)
+}
+
+struct PackingPrefixes {
+    bytes: Vec<usize>,
+    expanded: Vec<usize>,
+    resets: Vec<usize>,
+}
+impl PackingPrefixes {
+    fn new(weights: &[usize], expanded: &[usize], resets: &[usize]) -> PageResult<Self> {
+        if weights.len() != expanded.len() || weights.len() != resets.len() {
+            return Err(fail("packing size arrays differ"));
+        }
+        fn sums(sizes: &[usize]) -> PageResult<Vec<usize>> {
+            let mut prefix = Vec::with_capacity(sizes.len() + 1);
+            prefix.push(0usize);
+            for size in sizes {
+                prefix.push(prefix.last().unwrap().checked_add(*size)
+                    .ok_or_else(|| fail("partition size overflow"))?);
+            }
+            Ok(prefix)
+        }
+        Ok(Self { bytes: sums(weights)?, expanded: sums(expanded)?, resets: resets.to_vec() })
     }
-    fn visit(prefix: &[usize], lo: usize, hi: usize, leaf: bool, groups: &mut Vec<(usize, usize)>) {
-        if hi == lo { return; }
+    fn range(&self, lo: usize, hi: usize) -> PageResult<(usize, usize)> {
+        let bytes = HEADER_BYTES.checked_add(self.bytes[hi] - self.bytes[lo])
+            .and_then(|n| n.checked_add(self.resets[lo]))
+            .ok_or_else(|| fail("packing subgroup size overflow"))?;
+        let expanded = HEADER_BYTES.checked_add(self.expanded[hi] - self.expanded[lo])
+            .ok_or_else(|| fail("expanded subgroup size overflow"))?;
+        Ok((bytes, expanded))
+    }
+    fn legal(&self, lo: usize, hi: usize, leaf: bool) -> PageResult<bool> {
+        let (bytes, expanded) = self.range(lo, hi)?;
+        Ok(expanded <= MAX_PAGE_BYTES && page_size_allowed(bytes, hi - lo, leaf))
+    }
+}
+
+/// Each weight is relative to its original predecessor. `resets[lo]` restores
+/// the first entry's full fence at every split; expanded bytes independently
+/// bound the reconstructed representation. This prevents compressed fanout
+/// from hiding an unbounded decode or from undercharging a new page boundary.
+fn partition_sized(weights: &[usize], expanded: &[usize], resets: &[usize], leaf: bool) -> PageResult<Vec<(usize, usize)>> {
+    let prefix = PackingPrefixes::new(weights, expanded, resets)?;
+    fn visit(prefix: &PackingPrefixes, lo: usize, hi: usize, leaf: bool, groups: &mut Vec<(usize, usize)>) -> PageResult<()> {
+        if hi == lo { return Ok(()); }
         let minimum = if leaf { 1 } else { 2 };
-        if hi - lo < 2 * minimum || HEADER_BYTES + prefix[hi] - prefix[lo] <= PAGE_TARGET_BYTES {
+        let (bytes, expanded) = prefix.range(lo, hi)?;
+        if hi - lo < 2 * minimum || (bytes <= PAGE_TARGET_BYTES && expanded <= MAX_PAGE_BYTES) {
+            if !prefix.legal(lo, hi, leaf)? { return Err(fail("partition contains an over-limit indivisible group")); }
             groups.push((lo, hi));
-            return;
+            return Ok(());
         }
-        let total = prefix[hi] - prefix[lo];
-        let target = prefix[lo] + total / 2;
-        let mut cut = prefix[lo + 1..hi].partition_point(|x| *x < target) + lo + 1;
-        cut = cut.clamp(lo + minimum, hi - minimum);
-        if cut > lo + minimum {
-            let current = (prefix[cut] - prefix[lo]).abs_diff(prefix[hi] - prefix[cut]);
-            let previous = (prefix[cut - 1] - prefix[lo]).abs_diff(prefix[hi] - prefix[cut - 1]);
-            if previous <= current { cut -= 1; }
-        }
-        visit(prefix, lo, cut, leaf, groups);
-        visit(prefix, cut, hi, leaf, groups);
+        let cut = if !leaf && prefix.resets[lo..hi].iter().any(|reset| *reset != 0) {
+            // A long shared fence is stored afresh on BOTH sides of a split.
+            // The additive midpoint alone charges it only on the left and can
+            // create tiny two-child pages. Compare actual bounded subgroup
+            // bytes instead; this visits only this changed branch frontier.
+            let mut best = None;
+            for candidate in lo + minimum..=hi - minimum {
+                let difference = prefix.range(lo, candidate)?.0.abs_diff(prefix.range(candidate, hi)?.0);
+                if best.is_none_or(|(_, prior)| difference < prior) { best = Some((candidate, difference)); }
+            }
+            best.ok_or_else(|| fail("branch has no legal split position"))?.0
+        } else {
+            let total = prefix.bytes[hi] - prefix.bytes[lo];
+            let target = prefix.bytes[lo] + total / 2;
+            let mut cut = prefix.bytes[lo + 1..hi].partition_point(|x| *x < target) + lo + 1;
+            cut = cut.clamp(lo + minimum, hi - minimum);
+            if cut > lo + minimum {
+                let current = (prefix.bytes[cut] - prefix.bytes[lo]).abs_diff(prefix.bytes[hi] - prefix.bytes[cut]);
+                let previous = (prefix.bytes[cut - 1] - prefix.bytes[lo]).abs_diff(prefix.bytes[hi] - prefix.bytes[cut - 1]);
+                if previous <= current { cut -= 1; }
+            }
+            cut
+        };
+        visit(prefix, lo, cut, leaf, groups)?;
+        visit(prefix, cut, hi, leaf, groups)
     }
     let mut groups = Vec::new();
-    visit(&prefix, 0, sizes.len(), leaf, &mut groups);
-    if groups.iter().any(|&(lo, hi)| !page_size_allowed(HEADER_BYTES + prefix[hi] - prefix[lo], hi - lo, leaf)) {
-        return Err(fail("partition contains an over-limit indivisible group"));
-    }
+    visit(&prefix, 0, weights.len(), leaf, &mut groups)?;
     Ok(groups)
 }
 
@@ -835,8 +1069,9 @@ struct EditState {
 }
 
 fn write<I: PageIo + ?Sized>(io: &mut I, id: u64, page: Page, state: &mut EditState) -> PageResult<Root> {
-    let (raw, root) = encode(id, &page)?;
-    let underfull = raw.len() < UNDERFULL_BYTES
+    let (raw, root) = encode_for(io.page_format(), id, &page)?;
+    let packing_bytes = if matches!(&page, Page::Leaf(_)) { expanded_page_bytes(&page)? } else { raw.len() };
+    let underfull = packing_bytes < UNDERFULL_BYTES
         || matches!(&page, Page::Branch { children, .. } if children.len() == 1);
     if underfull { state.underfull.insert(id); }
     else { state.underfull.remove(&id); }
@@ -879,7 +1114,8 @@ fn write_branches<I: PageIo + ?Sized>(io: &mut I, old: Option<u64>, height: u8, 
         if let Some(id) = old { retire(io, id, state)?; }
         return Ok(Vec::new());
     }
-    let groups = partition(&children.iter().map(child_size).collect::<Vec<_>>(), false)?;
+    let (weights, expanded, resets) = branch_sizes(io.page_format(), &children)?;
+    let groups = partition_sized(&weights, &expanded, &resets, false)?;
     let mut roots = Vec::with_capacity(groups.len());
     let mut children = children.into_iter();
     for (i, (lo, hi)) in groups.into_iter().enumerate() {
@@ -894,30 +1130,32 @@ fn write_branches<I: PageIo + ?Sized>(io: &mut I, old: Option<u64>, height: u8, 
 /// fences; only that case may need additional local splits of this same pair.
 /// An oversized singleton leaf is indivisible, not an underflow failure.
 fn pair_groups(sizes: &[usize], leaf: bool) -> PageResult<Vec<(usize, usize)>> {
-    if sizes.is_empty() { return Err(fail("cannot balance an empty pair")); }
-    let total = sizes.iter().try_fold(0usize, |sum, size| sum.checked_add(*size))
-        .ok_or_else(|| fail("pair size overflow"))?;
-    let cannot_split = if leaf { sizes.len() < 2 } else { sizes.len() < 4 };
-    if HEADER_BYTES + total <= MERGE_BYTES || (cannot_split && page_size_allowed(HEADER_BYTES + total, sizes.len(), leaf)) {
-        return Ok(vec![(0, sizes.len())]);
+    pair_groups_sized(sizes, sizes, &vec![0; sizes.len()], leaf)
+}
+
+fn pair_groups_sized(weights: &[usize], expanded: &[usize], resets: &[usize], leaf: bool) -> PageResult<Vec<(usize, usize)>> {
+    if weights.is_empty() { return Err(fail("cannot balance an empty pair")); }
+    let prefix = PackingPrefixes::new(weights, expanded, resets)?;
+    let (total, _) = prefix.range(0, weights.len())?;
+    let cannot_split = if leaf { weights.len() < 2 } else { weights.len() < 4 };
+    if (total <= MERGE_BYTES || cannot_split) && prefix.legal(0, weights.len(), leaf)? {
+        return Ok(vec![(0, weights.len())]);
     }
-    let mut left = 0usize;
     let mut best: Option<(usize, usize)> = None;
-    for cut in 1..sizes.len() {
-        left += sizes[cut - 1];
-        let left_size = HEADER_BYTES + left;
-        let right_size = HEADER_BYTES + total - left;
-        let left_ok = page_size_allowed(left_size, cut, leaf);
-        let right_ok = page_size_allowed(right_size, sizes.len() - cut, leaf);
+    for cut in 1..weights.len() {
+        let (left_size, _) = prefix.range(0, cut)?;
+        let (right_size, _) = prefix.range(cut, weights.len())?;
+        let left_ok = prefix.legal(0, cut, leaf)?;
+        let right_ok = prefix.legal(cut, weights.len(), leaf)?;
         // Rare wide-fence branches may exceed target with only 2/3 references;
         // every actual split still gives both sides at least two children.
-        if !left_ok || !right_ok || (!leaf && (cut < 2 || sizes.len() - cut < 2)) { continue; }
+        if !left_ok || !right_ok || (!leaf && (cut < 2 || weights.len() - cut < 2)) { continue; }
         let difference = left_size.abs_diff(right_size);
         if best.is_none_or(|(_, prior)| difference < prior) { best = Some((cut, difference)); }
     }
-    if let Some((cut, _)) = best { return Ok(vec![(0, cut), (cut, sizes.len())]); }
+    if let Some((cut, _)) = best { return Ok(vec![(0, cut), (cut, weights.len())]); }
     if leaf { return Err(fail("no legal two-page leaf balance")); }
-    partition(sizes, false)
+    partition_sized(weights, expanded, resets, false)
 }
 
 fn balance_pair<I: PageIo + ?Sized>(
@@ -945,7 +1183,8 @@ fn balance_pair<I: PageIo + ?Sized>(
             // A changed unary descendant may only now have a sibling. Repair
             // this call's marked descendants, not every descendant in the map.
             let (a, descendants_changed) = rebalance_children(io, a, state)?;
-            let groups = pair_groups(&a.iter().map(child_size).collect::<Vec<_>>(), false)?;
+            let (weights, expanded, resets) = branch_sizes(io.page_format(), &a)?;
+            let groups = pair_groups_sized(&weights, &expanded, &resets, false)?;
             if groups.len() == 2 && groups[0].1 == old_cut && !descendants_changed {
                 // The concatenated entries are unchanged, so this cut is full
                 // page equality, including every descendant digest.
@@ -1127,6 +1366,25 @@ mod tests {
         let (raw, root) = encode(1, &page).unwrap();
         (Memory { next: 1, pages: [(1, raw)].into_iter().collect() }, root)
     }
+    fn cache_order(cache: &ReadCache) -> Vec<u64> {
+        let mut order = Vec::new();
+        let mut previous = None;
+        let mut next = cache.first;
+        while let Some(id) = next {
+            assert!(order.len() < cache.pages.len(), "clock cannot cycle or contain stale IDs");
+            let entry = cache.pages.get(&id).expect("every clock ID is resident");
+            assert_eq!(entry.previous, previous);
+            order.push(id);
+            previous = Some(id);
+            next = entry.next;
+        }
+        assert_eq!(previous, cache.last);
+        assert_eq!(order.len(), cache.pages.len(), "every resident has one clock position");
+        assert_eq!(cache.bytes, cache.pages.values().map(|entry| entry.charge).sum::<usize>());
+        assert!(cache.bytes <= cache.byte_limit && cache.pages.len() <= cache.item_limit);
+        assert!(cache.peak_bytes <= cache.byte_limit && cache.peak_items <= cache.item_limit);
+        order
+    }
     #[test]
     fn ordinary_read_cache_requires_entire_root_on_every_hit() {
         let (memory, root) = cache_fixture();
@@ -1179,11 +1437,11 @@ mod tests {
                 get(&mut held, Some(&root), b"one").unwrap();
                 assert!(held.cache.pages.len() <= READ_CACHE_ITEMS);
                 assert!(held.cache.bytes <= READ_CACHE_BYTES);
-                assert_eq!(held.cache.order.len(), held.cache.pages.len());
+                cache_order(&held.cache);
             }
             assert!(held.cache.evictions > 0);
             held.cache.clear();
-            assert!(held.cache.pages.is_empty() && held.cache.order.is_empty());
+            assert!(held.cache.pages.is_empty() && cache_order(&held.cache).is_empty());
             assert_eq!(held.cache.bytes, 0);
         }
     }
@@ -1197,6 +1455,9 @@ mod tests {
     impl WriteMemory {
         fn new(inner: Memory) -> Self {
             Self { inner, cache: WriteCache::default(), reads: 0, fail: None }
+        }
+        fn with_limits(inner: Memory, bytes: usize, items: usize) -> Self {
+            Self { inner, cache: WriteCache::with_limits(bytes, items), reads: 0, fail: None }
         }
         fn check(&mut self, operation: &'static str) -> PageResult<()> {
             if self.fail == Some(operation) {
@@ -1234,6 +1495,80 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_write_cache_has_distinct_bounded_writer_limits() {
+        let read = ReadCache::default();
+        assert_eq!((read.byte_limit, read.item_limit), (8 * 1024 * 1024, 1024));
+        let writer = WriteCache::default();
+        assert_eq!((writer.resident.byte_limit, writer.resident.item_limit), (256 * 1024 * 1024, 32768));
+        assert!(cache_order(&writer.resident).is_empty(), "budget does not preallocate pages");
+        let metrics: BTreeMap<_, _> = writer.metrics().into_iter().collect();
+        assert_eq!(metrics["ordinary_write_page_cache_limit_bytes"], WRITE_CACHE_BYTES as u64);
+        assert_eq!(metrics["ordinary_write_page_cache_limit_entries"], WRITE_CACHE_ITEMS as u64);
+        assert_eq!(metrics["ordinary_write_page_cache_peak_bytes"], 0);
+        assert_eq!(metrics["ordinary_write_page_cache_peak_entries"], 0);
+    }
+
+    #[test]
+    fn ordinary_write_cache_clock_preserves_second_chance_and_removable_order() {
+        let mut io = WriteMemory::with_limits(Memory::default(), 64 * 1024, 3);
+        let mut roots = Vec::new();
+        for id in 1..=4 {
+            let (raw, root) = encode(id, &Page::Leaf(vec![(b"one".to_vec(), vec![id as u8])])).unwrap();
+            io.inner.pages.insert(id, raw);
+            roots.push(root);
+        }
+        for root in &roots[..3] { load_shared(&mut io, root).unwrap(); }
+        assert_eq!(cache_order(&io.cache.resident), vec![1, 2, 3]);
+        load_shared(&mut io, &roots[0]).unwrap();
+        load_shared(&mut io, &roots[3]).unwrap();
+        assert_eq!(cache_order(&io.cache.resident), vec![3, 1, 4]);
+        assert_eq!(io.cache.resident.evictions, 1, "a hit gets one second chance");
+
+        // Raw replacement removes the head, retirement removes the middle,
+        // and invalidation removes the tail/last entry without stale IDs.
+        let (raw, replaced) = encode(3, &Page::Leaf(vec![(b"one".to_vec(), vec![9])])).unwrap();
+        io.put(3, raw).unwrap();
+        assert_eq!(cache_order(&io.cache.resident), vec![1, 4]);
+        load_shared(&mut io, &replaced).unwrap();
+        io.retire(4).unwrap();
+        assert_eq!(cache_order(&io.cache.resident), vec![1, 3]);
+        io.cache.invalidate(3);
+        io.cache.invalidate(999);
+        assert_eq!(cache_order(&io.cache.resident), vec![1]);
+        io.cache.invalidate(1);
+        assert!(cache_order(&io.cache.resident).is_empty());
+
+        for value in 0..2048u32 {
+            let (raw, root) = encode(1, &Page::Leaf(vec![(b"one".to_vec(), value.to_be_bytes().to_vec())])).unwrap();
+            io.put(1, raw).unwrap();
+            load_shared(&mut io, &root).unwrap();
+            assert_eq!(cache_order(&io.cache.resident), vec![1]);
+        }
+        let peak_bytes = io.cache.resident.peak_bytes;
+        io.cache.clear();
+        assert!(cache_order(&io.cache.resident).is_empty());
+        assert_eq!(io.cache.resident.bytes, 0);
+        assert_eq!(io.cache.resident.peak_bytes, peak_bytes, "clear preserves callback measurements");
+        assert_eq!(io.cache.resident.peak_items, 3);
+
+        // A full clock of hot entries gets exactly one pass before the oldest
+        // loses its second chance; a one-entry clock has the same semantics.
+        for items in [1, 3] {
+            let mut io = WriteMemory::with_limits(Memory::default(), 64 * 1024, items);
+            for (index, root) in roots.iter().take(items + 1).enumerate() {
+                let (raw, _) = encode(root.id, &Page::Leaf(vec![(b"one".to_vec(), vec![root.id as u8])])).unwrap();
+                io.inner.pages.insert(root.id, raw);
+                load_shared(&mut io, root).unwrap();
+                load_shared(&mut io, root).unwrap();
+                cache_order(&io.cache.resident);
+                assert_eq!(io.cache.resident.pages.len(), (index + 1).min(items));
+            }
+            assert_eq!(cache_order(&io.cache.resident), (2..=items as u64 + 1).collect::<Vec<_>>());
+            assert_eq!(io.cache.resident.evictions, 1);
+        }
+    }
+
+    #[test]
     fn ordinary_write_cache_reuses_shared_authenticated_pages_and_rejects_wrong_root() {
         let (memory, root) = cache_fixture();
         let mut io = WriteMemory::new(memory);
@@ -1256,6 +1591,7 @@ mod tests {
             get(&mut io, Some(&root), b"d").unwrap();
             assert!(get(&mut io, Some(&authority), b"d").is_err());
             assert!(io.cache.resident.pages.is_empty());
+            assert!(cache_order(&io.cache.resident).is_empty());
         }
         let mut cold = WriteMemory::new(io.inner);
         *cold.inner.pages.get_mut(&root.id).unwrap().last_mut().unwrap() ^= 1;
@@ -1287,6 +1623,7 @@ mod tests {
             };
             assert!(result.is_err());
             assert!(io.cache.resident.pages.is_empty(), "{operation}");
+            assert!(cache_order(&io.cache.resident).is_empty(), "{operation}");
         }
         get(&mut io, Some(&next), b"d").unwrap();
         assert!(edit(&mut io, Some(&next), &[Change {
@@ -1302,17 +1639,15 @@ mod tests {
     #[test]
     fn ordinary_write_cache_is_bounded_and_evicted_versions_reauthenticate() {
         for payload in [1, 100_000] {
-            let mut io = WriteMemory::new(Memory::default());
-            let count = if payload == 1 { READ_CACHE_ITEMS + 3 } else { 100 };
+            let mut io = WriteMemory::with_limits(Memory::default(), 256 * 1024, 8);
+            let count = if payload == 1 { 11 } else { 6 };
             let mut first = None;
             for id in 1..=count as u64 {
                 let (raw, root) = encode(id, &Page::Leaf(vec![(b"one".to_vec(), vec![7; payload])])).unwrap();
                 io.inner.pages.insert(id, raw);
                 get(&mut io, Some(&root), b"one").unwrap();
                 if first.is_none() { first = Some(root); }
-                assert!(io.cache.resident.pages.len() <= READ_CACHE_ITEMS);
-                assert!(io.cache.resident.bytes <= READ_CACHE_BYTES);
-                assert_eq!(io.cache.resident.order.len(), io.cache.resident.pages.len());
+                cache_order(&io.cache.resident);
             }
             let first = first.unwrap();
             assert!(io.cache.resident.evictions > 0);
@@ -1321,43 +1656,68 @@ mod tests {
             assert!(get(&mut io, Some(&first), b"one").is_err());
             assert!(io.cache.resident.pages.is_empty());
             assert_eq!(io.cache.resident.bytes, 0);
+            assert!(cache_order(&io.cache.resident).is_empty());
+            let metrics: BTreeMap<_, _> = io.cache.metrics().into_iter().collect();
+            assert!(metrics["ordinary_write_page_cache_peak_bytes"] > 0);
+            assert_eq!(metrics["ordinary_write_page_cache_peak_entries"], io.cache.resident.peak_items as u64);
+            assert_eq!(metrics["ordinary_write_page_cache_limit_bytes"], 256 * 1024);
+            assert_eq!(metrics["ordinary_write_page_cache_limit_entries"], 8);
+        }
+    }
+
+    #[test]
+    fn ordinary_write_cache_oversized_and_zero_budget_reads_remain_authenticated() {
+        let (memory, root) = cache_fixture();
+        for (bytes, items) in [(0, 8), (1024, 0), (1, 8)] {
+            let mut io = WriteMemory::with_limits(memory.clone(), bytes, items);
+            for _ in 0..2 {
+                assert_eq!(get(&mut io, Some(&root), b"d").unwrap(), Some(vec![2]));
+                assert!(cache_order(&io.cache.resident).is_empty());
+            }
+            assert_eq!((io.cache.decodes, io.reads), (2, 2));
+            *io.inner.pages.get_mut(&root.id).unwrap().last_mut().unwrap() ^= 1;
+            assert!(get(&mut io, Some(&root), b"outside").is_err());
+            assert!(cache_order(&io.cache.resident).is_empty());
         }
     }
 
     #[test]
     fn ordinary_write_cache_preserves_mutation_bytes_and_read_results() {
-        let mut uncached = Memory::default();
-        let mut cached = WriteMemory::new(Memory::default());
-        let mut plain = None;
-        let mut warm = None;
-        let batches = [
-            (0..800).map(|i| Change { key: key(i), expected: None, new: Some(vec![i as u8; 80]) }).collect::<Vec<_>>(),
-            (100..700).map(|i| Change { key: key(i), expected: Some(vec![i as u8; 80]), new: None }).collect(),
-            (50..100).map(|i| Change { key: key(i), expected: Some(vec![i as u8; 80]), new: Some(vec![1; 120]) }).collect(),
-        ];
-        for changes in batches {
-            plain = edit(&mut uncached, plain.as_ref(), &changes).unwrap();
-            warm = edit(&mut cached, warm.as_ref(), &changes).unwrap();
-            assert_eq!(plain, warm);
-            assert_eq!(uncached.next, cached.inner.next);
-            assert_eq!(uncached.pages, cached.inner.pages, "cache cannot change output bytes");
-            let root = warm.as_ref();
-            assert_eq!(scan(&mut uncached, plain.as_ref(), None, None, None, 1000).unwrap(),
-                scan(&mut cached, root, None, None, None, 1000).unwrap());
-            for i in [0, 50, 150, 699, 799, 900] {
-                assert_eq!(get(&mut uncached, plain.as_ref(), &key(i)).unwrap(), get(&mut cached, root, &key(i)).unwrap());
-                for reverse in [false, true] {
-                    assert_eq!(seek(&mut uncached, plain.as_ref(), Some(&key(i)), reverse, true).unwrap(),
-                        seek(&mut cached, root, Some(&key(i)), reverse, true).unwrap());
+        for (bytes, items) in [(WRITE_CACHE_BYTES, WRITE_CACHE_ITEMS), (64 * 1024, 3)] {
+            let mut uncached = Memory::default();
+            let mut cached = WriteMemory::with_limits(Memory::default(), bytes, items);
+            let mut plain = None;
+            let mut warm = None;
+            let batches = [
+                (0..800).map(|i| Change { key: key(i), expected: None, new: Some(vec![i as u8; 80]) }).collect::<Vec<_>>(),
+                (100..700).map(|i| Change { key: key(i), expected: Some(vec![i as u8; 80]), new: None }).collect(),
+                (50..100).map(|i| Change { key: key(i), expected: Some(vec![i as u8; 80]), new: Some(vec![1; 120]) }).collect(),
+            ];
+            for changes in batches {
+                plain = edit(&mut uncached, plain.as_ref(), &changes).unwrap();
+                warm = edit(&mut cached, warm.as_ref(), &changes).unwrap();
+                assert_eq!(plain, warm);
+                assert_eq!(uncached.next, cached.inner.next);
+                assert_eq!(uncached.pages, cached.inner.pages, "cache cannot change output bytes");
+                let root = warm.as_ref();
+                assert_eq!(scan(&mut uncached, plain.as_ref(), None, None, None, 1000).unwrap(),
+                    scan(&mut cached, root, None, None, None, 1000).unwrap());
+                for i in [0, 50, 150, 699, 799, 900] {
+                    assert_eq!(get(&mut uncached, plain.as_ref(), &key(i)).unwrap(), get(&mut cached, root, &key(i)).unwrap());
+                    for reverse in [false, true] {
+                        assert_eq!(seek(&mut uncached, plain.as_ref(), Some(&key(i)), reverse, true).unwrap(),
+                            seek(&mut cached, root, Some(&key(i)), reverse, true).unwrap());
+                    }
                 }
+                cache_order(&cached.cache.resident);
             }
+            assert!(cached.cache.resident.hits > 0);
+            assert!(cached.cache.invalidations > 0);
+            // A fresh callback earns its own proof; cache contents are not durable.
+            let mut fresh = WriteMemory::new(cached.inner);
+            get(&mut fresh, warm.as_ref(), &key(50)).unwrap();
+            assert!(fresh.cache.decodes > 0 && fresh.reads > 0);
         }
-        assert!(cached.cache.resident.hits > 0);
-        assert!(cached.cache.invalidations > 0);
-        // A fresh callback earns its own proof; cache contents are not durable.
-        let mut fresh = WriteMemory::new(cached.inner);
-        get(&mut fresh, warm.as_ref(), &key(50)).unwrap();
-        assert!(fresh.cache.decodes > 0 && fresh.reads > 0);
     }
     fn key(i: u32) -> Vec<u8> { i.to_be_bytes().to_vec() }
     fn changes(start: u32, end: u32) -> Vec<Change> {
@@ -1740,5 +2100,113 @@ mod tests {
         assert_eq!(&raw[..8], b"RHXMAP02");
         raw[..8].copy_from_slice(b"RHXMAP01");
         assert!(decode(1, &raw).is_err());
+    }
+
+    struct FormatMemory { inner: Memory, format: PageFormat }
+    impl PageIo for FormatMemory {
+        fn get(&mut self, id: u64) -> PageResult<Vec<u8>> { self.inner.get(id) }
+        fn allocate(&mut self) -> PageResult<u64> { self.inner.allocate() }
+        fn put(&mut self, id: u64, raw: Vec<u8>) -> PageResult<()> { self.inner.put(id, raw) }
+        fn retire(&mut self, id: u64) -> PageResult<()> { self.inner.retire(id) }
+        fn page_format(&self) -> PageFormat { self.format }
+    }
+    fn compact_rows(count: u32) -> Vec<Change> {
+        (0..count).map(|n| {
+            let mut key = vec![b'p'; 1600];
+            key.extend_from_slice(&n.to_be_bytes());
+            Change { key, expected: None, new: Some(vec![n as u8; 40]) }
+        }).collect()
+    }
+    #[test]
+    fn compact_pages_reduce_stored_bytes_and_branch_height_without_dense_leaves() {
+        let rows = compact_rows(300);
+        let mut legacy = Memory::default();
+        let old = edit(&mut legacy, None, &rows).unwrap().unwrap();
+        let mut compact = FormatMemory { inner: Memory::default(), format: PageFormat::CompactV3 };
+        let new = edit(&mut compact, None, &rows).unwrap().unwrap();
+        assert!(new.height < old.height);
+        assert!(compact.inner.pages.values().map(Vec::len).sum::<usize>()
+            < legacy.pages.values().map(Vec::len).sum::<usize>());
+        let mut old_leaf_counts = Vec::new();
+        for raw in legacy.pages.values() {
+            if let (Page::Leaf(entries), _) = decode(u64::from_le_bytes(raw[8..16].try_into().unwrap()), raw).unwrap() {
+                old_leaf_counts.push(entries.len());
+            }
+        }
+        let mut new_leaf_counts = Vec::new();
+        for raw in compact.inner.pages.values() {
+            assert!(raw.starts_with(codec::MAGIC));
+            let (page, _) = decode(u64::from_le_bytes(raw[8..16].try_into().unwrap()), raw).unwrap();
+            if let Page::Leaf(entries) = page {
+                assert!(HEADER_BYTES + entries.iter().map(row_size).sum::<usize>() <= PAGE_TARGET_BYTES);
+                new_leaf_counts.push(entries.len());
+            }
+        }
+        old_leaf_counts.sort(); new_leaf_counts.sort();
+        assert_eq!(new_leaf_counts, old_leaf_counts, "physical compression must not enlarge leaf write granularity");
+        assert_eq!(scan(&mut compact, Some(&new), None, None, None, 301).unwrap(),
+            scan(&mut legacy, Some(&old), None, None, None, 301).unwrap());
+    }
+    #[test]
+    fn compact_edit_keeps_cold_legacy_pages_and_legacy_reader_refuses_successor() {
+        let rows = compact_rows(100);
+        let mut original = Memory::default();
+        let old = edit(&mut original, None, &rows).unwrap().unwrap();
+        let mut compact = FormatMemory { inner: original.clone(), format: PageFormat::CompactV3 };
+        let change = Change { key: rows[55].key.clone(), expected: rows[55].new.clone(), new: Some(b"replacement".to_vec()) };
+        let next = edit(&mut compact, Some(&old), &[change.clone()]).unwrap().unwrap();
+        assert!(compact.inner.pages.values().any(|raw| raw.starts_with(MAGIC)));
+        assert!(compact.inner.pages.values().any(|raw| raw.starts_with(codec::MAGIC)));
+        assert_eq!(get(&mut compact, Some(&next), &change.key).unwrap(), change.new);
+        assert_eq!(get(&mut original, Some(&old), &change.key).unwrap(), change.expected);
+        let mut not_adopted = compact.inner.clone();
+        assert!(get(&mut not_adopted, Some(&next), &rows[0].key).is_err());
+        let mut collected = Vec::new();
+        audit(&mut compact, Some(&next), &mut BTreeSet::new(), 1000,
+            &mut |key, value| { collected.push((key.to_vec(), value.to_vec())); Ok(()) }).unwrap();
+        let mut expected = rows.iter().map(|r| (r.key.clone(), r.new.clone().unwrap())).collect::<Vec<_>>();
+        expected[55].1 = change.new.unwrap();
+        assert_eq!(collected, expected);
+    }
+    #[test]
+    fn compact_branch_partition_charges_first_fence_again_at_every_boundary() {
+        let children = (0..800u64).map(|i| {
+            let mut key = vec![b'p'; 2048]; key.extend_from_slice(&i.to_be_bytes());
+            Root { id:i+1, digest:[i as u8;32], count:1, first:key.clone(), last:key, height:0 }
+        }).collect::<Vec<_>>();
+        let (weights, expanded, resets) = branch_sizes(PageFormat::CompactV3, &children).unwrap();
+        assert!(resets.iter().skip(1).all(|reset| *reset > 2000));
+        let groups = partition_sized(&weights, &expanded, &resets, false).unwrap();
+        assert!(groups.len() > 1);
+        for (lo, hi) in groups {
+            let page = Page::Branch { height:1, children:children[lo..hi].to_vec() };
+            let (raw, root) = encode_for(PageFormat::CompactV3, 900, &page).unwrap();
+            assert_eq!(raw.len(), HEADER_BYTES + weights[lo..hi].iter().sum::<usize>() + resets[lo]);
+            assert!(expanded_page_bytes(&page).unwrap() <= MAX_PAGE_BYTES);
+            assert_eq!(decode(root.id, &raw).unwrap().1, root);
+        }
+    }
+    #[test]
+    fn selected_storage_format_is_checked_before_a_cached_page_hit() {
+        struct Cached { io: FormatMemory, cache: ReadCache }
+        impl PageIo for Cached {
+            fn get(&mut self, id:u64)->PageResult<Vec<u8>> { self.io.get(id) }
+            fn allocate(&mut self)->PageResult<u64> { self.io.allocate() }
+            fn put(&mut self,id:u64,raw:Vec<u8>)->PageResult<()> { self.io.put(id,raw) }
+            fn retire(&mut self,id:u64)->PageResult<()> { self.io.retire(id) }
+            fn page_format(&self)->PageFormat { self.io.format }
+            fn read_cache(&mut self)->Option<&mut ReadCache> { Some(&mut self.cache) }
+        }
+        let mut io = FormatMemory { inner:Memory::default(), format:PageFormat::CompactV3 };
+        let rows = compact_rows(3);
+        let root = edit(&mut io, None, &rows).unwrap().unwrap();
+        let mut held = Cached { io, cache:ReadCache::default() };
+        assert_eq!(get(&mut held, Some(&root), &rows[0].key).unwrap(), rows[0].new);
+        assert!(!held.cache.pages.is_empty());
+        held.io.format = PageFormat::LegacyV2;
+        assert!(get(&mut held, Some(&root), &rows[0].key).unwrap_err().contains("cross selected"));
+        assert!(held.cache.pages.is_empty());
+        // With no cache left, the actual page decoder admission still refuses.
+        assert!(get(&mut held, Some(&root), &rows[0].key).unwrap_err().contains("selected legacy"));
     }
 }

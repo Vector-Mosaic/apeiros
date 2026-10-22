@@ -23,13 +23,21 @@ import stat
 
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from . import workspace_schema as schema
-from .native_store import (FORMAT_ID, bridge_for, is_native_descriptor, validate_descriptor,
+from .native_store import (FORMAT_ID, LEGACY_FORMAT_ID, bridge_for, is_native_descriptor, validate_descriptor,
                           validate_reader_for_producer)
 from .owner_content_projection import projection_profile_digest
 
 TAG = "research-core-native-store-v1"
 COMMAND = "native_store_profile_introduction"
 RESULT = "native_store_profile_introduced"
+ADOPTION_COMMAND = "native_compact_page_profile_adoption"
+ADOPTION_RESULT = "native_compact_page_profile_adopted"
+_ADOPTION_FIELDS = frozenset({
+    "contract_version", "operation", "project_id", "root_identity", "source_tail",
+    "previous_index_descriptor", "original_witness_sha256", "source_format_id",
+    "target_format_id", "source_profile_digest", "target_profile_digest", "command_id",
+    "actor", "writer_epoch", "created_at", "qualification_sha256",
+})
 OMITTED_TABLES = frozenset({"owner_content_index_node"})
 WITNESS_DDL = (
     "CREATE TABLE rhx_store_profile(singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
@@ -63,6 +71,8 @@ class _DirectReadProofs:
     total_changes: int
     physical: dict = field(default_factory=dict)
     introduction: Mapping | None = None
+    adoption_checked: bool = False
+    adoption: Mapping | None = None
 
 
 _DIRECT_READ_PROOFS: ContextVar[_DirectReadProofs | None] = ContextVar(
@@ -122,7 +132,7 @@ def _direct_read_snapshot_proofs(connection):
             or not connection.in_transaction or (active is not None and active.connection is connection)):
         _fail("native proof reuse requires one owned read-only snapshot")
     proofs = _DirectReadProofs(connection, bridge,
-        (bridge.library_sha256, bridge.profile_digest, deepcopy(bridge.reader_admission),
+        (bridge.library_sha256, bridge.profile_digest, bridge.legacy_profile_digest, bridge.format_id, deepcopy(bridge.reader_admission),
          getattr(bridge, "installed_compatibility", None)),
         connection.total_changes)
     connection.set_authorizer(_immutable_read_authorizer)
@@ -142,7 +152,7 @@ def _direct_read_proofs(connection):
     if (not connection.in_transaction or connection.total_changes != proofs.total_changes
             or bridge is not proofs.bridge or bridge.connection is not connection
             or bridge.writer_admission is not None
-            or (bridge.library_sha256, bridge.profile_digest, bridge.reader_admission,
+            or (bridge.library_sha256, bridge.profile_digest, bridge.legacy_profile_digest, bridge.format_id, bridge.reader_admission,
                 getattr(bridge, "installed_compatibility", None)) != proofs.runtime_binding):
         _fail("native proof reuse lost its owned read snapshot")
     return proofs
@@ -300,7 +310,8 @@ def _validate_source_tail(value):
     return dict(value)
 
 
-def _job_request(connection, request_sha256, source_tail, bridge, *, producer_native_sha256=None):
+def _job_request(connection, request_sha256, source_tail, bridge, *, producer_native_sha256=None,
+                 format_id=LEGACY_FORMAT_ID):
     from .retained_rebuild_contract import MAX_REQUEST_BYTES, request_digest, validate_request
     row = connection.execute("SELECT request_sha256,length(CAST(request_json AS BLOB)) FROM rhx_rebuild_job WHERE singleton=1").fetchone()
     if row is None or row[0] != request_sha256 or not 0 < row[1] <= MAX_REQUEST_BYTES:
@@ -315,7 +326,7 @@ def _job_request(connection, request_sha256, source_tail, bridge, *, producer_na
             # The retained request binds semantic projection independently of
             # the native physical profile carried by its index descriptor.
             or request["software"]["projection_digest"] != projection_profile_digest()
-            or request["software"]["format_id"] != FORMAT_ID):
+            or request["software"]["format_id"] != format_id):
         _fail("publication request differs from its source, producer or projection")
     return request
 
@@ -404,18 +415,19 @@ def _verify_witness(connection):
     if (set(value) != _WITNESS_FIELDS or payload.text != row["witness_json"]
             or payload.sha256 != row["witness_sha256"]
             or type(value["contract_version"]) is not int or value["contract_version"] != 1
-            or value["profile"] != TAG or value["format_id"] != FORMAT_ID
+            or value["profile"] != TAG or value["format_id"] not in {LEGACY_FORMAT_ID, FORMAT_ID}
             or not _is_digest(value["native_sha256"])
             or not _is_digest(value["request_sha256"]) or not _is_digest(value["extraction_closure_sha256"])
             or type(value["source_project_commit"]) is not int or value["source_project_commit"] < 0
             or value["source_schema_contract"] != schema.registered_schema_contract(12)):
         _fail("witness fields, native artifact or original schema contract differ")
-    descriptor = validate_descriptor(value["initial_index_descriptor"], bridge.profile_digest)
+    descriptor = validate_descriptor(value["initial_index_descriptor"],
+                                     bridge.profile_digest_for_format(value["format_id"]))
     if descriptor["generation"] != 1:
         _fail("initial descriptor is not the native construction generation")
     source_tail = _verify_source_root_link(connection, value)
     _job_request(connection, value["request_sha256"], source_tail, bridge,
-                 producer_native_sha256=value["native_sha256"])
+                 producer_native_sha256=value["native_sha256"], format_id=value["format_id"])
     try:
         validate_reader_for_producer(bridge, value["native_sha256"])
     except ValueError as exc:
@@ -494,7 +506,7 @@ def _migration_provenance(connection, value, bridge):
     original = migration["original_witness"]
     if (not isinstance(original, Mapping) or set(original) != _WITNESS_FIELDS
             or type(original["contract_version"]) is not int or original["contract_version"] != 1
-            or original["profile"] != TAG or original["format_id"] != FORMAT_ID
+            or original["profile"] != TAG or original["format_id"] != LEGACY_FORMAT_ID
             or original["source_schema_contract"] != schema.registered_schema_contract(12)
             or any(not _is_digest(original[key]) for key in (
                 "native_sha256", "request_sha256", "extraction_closure_sha256"))
@@ -502,7 +514,7 @@ def _migration_provenance(connection, value, bridge):
             or original["request_sha256"] != value["request_sha256"]
             or original["extraction_closure_sha256"] != value["extraction_closure_sha256"]):
         _fail("original construction witness differs")
-    origin = validate_descriptor(original["initial_index_descriptor"], bridge.profile_digest)
+    origin = validate_descriptor(original["initial_index_descriptor"], bridge.legacy_profile_digest)
     if origin["generation"] != 1:
         _fail("retained construction witness is not generation one")
     original_tail = _verify_source_root_link(connection, original)
@@ -533,7 +545,7 @@ def _migration_provenance(connection, value, bridge):
             or any(seed_result[key] != seed_binding[key] for key in (
                 "executor_native_sha256", "executor_qualification_sha256"))):
         _fail("normalized seed provenance differs")
-    normalized = validate_descriptor(seed_result["descriptor"], bridge.profile_digest)
+    normalized = validate_descriptor(seed_result["descriptor"], bridge.legacy_profile_digest)
     normalization = seed_result["normalization"]
     normalization_fields = {"contract", "origin_descriptor", "descriptor", "project_id", "source_cut",
         "introduction_cut", "structural_digest", "page_writes", "blob_writes", "reference_writes",
@@ -569,8 +581,8 @@ def _migration_provenance(connection, value, bridge):
             or catchup["executor_native_sha256"] != value["native_sha256"]
             or catchup["seed_result_sha256"] != digest(seed_result)):
         _fail("migration publication differs from its completed catch-up")
-    before = validate_descriptor(catchup["descriptor"], bridge.profile_digest)
-    after = validate_descriptor(value["initial_index_descriptor"], bridge.profile_digest)
+    before = validate_descriptor(catchup["descriptor"], bridge.legacy_profile_digest)
+    after = validate_descriptor(value["initial_index_descriptor"], bridge.legacy_profile_digest)
     if (value["source_project_commit"] < original["source_project_commit"]
             or before["generation"] < normalized["generation"]
             or after["generation"] != before["generation"] + 1):
@@ -581,7 +593,7 @@ def _migration_provenance(connection, value, bridge):
 def _migrated_witness(connection, value, row, payload, bridge):
     if (set(value) != _MIGRATED_WITNESS_FIELDS or payload.text != row["witness_json"]
             or payload.sha256 != row["witness_sha256"] or value["profile"] != TAG
-            or value["format_id"] != FORMAT_ID or not _is_digest(value["native_sha256"])
+            or value["format_id"] != LEGACY_FORMAT_ID or not _is_digest(value["native_sha256"])
             or type(value["source_project_commit"]) is not int or value["source_project_commit"] < 0
             or value["source_schema_contract"] != schema.registered_schema_contract(12)):
         _fail("migrated witness fields, producer or source schema differ")
@@ -600,6 +612,7 @@ def verify_schema_contract(connection, *, allow_sealed_delete=False, schema_vers
     verified = physical_contract(connection, allow_sealed_delete=allow_sealed_delete)
     if _authenticated_witness(connection)["target_schema_contract"] != contract_value(verified):
         _fail("current physical schema differs from the introduction")
+    _authenticated_adoption(connection)
     return verified
 
 
@@ -622,13 +635,209 @@ def validate_cut_descriptor(connection, project_commit_no, descriptor):
     if native != (project_commit_no > value["source_project_commit"]):
         _fail("descriptor format differs from the authenticated introduction cut")
     if native:
-        validate_descriptor(descriptor, bridge_for(connection).profile_digest)
+        bridge = bridge_for(connection)
+        adoption = _authenticated_adoption(connection)
+        expected = (bridge.profile_digest if adoption is not None
+                    and project_commit_no > adoption["source_tail"]["project_commit"]
+                    else bridge.profile_digest_for_format(value["format_id"]))
+        validate_descriptor(descriptor, expected)
+
+
+def _authenticated_native_cut(connection, *, project_id, cut, expected_tail=None,
+                              full_envelope=False):
+    """Authenticate a post-introduction root6 cut without a profile recursion.
+
+    Ordinary proof uses the existing bounded root6 transition owner, including
+    exact writer and dependency/Capture bindings, without an unrelated command's
+    potentially large auxiliary inventory/result. The full envelope is reserved
+    for the bounded eventless adoption boundary and the actual stopped effect.
+    Disabling profile-dispatch recursion alone is never authentication.
+    """
+    from . import workspace_store as store
+    if type(cut) is not int or not 0 < cut < 2**63:
+        _fail("profile transition requires a bounded native source cut")
+    current = connection.execute("SELECT * FROM project_commit WHERE commit_no=?", (cut,)).fetchone()
+    if current is None or current["project_id"] != project_id:
+        _fail("profile transition lacks its exact native source cut")
+    physical = physical_contract(connection,
+        allow_sealed_delete=schema.connection_profile(connection).journal_mode == "delete")
+    bindings = store._root6_transition_bindings_at_cut(connection,
+        project_id=project_id, project_commit_no=cut, schema_contract=contract_value(physical),
+        _profile_anchor_schema=physical)
+    tail = _validate_source_tail(dict(project_id=project_id, project_commit=cut,
+        root_digest=current["root_digest"], transition_head_digest=current["transition_head_digest"],
+        canonical_authority_digest=current["canonical_authority_digest"], schema_version=12,
+        root_digest_version=6, current_dependency_root_digest=bindings.current_dependency_root_digest,
+        current_dependency_entry_count=bindings.current_dependency_entry_count,
+        capture_coverage_root_digest=bindings.capture_coverage.root_digest,
+        capture_coverage_entry_count=bindings.capture_coverage.entry_count))
+    if expected_tail is not None and tail != expected_tail:
+        _fail("profile transition source root or dependency/Capture commitments differ")
+    descriptor = validate_descriptor(bindings.owner_content_index)
+    journal = None
+    if full_envelope:
+        journal = store._validated_commit_envelope(connection, project_id=project_id,
+            commit_no=cut, _validate_root6_generation=False)
+        if journal is None or dict(journal.owner_content_index or {}) != descriptor:
+            _fail("profile transition differs from its complete command envelope")
+    return current, journal, tail, descriptor
+
+
+def _validate_adoption_body(value, bridge):
+    from . import workspace_store as store
+    if (not isinstance(value, Mapping) or set(value) != _ADOPTION_FIELDS
+            or type(value["contract_version"]) is not int or value["contract_version"] != 1
+            or value["operation"] != ADOPTION_COMMAND
+            or value["source_format_id"] != LEGACY_FORMAT_ID or value["target_format_id"] != FORMAT_ID
+            or value["source_profile_digest"] != bridge.legacy_profile_digest
+            or value["target_profile_digest"] != bridge.profile_digest
+            or bridge.format_id != FORMAT_ID
+            or type(value["writer_epoch"]) is not int or not 1 <= value["writer_epoch"] < 2**63
+            or any(type(value[key]) is not str or not value[key] or len(value[key]) > 4096
+                   for key in ("project_id", "root_identity", "command_id", "actor", "created_at"))
+            or any(not _is_digest(value[key]) for key in ("original_witness_sha256", "qualification_sha256"))
+            or len(store.canonical_payload(value).text.encode("utf-8")) > 16384):
+        _fail("compact-page adoption body differs from its closed profile binding")
+    tail = _validate_source_tail(value["source_tail"])
+    if tail["project_id"] != value["project_id"]:
+        _fail("compact-page adoption project differs from its source")
+    validate_descriptor(value["previous_index_descriptor"], bridge.legacy_profile_digest)
+    return value
+
+
+def _verify_adoption_boundary(connection, value, introduction):
+    from . import workspace_store as store
+    bridge = bridge_for(connection)
+    _validate_adoption_body(value, bridge)
+    if (introduction["format_id"] != LEGACY_FORMAT_ID
+            or store.canonical_payload(introduction).sha256 != value["original_witness_sha256"]
+            or value["source_tail"]["project_commit"] <= introduction["source_project_commit"]):
+        _fail("compact-page adoption changed its original construction witness")
+    old = value["source_tail"]["project_commit"]
+    _source, _source_journal, source_tail, previous = _authenticated_native_cut(connection,
+        project_id=value["project_id"], cut=old, expected_tail=value["source_tail"])
+    if previous != value["previous_index_descriptor"]:
+        _fail("compact-page adoption predecessor descriptor differs")
+    current, journal, tail, descriptor = _authenticated_native_cut(connection,
+        project_id=value["project_id"], cut=old + 1, full_envelope=True)
+    validate_descriptor(descriptor, bridge.profile_digest)
+    authorization = {"profile": TAG, "profile_adoption_sha256": store.canonical_payload(value).sha256}
+    request = store.canonical_payload({"command_kind": ADOPTION_COMMAND, **authorization})
+    if (descriptor["generation"] != previous["generation"] + 1
+            or any(journal.row[key] != value[key] for key in ("project_id", "command_id", "actor", "writer_epoch", "created_at"))
+            or journal.row["command_kind"] != ADOPTION_COMMAND or journal.row["request_digest"] != request.sha256
+            or journal.row["authorization_json"] != store.canonical_payload(authorization).text
+            or journal.row["canonical_effect"] != "none" or journal.changed_heads or journal.changed_head_rows
+            or journal.auxiliary_writes or journal.evidence_head_advances
+            or journal.result_payload_digest != store.canonical_payload(ADOPTION_RESULT).sha256
+            or any(tail[key] != source_tail[key] for key in (
+                "canonical_authority_digest", "current_dependency_root_digest", "current_dependency_entry_count",
+                "capture_coverage_root_digest", "capture_coverage_entry_count"))):
+        _fail("compact-page adoption differs from its eventless journal/result boundary")
+    writer = connection.execute("SELECT * FROM writer_epoch WHERE epoch=?", (value["writer_epoch"],)).fetchone()
+    expected = _publication_writer_values(value)
+    if (writer is None or any(writer[key] != item for key, item in expected.items())
+            or writer["row_digest"] != store._writer_digest(expected)):
+        _fail("compact-page adoption lacks its exact closed writer epoch")
+    return descriptor
+
+
+def _authenticated_adoption(connection):
+    """Authenticate the immutable capability from the current committed graph.
+
+    Historical operation target identity is retained, not compared to a restored
+    Store's new physical root. WorkspacePaths separately owns current custody.
+    """
+    proofs = _direct_read_proofs(connection)
+    if proofs is not None and proofs.adoption_checked:
+        return proofs.adoption
+    bridge = bridge_for(connection)
+    introduction = _authenticated_witness(connection)
+    if bridge.format_id == LEGACY_FORMAT_ID:
+        return None
+    metadata = connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
+    if metadata is None or metadata["project_id"] != introduction["project_id"]:
+        _fail("compact-page profile lacks its current Store lineage")
+    current, _journal, _tail, descriptor = _authenticated_native_cut(connection,
+        project_id=introduction["project_id"], cut=metadata["current_project_commit"])
+    if any(current[key] != metadata[other] for key, other in (
+            ("root_digest", "current_root_digest"), ("transition_head_digest", "transition_head_digest"),
+            ("canonical_authority_digest", "canonical_authority_digest"))):
+        _fail("compact-page profile current root differs from Store metadata")
+    bridge.admitted_profile_digest(descriptor)
+    value = bridge.call("rhx_read", descriptor, {"op": "profile_adoption"})
+    if value is None:
+        if descriptor["projection_profile_digest"] != bridge.profile_digest_for_format(introduction["format_id"]):
+            _fail("successor native profile has no authenticated adoption")
+    else:
+        _verify_adoption_boundary(connection, value, introduction)
+        if (descriptor["projection_profile_digest"] != bridge.profile_digest
+                or metadata["current_project_commit"] <= value["source_tail"]["project_commit"]):
+            _fail("compact-page adoption is outside the serving lineage")
+    if proofs is not None:
+        proofs.adoption, proofs.adoption_checked = value, True
+    return value
+
+
+def adopt_compact_page_profile(connection, *, source_metadata, command_id, actor, created_at):
+    """Append one lossless profile transition within the caller's stopped txn.
+
+    No construction witness, old journal or scientific head is rewritten. Only
+    the authenticated current manifest/profile and one eventless cut advance.
+    The owning WorkspaceStore method supplies exclusion, exact-cut comparison,
+    rollback and outer COMMIT; native finalization never commits by itself.
+    """
+    from . import workspace_store as store
+    bridge = bridge_for(connection)
+    qualification = bridge.profile_adoption_qualification()
+    old = dict(source_metadata)
+    metadata = connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
+    if (not connection.in_transaction or metadata is None or dict(metadata) != old
+            or (old["schema_version"], old["root_digest_version"], old["operating_mode"]) != (12, 6, "mission_runtime")
+            or old["current_writer_epoch"] is not None or old["lifecycle"] not in {"offline", "quiesced"}
+            or connection.execute("SELECT 1 FROM writer_epoch WHERE lifecycle IN ('active','draining') LIMIT 1").fetchone() is not None):
+        _fail("compact-page adoption requires its exact inactive source transaction")
+    introduction = _authenticated_witness(connection)
+    if _authenticated_adoption(connection) is not None:
+        _fail("compact-page profile was already adopted; reconcile the original operation")
+    _source, _journal, source_tail, previous = _authenticated_native_cut(connection,
+        project_id=old["project_id"], cut=old["current_project_commit"], full_envelope=True)
+    if (introduction["format_id"] != LEGACY_FORMAT_ID
+            or previous["projection_profile_digest"] != bridge.legacy_profile_digest):
+        _fail("compact-page adoption requires the exact legacy native predecessor")
+    tail = store._validated_writer_epoch_tail(connection, project_id=old["project_id"])
+    epoch = (int(tail["epoch"]) if tail is not None else 0) + 1
+    value = dict(contract_version=1, operation=ADOPTION_COMMAND, project_id=old["project_id"],
+        root_identity=old["root_identity"], source_tail=source_tail, previous_index_descriptor=previous,
+        original_witness_sha256=store.canonical_payload(introduction).sha256,
+        source_format_id=LEGACY_FORMAT_ID, target_format_id=FORMAT_ID,
+        source_profile_digest=bridge.legacy_profile_digest, target_profile_digest=bridge.profile_digest,
+        command_id=command_id, actor=actor, writer_epoch=epoch, created_at=created_at,
+        qualification_sha256=qualification)
+    _validate_adoption_body(value, bridge)
+    descriptor = validate_descriptor(bridge.call("rhx_profile_adopt", value), bridge.profile_digest)
+    if descriptor["generation"] != previous["generation"] + 1:
+        _fail("compact-page adoption native generation differs")
+    writer = _publication_writer_values(value)
+    connection.execute("INSERT INTO writer_epoch(" + ",".join((*store._WRITER_DIGEST_COLUMNS, "row_digest")) + ") "
+        "VALUES(" + ",".join("?" for _ in range(len(store._WRITER_DIGEST_COLUMNS) + 1)) + ")",
+        (*(writer[key] for key in store._WRITER_DIGEST_COLUMNS), store._writer_digest(writer)))
+    publication = {**value, "initial_index_descriptor": descriptor,
+        "target_schema_contract": contract_value(physical_contract(connection))}
+    _append_introduction(connection, old, publication, store.canonical_payload(value).sha256,
+                         source_tail, adoption=True)
+    bridge.call("rhx_finalize", previous, descriptor)
+    if _authenticated_adoption(connection) != value:
+        _fail("compact-page adoption readback differs")
+    return {"adoption": value, "descriptor": descriptor,
+            "project_commit": old["current_project_commit"] + 1}
 
 
 def index(connection, descriptor, *, source_cut=None):
     if not has_profile(connection):
         _fail("native index has no persisted physical profile")
     _authenticated_witness(connection)
+    _authenticated_adoption(connection)
     from .native_store import NativeIndex
     return NativeIndex(bridge_for(connection), descriptor, source_cut=source_cut)
 
@@ -709,13 +918,13 @@ def publish_profile(connection, *, source_metadata, source_schema, frozen_extrac
         if source_tail[key] != old[column]:
             _fail("frozen extraction names another original source cut")
     bridge = bridge_for(connection)
-    _job_request(connection, handoff["request_sha256"], source_tail, bridge)
+    _job_request(connection, handoff["request_sha256"], source_tail, bridge, format_id=bridge.format_id)
     descriptor = validate_descriptor(descriptor, bridge.profile_digest)
     if descriptor["generation"] != 1:
         _fail("publication requires the completed initial generation")
     connection.execute(WITNESS_DDL)
     target = physical_contract(connection)
-    value = dict(contract_version=1, profile=TAG, format_id=FORMAT_ID,
+    value = dict(contract_version=1, profile=TAG, format_id=bridge.format_id,
         native_sha256=bridge.library_sha256, project_id=old["project_id"],
         source_project_commit=old["current_project_commit"], source_root_digest=old["current_root_digest"],
         source_transition_head_digest=old["transition_head_digest"], source_schema_contract=contract_value(source_schema),
@@ -838,7 +1047,7 @@ def publish_migrated_profile(connection, *, source_metadata, source_schema,
             or canonical_original.sha256 != current_row["witness_sha256"]
             or canonical_original.sha256 != seed_result["witness_sha256"]):
         _fail("retained original witness changed before migration publication")
-    previous = validate_descriptor(saved_result["descriptor"], bridge.profile_digest)
+    previous = validate_descriptor(saved_result["descriptor"], bridge.legacy_profile_digest)
     manifest, _next_page = seed._manifest(connection)
     if hashlib.sha256(manifest).hexdigest() != previous["root_digest"]:
         _fail("completed catch-up descriptor differs from its durable native manifest")
@@ -858,8 +1067,8 @@ def publish_migrated_profile(connection, *, source_metadata, source_schema,
     descriptor = validate_descriptor(native._apply_delta_stream(bridge.save_content, previous,
         OwnerContentDelta(), store_cut={"project_id": old["project_id"],
             "previous": old["current_project_commit"], "target": old["current_project_commit"] + 1}),
-        bridge.profile_digest)
-    value = dict(contract_version=2, profile=TAG, format_id=FORMAT_ID,
+        bridge.legacy_profile_digest)
+    value = dict(contract_version=2, profile=TAG, format_id=LEGACY_FORMAT_ID,
         native_sha256=bridge.library_sha256, project_id=old["project_id"],
         source_project_commit=old["current_project_commit"], source_root_digest=old["current_root_digest"],
         source_transition_head_digest=old["transition_head_digest"], source_schema_contract=contract_value(source_schema),
@@ -890,19 +1099,22 @@ def _publication_writer_values(value):
         created_at=value["created_at"], closed_at=value["created_at"])
 
 
-def _append_introduction(connection, old, value, witness_digest, binding):
+def _append_introduction(connection, old, value, witness_digest, binding, *, adoption=False):
     from . import workspace_store as store
     commit = old["current_project_commit"] + 1
-    authorization = store.canonical_payload({"profile": TAG, "witness_sha256": witness_digest})
-    request = store.canonical_payload({"command_kind": COMMAND, "profile": TAG, "witness_sha256": witness_digest})
+    command = ADOPTION_COMMAND if adoption else COMMAND
+    result_value = ADOPTION_RESULT if adoption else RESULT
+    authorization_value = {"profile": TAG, ("profile_adoption_sha256" if adoption else "witness_sha256"): witness_digest}
+    authorization = store.canonical_payload(authorization_value)
+    request = store.canonical_payload({"command_kind": command, **authorization_value})
     empty = store.canonical_payload([])
     journal = dict(sequence_no=commit, project_id=value["project_id"], project_commit_no=commit,
-        command_id=value["command_id"], command_kind=COMMAND, request_digest=request.sha256,
+        command_id=value["command_id"], command_kind=command, request_digest=request.sha256,
         actor=value["actor"], writer_epoch=value["writer_epoch"], changed_heads=[],
         auxiliary_writes_digest=empty.sha256, evidence_head_advances_digest=empty.sha256,
         authorization_digest=authorization.sha256, canonical_effect="none",
         predecessor_digest=old["transition_head_digest"], created_at=value["created_at"],
-        result_payload_digest=store.canonical_payload(RESULT).sha256, changed_head_rows_digest=empty.sha256,
+        result_payload_digest=store.canonical_payload(result_value).sha256, changed_head_rows_digest=empty.sha256,
         current_dependency_root_digest=binding["current_dependency_root_digest"],
         current_dependency_entry_count=binding["current_dependency_entry_count"],
         capture_coverage_root_digest=binding["capture_coverage_root_digest"],
@@ -923,7 +1135,7 @@ def _append_introduction(connection, old, value, witness_digest, binding):
         authorization_json=authorization.text, owner_content_index_json=store.canonical_payload(value["initial_index_descriptor"]).text,
         digest_sha256=digest)
     connection.execute(f"INSERT INTO transition_journal({','.join(row)}) VALUES({','.join('?' for _ in row)})", tuple(row.values()))
-    result = store.canonical_payload(dict(result=RESULT, project_commit=commit, root_digest=root,
+    result = store.canonical_payload(dict(result=result_value, project_commit=commit, root_digest=root,
         transition_digest=digest, changed_heads=[], auxiliary_writes_digest=empty.sha256,
         evidence_head_advances_digest=empty.sha256, auxiliary_write_count=0, canonical_effect="none"))
     connection.execute("INSERT INTO command_result(command_id,actor,request_digest,writer_epoch,result_digest,result_json,project_commit_no,created_at) VALUES(?,?,?,?,?,?,?,?)",

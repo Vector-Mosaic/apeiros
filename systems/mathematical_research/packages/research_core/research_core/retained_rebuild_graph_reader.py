@@ -7,12 +7,16 @@ the independent verifier database remains the sole durable progress owner.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
+import hashlib
+import json
 import os
 from pathlib import Path
 import sqlite3
 
 from .json_support import canonical_json_bytes, loads_strict_json_object
-from .native_store import NativeConnection, NativeIndex, validate_descriptor
+from .native_store import FORMAT_ID, LEGACY_FORMAT_ID, NativeConnection, validate_descriptor
+from .operation_timing import operation_timing_stage
 from .retained_rebuild_contract import (
     EVALUATION_GRAPH_BINDING_SCHEMA, RebuildContractError, _HEX40, _HEX64,
     _SYMBOL, _hex, _object, request_digest, validate_id, validate_evaluation_binding,
@@ -56,7 +60,6 @@ def validate_graph_reader_qualification(value):
 def admit_graph_reader(binding, request):
     """Authenticate fixed prepared siblings, not a caller-selected library path."""
     from .retained_rebuild_evaluation import _read_control
-    from .native_store import FORMAT_ID
     from .owner_content_projection import projection_profile_digest
 
     binding = validate_evaluation_binding(binding)
@@ -86,13 +89,23 @@ def admit_graph_reader(binding, request):
         "algorithm_id": request["software"]["algorithm_id"], "projection_digest": request["software"]["projection_digest"]}
     if (receipt_sha != selected["qualification_sha256"] or any(receipt[name] != value for name, value in expected.items())
             or expected["builder_native_sha256"] != request["software"]["native_sha256"]
-            or expected["format_id"] != FORMAT_ID or expected["format_id"] != request["software"]["format_id"]
+            or expected["format_id"] not in (LEGACY_FORMAT_ID, FORMAT_ID)
+            or expected["format_id"] != request["software"]["format_id"]
             or expected["algorithm_id"] != ALGORITHM_ID or expected["projection_digest"] != projection_profile_digest()):
         raise RebuildContractError("graph reader qualification differs from the original artifact or reader")
     capabilities = software.get("capabilities")
     if not isinstance(capabilities, dict) or any(capabilities.get(name) != expected[name]
-            for name in ("format_id", "algorithm_id", "projection_digest")):
+            for name in ("algorithm_id", "projection_digest")):
         raise RebuildContractError("graph reader prepared format or projection differs")
+    native_format = capabilities.get("format_id")
+    readable = capabilities.get("readable_format_ids", [native_format])
+    # Historical prepared receipts bind only their single stated format. A
+    # successor may advertise dual reading, but the separate qualification
+    # still binds exactly the original artifact's requested format/profile.
+    allowed = ([LEGACY_FORMAT_ID],) if native_format == LEGACY_FORMAT_ID else (
+        [FORMAT_ID], [LEGACY_FORMAT_ID, FORMAT_ID]) if native_format == FORMAT_ID else ()
+    if readable not in allowed or expected["format_id"] not in readable:
+        raise RebuildContractError("graph reader prepared readable formats differ")
     library = root / "librh_index_engine_prototype.so"
     entry = _plain(library)
     if os.name != "posix" or entry.st_uid != 0 or entry.st_mode & 0o222:
@@ -103,12 +116,15 @@ def admit_graph_reader(binding, request):
 class GraphReader:
     """Graph-only interface; no Store operations or mutable target connection."""
     def __init__(self, layout, request, binding, descriptor):
-        from .retained_rebuild_evaluation import _bind_files
+        from .retained_rebuild_evaluation import _bind_files, _retained_profile_for_format
 
         self.binding = validate_evaluation_binding(binding)
         library, receipt = admit_graph_reader(self.binding, request)
         self.layout = layout
         self.descriptor = validate_descriptor(descriptor, receipt["projection_profile_digest"])
+        if hashlib.sha256(canonical_json_bytes(self.descriptor)).hexdigest() != self.binding["index_descriptor_sha256"]:
+            raise RebuildContractError("graph reader descriptor differs from its sealed artifact")
+        self._descriptor_json = json.dumps(self.descriptor, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         _bind_files(layout, self.binding)
         # Do not use the ordinary workspace opener: it intentionally attaches
         # the ORIGINAL library selected by the unmodified process environment.
@@ -123,11 +139,11 @@ class GraphReader:
             self.connection.execute("PRAGMA cache_size=-8192")
             self._bridge = NativeConnection(self.connection,
                 library_binding=(str(library), self.binding["graph_reader"]["native_sha256"]))
-            self.library_sha256, self.profile_digest = self._bridge.library_sha256, self._bridge.profile_digest
+            self.library_sha256 = self._bridge.library_sha256
+            self.profile_digest = _retained_profile_for_format(self._bridge, receipt["format_id"])
             if (self.library_sha256 != self.binding["graph_reader"]["native_sha256"]
                     or self.profile_digest != receipt["projection_profile_digest"]):
                 raise RebuildContractError("loaded graph reader differs from qualification")
-            self._index = NativeIndex(self._bridge, self.descriptor)
             self.connection.execute("BEGIN")
             self.guard()
         except BaseException:
@@ -148,7 +164,17 @@ class GraphReader:
 
     def audit_graph_probe(self, request):
         self.guard()
-        return self._index.audit_graph_probe(request)
+        if (not isinstance(request, Mapping) or request.get("op") not in {
+                "audit_graph_roots", "audit_graph_node", "audit_graph_inventory"}):
+            raise ValueError("unknown native graph audit operation")
+        # This exact immutable graph receipt is its own authority, not an
+        # ordinary Store reader/profile-adoption grant. The native graph owner
+        # checks the complete closed request and bounded limits. No other read
+        # or mutation operation can pass this interface.
+        with operation_timing_stage("native_read"):
+            row = self._bridge.connection.execute("SELECT rhx_read(?,?)", (self._descriptor_json,
+                json.dumps(dict(request), ensure_ascii=False, separators=(",", ":"), allow_nan=False))).fetchone()
+            return loads_strict_json_object(row[0])
 
     def close(self):
         self.connection.close()

@@ -112,7 +112,7 @@ FAILURE_OPERATIONS = (
     "frame_decode", "configure", "bulk_control", "bulk_prepare", "bulk_construct", "rebuild_reduce",
     "sha256_step", "read", "apply_delta", "finalize", "abort", "audit_graph", "temporal_guard",
     "import", "statistics", "save_content", "rebuild_manifest", "bulk_inspect_sorted", "bulk_packed",
-    "cas_custody",
+    "cas_custody", "profile_adopt",
 )
 _NATIVE_CAUSE = re.compile(r"\Anative operation=([a-z_]+) reason=([a-z_]+)(?:;|\Z)")
 

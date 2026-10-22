@@ -4,7 +4,8 @@ The release publisher owns qualification and includes this bounded descriptor
 and the sealed library in the existing authenticated built product. This owner
 does not infer compatibility or issue a Store/Mission writer grant. A v2 release
 can explicitly declare qualified format-compatible execution while preserving
-the database's original producer. It gives genuine
+the database's original producer. V3 explicitly declares a qualified legacy
+reader/current writer pair; it does not implicitly adopt a database. It gives genuine
 Core CLI children the same explicit library binding even when their caller
 correctly clears the process environment.
 """
@@ -23,6 +24,7 @@ from . import native_store
 
 SCHEMA = "research_core.release_native_runtime.v1"
 COMPATIBLE_SCHEMA = "research_core.release_native_runtime.v2"
+PROFILE_UPGRADE_SCHEMA = "research_core.release_native_runtime.v3"
 BINDING_NAME = ".vector-mosaic-rh-native-runtime.json"
 LIBRARY_NAME = "native/librh_index_engine_prototype.so"
 _FIELDS = {"schema", "release_sha", "library", "library_sha256", "qualification_sha256"}
@@ -67,10 +69,11 @@ def _read_binding(root: Path):
     finally:
         os.close(descriptor)
     value = loads_strict_json_object(bytes(raw))
-    compatible = value.get("schema") == COMPATIBLE_SCHEMA
+    compatible = value.get("schema") in (COMPATIBLE_SCHEMA, PROFILE_UPGRADE_SCHEMA)
     if (canonical_json_bytes(value) != bytes(raw)
             or set(value) != (_FIELDS | {"compatibility"} if compatible else _FIELDS)
-            or value["schema"] not in (SCHEMA, COMPATIBLE_SCHEMA) or value["release_sha"] != root.name
+            or value["schema"] not in (SCHEMA, COMPATIBLE_SCHEMA, PROFILE_UPGRADE_SCHEMA)
+            or value["release_sha"] != root.name
             or value["library"] != LIBRARY_NAME
             or any(type(value[key]) is not str or re.fullmatch(r"[0-9a-f]{64}", value[key]) is None
                    for key in ("library_sha256", "qualification_sha256"))):
@@ -80,6 +83,10 @@ def _read_binding(root: Path):
     native_store.admitted_library(binding=(str(library), value["library_sha256"]))
     compatibility = (native_store.validate_installed_compatibility(value["compatibility"],
         runtime_native_sha256=value["library_sha256"]) if compatible else None)
+    if compatible and type(compatibility) is not (
+            native_store.InstalledRuntimeProfileUpgrade if value["schema"] == PROFILE_UPGRADE_SCHEMA
+            else native_store.InstalledRuntimeCompatibility):
+        raise ValueError("native runtime release schema and compatibility mode differ")
     return (str(library), value["library_sha256"]), compatibility
 
 
@@ -95,8 +102,9 @@ def release_native_environment(root: Path):
 def _release_native_environment(root: Path):
     """Bind only this CLI dispatch; retain explicit uninstalled staging callers.
 
-    Neither installed version inherits staging's target-bound derivative grants.
-    Only v2 declares cross-producer compatibility. The immutable release owner
+    No installed version inherits staging's target-bound derivative grants.
+    V2 declares legacy format-compatible execution; v3 explicitly qualifies a
+    legacy reader and successor writer. Neither adopts a Store. The release owner
     authenticates that declaration, not an ambient process override.
     """
     selected = _read_binding(Path(root))

@@ -122,7 +122,7 @@ def _read_binding(request, request_path: Path, job_root: Path, attempt_id: str, 
 
 
 def _admit_software(tree: Path, binding) -> None:
-    from .native_store import FORMAT_ID
+    from .native_store import FORMAT_ID, LEGACY_FORMAT_ID
     from .owner_content_projection import projection_profile_digest
 
     executor, compatible = binding["executor"], binding["compatibility"]
@@ -155,10 +155,20 @@ def _admit_software(tree: Path, binding) -> None:
                 != executor["contract_sha256"]):
         _fail("executor differs from its admitted prepared software")
     current = {"contract_version": CONTRACT_VERSION, "recovery_version": RECOVERY_VERSION,
-        "format_id": FORMAT_ID, "algorithm_id": ALGORITHM_ID, "projection_digest": projection_profile_digest()}
+        "algorithm_id": ALGORITHM_ID, "projection_digest": projection_profile_digest()}
     if any(compatible[name] != expected or type(capabilities.get(name)) is not type(expected)
            or capabilities.get(name) != expected for name, expected in current.items()):
         _fail("executor cannot reopen the admitted checkpoint contract")
+    selected = compatible["format_id"]
+    default_format = capabilities.get("format_id")
+    formats = capabilities.get("construction_format_ids", [default_format])
+    allowed = ([LEGACY_FORMAT_ID],) if default_format == LEGACY_FORMAT_ID else (
+        [FORMAT_ID], [LEGACY_FORMAT_ID, FORMAT_ID]) if default_format == FORMAT_ID else ()
+    # This is Python protocol support, not permission to change the loaded
+    # native library. Its SHA remains exact above; open_target also binds the
+    # requested format to the actual runtime before a construction transaction.
+    if formats not in allowed or selected not in formats:
+        _fail("executor cannot construct the admitted format")
 
 
 def _bind_target(job_root: Path, binding) -> None:

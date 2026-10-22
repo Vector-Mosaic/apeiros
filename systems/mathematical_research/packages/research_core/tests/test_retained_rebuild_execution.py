@@ -159,6 +159,7 @@ class RetainedExecutionTests(unittest.TestCase):
         owner = SimpleNamespace(state={"built": True, "completion": completion,
             "components": {"closure": {"descriptor": descriptor}}}, connection=object())
         bridge = SimpleNamespace(profile_digest=descriptor["projection_profile_digest"],
+                                 format_id=binding["format_id"],
                                  library_sha256=binding["native_sha256"])
         with patch.object(evaluation, "bridge_for", return_value=bridge):
             with self.assertRaises(contract.RebuildContractError):
@@ -267,6 +268,25 @@ class RetainedExecutionTests(unittest.TestCase):
             with self.assertRaises(contract.RebuildContractError):
                 execution._admit_software(tree, {**binding, "executor": {
                     **binding["executor"], "software_receipt_sha256": "0" * 64}})
+            # A repaired Python executor may retain the old immutable request
+            # and exact old native artifact. This does not grant its successor
+            # native permission to construct the legacy profile.
+            from research_core.native_store import FORMAT_ID, LEGACY_FORMAT_ID
+            self.assertEqual(compatible["format_id"], LEGACY_FORMAT_ID)
+            software["capabilities"].update(format_id=FORMAT_ID,
+                construction_format_ids=[LEGACY_FORMAT_ID, FORMAT_ID])
+            receipt.write_bytes(canonical_json_bytes(software))
+            binding["executor"]["software_receipt_sha256"] = digest(software)
+            execution._admit_software(tree, binding)
+            for supported in ([FORMAT_ID], [LEGACY_FORMAT_ID, "unknown-format"]):
+                software["capabilities"]["construction_format_ids"] = supported
+                receipt.write_bytes(canonical_json_bytes(software))
+                binding["executor"]["software_receipt_sha256"] = digest(software)
+                with self.assertRaisesRegex(contract.RebuildContractError, "construct the admitted format"):
+                    execution._admit_software(tree, binding)
+            software["capabilities"]["construction_format_ids"] = [LEGACY_FORMAT_ID, FORMAT_ID]
+            receipt.write_bytes(canonical_json_bytes(software))
+            binding["executor"]["software_receipt_sha256"] = digest(software)
             contract_file.write_bytes(b"# unadmitted replacement bytes\n")
             with self.assertRaises(contract.RebuildContractError):
                 execution._admit_software(tree, binding)

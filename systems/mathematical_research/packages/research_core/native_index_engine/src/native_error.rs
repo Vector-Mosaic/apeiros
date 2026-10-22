@@ -47,6 +47,7 @@ fn operation(value: i32) -> &'static str {
         16 => "bulk_inspect_sorted",
         17 => "bulk_packed",
         18 => "seed_normalize",
+        19 => "profile_adopt",
         _ => "unknown",
     }
 }

@@ -160,6 +160,85 @@ separate from existing native build and derivative-Capture evidence; see
 Packaging, selection, readiness/start and production observation remain distinct
 from this contract and its source implementation.
 
+### Explicit compact ordinary-page profile
+
+`rhx-temporal-frontcoded-v3` introduces authenticated `RHXMAP03` ordinary
+ordered pages. Canonical unsigned LEB128 lengths and maximal common prefixes
+factor consecutive leaf keys/values and branch fences; branch last fences are
+relative to their own first fence. Every decode reconstructs the exact bytes,
+validates canonical representation and ordering, and checks the expected complete
+Root. The v3 hash domain is distinct from `RHXMAP02`. Leaves retain the existing
+decoded 16-KiB packing target; branches use a 16-KiB compact target, with the
+existing indivisible small-branch exception. Both encoded and expanded pages
+have a 1-MiB hard bound. Private branch draft wrappers have their separately
+derived `MAX_EDIT_SCRATCH_BYTES` envelope; this does not enlarge durable pages.
+
+The authenticated Manifest profile selects `PageFormat`, including all read,
+audit, temporal-directory and writer adapters. Page magic never grants a format
+capability or chooses a writer. The original v2 profile reads only v2 ordinary
+pages; the successor profile reads both and writes v3. Temporal `RHXTMV02`,
+source/field blocks, scientific identity, order and query semantics are unchanged.
+New construction follows its exact requested format/profile. Original retained
+requests, witnesses, seed/catch-up records and descriptors retain their original
+v2 meaning; changing a runtime default cannot reinterpret them.
+
+An existing v2 Store requires the explicit stopped
+`WorkspaceStore.adopt_native_compact_page_profile` operation before successor
+ordinary writes. The owner takes checkpoint-source exclusion and `BEGIN
+IMMEDIATE`, authenticates the exact inactive current cut, original introduction,
+root6 scalar link, journal/result/writer envelope and dependency/Capture bindings,
+and appends one eventless cut. A natural Host stop can retain an active Store
+writer even though no process remains. In that case the caller supplies the
+genuine retained `WriterLease`, reissued only through existing principal custody.
+The owner validates that exact writer and absence of another active/draining
+writer, then uses the canonical writer release inside the adoption transaction.
+It leaves Store writer custody quiesced; the Mission's scientific lifecycle,
+authority and payload remain unchanged, and normal separate startup owns the
+next writer claim. Unowned active writers are never admitted. Native
+`rhx_profile_adopt` advances the temporal horizon by that empty cut, retains all
+physical page roots and allocators, and
+rejects any staged page/blob/reference mutation. The same outer transaction
+finalizes the new Manifest, journal/result, closed writer epoch and Store
+metadata, including any exact retained-writer closure. It does not rebuild a
+database, resume the Mission or grant a semantic writer. Failure rolls back;
+an uncertain COMMIT is reconciled by the persisted
+operation, not replayed with a new identity.
+
+The immutable adoption body resides in the authenticated successor Manifest. It
+binds source cut/descriptor, original witness hash, from/to profiles, operation,
+qualification and closed writer identity. It deliberately excludes its own
+successor descriptor/root/journal; the eventless journal binds its canonical body
+hash and successor descriptor, avoiding a digest cycle. Ordinary validation
+authenticates that exact boundary without recursively calling the historical cut
+selector. Historical cuts through the source retain v2 descriptors; later cuts
+use v3 while the current temporal graph answers both. The original
+`rhx_store_profile` bytes and all previous journal/scientific history remain
+unchanged; an admitted active writer is closed through its existing lifecycle
+owner.
+
+Release descriptor v3 declares `profile_upgrade_read_write`, with exact original
+producer, legacy/current formats and projection profiles plus qualification.
+This asymmetric declaration is not v2 `format_compatible_read_write`. Staging's
+separate v2 reader/writer admissions likewise declare both profiles and retain
+their read-only/exact-target constraints. A new connection never adopts a Store
+implicitly; successor ordinary writes against unadopted legacy state fail.
+Original runtimes reject the new profile/Manifest, so selecting old software is
+not a supported rollback after adoption. Retain a qualified successor reader
+through the lifetime of adopted databases and backups; retain explicit legacy
+reading while useful old-format recovery remains.
+
+Backup transport continues to carry opaque SQLite/CAS bytes and keeps its
+existing destination and protocol. Current and historical BackupSets use the
+same qualified release admission and Store verification. Restoring an old backup
+preserves its old profile and requires an explicitly stopped adoption before
+successor saves; restoring an adopted backup retains the original adoption body.
+That body's physical target identity records the historical effect, not the
+restored incarnation's path. Current `WorkspacePaths` custody is independently
+checked. Active source transfer/receipt/finalization must finish before changing
+its runtime/adoption binding. Source, installed lifecycle and production evidence
+remain separate; [focused qualification](Testing.md#compact-page-profile-adoption-qualification)
+owns the checks.
+
 ### Construction is a separate algorithm and operation
 
 The builder constructs from a complete immutable, authenticated live-Mission
@@ -358,6 +437,29 @@ Exact semantic-owner reads reuse the parsed authenticated
 document without building discovery strings; reference, cut, source, schema and
 closure validation remain authoritative.
 
+Within the native Store's owned immutable direct-read snapshot, successful
+schema10/12 transition, root6-start and exact writer-row proofs can be reused.
+Reuse is bound to the same connection, transaction and admitted native runtime;
+the existing read authorizer prevents transaction or connection mutation.
+Migration execution, precommit/verified-schema arguments, explicitly supplied
+journals and audit-index routes do not inherit these proofs. Selected Capture
+custody additionally prefetches exact commit/predecessor, journal, result and
+Blob metadata in batches of at most 128 Captures with a 16-MiB row-value charge
+budget. These rows remain untrusted inputs to the existing validators; absent,
+ambiguous or corrupt selected data still fails closed. An oversized or unretained
+row falls back to the exact keyed read, not a changed size limit. A selected
+journal/result field is parsed and canonicalized once for its envelope and root
+checks. Batch residency is discarded after validation, and all shared proof
+state is discarded on normal or exceptional scope exit. This is not a process
+RSS bound or a persisted/cross-request authority cache.
+
+Indexed search renders only the requested authenticated projection variant and
+can carry those selected fields privately into result assembly. Returned sources
+still pass the root retrieval owner's stronger owner/Session checks; a projection
+handoff does not substitute for them. The handoff excludes lookahead items and
+does not change public result shapes, cursor bindings or the full two-variant
+projection contract used by writers and index construction.
+
 This is not a cached cardinality or a new aggregate/index format. Existing
 coverage cardinality counts all artifact identities, not pending artifacts,
 and no authenticated inventory count represents a selected root's reachable
@@ -449,22 +551,32 @@ failure poisons the save and requires the Store owner's whole transaction
 rollback. No private cursor, prepared statement or draft survives the callback.
 The ordinary/temporal codecs, profile and scientific history remain unchanged;
 this neither rebuilds the database nor defers indexing into a growing backlog.
-Page-write/staged-byte and scratch-read/write counters describe software work,
-not distinct durable pages, device I/O or process RSS. Reduced page publication
+Page-write/staged-byte and scratch-read/write counters describe attempted software
+work, not distinct durable pages, device I/O or process RSS. Finalization combines
+its existing exact-row-count pass with `sum(length(body))` for nonremoved staging
+rows. The resulting `page_rows_flushed` and `page_body_bytes_flushed` count each
+final staged page ID once per successful native finalization; they are neither
+physical disk traffic nor proof of outer Store COMMIT. No second graph scan or
+semantic-role ownership map is added. Reduced page publication
 must be evaluated with the complete save and scratch costs, not in isolation.
 
 Raw page reuse is separately callback-local (512 entries/8 MiB accounted): every
 consumer retains its expected digest and structural-reference checks;
 successful writes replace cached bytes, retirement removes them and failed I/O
-clears residency. Compact owner-custody reuse (2 MiB charged bytes)
+clears residency. Compact owner-custody reuse
 binds both dictionary roots, full-owner root, allocator and profile, authenticates
 first touch, and invalidates on binding changes or errors. It complements the
 read-only temporal decoded-node cache (1,024 entries/8 MiB accounted), which never
-serves a writer. Both compact owner custody and temporal canonical-key residency
-charge payload plus 128 bytes per entry within their separate 2-MiB budgets;
-their item ceilings follow that charge instead of evicting small working sets
-at 1,024 entries. These are separate bounds on retained entries, not a combined
-process-RSS guarantee or a change to on-disk format.
+serves a writer. Reads/audits retain separate 2-MiB compact-owner and temporal-key
+budgets. The save adapter selects one 32-MiB owner-custody budget instead and
+shares immutable canonical byte allocations with temporal navigation; there is
+no second writer key cache. Every shared borrow returns through the current
+custody owner, including hits, so an immutable byte handle cannot bypass a changed
+root, allocator, profile or error. Payload plus 128 bytes per entry is charged;
+item ceilings follow that charge. Eviction discards only residency and a cold
+lookup reauthenticates the complete binding. Peak/limit gauges combine by maximum,
+not addition across successive callbacks. These are bounds on retained entries,
+not a combined process-RSS guarantee or a change to on-disk format.
 
 [Private operational or separate-project material omitted.]
 
@@ -478,7 +590,7 @@ transaction ownership or whole-cut atomicity.
 
 One temporal mutation batch additionally retains authenticated immutable pre-cut
 original nodes and their fixed predecessor/target-cut eligibility and selected
-router facts (1,024 entries/8 MiB charged residency, second-chance eviction).
+router facts (16,384 entries/128 MiB charged residency, second-chance eviction).
 The cache binds its exact configuration, cuts and original-root role. First
 touch still authenticates through the directory and validates the complete node;
 the existing operation-local `O` scratch record remains the eviction fallback.
@@ -487,8 +599,29 @@ candidates, same-ID successor pages and published replacements are separate and
 retain their complete validation. Residency ends on batch success or error,
 before directory publication; read/audit/genesis paths do not install it. Numeric
 counters distinguish actual original decodes, cache hits/evictions and fixed-cut
-eligibility validations/reuse. This is not cross-cut trust, an in-memory corpus
+eligibility validations/reuse. Resident links support replacement/eviction without
+a queue scan; charges include actual owned vector capacity and selected-router
+storage. Terminal residency samples expose count and sums of per-batch peak
+bytes/entries and limits, explicitly not a connection-wide maximum or process
+RSS. A failed/poisoned adapter may not expose a terminal sample; absence is not
+zero. This is not cross-cut trust, an in-memory corpus
 map, altered history/density semantics or deferred indexing work.
+
+These allowances target a measured save working set, not merely larger constants:
+one retained-corpus Capture authenticated 4,711 unique temporal originals
+(42,590,342 encoded bytes) but decoded 8,259, and its ordinary writer evicted
+37,615 pages under the old read-sized allowance. Shared custody also avoids two
+independent owner-byte working sets. Bounds require complete-save wall/CPU and
+charged/process-memory comparison on staging before production selection. They
+do not remove structural amplification: Current, retained Events, temporal
+selected-at-cut history and exact positional/source projections have different
+roles. Whole-page encoding and full routing fences can still make a small source
+write touch many pages. Per-phase loaded/staged byte and put counters distinguish
+that layout work from proof-cache churn; they are inclusive software counters,
+not unique pages or physical disk traffic. Prefix-factored pages, compact posting
+representations or bounded immutable deltas remain alternatives if complete
+operation evidence warrants their format/recovery integration. No incumbent
+layout is declared ideal by this residency change.
 
 Leaf mutation additionally defers per-row TEMP materialization while an edited
 leaf still fits its existing physical capacity. It retains the authenticated

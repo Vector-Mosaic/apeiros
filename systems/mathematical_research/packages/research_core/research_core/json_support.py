@@ -75,8 +75,17 @@ def json_compatible(value: Any) -> Any:
     # Exact builtin leaves already have their final meaning. Scalar-derived
     # Enums/dataclasses still require the domain routes below; containers must
     # still normalize every descendant and stringify their mapping keys.
-    if value is None or type(value) in (str, int, float, bool):
+    value_type = type(value)
+    if value is None or value_type in (str, int, float, bool):
         return value
+    # The ordinary parsed/assembled JSON containers need no domain-type
+    # dispatch. Still normalize every descendant and stringify every key:
+    # an exact dict can contain Enums, domain objects or non-string keys.
+    # Subclasses deliberately retain the existing ordered domain checks.
+    if value_type is dict:
+        return {str(key): json_compatible(item) for key, item in value.items()}
+    if value_type in (list, tuple):
+        return [json_compatible(item) for item in value]
     if isinstance(value, Enum):
         return json_compatible(value.value)
     if isinstance(value, Mapping):

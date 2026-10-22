@@ -445,9 +445,20 @@ impl SaveApply {
     }
     fn unit(&mut self, view: &mut View<'_>, manifest: &mut Manifest) -> Result<()> {
         let metric = self.phase.metric_name();
+        let page_work = matches!(self.phase, Phase::Current | Phase::Events | Phase::Ordinary | Phase::Temporal)
+            .then(|| ["page_bytes_loaded", "page_bytes_staged", "page_writes_staged"].map(|name|
+                (name, view.metrics.get(name).copied().unwrap_or(0))));
         let started = Instant::now();
         let result = self.unit_inner(view, manifest);
         record_elapsed(view.metrics, metric, started, result.is_err());
+        // Distinguish physical representation fanout from proof/cache churn.
+        // Staging counts include failed partial work and are not disk IO bytes.
+        if let Some(before) = page_work {
+            for (name, previous) in before {
+                let delta = view.metrics.get(name).copied().unwrap_or(0).saturating_sub(previous);
+                if delta != 0 { view.count(&format!("{metric}_{name}"), delta); }
+            }
+        }
         result
     }
     fn unit_inner(&mut self, view: &mut View<'_>, manifest: &mut Manifest) -> Result<()> {

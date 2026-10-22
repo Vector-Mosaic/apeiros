@@ -21,7 +21,7 @@ import time
 from typing import Any, Iterator, Mapping
 
 from .json_support import loads_strict_json_bytes
-from .native_store import FORMAT_ID, attach
+from .native_store import FORMAT_ID, LEGACY_FORMAT_ID, attach
 from .owner_content_projection import projection_profile_digest
 from .retained_rebuild_contract import (
     MAX_REQUEST_BYTES, NATIVE_SHA256_ENV, RebuildContractError,
@@ -207,6 +207,7 @@ def native_configuration(request: Mapping[str, Any]) -> dict[str, Any]:
     inflight = min(resources["workers"] * 2, max(1, memory // (chunk * 1664 + 8192)),
                    max(1, (aggregate // 8) // (payload + 128)))
     return {
+        "format_id": request["software"]["format_id"],
         "build_digest": request_digest(request), "workers": resources["workers"],
         "max_inflight": inflight, "memory_bytes": memory, "max_chunk_bytes": chunk,
         "max_frame_payload": payload, "max_batch_input": min(response, inflight * (chunk + 256)),
@@ -291,7 +292,7 @@ def held_attempt(layout: JobLayout, request: Mapping[str, Any], stop: StopContro
 def open_target(layout: JobLayout, request: Mapping[str, Any], *, create: bool, read_only: bool = False) -> sqlite3.Connection:
     """Load the exact native artifact before any target transaction."""
     software = request["software"]
-    if (software["format_id"] != FORMAT_ID or software["algorithm_id"] != ALGORITHM_ID
+    if (software["format_id"] not in (LEGACY_FORMAT_ID, FORMAT_ID) or software["algorithm_id"] != ALGORITHM_ID
             or os.environ.get(NATIVE_SHA256_ENV) != software["native_sha256"]):
         raise RebuildContractError("selected implementation differs from retained request")
     # The request binds the canonical semantic projection contract. The native
@@ -311,8 +312,9 @@ def open_target(layout: JobLayout, request: Mapping[str, Any], *, create: bool, 
                   else connect_working(database, create=create))
     try:
         bridge = attach(connection)
-        if bridge.library_sha256 != software["native_sha256"]:
-            raise RebuildContractError("loaded native implementation differs from request")
+        if (bridge.library_sha256 != software["native_sha256"]
+                or bridge.format_id != software["format_id"]):
+            raise RebuildContractError("loaded native implementation or construction format differs from request")
         # Two active SQLite owners plus native workers do not each receive the
         # full aggregate RAM allowance. No corpus-sized TEMP table is introduced.
         connection.execute(f"PRAGMA cache_size=-{max(1, resource_plan(request)['sqlite_cache_bytes'] // 1024)}")

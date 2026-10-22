@@ -1,6 +1,6 @@
 //! Connection-owned preparation and bounded binary transport. Durable cursor,
 //! source authentication and aggregate host admission remain with the Core job.
-use super::{FORMAT_ID, State};
+use super::State;
 use crate::{bulk_frame, bulk_prepare, sql::Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,6 +13,8 @@ const TRANSPORT_BYTES: usize = 64 * 1024 * 1024;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Control {
     Configure {
+        #[serde(default)]
+        format_id: Option<String>,
         build_digest: String,
         workers: usize,
         max_inflight: usize,
@@ -59,10 +61,15 @@ fn digest_bytes(text: &str) -> Result<[u8; 32]> {
 
 impl State {
     pub(super) fn bulk_control(&mut self, request: &Value) -> Result<Value> {
+        if request.get("action").and_then(Value::as_str) == Some("configure") {
+            // Missing means fresh/current; explicit null is not a format.
+            self.construction_format(request.get("format_id"))?;
+        }
         let control: Control = serde_json::from_value(request.clone())
             .map_err(|_| "bulk control has a different closed shape")?;
         match control {
             Control::Configure {
+                format_id,
                 build_digest,
                 workers,
                 max_inflight,
@@ -83,6 +90,9 @@ impl State {
                             .into(),
                     );
                 }
+                let format_selector = format_id.map(Value::String);
+                let (profile, _, format_id) = self.construction_format(format_selector.as_ref())?;
+                let profile = profile.to_owned();
                 let folder = self
                     .folder
                     .as_ref()
@@ -126,8 +136,8 @@ impl State {
                 )?;
                 let max_expansion = driver.max_expansion();
                 self.bulk_driver = Some(driver);
-                Ok(json!({"configured":true,"format_id":FORMAT_ID,
-                    "projection_profile_digest":self.profile,"build_digest":build_digest,
+                Ok(json!({"configured":true,"format_id":format_id,
+                    "projection_profile_digest":profile,"build_digest":build_digest,
                     "casefold_digest":folder.digest,"max_expansion":max_expansion}))
             }
             Control::Status => {

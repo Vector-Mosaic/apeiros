@@ -30,12 +30,14 @@ pub(super) struct ReductionIo<'a> {
 impl<'a> ReductionIo<'a> {
     pub(super) fn new(
         db: Db,
+        page_format: pages::PageFormat,
         scope: &'a [u8],
         cancel: &'a AtomicBool,
         output_limit: usize,
         assembly: Option<crate::bulk_packed::Shared>,
     ) -> Result<Self> {
-        let mut raw = SqlBulkIo::new(db, scope, cancel)?.with_packed(assembly.clone())?;
+        let mut raw = SqlBulkIo::new(db, scope, cancel)?
+            .with_page_format(page_format).with_packed(assembly.clone())?;
         raw.set_output_limit(output_limit)?;
         Ok(Self { db,raw,scope,assembly,source_sql:super::source_sql::SourceSql::new(db)?,
             content_get:db.prepare_unbound("SELECT body,length(body) FROM main.rhx_index_blobs WHERE digest=?")?,
@@ -146,6 +148,9 @@ impl<'a> ReductionIo<'a> {
     }
 }
 impl PageIo for ReductionIo<'_> {
+    fn page_format(&self) -> pages::PageFormat {
+        self.raw.page_format()
+    }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         self.raw.get(id)
     }

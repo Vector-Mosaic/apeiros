@@ -16,6 +16,7 @@ from typing import Any, Iterator, Mapping
 
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from .retained_rebuild_contract import RebuildContractError
+from .native_store import FORMAT_ID, LEGACY_FORMAT_ID, bridge_for
 
 MAGIC = b"RHXPRP02"
 VERSION = 2
@@ -30,6 +31,24 @@ PREPARED_TEXT = 6
 # sqlite_shim.c caps the sum of SHA checkpoint and chunk BLOB arguments.
 _SHA256_ARGUMENT_BYTES = 64 * 1024 * 1024
 _SHA256_STATE_BYTES = 192
+
+
+def configured_profile_digest(connection, format_id: str) -> str:
+    """Resolve physical identity only; this is not ordinary Store admission.
+
+    Retained provenance and graph receipts select their own exact format. A
+    successor's current default must not reinterpret an original legacy record.
+    """
+    return configured_bridge_profile_digest(bridge_for(connection), format_id)
+
+
+def configured_bridge_profile_digest(bridge, format_id: str) -> str:
+    """Metadata-only dispatch shared by retained target and isolated graph readers."""
+    if format_id == bridge.format_id and format_id in (LEGACY_FORMAT_ID, FORMAT_ID):
+        return bridge.profile_digest
+    if format_id == LEGACY_FORMAT_ID and bridge.format_id == FORMAT_ID:
+        return bridge.legacy_profile_digest
+    raise RebuildContractError("retained format differs from configured native profiles")
 
 
 def _physical_integer(value: Any, bits: int) -> int:
@@ -289,10 +308,29 @@ class FrameCodec:
 class NativeConstruction:
     """Caller-transaction native reduction/assembly without a worker pool."""
 
-    def __init__(self, connection: sqlite3.Connection) -> None:
+    def __init__(self, connection: sqlite3.Connection, *, format_id: str | None = None) -> None:
         self.connection = connection
+        self.format_id = format_id
+        if format_id is not None:
+            bridge = bridge_for(connection)
+            if format_id not in (LEGACY_FORMAT_ID, FORMAT_ID) or format_id != bridge.format_id:
+                raise RebuildContractError("retained construction requires its exact runtime format")
+
+    def _format_request(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        selected = dict(request)
+        if self.format_id is not None:
+            if "format_id" in selected and selected["format_id"] != self.format_id:
+                raise RebuildContractError("native construction request changed its selected format")
+            # The original v2 library has a closed grammar without this field.
+            if self.format_id == LEGACY_FORMAT_ID:
+                selected.pop("format_id", None)
+            else:
+                selected["format_id"] = self.format_id
+        return selected
 
     def control(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        if request.get("action") == "configure":
+            request = self._format_request(request)
         raw = self.connection.execute("SELECT rhx_bulk_control(?)", (canonical_json_bytes(request).decode(),)).fetchone()[0]
         return loads_strict_json_object(raw)
 
@@ -305,19 +343,19 @@ class NativeConstruction:
     def construct(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         if not self.connection.in_transaction:
             raise RebuildContractError("native construction requires output transaction")
-        raw = self.connection.execute("SELECT rhx_bulk_construct(?)", (canonical_json_bytes(request).decode(),)).fetchone()[0]
+        raw = self.connection.execute("SELECT rhx_bulk_construct(?)", (canonical_json_bytes(self._format_request(request)).decode(),)).fetchone()[0]
         return loads_strict_json_object(raw)
 
     def reduce(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         if not self.connection.in_transaction:
             raise RebuildContractError("native reduction requires output transaction")
-        raw = self.connection.execute("SELECT rhx_rebuild_reduce(?)", (canonical_json_bytes(request).decode(),)).fetchone()[0]
+        raw = self.connection.execute("SELECT rhx_rebuild_reduce(?)", (canonical_json_bytes(self._format_request(request)).decode(),)).fetchone()[0]
         return loads_strict_json_object(raw)
 
     def manifest(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         if not self.connection.in_transaction:
             raise RebuildContractError("native manifest requires output transaction")
-        raw = self.connection.execute("SELECT rhx_rebuild_manifest(?)", (canonical_json_bytes(request).decode(),)).fetchone()[0]
+        raw = self.connection.execute("SELECT rhx_rebuild_manifest(?)", (canonical_json_bytes(self._format_request(request)).decode(),)).fetchone()[0]
         return loads_strict_json_object(raw)
 
 
@@ -325,12 +363,16 @@ class NativeBulk(NativeConstruction):
     """Closed SQL symbols on an already configured, admitted native connection."""
 
     def __init__(self, connection: sqlite3.Connection, config: Mapping[str, Any]) -> None:
-        self.connection = connection
+        super().__init__(connection, format_id=config.get("format_id"))
         self.config = dict(config)
         self.max_response_bytes = config["max_response_bytes"]
         self.configuration = self.control({"action": "configure", **config})
         if (self.configuration.get("configured") is not True
-                or self.configuration.get("build_digest") != config["build_digest"]):
+                or self.configuration.get("build_digest") != config["build_digest"]
+                or self.format_id is not None and (
+                    self.configuration.get("format_id") != self.format_id
+                    or self.configuration.get("projection_profile_digest")
+                        != configured_profile_digest(connection, self.format_id))):
             raise RebuildContractError("native preparation configuration differs", reason="binding_mismatch", operation="bulk_control")
         expansion = self.configuration.get("max_expansion")
         if type(expansion) is not int or expansion < 1:

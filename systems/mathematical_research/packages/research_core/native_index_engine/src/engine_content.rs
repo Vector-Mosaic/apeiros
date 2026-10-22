@@ -214,6 +214,7 @@ mod read_cache_tests {
             // Loaded-native tests own cold SQL/ref checks and callback lifetime.
             let mut view = View {
                 db: Db(std::ptr::null_mut()), overlay: false, next_page: &mut next_page,
+                page_format: pages::PageFormat::CompactV3,
                 metrics: &mut metrics, work: None, pages: page_cache::Cache::default(),
                 page_sql: page_sql::Pool::new(Db(std::ptr::null_mut()), false),
                 read_pages: None, read_content: Some(cache), write_pages: None,
@@ -274,6 +275,7 @@ mod read_cache_tests {
         // tests; cold SQLite/custody and callback isolation remain loaded tests.
         let mut view = View {
             db: Db(std::ptr::null_mut()), overlay: false, next_page: &mut next_page,
+            page_format: pages::PageFormat::CompactV3,
             metrics: &mut metrics, work: None, pages: page_cache::Cache::default(),
             page_sql: page_sql::Pool::new(Db(std::ptr::null_mut()), false),
             read_pages: None, read_content: Some(cache), write_pages: None,

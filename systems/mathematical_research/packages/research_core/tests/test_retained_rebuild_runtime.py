@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from research_core.json_support import canonical_json_bytes
-from research_core.native_store import bridge_for
+from research_core.native_store import FORMAT_ID, bridge_for
 from research_core.owner_content_projection import projection_profile_digest
 from research_core.retained_rebuild_contract import RebuildContractError
 from research_core.retained_rebuild_runtime import (
@@ -149,6 +149,7 @@ class RetainedRuntimeNativeTests(unittest.TestCase):
     def test_native_startup_and_reopen_bind_distinct_semantic_and_physical_profiles(self):
         request = request_fixture()
         request["software"].update(native_sha256=os.environ["RH_NATIVE_INDEX_SHA256"],
+                                   format_id=FORMAT_ID,
                                    projection_digest=projection_profile_digest())
         with tempfile.TemporaryDirectory(prefix="rh-retained-native-startup-") as temporary:
             root = Path(temporary).resolve()

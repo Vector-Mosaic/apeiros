@@ -8,7 +8,7 @@ use super::{pages, Bind, Db, Result, View};
 use crate::sql::Statement;
 
 const NAMESPACE: &[u8] = b"save.apply.page-edit";
-const MAX_RECORD: usize = pages::MAX_PAGE_BYTES;
+const MAX_RECORD: usize = pages::MAX_EDIT_SCRATCH_BYTES;
 
 #[derive(Clone, Copy)]
 #[repr(usize)]

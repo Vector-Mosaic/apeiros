@@ -29,8 +29,9 @@ fn fail(detail: &str) -> String {
 
 /// No write capability is available while checking the two authenticated
 /// root-selector paths and the selected temporal body through its directory.
-struct Readback { db: Db, reads: usize }
+struct Readback { db: Db, page_format: pages::PageFormat, reads: usize }
 impl pages::PageIo for Readback {
+    fn page_format(&self) -> pages::PageFormat { self.page_format }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         self.reads += 1;
         if self.reads > MAX_READS {
@@ -113,9 +114,9 @@ fn successor<I: pages::PageIo + ?Sized>(
     Ok((next, structure))
 }
 
-pub(super) fn normalize(db: Db, profile: &str, value: &Value) -> Result<Value> {
+pub(super) fn normalize(db: Db, profile: &str, page_format: pages::PageFormat, value: Value) -> Result<Value> {
     if !db.in_transaction() { return Err(fail("normalization requires its explicit outer transaction")); }
-    let request: Request = serde_json::from_value(value.clone()).map_err(|_| fail("closed request shape differs"))?;
+    let request: Request = serde_json::from_value(value).map_err(|_| fail("closed request shape differs"))?;
     // A prior abort does not authorize reusing unreconciled transaction scratch.
     let mut exists = db.prepare("SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='rhx_stage_control'", &[])?;
     let has_control = exists.step()?;
@@ -124,7 +125,7 @@ pub(super) fn normalize(db: Db, profile: &str, value: &Value) -> Result<Value> {
         return Err(fail("ordinary stage control is still active"));
     }
     let (original, next_page) = State::committed(db, profile)?;
-    let mut io = Readback { db, reads: 0 };
+    let mut io = Readback { db, page_format, reads: 0 };
     let (next, structure) = successor(&mut io, &original, profile, &request)?;
     let original_bytes = encode(&original)?;
     let next_bytes = encode(&next)?;
@@ -146,8 +147,9 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     #[derive(Default)]
-    struct Memory { pages: BTreeMap<u64, Vec<u8>>, next: u64, reads: usize }
+    struct Memory { pages: BTreeMap<u64, Vec<u8>>, next: u64, reads: usize, page_format: pages::PageFormat }
     impl pages::PageIo for Memory {
+        fn page_format(&self) -> pages::PageFormat { self.page_format }
         fn get(&mut self, id: u64) -> Result<Vec<u8>> {
             self.reads += 1;
             self.pages.get(&id).cloned().ok_or_else(|| "missing page".into())
@@ -157,6 +159,9 @@ mod tests {
         fn retire(&mut self, id: u64) -> Result<()> { self.pages.remove(&id); Ok(()) }
     }
     fn fixture(born: u64, end: u64, root_cut: u64) -> (Memory, Manifest, Request) {
+        fixture_in_format(born, end, root_cut, pages::PageFormat::LegacyV2)
+    }
+    fn fixture_in_format(born: u64, end: u64, root_cut: u64, page_format: pages::PageFormat) -> (Memory, Manifest, Request) {
         let config = crate::temporal_codec::Config::default();
         let node = temporal_codec::Node { id:1, height:0, lo:Bound::Minus, hi:Bound::Plus,
             born, end, body:temporal_codec::Body::Leaf(Vec::new()) };
@@ -164,7 +169,7 @@ mod tests {
         let mut h = Sha256::new();
         h.update(b"rhx.temporal-stable-page-directory.v1\0");
         h.update(1u64.to_be_bytes()); h.update(&raw);
-        let mut io = Memory { next:1, ..Default::default() };
+        let mut io = Memory { next:1, page_format, ..Default::default() };
         io.pages.insert(1, raw);
         let directory = pages::edit(&mut io, None, &[pages::Change { key:1u64.to_be_bytes().to_vec(),
             expected:None, new:Some(h.finalize().to_vec()) }]).unwrap();
@@ -178,6 +183,19 @@ mod tests {
         let request = Request { contract:CONTRACT.into(), origin_descriptor:original.descriptor().unwrap(),
             project_id:"project".into(), source_cut:7, introduction_cut:8 };
         (io, original, request)
+    }
+    #[test]
+    fn seed_normalize_reads_both_explicit_formats_and_rejects_compact_as_legacy() {
+        for page_format in [pages::PageFormat::LegacyV2, pages::PageFormat::CompactV3] {
+            let (mut io, original, request) = fixture_in_format(0, OPEN_END, 0, page_format);
+            let before = io.pages.clone();
+            let (next, _) = successor(&mut io, &original, "profile", &request).unwrap();
+            assert_eq!(next.temporal.as_ref().unwrap().tree.latest_cut, 7);
+            assert_eq!(io.pages, before);
+        }
+        let (mut io, original, request) = fixture_in_format(0, OPEN_END, 0, pages::PageFormat::CompactV3);
+        io.page_format = pages::PageFormat::LegacyV2;
+        assert!(successor(&mut io, &original, "profile", &request).is_err());
     }
     #[test]
     fn seed_normalize_changes_only_generation_and_horizon() {

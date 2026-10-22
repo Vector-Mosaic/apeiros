@@ -7,6 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 type Result<T> = std::result::Result<T, String>;
 type Hash = [u8; 32];
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -446,6 +447,7 @@ fn authenticated_owner_bytes<I: pages::PageIo + ?Sized>(
 }
 
 const OWNER_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const WRITE_OWNER_CACHE_BYTES: usize = 32 * 1024 * 1024;
 // Charged payload/entry bytes, not a process RSS claim. Bound the two maps and
 // FIFO by the same byte allowance: a separate 1,024-entry limit made small-owner
 // working sets churn while most of the admitted byte budget remained unused.
@@ -475,14 +477,39 @@ pub(crate) struct ReadCache {
         Option<pages::Root>,
     )>,
     owner_binding: Option<OwnerBinding>,
-    owners: BTreeMap<OwnerId, (Hash, Vec<u8>)>,
+    owners: BTreeMap<OwnerId, (Hash, Arc<[u8]>)>,
     owner_ids: BTreeMap<Hash, OwnerId>,
     owner_order: VecDeque<OwnerId>,
     owner_bytes: usize,
+    writer_owners: bool,
+    owner_peak_bytes: usize,
+    owner_peak_entries: usize,
+    #[cfg(test)]
+    owner_limits_override: Option<(usize, usize)>,
     // Hits, misses, evictions and invalidations since the adapter last sampled.
     owner_metrics: [u64; 4],
 }
 impl ReadCache {
+    /// The save adapter alone selects this allowance. Read/audit construction
+    /// retains its existing policy; no proof survives this borrowed callback.
+    pub(crate) fn for_writer() -> Self {
+        Self { writer_owners: true, ..Self::default() }
+    }
+    pub(crate) fn shares_writer_owners(&self) -> bool { self.writer_owners }
+    fn owner_limits(&self) -> (usize, usize) {
+        #[cfg(test)]
+        if let Some(limits) = self.owner_limits_override { return limits; }
+        if self.writer_owners {
+            (WRITE_OWNER_CACHE_BYTES, WRITE_OWNER_CACHE_BYTES / OWNER_CACHE_ENTRY_BYTES)
+        } else { (OWNER_CACHE_BYTES, OWNER_CACHE_ITEMS) }
+    }
+    pub(crate) fn owner_residency_metrics(&self) -> [(&'static str, u64); 4] {
+        let (bytes, entries) = self.owner_limits();
+        [("temporal_writer_owner_cache_peak_bytes", self.owner_peak_bytes as u64),
+         ("temporal_writer_owner_cache_peak_entries", self.owner_peak_entries as u64),
+         ("temporal_writer_owner_cache_byte_limit", bytes as u64),
+         ("temporal_writer_owner_cache_entry_limit", entries as u64)]
+    }
     pub(crate) fn take_owner_metrics(&mut self) -> [u64; 4] {
         std::mem::take(&mut self.owner_metrics)
     }
@@ -525,15 +552,16 @@ impl ReadCache {
         }
         Ok(())
     }
-    fn remember_owner(&mut self, id: OwnerId, digest: Hash, raw: Vec<u8>) -> Result<()> {
+    fn remember_owner(&mut self, id: OwnerId, digest: Hash, raw: Arc<[u8]>) -> Result<()> {
         if self.owners.contains_key(&id) || self.owner_ids.contains_key(&digest) {
             return Err("compact owner cache has a conflicting binding".into());
         }
         let charge = raw.len() + OWNER_CACHE_ENTRY_BYTES;
-        if charge > OWNER_CACHE_BYTES {
+        let (max_bytes, max_entries) = self.owner_limits();
+        if charge > max_bytes || max_entries == 0 {
             return Ok(());
         }
-        while self.owner_bytes + charge > OWNER_CACHE_BYTES || self.owners.len() >= OWNER_CACHE_ITEMS {
+        while self.owner_bytes + charge > max_bytes || self.owners.len() >= max_entries {
             let old = self.owner_order.pop_front().ok_or("compact owner cache accounting differs")?;
             let (hash, bytes) = self.owners.remove(&old).ok_or("compact owner cache entry absent")?;
             if self.owner_ids.remove(&hash) != Some(old) {
@@ -546,6 +574,8 @@ impl ReadCache {
         self.owner_order.push_back(id);
         self.owner_ids.insert(digest, id);
         self.owners.insert(id, (digest, raw));
+        self.owner_peak_bytes = self.owner_peak_bytes.max(self.owner_bytes);
+        self.owner_peak_entries = self.owner_peak_entries.max(self.owners.len());
         Ok(())
     }
     pub(crate) fn owner_id<I: pages::PageIo + ?Sized>(
@@ -565,7 +595,7 @@ impl ReadCache {
             // First touch proves both dictionary directions and full custody.
             let id = state.owner_id(io, digest)?;
             let raw = authenticated_owner_bytes(io, owners, digest)?;
-            self.remember_owner(id, *digest, raw)?;
+            self.remember_owner(id, *digest, raw.into())?;
             Ok(id)
         })();
         self.owner_result(result)
@@ -577,6 +607,18 @@ impl ReadCache {
         owners: Option<&pages::Root>,
         id: OwnerId,
     ) -> Result<Vec<u8>> {
+        self.owner_bytes_shared(state, io, owners, id).map(|raw| raw.to_vec())
+    }
+    /// Immutable canonical bytes carry no authority by themselves. Every borrow
+    /// rebinds all custody roots/allocator/profile before sharing a resident
+    /// allocation. A miss still proves both dictionary directions and the body.
+    pub(crate) fn owner_bytes_shared<I: pages::PageIo + ?Sized>(
+        &mut self,
+        state: &CompactState,
+        io: &mut I,
+        owners: Option<&pages::Root>,
+        id: OwnerId,
+    ) -> Result<Arc<[u8]>> {
         let result = (|| {
             self.bind_owners(state, owners)?;
             if let Some((_, raw)) = self.owners.get(&id) {
@@ -585,7 +627,7 @@ impl ReadCache {
             }
             self.owner_metrics[1] += 1;
             let digest = state.owners.resolve(io, id.0)?;
-            let raw = authenticated_owner_bytes(io, owners, &digest)?;
+            let raw: Arc<[u8]> = authenticated_owner_bytes(io, owners, &digest)?.into();
             self.remember_owner(id, digest, raw.clone())?;
             Ok(raw)
         })();
@@ -609,7 +651,7 @@ impl ReadCache {
             if let Some(id) = self.owner_ids.get(&digest) {
                 let (_, prior) = self.owners.get(id).ok_or("compact owner cache entry absent")?;
                 // Never let a cached digest replace comparison of caller bytes.
-                if prior != raw {
+                if prior.as_ref() != raw {
                     return Err("temporal owner key digest collision".into());
                 }
                 self.owner_metrics[0] += 1;
@@ -629,7 +671,7 @@ impl ReadCache {
                     self.bind_owners(state, owners.as_ref())?;
                 }
             }
-            self.remember_owner(id, digest, raw.to_vec())
+            self.remember_owner(id, digest, Arc::from(raw))
         })();
         self.owner_result(result)
     }
@@ -916,7 +958,7 @@ mod owner_cache_tests {
         cache.owner_id(&state, &mut io, owners.as_ref(), &digest).unwrap();
         // Fault injection exercises the raw-equality guard independently of the
         // cryptographic digest check: a digest cache hit is never enough.
-        cache.owners.get_mut(&OwnerId(1)).unwrap().1 = b"wrong".to_vec();
+        cache.owners.get_mut(&OwnerId(1)).unwrap().1 = Arc::from(b"wrong".as_slice());
         assert!(cache.retain_owner_key(&state, &mut io, &mut owners, digest, b"owner-a").is_err());
         assert!(cache.owners.is_empty());
         assert_eq!(owners, before);
@@ -973,7 +1015,7 @@ mod owner_cache_tests {
         for i in 1..=(OWNER_CACHE_ITEMS + 1) {
             let mut digest = [0; 32];
             digest[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            tiny.remember_owner(OwnerId(i as u64), digest, vec![0]).unwrap();
+            tiny.remember_owner(OwnerId(i as u64), digest, Arc::from([0u8].as_slice())).unwrap();
             assert!(tiny.owner_bytes <= OWNER_CACHE_BYTES);
             assert!(tiny.owners.len() <= OWNER_CACHE_ITEMS);
             assert_eq!(tiny.owners.len(), tiny.owner_ids.len());
@@ -981,5 +1023,86 @@ mod owner_cache_tests {
         }
         assert!(!tiny.owners.contains_key(&OwnerId(1)));
         assert!(tiny.owner_metrics[2] > 0);
+    }
+
+    #[test]
+    fn writer_owner_custody_shares_one_allocation_and_keeps_reader_limits() {
+        assert_eq!(ReadCache::default().owner_limits(), (OWNER_CACHE_BYTES, OWNER_CACHE_ITEMS));
+        let (mut io, state, owners) = small();
+        let mut cache = ReadCache::for_writer();
+        assert!(cache.shares_writer_owners());
+        assert_eq!(cache.owner_limits(), (32 * 1024 * 1024, 262_144));
+        let a = cache.owner_bytes_shared(&state, &mut io, owners.as_ref(), OwnerId(1)).unwrap();
+        let reads = io.reads;
+        let b = cache.owner_bytes_shared(&state, &mut io, owners.as_ref(), OwnerId(1)).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &cache.owners[&OwnerId(1)].1));
+        assert_eq!(io.reads, reads);
+        assert_eq!(a.as_ref(), b"owner-a");
+        assert_eq!(cache.owner_peak_bytes, b"owner-a".len() + OWNER_CACHE_ENTRY_BYTES);
+        assert_eq!(cache.owner_peak_entries, 1);
+        // A later callback must reauthenticate even if another consumer still
+        // holds the old immutable byte allocation.
+        let mut next = ReadCache::for_writer();
+        let c = next.owner_bytes_shared(&state, &mut io, owners.as_ref(), OwnerId(1)).unwrap();
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert!(io.reads > reads);
+    }
+
+    #[test]
+    fn writer_owner_custody_rebinds_shared_hits_and_invalidates_errors() {
+        let (mut io, state, owners) = small();
+        let mut cache = ReadCache::for_writer();
+        let old = cache.owner_bytes_shared(&state, &mut io, owners.as_ref(), OwnerId(1)).unwrap();
+        for mode in 0..4 {
+            let mut bad = state.clone();
+            match mode {
+                0 => bad.owners.by_digest = None,
+                1 => bad.owners.by_id = None,
+                2 => bad.owners.next_id = 1,
+                _ => bad.profile = "wrong-profile".into(),
+            }
+            assert!(cache.owner_bytes_shared(&bad, &mut io, owners.as_ref(), OwnerId(1)).is_err());
+            assert!(cache.owners.is_empty());
+            assert!(cache.owner_binding.is_none());
+            cache.owner_bytes_shared(&state, &mut io, owners.as_ref(), OwnerId(1)).unwrap();
+        }
+        let digest = crate::temporal::owner_key_digest(b"owner-a");
+        let changed = pages::edit(&mut io, owners.as_ref(), &[pages::Change {
+            key: digest.to_vec(), expected: Some(b"owner-a".to_vec()), new: Some(b"wrong".to_vec()),
+        }]).unwrap();
+        assert_eq!(changed.as_ref().unwrap().id, owners.as_ref().unwrap().id);
+        assert_ne!(changed, owners);
+        assert!(cache.owner_bytes_shared(&state, &mut io, changed.as_ref(), OwnerId(1)).is_err());
+        assert!(cache.owners.is_empty());
+        // Still-owned immutable bytes are not a usable authority token.
+        assert_eq!(old.as_ref(), b"owner-a");
+        assert!(cache.owner_bytes_shared(&state, &mut io, None, OwnerId(1)).is_err());
+    }
+
+    #[test]
+    fn writer_owner_custody_byte_entry_eviction_and_oversized_fallback_reauthenticate() {
+        for limits in [(2 * (OWNER_CACHE_ENTRY_BYTES + 7) - 1, 8), (1024, 1), (0, 0)] {
+            let (mut io, state, owners) = small();
+            let mut cache = ReadCache::for_writer();
+            cache.owner_limits_override = Some(limits);
+            let old = cache.owner_bytes_shared(&state, &mut io, owners.as_ref(), OwnerId(1)).unwrap();
+            cache.owner_bytes_shared(&state, &mut io, owners.as_ref(), OwnerId(2)).unwrap();
+            assert!(!cache.owners.contains_key(&OwnerId(1)));
+            assert!(cache.owner_bytes <= limits.0);
+            assert!(cache.owners.len() <= limits.1);
+            assert_eq!(cache.owners.len(), cache.owner_ids.len());
+            assert_eq!(cache.owners.len(), cache.owner_order.len());
+            let reads = io.reads;
+            let current = cache.owner_bytes_shared(&state, &mut io, owners.as_ref(), OwnerId(1)).unwrap();
+            assert!(io.reads > reads);
+            assert!(!Arc::ptr_eq(&old, &current));
+            // Evict again, then corrupt the authenticated full-owner page.
+            cache.owner_bytes_shared(&state, &mut io, owners.as_ref(), OwnerId(2)).unwrap();
+            io.pages.get_mut(&owners.as_ref().unwrap().id).unwrap()[0] ^= 1;
+            assert!(cache.owner_bytes_shared(&state, &mut io, owners.as_ref(), OwnerId(1)).is_err());
+            assert!(cache.owners.is_empty());
+            assert_eq!(cache.owner_bytes, 0);
+        }
     }
 }

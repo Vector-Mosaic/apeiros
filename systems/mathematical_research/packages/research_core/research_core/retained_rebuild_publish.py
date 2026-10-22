@@ -17,9 +17,10 @@ import re
 from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes
-from .native_store import bridge_for, validate_descriptor
+from .native_store import validate_descriptor
 from .retained_rebuild_contract import COMPLETION_SCHEMA, RebuildContractError, validate_completion
 from .retained_rebuild_job import RetainedJob, atomic_snapshot
+from .retained_rebuild_native import configured_profile_digest
 from .retained_rebuild_runtime import JobLayout, _plain
 from . import workspace_recovery as recovery
 from . import workspace_schema as schema
@@ -46,7 +47,7 @@ class PublicationStage:
                  descriptor: Mapping[str, Any] | None = None) -> None:
         self.job, self.layout, self.frozen = job, layout, frozen_extraction
         prior = job.state["components"].get("closure")
-        native_profile = bridge_for(job.connection).profile_digest
+        native_profile = configured_profile_digest(job.connection, job.request["software"]["format_id"])
         if prior is None:
             if descriptor is None:
                 raise RebuildContractError("publication lacks completed native descriptor")

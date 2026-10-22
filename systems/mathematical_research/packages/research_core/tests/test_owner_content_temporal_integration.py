@@ -589,7 +589,22 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             self._assert_cut(candidate, 9, current)
             self._assert_cut(candidate, 10, newest)
             self._assert_coalesced_ordinary_and_events(candidate, newest_retained, newest)
+            staged_pages, staged_bytes = connection.execute(
+                "SELECT count(*),coalesce(sum(length(body)),0) "
+                "FROM temp.rhx_stage_pages WHERE removed=0").fetchone()
+            before_finalize = bridge.stats()["counters"]
             candidate.retire_previous_root(descriptor)
+            after_finalize = bridge.stats()["counters"]
+            self.assertGreater(staged_pages, 0)
+            self.assertGreater(staged_bytes, 0)
+            self.assertEqual(after_finalize["page_rows_flushed"] - before_finalize.get("page_rows_flushed", 0),
+                staged_pages)
+            self.assertEqual(after_finalize["page_body_bytes_flushed"] - before_finalize.get("page_body_bytes_flushed", 0),
+                staged_bytes)
+            self.assertTrue(connection.in_transaction, "native flush is not a claim of outer COMMIT")
+            for phase in ("current", "events", "ordinary", "temporal"):
+                self.assertGreater(before_finalize.get(f"save_apply_{phase}_page_writes_staged", 0), 0)
+                self.assertGreater(before_finalize.get(f"save_apply_{phase}_page_bytes_staged", 0), 0)
             selected = dict(candidate.descriptor)
             committed = self._snapshot(connection)
             self._assert_save_staging_cleared(connection, bridge)

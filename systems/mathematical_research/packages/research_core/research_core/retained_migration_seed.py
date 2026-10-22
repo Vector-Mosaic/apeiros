@@ -76,7 +76,9 @@ def _check_native_result(result, origin, request, before, after, bridge):
                 "introduction_cut", "structural_digest", "page_writes", "blob_writes",
                 "reference_writes", "next_page", "requires_outer_commit"}
     source = request["source"]
-    descriptor = native_store.validate_descriptor(result.get("descriptor"), bridge.profile_digest)
+    if request["software"]["format_id"] != native_store.LEGACY_FORMAT_ID:
+        _fail("retained migration seed requires its original legacy format")
+    descriptor = native_store.validate_descriptor(result.get("descriptor"), bridge.legacy_profile_digest)
     if (set(result) != expected or result["contract"] != NATIVE_CONTRACT
             or result["origin_descriptor"] != origin
             or result["project_id"] != source["project_id"]
@@ -128,6 +130,8 @@ def _original(layout, request, producer_library, completion_sha256):
         connection.execute("PRAGMA query_only=ON")
         connection._native_store_bridge = native_store.NativeConnection(connection,
             library_binding=(str(producer_library), request["software"]["native_sha256"]))
+        if connection._native_store_bridge.format_id != native_store.LEGACY_FORMAT_ID:
+            _fail("retained migration original requires its legacy producer")
         connection.execute("BEGIN")
         verify_schema_contract(connection, schema_version=12, allow_sealed_delete=True)
         witness = native_store_profile.witness(connection)
@@ -162,6 +166,8 @@ def normalize(*, request_path, job_root, derivative_root, derivative_receipt,
     target, _, _ = recovery._validated_staging_target_path(Path(derivative_root), mission_id=mission_id)
     recovery._require_provider_free_staging_environment(target_root=target, mission_id=mission_id)
     request = read_request(request_path)
+    if request["software"]["format_id"] != native_store.LEGACY_FORMAT_ID:
+        _fail("retained migration seed requires its original legacy request")
     layout = JobLayout.open(job_root, request, create=False)
     read_bound_manifest(request)
     frozen = Path(request["source"]["backup_root"])
@@ -207,6 +213,12 @@ def normalize(*, request_path, job_root, derivative_root, derivative_receipt,
         if str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
             _fail("prepared derivative must retain its active WAL profile")
         bridge = native_store.attach(connection)
+        # Historical validation can use the explicitly configured legacy hash,
+        # but executing this old seed lane is not successor-format adoption.
+        # The original library has no format selector in its closed grammar;
+        # reject a successor before BEGIN rather than silently normalizing it.
+        if bridge.format_id != native_store.LEGACY_FORMAT_ID:
+            _fail("retained migration seed execution requires a legacy runtime")
         qualification = (None if bridge.writer_admission is None
                          else bridge.writer_admission["qualification_sha256"])
         binding.update(executor_native_sha256=bridge.library_sha256,
@@ -282,7 +294,7 @@ def normalize(*, request_path, job_root, derivative_root, derivative_receipt,
                         or canonical_json_bytes(result).decode() != row["result_json"]):
                     _fail("private seed result is corrupt")
                 validate_id(result["attempt_id"], "persisted seed attempt")
-                native_store.validate_descriptor(result["descriptor"], bridge.profile_digest)
+                native_store.validate_descriptor(result["descriptor"], bridge.legacy_profile_digest)
                 if (hashlib.sha256(_manifest(connection)[0]).hexdigest() != result["descriptor"]["root_digest"]
                         or result["metadata_sha256"] != _sha(metadata)):
                     _fail("private seed was consumed or changed after normalization")

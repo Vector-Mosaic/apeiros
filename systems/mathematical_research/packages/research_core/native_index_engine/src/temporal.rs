@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 #[path = "temporal_batch.rs"]
 mod batch;
 #[path = "temporal_batch_guard.rs"]
@@ -44,6 +45,11 @@ fn fail(s: &str) -> String {
 /// must reject an existing same-digest/different-byte insertion.
 pub trait OwnerKeyIo: pages::PageIo {
     fn owner_key(&mut self, id: OwnerId) -> Result<Vec<u8>>;
+    /// An optional save-local custody owner. It must check its complete current
+    /// dictionary/full-owner roots, allocator and profile on EVERY borrow and
+    /// authenticate cold bytes. Returned bytes are immutable, not a standalone
+    /// proof or a cross-view cache. Readers/audits use the unchanged fallback.
+    fn writer_owner_key_shared(&mut self, _id: OwnerId) -> Option<Result<Arc<[u8]>>> { None }
     fn owner_id(&mut self, digest: &Hash) -> Result<OwnerId>;
     fn value_id(&mut self, term: u64, digest: &Hash) -> Result<ValueId>;
     fn value_hash(&mut self, term: u64, id: ValueId) -> Result<Hash>;
@@ -129,16 +135,25 @@ pub struct AuditSummary {
 }
 #[derive(Default)]
 struct Keys {
-    values: BTreeMap<OwnerId, Vec<u8>>,
+    values: BTreeMap<OwnerId, Arc<[u8]>>,
     order: VecDeque<OwnerId>,
     bytes: usize,
 }
 impl Keys {
-    fn get<I: OwnerKeyIo + ?Sized>(&mut self, io: &mut I, id: OwnerId) -> Result<Vec<u8>> {
+    fn get<I: OwnerKeyIo + ?Sized>(&mut self, io: &mut I, id: OwnerId) -> Result<Arc<[u8]>> {
+        if let Some(result) = io.writer_owner_key_shared(id) {
+            let raw = result?;
+            if raw.len() > MAX_OWNER_BYTES || id.0 == 0 {
+                return Err(fail("owner-key custody mismatch"));
+            }
+            // The writer's existing custody owner retains the one allocation;
+            // do not create a second cache with a competing eviction lifetime.
+            return Ok(raw);
+        }
         if let Some(raw) = self.values.get(&id) {
             return Ok(raw.clone());
         }
-        let raw = io.owner_key(id)?;
+        let raw: Arc<[u8]> = io.owner_key(id)?.into();
         if raw.len() > MAX_OWNER_BYTES || id.0 == 0 {
             return Err(fail("owner-key custody mismatch"));
         }
@@ -421,7 +436,7 @@ impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
                     Ok(self
                         .keys
                         .get(self.dir.raw_io()?, key.owner)?
-                        .as_slice()
+                        .as_ref()
                         .cmp(owner))
                 }
             }
@@ -446,12 +461,12 @@ impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
                 for row in rows {
                     if row.born <= cut && cut < row.end && row.key.term == term {
                         let actual = self.keys.get(self.dir.raw_io()?, row.key.owner)?;
-                        match actual.as_slice().cmp(owner) {
+                        match actual.as_ref().cmp(owner) {
                             Ordering::Less => continue,
                             Ordering::Equal => {
                                 return Ok(Some(Row {
                                     term,
-                                    owner: actual,
+                                    owner: actual.to_vec(),
                                     value: self
                                         .dir
                                         .raw_io()?
@@ -492,7 +507,7 @@ impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
             }
             if k.term == term {
                 if let Some(lower) = lower {
-                    if self.keys.get(self.dir.raw_io()?, k.owner)?.as_slice() <= lower {
+                    if self.keys.get(self.dir.raw_io()?, k.owner)?.as_ref() <= lower {
                         return Ok(false);
                     }
                 }
@@ -522,7 +537,7 @@ impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
                     if r.born <= cut && cut < r.end && r.key.term == term {
                         let owner = self.keys.get(self.dir.raw_io()?, r.key.owner)?;
                         if lower.is_some_and(|bound| {
-                            owner.as_slice() < bound || (strict && owner.as_slice() == bound)
+                            owner.as_ref() < bound || (strict && owner.as_ref() == bound)
                         }) {
                             continue;
                         }
@@ -534,7 +549,7 @@ impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
                         }
                         out.push(Row {
                             term,
-                            owner,
+                            owner: owner.to_vec(),
                             value: self.dir.raw_io()?.value_hash(r.key.term, r.value)?,
                         });
                         if out.len() == limit {
@@ -952,6 +967,67 @@ pub fn get_at<I: OwnerKeyIo + ?Sized>(
 mod read_session_tests {
     use super::*;
 
+    // This adapter isolates the optional custody borrow: all ordinary IO is a
+    // test failure, so a fallback or duplicate key fetch cannot pass unnoticed.
+    struct SharedOwner {
+        raw: Arc<[u8]>,
+        borrows: usize,
+        failed: bool,
+    }
+    impl pages::PageIo for SharedOwner {
+        fn get(&mut self, _: u64) -> Result<Vec<u8>> { unreachable!() }
+        fn allocate(&mut self) -> Result<u64> { unreachable!() }
+        fn put(&mut self, _: u64, _: Vec<u8>) -> Result<()> { unreachable!() }
+        fn retire(&mut self, _: u64) -> Result<()> { unreachable!() }
+    }
+    impl OwnerKeyIo for SharedOwner {
+        fn owner_key(&mut self, _: OwnerId) -> Result<Vec<u8>> { unreachable!() }
+        fn writer_owner_key_shared(&mut self, _: OwnerId) -> Option<Result<Arc<[u8]>>> {
+            self.borrows += 1;
+            Some(if self.failed { Err("custody unavailable".into()) } else { Ok(self.raw.clone()) })
+        }
+        fn owner_id(&mut self, _: &Hash) -> Result<OwnerId> { unreachable!() }
+        fn value_id(&mut self, _: u64, _: &Hash) -> Result<ValueId> { unreachable!() }
+        fn value_hash(&mut self, _: u64, _: ValueId) -> Result<Hash> { unreachable!() }
+        fn validate_term(&mut self, _: u64) -> Result<()> { Ok(()) }
+        fn retain_owner_key(&mut self, _: Hash, _: &[u8]) -> Result<()> { unreachable!() }
+        fn count(&mut self, _: &str, _: u64) { unreachable!() }
+        fn batch_clear(&mut self) -> Result<()> { unreachable!() }
+        fn batch_get(&mut self, _: &[u8]) -> Result<Option<Vec<u8>>> { unreachable!() }
+        fn batch_put(&mut self, _: &[u8], _: &[u8]) -> Result<()> { unreachable!() }
+        fn batch_remove(&mut self, _: &[u8]) -> Result<()> { unreachable!() }
+        fn batch_seek(&mut self, _: &[u8], _: Option<&[u8]>) -> Result<Option<(Vec<u8>, Vec<u8>)>> { unreachable!() }
+    }
+
+    #[test]
+    fn temporal_writer_keys_share_custody_without_second_residency_or_error_bypass() {
+        let mut io = SharedOwner { raw: Arc::from(b"owner-a".as_slice()), borrows: 0, failed: false };
+        let mut keys = Keys::default();
+        let a = keys.get(&mut io, OwnerId(1)).unwrap();
+        let b = keys.get(&mut io, OwnerId(1)).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &io.raw));
+        assert_eq!(io.borrows, 2); // Current custody is consulted even on reuse.
+        assert!(keys.values.is_empty());
+        assert!(keys.order.is_empty());
+        assert_eq!(keys.bytes, 0);
+        io.failed = true;
+        assert_eq!(keys.get(&mut io, OwnerId(1)).unwrap_err(), "custody unavailable");
+        assert_eq!(io.borrows, 3);
+        assert_eq!(a.as_ref(), b"owner-a");
+    }
+
+    #[test]
+    fn temporal_writer_keys_preserve_owner_envelope_checks() {
+        let mut io = SharedOwner { raw: Arc::from(b"owner-a".as_slice()), borrows: 0, failed: false };
+        let mut keys = Keys::default();
+        assert!(keys.get(&mut io, OwnerId(0)).is_err());
+        io.raw = vec![0; MAX_OWNER_BYTES + 1].into();
+        assert!(keys.get(&mut io, OwnerId(1)).is_err());
+        assert!(keys.values.is_empty());
+        assert_eq!(keys.bytes, 0);
+    }
+
     #[test]
     fn temporal_key_cache_retains_small_cyclic_working_set_above_1024() {
         let mut io = Memory::default();
@@ -966,7 +1042,7 @@ mod read_session_tests {
         let reads = io.owner_key_loads;
         for _ in 0..2 {
             for id in 1..=2048 {
-                assert_eq!(cache.get(&mut io, OwnerId(id)).unwrap(), format!("owner-{:05}", id - 1).as_bytes());
+                assert_eq!(cache.get(&mut io, OwnerId(id)).unwrap().as_ref(), format!("owner-{:05}", id - 1).as_bytes());
             }
         }
         assert_eq!(io.owner_key_loads, reads);
@@ -1553,7 +1629,7 @@ where
                 export(LeafFragment {
                     page_id: node.id,
                     term: row.key.term,
-                    owner,
+                    owner: owner.to_vec(),
                     born: row.born,
                     end: row.end,
                     value: work.dir.raw_io()?.value_hash(row.key.term, row.value)?,
@@ -1670,7 +1746,7 @@ pub fn export_fragments<I: OwnerKeyIo + ?Sized>(
                 out.push(LeafFragment {
                     page_id: node.id,
                     term: row.key.term,
-                    owner,
+                    owner: owner.to_vec(),
                     born: row.born,
                     end: row.end,
                     value: work.dir.raw_io()?.value_hash(row.key.term, row.value)?,

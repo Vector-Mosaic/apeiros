@@ -98,6 +98,7 @@ struct AuditView<'a, 'b> {
     targets: Option<pages::Root>,
 }
 impl PageIo for AuditView<'_, '_> {
+    fn page_format(&self) -> pages::PageFormat { self.view.page_format() }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         self.view.get(id)
     }

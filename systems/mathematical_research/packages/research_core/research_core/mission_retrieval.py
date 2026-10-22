@@ -463,7 +463,22 @@ def _indexed_search_page(
     Missing access is an explicit failure. This function deliberately has no
     owner/capture scan fallback and does not change the default nine families.
     """
-    from .owner_content_projection import project_root_capture_fields
+    projections: dict[tuple[Any, ...], Mapping[str, str]] = {}
+
+    def projection_key(candidate: Mapping[str, Any]) -> tuple[Any, ...]:
+        reference = candidate["reference"]
+        return tuple(reference[name] for name in ("kind", "identity", "revision", "payload_sha256")) + (
+            candidate["origin_project_commit"], candidate["source_origin_project_commit"],
+            candidate["projection_commit"],
+        )
+
+    def selected_projection(candidate: Mapping[str, Any], values: Mapping[str, str]) -> None:
+        key = projection_key(candidate)
+        if key in projections or set(values) != set(selection["fields"]) or any(
+            not isinstance(value, str) for value in values.values()
+        ):
+            raise WorkspaceIntegrityError("indexed root search projection handoff differs")
+        projections[key] = values
 
     batch = service._store.read_owner_content_search_page(
         mission_id=service._mission_id,
@@ -472,6 +487,7 @@ def _indexed_search_page(
         query=str(selection["query"]), source_project_commit=cut,
         revision_scope="current_at_cut", after=_indexed_position(position),
         page_size=int(selection["page_size"]),
+        selected_projection=selected_projection,
     )
     _validate_indexed_binding(position, batch)
     result: list[dict[str, Any]] = []
@@ -483,16 +499,20 @@ def _indexed_search_page(
             # The Store authenticates the complete cut-dependent metadata
             # projection; captured artifact bodies are never searched here.
             item = deep_thaw(candidate["capture_descriptor"])
-            values = project_root_capture_fields(item)
         else:
             owner = _owner(service, kind, identity, int(reference["revision"]))
             if owner is None or owner.get("recovery_internal") is not None:
                 raise WorkspaceIntegrityError("indexed root source is outside its Mission")
             if owner["reference"] != reference:
                 raise WorkspaceIntegrityError("indexed root source reference changed")
-            values = _search_fields(service, owner, list(selection["fields"]))
             item = {"id": _ref_handle(reference), "kind": kind, "title": identity,
                     "completeness": "preview", "trust_class": "semantic_owner_descriptor"}
+        # The stronger root owner/Session checks above remain mandatory. Their
+        # exact authenticated reference now matches the Store's same-snapshot
+        # projection, so rendering those strings again adds no new authority.
+        values = projections.pop(projection_key(candidate), None)
+        if values is None:
+            raise WorkspaceIntegrityError("indexed root search lost its selected projection")
         matched = [field for field in selection["fields"]
                    if folded in values[field].casefold()]
         if not matched or sorted(matched) != sorted(candidate["matched_fields"]):
@@ -505,6 +525,8 @@ def _indexed_search_page(
             offset = value.casefold().find(folded)
             item["preview"] = value[max(0, offset - 100):offset + len(folded) + 200]
         result.append(item)
+    if projections:
+        raise WorkspaceIntegrityError("indexed root search returned unused projections")
     more = bool(batch["has_more"])
     after = batch["next_after"]
     if more and after is None:

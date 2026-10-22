@@ -30,11 +30,15 @@ mod save_content;
 mod save_refs;
 #[path = "engine_save_apply.rs"]
 mod save_apply;
+#[path = "engine_profile_adoption.rs"]
+mod profile_adoption;
 use temporal_index::{TemporalState, TemporalImport, OwnerTransition};
 
 const TAG: &str = "rhx-index-v1";
-const FORMAT_ID: &str = "rhx-temporal-compact-v2";
-const PROFILE: &str = "rhx-index-v2:mutable-authenticated-bplus16k:RHXMAP02:rhx.mutable-ordered-page.v2:authenticated-compact-temporal40:RHXTMV02:source-v2:field-v2:RHXBLK02:short-presence:trigram-positions:five-roles:python-bound-casefold";
+const LEGACY_FORMAT_ID: &str = "rhx-temporal-compact-v2";
+const LEGACY_PROFILE: &str = "rhx-index-v2:mutable-authenticated-bplus16k:RHXMAP02:rhx.mutable-ordered-page.v2:authenticated-compact-temporal40:RHXTMV02:source-v2:field-v2:RHXBLK02:short-presence:trigram-positions:five-roles:python-bound-casefold";
+const FORMAT_ID: &str = "rhx-temporal-frontcoded-v3";
+const PROFILE: &str = "rhx-index-v3:mutable-authenticated-bplus:leaf-decoded16k:branch-frontcoded16k:expanded1m:RHXMAP02+RHXMAP03:rhx.mutable-ordered-page.v2+v3:authenticated-compact-temporal40:RHXTMV02:source-v2:field-v2:RHXBLK02:short-presence:trigram-positions:five-roles:python-bound-casefold";
 const ROLES: [&str; 5] = ["current", "events", "heads", "occurrences", "ordinary"];
 const MAX_BLOB: usize = 64 * 1024 * 1024;
 const MAX_AUDIT_PAGES: usize = 1_000_000;
@@ -53,10 +57,12 @@ struct Manifest {
     profile: String, generation: u64, next_page: u64, roots: BTreeMap<String, Option<pages::Root>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     temporal: Option<TemporalState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile_adoption: Option<profile_adoption::Binding>,
 }
 impl Manifest {
     fn empty(profile: String) -> Self {
-        Self { profile, generation: 1, next_page: 1, roots: ROLES.into_iter().map(|s| (s.into(), None)).collect(), temporal:None }
+        Self { profile, generation: 1, next_page: 1, roots: ROLES.into_iter().map(|s| (s.into(), None)).collect(), temporal:None, profile_adoption:None }
     }
     fn descriptor(&self) -> Result<Descriptor> {
         Ok(Descriptor { contract_version: 1, prototype: TAG.into(), projection_profile_digest: self.profile.clone(),
@@ -67,6 +73,7 @@ impl Manifest {
             || self.descriptor()? != *descriptor { return Err("native descriptor/manifest/profile mismatch".into()); }
         for root in self.roots.values().flatten() { pages::validate_root(root)?; }
         if let Some(temporal)=&self.temporal { temporal.check()?; }
+        if let Some(adoption)=&self.profile_adoption { adoption.check_manifest(self)?; }
         Ok(())
     }
 }
@@ -95,15 +102,46 @@ fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
 
 #[derive(Default)]
 pub struct State {
-    folder: Option<model::Folder>, profile: String, stage: Option<Stage>, next_token: u64,
+    folder: Option<model::Folder>, profile: String, legacy_profile: String, stage: Option<Stage>, next_token: u64,
     metrics: BTreeMap<String, u64>,
     bulk_driver: Option<crate::bulk_prepare::Driver>,
     bulk_assembly: Option<crate::bulk_packed::Shared>,
     graph_audit_cache: graph_audit::Cache,
 }
-struct Stage { base: Option<Descriptor>, manifest: Manifest, next_page: u64, token: u64, poisoned: bool, temporal_import:Option<TemporalImport>, save_content:Option<save_content::Driver> }
+struct Stage { base: Option<Descriptor>, manifest: Manifest, next_page: u64, token: u64, poisoned: bool, temporal_import:Option<TemporalImport>, save_content:Option<save_content::Driver>, profile_adoption_pending:bool }
 
 impl State {
+    fn page_format_for_profile(&self, profile: &str) -> Result<pages::PageFormat> {
+        if profile == self.profile && !profile.is_empty() { Ok(pages::PageFormat::CompactV3) }
+        else if profile == self.legacy_profile && !profile.is_empty() { Ok(pages::PageFormat::LegacyV2) }
+        else { Err("native descriptor profile is outside configured readable formats".into()) }
+    }
+    fn check_adoption_profiles(&self, manifest: &Manifest) -> Result<()> {
+        if let Some(binding) = &manifest.profile_adoption {
+            binding.check_profiles(&self.profile, &self.legacy_profile)?;
+        }
+        Ok(())
+    }
+    // Construction is version-selected independently from ordinary serving.
+    // Persisted callers must supply their recorded software.format_id; fresh
+    // callers may omit it to construct the current format. No cursor is ever
+    // translated: each owner checks its exact configured profile digest.
+    fn construction_format(&self, format: Option<&Value>) -> Result<(&str, pages::PageFormat, &'static str)> {
+        match format {
+            None => Ok((&self.profile, pages::PageFormat::CompactV3, FORMAT_ID)),
+            Some(Value::String(value)) if value == FORMAT_ID =>
+                Ok((&self.profile, pages::PageFormat::CompactV3, FORMAT_ID)),
+            Some(Value::String(value)) if value == LEGACY_FORMAT_ID =>
+                Ok((&self.legacy_profile, pages::PageFormat::LegacyV2, LEGACY_FORMAT_ID)),
+            _ => Err("native construction format selector is outside the closed supported formats".into()),
+        }
+    }
+    fn construction_request(&self, request: &Value) -> Result<(String, pages::PageFormat, Value)> {
+        let mut control = request.as_object().ok_or("native construction request must be an object")?.clone();
+        let format = control.remove("format_id");
+        let (profile, page_format, _) = self.construction_format(format.as_ref())?;
+        Ok((profile.into(), page_format, Value::Object(control)))
+    }
     pub fn dispatch(&mut self, db: Db, op: i32, args: &[Value]) -> Result<Value> {
         // Audit residency never carries authority into a writer or control
         // operation. Statistics reads do not discard the object being measured.
@@ -113,8 +151,11 @@ impl State {
                 if self.stage.is_some() || self.folder.is_some() { return Err("configuration is once per fresh connection".into()); }
                 let folder = model::Folder::from_config(args[0].clone())?;
                 self.profile = model::digest(format!("{PROFILE}\0{}\0{}\0{}", folder.version, folder.digest, model::digest(SCHEMA.as_bytes())).as_bytes());
+                self.legacy_profile = model::digest(format!("{LEGACY_PROFILE}\0{}\0{}\0{}", folder.version, folder.digest, model::digest(SCHEMA.as_bytes())).as_bytes());
                 self.folder = Some(folder);
-                Ok(json!({"prototype":TAG,"format_id":FORMAT_ID,"projection_profile_digest":self.profile,"configured":true}))
+                Ok(json!({"prototype":TAG,"format_id":FORMAT_ID,"projection_profile_digest":self.profile,"configured":true,
+                    "legacy_format_id":LEGACY_FORMAT_ID,"legacy_projection_profile_digest":self.legacy_profile,
+                    "readable_format_ids":[LEGACY_FORMAT_ID,FORMAT_ID],"writable_format_ids":[FORMAT_ID]}))
             },
             4 if args.is_empty() => { self.stage = None; Ok(json!({"aborted":true,"requires_outer_rollback":db.in_transaction()})) },
             7 if args.is_empty() => {
@@ -145,23 +186,28 @@ impl State {
             8 if args.len() == 1 => crate::temporal::guard(&args[0]),
             10 if args.len() == 1 => {
                 if self.stage.is_some() { return Err("bulk construction cannot overlap an ordinary staged save".into()); }
-                crate::bulk_assembly::dispatch(db, &self.profile, &args[0], self.bulk_assembly.clone())
+                let (profile, page_format, control) = self.construction_request(&args[0])?;
+                crate::bulk_assembly::dispatch(db, &profile, page_format, control, self.bulk_assembly.clone())
             },
             11 if args.len() == 1 => self.bulk_control(&args[0]),
             13 if args.len() == 1 => {
                 if self.stage.is_some() { return Err("native operation=rebuild_reduce reason=binding_mismatch; ordinary successor pending".into()); }
-                rebuild::dispatch(db, &self.profile, &self.folder.as_ref().unwrap().digest, &args[0], self.bulk_assembly.clone())
+                let (profile, page_format, control) = self.construction_request(&args[0])?;
+                rebuild::dispatch(db, &profile, page_format, &self.folder.as_ref().unwrap().digest, control, self.bulk_assembly.clone())
             },
             15 if args.len() == 1 => {
                 if self.stage.is_some() { return Err("native operation=rebuild_manifest reason=binding_mismatch; ordinary successor pending".into()); }
-                rebuild_manifest::dispatch(db, &self.profile, &args[0], self.bulk_assembly.clone())
+                let (profile, page_format, control) = self.construction_request(&args[0])?;
+                rebuild_manifest::dispatch(db, &profile, page_format, control, self.bulk_assembly.clone())
             },
             18 if args.len() == 1 => {
                 if self.stage.is_some() || self.bulk_driver.is_some() || self.bulk_assembly.is_some() {
                     return Err("native operation=seed_normalize reason=binding_mismatch; another native operation is resident".into());
                 }
-                seed::normalize(db, &self.profile, &args[0])
+                let (profile, page_format, control) = self.construction_request(&args[0])?;
+                seed::normalize(db, &profile, page_format, control)
             },
+            19 if args.len() == 1 => self.adopt_profile(db, &args[0]),
             _ => Err("unknown closed native index operation/arity".into()),
         })();
         if result.is_err() { self.graph_audit_cache.invalidate(); }
@@ -195,15 +241,23 @@ impl State {
         Ok((manifest, next))
     }
     fn begin_stage(&mut self, db: Db, base: Option<Descriptor>) -> Result<()> {
+        self.begin_stage_for_profile(db, base, false)
+    }
+    fn begin_stage_for_profile(&mut self, db: Db, base: Option<Descriptor>, adoption: bool) -> Result<()> {
         if !db.in_transaction() { return Err("native write requires the Store transaction".into()); }
         if self.stage.is_some() { return Err("native successor already pending; finalize or rollback/abort first".into()); }
+        let profile = if adoption { &self.legacy_profile } else { &self.profile };
+        if base.as_ref().is_some_and(|value| value.projection_profile_digest != *profile) {
+            return Err("native write profile differs; legacy stores require explicit profile adoption".into());
+        }
         Self::configure_scratch(db)?;
         let mut check = db.prepare("SELECT token FROM temp.rhx_stage_control LIMIT 1", &[])?;
         if check.step()? { return Err("unreconciled native stage requires outer rollback".into()); }
         drop(check);
         let (manifest, next_page) = if let Some(ref expected) = base {
-            let (mut manifest, next) = Self::committed(db, &self.profile)?;
-            manifest.check(expected, &self.profile)?;
+            let (mut manifest, next) = Self::committed(db, profile)?;
+            manifest.check(expected, profile)?;
+            self.check_adoption_profiles(&manifest)?;
             manifest.generation = manifest.generation.checked_add(1).ok_or("native generation overflow")?;
             (manifest, next)
         } else { (Manifest::empty(self.profile.clone()), 1) };
@@ -217,7 +271,7 @@ impl State {
             return Err("native operation=apply_delta reason=invalid_cursor; unreconciled save scratch requires outer rollback".into());
         }
         db.execute_exact("INSERT INTO temp.rhx_stage_control VALUES(?)", &[Bind::Int(self.next_token)],1)?;
-        self.stage = Some(Stage { base, manifest, next_page, token: self.next_token, poisoned: false, temporal_import:None, save_content:None });
+        self.stage = Some(Stage { base, manifest, next_page, token: self.next_token, poisoned: false, temporal_import:None, save_content:None, profile_adoption_pending:adoption });
         Ok(())
     }
     fn stage_check(db: Db, stage: &Stage) -> Result<()> {
@@ -233,6 +287,9 @@ impl State {
         result
     }
     fn import(&mut self, db: Db, request: &Value) -> Result<Value> {
+        if self.stage.as_ref().is_some_and(|stage|stage.profile_adoption_pending) {
+            return Err("native profile adoption permits only exact read, finalize or abort".into());
+        }
         if self.stage.as_ref().is_some_and(|stage|stage.save_content.is_some()) {
             return Err("native operation=import reason=binding_mismatch; streamed ordinary save is already staged".into());
         }
@@ -279,13 +336,28 @@ impl State {
         let previous = if previous.is_null() { None } else { Some(descriptor_value(previous)?) };
         let successor = descriptor_value(successor)?;
         if previous != stage.base || successor != stage.manifest.descriptor()? { return Err("late finalization changed its exact predecessor/successor".into()); }
-        if let Some(ref base) = stage.base { Self::committed(db, &self.profile)?.0.check(base, &self.profile)?; }
+        if let Some(ref base) = stage.base {
+            self.page_format_for_profile(&base.projection_profile_digest)?;
+            let (committed, _) = Self::committed(db, &base.projection_profile_digest)?;
+            committed.check(base, &base.projection_profile_digest)?;
+            self.check_adoption_profiles(&committed)?;
+        }
+        self.check_adoption_profiles(&stage.manifest)?;
         // SQLite statements below remain inside the science transaction. An error
         // is never success: the adapter must roll back the complete Store save.
         let new_body_bytes=db.count("SELECT coalesce(sum(length(body)),0) FROM temp.rhx_stage_blobs JOIN temp.rhx_stage_blob_refs USING(digest) WHERE refs>0")?;
         let result = (|| {
             let removed_pages=db.count("SELECT count(*) FROM rhx_index_pages JOIN temp.rhx_stage_pages USING(id) WHERE removed=1")?;
-            let saved_pages=db.count("SELECT count(*) FROM temp.rhx_stage_pages WHERE removed=0")?;
+            // The existing exact-row-count pass also sums final body lengths.
+            // A staging ID is unique: replacement puts are counted once here,
+            // unlike attempted View::put work. No second scan or body copy.
+            let (saved_pages, saved_page_bytes) = {
+                let mut query = db.prepare("SELECT count(*),coalesce(sum(length(body)),0) FROM temp.rhx_stage_pages WHERE removed=0", &[])?;
+                if !query.step()? { return Err("native final page summary returned no row".into()); }
+                let counts = (query.integer(0)?, query.integer(1)?);
+                if query.step()? { return Err("native final page summary returned multiple rows".into()); }
+                counts
+            };
             let removed_blobs=db.count("SELECT count(*) FROM rhx_index_blobs JOIN temp.rhx_stage_blob_refs USING(digest) WHERE refs=0")?;
             let removed_refs=db.count("SELECT count(*) FROM rhx_index_blob_refs JOIN temp.rhx_stage_blob_refs USING(digest) WHERE rhx_stage_blob_refs.refs=0")?;
             if removed_blobs!=removed_refs{return Err("retiring body and reference custody disagree".into());}
@@ -306,17 +378,29 @@ impl State {
             db.execute("DELETE FROM temp.rhx_temporal_events", &[])?;
             db.execute("DELETE FROM temp.rhx_temporal_scratch", &[])?;
             db.execute_exact("DELETE FROM temp.rhx_stage_control", &[],1)?;
-            Ok(serde_json::to_value(&successor).map_err(|e| e.to_string())?)
+            Ok((serde_json::to_value(&successor).map_err(|e| e.to_string())?, saved_pages, saved_page_bytes))
         })();
-        if result.is_ok() {
-            *self.metrics.entry("blob_body_bytes_flushed".into()).or_default()+=new_body_bytes;
-            self.stage = None;
+        match result {
+            Ok((value, saved_pages, saved_page_bytes)) => {
+                *self.metrics.entry("blob_body_bytes_flushed".into()).or_default()+=new_body_bytes;
+                // Successful native finalization still precedes outer COMMIT.
+                // These are unique staged rows/body bytes, not disk traffic.
+                *self.metrics.entry("page_rows_flushed".into()).or_default()+=saved_pages;
+                *self.metrics.entry("page_body_bytes_flushed".into()).or_default()+=saved_page_bytes;
+                self.stage = None;
+                Ok(value)
+            },
+            Err(error) => {
+                if let Some(stage) = self.stage.as_mut() { stage.poisoned = true; }
+                Err(error)
+            },
         }
-        else if let Some(stage) = self.stage.as_mut() { stage.poisoned = true; }
-        result
     }
 
     fn save_content(&mut self, db: Db, previous: &Value, control: &Value, chunk: &[u8]) -> Result<Value> {
+        if self.stage.as_ref().is_some_and(|stage|stage.profile_adoption_pending) {
+            return Err("native profile adoption permits only exact read, finalize or abort".into());
+        }
         let action = match control.get("action").and_then(Value::as_str) {
             Some("begin") => "save_content_begin",
             Some("source_begin") => "save_content_source_begin",
@@ -341,6 +425,7 @@ impl State {
                 return Err("native operation=save_content reason=binding_mismatch; predecessor or stage kind differs".into());
             }
             let mut view = View { db, overlay:true, next_page:&mut stage.next_page,
+                page_format:pages::PageFormat::CompactV3,
                 metrics:&mut self.metrics, work:None, pages:page_cache::Cache::default(), read_pages:None, read_content:None,
                 page_sql:page_sql::Pool::new(db, true),
                 write_pages:Some(pages::WriteCache::default()),
@@ -370,6 +455,9 @@ impl State {
 
 struct View<'a> {
     db: Db, overlay: bool, next_page: &'a mut u64, metrics: &'a mut BTreeMap<String, u64>,
+    // Set by the authenticated Manifest profile, never inferred from a page's
+    // magic. CompactV3 may contain untouched v2 pages after explicit adoption.
+    page_format:pages::PageFormat,
     work:Option<ApplyWork>,
     // Fixed to this callback's SQLite snapshot/overlay. Page consumers retain
     // their own authentication; writes/retirements update residency below.
@@ -413,7 +501,10 @@ impl Drop for View<'_> {
         if let Some(cache) = &self.write_pages {
             for (name, value) in cache.metrics() {
                 let total = self.metrics.entry(name.into()).or_default();
-                if name == "ordinary_write_page_cache_peak_bytes" { *total = (*total).max(value); }
+                if matches!(name, "ordinary_write_page_cache_peak_bytes"
+                    | "ordinary_write_page_cache_peak_entries"
+                    | "ordinary_write_page_cache_limit_bytes"
+                    | "ordinary_write_page_cache_limit_entries") { *total = (*total).max(value); }
                 else { *total += value; }
             }
         }
@@ -558,6 +649,7 @@ impl View<'_> {
     }
 }
 impl pages::PageIo for View<'_> {
+    fn page_format(&self) -> pages::PageFormat { self.page_format }
     fn read_cache(&mut self) -> Option<&mut pages::ReadCache> { self.read_pages.as_mut() }
     fn write_cache(&mut self) -> Option<&mut pages::WriteCache> { self.write_pages.as_mut() }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
@@ -950,7 +1042,7 @@ impl State {
         if manifest.temporal.is_none()&&object.contains_key("store_cut"){return Err("Store-cut apply requires a completed temporal import".into());}
         let before_manifest = manifest.clone();
         let folder = self.folder.as_ref().unwrap();
-        let mut view = View { db, overlay:true, next_page:&mut stage.next_page, metrics:&mut self.metrics,work:Some(ApplyWork::default()),pages:page_cache::Cache::default(),page_sql:page_sql::Pool::new(db,true),read_pages:None,read_content:None,write_pages:Some(pages::WriteCache::default()),temporal_scratch:temporal_index::scratch::Pool::default() };
+        let mut view = View { db, overlay:true, next_page:&mut stage.next_page, page_format:pages::PageFormat::CompactV3, metrics:&mut self.metrics,work:Some(ApplyWork::default()),pages:page_cache::Cache::default(),page_sql:page_sql::Pool::new(db,true),read_pages:None,read_content:None,write_pages:Some(pages::WriteCache::default()),temporal_scratch:temporal_index::scratch::Pool::default() };
         let mut actions: BTreeMap<Vec<u8>,Action> = BTreeMap::new();
         let mut fields=model::FieldPreparation::new(folder);
         let mut prepared_records=Vec::new();
@@ -1314,6 +1406,7 @@ impl View<'_> {
 impl State {
     fn read(&mut self,db:Db,descriptor:&Value,request:&Value)->Result<Value> {
         let descriptor=descriptor_value(descriptor)?;
+        let page_format=self.page_format_for_profile(&descriptor.projection_profile_digest)?;
         let (manifest,mut next_page,overlay)=if self.stage.as_ref().is_some_and(|s|s.manifest.descriptor().ok().as_ref()==Some(&descriptor)) {
             let stage=self.stage.as_ref().unwrap();Self::stage_check(db,stage)?;
             if stage.save_content.as_ref().is_some_and(|driver|!driver.done()) {
@@ -1321,11 +1414,18 @@ impl State {
             }
             (stage.manifest.clone(),stage.next_page,true)
         }else{
-            let(manifest,next)=Self::committed(db,&self.profile)?;manifest.check(&descriptor,&self.profile)?;(manifest,next,false)
+            let(manifest,next)=Self::committed(db,&descriptor.projection_profile_digest)?;manifest.check(&descriptor,&descriptor.projection_profile_digest)?;(manifest,next,false)
         };
+        self.check_adoption_profiles(&manifest)?;
         let op=request.get("op").and_then(Value::as_str).ok_or("read operation missing")?;
+        if op=="profile_adoption" {
+            if request.as_object().ok_or("profile adoption read must be an object")?.len()!=1 {
+                return Err("profile adoption read shape differs".into());
+            }
+            return serde_json::to_value(&manifest.profile_adoption).map_err(|error|error.to_string());
+        }
         if op.starts_with("audit_")&&(overlay||self.stage.is_some()) {return Err("complete audit/export requires a committed view without a pending native writer".into());}
-        let mut view=View{db,overlay,next_page:&mut next_page,metrics:&mut self.metrics,work:None,pages:page_cache::Cache::default(),page_sql:page_sql::Pool::new(db,overlay),read_pages:(!op.starts_with("audit_")).then(pages::ReadCache::default),read_content:(!op.starts_with("audit_")).then(content::ReadCache::default),write_pages:None,temporal_scratch:temporal_index::scratch::Pool::default()};
+        let mut view=View{db,overlay,next_page:&mut next_page,page_format,metrics:&mut self.metrics,work:None,pages:page_cache::Cache::default(),page_sql:page_sql::Pool::new(db,overlay),read_pages:(!op.starts_with("audit_")).then(pages::ReadCache::default),read_content:(!op.starts_with("audit_")).then(content::ReadCache::default),write_pages:None,temporal_scratch:temporal_index::scratch::Pool::default()};
         if matches!(op,"audit_graph_roots"|"audit_graph_node"|"audit_graph_inventory") {
             return graph_audit::read(&mut view,&manifest,request,&mut self.graph_audit_cache);
         }

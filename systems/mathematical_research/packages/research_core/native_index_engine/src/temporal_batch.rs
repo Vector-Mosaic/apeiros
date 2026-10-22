@@ -6,14 +6,19 @@
 use super::*;
 use std::rc::Rc;
 
-const ORIGINAL_CACHE_BYTES: usize = 8 * 1024 * 1024;
-const ORIGINAL_CACHE_ENTRIES: usize = 1024;
+// Writer-only residency: a representative changed cut touches thousands of
+// original nodes. Reader/audit residency is independent. These limits account
+// retained entries, not process RSS, TEMP, or transient caller-held Rc handles.
+const ORIGINAL_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const ORIGINAL_CACHE_ENTRIES: usize = 16384;
 
 struct OriginalEntry {
     node: Rc<Node>,
     selected: Option<Rc<Vec<Router>>>,
     charge: usize,
     used: bool,
+    before: Option<u64>,
+    after: Option<u64>,
 }
 
 /// Only `apply` installs this in its borrowed Work. O scratch and these nodes
@@ -26,15 +31,19 @@ pub(super) struct Originals {
     cut: u64,
     root: u64,
     values: BTreeMap<u64, OriginalEntry>,
-    order: VecDeque<u64>,
+    first: Option<u64>,
+    last: Option<u64>,
     bytes: usize,
+    peak_bytes: usize,
+    peak_entries: usize,
     max_bytes: usize,
     max_entries: usize,
 }
 impl Originals {
     fn new(config: Config, previous: u64, cut: u64, root: u64) -> Self {
         Self { config, previous, cut, root, values: BTreeMap::new(),
-            order: VecDeque::new(), bytes: 0, max_bytes: ORIGINAL_CACHE_BYTES,
+            first: None, last: None, bytes: 0, peak_bytes: 0, peak_entries: 0,
+            max_bytes: ORIGINAL_CACHE_BYTES,
             max_entries: ORIGINAL_CACHE_ENTRIES }
     }
     fn check(&self, config: &Config, cut: u64) -> Result<()> {
@@ -65,18 +74,66 @@ impl Originals {
         entry.used = true;
         Ok(entry.selected.as_ref().map(Rc::clone))
     }
+    // Links live only in resident entries. Replacement/removal and a clock turn
+    // require bounded map operations, not a scan of the entire larger cache or
+    // an accumulating queue of stale IDs. No sequence number can wrap.
+    fn remove(&mut self, id: u64) -> Option<OriginalEntry> {
+        let entry = self.values.remove(&id)?;
+        if let Some(before) = entry.before {
+            self.values.get_mut(&before).expect("original cache previous link").after = entry.after;
+        } else {
+            self.first = entry.after;
+        }
+        if let Some(after) = entry.after {
+            self.values.get_mut(&after).expect("original cache next link").before = entry.before;
+        } else {
+            self.last = entry.before;
+        }
+        self.bytes -= entry.charge;
+        Some(entry)
+    }
+    fn append(&mut self, id: u64, mut entry: OriginalEntry) {
+        debug_assert!(!self.values.contains_key(&id));
+        entry.before = self.last;
+        entry.after = None;
+        if let Some(last) = self.last {
+            self.values.get_mut(&last).expect("original cache last link").after = Some(id);
+        } else {
+            self.first = Some(id);
+        }
+        self.last = Some(id);
+        self.bytes += entry.charge;
+        self.values.insert(id, entry);
+        self.peak_bytes = self.peak_bytes.max(self.bytes);
+        self.peak_entries = self.peak_entries.max(self.values.len());
+    }
+    fn defer_first(&mut self) {
+        let id = self.first.expect("original cache clock head");
+        let entry = self.values.get_mut(&id).expect("original cache clock entry");
+        entry.used = false;
+        let Some(next) = entry.after else {
+            debug_assert_eq!(self.last, Some(id));
+            return;
+        };
+        let last = self.last.expect("original cache clock tail");
+        entry.before = Some(last);
+        entry.after = None;
+        self.values.get_mut(&next).expect("original cache clock successor").before = None;
+        self.values.get_mut(&last).expect("original cache clock tail entry").after = Some(id);
+        self.first = Some(next);
+        self.last = Some(id);
+        // Only links and the second-chance bit change: no map remove/insert,
+        // reallocation, resident-byte adjustment or new peak sample is needed.
+    }
     fn insert(&mut self, node: Rc<Node>, selected: Option<Rc<Vec<Router>>>) -> u64 {
         let id = node.id;
-        if let Some(prior) = self.values.remove(&id) {
-            self.bytes -= prior.charge;
-            self.order.retain(|old| *old != id);
-        }
+        self.remove(id);
         let decoded = match &node.body {
             Body::Leaf(rows) => rows.capacity() * std::mem::size_of::<Leaf>(),
             Body::Branch(rows) => rows.capacity() * std::mem::size_of::<Router>(),
         };
         // Charge owned Vec capacity, shared allocations and conservative map /
-        // queue bookkeeping. Transient caller Rc handles do not copy bodies.
+        // link bookkeeping. Transient caller Rc handles do not copy bodies.
         let charge = decoded + selected.as_ref().map_or(0, |rows|
             rows.capacity() * std::mem::size_of::<Router>()
                 + std::mem::size_of::<Vec<Router>>() + 2 * std::mem::size_of::<usize>())
@@ -85,19 +142,17 @@ impl Originals {
         if charge > self.max_bytes || self.max_entries == 0 { return 0; }
         let mut evicted = 0;
         while self.bytes + charge > self.max_bytes || self.values.len() >= self.max_entries {
-            let old = self.order.pop_front().expect("original cache accounting");
-            let entry = self.values.get_mut(&old).expect("original cache entry");
-            if entry.used {
-                entry.used = false;
-                self.order.push_back(old);
+            let old = self.first.expect("original cache accounting");
+            if self.values[&old].used {
+                self.defer_first();
                 continue;
             }
-            self.bytes -= self.values.remove(&old).unwrap().charge;
+            self.remove(old).expect("original cache entry");
             evicted += 1;
         }
-        self.bytes += charge;
-        self.order.push_back(id);
-        self.values.insert(id, OriginalEntry { node, selected, charge, used: false });
+        self.append(id, OriginalEntry {
+            node, selected, charge, used: false, before: None, after: None,
+        });
         evicted
     }
 }
@@ -195,7 +250,7 @@ fn ordered<I: OwnerKeyIo + ?Sized>(w: &mut Work<'_, I>, b: Bound) -> Result<Vec<
         Bound::Key(k) => {
             out.push(1);
             out.extend_from_slice(&k.term.to_be_bytes());
-            for byte in w.keys.get(w.dir.raw_io()?, k.owner)? {
+            for &byte in w.keys.get(w.dir.raw_io()?, k.owner)?.iter() {
                 out.push((byte >> 4) + 1);
                 out.push((byte & 15) + 1);
             }
@@ -1217,7 +1272,23 @@ pub(super) fn apply<I: OwnerKeyIo + ?Sized>(
     w.originals = Some(Originals::new(w.config.clone(), previous, w.cut, root));
     let result = apply_inner(w, root, previous, next);
     // No proof survives success, an error, directory publication or rollback.
-    w.originals = None;
+    let cache = w.originals.take().expect("installed original residency");
+    let metrics = [
+        ("temporal_batch_original_cache_samples", 1),
+        ("temporal_batch_original_cache_charged_peak_bytes_sum", cache.peak_bytes as u64),
+        ("temporal_batch_original_cache_peak_entries_sum", cache.peak_entries as u64),
+        ("temporal_batch_original_cache_byte_limit_sum", cache.max_bytes as u64),
+        ("temporal_batch_original_cache_entry_limit_sum", cache.max_entries as u64),
+    ];
+    drop(cache);
+    // The transport exposes additive counters. Emit each batch's limits and
+    // charged resident peaks once, with explicit sample/sum names: sums across
+    // batches are not simultaneous peaks, process RSS, or configured maxima.
+    // A poisoned/closed directory may not expose metrics; preserve the original
+    // result and still drop all proof custody rather than hide the first error.
+    if let Ok(io) = w.dir.raw_io() {
+        for (key, value) in metrics { io.count(key, value); }
+    }
     result
 }
 
@@ -1265,6 +1336,39 @@ mod leaf_candidate_tests {
     fn install_originals(w: &mut Work<'_, Memory>, tree: &Tree) {
         w.originals = Some(Originals::new(
             w.config.clone(), tree.latest_cut, w.cut, tree.current_root));
+    }
+
+    fn assert_original_clock(cache: &Originals, wanted: &[u64]) {
+        let mut forward = Vec::new();
+        let mut next = cache.first;
+        let mut before = None;
+        while let Some(id) = next {
+            assert!(forward.len() < cache.values.len(), "clock cycle");
+            let entry = &cache.values[&id];
+            assert_eq!(entry.before, before);
+            before = Some(id);
+            next = entry.after;
+            forward.push(id);
+        }
+        assert_eq!(before, cache.last);
+        assert_eq!(forward, wanted);
+        assert_eq!(forward.len(), cache.values.len());
+        let mut backward = Vec::new();
+        let mut next = cache.last;
+        let mut after = None;
+        while let Some(id) = next {
+            assert!(backward.len() < cache.values.len(), "reverse clock cycle");
+            let entry = &cache.values[&id];
+            assert_eq!(entry.after, after);
+            after = Some(id);
+            next = entry.before;
+            backward.push(id);
+        }
+        assert_eq!(after, cache.first);
+        assert_eq!(backward, wanted.iter().rev().copied().collect::<Vec<_>>());
+        assert_eq!(cache.bytes, cache.values.values().map(|entry| entry.charge).sum::<usize>());
+        assert!(cache.bytes <= cache.peak_bytes && cache.peak_bytes <= cache.max_bytes);
+        assert!(cache.values.len() <= cache.peak_entries && cache.peak_entries <= cache.max_entries);
     }
 
     fn fixture() -> (Memory, Tree, Vec<Row>, [u64; 2]) {
@@ -1376,8 +1480,8 @@ mod leaf_candidate_tests {
         assert_eq!(w.dir.raw_io().unwrap().metrics["temporal_batch_original_decodes"], 4);
         assert_eq!(w.dir.raw_io().unwrap().metrics["temporal_batch_original_cache_evictions"], 3);
         // An individually oversized entry is not retained; O remains readable.
-        let cache = w.originals.as_mut().unwrap();
-        cache.values.clear(); cache.order.clear(); cache.bytes = 0; cache.max_bytes = 1;
+        install_originals(&mut w, &tree);
+        w.originals.as_mut().unwrap().max_bytes = 1;
         original(&mut w, tree.current_root).unwrap();
         assert!(w.originals.as_ref().unwrap().values.is_empty());
         assert_eq!(w.originals.as_ref().unwrap().bytes, 0);
@@ -1398,6 +1502,118 @@ mod leaf_candidate_tests {
         assert!(!cache.values.contains_key(&ids[0]));
         assert!(cache.bytes <= cache.max_bytes && cache.values.len() <= 2);
         assert!(Rc::ptr_eq(&root, &original(&mut w, tree.current_root).unwrap()));
+    }
+
+    #[test]
+    fn temporal_batch_original_clock_replacement_and_all_used_cycle_stay_bounded() {
+        let (io, tree, _, ids) = fixture();
+        let nodes: Vec<_> = [tree.current_root, ids[0], ids[1]].into_iter()
+            .map(|id| Rc::new(decode(id, &io.pages[&id], &tree.config).unwrap())).collect();
+        let mut cache = Originals::new(tree.config.clone(), 0, 1, tree.current_root);
+        cache.max_entries = 3;
+        for node in &nodes { assert_eq!(cache.insert(Rc::clone(node), None), 0); }
+        assert_original_clock(&cache, &[tree.current_root, ids[0], ids[1]]);
+        let selected = Rc::new(Vec::new());
+        // Eligibility attaches to the same immutable node; middle, tail and
+        // head replacement must remove exactly one old set of links/charges.
+        for (index, wanted) in [
+            (1, vec![tree.current_root, ids[1], ids[0]]),
+            (1, vec![tree.current_root, ids[1], ids[0]]),
+            (0, vec![ids[1], ids[0], tree.current_root]),
+        ] {
+            assert_eq!(cache.insert(Rc::clone(&nodes[index]), Some(Rc::clone(&selected))), 0);
+            assert!(Rc::ptr_eq(cache.selected(&nodes[index]).unwrap().as_ref().unwrap(), &selected));
+            assert_original_clock(&cache, &wanted);
+        }
+        for node in &nodes { cache.node(node.id).unwrap(); }
+        let mut extra = (*nodes[1]).clone();
+        extra.id = 9999;
+        assert_eq!(cache.insert(Rc::new(extra), None), 1);
+        // All three got one second chance, then the original head is evicted.
+        assert_original_clock(&cache, &[ids[0], tree.current_root, 9999]);
+        let peak = cache.peak_bytes;
+        cache.remove(tree.current_root);
+        assert_original_clock(&cache, &[ids[0], 9999]);
+        cache.remove(ids[0]);
+        assert_original_clock(&cache, &[9999]);
+        cache.node(9999).unwrap();
+        let singleton = cache.node(9999).unwrap();
+        cache.insert(Rc::clone(&singleton), None);
+        assert_original_clock(&cache, &[9999]);
+        cache.remove(9999);
+        assert_original_clock(&cache, &[]);
+        assert_eq!(cache.peak_bytes, peak);
+        assert_eq!(cache.peak_entries, 3);
+    }
+
+    #[test]
+    fn temporal_batch_original_byte_limit_and_oversized_upgrade_release_links() {
+        let (io, tree, _, ids) = fixture();
+        let nodes: Vec<_> = ids.into_iter()
+            .map(|id| Rc::new(decode(id, &io.pages[&id], &tree.config).unwrap())).collect();
+        let mut cache = Originals::new(tree.config.clone(), 0, 1, tree.current_root);
+        cache.insert(Rc::clone(&nodes[0]), None);
+        let one_entry = cache.bytes;
+        cache.max_bytes = one_entry;
+        cache.max_entries = 2;
+        cache.node(ids[0]).unwrap();
+        // Byte pressure must turn even a singleton clock, then evict it.
+        assert_eq!(cache.insert(Rc::clone(&nodes[1]), None), 1);
+        assert_original_clock(&cache, &[ids[1]]);
+        assert_eq!(cache.bytes, one_entry);
+        let selected = Rc::new(Vec::with_capacity(64));
+        assert_eq!(cache.insert(Rc::clone(&nodes[1]), Some(selected)), 0);
+        assert_original_clock(&cache, &[]);
+        assert_eq!(cache.peak_bytes, one_entry);
+        // Oversized admission did not leave a dangling link or disable later
+        // caching. Limits are charged capacity, not allocator/RSS claims.
+        cache.insert(Rc::clone(&nodes[0]), None);
+        assert_original_clock(&cache, &[ids[0]]);
+    }
+
+    #[test]
+    fn temporal_batch_original_charge_includes_spare_node_and_router_capacity() {
+        let (io, tree, _, ids) = fixture();
+        let mut node = decode(ids[0], &io.pages[&ids[0]], &tree.config).unwrap();
+        let mut cache = Originals::new(tree.config.clone(), 0, 1, tree.current_root);
+        cache.insert(Rc::new(node.clone()), None);
+        let initial = cache.bytes;
+        let Body::Leaf(cached_rows) = &cache.values[&ids[0]].node.body else { unreachable!() };
+        let prior_capacity = cached_rows.capacity();
+        let Body::Leaf(rows) = &mut node.body else { unreachable!() };
+        // Spare allocation is retained memory even though neither the original
+        // rows nor published bytes change. Compare actual capacities, not a
+        // presumed allocator capacity or length-only estimate.
+        rows.reserve_exact(64);
+        let extra = (rows.capacity() - prior_capacity) * std::mem::size_of::<Leaf>();
+        let node = Rc::new(node);
+        cache.insert(Rc::clone(&node), None);
+        assert_eq!(cache.bytes, initial + extra);
+        let selected = Rc::new(Vec::<Router>::with_capacity(17));
+        let router_charge = selected.capacity() * std::mem::size_of::<Router>()
+            + std::mem::size_of::<Vec<Router>>() + 2 * std::mem::size_of::<usize>();
+        cache.insert(node, Some(selected));
+        assert_eq!(cache.bytes, initial + extra + router_charge);
+        assert_original_clock(&cache, &[ids[0]]);
+    }
+
+    #[test]
+    fn temporal_batch_original_evicted_scratch_corruption_is_not_cached_proof() {
+        let (mut io, tree, _, ids) = fixture();
+        let mut w = batch_work(&mut io, &tree);
+        install_originals(&mut w, &tree);
+        w.originals.as_mut().unwrap().max_entries = 1;
+        let first = original(&mut w, ids[0]).unwrap();
+        original(&mut w, ids[1]).unwrap();
+        assert!(!w.originals.as_ref().unwrap().values.contains_key(&first.id));
+        let key = id_key(first.id);
+        let mut raw = w.dir.raw_io().unwrap().batch_get(&key).unwrap().unwrap();
+        raw[0] ^= 1;
+        w.dir.raw_io().unwrap().batch_put(&key, &raw).unwrap();
+        assert!(original(&mut w, first.id).is_err());
+        assert!(!w.originals.as_ref().unwrap().values.contains_key(&first.id));
+        // A caller retaining the old Rc does not confer trust on reloaded O.
+        assert_original_clock(w.originals.as_ref().unwrap(), &[ids[1]]);
     }
 
     #[test]
@@ -1438,6 +1654,32 @@ mod leaf_candidate_tests {
         let mut w = batch_work(&mut io, &tree);
         assert!(super::apply(&mut w, tree.current_root, 0, &mut |_| Ok(None)).is_err());
         assert!(w.originals.is_none());
+    }
+
+    #[test]
+    fn temporal_batch_original_residency_metrics_are_terminal_batch_samples() {
+        let (mut io, tree, _, _) = fixture();
+        {
+            let mut w = batch_work(&mut io, &tree);
+            super::apply(&mut w, tree.current_root, 0, &mut |_| Ok(None)).unwrap();
+            assert!(w.originals.is_none());
+        }
+        let first_peak = io.metrics["temporal_batch_original_cache_charged_peak_bytes_sum"];
+        assert!(first_peak > 0 && first_peak <= ORIGINAL_CACHE_BYTES as u64);
+        assert_eq!(io.metrics["temporal_batch_original_cache_samples"], 1);
+        assert_eq!(io.metrics["temporal_batch_original_cache_peak_entries_sum"], 1);
+        {
+            let mut w = batch_work(&mut io, &tree);
+            let error = super::apply(&mut w, tree.current_root, 0,
+                &mut |_| Err(fail("terminal metrics preserve failure"))).unwrap_err();
+            assert!(error.contains("terminal metrics preserve failure"));
+            assert!(w.originals.is_none());
+        }
+        assert_eq!(io.metrics["temporal_batch_original_cache_samples"], 2);
+        assert_eq!(io.metrics["temporal_batch_original_cache_charged_peak_bytes_sum"], 2 * first_peak);
+        assert_eq!(io.metrics["temporal_batch_original_cache_peak_entries_sum"], 2);
+        assert_eq!(io.metrics["temporal_batch_original_cache_byte_limit_sum"], 2 * ORIGINAL_CACHE_BYTES as u64);
+        assert_eq!(io.metrics["temporal_batch_original_cache_entry_limit_sum"], 2 * ORIGINAL_CACHE_ENTRIES as u64);
     }
 
     #[test]

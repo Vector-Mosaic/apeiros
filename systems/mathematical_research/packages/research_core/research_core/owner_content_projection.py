@@ -183,6 +183,158 @@ def project_root_owner_fields(
     }
 
 
+def _selected_fields(fields: Sequence[str]) -> tuple[str, ...]:
+    selected = tuple(dict.fromkeys(fields))
+    if not selected or any(field not in SEARCH_FIELDS for field in selected):
+        raise ValueError("search fields must be a nonempty supported selection")
+    return selected
+
+
+def project_selected_owner_fields(
+    reference: Mapping[str, Any], document: Mapping[str, Any], *,
+    variant: str, fields: Sequence[str],
+    strategy_formal_requests: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, str]:
+    """Render one read's selected strings, preserving full-source validation.
+
+    This is not the write/bootstrap projection: those callers still construct
+    both complete variants. Validation formerly incidental to an unselected
+    variant/field is retained through its real owner without rendering it.
+    """
+    from .executive_orientation import semantic_owner_document, validate_semantic_owner_references
+    from .mission_interface import MissionInterface, _readable_content, _readable_research_value
+    from .mission_operation_contract import HISTORICAL_RELATIONSHIP_KINDS
+
+    selected = _selected_fields(fields)
+    if variant not in PROJECTION_FIELDS:
+        raise ValueError("unsupported owner-content projection variant")
+    kinds = tuple(kind for kind in PROJECTION_FIELDS[variant] if kind not in {"capture", "capture-artifact"})
+    kind, identity, revision = _reference(reference, kinds)
+    handle = f"{kind}:{identity}@{revision}"
+    validate_semantic_owner_references(kind, document)
+    scientific_context = kind == "context" and document.get("schema_version") == 3
+    if scientific_context:
+        from .context_revision import _validate_first_class_context_document
+        _validate_first_class_context_document(document)
+    # The complete source also has a delegated projection for these kinds.
+    # Keep its parsing/required-field checks even for a root/id-only request.
+    authoritative = document
+    if kind == "capture-annotation":
+        for key in ("annotation_id", "annotation_kind", "capture_id", "exact_scope", "lifecycle"):
+            document[key]
+        authoritative = {key: document[key] for key in ("annotation_id", "capture_id", "exact_scope")}
+    if kind == "strategy" and strategy_formal_requests is None:
+        raise ValueError("Strategy search requires its owner-derived formal selectors")
+    relationship_values = None
+    relationship_item = {"id": handle}
+    if kind == "evidence":
+        # The edge owner inspects only source_navigation in the readable item.
+        # Preserve even its malformed-navigation checks when relationships are
+        # unselected, without rendering the rest of the unselected body.
+        if variant == "delegated" and "content" in selected:
+            relationship_item["readable_content"] = _readable_content(document)
+        elif "source_navigation" in document:
+            relationship_item["readable_content"] = _readable_content({
+                "source_navigation": document["source_navigation"],
+            })
+    if kind in PROJECTION_FIELDS["delegated"]:
+        if variant == "delegated" and "relationships" in selected:
+            relationship_values = MissionInterface._historical_explicit_edges(
+                relationship_item, HISTORICAL_RELATIONSHIP_KINDS,
+                authoritative_document=authoritative,
+            )
+        elif scientific_context:
+            MissionInterface._parse_retrieval_id(handle)
+        else:
+            MissionInterface._historical_explicit_edges(
+                relationship_item, (), authoritative_document=authoritative,
+            )
+    values = {}
+    for field in selected:
+        if field == "id":
+            values[field] = handle
+        elif field == "title":
+            values[field] = identity
+        elif field == "content":
+            if variant == "root":
+                values[field] = _json(semantic_owner_document(kind, document))
+            elif kind == "strategy":
+                projected = _readable_research_value(document)
+                projected["formal_requests"] = deep_thaw(strategy_formal_requests)
+                values[field] = _json(projected)
+            elif kind == "capture-annotation":
+                values[field] = _readable_content({key: document[key] for key in (
+                    "annotation_id", "annotation_kind", "capture_id", "exact_scope", "lifecycle",
+                )})
+            elif kind == "evidence":
+                values[field] = relationship_item["readable_content"]
+            else:
+                values[field] = _readable_content(document)
+        elif variant == "delegated":
+            values[field] = _json(relationship_values)
+        else:
+            if scientific_context:
+                from .context_revision import context_reference_projection
+                references = (item["reference"] for item in context_reference_projection(
+                    document, purpose="discovery", whole_context=True,
+                ))
+            else:
+                references = MissionInterface._exact_references_in(document)
+            values[field] = _json([
+                {"id": f"{ref['kind']}:{ref['identity']}", "revision": ref["revision"]}
+                for ref in references
+            ])
+    return values
+
+
+def project_selected_capture_fields(
+    capture: Mapping[str, Any], *, variant: str, fields: Sequence[str],
+    root_descriptor: Mapping[str, Any] | None = None,
+    artifact: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """Render selected metadata-only strings; never materialize raw bodies."""
+    from .mission_interface import MissionInterface, _readable_content
+    from .mission_operation_contract import HISTORICAL_RELATIONSHIP_KINDS
+
+    selected = _selected_fields(fields)
+    validate_capture_custody_metadata(capture)
+    if variant == "root":
+        if artifact is not None or root_descriptor is None:
+            raise ValueError("root Capture search requires its exact descriptor")
+        validate_root_capture_descriptor(root_descriptor)
+        values = {}
+        for field in selected:
+            values[field] = (root_descriptor[field] if field in {"id", "title"} else
+                _json(root_descriptor if field == "content" else root_descriptor["native_lineage"]))
+        return values
+    if variant != "delegated":
+        raise ValueError("unsupported owner-content projection variant")
+    document = _capture_metadata(capture)
+    identity = document["capture_id"]
+    if artifact is None:
+        handle, title, readable = f"capture:{identity}", identity, document
+        authoritative = document
+    else:
+        descriptor = _artifact_metadata(artifact)
+        handle, title = f"capture-artifact:{identity}#{descriptor['ordinal']}", descriptor["logical_name"]
+        authoritative = {"capture_id": identity, "artifact": descriptor}
+        readable = {**authoritative, "raw_body": _WITHHELD_BODY}
+    values = {}
+    for field in selected:
+        if field == "id":
+            values[field] = handle
+        elif field == "title":
+            values[field] = title
+        elif field == "content":
+            values[field] = _readable_content(readable)
+        else:
+            values[field] = _json(MissionInterface._historical_explicit_edges(
+                {"id": handle}, HISTORICAL_RELATIONSHIP_KINDS,
+                authoritative_document=authoritative,
+            ))
+    return values
+
+
 def validate_root_capture_descriptor(descriptor: Mapping[str, Any]) -> None:
     """Validate authenticated descriptor shape without rendering search text."""
     if not isinstance(descriptor, Mapping) or set(descriptor) != _ROOT_CAPTURE_KEYS:

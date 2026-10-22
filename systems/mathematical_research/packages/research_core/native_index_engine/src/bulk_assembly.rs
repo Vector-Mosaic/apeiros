@@ -310,6 +310,7 @@ pub fn next_page(db: Db) -> Result<u64> {
 /// isolation is independent of physical global page allocation.
 pub struct SqlBulkIo<'a> {
     db: Db,
+    page_format: pages::PageFormat,
     scope: &'a [u8],
     cancel: &'a AtomicBool,
     get: Statement,
@@ -327,6 +328,10 @@ pub struct SqlBulkIo<'a> {
     packed: Option<crate::bulk_packed::PackedIo>,
 }
 impl<'a> SqlBulkIo<'a> {
+    pub fn with_page_format(mut self, page_format: pages::PageFormat) -> Self {
+        self.page_format = page_format;
+        self
+    }
     pub fn set_output_limit(&mut self, bytes: usize) -> Result<()> {
         if bytes == 0 || bytes > 64 * 1024 * 1024 || self.emitted_bytes != 0 {
             return Err("bulk output allocation outside callback envelope".into());
@@ -349,7 +354,7 @@ impl<'a> SqlBulkIo<'a> {
             return Err("bulk output must be durably drained before next callback".into());
         }
         Ok(Self {
-            db, scope, cancel,emitted_bytes:0,output_limit:8*1024*1024,requested_input:None,packed:None,
+            db,page_format:pages::PageFormat::LegacyV2,scope,cancel,emitted_bytes:0,output_limit:8*1024*1024,requested_input:None,packed:None,
             get: db.prepare_unbound("SELECT value FROM main.rhx_bulk_work WHERE scope=? AND key=?")?,
             put: db.prepare_unbound("INSERT INTO main.rhx_bulk_work(scope,key,value) VALUES(?,?,?) ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value")?,
             remove: db.prepare_unbound("DELETE FROM main.rhx_bulk_work WHERE scope=? AND key=?")?,
@@ -404,6 +409,9 @@ struct DictionaryIo<'a> {
     context: &'a DictionaryContext,
 }
 impl pages::PageIo for DictionaryIo<'_> {
+    fn page_format(&self) -> pages::PageFormat {
+        self.raw.page_format()
+    }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         self.raw.get(id)
     }
@@ -636,12 +644,13 @@ fn summary(e: &Envelope) -> serde_json::Value {
 pub fn dispatch(
     db: Db,
     configured_profile: &str,
-    request: &serde_json::Value,
+    page_format: pages::PageFormat,
+    request: serde_json::Value,
     assembly: Option<crate::bulk_packed::Shared>,
 ) -> Result<serde_json::Value> {
     use serde_json::json;
     let request: Request =
-        serde_json::from_value(request.clone()).map_err(|e| format!("bulk request: {e}"))?;
+        serde_json::from_value(request).map_err(|e| format!("bulk request: {e}"))?;
     if configured_profile.is_empty() {
         return Err("bulk projection not configured".into());
     }
@@ -731,7 +740,8 @@ pub fn dispatch(
                 return Err("bulk configured projection changed on resume".into());
             }
             let cancel = AtomicBool::new(false);
-            let mut raw = SqlBulkIo::new(db, &scope, &cancel)?.with_packed(assembly.clone())?;
+            let mut raw = SqlBulkIo::new(db, &scope, &cancel)?
+                .with_page_format(page_format).with_packed(assembly.clone())?;
             raw.set_output_limit(budget.max_output_bytes)?;
             let (report, needed) = match &mut envelope.state {
                 State::MergeMany { cursor } => {
@@ -817,7 +827,8 @@ pub fn dispatch(
                 return Err("initial interval admission closed after construction started".into());
             }
             let cancel = AtomicBool::new(false);
-            let mut raw = SqlBulkIo::new(db, &scope, &cancel)?.with_packed(assembly.clone())?;
+            let mut raw = SqlBulkIo::new(db, &scope, &cancel)?
+                .with_page_format(page_format).with_packed(assembly.clone())?;
             raw.set_output_limit(max_output_bytes)?;
             let mut io = DictionaryIo { raw, context };
             for row in rows {
@@ -854,7 +865,8 @@ pub fn dispatch(
             }
             let ingest = leaf_ingest.get_or_insert_with(LeafIngest::default);
             let cancel = AtomicBool::new(false);
-            let mut raw = SqlBulkIo::new(db, &scope, &cancel)?.with_packed(assembly.clone())?;
+            let mut raw = SqlBulkIo::new(db, &scope, &cancel)?
+                .with_page_format(page_format).with_packed(assembly.clone())?;
             raw.set_output_limit(budget.max_output_bytes)?;
             let mut io = DictionaryIo { raw, context };
             let report = budget.run(&mut io, |io| {
@@ -894,6 +906,9 @@ pub fn dispatch(
     }
 }
 impl pages::PageIo for SqlBulkIo<'_> {
+    fn page_format(&self) -> pages::PageFormat {
+        self.page_format
+    }
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         let mut q = self.db.prepare(
             "SELECT body FROM main.rhx_index_pages WHERE id=?",

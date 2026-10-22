@@ -74,7 +74,7 @@ class ReleaseNativeRuntimeTests(unittest.TestCase):
     def _compatible_binding(self):
         return {**self.binding, "schema": runtime.COMPATIBLE_SCHEMA,
                 "compatibility": {"mode": runtime.native_store.INSTALLED_COMPATIBILITY_MODE,
-                    "producer_native_sha256": "d" * 64, "format_id": runtime.native_store.FORMAT_ID,
+                    "producer_native_sha256": "d" * 64, "format_id": runtime.native_store.LEGACY_FORMAT_ID,
                     "projection_digest": projection_profile_digest(),
                     "projection_profile_digest": "c" * 64, "qualification_sha256": "e" * 64}}
 
@@ -86,6 +86,7 @@ class ReleaseNativeRuntimeTests(unittest.TestCase):
             self._assert_runtime()
             binding = native._INSTALLED_RUNTIME_COMPATIBILITY.get()
             bridge = SimpleNamespace(library_sha256=self.digest, profile_digest="c" * 64,
+                legacy_profile_digest="c" * 64, format_id=native.LEGACY_FORMAT_ID,
                 reader_admission=None, writer_admission=None, installed_compatibility=binding)
             native.validate_reader_for_producer(bridge, "d" * 64)
             native.validate_reader_for_producer(bridge, self.digest)
@@ -150,6 +151,44 @@ class ReleaseNativeRuntimeTests(unittest.TestCase):
                 raise RuntimeError("dispatch failed")
         self.assertIsNone(native._INSTALLED_RUNTIME_COMPATIBILITY.get())
         self.assertEqual(dict(os.environ), {})
+
+    def test_installed_v3_explicit_dual_profile_is_closed_and_schema_bound(self):
+        native = runtime.native_store
+        prior = self._compatible_binding()
+        value = {**prior, "schema": runtime.PROFILE_UPGRADE_SCHEMA,
+            "compatibility": {**prior["compatibility"],
+                "mode": native.INSTALLED_PROFILE_UPGRADE_MODE, "format_id": native.FORMAT_ID,
+                "projection_profile_digest": "f" * 64, "legacy_format_id": native.LEGACY_FORMAT_ID,
+                "legacy_projection_profile_digest": "c" * 64}}
+        self._write_binding(value)
+        with runtime.release_native_environment(self.root):
+            self._assert_runtime()
+            binding = native._INSTALLED_RUNTIME_COMPATIBILITY.get()
+            self.assertIs(type(binding), native.InstalledRuntimeProfileUpgrade)
+            self.assertEqual((binding.legacy_format_id, binding.legacy_projection_profile_digest,
+                binding.format_id, binding.projection_profile_digest),
+                (native.LEGACY_FORMAT_ID, "c" * 64, native.FORMAT_ID, "f" * 64))
+            with self.assertRaises(FrozenInstanceError):
+                binding.legacy_projection_profile_digest = "0" * 64
+        self.assertIsNone(native._INSTALLED_RUNTIME_COMPATIBILITY.get())
+        # Neither existing release schema can silently gain successor authority;
+        # likewise v3 cannot hide an old same-format declaration.
+        variants = [{**value, "schema": runtime.COMPATIBLE_SCHEMA},
+                    {**value, "schema": runtime.SCHEMA},
+                    {**prior, "schema": runtime.PROFILE_UPGRADE_SCHEMA}]
+        for change in ({"legacy_format_id": "unknown"}, {"legacy_projection_profile_digest": "bad"},
+                {"legacy_projection_profile_digest": "f" * 64}, {"format_id": native.LEGACY_FORMAT_ID},
+                {"mode": native.INSTALLED_COMPATIBILITY_MODE}, {"auto_adopt": True}):
+            variants.append({**value, "compatibility": {**value["compatibility"], **change}})
+        variants.append({**value, "compatibility": {key: item for key, item in value["compatibility"].items()
+                                                    if key != "legacy_projection_profile_digest"}})
+        for changed in variants:
+            self._write_binding(changed)
+            with self.subTest(value=changed), self.assertRaises(ValueError):
+                with runtime.release_native_environment(self.root):
+                    self.fail("mismatched or open profile-upgrade declaration was admitted")
+            self.assertIsNone(native._INSTALLED_RUNTIME_COMPATIBILITY.get())
+            self.assertEqual(dict(os.environ), {})
 
     def test_cleared_host_observer_and_backup_cli_dispatch_receive_only_bound_runtime(self):
         for verb, owner in (("host-bridge", "_run_host_bridge"),

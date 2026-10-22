@@ -117,6 +117,7 @@ from .workspace_schema import (
     SCHEMA_VERSION,
     SchemaContractVerification,
     SchemaVerification,
+    CanonicalPayload,
     IdentityKind,
     RevisionRef,
     TypedWorkspaceId,
@@ -7003,7 +7004,7 @@ def _validated_raw_capture_reads_from_connection(
                 project_id=project_id,
             )
 
-    for capture_id in unresolved:
+    def validate_selected(capture_id: str) -> None:
         row = rows.get(capture_id)
         key = ("raw_capture", project_id, capture_id)
         origin_commit: int | None = None
@@ -7071,10 +7072,7 @@ def _validated_raw_capture_reads_from_connection(
             for blob_sha256 in sorted(
                 {str(artifact["blob_sha256"]) for artifact in artifacts}
             ):
-                blob_row = connection.execute(
-                    "SELECT * FROM blob WHERE sha256 = ?",
-                    (blob_sha256,),
-                ).fetchone()
+                blob_row = _exact_blob_row(connection, blob_sha256)
                 if blob_row is None:
                     raise WorkspaceIntegrityError(
                         "raw Capture artifact has no exact Blob metadata"
@@ -7098,6 +7096,17 @@ def _validated_raw_capture_reads_from_connection(
                 history_cache[
                     ("raw_capture_origin", project_id, capture_id)
                 ] = origin_commit
+    for offset in range(0, len(unresolved), 128):
+        chunk = tuple(unresolved[offset:offset + 128])
+        with _selected_capture_authentication_rows(
+            connection,
+            commit_nos=tuple(origins_by_capture[capture_id][0] for capture_id in chunk
+                if len(origins_by_capture.get(capture_id, ())) == 1) if root6_direct else (),
+            blob_digests=tuple(str(artifact["blob_sha256"]) for capture_id in chunk
+                for artifact in artifacts_by_capture[capture_id]),
+        ):
+            for capture_id in chunk:
+                validate_selected(capture_id)
     return MappingProxyType(result)
 
 
@@ -17919,6 +17928,9 @@ def _root6_start_project_commit_for_exact_envelope(
 ) -> int:
     """Return the authenticated root6 cut without traversing retained history."""
 
+    facts = _direct_read_authentication(connection)
+    if facts is not None and project_id in facts.root6_starts:
+        return facts.root6_starts[project_id]
     transition_rows = tuple(
         connection.execute(
             "SELECT transition_id FROM workspace_root_contract_transition "
@@ -17943,6 +17955,8 @@ def _root6_start_project_commit_for_exact_envelope(
             raise WorkspaceIntegrityError(
                 "native root6 command envelope has orphaned migration state"
             )
+        if facts is not None:
+            facts.root6_starts[project_id] = 0
         return 0
     if not execution_rows:
         raise WorkspaceIntegrityError(
@@ -17961,6 +17975,8 @@ def _root6_start_project_commit_for_exact_envelope(
         raise WorkspaceIntegrityError(
             "root6 command envelope migration identities are stale"
         )
+    if facts is not None:
+        facts.root6_starts[project_id] = transition.project_commit_no
     return transition.project_commit_no
 
 
@@ -18003,9 +18019,7 @@ def _validated_commit_envelope(
     commit = (
         indexed.commits.get(commit_no)
         if indexed is not None
-        else connection.execute(
-            "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no,),
-        ).fetchone()
+        else _exact_commit_row(connection, commit_no)
     )
     if commit is None or str(commit["project_id"]) != project_id or any(
         re.fullmatch(r"[0-9a-f]{64}", str(commit[column])) is None
@@ -18034,9 +18048,7 @@ def _validated_commit_envelope(
     previous = (
         indexed.commits.get(commit_no - 1)
         if indexed is not None
-        else connection.execute(
-            "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no - 1,),
-        ).fetchone()
+        else _exact_commit_row(connection, commit_no - 1)
     )
     if previous is None or str(previous["project_id"]) != project_id or any(
         re.fullmatch(r"[0-9a-f]{64}", str(previous[column])) is None
@@ -18051,18 +18063,12 @@ def _validated_commit_envelope(
     journals = (
         tuple(item.row for item in indexed_journals)
         if indexed is not None
-        else tuple(connection.execute(
-            "SELECT * FROM transition_journal WHERE project_commit_no = ? LIMIT 2",
-            (commit_no,),
-        ))
+        else _exact_journal_rows(connection, commit_no)
     )
     results = (
         indexed.results_by_commit.get(commit_no, ())
         if indexed is not None
-        else tuple(connection.execute(
-            "SELECT * FROM command_result WHERE project_commit_no = ? LIMIT 2",
-            (commit_no,),
-        ))
+        else _exact_result_rows(connection, commit_no)
     )
     if len(journals) != 1 or len(results) != 1:
         raise WorkspaceIntegrityError("exact commit requires one journal and result")
@@ -18072,9 +18078,10 @@ def _validated_commit_envelope(
         project_id=project_id,
         expected_sequence=commit_no,
         predecessor_digest=previous["transition_head_digest"],
+        _connection=connection,
     )
     try:
-        document = loads_strict_json_object(str(result["result_json"]))
+        document, result_payload = _canonical_read_field(connection, result, "result_json", object_only=True)
     except (TypeError, ValueError, UnicodeDecodeError) as exc:
         raise WorkspaceIntegrityError("exact command result is not strict JSON") from exc
     expected_result = {
@@ -18091,8 +18098,8 @@ def _validated_commit_envelope(
         or any(result[column] != journal[column] for column in (
             "command_id", "actor", "request_digest", "writer_epoch", "project_commit_no", "created_at",
         ))
-        or canonical_payload(document).text != str(result["result_json"])
-        or canonical_payload(document).sha256 != str(result["result_digest"])
+        or result_payload.text != str(result["result_json"])
+        or result_payload.sha256 != str(result["result_digest"])
         or set(document) != {"result", *expected_result}
         or (validated.result_payload_digest is None)
         != (validated.changed_head_rows is None)
@@ -18104,19 +18111,10 @@ def _validated_commit_envelope(
         or any(document.get(key) != value for key, value in expected_result.items())
     ):
         raise WorkspaceIntegrityError("exact command result or commit binding is stale")
-    writer = connection.execute(
-        "SELECT * FROM writer_epoch WHERE epoch = ?", (int(journal["writer_epoch"]),),
-    ).fetchone()
-    if writer is None or str(writer["project_id"]) != project_id or (
-        _writer_digest({column: writer[column] for column in _WRITER_DIGEST_COLUMNS})
-        != str(writer["row_digest"])
-    ):
-        raise WorkspaceIntegrityError("exact transition writer row is corrupt")
+    _validated_exact_writer(connection, project_id=project_id,
+        epoch=int(journal["writer_epoch"]), error="exact transition writer row is corrupt")
     if _validate_root6_generation:
-        metadata = connection.execute(
-            "SELECT project_id, schema_version, root_digest_version, operating_mode "
-            "FROM workspace_metadata WHERE singleton = 1"
-        ).fetchone()
+        metadata = _direct_read_metadata(connection)
         if metadata is None or str(metadata["project_id"]) != project_id:
             raise WorkspaceIntegrityError(
                 "exact command envelope lacks matching Store metadata"
@@ -18292,6 +18290,7 @@ def _root6_transition_bindings_at_cut(
     project_commit_no: int,
     schema_contract: Mapping[str, Any] | None = None,
     _allow_sealed_delete: bool = False,
+    _profile_anchor_schema: SchemaContractVerification | None = None,
 ) -> _Root6TransitionBindings:
     """Authenticate one fixed-size root6 transition and projection bindings.
 
@@ -18308,7 +18307,21 @@ def _root6_transition_bindings_at_cut(
         or project_commit_no < 0
     ):
         raise ValueError("Capture coverage cut must be nonnegative")
-    verified_schema: SchemaContractVerification | SchemaVerification | None = None
+    # Profile adoption must authenticate its serving/source roots before it can
+    # select a historical descriptor profile. This narrowly scoped anchor uses
+    # the already verified physical schema and skips only that recursive profile
+    # dispatch. It must not reuse/populate a fully profile-validated proof cache.
+    verified_schema: SchemaContractVerification | SchemaVerification | None = _profile_anchor_schema
+    if _profile_anchor_schema is not None and (
+        not isinstance(_profile_anchor_schema, SchemaContractVerification)
+        or _profile_anchor_schema.schema_version != 12
+        or schema_contract != {
+            "schema_version": _profile_anchor_schema.schema_version,
+            "migration_set_digest": _profile_anchor_schema.migration_digest,
+            "schema_object_digest": _profile_anchor_schema.schema_object_digest,
+        }
+    ):
+        raise WorkspaceIntegrityError("native profile anchor lacks its exact physical schema")
     if schema_contract is None:
         active_schema = _active_audit_verified_schema(
             connection,
@@ -18338,7 +18351,7 @@ def _root6_transition_bindings_at_cut(
     cache_scope = _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.get()
     cache = (
         cache_scope[1]
-        if cache_scope is not None and cache_scope[0] is connection
+        if _profile_anchor_schema is None and cache_scope is not None and cache_scope[0] is connection
         else None
     )
     cache_key = (
@@ -18353,18 +18366,8 @@ def _root6_transition_bindings_at_cut(
         and cached.schema_contract_digest == schema_contract_digest
     ):
         return cached
-    previous = connection.execute(
-        "SELECT commit_no, project_id, root_digest, canonical_authority_digest, "
-        "transition_head_digest, command_id, created_by, created_at "
-        "FROM project_commit WHERE commit_no = ?",
-        (project_commit_no - 1,),
-    ).fetchone() if project_commit_no else None
-    commit = connection.execute(
-        "SELECT commit_no, project_id, root_digest, canonical_authority_digest, "
-        "transition_head_digest, command_id, created_by, created_at "
-        "FROM project_commit WHERE commit_no = ?",
-        (project_commit_no,),
-    ).fetchone()
+    previous = _exact_commit_row(connection, project_commit_no - 1) if project_commit_no else None
+    commit = _exact_commit_row(connection, project_commit_no)
     if commit is None or str(commit["project_id"]) != project_id or (
         type(commit["commit_no"]) is not int
         or commit["commit_no"] != project_commit_no
@@ -18425,7 +18428,11 @@ def _root6_transition_bindings_at_cut(
                 )
             ] = bindings
         return bindings
-    rows = tuple(
+    read_facts = _direct_read_authentication(connection)
+    selected_rows = None if read_facts is None else read_facts.selected
+    rows = selected_rows.journals[project_commit_no] if (
+        selected_rows is not None and project_commit_no in selected_rows.journals
+    ) else tuple(
         connection.execute(
             "SELECT sequence_no, project_id, project_commit_no, command_id, "
             "command_kind, request_digest, actor, writer_epoch, changed_heads_json, "
@@ -18471,16 +18478,15 @@ def _root6_transition_bindings_at_cut(
         )
     row = rows[0]
     owner_content_index = _owner_content_descriptor_from_journal(row)
-    from .native_store_profile import validate_cut_descriptor
-    validate_cut_descriptor(connection, project_commit_no, owner_content_index)
+    if _profile_anchor_schema is None:
+        from .native_store_profile import validate_cut_descriptor
+        validate_cut_descriptor(connection, project_commit_no, owner_content_index)
     if (owner_content_index is not None) != (schema_contract["schema_version"] == 12):
         raise WorkspaceIntegrityError("owner-content index binding differs from its schema cut")
     try:
-        changed_heads = loads_strict_json(str(row["changed_heads_json"]))
-        authorization = loads_strict_json_object(str(row["authorization_json"]))
-        changed_head_rows = loads_strict_json(
-            str(row["changed_head_rows_json"])
-        )
+        changed_heads, changed_heads_payload = _canonical_read_field(connection, row, "changed_heads_json")
+        authorization, authorization_payload = _canonical_read_field(connection, row, "authorization_json", object_only=True)
+        changed_head_rows, changed_head_rows_payload = _canonical_read_field(connection, row, "changed_head_rows_json")
         result_payload_digest = str(row["result_payload_digest"])
         dependency_root = str(row["current_dependency_root_digest"])
         dependency_count = row["current_dependency_entry_count"]
@@ -18508,9 +18514,7 @@ def _root6_transition_bindings_at_cut(
         raise WorkspaceIntegrityError(
             "Capture coverage cut typed-row bindings are invalid"
         ) from exc
-    metadata = connection.execute(
-        "SELECT * FROM workspace_metadata WHERE singleton = 1"
-    ).fetchone()
+    metadata = _direct_read_metadata(connection)
     if metadata is None or str(metadata["project_id"]) != project_id:
         raise WorkspaceIntegrityError(
             "Capture coverage cut has no matching Store metadata"
@@ -18557,17 +18561,14 @@ def _root6_transition_bindings_at_cut(
         or re.fullmatch(r"[0-9a-f]{64}", str(row["digest_sha256"])) is None
         or re.fullmatch(r"[0-9a-f]{64}", result_payload_digest) is None
         or not isinstance(changed_heads, list)
-        or canonical_json_bytes(changed_heads).decode("utf-8")
-        != str(row["changed_heads_json"])
+        or changed_heads_payload.text != str(row["changed_heads_json"])
         or any(
             parsed.key != reference
             for parsed, reference in zip(parsed_changed_heads, changed_heads)
         )
-        or canonical_json_bytes(changed_head_rows).decode("utf-8")
-        != str(row["changed_head_rows_json"])
+        or changed_head_rows_payload.text != str(row["changed_head_rows_json"])
         or len(set(changed_heads)) != len(changed_heads)
-        or canonical_json_bytes(authorization).decode("utf-8")
-        != str(row["authorization_json"])
+        or authorization_payload.text != str(row["authorization_json"])
         or any(
             re.fullmatch(r"[0-9a-f]{64}", str(row[column])) is None
             for column in (
@@ -18599,11 +18600,11 @@ def _root6_transition_bindings_at_cut(
         "evidence_head_advances_digest": str(
             row["evidence_head_advances_digest"]
         ),
-        "authorization_digest": canonical_payload(authorization).sha256,
+        "authorization_digest": authorization_payload.sha256,
         "canonical_effect": str(row["canonical_effect"]),
         "predecessor_digest": previous["transition_head_digest"],
         "created_at": str(row["created_at"]),
-        "changed_head_rows_digest": canonical_payload(changed_head_rows).sha256,
+        "changed_head_rows_digest": changed_head_rows_payload.sha256,
         "result_payload_digest": result_payload_digest,
         "current_dependency_root_digest": dependency_root,
         "current_dependency_entry_count": dependency_count,
@@ -18623,16 +18624,8 @@ def _root6_transition_bindings_at_cut(
         raise WorkspaceIntegrityError(
             "Capture coverage cut differs from its committed transition"
         )
-    writer = connection.execute(
-        "SELECT * FROM writer_epoch WHERE epoch = ?", (int(row["writer_epoch"]),)
-    ).fetchone()
-    if writer is None or str(writer["project_id"]) != project_id or (
-        _writer_digest({column: writer[column] for column in _WRITER_DIGEST_COLUMNS})
-        != str(writer["row_digest"])
-    ):
-        raise WorkspaceIntegrityError(
-            "Capture coverage cut writer row is corrupt"
-        )
+    _validated_exact_writer(connection, project_id=project_id,
+        epoch=int(row["writer_epoch"]), error="Capture coverage cut writer row is corrupt")
     expected_root = _root6_commitment(
         project_id=project_id,
         schema_contract=schema_contract,
@@ -19925,6 +19918,46 @@ def _validated_schema_root_transition(
     _verified_schema: SchemaVerification | None = None,
     validated_journals: tuple[_ValidatedTransitionJournalRow, ...] | None = None,
 ) -> _ValidatedSchemaV7RootTransition:
+    """Reuse a completed immutable-read proof, never migration/audit authority."""
+    facts = (
+        _direct_read_authentication(connection)
+        if execution is None and _precommit_schema_contract is None
+        and _verified_schema is None and validated_journals is None
+        and type(target_schema_version) is int and target_schema_version in {10, 12}
+        and _ACTIVE_AUDIT_JOURNAL_INDEX.get() is None
+        else None
+    )
+    if facts is not None and target_schema_version in facts.schema_transitions:
+        return facts.schema_transitions[target_schema_version]
+    # The uncached owner can authenticate a different prerequisite transition
+    # recursively. Never publish an in-progress or failed proof as reusable.
+    excluded_token = (
+        _ACTIVE_DIRECT_READ_AUTHENTICATION.set(None)
+        if facts is None and _ACTIVE_DIRECT_READ_AUTHENTICATION.get() is not None else None
+    )
+    try:
+        result = _validate_schema_root_transition_uncached(
+            connection, execution=execution, target_schema_version=target_schema_version,
+            _precommit_schema_contract=_precommit_schema_contract,
+            _verified_schema=_verified_schema, validated_journals=validated_journals,
+        )
+    finally:
+        if excluded_token is not None:
+            _ACTIVE_DIRECT_READ_AUTHENTICATION.reset(excluded_token)
+    if facts is not None:
+        facts.schema_transitions[target_schema_version] = result
+    return result
+
+
+def _validate_schema_root_transition_uncached(
+    connection: sqlite3.Connection,
+    *,
+    execution: _OfflineMigrationExecution | None = None,
+    target_schema_version: int,
+    _precommit_schema_contract: Mapping[str, Any] | None = None,
+    _verified_schema: SchemaVerification | None = None,
+    validated_journals: tuple[_ValidatedTransitionJournalRow, ...] | None = None,
+) -> _ValidatedSchemaV7RootTransition:
     """Validate one exact root-contract transition and its journal origin."""
 
     source_schema, target_schema, source_root, target_root = _root_transition_pair(
@@ -21202,6 +21235,221 @@ _ACTIVE_DIRECT_RECOVERY_EPOCH_PROOFS: ContextVar[
 ] = ContextVar("workspace_store_active_direct_recovery_epoch_proofs", default=None)
 
 
+@dataclass(slots=True)
+class _SelectedReadRows:
+    """Untrusted selected rows, retained only for one bounded validation batch."""
+
+    commits: dict[int, sqlite3.Row] = field(default_factory=dict)
+    journals: dict[int, tuple[sqlite3.Row, ...]] = field(default_factory=dict)
+    results: dict[int, tuple[sqlite3.Row, ...]] = field(default_factory=dict)
+    blobs: dict[str, sqlite3.Row] = field(default_factory=dict)
+    canonical_row_ids: set[int] = field(default_factory=set)
+    canonical_fields: dict[tuple[int, str, bool], tuple[sqlite3.Row, Any, CanonicalPayload]] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _DirectReadAuthenticationFacts:
+    connection: sqlite3.Connection
+    native_proofs: Any
+    metadata: sqlite3.Row | None = None
+    root6_starts: dict[str, int] = field(default_factory=dict)
+    schema_transitions: dict[int, _ValidatedSchemaV7RootTransition] = field(default_factory=dict)
+    writers: dict[tuple[str, int], sqlite3.Row] = field(default_factory=dict)
+    selected: _SelectedReadRows | None = None
+
+
+_ACTIVE_DIRECT_READ_AUTHENTICATION: ContextVar[_DirectReadAuthenticationFacts | None] = ContextVar(
+    "workspace_store_active_direct_read_authentication", default=None,
+)
+
+
+def _direct_read_authentication(connection: sqlite3.Connection) -> _DirectReadAuthenticationFacts | None:
+    """Reuse facts only under the native owner's immutable snapshot guard.
+
+    A generic history/audit cache, writer, another connection or a later request
+    cannot grant this reuse. The existing guard also checks the exact native
+    admission/library binding and rejects transaction/connection mutation.
+    """
+    facts = _ACTIVE_DIRECT_READ_AUTHENTICATION.get()
+    if facts is None or facts.connection is not connection or _ACTIVE_AUDIT_JOURNAL_INDEX.get() is not None:
+        return None
+    from .native_store_profile import _direct_read_proofs
+    if facts.native_proofs is None or _direct_read_proofs(connection) is not facts.native_proofs:
+        raise WorkspaceIntegrityError("selected authentication lost its immutable read snapshot")
+    return facts
+
+
+def _direct_read_metadata(connection: sqlite3.Connection) -> sqlite3.Row | None:
+    facts = _direct_read_authentication(connection)
+    if facts is not None and facts.metadata is not None:
+        return facts.metadata
+    row = connection.execute("SELECT * FROM workspace_metadata WHERE singleton = 1").fetchone()
+    if facts is not None and row is not None:
+        facts.metadata = row
+    return row
+
+
+def _exact_commit_row(connection: sqlite3.Connection, commit_no: int) -> sqlite3.Row | None:
+    facts = _direct_read_authentication(connection)
+    selected = None if facts is None else facts.selected
+    if selected is not None and commit_no in selected.commits:
+        return selected.commits[commit_no]
+    return connection.execute("SELECT * FROM project_commit WHERE commit_no = ?", (commit_no,)).fetchone()
+
+
+def _exact_journal_rows(connection: sqlite3.Connection, commit_no: int) -> tuple[sqlite3.Row, ...]:
+    facts = _direct_read_authentication(connection)
+    selected = None if facts is None else facts.selected
+    if selected is not None and commit_no in selected.journals:
+        return selected.journals[commit_no]
+    return tuple(connection.execute(
+        "SELECT * FROM transition_journal WHERE project_commit_no = ? LIMIT 2", (commit_no,),
+    ))
+
+
+def _exact_result_rows(connection: sqlite3.Connection, commit_no: int) -> tuple[sqlite3.Row, ...]:
+    facts = _direct_read_authentication(connection)
+    selected = None if facts is None else facts.selected
+    if selected is not None and commit_no in selected.results:
+        return selected.results[commit_no]
+    return tuple(connection.execute(
+        "SELECT * FROM command_result WHERE project_commit_no = ? LIMIT 2", (commit_no,),
+    ))
+
+
+def _exact_blob_row(connection: sqlite3.Connection, digest: str) -> sqlite3.Row | None:
+    facts = _direct_read_authentication(connection)
+    selected = None if facts is None else facts.selected
+    if selected is not None and digest in selected.blobs:
+        return selected.blobs[digest]
+    return connection.execute("SELECT * FROM blob WHERE sha256 = ?", (digest,)).fetchone()
+
+
+def _validated_exact_writer(
+    connection: sqlite3.Connection, *, project_id: str, epoch: int, error: str,
+) -> sqlite3.Row:
+    facts = _direct_read_authentication(connection)
+    key = (project_id, epoch)
+    if facts is not None and key in facts.writers:
+        return facts.writers[key]
+    row = connection.execute("SELECT * FROM writer_epoch WHERE epoch = ?", (epoch,)).fetchone()
+    if row is None or str(row["project_id"]) != project_id or (
+        _writer_digest({column: row[column] for column in _WRITER_DIGEST_COLUMNS}) != str(row["row_digest"])
+    ):
+        raise WorkspaceIntegrityError(error)
+    if facts is not None:
+        facts.writers[key] = row
+    return row
+
+
+def _canonical_read_field(
+    connection: sqlite3.Connection | None, row: sqlite3.Row, column: str, *, object_only: bool = False,
+) -> tuple[Any, CanonicalPayload]:
+    facts = None if connection is None else _direct_read_authentication(connection)
+    selected = None if facts is None else facts.selected
+    # Only these fields are consumed by both envelope and cut-binding owners.
+    # Auxiliary/result documents have no second consumer here; retaining them
+    # would add memory and mutable aliases without removing any work.
+    if selected is not None and (
+        id(row) not in selected.canonical_row_ids or column not in (
+            "changed_heads_json", "authorization_json", "changed_head_rows_json",
+        )
+    ):
+        selected = None
+    key = (id(row), column, object_only)
+    if selected is not None and key in selected.canonical_fields:
+        retained, value, payload = selected.canonical_fields[key]
+        if retained is not row:
+            raise WorkspaceIntegrityError("selected canonical field lost its exact row")
+        return value, payload
+    value = (loads_strict_json_object if object_only else loads_strict_json)(str(row[column]))
+    payload = canonical_payload(value)
+    if selected is not None:
+        selected.canonical_fields[key] = (row, value, payload)
+    return value, payload
+
+
+@contextmanager
+def _selected_capture_authentication_rows(
+    connection: sqlite3.Connection, *, commit_nos: Sequence[int], blob_digests: Sequence[str],
+) -> Iterator[None]:
+    """Acquire a bounded selected batch; all existing validators still run.
+
+    At most 128 Captures enter a batch. Rows are not proofs, and duplicate
+    journal/result rows remain visible to the exact-envelope validator. A row
+    is not retained when the batch's 16 MiB text budget is exhausted; its normal
+    exact keyed read remains available. No persisted count or index is added.
+    """
+    facts = _direct_read_authentication(connection)
+    if facts is None:
+        yield
+        return
+    selected = _SelectedReadRows()
+    commits = tuple(dict.fromkeys(commit_nos))
+    resident = 0
+    budget = 16 * 1024 * 1024
+    completed_collections: set[str] = set()
+
+    def collect(table: str, key: str, values: Sequence[Any]) -> Iterator[sqlite3.Row]:
+        nonlocal resident
+        for offset in range(0, len(values), 256):
+            chunk = tuple(values[offset:offset + 256])
+            marks = ",".join("?" for _ in chunk)
+            cursor = connection.execute(
+                f"SELECT * FROM {table} WHERE {key} IN ({marks}) ORDER BY {key}", chunk,
+            )
+            try:
+                for row in cursor:
+                    charge = sum(sys.getsizeof(value) for value in row)
+                    if resident + charge > budget:
+                        return
+                    resident += charge
+                    yield row
+            finally:
+                cursor.close()
+        completed_collections.add(table)
+
+    for row in collect("project_commit", "commit_no", tuple(dict.fromkeys(
+        number for commit in commits for number in (commit, commit - 1) if number >= 0
+    ))):
+        selected.commits[int(row["commit_no"])] = row
+    # A partial group is not evidence of uniqueness. The SQL schema normally
+    # forbids duplicates; collecting two witnesses still preserves rejection if
+    # a malformed selected relation reaches this boundary.
+    for table, target in (("transition_journal", selected.journals), ("command_result", selected.results)):
+        groups: dict[int, list[sqlite3.Row]] = {}
+        for row in collect(table, "project_commit_no", commits):
+            number = int(row["project_commit_no"])
+            groups.setdefault(number, []).append(row)
+            if len(groups[number]) > 2:
+                groups[number] = groups[number][:2]
+        # Only present groups are reused. A budget-limited final group is read
+        # again by the exact owner, including its LIMIT 2 multiplicity check.
+        if groups:
+            last = next(reversed(groups))
+            for number, rows in groups.items():
+                if table in completed_collections or number != last:
+                    target[number] = tuple(rows)
+    for row in collect("blob", "sha256", tuple(dict.fromkeys(blob_digests))):
+        selected.blobs[str(row["sha256"])] = row
+    selected.canonical_row_ids.update(
+        id(row) for groups in (selected.journals, selected.results)
+        for rows in groups.values() for row in rows
+    )
+    previous = facts.selected
+    facts.selected = selected
+    try:
+        yield
+    finally:
+        facts.selected = previous
+        selected.commits.clear()
+        selected.journals.clear()
+        selected.results.clear()
+        selected.blobs.clear()
+        selected.canonical_row_ids.clear()
+        selected.canonical_fields.clear()
+
+
 def _root5_auxiliary_cutover_project_commit(
     validated_journals: Sequence[_ValidatedTransitionJournalRow],
 ) -> int | None:
@@ -21616,22 +21864,30 @@ def _validated_transition_journal_row(
     project_id: str,
     expected_sequence: int,
     predecessor_digest: str | None,
+    _connection: sqlite3.Connection | None = None,
 ) -> _ValidatedTransitionJournalRow:
     """Validate one exact journal row against its caller-proven predecessor."""
 
     owner_content_index = _owner_content_descriptor_from_journal(row)
     try:
-        changed_heads = loads_strict_json(str(row["changed_heads_json"]))
-        auxiliary_writes = loads_strict_json(str(row["auxiliary_writes_json"]))
-        evidence_advances = loads_strict_json(
-            str(row["evidence_head_advances_json"])
+        changed_heads, changed_heads_payload = _canonical_read_field(
+            _connection, row, "changed_heads_json",
         )
-        authorization = loads_strict_json_object(str(row["authorization_json"]))
+        auxiliary_writes, auxiliary_payload = _canonical_read_field(
+            _connection, row, "auxiliary_writes_json",
+        )
+        evidence_advances, evidence_payload = _canonical_read_field(
+            _connection, row, "evidence_head_advances_json",
+        )
+        authorization, authorization_payload = _canonical_read_field(
+            _connection, row, "authorization_json", object_only=True,
+        )
         has_changed_head_rows = (
             "changed_head_rows_json" in row.keys() and row["changed_head_rows_json"] is not None
         )
-        changed_head_rows = (
-            loads_strict_json(str(row["changed_head_rows_json"])) if has_changed_head_rows else None
+        changed_head_rows, changed_head_rows_payload = (
+            _canonical_read_field(_connection, row, "changed_head_rows_json")
+            if has_changed_head_rows else (None, None)
         )
         result_payload_digest = (
             str(row["result_payload_digest"])
@@ -21674,17 +21930,17 @@ def _validated_transition_journal_row(
         or not isinstance(changed_heads, list)
         or not isinstance(auxiliary_writes, list)
         or not isinstance(evidence_advances, list)
-        or canonical_json_bytes(changed_heads).decode("utf-8")
+        or changed_heads_payload.text
         != str(row["changed_heads_json"])
-        or canonical_json_bytes(auxiliary_writes).decode("utf-8")
+        or auxiliary_payload.text
         != str(row["auxiliary_writes_json"])
-        or canonical_payload(auxiliary_writes).sha256
+        or auxiliary_payload.sha256
         != str(row["auxiliary_writes_digest"])
-        or canonical_json_bytes(evidence_advances).decode("utf-8")
+        or evidence_payload.text
         != str(row["evidence_head_advances_json"])
-        or canonical_payload(evidence_advances).sha256
+        or evidence_payload.sha256
         != str(row["evidence_head_advances_digest"])
-        or canonical_json_bytes(authorization).decode("utf-8")
+        or authorization_payload.text
         != str(row["authorization_json"])
     ):
         raise WorkspaceIntegrityError(
@@ -21702,7 +21958,7 @@ def _validated_transition_journal_row(
                 "transition journal typed-row bindings are not an exact canonical delta"
             ) from exc
         if (
-            canonical_json_bytes(changed_head_rows).decode("utf-8")
+            changed_head_rows_payload.text
             != str(row["changed_head_rows_json"])
         ):
             raise WorkspaceIntegrityError(
@@ -21820,13 +22076,13 @@ def _validated_transition_journal_row(
         "changed_heads": changed_heads,
         "auxiliary_writes_digest": str(row["auxiliary_writes_digest"]),
         "evidence_head_advances_digest": str(row["evidence_head_advances_digest"]),
-        "authorization_digest": canonical_payload(authorization).sha256,
+        "authorization_digest": authorization_payload.sha256,
         "canonical_effect": str(row["canonical_effect"]),
         "predecessor_digest": predecessor_digest,
         "created_at": str(row["created_at"]),
     }
     if changed_head_rows is not None:
-        body["changed_head_rows_digest"] = canonical_payload(changed_head_rows).sha256
+        body["changed_head_rows_digest"] = changed_head_rows_payload.sha256
     if result_payload_digest is not None:
         body["result_payload_digest"] = result_payload_digest
     if dependency_root is not None:
@@ -28512,9 +28768,27 @@ class WorkspaceStore:
             epoch_proofs_token = _ACTIVE_DIRECT_RECOVERY_EPOCH_PROOFS.set(
                 (connection, {})
             )
-            from .native_store_profile import _direct_read_snapshot_proofs
+            from .native_store_profile import _direct_read_proofs, _direct_read_snapshot_proofs
             with _direct_read_snapshot_proofs(connection):
-                yield
+                proofs = _direct_read_proofs(connection)
+                authentication_facts = (
+                    _DirectReadAuthenticationFacts(connection, proofs) if proofs is not None else None
+                )
+                authentication_token = (
+                    _ACTIVE_DIRECT_READ_AUTHENTICATION.set(
+                        authentication_facts,
+                    ) if authentication_facts is not None else None
+                )
+                try:
+                    yield
+                finally:
+                    if authentication_token is not None:
+                        _ACTIVE_DIRECT_READ_AUTHENTICATION.reset(authentication_token)
+                        authentication_facts.metadata = None
+                        authentication_facts.root6_starts.clear()
+                        authentication_facts.schema_transitions.clear()
+                        authentication_facts.writers.clear()
+                        authentication_facts.selected = None
         finally:
             try:
                 if connection.in_transaction:
@@ -28923,6 +29197,7 @@ class WorkspaceStore:
         revision_scope: str,
         after: Sequence[Any] | None = None,
         page_size: int = 25,
+        selected_projection: Callable[[Mapping[str, Any], Mapping[str, str]], None] | None = None,
     ) -> Mapping[str, Any]:
         """One authenticated fixed-cut search page; never builds or scans history."""
 
@@ -28942,6 +29217,7 @@ class WorkspaceStore:
                 descriptor=binding["owner_content_index"], projection_variant=projection_variant,
                 kinds=kinds, fields=fields, query=query, source_project_commit=source_project_commit,
                 revision_scope=revision_scope, after=after, page_size=page_size,
+                selected_projection=selected_projection,
                 historical_current=(binding["descriptor_authentication_commit"] > source_project_commit
                                     and revision_scope == "current_at_cut"),
                 head_at_cut=lambda reference, cut: source_is_current_at_cut(
@@ -31212,6 +31488,87 @@ class WorkspaceStore:
                 else "checkpoint_source_lock_unsafe"
             )
             raise CheckpointSourceError(code, str(exc)) from exc
+
+    def adopt_native_compact_page_profile(
+        self,
+        *,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+        command_id: str,
+        actor: str,
+        created_at: str,
+        retained_writer_lease: WriterLease | None = None,
+    ) -> Mapping[str, Any]:
+        """Adopt the qualified compact-page capability at one stopped native cut.
+
+        Host containment and backup/release admission belong to their owners.
+        This owner holds source exclusion and one SQLite transaction, verifies
+        the exact inactive source, appends one eventless cut and commits once.
+        A naturally stopped Host can retain its active Store writer. Only its
+        actual issued lease admits atomic quiescence inside this same transaction;
+        no writer is claimed or scientific Mission lifecycle changed here.
+        It neither resumes a Mission nor rebuilds/copies an index. A lost COMMIT
+        acknowledgement is reconciled through the persisted operation body,
+        never by changing command identity or automatically replaying the write.
+        """
+        from . import native_store_profile as native_profile
+        from .native_store import bridge_for
+
+        if (type(expected_project_commit) is not int or expected_project_commit < 1
+                or any(type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None
+                       for value in (expected_root_digest, expected_canonical_authority_digest))):
+            raise ValueError("invalid native compact-page adoption source")
+        for name, value in (("command_id", command_id), ("actor", actor), ("created_at", created_at)):
+            _require_text(value, name)
+        if (self._checkpoint_write_connection.get() is not None
+                or self._direct_recovery_read_connection.get() is not None):
+            raise WorkspaceIntegrityError("native profile adoption cannot overlap a held Store scope")
+        if os.path.lexists(self.paths.root / "manifest.json"):
+            raise WorkspaceIntegrityError("native profile adoption cannot rewrite a receipted BackupSet")
+        with self._checkpoint_source_operation():
+            entry = self.paths.database.lstat()
+            if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+                raise WorkspaceIntegrityError("native profile adoption requires one unaliased database")
+            with self._connection() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    metadata = self._metadata(connection)
+                    _expected_state(metadata, expected_project_commit=expected_project_commit,
+                        expected_root_digest=expected_root_digest,
+                        expected_canonical_authority_digest=expected_canonical_authority_digest)
+                    if (metadata["project_id"] != self.project_id
+                            or metadata["root_identity"] != self.paths.root_identity
+                            or not is_supported_application_version(str(metadata["application_version"]))):
+                        raise WorkspaceIntegrityError("native profile adoption target differs")
+                    self._verify_native_root6_retrieval_boundary(connection, metadata)
+                    if retained_writer_lease is not None:
+                        self._assert_writer(connection, retained_writer_lease)
+                        if (metadata["lifecycle"] != "active"
+                                or metadata["current_writer_epoch"] != retained_writer_lease.epoch
+                                or connection.execute(
+                                    "SELECT 1 FROM writer_epoch WHERE project_id=? "
+                                    "AND lifecycle IN ('active','draining') AND epoch<>? LIMIT 1",
+                                    (self.project_id, retained_writer_lease.epoch),
+                                ).fetchone() is not None):
+                            raise StaleWriterError("native profile adoption retained writer custody changed")
+                        self._release_writer_in_transaction(connection, retained_writer_lease,
+                            lifecycle="quiesced", now=created_at)
+                        metadata = self._metadata(connection)
+                    result = native_profile.adopt_compact_page_profile(connection,
+                        source_metadata=metadata, command_id=command_id, actor=actor, created_at=created_at)
+                    connection.execute("COMMIT")
+                    return result
+                except BaseException:
+                    if connection.in_transaction:
+                        connection.execute("ROLLBACK")
+                    # The bridge must not retain a staged successor after the
+                    # outer rollback. Preserve the original operation error.
+                    try:
+                        bridge_for(connection).call("rhx_abort")
+                    except Exception:
+                        pass
+                    raise
 
     def maintain_owner_content_storage(
         self,

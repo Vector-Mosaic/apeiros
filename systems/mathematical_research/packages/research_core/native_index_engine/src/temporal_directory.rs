@@ -30,6 +30,7 @@ type PageDigest = [u8; 32];
 /// independently of the temporal bodies they authenticate.
 struct DirectoryIo<'a, I: OwnerKeyIo + ?Sized>(&'a mut I);
 impl<I: OwnerKeyIo + ?Sized> PageIo for DirectoryIo<'_, I> {
+    fn page_format(&self) -> pages::PageFormat { self.0.page_format() }
     // Ordinary directory pages use the same callback's physical-page namespace.
     // Temporal body authentication itself remains independent below.
     fn write_cache(&mut self) -> Option<&mut pages::WriteCache> { self.0.write_cache() }
@@ -73,13 +74,13 @@ impl DirectoryEditScratch {
 impl<'a, I: OwnerKeyIo + ?Sized> pages::EditScratch<DirectoryIo<'a, I>> for DirectoryEditScratch {
     fn get(&mut self, io: &mut DirectoryIo<'a, I>, key: &[u8]) -> PageResult<Option<Vec<u8>>> {
         let value = io.0.batch_get(&Self::key(key)?)?;
-        if value.as_ref().is_some_and(|value| value.len() > pages::MAX_PAGE_BYTES) {
+        if value.as_ref().is_some_and(|value| value.len() > pages::MAX_EDIT_SCRATCH_BYTES) {
             return Err(fail("directory draft record exceeds its envelope"));
         }
         Ok(value)
     }
     fn put(&mut self, io: &mut DirectoryIo<'a, I>, key: &[u8], value: &[u8]) -> PageResult<()> {
-        if value.len() > pages::MAX_PAGE_BYTES { return Err(fail("directory draft record exceeds its envelope")); }
+        if value.len() > pages::MAX_EDIT_SCRATCH_BYTES { return Err(fail("directory draft record exceeds its envelope")); }
         io.0.batch_put(&Self::key(key)?, value)
     }
     fn clear(&mut self, io: &mut DirectoryIo<'a, I>) -> PageResult<()> {
@@ -538,6 +539,7 @@ impl<'a, I: OwnerKeyIo + ?Sized> Directory<'a, I> {
 }
 
 impl<I: OwnerKeyIo + ?Sized> PageIo for Directory<'_, I> {
+    fn page_format(&self) -> pages::PageFormat { self.io.page_format() }
     fn get(&mut self, id: u64) -> PageResult<Vec<u8>> {
         self.usable()?;
         let result = self.get_inner(id);

@@ -4,6 +4,7 @@ Native doubles here do not qualify cache behavior or two-library linking.
 Those are explicit loaded-native scopes required by the admission receipt.
 """
 from copy import deepcopy
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -13,20 +14,24 @@ from unittest.mock import Mock, patch
 
 from research_core import retained_rebuild_evaluation as evaluation
 from research_core import retained_rebuild_graph_reader as reader
-from research_core.native_store import admitted_library
+from research_core.native_store import FORMAT_ID, LEGACY_FORMAT_ID, admitted_library
 from research_core.owner_content_projection import projection_profile_digest
 from research_core.retained_rebuild_contract import (
     EVALUATION_GRAPH_BINDING_SCHEMA, RebuildContractError, evaluation_binding_digest,
     request_digest, validate_evaluation_binding,
 )
-from test_retained_rebuild_evaluation import completed_fixture, digest
+from test_retained_rebuild_evaluation import completed_fixture, digest, original_bridge
 
 
-def graph_fixture():
+def graph_fixture(format_id=None):
     request, descriptor, completion, binding = completed_fixture()
+    if format_id is not None:
+        request["software"]["format_id"] = format_id
     request["software"]["projection_digest"] = projection_profile_digest()
-    completion.update(request_sha256=request_digest(request), projection_digest=projection_profile_digest())
-    binding.update(request_sha256=request_digest(request), completion_sha256=digest(completion))
+    completion.update(request_sha256=request_digest(request), projection_digest=projection_profile_digest(),
+        format_id=request["software"]["format_id"])
+    binding.update(request_sha256=request_digest(request), completion_sha256=digest(completion),
+        format_id=request["software"]["format_id"])
     selected = {"release_sha": "2" * 40, "native_sha256": "3" * 64,
                 "software_receipt_sha256": "4" * 64, "qualification_sha256": "5" * 64}
     binding = {**binding, "schema": EVALUATION_GRAPH_BINDING_SCHEMA, "graph_reader": selected}
@@ -49,7 +54,7 @@ class GraphReaderTests(unittest.TestCase):
         self.assertNotEqual(binding["native_sha256"], binding["graph_reader"]["native_sha256"])
         owner = SimpleNamespace(state={"built": True, "completion": completion,
             "components": {"closure": {"descriptor": descriptor}}}, connection=object())
-        bridge = SimpleNamespace(profile_digest=descriptor["projection_profile_digest"], library_sha256=binding["native_sha256"])
+        bridge = original_bridge(binding, descriptor)
         with patch.object(evaluation, "bridge_for", return_value=bridge):
             evaluation._bind_target(owner, binding)
             bridge.library_sha256 = binding["graph_reader"]["native_sha256"]
@@ -78,7 +83,7 @@ class GraphReaderTests(unittest.TestCase):
                 reader.validate_graph_reader_qualification(changed)
 
     def test_fixed_prepared_reader_admission_binds_both_artifacts_and_receipts(self):
-        request, _descriptor, _completion, binding, receipt = graph_fixture()
+        request, _descriptor, _completion, binding, receipt = graph_fixture(LEGACY_FORMAT_ID)
         selected = binding["graph_reader"]
         software = {"schema": "wc.rh_staging_retained_rebuild_software.v1", "status": "prepared",
             "release_sha": selected["release_sha"], "native_sha256": selected["native_sha256"],
@@ -105,9 +110,26 @@ class GraphReaderTests(unittest.TestCase):
                     with self.subTest(field=field), self.assertRaises(RebuildContractError):
                         reader.admit_graph_reader(binding, request)
                     owner[field] = original
+                capabilities = software["capabilities"]
+                capabilities["format_id"] = FORMAT_ID
+                with self.assertRaises(RebuildContractError):
+                    reader.admit_graph_reader(binding, request)  # No implicit legacy reading.
+                capabilities["readable_format_ids"] = [LEGACY_FORMAT_ID, FORMAT_ID]
+                self.assertEqual(reader.admit_graph_reader(binding, request)[1], receipt)
+                for formats in ([FORMAT_ID], [LEGACY_FORMAT_ID, "unknown"],
+                        [LEGACY_FORMAT_ID, LEGACY_FORMAT_ID, FORMAT_ID], "rhx-temporal-compact-v2"):
+                    capabilities["readable_format_ids"] = formats
+                    with self.subTest(formats=formats), self.assertRaises(RebuildContractError):
+                        reader.admit_graph_reader(binding, request)
+                capabilities["readable_format_ids"] = [LEGACY_FORMAT_ID, FORMAT_ID]
+                request, _descriptor, _completion, binding, receipt = graph_fixture(FORMAT_ID)
+                self.assertEqual(reader.admit_graph_reader(binding, request)[1], receipt)
+                capabilities["format_id"] = LEGACY_FORMAT_ID
+                with self.assertRaises(RebuildContractError):
+                    reader.admit_graph_reader(binding, request)  # Legacy code cannot read a v3 artifact.
 
     def test_graph_connection_is_immutable_and_separate_without_environment_changes(self):
-        request, descriptor, _completion, binding, receipt = graph_fixture()
+        request, descriptor, _completion, binding, receipt = graph_fixture(LEGACY_FORMAT_ID)
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "workspace.sqlite3"
             with sqlite3.connect(database) as writer:
@@ -115,10 +137,16 @@ class GraphReaderTests(unittest.TestCase):
                 writer.execute("INSERT INTO retained VALUES('original')")
             before = database.read_bytes()
             layout = SimpleNamespace(workspace=SimpleNamespace(database=database, root=Path(directory)))
-            bridge = SimpleNamespace(library_sha256=binding["graph_reader"]["native_sha256"],
-                profile_digest=descriptor["projection_profile_digest"], call=Mock(return_value={"probe": True}))
+            bridge = original_bridge(binding, descriptor, runtime_format=FORMAT_ID)
+            bridge.library_sha256 = binding["graph_reader"]["native_sha256"]
+            bridge.call = Mock(side_effect=AssertionError("graph-only receipt grants no ordinary Store admission"))
+            probes = []
+            def probe(exact_descriptor, query):
+                probes.append((json.loads(exact_descriptor), json.loads(query)))
+                return '{"probe":true}'
             def loaded(connection, **_kwargs):
                 bridge.connection = connection
+                connection.create_function("rhx_read", 2, probe)
                 return bridge
             with patch.object(reader, "admit_graph_reader", return_value=(Path(directory) / "reader.so", receipt)), \
                     patch.object(reader, "NativeConnection", side_effect=loaded) as native, \
@@ -128,9 +156,19 @@ class GraphReaderTests(unittest.TestCase):
                 self.assertEqual(native.call_args.kwargs["library_binding"],
                                  (str(Path(directory) / "reader.so"), binding["graph_reader"]["native_sha256"]))
                 self.assertTrue(graph.connection.in_transaction)
-                self.assertEqual(graph.audit_graph_probe({"op": "audit_graph_roots"}), {"probe": True})
-                with self.assertRaises(ValueError):
-                    graph.audit_graph_probe({"op": "apply_delta"})
+                self.assertEqual(graph.profile_digest, receipt["projection_profile_digest"])
+                for operation in ("audit_graph_roots", "audit_graph_node", "audit_graph_inventory"):
+                    self.assertEqual(graph.audit_graph_probe({"op": operation}), {"probe": True})
+                    self.assertEqual(probes[-1], (descriptor, {"op": operation}))
+                for query in ({"op": "apply_delta"}, {"op": "temporal_info"}, {"op": "rhx_profile_adopt"}, []):
+                    with self.subTest(query=query), self.assertRaises(ValueError):
+                        graph.audit_graph_probe(query)
+                self.assertEqual(len(probes), 3)
+                graph.descriptor["root_digest"] = "0" * 64
+                graph.audit_graph_probe({"op": "audit_graph_roots"})
+                self.assertEqual(probes[-1][0], descriptor)  # The admitted private descriptor stays exact.
+                bridge.call.assert_not_called()
+                bridge.profile_digest_for_format.assert_not_called()
                 with self.assertRaises(sqlite3.OperationalError):
                     graph.connection.execute("DELETE FROM retained")
                 graph.connection.execute("PRAGMA query_only=OFF")
@@ -139,6 +177,33 @@ class GraphReaderTests(unittest.TestCase):
                 with self.assertRaises(RebuildContractError):
                     graph.guard()
                 self.assertEqual(database.read_bytes(), before)
+
+    def test_graph_connection_requires_exact_configured_receipt_profile_and_descriptor(self):
+        for selected_format, runtime_format in ((LEGACY_FORMAT_ID, LEGACY_FORMAT_ID),
+                (LEGACY_FORMAT_ID, FORMAT_ID), (FORMAT_ID, FORMAT_ID)):
+            with self.subTest(selected_format=selected_format, runtime_format=runtime_format), tempfile.TemporaryDirectory() as directory:
+                request, descriptor, _completion, binding, receipt = graph_fixture(selected_format)
+                database = Path(directory) / "workspace.sqlite3"
+                with sqlite3.connect(database) as writer:
+                    writer.execute("CREATE TABLE retained(value TEXT)")
+                layout = SimpleNamespace(workspace=SimpleNamespace(database=database, root=Path(directory)))
+                bridge = original_bridge(binding, descriptor, runtime_format=runtime_format)
+                bridge.library_sha256 = binding["graph_reader"]["native_sha256"]
+                def loaded(connection, **_kwargs):
+                    bridge.connection = connection
+                    return bridge
+                with patch.object(reader, "admit_graph_reader", return_value=(Path(directory) / "reader.so", receipt)), \
+                        patch.object(reader, "NativeConnection", side_effect=loaded), patch.object(evaluation, "_bind_files"):
+                    graph = reader.GraphReader(layout, request, binding, descriptor)
+                    graph.close()
+                    with self.assertRaises(RebuildContractError):
+                        reader.GraphReader(layout, request, binding, {**descriptor, "root_digest": "0" * 64})
+                    if selected_format == runtime_format:
+                        bridge.profile_digest = "0" * 64
+                    else:
+                        bridge.legacy_profile_digest = "0" * 64
+                    with self.assertRaises(RebuildContractError):
+                        reader.GraphReader(layout, request, binding, descriptor)
 
     def test_explicit_library_admission_preserves_environment_and_rejects_other_bytes(self):
         import hashlib

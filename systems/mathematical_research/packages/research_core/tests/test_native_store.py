@@ -397,7 +397,7 @@ class NativeStoreColdOpenTests(unittest.TestCase):
                 transition_head_digest=report.transition_head_digest,
                 canonical_authority_digest=report.canonical_authority_digest, captured_at=report.created_at),
             software=dict(release_sha=release, native_sha256=bridge.library_sha256,
-                format_id=native.FORMAT_ID, projection_digest=projection_profile_digest(),
+                format_id=bridge.format_id, projection_digest=projection_profile_digest(),
                 filesystem_capability_sha256=filesystem_fixture.sha256,
                 algorithm_id="native-cold-open-fixture"),
             resources=dict(workers=1, memory_bytes=16 * 1024 * 1024, disk_reserve_bytes=0,

@@ -20,8 +20,8 @@ class RetainedPublicationTests(unittest.TestCase):
         # Keep the native physical profile deliberately distinct from the
         # request's semantic projection rather than concealing domain mistakes.
         self.native_profile = "a" * 64
-        binding = patch("research_core.retained_rebuild_publish.bridge_for",
-                        return_value=SimpleNamespace(profile_digest=self.native_profile))
+        binding = patch("research_core.retained_rebuild_publish.configured_profile_digest",
+                        return_value=self.native_profile)
         binding.start()
         self.addCleanup(binding.stop)
 
@@ -119,7 +119,7 @@ class RetainedPublicationTests(unittest.TestCase):
             resumed = PublicationStage(reopened, None, None)
             self.assertEqual(resumed.job.state["components"]["closure"]["descriptor"], descriptor)
             self.assertFalse(reopened.state["built"])
-            with patch("research_core.retained_rebuild_publish.bridge_for",
-                       return_value=SimpleNamespace(profile_digest="b" * 64)):
+            with patch("research_core.retained_rebuild_publish.configured_profile_digest",
+                       return_value="b" * 64):
                 with self.assertRaisesRegex(ValueError, "profile differs"):
                     PublicationStage(reopened, None, None)
