@@ -136,6 +136,7 @@ from research_core.workspace_recovery import (  # noqa: E402
 )
 from research_core.workspace_store import (  # noqa: E402
     CheckpointSourceError,
+    CheckpointSourceHandoffResult,
     CheckpointSourceReacquisitionError,
     CommandConflictError,
     MISSION_FENCE_DIAGNOSTIC_STAGES,
@@ -4300,6 +4301,9 @@ def _dispatch_host_bridge_attempt(
     checkpoint_source_acquired: Callable[[Mapping[str, Any]], None] | None = None,
     checkpoint_source_cancelled: Callable[[], bool] | None = None,
     checkpoint_source_progress: Callable[[str, int, int], None] | None = None,
+    checkpoint_source_finalized: Callable[
+        [str, int, CheckpointSourceHandoffResult], None
+    ] | None = None,
 ) -> Mapping[str, Any]:
     """Run one complete owner operation against a freshly opened facade."""
 
@@ -4444,6 +4448,7 @@ def _dispatch_host_bridge_attempt(
                 ("checkpoint_source_acquired", checkpoint_source_acquired),
                 ("checkpoint_source_cancelled", checkpoint_source_cancelled),
                 ("checkpoint_source_progress", checkpoint_source_progress),
+                ("checkpoint_source_finalized", checkpoint_source_finalized),
             ):
                 if callback is not None:
                     owner_options[name] = callback
@@ -4660,35 +4665,29 @@ def _checkpoint_source_capture_warning(
     return result
 
 
-def _checkpoint_source_finalizer(
-    observer: CaptureWorkspaceObserver,
-) -> dict[str, Any] | None:
-    """Private physical outcome; never infer publication from process success."""
-    codes = {
-        "checkpoint_source_published",
-        *_CHECKPOINT_SOURCE_WARNING_CODES,
-    }
-    matching = [
-        event.attributes for event in observer.events
-        if event.kind is EventKind.BACKUP_CHANGED
-        and event.attributes.get("status") in codes
-    ]
-    if len(matching) != 1:
-        return None
-    attributes = matching[0]
-    checkpoint_id = attributes.get("checkpoint_id")
-    project_commit = attributes.get("project_commit")
-    reason = attributes.get("reason_code")
+def _checkpoint_source_handoff_receipt(
+    checkpoint_id: str,
+    project_commit: int,
+    handoff: CheckpointSourceHandoffResult,
+) -> dict[str, Any]:
+    """Project the private owner result, never optional events or process exit."""
     if (not isinstance(checkpoint_id, str) or not checkpoint_id
             or type(project_commit) is not int or not 0 <= project_commit < 2**53
-            or (reason is not None and (not isinstance(reason, str) or not reason))):
-        return None
-    code = attributes["status"]
-    if code == "checkpoint_source_published":
-        if reason is not None:
-            return None
+            or not isinstance(handoff, CheckpointSourceHandoffResult)):
+        raise ValueError("checkpoint source finalizer requires its typed owner result")
+    if handoff.source is not None and (
+        handoff.source.checkpoint_id != checkpoint_id
+        or handoff.source.checkpoint_project_commit != project_commit
+        or handoff.source.project_commit != project_commit
+    ):
+        raise ValueError("checkpoint source finalizer differs from its owner cut")
+    reason = handoff.capture_failure_code
+    if handoff.operation_failure_code is not None:
+        reason = reason or "checkpoint_source_published"
+        status = "cancelled" if reason == "checkpoint_source_cancelled" else "failed"
+    elif handoff.status == "published":
         status = "published"
-    elif code == "checkpoint_source_snapshot_skipped_writer_preserved":
+    elif handoff.status == "snapshot_skipped_writer_preserved":
         status = "skipped"
     elif reason == "checkpoint_source_cancelled":
         status = "cancelled"
@@ -4776,6 +4775,18 @@ def _run_validated_host_bridge(
     failure_stage: dict[str, str] | None = (
         {} if owner_failure_diagnostic is not None else None
     )
+
+    def finalized(
+        checkpoint_id: str, project_commit: int, handoff: CheckpointSourceHandoffResult,
+    ) -> None:
+        assert checkpoint_source_finalizer is not None
+        if checkpoint_source_finalizer:
+            checkpoint_source_finalizer.clear()
+            raise ValueError("checkpoint source finalizer was reported more than once")
+        checkpoint_source_finalizer.update(
+            _checkpoint_source_handoff_receipt(checkpoint_id, project_commit, handoff)
+        )
+
     try:
         result = _dispatch_host_bridge_attempt(
             workspace_root=workspace_root,
@@ -4790,6 +4801,8 @@ def _run_validated_host_bridge(
                     ("checkpoint_source_acquired", checkpoint_source_acquired),
                     ("checkpoint_source_cancelled", checkpoint_source_cancelled),
                     ("checkpoint_source_progress", checkpoint_source_progress),
+                    ("checkpoint_source_finalized",
+                     finalized if checkpoint_source_finalizer is not None else None),
                 ) if callback is not None
             },
         )
@@ -4835,11 +4848,6 @@ def _run_validated_host_bridge(
             "Refresh current owner state and explicitly reissue the operation only "
             "if it is still warranted.",
         ) from exc
-    finally:
-        if capture_observer is not None and checkpoint_source_finalizer is not None:
-            outcome = _checkpoint_source_finalizer(capture_observer)
-            if outcome is not None:
-                checkpoint_source_finalizer.update(outcome)
 
 
 def _run_domain_command(

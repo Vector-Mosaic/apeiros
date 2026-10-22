@@ -5619,6 +5619,41 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             attempts_before_stale_call,
         )
 
+    def test_checkpoint_finalizer_receives_owner_outcome_without_observation(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        self._capture_pending_material(epoch_id)
+        publish = self.store.publish_checkpoint_source_handoff
+        returned, finalized = [], []
+
+        def publishing(**kwargs):
+            handoff = publish(**kwargs)
+            returned.append(handoff)
+            return handoff
+
+        def complete(checkpoint_id, project_commit, handoff):
+            self.assertEqual(len(returned), 1)
+            self.assertIs(handoff, returned[0])
+            self.assertEqual(handoff.status, "published")
+            self.assertEqual(checkpoint_id, handoff.source.checkpoint_id)
+            self.assertEqual(project_commit, handoff.source.project_commit)
+            self.assertEqual(project_commit, handoff.source.checkpoint_project_commit)
+            finalized.append((checkpoint_id, project_commit, handoff))
+
+        with (
+            mock.patch.object(self.store, "publish_checkpoint_source_handoff", side_effect=publishing),
+            mock.patch.object(self.store, "_observe_event", return_value=False),
+        ):
+            checkpointed = self.interface.execute_semantic_operation(
+                self._request(CHECKPOINT, {}), executive_epoch_id=epoch_id,
+                checkpoint_source_finalized=complete,
+            )
+        self.assertEqual(checkpointed["status"], "completed", checkpointed)
+        self.assertNotIn("checkpoint_source", checkpointed)
+        self.assertEqual(len(finalized), 1)
+        self.assertEqual(finalized[0][0], checkpointed["result"]["checkpoint_id"])
+        self.assertEqual(self.store.read_metadata()["lifecycle"], "active")
+
     def test_checkpoint_capture_failure_completes_and_emits_bounded_warning(
         self,
     ) -> None:
@@ -5961,6 +5996,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         epoch_id = self._authorize()
         self._bind(epoch_id)
         self._capture_pending_material(epoch_id)
+        finalized = []
         with mock.patch.object(
             self.store,
             "_claim_writer_without_checkpoint_source_lock",
@@ -5969,11 +6005,12 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             with self.assertRaises(
                 CheckpointCommittedSourceHandoffError
             ) as captured:
-                self._execute(
-                    CHECKPOINT,
-                    {},
+                self.interface.execute_semantic_operation(
+                    self._request(CHECKPOINT, {}),
                     executive_epoch_id=epoch_id,
+                    checkpoint_source_finalized=lambda *outcome: finalized.append(outcome),
                 )
+        self.assertEqual(finalized, [])
         self.assertIsInstance(
             captured.exception.original_error,
             CheckpointSourceReacquisitionError,

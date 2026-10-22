@@ -157,6 +157,7 @@ from .workspace_paths import (
 from .workspace_store import (
     _DIRECT_CHECKPOINT_UNRESOLVED_FIELDS,
     CandidateA1StoreBinding,
+    CheckpointSourceHandoffResult,
     CheckpointSourceReacquisitionError,
     CommittedCommandAcknowledgementError,
     CommandConflictError,
@@ -4904,6 +4905,9 @@ class MissionInterface:
         checkpoint_source_acquired: Callable[[Mapping[str, Any]], None] | None = None,
         checkpoint_source_cancelled: Callable[[], bool] | None = None,
         checkpoint_source_progress: Callable[[str, int, int], None] | None = None,
+        checkpoint_source_finalized: Callable[
+            [str, int, CheckpointSourceHandoffResult], None
+        ] | None = None,
     ) -> Mapping[str, Any]:
         """Execute one canonical executive judgment with mechanics owner-derived."""
 
@@ -5314,7 +5318,7 @@ class MissionInterface:
                 assert result is not None and handoff is not None
                 try:
                     with operation_timing_stage("checkpoint_source_handoff"):
-                        self._store.publish_checkpoint_source_handoff(
+                        source_handoff = self._store.publish_checkpoint_source_handoff(
                             lease=lease,
                             mission_id=self._mission_id,
                             checkpoint_id=str(handoff["checkpoint_id"]),
@@ -5332,6 +5336,14 @@ class MissionInterface:
                             ),
                             checkpoint_source_cancelled=checkpoint_source_cancelled,
                             checkpoint_source_progress=checkpoint_source_progress,
+                        )
+                    if checkpoint_source_finalized is not None:
+                        # The Store's returned outcome follows publication/custody
+                        # verification. Optional telemetry is never this authority.
+                        checkpoint_source_finalized(
+                            str(handoff["checkpoint_id"]),
+                            int(handoff["project_commit"]),
+                            source_handoff,
                         )
                 except Exception as exc:
                     raise CheckpointCommittedSourceHandoffError(
