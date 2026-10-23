@@ -16,7 +16,6 @@ from typing import Any, Iterator, Mapping
 
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from .retained_rebuild_contract import RebuildContractError
-from .native_store import FORMAT_ID, LEGACY_FORMAT_ID, bridge_for
 
 MAGIC = b"RHXPRP02"
 VERSION = 2
@@ -39,11 +38,15 @@ def configured_profile_digest(connection, format_id: str) -> str:
     Retained provenance and graph receipts select their own exact format. A
     successor's current default must not reinterpret an original legacy record.
     """
+    from .native_store import bridge_for
+
     return configured_bridge_profile_digest(bridge_for(connection), format_id)
 
 
 def configured_bridge_profile_digest(bridge, format_id: str) -> str:
     """Metadata-only dispatch shared by retained target and isolated graph readers."""
+    from .native_store import FORMAT_ID, LEGACY_FORMAT_ID
+
     if format_id == bridge.format_id and format_id in (LEGACY_FORMAT_ID, FORMAT_ID):
         return bridge.profile_digest
     if format_id == LEGACY_FORMAT_ID and bridge.format_id == FORMAT_ID:
@@ -312,6 +315,8 @@ class NativeConstruction:
         self.connection = connection
         self.format_id = format_id
         if format_id is not None:
+            from .native_store import FORMAT_ID, LEGACY_FORMAT_ID, bridge_for
+
             bridge = bridge_for(connection)
             if format_id not in (LEGACY_FORMAT_ID, FORMAT_ID) or format_id != bridge.format_id:
                 raise RebuildContractError("retained construction requires its exact runtime format")
@@ -319,6 +324,8 @@ class NativeConstruction:
     def _format_request(self, request: Mapping[str, Any]) -> dict[str, Any]:
         selected = dict(request)
         if self.format_id is not None:
+            from .native_store import LEGACY_FORMAT_ID
+
             if "format_id" in selected and selected["format_id"] != self.format_id:
                 raise RebuildContractError("native construction request changed its selected format")
             # The original v2 library has a closed grammar without this field.
