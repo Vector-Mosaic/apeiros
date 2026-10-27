@@ -36,11 +36,54 @@ qualification failure at its actual strength. This is integrated judgment under
 the repo-wide purpose-coupled-mechanisms doctrine, not a new checklist or
 artifact.
 
-The canonical RH state, validator, current direct Mission owners, and retained
+The canonical RH state, Core validation, current direct Mission owners, and retained
 exact/numerical checks establish current implementation truth. Historical
 Campaigns, slots, receipts, and qualification artifacts remain provenance, not
 incumbent coordination. No object becomes authoritative merely because it is
 described here.
+
+Core's internal canonical validation does not revive the retired standalone
+canonical-state validator or its former MCP tool.
+
+[Private operational or separate-project material omitted.]
+
+The accepted workstation target makes the complete current Mathematical Research system
+usable on the primary workstation. This includes canonical state/reference
+readers, Research Core and Workspace, native Store/search, autonomous Host,
+formal Session and concrete Attempt integration, exact/high-precision/interval
+computation, role-separated Admission and canonical application, the retained
+read-only MCP interpreter, account operations and independent observation.
+Starting only the Mission service does not complete that scope.
+
+[Private operational or separate-project material omitted.]
+
+Mathematical meaning and authority do not depend on the deployment location.
+The native Store, external committed content, checkpoints and conversations
+retain their real owners and continuation requirements. A clean operator
+worktree applies an exact Admission-authorized canonical result; the research
+service is not a canonical source writer. Root administration does not weaken
+worker confinement, scientific roles, provider/model policy or single-writer
+requirements. Hardware capacity and RH's priority/performance-first policy
+expand useful work without redefining proof strength.
+
+[Private operational or separate-project material omitted.]
+
+Main desktop account A and separately registered research account B use distinct
+native homes. The existing RH account owner gains Linux file custody,
+destination-scoped selection and explicit empty initialization while preserving
+one refresh owner per authorization family, latest outgoing credential capture,
+stopped handoff and recoverable pending state. Separate simultaneous accounts
+do not establish same-conversation cross-account continuation. That property
+requires its own bounded evidence and must not be implemented through silent
+history truncation, Goal replacement or Epoch reset.
+
+[Private operational or separate-project material omitted.]
+
+[Private operational or separate-project material omitted.]
+
+The promoted design is an implementation target, not evidence that workstation is
+installed or that a scientific outcome has been achieved. Required missing
+capabilities remain unfinished, even when their limits are clearly reported.
 
 ## Cumulative mathematical capability and research method
 
@@ -1844,7 +1887,15 @@ those semantic owners. The Mission Controller validates and routes typed
 decisions, and the workspace writer persists accepted transitions; neither can
 invent them or bypass their required authority and identity bindings.
 
-[Private operational or separate-project material omitted.]
+Mathematical Research owns the stable semantic Executive Epoch id and authority
+record. The Mission Host owns only its deployment-local Goal/thread/process binding,
+lifecycle, filesystem/network/process/effect containment, explicit
+cancellation and process reconciliation, factual monitoring, and mechanical
+persistence of a controller-constructed checkpoint after the executive has
+settled handoff meaning in the true owners. Its closed actions operate through
+the existing Codex runtime ownership boundary.
+It is not a second controller, scheduler, task registry, state store, Context
+builder, Strategy function, or prompt-writing research loop.
 
 Before exclusive cutover, Campaign v4 remains the only research coordinator.
 The quiesced Card 11 `pre_cutover_observer` permits no Mission, Strategy,
@@ -1865,9 +1916,10 @@ material through the Mathematical Research Evidence owner, and the executive
 promotes only consequential interpretations and research decisions into the
 semantic Mission frontier.
 
-Mathematical Research owns one logical local-operator MCP contract. Its first
-partition projects only authority validation and already-collected remote
-attempt interpretation through fixed isolated CLI adapters. It acquires no
+Mathematical Research owns one logical local-operator MCP contract. Its current
+partition exposes only `mathematical_research.validate_remote_attempt`, the
+already-collected finite-evidence interpreter through its fixed isolated CLI
+adapter. The former authority-validation tool is retired. It acquires no
 Attempt, provider, transport, fetch, collection, artifact-write, retry,
 Admission, or proof authority. The MCP boundary is another adapter over the
 existing Mathematical Research semantics, not a parallel research runtime.

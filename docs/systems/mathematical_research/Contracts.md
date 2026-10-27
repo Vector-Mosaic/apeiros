@@ -1058,15 +1058,13 @@ Python closure and bind one sealed Node/pnpm environment. None is a
 Mathematical Research-owned profile, none is accepted by the Mathematical
 Research remote interpreter, and none can change Mission or mathematical state.
 
-The local stdio MCP server exposes exactly:
+The local stdio MCP server exposes exactly one retained tool:
+`mathematical_research.validate_remote_attempt` with one exact `rca-` identity.
+The former `mathematical_research.validate_authority` tool is retired.
 
-- `mathematical_research.validate_authority` with an empty closed input; and
-- `mathematical_research.validate_remote_attempt` with one exact `rca-`
-  identity.
-
-Both MCP tools are read-only, fixed-command adapters with a closed environment,
+This MCP tool is a read-only, fixed-command adapter with a closed environment,
 no listener, no network, no file write, no retry, no repository deadline or
-payload ceiling, and minimized outputs. They provide no shell, Git, path,
+payload ceiling, and minimized outputs. It provides no shell, Git, path,
 provider, Mission mutation, formal execution, qualification-write, admission,
 or public-effect authority.
 

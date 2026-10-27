@@ -655,10 +655,9 @@ meaning; it does not qualify mathematics.
 ## Local stdio MCP behavior
 
 `if.mathematical_research.local_operator_mcp` is a local child-process stdio
-server with no listener. It exposes exactly two read-only tools:
+server with no listener. It exposes one retained read-only tool; the former
+`mathematical_research.validate_authority` tool is retired:
 
-- `mathematical_research.validate_authority` runs the canonical state
-  validator over fixed repository inputs and returns a minimized result.
 - `mathematical_research.validate_remote_attempt` interprets one exact retained
   profile-v1/operational-v2 remote-attempt evidence identity and reports only
   finite software evidence. It does not accept the source-present
