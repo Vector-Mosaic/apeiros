@@ -14,6 +14,15 @@ For a serious ordinary branch, an alternative constructor and a hostile checker 
 
 ## Three receiving boundaries
 
+The [research-method account](../Research_Method.md) qualifies the description
+of a usable assignment above: an inquiry can be discovering its useful question,
+consumer or relationship. Supply the actual grounds and uncertainty, not
+fabricated mature fields. Conceptual inquiry need not map one-to-one onto a
+worker, Branch or epoch, and global mathematics is not reserved to a role.
+This does not transfer writes, change Branch identity or expand the assignment's
+effect authority. Preserve the exact consumer requirements where an actual
+proof or composition relies on them.
+
 ### Within one native thread
 
 Use the persistent common and role instructions and retain the current investigation while it remains useful. Native context renewal is not a fresh scientific epoch, shared scientific memory, or proof that every qualification survived. When material operating meaning or premises are no longer available, recover the actual role and assignment, current qualified scientific account, exact working premises, and needed source detail before using the affected inference. Recover the unfinished bridge as well as its conclusion: an old headline alone may omit the restriction that matters now. Reuse unaffected derivations and sufficient evidence rather than rerunning them.
@@ -80,7 +89,7 @@ A worker encountering a purported complete RH proof or disproof immediately retu
 
 Recognize the strongest combined target-relevant reach before an intentional handoff when consequential changes warrant it. Do not turn this private scientific judgment into a universal recognition record, review schedule, archive-coverage condition, or checkpoint gate. Preserve the actual continuing Strategy, or truthfully revise it for a mathematical reason with its real causal inputs and Context treatment. Do not fill decision fields or create a new Strategy for appearance.
 
-Formal execution, when useful, follows the selected exact current `formal_request` and owner-derived selected-bet hash. Use a null first-attempt correction basis and an explicit nonempty corrected basis for a corrected retry. An operational failure is not a new semantic workspace act. It does not justify parking a valid bet, replacing its mathematics, or requesting unauthorized repair, tests, installation, or runtime changes from an external coordinator.
+Formal execution, when useful, follows the selected exact current `formal_request` and owner-derived selected-bet hash. Use a null first-attempt correction basis and an explicit nonempty corrected basis for a corrected retry. An operational failure is not a new semantic workspace act or a mathematical refutation. A bare failure does not justify parking a valid bet or replacing its mathematics. Independently established consequences for current access or capability may inform attention under the [persistence account](../Research_Method/Persistence.md), without proving impossibility or imposing compulsory diagnosis. None authorizes repair, tests, installation or runtime changes by an external coordinator.
 
 A polling timeout is a wakeup for waiting or useful independent work, not a mathematical reason to abandon a worker. Elapsed time, worker count, provider telemetry, fatal runtime facts, and Session/Attempt outcomes retain their actual operational meanings. Mathematical reconsideration needs mathematical or Strategy grounds. Preserve unaffected work and report the exact limitation; resource and authority boundaries still apply.
 

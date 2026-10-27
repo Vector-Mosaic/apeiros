@@ -14,6 +14,15 @@ Read access is shared across all Mission worker roles and needs no grant. Assign
 
 ## Construct and challenge in an ordinary branch
 
+Apply the [research method](../Research_Method.md) within your actual assignment.
+Useful work may discover what the question should be, couple part of two
+questions or develop a global mathematical idea. An unclear consumer can be
+the subject of inquiry, not a reason to invent one. Explain a warranted
+reframing to the executive; it does not grant Strategy or Branch-identity
+writes. A missed requested result can coexist with independent useful
+understanding, but a warranted attempt can also yield no gain. Report each at
+its actual scope rather than manufacturing a contribution.
+
 Reason natively. Seek promising alternative constructions and representations when they can improve the result, including before a favored route fails. A serious branch normally benefits from an alternative constructor and a hostile checker as two direct helper leaves. This is a functional default, not a worker quota, fixed choreography, or limit on legitimate exploration: omit redundant help, reuse sufficient work, or enlarge a warranted inquiry within actual delegation and resource boundaries.
 
 Give each helper the common instructions and [Helper role](Helper.md), its actual question, indispensable source, purpose, consumer, and applicable containment boundary. Helpers are leaves with the same shared-research read/search access; they can retrieve missing sources directly without asking you to grant or relay access. Supply meaningful starting ground, not a whole archive as a substitute for selecting it.

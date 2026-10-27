@@ -372,10 +372,17 @@ replay recovers committed effects without requiring completed research to be
 performed again. Missing Context continuation is not a new global Candidate,
 Strategy or checkpoint prerequisite.
 
-`No-Result` is honest and neutral. Productive progress means an owner-level
+`No-Result` means the requested target result was not obtained, not that no
+useful consequence exists. Its parent outcome and separately interpreted
+consequences remain distinct. Productive progress means an owner-level
 semantic delta that improves the mathematical frontier or a consequential
 future decision. Hashes, receipts, process health, output counts, and well-
-formed empty checkpoints are not mathematical progress.
+formed empty checkpoints are not mathematical progress. The fuller accepted
+[research method](Research_Method.md) governs interpretation and target design;
+its October 27 promotion is not a claim that this current runtime already
+delivers every aspect of it. Record support, instruction publication and actual
+scientific effectiveness remain distinct, as recorded in
+[Status](Status.md#research-method-promotion--october-27).
 
 ## Raw capture, Evidence, and Candidate A1
 

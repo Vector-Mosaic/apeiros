@@ -42,6 +42,43 @@ Campaigns, slots, receipts, and qualification artifacts remain provenance, not
 incumbent coordination. No object becomes authoritative merely because it is
 described here.
 
+## Cumulative mathematical capability and research method
+
+The Mission's method is sustained mathematical work whose useful consequences
+change what later researchers can understand, distinguish, construct, test,
+combine or establish. Capability belongs to the researchers with usable
+accumulated mathematics, not necessarily to an intrinsically improved model.
+The possibility that this process can accomplish work unavailable to an isolated
+attempt is a research hypothesis, not a guarantee of a route to RH. Accepted
+purpose, proposed behavior, implementation and actual effectiveness remain
+distinct.
+
+Adaptive decomposition discovers and revises useful pieces and relationships;
+it does not merely subdivide an already known proof plan. Sustained global
+reasoning does substantive mathematics about larger structures, representations
+and proof possibilities; it is not merely management of local work. Either can
+reshape the other, within or across epochs, without a hierarchy, equal-time
+allocation, mandatory alternation or a global-plan/local-execution/synthesis
+cycle. Their conceptual relationship does not change scientific write or
+operational authority.
+
+The [complete research-method account](Research_Method.md) and its connected
+chapters own the detailed design, examples, qualifications and reconciliations.
+They explain relevance and unformed leads, useful access, exploratory purpose,
+contribution and persistence, joint usability and correction, global reasoning,
+and faithful preservation, recognition and reliance. They supplement this
+Architecture rather than replacing the remaining Mission documentation.
+
+The standard is what RH's actual difficulty and goal need, not ordinary agent
+activity or efficiency metrics. A warranted attempt can yield no gain; useful
+mathematics can remain latent; a correction can reduce apparent completeness.
+No per-turn, worker or epoch improvement quota follows. Equally, archive growth,
+continued activity and hoped-for future usefulness do not establish cumulative
+capability. The design and evaluation of detailed opening/history/summary,
+allocation and checkpoint mechanisms remain separately open; this conceptual
+account does not silently revise their existing procedures. Its publication is
+not deployment or evidence of live conformity.
+
 ## RH production infrastructure: performance-first engineering
 
 RH production Mission infrastructure is performance-critical custom research
@@ -855,10 +892,16 @@ invocation, elapsed time, tokens, compute, attempts, workers, agreement, result
 count, checkpoint creation, and a desire for variety do not. Identical
 decision, basis, and reconsideration is a no-op. A mathematical failure may
 rule out only the exact proposition or unchanged method under its proved
-conditions. An operational failure instead calls for diagnosis, correction,
-or a narrower operational claim; it cannot weaken, park, or revise a bet,
-change Strategy, justify process stop or closeout, or become a global penalty for a
-Branch family, method, model, or worker.
+conditions. A bare operational failure calls for scoped diagnosis, correction
+or a narrower operational claim, not a mathematical verdict or automatic
+attention change. Independently established consequential limits or changes in
+current access and capability can nevertheless affect what is worth pursuing
+now, without proving a proposition false or a method impossible. Interpret that
+actual basis rather than treating a timeout or failure count as its substitute;
+preserve unaffected work. This supplies no retry, cancellation, repair,
+process-stop or closeout authority and no global penalty for a Branch family,
+method, model or worker. The [persistence account](Research_Method/Persistence.md)
+preserves the complete distinction.
 
 Productive research progress is a derived exact-scope relation: an owner-level
 semantic delta improves either the mathematical frontier or a consequential
@@ -866,7 +909,11 @@ future research decision. Mathematical progress, search/Strategy progress,
 preservation, operational enablement, neutral work, and regression remain
 separate meanings and are never summed or netted. A correction may improve
 truth while shrinking an apparent frontier. No-Result and uninterpreted raw
-material are neutral. Checkpoint validity, activity, output volume, uptime,
+material do not automatically supply a gain; a No-Result parent can coexist
+with useful independently established consequences. A warranted investigation
+may yield no gain at all. Private understanding and useful reconstruction are
+not denied merely because no new owner delta is needed, while a claimed durable
+semantic change belongs in its actual owner. Checkpoint validity, activity, output volume, uptime,
 citations, worker count, and infrastructure qualification are not RH progress.
 There is no Progress or Evaluation entity, score, benchmark, evaluator,
 productivity ledger, reward model, or completed-evaluation receipt. Recursive
@@ -1143,10 +1190,16 @@ The opportunity portfolio is finite only by current decision relevance, never
 by a size cap. It includes selected opportunities, serious actionable
 alternatives that could displace or complement them, dormant Branches with
 meaningful revival conditions, and concrete synthesis or orthogonal-program
-formation opportunities. Each option needs exact owner references, its next bet
-or discriminator, why it can change the frontier or Strategy now, its strongest
-applicable obstruction or missing prerequisite, and the expected decision
-consequence or reversal condition. Different notation, prompts, workers,
+formation opportunities. Describe an option's actual owner basis, proposed
+inquiry, why it may matter now, relevant known obstruction or missing
+prerequisite, and possible consequence or reconsideration condition at the
+maturity the mathematics supports. A developed bet can name its next
+discriminator and exact consumer; an exploratory inquiry may be discovering
+those relationships. Do not invent a known mechanism, consumer, result or
+reversal condition to admit an unformed lead. This is not an exemption from
+substantive grounds or exact conditions when relying on a result, and not a new
+record schema. The [adaptive account](Research_Method/Adaptive_Decomposition.md)
+owns this distinction. Different notation, prompts, workers,
 personas, or exposition are not diversity; another derivation of the same
 mechanism is replication. A Branch splits only when its question or leverage
 fingerprint becomes independently meaningful, merges only under established

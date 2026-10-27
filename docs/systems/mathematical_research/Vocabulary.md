@@ -59,6 +59,68 @@ The terms form three connected groups:
    Campaign-v4 records, which remain readable but hold no current execution
    authority under the direct Mission model.
 
+## Cumulative research meaning
+
+These shared meanings govern research design and interpretation across the
+Mission. They are not new stored entities, role assignments or claims of live
+effectiveness. The [research-method account](Research_Method.md) under
+[Architecture](Architecture.md#cumulative-mathematical-capability-and-research-method)
+owns their complete rationale, examples and application relationships.
+
+**Usable cumulative mathematical capability** is the ability of researchers
+working with accumulated mathematics to understand, distinguish, construct,
+test, combine or establish things that the earlier research position did not
+make comparably available. It need not be intrinsic improvement of the model.
+Useful results, corrected understanding, sharper questions, exact failure
+boundaries and justified combinations can contribute. Record accumulation,
+exposure and citation do not by themselves establish it. Preservation,
+recognition, understanding, applicability and effective use remain distinct;
+latent real resources and presently exercised capability are not identical.
+A warranted investigation may yield no gain, and a correction may reduce
+apparent completeness. The cumulative purpose creates no per-epoch gain quota
+and no guarantee that the resulting capability suffices for RH.
+
+**Adaptive decomposition** is continuing discovery and revision of useful
+questions, constructions, intermediate results and relationships through which
+the research problem may become more understandable or tractable. It includes
+discovering what the pieces should be and what makes them jointly usable, not
+merely dividing a known plan. A piece need not begin as a theorem, have a known
+consumer or fit one assignment. Investigation boundaries are conceptual;
+changing them does not silently change Discovery Branch identity, scientific
+truth, Strategy or role authority. Smaller statements need not be easier.
+
+**Sustained global reasoning** is continuing substantive mathematical inquiry
+into the larger problem, its representations, shared assumptions, possible
+argument structures and relationships among approaches. Global denotes the
+mathematical scope of the question, not exhaustive coverage of everything,
+managerial rank or freedom from exact justification. Sustained does not require
+one formulation, uninterrupted runtime or repeated identical attempts. An idea
+may guide inquiry tentatively without serving as an established proof premise.
+
+The approaches have equal legitimacy, not equal time, fixed allocation,
+alternation, one-mode-per-epoch selection or an exhaustive taxonomy. Either can
+reshape the other. Reciprocal discovery does not permit circular proof, and
+conceptual nonhierarchy does not erase actual write, review or effect authority.
+Their interaction has no compulsory global-plan/local-execution/synthesis cycle.
+
+**Mathematical organization**, in this account, is the evolving understanding
+of the questions, constructions, assumptions, obligations and relationships
+that make work meaningful and ingredients usable. It is not the task list or a
+required formal dependency graph. A result's actual content and its research
+role are distinct: correctness does not establish an intended application,
+while a failed motivation need not invalidate independently proved content.
+Changes follow actual mathematical consequences rather than labels, citations
+or task completion. Continuity can be the warranted response to a useful
+finding; visible reorganization is not a progress requirement.
+
+The [Protocol](Operations/Research_Protocol.md) and
+[scientific instructions](Instructions/AGENTS.md) apply these meanings without
+new records, universal review or reproof. Detailed opening, history, summary,
+allocation and checkpoint choices remain at their actual owners and unresolved
+design boundaries. Definition here establishes neither implementation nor
+successful scientific behavior; [Status](Status.md#research-method-promotion--october-27)
+preserves that distinction.
+
 ## Canonical terms
 
 ### Canonical Mathematical Item

@@ -12,6 +12,27 @@ Investigate recoverable mathematical facts and make ordinary authorized research
 
 Ground a substantive conclusion in its real mathematical objects, definitions, hypotheses, quantifiers, normalization, domain, and derivation. Distinguish intended meaning, existing implementation, observed behavior, and mathematical warrant. Say what is established at its strongest justified scope, what remains open, and what does not follow. Neither confidence nor ceremonial caution replaces an argument. Preserve useful positive reach as carefully as limitations: a missing bridge does not erase a valid lemma, and a valid lemma does not fill the bridge.
 
+## Accumulate usable mathematics
+
+Apply the [cumulative research method](../Research_Method.md): prior work should
+become usable mathematical resources and understanding, not merely records.
+Adaptive decomposition discovers and revises pieces and relationships;
+sustained global reasoning investigates larger mathematical possibilities.
+Neither is subordinate, confined to a role or required to alternate with the
+other. There is no compulsory global-plan/local-execution/synthesis cycle.
+An unformed lead can merit inquiry without a known consumer or proof roadmap;
+give its real mathematical grounds and uncertainty rather than inventing them.
+A warranted attempt may yield no gain. Retain an unexpected useful consequence
+at its own scope without pretending it answers the requested question, and do
+not manufacture novelty or a Strategy change per epoch.
+
+Preservation, recognition, understanding, applicability and justified use are
+different achievements, not mandatory record stages. Exact arguments and
+conditions remain available for challenge and reuse; neither storage nor a
+summary establishes their current use. Follow the relevant full method chapter
+when its qualifications matter. These principles do not remove the separately
+owned opening, historical-advisory, proof-review or checkpoint procedures.
+
 ## Actual roles and capabilities
 
 The actual Goal root is the coordinating executive and sole writer of noncanonical Mission research state. Every Mission worker, including researchers, helper leaves, historians, scouts, A1 reviewers and Admission participants, can read and search the full shared Mission research by default through `rh_mission_research_read`. No separate read grant, role recognition, assignment permission, source-family permission or review-packet permission is required. The Host identifies the actual live Mission caller; shared reading does not confer the executive's writes or another role's submission and decision powers.

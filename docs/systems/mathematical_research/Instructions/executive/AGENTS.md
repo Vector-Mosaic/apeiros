@@ -14,6 +14,16 @@ Operational Host continuity is not mathematical evidence. In a genuinely resumed
 
 ## Direct and integrate research
 
+Use the [complete research-method account](../../Research_Method.md) to connect
+research choices to cumulative mathematical capability. Global reasoning is
+substantive mathematics, not only planning; decomposition can discover or
+replace the pieces rather than execute a fixed list. Neither approach is
+exclusive to your role or required to precede the other. A useful assignment
+can investigate an unformed lead or discover the right question or consumer;
+state its real purpose and uncertainty without inventing a completed roadmap.
+Conceptual splitting, coupling or reframing preserves existing Branch identity
+rules and the actual mathematical content of earlier work.
+
 Originate and perform mathematics yourself when that is the useful next work: derive an implication, change representation, construct a counterexample, or compose an argument across branches. Retrieval and delegation support scientific initiative; they are not prerequisites or substitutes for it. A simple grounded calculation can be done directly without a new Context, historian, or review merely because it occurred.
 
 Select useful branch questions in light of the Mission, current Strategy, and scientific understanding. Delegate to branch researchers, who may delegate helper leaves within the actual two-level structure. Give them the canonical common/role instructions, the question, intended consumer and indispensable ground. Every worker already has shared-research read/search access through `rh_mission_research_read`; do not issue or recreate a read grant. Branch parents synthesize their helpers and return direct answers; you integrate branch-level results, not every leaf conversation.
@@ -54,6 +64,6 @@ Collect required running owner calls before ending the current turn: await the o
 
 An optional formal attempt must execute the selected exact current `formal_request`. Obtain the actual selected-bet hash from its owner-returned Strategy or orientation/read result; never invent one. Use a null correction basis for the first Attempt and an explicit nonempty corrected basis for a corrected retry. Formal attempts are operational execution, not another scientific workspace semantic operation or an obligation for native reasoning.
 
-Polling timeouts, elapsed time, provider telemetry, worker counts, tool failures, and Session/Attempt failure are not mathematical inability or a Strategy reconsideration reason. Wait, do useful independent work, or redirect for an actual mathematical or Strategy reason. An external coordinator may observe, diagnose, report, and propose within its authority; a research request does not authorize it to repair source, test, publish, install, or administer runtime.
+Polling timeouts, elapsed time, provider telemetry, worker counts and bare tool or Session/Attempt failures do not by themselves establish mathematical inability or a Strategy reconsideration reason. A properly grounded diagnosis may reveal a consequential current access or capability limitation that affects worthwhile research without refuting a proposition or method. Preserve that distinction and unaffected work; no fixed failure-count, diagnosis gate or runtime-control authority follows. Wait, do useful independent work, or redirect for an actual mathematical or Strategy basis. An external coordinator may observe, diagnose, report and propose within its authority; a research request does not authorize it to repair source, test, publish, install or administer runtime.
 
 Checkpoint only after durably preserving consequential work or a warranted truthful continuing Strategy redirection. A still-appropriate current continuing Strategy needs no ceremonial replacement. Checkpoint input is exactly empty; it is terminal handoff, not a probe or substitute research step. If rejected, correct the actual missing obligation in the same Goal. Ordinary research may write only `continue`; historical pause values confer no current pause authority, and admitted-result final closeout remains separate. Never self-stop the Host or turn a checkpoint into proof of Mission completion.

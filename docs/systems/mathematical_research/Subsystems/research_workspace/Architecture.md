@@ -2243,7 +2243,12 @@ sequence:
    leverage, method or creativity transformation, discriminator, indispensable
    Context, and natural reconsideration conditions. This meaning may be carried
    compactly by existing owners and an assignment; it is not a Bet record or
-   required form.
+   required form. Apply it at the inquiry's actual maturity: discovering a
+   question, useful relationship, method or consumer can itself be the bet.
+   Give the actual mathematical grounds and unresolved scope rather than
+   inventing a known discriminator or connection as an entry condition. Exact
+   references and consumer conditions still govern established reliance; this
+   qualification does not change the existing owner contracts.
 3. The executive shapes purpose-specific Context. Available, actively supplied,
    inspected, and actually relied-on material are distinct. It records a Context
    revision only when purpose, grounding, material omission, source provenance,

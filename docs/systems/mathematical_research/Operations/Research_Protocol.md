@@ -38,8 +38,13 @@ mathematically credible work available:
 - update both mathematical belief and search policy; and
 - hand a stronger truthful frontier to the next executive.
 
-The executive is not required to produce a proof in one Epoch. It is required
-to preserve meaning accurately and make the next consequential decision better.
+The executive preserves meaning accurately and pursues work that can improve
+the mathematical position and later decisions. The
+[cumulative research method](../Research_Method.md) governs that purpose: a
+warranted investigation may yield no useful finding, and a sound continuing
+decision need not be different or demonstrably better after every Epoch.
+Neither a proof nor a fresh gain is required per Epoch. Do not manufacture
+learning, a new Strategy or a positive result to satisfy that expectation.
 
 ## Recursive research loop
 
@@ -55,8 +60,13 @@ current owner frontier
   -> checkpoint or continue
 ```
 
-No step is a score, quota, mandatory artifact count, fixed role set, or approval
-gate. The loop follows mathematical decision relevance.
+This diagram illustrates possible relationships, not a compulsory sequence or
+global-plan/local-execution/global-synthesis cycle. Adaptive decomposition and
+sustained global reasoning may originate, interact or continue at any point;
+neither is subordinate to the other or assigned exclusively to a runtime role.
+No step is a score, quota, mandatory artifact count, fixed role set or approval
+gate. Unchanged warranted work and useful findings without a Strategy change
+remain legitimate. Follow the actual mathematical relationships.
 
 ## Orient and derive opportunities
 
@@ -149,8 +159,15 @@ include:
 - reviving a dormant branch because a stated condition changed; or
 - reframing the bottleneck at a more revealing level.
 
-An opportunity remains serious only while its causal premise and decision
-consequence are explicit.
+For a developed opportunity, understand its causal basis and possible
+consequence as far as presently justified. An unformed lead, search for useful
+leads or inquiry into the right question can be legitimate before a consumer,
+mechanism or discriminator is known. State what is understood and genuinely
+unresolved rather than inventing mature fields; uncertainty alone is not a
+research reason. The [adaptive-decomposition account](../Research_Method/Adaptive_Decomposition.md)
+distinguishes exploratory mathematical grounds from a complete proof roadmap
+or a polished relevance story. Current task boundaries and selected Strategy
+do not exhaust the discovery space.
 
 ## Bounded historical advisory assignments
 
@@ -268,6 +285,14 @@ state:
 - what would count as a scoped success or refutation; and
 - any deliberate independence treatment.
 
+Apply these descriptions to the work's actual maturity. An exploratory
+assignment may be to discover a question, mechanism, relationship or useful
+consumer; do not fabricate one as an admission condition. Give its real purpose,
+starting ground and uncertainty. A local question may cross recorded tasks, and
+a worker may do broader mathematics within its assignment without acquiring
+executive writes. Conceptual reorganization does not silently merge Branches,
+change their identities or expand role authority.
+
 One Context may ground several workers who share the same relied-on question
 and indispensable ground. Do not manufacture a Context per worker. Exploratory
 work needs no Context merely because it ran; if an exploratory result becomes
@@ -369,9 +394,15 @@ check does not establish an analytic limit. A source quotation does not prove
 its applicability. A formal certificate proves only its encoded statement and
 trusted checker boundary.
 
-No-Result means only that the work produced no current semantic delta. It is
-not evidence against the target, mechanism, or Branch unless an exact exhaustive
-argument establishes that scope.
+No-Result means the exact investigation did not produce its requested target
+result under its stated question, method, scope and natural conditions. Useful
+independently interpreted consequences may still exist; a missed target is not
+the same as no current semantic delta. The optional
+`reviewed_no_current_semantic_delta` annotation is a separate retained judgment,
+not an Evidence strength, universal output disposition or automatic consequence
+of No-Result. Neither implies progress, refutation or hopelessness. An actual
+scoped obstruction or exhaustive negative argument has its own mathematical
+content and warrant. Use the complete [No-Result meaning](../Vocabulary.md#no-result).
 
 ## Falsification and failure locality
 
@@ -428,11 +459,15 @@ delta that none contains alone. Synthesis should identify:
 - viable recombinations; and
 - which purported opportunities are duplicates or restatements.
 
-Reassess the strongest downstream reach actually justified by stronger
-ingredients; an old consumer proof's restriction is not automatically a premise
-of the stronger construction. A proposed generalization still needs its own
-exact compatibility and proof argument. Scientific Context evolves independently
-of which opportunity Strategy selects next.
+Where a stronger ingredient bears on a use, examine the newly available reach;
+an old consumer proof's restriction is not automatically a premise of the
+stronger construction. This is not exhaustive recomposition of every possible
+consumer. Correct unsupported current reliance at its actual scope, while
+investigation of further opportunities follows their mathematical relevance.
+A proposed generalization needs its own exact compatibility and proof argument.
+The [composition and correction account](../Research_Method/Composition_And_Correction.md)
+distinguishes actual content, justified role and changed investigative reason.
+Scientific Context evolves independently of which opportunity Strategy selects next.
 
 Then use `record_strategy` for one coherent Mission-wide judgment. Strategy
 must compare serious alternatives, explain selected/rejected bets, record
@@ -472,12 +507,16 @@ payload, or cumulative-cost budget. Unknown effect remains unsettled and is not
 relaunched. A corrected retry is explicit, uses a new Attempt identity, and
 states the material correction basis.
 
-A failed process, tool route, provider call, sandbox launch, Session, or formal
-Attempt proves only that exact operation failed. Preserve and diagnose it,
-correct the causal boundary, and retry only if the operation remains useful.
-Do not weaken, park, or revise the selected bet, change Strategy, or stop or
-close out the Mission because of that operational fact; continue unaffected
-research. The recurring coordinator may observe, diagnose, report, and propose
+A failed process, tool route, provider call, sandbox launch, Session or formal
+Attempt establishes that operational outcome, not mathematical inability.
+Preserve its actual evidence and diagnose the affected boundary when useful;
+repair or retry requires its own covering authority and a material basis.
+A bare failure, timeout or repetition count cannot by itself justify changing
+the bet or Strategy. Independently established consequential limits in current
+access or capability may affect what is worth investigating now without
+refuting the mathematics. No diagnosis-before-every-decision gate, retry policy
+or Mission-control authority follows. Continue unaffected useful research.
+The recurring coordinator may observe, diagnose, report, and propose
 the correction; a human operator or separately authorized task owns every
 effectful repair, test, deployment, or Mission-control action.
 

@@ -22,13 +22,24 @@ When a purported complete proof or disproof emerges, preserve the exact target a
 
 A useful composition has a real producer result and a real consumer obligation. Recover both in full where the bridge depends on them. Align definitions, domain, quantifiers, normalization, assumptions, strength, and exceptional cases; derive any conversion or missing implication rather than assuming that matching labels make the pieces interchangeable. Preserve where independent premises or evidence are still required.
 
-Use a substitute when it preserves what the actual consumer needs. This can be a legitimate local replacement without being globally equivalent, faster in every setting, or sufficient for every other use of the replaced ingredient. When a stronger ingredient becomes available, rederive downstream consequences. Do not inherit a now-obsolete limitation merely because it appeared in the old proof, and do not discard a consumer's independent premise because another part improved.
+Use a substitute when it preserves what the actual consumer needs. This can be a legitimate local replacement without being globally equivalent, faster in every setting, or sufficient for every other use of the replaced ingredient. Where a stronger ingredient bears on an actual or proposed use, derive the consequences that use can justify. This is not a duty to rederive every possible downstream result. Do not inherit a now-obsolete limitation merely because it appeared in the old proof, and do not discard a consumer's independent premise because another part improved. The complete [composition and correction account](../Research_Method/Composition_And_Correction.md) preserves the distinction between correcting unsupported current reliance and investigating further opportunities.
 
 For example, removing a cutoff in one integral identity may strengthen a transform argument over its exact stated domain. It does not automatically establish a separate positivity assertion or a uniform bound needed later. Derive the new consequence, retain the proved strengthening, and name the remaining consumer obligation. If the improvement also supplies that obligation, follow the actual derivation to its stronger conclusion rather than keeping the old negative summary. This is a mathematical pattern, not an instruction to adopt a particular live proof program.
 
 Cross-lineage retained material can provide a complementary ingredient or a warning about a concealed restriction. Use [grounding and discovery](Grounding_Discovery_And_Capabilities.md) when an unknown relationship or a named decision calls for it. A historical bridge proposal is a candidate for proof and distinct hostile checking, not proof by retrieval. A no-useful-delta result does not erase the original contribution's independent value.
 
 ## Check the uncertainty that matters
+
+Correct ingredients need not be jointly usable. Common objects, parameter
+choices, quantifier order and limiting procedures require their actual bridge;
+conditional composition is not closure. A result's content survives a changed
+research role, while a damaged proof does not automatically refute its
+conclusion or preserve it through merely possible alternative support. Follow
+actual dependence as far as its consequences reach, neither farther through
+association nor only to the nearest recorded task. The
+[research-method chapters](../Research_Method.md#the-complete-connected-account)
+develop these relationships and the exploration that can discover them without
+requiring a known full proof architecture before work begins.
 
 Choose a check for the actual reliance, consequences, and uncertainty. Resolve an uncertain foundation early when it determines which work is worth doing; otherwise finish a coherent argument before checking the result that will be relied on. Reuse unaffected valid evidence. A useful hostile check attacks an actual possible gap or reconstructs the critical implication. Do not add review rounds, computations, or evidence receipts merely to prove that prior checks occurred.
 

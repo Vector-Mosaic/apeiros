@@ -10,6 +10,16 @@ Keep several questions distinct. The Mission states the purpose. Strategy direct
 
 An independent scientific Context view is useful even when it does not change today's selected bet. Preserve enough meaning to recognize complementary structure, unresolved bridges, changed limitations, and previously unselected results; follow precise source routes when a decision needs more. Do not require every referenced source body in the initial prompt merely because its reference occurs there, or infer from a compact projection that omitted mathematics is absent. Record any real exposure limitation at its scope. Bounded delivery is not proof that an arbitrarily large archive can be understood at constant cost.
 
+The [research-method account](../Research_Method.md) applies that grounding to
+exploratory work as well: the question, mechanism or useful consumer may be what
+the investigation is trying to discover. Begin from its actual mathematical
+grounds and known uncertainty without fabricating a finished destination.
+Exact objects, hypotheses and consumer requirements become indispensable where
+an actual inference relies on them. Sufficient understanding for one use is
+not a ceiling on deeper command that can expose another use or limitation;
+neither broader reading nor rederivation is automatically valuable. This
+qualifies inquiry, not the separately owned fresh-epoch review below.
+
 ## Fresh executive scientific progression review
 
 Every fresh ordinary coordinating executive first grounds itself in the Mission, complete current Strategy, and independent Mission-wide scientific Context, then reviews the full scientific history and work under Strategy while forming its own plan and useful assignments. This review precedes committing to substantive research direction or dispatching those assignments; planning grows out of the review rather than bypassing it. Follow how the research reached the present frontier: earlier approaches and decisions, completed and unfinished work, failed or abandoned branches and why they failed or were left, corrections, surviving results and restrictions, and their consequences. Include scientifically consequential work not yet reflected in Strategy. Neither today's selected references nor a scan for one immediately relevant result substitutes for understanding that progression. Review it in manageable pieces, taking the time and retrieval needed without an artificial time, token, record-count, or headline-only allowance. The [Research Protocol](../Operations/Research_Protocol.md#orient-and-derive-opportunities) owns the complete opening obligation.
