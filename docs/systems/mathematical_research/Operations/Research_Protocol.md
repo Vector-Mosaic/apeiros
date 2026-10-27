@@ -86,51 +86,17 @@ useful, exposes:
 - deliberate retrieval calls for any wider owner, Branch, Evidence, Context,
   capture, historical, hook, or portfolio material actually needed.
 
-Then review the **full scientific progression and work under Strategy** while
-forming an independent research plan and useful worker assignments. Recover how
-the research reached its present position: prior approaches and decisions,
-completed and unfinished work, failed or abandoned branches and their reasons,
-corrections, surviving results and restrictions, and their consequences. Include
-work whose significance has not yet reached the current Strategy or Context;
-neither their latest heads nor current selected references exhaust this history.
-Use the review to understand and judge the direction, not merely execute the
-last next-step instruction. The executive may challenge or revise Strategy on
-the resulting scientific grounds.
+Develop the [selected executive opening](../Research_Method/Executive_Opening.md) from that inheritance: independent command of the current mathematics, a substantive wider encounter beyond inherited selection and current uses, and a warranted consequential commitment. Follow the full [encounter and commitment account](../Research_Method/Opening_Encounter_And_Commitment.md), [inheritance arrangement](../Research_Method/Scientific_Inheritance_And_Maintenance.md), and [three constraining cases](../Research_Method/Opening_Cases.md). This is a scientific responsibility aimed at cumulative capability toward RH, not a readiness score or Host permission gate.
 
-Grounding and review precede committing to substantive research direction or
-dispatching those assignments. Form and improve the plan throughout the review,
-not as paperwork after it, but do not substitute speed to dispatch for the
-upstream scientific understanding on which the work depends. This is the
-executive's judgment obligation, not a new tool-enforced opening gate.
+The executive must encounter actual mathematical content that can challenge or enlarge the inherited account, including unselected, corrected, failed or not-yet-assimilated work. A known task or consumer is not a prerequisite for discovering a useful relationship or better question. Neither descriptor counts, one nominal outside read, nor an intention to broaden later substitutes for that encounter. Exact owner records and source arguments remain necessary where their qualifications determine the inference; a captured output is not already an interpreted result.
 
-Read this progression in manageable pieces through the existing root history,
-source and continuity interfaces. Take the time and retrieval needed; do not
-replace the full review with a headline scan, selected sample, or artificial
-time, token or record-count allowance. Inventory and relationship descriptors
-are navigation, not the substantive review. Read the scientific accounts and
-the source detail necessary to understand their arguments, qualifications,
-changes and consequences. This is not reproof of every retained result, review
-of unrelated operational logs, or a complete-history first prompt. It adds no
-coverage ledger, review receipt, automatic mathematical classifier, or Host
-permission gate. Mathematical understanding and its use remain the executive's
-responsibility, not a mechanical count of records opened.
+Recover how the position developed where that history helps understand, challenge, combine or use it. Extensive or full reconstruction remains appropriate when warranted by the scientific job. It is not a universal prerequisite at each new epoch. This does not replace it with a latest-summary-only opening or a fixed allowance for reading. Current and historical material remain available; depth follows the actual uncertainty and possible consequence, without assuming all unread work is irrelevant or that an exhausted query proves global absence.
 
-The [grounding guide](../Instructions/Grounding_Discovery_And_Capabilities.md#fresh-executive-scientific-progression-review)
-owns the usable root route: `retrieve` history inventory/search/read/traversal
-reuse the existing history owner, and explicit older-checkpoint change queries
-recover work from before the latest cut, including intervals with unchanged
-Strategy. No mandatory walk through every checkpoint closure is introduced.
-An exact-source or relationship gap remains an explicit local limitation, not
-evidence that the corresponding work did not happen or permission to invent its
-meaning. A fresh executive must not silently call a partial review complete.
+Form and revise the research question while developing understanding, including by doing mathematics directly. Before a consequential direction or dispatch, have command adequate to the actual question, access, possible contribution, uncertainties and wider research position. Not every first calculation or owner write is that commitment. Investigation can discover an unformed question, consumer or mechanism; it need not already have a complete route to RH. An unresolved issue can be its object but cannot silently be used as an established premise. Deferral preserves what is unresolved and permits later understanding to change the work. Readiness does not require certainty, the globally best choice, a completed panorama or only small reversible probes. Continuing a sound direction is as legitimate as changing it, without ceremonial Strategy rewriting.
 
-This startup review belongs to the coordinating executive regardless of whether
-a specialist assignment is useful. The conditional Scout/Historian rules below
-retain their different jobs; they neither replace nor limit the executive's own
-review. Same-thread compaction and genuinely resumed Goals recover missing
-grounding and continue their existing review and work, rather than automatically
-restarting it. The canonical closeout-only successor remains outside ordinary
-research and cannot reopen it.
+The [grounding guide](../Instructions/Grounding_Discovery_And_Capabilities.md#fresh-executive-opening-and-scientific-encounter) supplies root history inventory/search/read/traversal, current-owner reads and explicit older-checkpoint change queries. These expose exact science and factual limits; they do not choose its significance. A local source or relationship gap remains explicit, not permission to invent content, distrust every other result or claim a partial encounter complete. No whole-history first prompt, reproof duty, unrelated log review, coverage ledger or review receipt is introduced.
+
+The executive owns its understanding regardless of whether specialist help is useful. Conditional Scout/Historian obligations retain their distinct triggers and neither replace nor restrict positive wider encounter. Same-thread compaction and genuinely resumed Goals recover missing grounding and continue existing inquiry; they do not automatically restart a fresh opening. The closeout-only successor retains its separate narrow role.
 
 Scientific exposure is independent of Strategy selection, nonrecursive, and
 qualified by its exact root/deeper Context metadata and selected-source changes.
@@ -182,7 +148,7 @@ integrator and keeps the full nine-operation Mission console; the target
 specialists use the same default full shared-research reader as other Mission
 workers. Their advisory Context and assignment focus the work, not source access.
 
-In addition to its own fresh-epoch progression review above, the executive
+Alongside its own substantive fresh-epoch opening encounter above, the executive
 reevaluates historical relevance after a relevant representation, normalization,
 or target-object change; a new lemma; repeated obstruction; a serious route's
 first exact obstruction; consequential abandonment or supersession; affected
@@ -542,8 +508,8 @@ attestation. Scientific treatments do not become another unresolved-pointer
 registry or checkpoint prerequisite; the index optimizes only the same five
 authored-field predicates. A fresh Executive Epoch resolves its enduring
 scientific Context afresh, begins undecided from qualified same-cut orientation,
-and follows the full scientific-progression review above through deliberate
-retrieval while forming its plan. A reopened historical
+and develops the substantive opening encounter above through deliberate
+retrieval and mathematical inquiry while forming its plan. A reopened historical
 `pause` or unsolved `closeout` must first record an ordinary current `continue`;
 an admitted result instead requires the exact closeout-only Strategy reaction
 before terminal checkpoint.

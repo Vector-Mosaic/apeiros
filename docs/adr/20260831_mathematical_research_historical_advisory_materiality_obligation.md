@@ -4,28 +4,21 @@
 
 ## Scope
 
-### Fresh-executive grounding supersession — 2026-10-02
+### Fresh-executive opening supersession — 2026-10-27
 
 [Private operational or separate-project material omitted.]
 
-The [Research Protocol](../systems/mathematical_research/Operations/Research_Protocol.md#orient-and-derive-opportunities)
-owns this opening conduct, and the
-[grounding guide](../systems/mathematical_research/Instructions/Grounding_Discovery_And_Capabilities.md#fresh-executive-scientific-progression-review)
-owns its root retrieval route. This is deliberate scientific reading and
-judgment, not reproof of every result, an unrelated operational-log audit, a
-whole-history initial prompt, an automatic classifier, a coverage ledger or a
-Host permission gate. It includes work before the latest checkpoint even when
-Strategy is unchanged, using retained history and explicit older checkpoint
-anchors as needed rather than a mandatory all-checkpoint closure walk.
-
-This supersession is limited to the ordinary executive's startup obligation.
-The three-predicate affected-decision rule, separate Historian lifecycle role,
-and executive-only integration below remain. They govern conditional advisory
-inquiry, not whether the executive must understand its scientific progression.
-Neither a Scout nor a Historian is mandatory at every opening. Same-thread
-compaction and genuine Goal resume recover missing grounding and continue
-existing review and work; the canonical closeout-only root remains narrow.
-Worker roles, checkpoint mechanics, proof and effect authority are unchanged.
+This change is limited to ordinary executive opening. The three-predicate
+affected-decision rule, separate Historian lifecycle role and executive-only
+integration below remain. Conditional advisory inquiry neither replaces nor
+limits the executive's positive wider encounter, including discovery before a
+particular useful consumer or counterpart is recognized. No specialist is
+mandatory at every opening. Same-thread compaction and genuine Goal resume
+recover missing grounding and continue their existing work; the closeout-only
+root remains narrow. Existing worker roles, checkpoint mechanics, proof and
+effect authority remain unchanged. Documentation selection and installed
+behavior remain distinct in
+[Status](../systems/mathematical_research/Status.md#selected-executive-opening--october-27).
 
 ### Read-access supersession — 2026-10-01
 
@@ -72,9 +65,9 @@ standing bureaucracy.
 
 ## Decision
 
-Every fresh ordinary executive performs the full scientific-progression review
-described in the October 2 scoped supersession above, not merely a lightweight
-historical-relevance evaluation. Beyond that opening duty, the executive
+Every fresh ordinary executive performs the substantive opening encounter
+described in the October 27 scoped supersession above, not merely a lightweight
+historical-relevance evaluation. Alongside that opening duty, the executive
 reevaluates historical relevance after a material representation, normalization,
 target-object, or lemma change; complementary residue or repeated obstruction; a serious route's
 first exact obstruction before abandonment; a possibly satisfied revival
@@ -106,7 +99,7 @@ A successor boundary, elapsed time, worker completion, ordinary assignment
 ending, end-of-epoch timing, or abstract possibility that history might help is
 insufficient by itself to require an advisory assignment. A valid no-trigger
 judgment creates no historical advisory record or assignment; it does not waive
-the executive's own opening review. The rule is not a mandatory specialist at
+the executive's own substantive opening encounter. The rule is not a mandatory specialist at
 every epoch.
 
 The Scout receives one bounded current mathematical lens, its definitions,
@@ -185,8 +178,8 @@ mutation, disclosure, and public-effect boundaries remain unchanged.
 
 ## Consequences
 
-- The accepted target distinguishes the fresh executive's full progression
-  review from conditional advisory materiality and mandatory affected-decision
+- The accepted target distinguishes the fresh executive's substantive opening
+  encounter from conditional advisory materiality and mandatory affected-decision
   action after all three predicates hold.
 - The executive can answer from selected exact history without unnecessary
   delegation; otherwise it must use the role matched to the unresolved job.

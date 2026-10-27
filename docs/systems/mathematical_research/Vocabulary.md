@@ -115,9 +115,10 @@ finding; visible reorganization is not a progress requirement.
 
 The [Protocol](Operations/Research_Protocol.md) and
 [scientific instructions](Instructions/AGENTS.md) apply these meanings without
-new records, universal review or reproof. Detailed opening, history, summary,
-allocation and checkpoint choices remain at their actual owners and unresolved
-design boundaries. Definition here establishes neither implementation nor
+new records, universal review or reproof. The selected opening is developed in
+[Executive opening](Research_Method/Executive_Opening.md). Other history,
+summary, allocation and checkpoint choices retain their actual owners and
+unresolved design boundaries. Definition here establishes neither implementation nor
 successful scientific behavior; [Status](Status.md#research-method-promotion--october-27)
 preserves that distinction.
 
@@ -944,20 +945,33 @@ projection, not a new owner, a numerical research quota or a replacement summary
 The [Research Workspace contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval)
 owns its fields and exact-reference boundaries.
 
-Every fresh ordinary executive first grounds itself in Mission, complete current
-Strategy and independent Mission-wide scientific Context, then reviews the full
-scientific progression and work under Strategy in manageable pieces while
-forming its own research plan and useful worker assignments, before committing
-to substantive direction or dispatching that work. This includes
-prior approaches and decisions, failed or abandoned branches and their reasons,
-corrections, completed and unfinished work, surviving results and restrictions,
-and their consequences. Compact automatic delivery is not a limit on that
-deliberate review. Current next-step wording or selected references cannot stand
-in for the progression. There is no artificial review allowance, reproof duty,
-whole-history startup payload, coverage ledger or Host permission gate. The
-executive may challenge or revise Strategy through the resulting understanding.
-The [Research Protocol](Operations/Research_Protocol.md#orient-and-derive-opportunities)
-owns the opening conduct and its source-navigation route.
+A fresh ordinary executive inherits a mathematical position, not a predecessor's
+decision authority. Its **opening** is the development of independent command
+of Mission purpose, complete Strategy and independent scientific Context,
+together with substantive encounter beyond the account's selected uses, toward
+scientifically warranted commitments. It may continue, revise or replace the
+inherited direction on actual grounds. Freshness does not require novelty.
+
+**Recognition breadth** is understanding enough of the wider position to notice
+potentially relevant relationships and question inherited selection. **Working
+command** is the understanding needed for actual reasoning and reliance. Neither
+is a record count, a permanently complete panorama or a claim that every retained
+source is understood. Broader encounter can itself discover useful questions;
+an already selected task is not its exclusive relevance criterion.
+
+**Readiness for commitment** concerns the grounds and uncertainty of the actual
+research undertaking within the position developed. It is not proof of the
+sought result, globally best choice, exhaustive understanding, proof admission
+or a Host permission state. An unknown can be a subject of investigation
+without becoming an established premise. Historical reconstruction may be
+extensive or full when its scientific purpose warrants it, but full progression
+review is not a universal fresh-epoch prerequisite.
+
+The complete [opening design](Research_Method/Executive_Opening.md) owns the
+rationale, distinctions and examples; the
+[Research Protocol](Operations/Research_Protocol.md#orient-and-derive-opportunities)
+owns its applied conduct. These meanings add no scientific record type, ready
+flag, fixed preparation allowance, compulsory reproof or review receipt.
 
 That executive duty is distinct from conditional historical specialist work.
 A successor boundary alone creates no specialist assignment. When one named
@@ -968,7 +982,8 @@ already-known exact material or dispatch the appropriate Historical Opportunity
 Scout or Lifecycle Historian before resolving only that affected decision. This
 is not an opening disposition gate, Host trigger, or automatic schedule. An
 absent specialist trigger or valid no-delta return cannot block successor
-operation or unrelated research, and does not waive the executive's own review.
+operation or unrelated research, and does not waive the executive's own
+substantive wider encounter.
 Same-thread compaction or genuine Goal resume continues existing work after
 recovering missing grounding rather than automatically repeating a fresh-epoch
 review. The separate canonical closeout-only root retains its narrower purpose.

@@ -169,6 +169,19 @@ new systems, workflows or independent sources of operational authority.
   preservation, recognition, recovered understanding and justified reliance,
   including what remains latent, conditional or not yet effectively used.
 
+- [Executive opening](Research_Method/Executive_Opening.md): RH-specific purpose,
+  independent judgment, the current position and its development, and the
+  rationale for the selected opening.
+- [Opening encounter and commitment](Research_Method/Opening_Encounter_And_Commitment.md):
+  recognition breadth, working command, incomplete understanding, timing,
+  responsible deferral and grounded consequential commitment.
+- [Scientific inheritance and maintenance](Research_Method/Scientific_Inheritance_And_Maintenance.md):
+  substantive inherited understanding, direct exposure and discovery, revisable
+  selection and continuing maintenance through existing scientific owners.
+- [Opening cases](Research_Method/Opening_Cases.md): complete illustrative
+  continuation, redirection and correction cases, with their mathematical
+  conditions and execution boundaries.
+
 Read the relevant complete explanations when their distinctions matter. This
 navigation is not a mandatory sequence to enact during each investigation.
 The method is one connected account: relevance does not establish tractability,
@@ -178,7 +191,7 @@ automatically settle what should be done next. Conversely, lack of a complete
 roadmap, immediate consumer, visible reorganization or new theorem does not by
 itself defeat legitimate inquiry or genuine understanding.
 
-## Application and boundaries still open
+## Application and remaining boundaries
 
 This accepted account governs the meanings decided here. Existing operational
 records and mechanisms remain at their competent owners; they do not redefine
@@ -194,17 +207,20 @@ rule. Judgments may remain difficult. The account does not mechanically select
 the best investigation from all conceivable work, dictate allocation, or
 declare every remaining design question settled.
 
-In particular, the detailed design and evaluation of fresh-epoch opening,
-historical review, maintained scientific synthesis, summaries and compaction
-remain open subjects. The existing full-progression opening and conditional
-historical-advisory procedures are not changed by this conceptual promotion.
-Their eventual assessment must ask what understanding and decision benefit they
-provide for RH, rather than assume either that exhaustive reconstruction is
-necessary or that concise summaries suffice. Operational units, role and
-orchestration choices, and checkpoint policy likewise retain their actual
-owners pending their own decisions. Neither a smaller default packet nor an
-obligation to reconstruct everything follows from the cumulative-capability
-account alone.
+The selected fresh-epoch opening is developed in
+[Executive opening](Research_Method/Executive_Opening.md) and its connected
+chapters. It requires substantive inheritance, independent command and positive
+wider encounter before scientifically warranted commitment. Historical depth
+follows the mathematical job; extensive or full reconstruction remains available
+without a universal progression prerequisite. This does not authorize a
+latest-summary shortcut or narrow task-only retrieval.
+
+The opening and maintenance arrangement does not settle every wider orchestration
+choice. Operational units, allocation, role boundaries, checkpoint policy and
+backend compaction retain their actual owners. The separate conditional
+historical-advisory procedure remains applicable to its own decisions; it does
+not limit the opening's broader encounter. Implementation, faithful large-input
+delivery and actual behavioral effectiveness remain distinct questions.
 
 Publication of this documentation is not deployment of changed scientific
 instructions or evidence that live agents comply with the account. Those

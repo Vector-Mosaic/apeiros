@@ -117,10 +117,12 @@ activity or efficiency metrics. A warranted attempt can yield no gain; useful
 mathematics can remain latent; a correction can reduce apparent completeness.
 No per-turn, worker or epoch improvement quota follows. Equally, archive growth,
 continued activity and hoped-for future usefulness do not establish cumulative
-capability. The design and evaluation of detailed opening/history/summary,
-allocation and checkpoint mechanisms remain separately open; this conceptual
-account does not silently revise their existing procedures. Its publication is
-not deployment or evidence of live conformity.
+capability. The [selected opening](Research_Method/Executive_Opening.md) now
+develops the inheritance, encounter and commitment design. Its implementation
+and behavioral effectiveness remain distinct from that selection. Broader
+allocation, checkpoint and backend context-management questions retain their
+separate owners and unresolved scope. Publication is not deployment or evidence
+of live conformity.
 
 ## RH production infrastructure: performance-first engineering
 
@@ -465,7 +467,7 @@ deliberate lossless retrieval without initially importing the predecessor
 transcript. It may continue, revise, collide, synthesize, or stop through
 ordinary owner operations; no mandatory opening disposition gates research.
 This compact delivery does not replace the fresh ordinary executive's own
-full scientific-progression review described below.
+substantive wider encounter and development of warranted command described below.
 
 The Host may expose factual liveness, integrity, provider-capacity, resource,
 containment, cancellation, and uncertain-effect state. It cannot infer semantic
@@ -662,36 +664,58 @@ call instead of forcing schema guessing.
 
 ### Fresh executive scientific grounding
 
-Each fresh ordinary coordinating executive first grounds itself in Mission,
-complete current Strategy, and independent Mission-wide scientific Context,
-then reviews the full scientific progression and work under Strategy in
-manageable pieces while forming its own plan and useful assignments, before
-committing to substantive direction or dispatching that work. Prior
-approaches and decisions, completed and unfinished work, failures and abandoned
-branches with their reasons, corrections, surviving results and restrictions,
-and their consequences belong to that progression. Current next-step wording
-and Strategy citations are not substitutes for it. The executive may challenge
-or revise Strategy on its scientific understanding.
+The selected opening develops usable command of the inherited mathematical
+position and substantive encounter beyond its selected uses before consequential
+research commitment. Its complete design is
+[Executive opening](Research_Method/Executive_Opening.md), with connected accounts
+of [encounter and commitment](Research_Method/Opening_Encounter_And_Commitment.md),
+[scientific inheritance and maintenance](Research_Method/Scientific_Inheritance_And_Maintenance.md)
+and [illustrative executions](Research_Method/Opening_Cases.md). These are bounded
+detail within this Architecture, not a replacement Mission constitution or
+another source of scientific authority.
 
-The initial orientation stays compact and nonrecursive; the review deliberately
-uses current and retained-history inventory, search, exact reads, explicit
-relationships and checkpoint anchors through the existing retrieval owner.
-Work before the latest checkpoint remains part of the progression even if
-Strategy did not change. Explicit older-checkpoint change queries and retained
-history make that work discoverable without an all-checkpoint closure walk or
-an automatic mathematical classifier. The
+The executive receives Mission purpose and standards, complete current Strategy,
+independent scientific Context and necessary factual continuity. It develops its
+own understanding, examines substantive mathematics beyond the inherited
+account's selected uses, and allows that encounter to alter the question.
+Current direction is neither privileged because it exists nor rejected to
+demonstrate independence. Warranted continuation can be the right result without
+a new theorem, assignment pattern or ceremonial Strategy revision.
+
+Full scientific-progression reconstruction is available, and may be extensive
+or necessary for the actual scientific job. It is not a universal prerequisite
+at every fresh epoch. The positive requirement is broader encounter and
+scientifically warranted reliance and choice, not a latest-summary handoff or
+retrieval limited to an already selected task. Earlier failures, corrections,
+surviving restrictions, unassimilated work and unrecognized uses can matter even
+without a known consumer or historical counterpart. Descriptors and exhaustive
+pagination do not establish that mathematics has been understood.
+
+A consequential commitment must be grounded in its actual question, presently
+available access, possible contribution and material uncertainty, within the
+wider position actually encountered. Understanding can remain incomplete; an
+unknown may be the investigation's subject without being an established premise.
+Direct mathematics and question formation can occur throughout opening.
+Dispatch is a commitment at its own scope, not an exemption called exploration.
+No globally optimal choice, complete RH roadmap, source quota, confidence score,
+time allowance, tiny-probe sequence or Host readiness certificate follows.
+
+The initial scientific account remains independently authored, qualified and
+nonrecursive. Exact sources support deeper examination and history; the Host
+assembles factual delivery and does not choose mathematical significance.
+Consequential new understanding belongs in the actual scientific owners and
+must reach affected active reliance. Maintenance is not a whole-history rewrite,
+per-epoch summary, or debt to interpret every captured output. The
 [Research Protocol](Operations/Research_Protocol.md#orient-and-derive-opportunities)
-owns the complete opening conduct and routes to executable retrieval guidance.
+applies this design through existing owners and retrieval routes.
 
-This is the executive's own scientific work, with no artificial review
-allowance. It is not a headline scan, reproof of every result, review of
-unrelated operational logs, whole-history initial prompt, coverage ledger or
-Host permission gate. It does not require historical specialists at every
-opening. Same-thread compaction
-and genuinely resumed Goals recover missing grounding and continue their
-existing review and work; the canonical closeout-only root keeps its narrow
-purpose. Worker roles, delegation, checkpoint and admission mechanics do not
-change.
+Same-thread compaction and genuine Goal resume recover affected understanding
+and continue their existing work; they are not fresh scientific openings.
+Canonical closeout retains its narrow purpose. Worker authority, proof
+admission, operational lifecycle and scientific correctness remain separately
+governed. Documentation selection does not establish deployment or effective
+live execution; [Status](Status.md#selected-executive-opening--october-27)
+keeps those claims distinct.
 
 ### Historical advisory discovery and decision protection
 
@@ -717,7 +741,7 @@ historical advisory jobs when independent historical work is useful:
 [Private operational or separate-project material omitted.]
 
 Lifecycle evaluation is private executive cognition, not a Host decision or
-timer. Beyond its own fresh-epoch progression review, the executive reevaluates
+timer. Alongside its own fresh-epoch opening responsibility, the executive reevaluates
 decision-relative historical relevance after a material
 representation, normalization, target-object, or lemma change; when distinct
 branches leave complementary residue or repeatedly meet the same obstruction;
@@ -746,7 +770,7 @@ worker completion, ordinary assignment ending, or abstract possibility that
 history might help is insufficient by itself to require an advisory assignment.
 This specialist rule is not an automatic schedule, Host trigger, opening
 disposition gate, or mandatory specialist at every epoch; it does not waive the
-executive's own full opening review.
+executive's own substantive opening encounter.
 Only the affected decision waits for the direct answer or valid advisory return;
 unrelated research and successor operation continue. A failed read remains
 local and may be retried or reframed without manufacturing a result. An absent
@@ -1428,8 +1452,9 @@ predecessor transcript from its bounded current orientation. It receives compact
 checkpoint/Epoch anchors and deliberate exact retrieval/reconstruction access
 to the complete durable semantic frontier and underlying Evidence. This is not
 a first-call gate or whole-history prompt. The ordinary executive uses those
-routes for its full piecewise scientific-progression review while developing
-its own plan; bounded automatic exposure is not a cap on that review.
+routes to develop command and substantive wider encounter while forming its
+own plan. Historical reconstruction follows its scientific purpose and may be
+extensive; bounded automatic exposure is not a ceiling on that understanding.
 
 Definitions, normalizations, candidate hypotheses, program structure,
 dependency verdicts, applicable counterexamples, source corrections, or
@@ -1672,8 +1697,8 @@ cut-scoped retrieval views. Crashes after capture, after one sibling
 interpretation, after Strategy commit, and after checkpoint commit reconcile
 without duplicate or invented semantics. A fresh successor receives bounded
 undecided orientation, grounds in Mission, complete current Strategy and
-independent Context, then reviews the full scientific progression through exact
-current and historical retrieval while forming its plan. Work before the latest
+independent Context, then develops its own command and broader encounter through
+substantive current and historical examination while forming its plan. Work before the latest
 checkpoint with unchanged Strategy is not absent. It can use or challenge the
 state without inheriting the predecessor transcript or re-proving every result.
 
@@ -1694,7 +1719,7 @@ research bet.
 
 ### Q. Unseeded historical advisory discovery
 
-The fresh executive's own full progression review does not require a specialist
+The fresh executive's own substantive opening encounter does not require a specialist
 or an opening disposition gate. When the three materiality predicates hold and
 the relevant relationship or records are not selected, it gives a Scout one
 bounded current lens but no historical candidate before
@@ -1958,9 +1983,10 @@ executable:
 7. `record_strategy` updates both the mathematical frontier decision and the
    search policy, including creativity treatment and serious alternatives; and
 8. a fresh successor starts from bounded current orientation and compact
-   checkpoint/Epoch anchors, then deliberately reviews the full scientific
-   progression and work under Strategy in pieces while forming its plan,
-   rather than inheriting a transcript or repeating the previous prompt.
+   checkpoint/Epoch anchors and exact retrieval. The selected opening design
+   requires substantive wider encounter and warranted commitment while forming
+   its plan. Those behavioral requirements are not certified by the implemented
+   retrieval routes or by inheriting a transcript.
 
 The root model-visible semantic surface is exactly `orient`, `retrieve`,
 `record_context`, `interpret_material`, `record_candidate`,

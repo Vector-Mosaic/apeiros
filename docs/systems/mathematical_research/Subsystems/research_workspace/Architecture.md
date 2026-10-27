@@ -934,10 +934,13 @@ unrecognized applications may require direct investigation or a temporary
 Scout beyond current Strategy, Context and authored edges. This adds no
 automatic child, per-output obligation or integration receipt. Separately,
 every fresh ordinary executive grounds in Mission, complete current Strategy
-and independent Mission-wide Context, then reviews the full scientific
-progression and work under Strategy while forming its own plan and useful
-assignments. The [Research Protocol](../../Operations/Research_Protocol.md#orient-and-derive-opportunities)
-owns that full piecewise review; it is not conditional on a specialist trigger.
+and independent Mission-wide Context, develops independent mathematical command
+and makes a substantive wider encounter beyond inherited selection before a
+consequential commitment. The [selected opening](../../Research_Method/Executive_Opening.md)
+and [Research Protocol](../../Operations/Research_Protocol.md#orient-and-derive-opportunities)
+own that responsibility; it is not conditional on a specialist trigger.
+Historical reconstruction follows its scientific purpose and can be extensive
+without becoming a universal full-progression prerequisite.
 When one named pending decision, one plausible relevant retained-history
 relationship/result/residue/source family, and one potentially decision-changing
 outcome are all present, the executive must answer from already-known exact
@@ -2490,24 +2493,28 @@ exact retrieval. It inherits no predecessor authority, transcript, hidden
 reasoning, disposition, or summary treated as Mission truth. Consequential
 mathematics found only in a transcript must enter normal capture and
 interpretation before decision use. Existing heads are facts that the successor
-may use or challenge through ordinary owner operations. First it grounds in
-Mission, complete current Strategy and independent Context, then studies the
-full scientific progression and work under Strategy in manageable pieces while
-forming its plan, before committing to substantive direction or dispatching
-that work. This includes failures, corrections, surviving results and
-unfinished consequences, not just currently cited sources or the latest next
-step. There is no artificial review allowance, reproof duty, coverage ledger or
-adopt/revise/redirect/stop opening gate. Genuine resume and same-thread
-compaction recover missing grounding without automatically restarting the
-review; canonical closeout remains separate. Under an already-authorized running
+may use or challenge through ordinary owner operations. It grounds in Mission,
+complete Strategy and independent Context, develops its own command and
+encounters actual mathematics beyond inherited selection before consequential
+direction or dispatch. The [inheritance arrangement](../../Research_Method/Scientific_Inheritance_And_Maintenance.md)
+preserves a substantive, qualified account without treating it as exhaustive
+or authoritative by inheritance. Deliberate inquiry can recover failures,
+corrections, surviving results and unfinished consequences, including work
+absent from current references. Historical depth follows the scientific job;
+full progression is available when needed, not universally required. No
+artificial allowance, coverage ledger, reproof duty or adopt/revise/redirect/stop
+opening gate is introduced. Genuine resume and same-thread compaction recover
+missing grounding without automatically restarting an opening; canonical
+closeout remains separate. Under an already-authorized running
 Host, current Mission and control state may mechanically permit rollover after
 reconciliation. If the Host process is down, only an explicit operator start
 launches it; recovery itself never dispatches.
 
 ### Executive orientation and deliberate retrieval
 
-The fresh executive's full scientific-progression review is deliberate model
-work, not automatic orientation expansion. Root `retrieve` exposes
+The selected fresh opening's encounter and development of command are
+deliberate mathematical work, not automatic orientation expansion. Root
+`retrieve` exposes
 `history_inventory`, `history_search`, `history_read` and `history_traverse`
 through the same retained-history owner and cut/cursor semantics as worker
 reads. Retained revisions and immutable origins, exact bodies and authored
@@ -2518,7 +2525,7 @@ when the scientific interval predates the latest checkpoint. That matters for
 Evidence, Context, Branch, Candidate or captured work even when Strategy did not
 change. These routes do not infer mathematical relevance, require every
 checkpoint's transitive closure, or mechanically certify completed review. The
-[grounding guide](../../Instructions/Grounding_Discovery_And_Capabilities.md#fresh-executive-scientific-progression-review)
+[grounding guide](../../Instructions/Grounding_Discovery_And_Capabilities.md#fresh-executive-opening-and-scientific-encounter)
 owns model-facing navigation; the protocol owns the executive obligation.
 
 Ordinary exact Evidence reads use the private `include_evidence_sources`

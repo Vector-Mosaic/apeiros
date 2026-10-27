@@ -350,18 +350,25 @@ sources. A fresh child receives its actual assignment and role-shaped exposure,
 not the full executive panorama merely by inheriting developer instructions.
 Final admitted-result closeout retains its narrower, separate instruction path.
 
-The fresh ordinary executive's first scientific job is now specified in its
-release-owned instructions: ground in Mission, complete current Strategy and
-independent scientific Context, then work through the full scientific progression
-of that Strategy and its research in manageable pieces while forming its plan.
-The root console exposes the existing retained-history discovery and traversal
-routes for this purpose, in addition to current-head discovery and exact reads.
-This changes neither the bounded initial scientific payload nor other worker
-roles. Same-Goal resume and compaction recover retained grounding, not a new
-opening review by themselves. These are source mechanisms and instructed
-behavior; focused tests establish delivery/retrieval, not actual comprehension
-or improved live scientific decisions. Installation and observed behavior remain
-distinct in [Status](Status.md).
+The retained full-progression implementation delivers release-owned executive
+instructions plus current-head discovery and the existing retained-history
+inventory, search, exact-read and traversal routes. Its instruction policy
+requires grounding in Mission, complete Strategy and independent Context,
+followed by the full scientific progression in manageable pieces while forming
+a plan. The initial scientific payload is bounded and does not include the
+whole archive. Same-Goal resume and compaction recover retained grounding rather
+than automatically beginning another fresh opening.
+
+The newly [selected target opening](Research_Method/Executive_Opening.md)
+replaces that universal progression prerequisite in the governing documentation
+with substantive inheritance, independent command, positive wider encounter
+and warranted commitment. Extensive historical reconstruction remains available
+for its actual scientific purpose. Source-document promotion does not change
+the already installed release or demonstrate that the new behavior occurred.
+[Status](Status.md#selected-executive-opening--october-27) owns that delta,
+including the remaining initial-delivery implementation question. Existing
+retrieval mechanisms support much of the target; their availability and focused
+tests establish neither comprehension nor better live research decisions.
 
 An explicitly paired Evidence result and already-authored unfinished scientific
 treatment may use narrow same-transaction publication with necessary automatic

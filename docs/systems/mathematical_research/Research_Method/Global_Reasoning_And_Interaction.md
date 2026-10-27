@@ -1234,8 +1234,10 @@ This account constrains what the Mission's environment should enable. It does
 not silently select role allocation, prompts, retrieval, context exposure,
 handoffs, scheduling or execution policy. The best realization of the concepts
 and their actual expression in the live Mission are separate design and
-empirical questions. In particular, it neither settles nor overrides the
-separately evaluated epoch-opening and historical-review mechanisms. Existing
-scientific and operating owners retain their applicable boundaries; their
-presence is not evidence that this research method is already being realized
-well.
+empirical questions. The separately developed [selected opening](Executive_Opening.md)
+now applies these concepts to fresh executive inheritance, encounter and
+commitment; it does not settle every other behavioral boundary. Existing
+scientific and operating owners retain their applicable boundaries, and
+[Status](../Status.md#selected-executive-opening--october-27) distinguishes
+selected documentation from deployment and observed behavior. Their presence
+does not establish that this research method is being realized well.
