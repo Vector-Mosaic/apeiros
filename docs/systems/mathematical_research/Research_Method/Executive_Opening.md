@@ -33,7 +33,7 @@ RH's particular difficulty, structure and scale govern the judgment. Substantial
 preparation, sustained attention and deep command of earlier arguments may be
 worthwhile where they would be excessive for a simpler task.
 
-The ambition is analogous to developing enabling capabilities whose combination
+The analogy with ASML concerns developing enabling capabilities whose combination
 makes previously inaccessible work possible. One advance can change what can be
 attempted next; several advances may have to work together; solving the enabling
 problems can be part of accomplishing the ultimate objective. For this Mission,
