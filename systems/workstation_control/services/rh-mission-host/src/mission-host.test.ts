@@ -27,6 +27,7 @@ import { consumePendingForceStop } from './main.js'
 import { MissionExecutionObserver } from './execution-observer.js'
 import { GoalBlockedContext } from './goal-blocked-context.js'
 import { nativeHistorySetupFailure, runNativeHistoryDelivery } from './native-history-delivery.fixture.js'
+import { planOpeningDelivery } from './opening-delivery.js'
 import { projectNativeObservation } from '../../../packages/codex-thread-core/dist/native-observation.js'
 import { readRhObservationRows, readRhObservationContent } from './observation-store.js'
 import {
@@ -513,6 +514,27 @@ function scientificGuideForTest(name: string): string {
     .replace(/\s+/g, ' ')
 }
 
+/** Check positive policy in the resolved carrier, not a match inside its rejection of the old policy. */
+function assertSelectedExecutiveOpeningContract(instructions: string): void {
+  const text = instructions.replace(/\s+/g, ' ')
+  assert.match(text, /At the start of each fresh ordinary Executive Epoch, ground yourself in Mission, complete current Strategy, independent Mission-wide scientific Context/)
+  assert.match(text, /Before a consequential research commitment, make a substantive wider encounter beyond the account's inherited selection and current uses/)
+  assert.match(text, /Examine actual mathematics and relationships, including material that could change the question, representation or consumer/)
+  assert.match(text, /Develop your own command of the mathematics and its qualifications/)
+  assert.match(text, /Continuing a well-grounded current direction is legitimate without inventing novelty/)
+  assert.match(text, /Reconstruction can be extensive or encompass the full progression when its scientific purpose warrants that work; it is no longer a universal prerequisite at every fresh epoch/)
+  assert.match(text, /Develop and revise the question during this encounter, doing mathematics directly when useful/)
+  assert.match(text, /Commit when your actual understanding supports the proposed investigation's question, available access, possible contribution, consequential uncertainties and place in the wider position/)
+  assert.match(text, /An unknown can be the object of investigation; it cannot silently serve as an established premise/)
+  assert.match(text, /Your first calculation or owner write is not automatically that commitment, and warranted substantial research is not restricted to tiny probes/)
+  assert.match(text, /no artificial time, token or record allowance, mandatory historical quota, whole-history first prompt, reproof duty, coverage receipt or Host-issued readiness gate/i)
+  assert.match(text, /In a genuinely resumed Goal, preserve its actual suspended history and orientation rather than treating it as a fresh epoch/)
+  for (const chapter of ['Executive_Opening', 'Opening_Encounter_And_Commitment', 'Scientific_Inheritance_And_Maintenance', 'Opening_Cases']) {
+    assert.ok(text.includes(`../../Research_Method/${chapter}.md`), `missing opening owner route: ${chapter}`)
+  }
+  assert.doesNotMatch(text, /progressive Strategy-history review|startup progression review/)
+}
+
 function stableJsonForTest(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map((item) => stableJsonForTest(item)).join(',')}]`
@@ -534,6 +556,74 @@ function instructionJson(instructions: string, field: 'executive_orientation' | 
   const parsed = JSON.parse(encoded) as JsonObject
   assert.ok(isRecordForTest(parsed[field]))
   return parsed[field]
+}
+
+function openingEnvelopeForTest(text: string): JsonObject {
+  const prefix = 'Current Executive opening delivery:\n'
+  assert.ok(text.startsWith(prefix))
+  const envelope = JSON.parse(text.slice(prefix.length)) as JsonObject
+  assert.equal(envelope.complete_orientation_in_this_message, false)
+  assert.equal(envelope.delivery, 'selected_account_in_portions')
+  assert.ok(Buffer.byteLength(text, 'utf8') <= 64 * 1024)
+  return envelope
+}
+
+async function openingPageForTest(
+  callbacks: CodexEpochBoundaryCallbacks, threadId: string, handle: string, offset: number,
+): Promise<JsonObject> {
+  const result = await callbacks.onDynamicToolCall({
+    threadId, turnId: `turn.${threadId}`, callId: `opening.${handle}.${offset}`,
+    namespace: null, tool: 'rh_mission_page', arguments: { handle, offset },
+  }, rootGoalOperationContext(threadId))
+  assert.equal(result.success, true, JSON.stringify(result.contentItems))
+  const page = JSON.parse((result.contentItems[0] as { text: string }).text) as JsonObject
+  assert.equal(page.transport, 'host_private_json_pages')
+  assert.equal(page.handle, handle)
+  assert.equal(page.offset, offset)
+  assert.ok(Buffer.byteLength(String(page.content), 'utf8') <= 64 * 1024)
+  assert.equal(page.next_offset, offset + Buffer.byteLength(String(page.content), 'utf8'))
+  return page
+}
+
+async function readOpeningSnapshotForTest(
+  callbacks: CodexEpochBoundaryCallbacks, threadId: string, envelope: JsonObject,
+): Promise<JsonObject> {
+  const read = async (call: unknown): Promise<JsonObject> => {
+    assert.ok(isRecordForTest(call) && isRecordForTest(call.arguments))
+    assert.equal(call.tool, 'rh_mission_page')
+    assert.equal(call.arguments.offset, 0)
+    const handle = String(call.arguments.handle)
+    let offset = 0
+    let text = ''
+    while (true) {
+      const page = await openingPageForTest(callbacks, threadId, handle, offset)
+      text += String(page.content)
+      offset = Number(page.next_offset)
+      if (page.complete === true) { assert.equal(offset, page.total_bytes); break }
+      assert.ok(offset > 0)
+    }
+    const part = JSON.parse(text) as JsonObject
+    assert.equal(part.snapshot_sha256, envelope.snapshot_sha256)
+    return part
+  }
+  const header = await read(envelope.header_call)
+  const manifest = await read(envelope.manifest_call)
+  assert.equal(header.kind, 'header')
+  assert.equal(manifest.kind, 'manifest')
+  const treatments: unknown[] = []
+  for (const descriptor of manifest.portions as JsonObject[]) {
+    const part = await read(descriptor.read_call)
+    assert.equal(part.kind, 'scientific_treatments')
+    assert.equal(part.start_index, treatments.length)
+    treatments.push(...part.treatments as unknown[])
+    assert.equal(part.end_index_exclusive, treatments.length)
+  }
+  assert.equal(treatments.length, manifest.total_treatments)
+  const orientation = structuredClone(header.executive_orientation) as JsonObject
+  if (header.separated_array !== null) {
+    ;(orientation.scientific_context as JsonObject).treatments = treatments
+  }
+  return { executive_orientation: orientation, host_continuity: header.host_continuity }
 }
 
 function nativeObservationIdForTest(input: Record<string, unknown>): string {
@@ -1271,7 +1361,8 @@ function assertHistoricalAdvisoryMaterialityContract(instructions: string): void
   assert.match(guide, /Only the affected decision waits for a valid answer/)
   assert.match(guide, /A failed assignment is not an answer/)
   assert.match(guide, /Do not turn this specialist trigger into a general opening gate or checkpoint prerequisite/)
-  assert.match(guide, /neither exempts nor replaces the executive's own startup progression review/)
+  assert.match(guide, /neither exempts nor replaces the executive's own positive wider opening encounter/)
+  assert.match(guide, /A genuinely resumed Goal or same-thread compaction recovers missing understanding and continues its existing inquiry and work; it does not automatically restart a fresh opening/)
 }
 
 function rootGoalOperationContext(
@@ -6093,14 +6184,13 @@ for (const openingKind of ['initial', 'failed_recovery', 'historical_pause', 'hi
       }
       if (openingKind !== 'canonical_closeout') {
         assert.match(resolved.developerInstructions, /Ordinary research may write only `continue`/)
-        assert.match(resolved.developerInstructions, /research request does not authorize it to repair source, test, publish, install, or administer runtime/)
-        assert.match(resolved.developerInstructions, /full scientific (?:history|progression)/)
-        assert.match(resolved.developerInstructions, /manageable pieces/)
-        assert.match(resolved.developerInstructions, /genuinely resumed Goal/)
+        assert.match(resolved.developerInstructions, /research request does not authorize it to repair source, test, publish, install,? or administer runtime/)
+        assertSelectedExecutiveOpeningContract(resolved.developerInstructions)
         assert.match(inspection.request.dynamicTools!.find(({ name }) => name === 'rh_mission')!.description,
           /history_inventory, history_search, history_read and history_traverse/)
       } else {
-        assert.doesNotMatch(resolved.developerInstructions, /full scientific (?:history|progression)/)
+        assert.doesNotMatch(resolved.developerInstructions, /substantive wider encounter|selected fresh-epoch opening|RH research executive/)
+        assert.match(resolved.developerInstructions, /Do not commission research, historical advisory work, proof review or worker consensus/)
       }
       const result = await createHost(harness).run()
       assert.equal(result.status, 'stopped_semantically')
@@ -6344,9 +6434,7 @@ test('the initial request preserves independent science, Strategy, scoped correc
     const requestJson = JSON.stringify(constructed.request)
     assert.deepEqual(inspected.request, constructed.request)
     const resolved = resolveGoalEpochInstructions(constructed.request, [harness.config.repoRoot])
-    assert.match(resolved.developerInstructions, /full scientific (?:history|progression)/)
-    assert.match(resolved.developerInstructions, /manageable pieces/)
-    assert.match(resolved.developerInstructions, /genuinely resumed Goal/)
+    assertSelectedExecutiveOpeningContract(resolved.developerInstructions)
     assert.match(constructed.request.dynamicTools.find(({ name }) => name === 'rh_mission')!.description,
       /history_inventory, history_search, history_read and history_traverse/)
     const initial = instructionJson(String(constructed.request.initialContextText), 'executive_orientation')
@@ -6532,9 +6620,9 @@ test('ordinary successor requests retain the independent scientific projection w
       assert.equal(Object.hasOwn(orientation, 'strategy_ground'), false)
       assert.equal((orientation.mission as JsonObject).scientific_context_id, 'mission-science')
       const instructions = resolvedInstructionsForTest(request)
-      assert.match(instructions, /full scientific (?:history|progression)/)
-      assert.match(instructions, /manageable pieces/)
-      assert.doesNotMatch(String(request.initialContextText), /full scientific (?:history|progression)/)
+      assertSelectedExecutiveOpeningContract(instructions)
+      assert.doesNotMatch(String(request.initialContextText), /substantive wider encounter|selected fresh-epoch opening/)
+      assert.equal(instructionJson(String(request.initialContextText), 'host_continuity').launch_mode, 'fresh_successor')
     }
     assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
   } finally { await cleanup(harness) }
@@ -6672,7 +6760,7 @@ for (const [mode, oversizedField] of [
   ['fresh', 'strategy'], ['fresh', 'scientific_context'],
   ['resume', 'strategy'], ['resume', 'scientific_context'],
 ] as const) {
-  test(`inconclusive ${mode} ${oversizedField} accounting retains complete data and does not refuse launch`, async () => {
+  test(`progressive ${mode} ${oversizedField} delivery registers before activation and preserves the exact selected snapshot`, async () => {
     const harness = await createHarness(mode === 'resume'
       ? [{ kind: 'usage_limited' }, { kind: 'semantic_stop' }]
       : [{ kind: 'semantic_stop' }])
@@ -6681,6 +6769,7 @@ for (const [mode, oversizedField] of [
       const allocations = harness.allocatedWorkspaces.length
       const authorizations = harness.bridge.authorizations.length
       const oversizedContent = '🧭PRIVATE_MATH'.repeat(40000)
+      let selectedOrientation: JsonObject | null = null
       harness.bridge.snapshotTransform = (snapshot) => {
         scientificSnapshotForTest(snapshot)
         const orientation = snapshot.executive_orientation as JsonObject
@@ -6693,6 +6782,7 @@ for (const [mode, oversizedField] of [
             bet: oversizedContent, discriminator: 'Exact oversized selected owner field.',
           }]
         }
+        selectedOrientation = structuredClone(orientation)
         return snapshot
       }
       const oversized = await harness.bridge.hostSnapshot()
@@ -6700,31 +6790,265 @@ for (const [mode, oversizedField] of [
         ?? prospectiveGoalWorkspacePath(harness.config, 'feedface-7c76-4f3e-871a-3ceeb0d2d772')
       const inspection = inspectMissionGoalLaunch(harness.config, oversized, workspace,
         mode === 'resume' ? harness.store.state : null)
-      assert.equal(inspection.compatibility.status, 'inconclusive')
       assert.equal(inspection.compatibility.admission_effect, 'informational_only')
-      assert.match(inspection.request.initialContextText!, /NORMALIZATION_CORRECTION/)
-      assert.ok(inspection.request.initialContextText!.includes(oversizedContent))
+      openingEnvelopeForTest(inspection.request.initialContextText!)
+      assert.ok(!inspection.request.initialContextText!.includes(oversizedContent))
+      assert.deepEqual(inspection.construction.data_segments.map(({ kind }) => kind), ['opening_delivery'])
+      assert.ok(inspection.construction.opening_portions.length > 0)
       assert.equal(inspection.compatibility.measurement.components.request_json.utf8_bytes,
         Buffer.byteLength(inspection.construction.request_json, 'utf8'))
       for (const text of [inspection.request.developerInstructions,
         inspection.construction.resolved_developer_instructions, JSON.stringify(inspection.compatibility)]) {
         assert.doesNotMatch(text, /PRIVATE_MATH/)
       }
-
+      let registeredBeforeInjection = false
+      let restoredExactly = false
+      harness.boundaryFactory.onCreate = (boundary) => {
+        const callbacks = harness.boundaryFactory.callbackSets.at(-1)!
+        const expected = structuredClone(selectedOrientation!)
+        const assertRegistered = (request: Record<string, unknown>): void => {
+          const envelope = openingEnvelopeForTest(String(request.initialContextText))
+          const directory = path.join(harness.config.runtimeDir, '.rh-mission-owner-results')
+          const readStored = (call: unknown): JsonObject => {
+            const handle = String(((call as JsonObject).arguments as JsonObject).handle)
+            const file = path.join(directory, `${handle}.json`)
+            const stat = fs.lstatSync(file)
+            assert.ok(stat.isFile() && !stat.isSymbolicLink())
+            return JSON.parse(fs.readFileSync(file, 'utf8')) as JsonObject
+          }
+          const header = readStored(envelope.header_call)
+          const manifest = readStored(envelope.manifest_call)
+          assert.equal(header.snapshot_sha256, envelope.snapshot_sha256)
+          for (const descriptor of manifest.portions as JsonObject[]) {
+            assert.equal(readStored(descriptor.read_call).snapshot_sha256, envelope.snapshot_sha256)
+          }
+          assert.equal(harness.bridge.bindings.at(-1)!.rootThreadId, harness.store.state.activeGoal!.threadId)
+          registeredBeforeInjection = true
+        }
+        if (mode === 'fresh') {
+          const materialized = callbacks.onEpochIdentityMaterialized
+          callbacks.onEpochIdentityMaterialized = async (identity) => {
+            await materialized(identity)
+            // This awaited callback completes before Core's history injection.
+            assertRegistered(harness.boundaryFactory.requests.at(-1)!)
+          }
+        } else {
+          const resume = boundary.resumeBoundedGoalEpoch.bind(boundary)
+          boundary.resumeBoundedGoalEpoch = async (threadId, request) => {
+            // Native resume injects only after entering this method.
+            assertRegistered(request as Record<string, unknown>)
+            return resume(threadId, request)
+          }
+        }
+        const readState = boundary.readGoalEpochState.bind(boundary)
+        boundary.readGoalEpochState = async () => {
+          if (!restoredExactly) {
+            const active = harness.store.state.activeGoal!
+            assert.equal(active.phase, 'registered')
+            assert.equal(registeredBeforeInjection, true)
+            const request = mode === 'resume'
+              ? harness.boundaryFactory.resumeRequests.at(-1)!.request
+              : harness.boundaryFactory.requests.at(-1)!
+            const envelope = openingEnvelopeForTest(String(request.initialContextText))
+            const recovered = await readOpeningSnapshotForTest(callbacks, active.threadId!, envelope)
+            assert.deepEqual(recovered.executive_orientation, expected)
+            assert.equal((recovered.host_continuity as JsonObject).launch_mode,
+              mode === 'resume' ? 'resume_suspended_goal' : 'fresh_successor')
+            assert.equal(createHash('sha256').update(JSON.stringify({
+              executive_orientation: expected, host_continuity: recovered.host_continuity,
+            })).digest('hex'), envelope.snapshot_sha256)
+            assert.ok(JSON.stringify(recovered).includes(oversizedContent))
+            assert.match(JSON.stringify(recovered), /NORMALIZATION_CORRECTION/)
+            restoredExactly = true
+          }
+          return readState()
+        }
+      }
       assert.equal((await createHost(harness).run()).status, 'stopped_semantically')
       const submitted = mode === 'resume'
         ? harness.boundaryFactory.resumeRequests.at(-1)!.request
         : harness.boundaryFactory.requests.at(-1)!
-      assert.ok(String(submitted.initialContextText).includes(oversizedContent))
+      assert.equal(registeredBeforeInjection, true)
+      assert.equal(restoredExactly, true)
+      openingEnvelopeForTest(String(submitted.initialContextText))
       assert.doesNotMatch(resolvedInstructionsForTest(submitted), /PRIVATE_MATH/)
       assert.equal(harness.allocatedWorkspaces.length, allocations + (mode === 'fresh' ? 1 : 0))
       assert.equal(harness.bridge.authorizations.length, authorizations + (mode === 'fresh' ? 1 : 0))
       assert.equal(harness.boundaryFactory.resumeRequests.length, mode === 'resume' ? 1 : 0)
       assert.deepEqual(harness.bridge.failures, [])
       assert.equal(harness.store.state.activeGoal, null)
+      assert.equal(fs.existsSync(path.join(harness.config.runtimeDir, '.rh-mission-owner-results')), false)
     } finally { await cleanup(harness) }
   })
 }
+
+for (const existing of ['identical', 'changed'] as const) {
+  test(`opening registration reconciles ${existing} existing bytes without replacement`, async () => {
+    const harness = await createHarness([{ kind: 'semantic_stop' }])
+    let selected: JsonObject | null = null
+    harness.bridge.snapshotTransform = (snapshot) => {
+      scientificSnapshotForTest(snapshot)
+      const science = (snapshot.executive_orientation as JsonObject).scientific_context as JsonObject
+      ;((science.treatments as JsonObject[])[0]!.content as JsonObject).account = 'Exact retained science 🧭'.repeat(60000)
+      selected = structuredClone(snapshot)
+      return snapshot
+    }
+    let original: fs.Stats | null = null
+    let checked = false
+    harness.boundaryFactory.onCreate = (boundary) => {
+      const snapshot = requireMissionHostSnapshot(selected, harness.config)
+      const plan = planOpeningDelivery(snapshot.executive_orientation as unknown as JsonObject,
+        constructHostContinuity(snapshot, null) as unknown as JsonObject, boundary.workspaceRoot)
+      const first = plan.portions[0]!
+      const directory = path.join(harness.config.runtimeDir, '.rh-mission-owner-results')
+      fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
+      const file = path.join(directory, `${first.handle}.json`)
+      const bytes = Buffer.from(first.text)
+      if (existing === 'changed') bytes[0] = '['.charCodeAt(0)
+      fs.writeFileSync(file, bytes, { flag: 'wx', mode: 0o600 })
+      original = fs.lstatSync(file)
+      const readState = boundary.readGoalEpochState.bind(boundary)
+      boundary.readGoalEpochState = async () => {
+        const retained = fs.lstatSync(file)
+        assert.equal(retained.ino, original!.ino)
+        assert.equal(retained.mtimeMs, original!.mtimeMs)
+        assert.equal(fs.readFileSync(file, 'utf8'), first.text)
+        checked = true
+        return readState()
+      }
+    }
+    try {
+      if (existing === 'identical') {
+        assert.equal((await createHost(harness).run()).status, 'stopped_semantically')
+        assert.equal(checked, true)
+      } else {
+        await assert.rejects(createHost(harness).run(), /opening delivery retained bytes differ/)
+        assert.equal(checked, false)
+        assert.equal(harness.bridge.failures.length, 1)
+        assert.equal(harness.boundaryFactory.boundaries[0]!.stopCalls[0]!.reason, 'turn_start_failure')
+      }
+      assert.equal(harness.store.state.activeGoal, null)
+      assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
+    } finally { await cleanup(harness) }
+  })
+}
+
+test('opening pages retain exact snapshots and 64 KiB continuations across same-Goal restart with caller and epoch isolation', async () => {
+  const harness = await createHarness([{ kind: 'usage_limited' }, { kind: 'usage_limited' }, { kind: 'semantic_stop' }])
+  let revision = 'first'
+  let selectedOrientation: JsonObject | null = null
+  harness.bridge.snapshotTransform = (snapshot) => {
+    scientificSnapshotForTest(snapshot)
+    const orientation = snapshot.executive_orientation as JsonObject
+    const science = orientation.scientific_context as JsonObject
+    ;((science.treatments as JsonObject[])[0]!.content as JsonObject).account = `${revision}: é🧭`.repeat(65000)
+    selectedOrientation = structuredClone(orientation)
+    return snapshot
+  }
+  let phase = 0
+  let oldHandle = ''
+  let oldPrefix = ''
+  let oldOffset = 0
+  let oldText = ''
+  let secondHandle = ''
+  let secondIdentity: fs.Stats | null = null
+  let observed = 0
+  let host: MissionHost
+  harness.boundaryFactory.onCreate = (boundary) => {
+    const callbacks = harness.boundaryFactory.callbackSets.at(-1)!
+    const expected = structuredClone(selectedOrientation!)
+    const readState = boundary.readGoalEpochState.bind(boundary)
+    let checked = false
+    boundary.readGoalEpochState = async () => {
+      if (!checked) {
+        checked = true
+        const active = harness.store.state.activeGoal!
+        const root = active.threadId!
+        const request = phase === 0 ? harness.boundaryFactory.requests[0]!
+          : harness.boundaryFactory.resumeRequests.at(-1)!.request
+        const envelope = openingEnvelopeForTest(String(request.initialContextText))
+        const directory = path.join(harness.config.runtimeDir, '.rh-mission-owner-results')
+        const manifestHandle = String(((envelope.manifest_call as JsonObject).arguments as JsonObject).handle)
+        const manifest = JSON.parse(fs.readFileSync(path.join(directory, `${manifestHandle}.json`), 'utf8')) as JsonObject
+        const descriptor = (manifest.portions as JsonObject[])[0]!
+        const handle = String(((descriptor.read_call as JsonObject).arguments as JsonObject).handle)
+        if (phase === 0) {
+          oldHandle = handle
+          oldText = fs.readFileSync(path.join(directory, `${handle}.json`), 'utf8')
+          const first = await openingPageForTest(callbacks, root, handle, 0)
+          assert.equal(first.complete, false)
+          oldPrefix = String(first.content)
+          oldOffset = Number(first.next_offset)
+          assert.ok(oldOffset > 64 * 1024 - 4 && oldOffset <= 64 * 1024)
+        } else {
+          let recovered = oldPrefix
+          let offset = oldOffset
+          while (true) {
+            const page = await openingPageForTest(callbacks, root, oldHandle, offset)
+            recovered += String(page.content)
+            offset = Number(page.next_offset)
+            if (page.complete === true) break
+          }
+          assert.equal(recovered, oldText)
+          assert.match(recovered, /first:/)
+          const actual = await readOpeningSnapshotForTest(callbacks, root, envelope)
+          assert.deepEqual(actual.executive_orientation, expected)
+          assert.equal((actual.host_continuity as JsonObject).launch_mode, 'resume_suspended_goal')
+          if (phase === 1) {
+            secondHandle = handle
+            assert.notEqual(handle, oldHandle)
+            secondIdentity = fs.lstatSync(path.join(directory, `${handle}.json`))
+          } else {
+            assert.equal(handle, secondHandle)
+            const current = fs.lstatSync(path.join(directory, `${handle}.json`))
+            assert.equal(current.ino, secondIdentity!.ino)
+            assert.equal(current.mtimeMs, secondIdentity!.mtimeMs)
+          }
+          const child = `${root}.child`
+          const foreign = await callbacks.onDynamicToolCall({ threadId: child, turnId: `turn.${child}`,
+            callId: 'opening.foreign-caller', tool: 'rh_mission_research_read_page', namespace: null,
+            arguments: { handle: oldHandle, offset: oldOffset } }, {
+            ...rootGoalOperationContext(root), callerThreadId: child, turnId: `turn.${child}`,
+            parentThreadId: root, depth: 1, status: 'active',
+          })
+          assert.equal(foreign.success, false)
+          assert.doesNotMatch(JSON.stringify(foreign), /first:|Exact retained science/)
+          const access = host as unknown as { pagedToolResults: Map<string, { executiveEpochId: string }> }
+          const retained = access.pagedToolResults.get(oldHandle)!
+          const epoch = retained.executiveEpochId
+          retained.executiveEpochId = 'epoch.other'
+          try {
+            const foreignEpoch = await callbacks.onDynamicToolCall({ threadId: root, turnId: `turn.${root}`,
+              callId: 'opening.foreign-epoch', tool: 'rh_mission_page', namespace: null,
+              arguments: { handle: oldHandle, offset: oldOffset } }, rootGoalOperationContext(root))
+            assert.equal(foreignEpoch.success, false)
+            assert.doesNotMatch(JSON.stringify(foreignEpoch), /first:/)
+          } finally { retained.executiveEpochId = epoch }
+        }
+        observed += 1
+      }
+      return readState()
+    }
+  }
+  try {
+    host = createHost(harness)
+    assert.equal((await host.run()).status, 'usage_limited')
+    const originalRoot = harness.store.state.activeGoal!.threadId
+    const originalEpoch = harness.store.state.activeGoal!.executiveEpochId
+    revision = 'second'
+    phase = 1
+    host = createHost(harness)
+    assert.equal((await host.run()).status, 'usage_limited')
+    phase = 2
+    host = createHost(harness)
+    assert.equal((await host.run()).status, 'stopped_semantically')
+    assert.equal(observed, 3)
+    assert.equal(harness.bridge.authorizations.length, 1)
+    assert.deepEqual(harness.boundaryFactory.resumeRequests.map(({ threadId }) => threadId), [originalRoot, originalRoot])
+    assert.equal(harness.bridge.bindings[0]!.executiveEpochId, originalEpoch)
+    assert.equal(fs.existsSync(path.join(harness.config.runtimeDir, '.rh-mission-owner-results')), false)
+  } finally { await cleanup(harness) }
+})
 
 test('a stale fresh current-state cut is rejected before Goal allocation or boundary effects', async () => {
     const harness = await createHarness([{ kind: 'semantic_stop' }])
@@ -7198,6 +7522,10 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     )
     const request = harness.boundaryFactory.requests[0]!
     const prompt = resolvedInstructionsForTest(request)
+    // The scripted epoch publishes and delegates without a historical read.
+    // Its success checks that instruction delivery did not add a Host readiness gate;
+    // it does not establish that a model exercised the required scientific judgment.
+    assertSelectedExecutiveOpeningContract(prompt)
     assert.match(prompt, /noncanonical research epoch/)
     assert.match(prompt, /sole writer of noncanonical Mission research state/)
     assert.match(prompt, /Ordinary research may write only `continue`/)
@@ -7210,7 +7538,7 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /OPEN A1 atomically/)
     assert.match(prompt, /authorize_exact_delta/)
     assert.match(prompt, /Neither lane grants canonical writing or public communication/)
-    assert.match(prompt, /research request does not authorize it to repair source, test, publish, install, or administer runtime/)
+    assert.match(prompt, /research request does not authorize it to repair source, test, publish, install,? or administer runtime/)
     assert.match(prompt, /functions\.wait.*exact running cell ID/)
     assert.match(prompt, /final answer can cancel pending turn-bound reply delivery even if the Goal stays active/)
     assert.match(prompt, /absent search result is not proof that a pending publication failed/)
@@ -7325,11 +7653,12 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     )
     assert.equal('schema_version' in (missionInputSchema.properties as JsonObject), false)
     const successorInstructions = resolvedInstructionsForTest(successorRequest)
+    assertSelectedExecutiveOpeningContract(successorInstructions)
     assert.match(successorInstructions, /fresh epoch begins undecided/i)
     assertHistoricalAdvisoryMaterialityContract(successorInstructions)
     assert.doesNotMatch(successorInstructions, /Recovery-first task/)
     assert.doesNotMatch(successorInstructions, /Current Executive orientation:\n/)
-    assert.match(successorInstructions, /Polling timeouts, elapsed time, provider telemetry, worker counts, tool failures/)
+    assert.match(successorInstructions, /Polling timeouts, elapsed time, provider telemetry, worker counts and bare tool or Session\/Attempt failures do not by themselves establish mathematical inability or a Strategy reconsideration reason/)
     const injected = instructionJson(String(successorRequest.initialContextText), 'executive_orientation')
     assert.deepEqual(Object.keys(injected).sort(), ['schema_version', 'target', 'mission', 'current_strategy',
       'scientific_context', 'continuity', 'proof_attention', 'formal_attention', 'retrieval'].sort())
@@ -8664,6 +8993,7 @@ test('a rebound canonical admitted result opens one fresh closeout-only successo
     assert.match(instructions, /No public disclosure or external effect is authorized/i)
     assert.doesNotMatch(instructions, /Begin undecided/i)
     assert.doesNotMatch(instructions, /branch researcher|ordinary research|active research direction/i)
+    assert.doesNotMatch(resolvedInstructionsForTest(request), /substantive wider encounter|selected fresh-epoch opening|RH research executive/)
     const injected = instructionJson(String(request.initialContextText), 'executive_orientation')
     assert.deepEqual(
       (injected.proof_attention as JsonObject).admitted_result,
@@ -12936,6 +13266,8 @@ test('a later explicit Host start resumes the same suspended thread and owner ep
     assert.equal(inspected.request.objective, suspended!.objective)
     assert.ok(inspected.compatibility.unmeasured.includes('retained_native_thread_history'))
     assert.equal(inspected.compatibility.history_erasure_claimed, false)
+    assertSelectedExecutiveOpeningContract(inspected.construction.resolved_developer_instructions)
+    assert.doesNotMatch(inspected.request.initialContextText!, /substantive wider encounter|selected fresh-epoch opening/)
     const second = await createHost(harness).run()
 
     assert.equal(second.status, 'stopped_semantically')
@@ -12947,6 +13279,7 @@ test('a later explicit Host start resumes the same suspended thread and owner ep
     assert.equal(harness.boundaryFactory.resumeRequests.length, 1)
     assert.equal(harness.boundaryFactory.resumeRequests[0]?.threadId, suspended?.threadId)
     assert.deepEqual(harness.boundaryFactory.resumeRequests[0]?.request, inspected.request)
+    assertSelectedExecutiveOpeningContract(resolvedInstructionsForTest(harness.boundaryFactory.resumeRequests[0]!.request))
     assert.equal(harness.bridge.failures.length, 0)
     assert.equal(harness.bridge.reconstructCalls, 0)
     const reconstruction = await harness.bridge.reconstruct()

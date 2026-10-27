@@ -2029,6 +2029,61 @@ test('native role files reject missing, out-of-root, noncanonical and extra conf
   assert.equal(duplicate.requests.length, 0)
 })
 
+test('initial opening custody preparation is awaited before injection and activation, and failure is contained', async (t) => {
+  await t.test('materialized identity callback finishes before initial data becomes usable', async () => {
+    let releasePreparation!: () => void
+    const preparation = new Promise<void>((resolve) => { releasePreparation = resolve })
+    let entered = false
+    let preparedAtRequestCount = -1
+    let settled = false
+    const boundary = new FakeGoalBoundary({
+      onGoalEpochIdentityMaterialized: async (identity) => {
+        assert.deepEqual(identity, { threadId: ROOT_THREAD_ID, workspaceRoot: WORKSPACE })
+        entered = true
+        // Model the Host awaiting root/Epoch-private opening portion registration.
+        // This fake verifies lifecycle ordering, not native/provider delivery.
+        await preparation
+        preparedAtRequestCount = boundary.requests.length
+      },
+    })
+    const starting = boundary.startBoundedGoalEpoch(request({
+      initialContextText: 'Opening account with exact private portion calls.',
+    })).finally(() => { settled = true })
+    await waitUntil(() => entered, 'materialized identity preparation callback')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(settled, false)
+    assert.equal(boundary.requests.some(({ method }) => method === 'thread/inject_items'), false)
+    assert.equal(boundary.requests.some(({ method, params }) => method === 'thread/goal/set' && params.status === 'active'), false)
+    releasePreparation()
+    assert.deepEqual(await starting, { threadId: ROOT_THREAD_ID })
+    const injection = boundary.requests.findIndex(({ method }) => method === 'thread/inject_items')
+    const activation = boundary.requests.findIndex(({ method, params }) => method === 'thread/goal/set' && params.status === 'active')
+    assert.ok(preparedAtRequestCount >= 1)
+    assert.ok(injection >= preparedAtRequestCount && activation > injection)
+    await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  })
+
+  await t.test('failed preparation prevents injection and activation and retains known-root containment', async () => {
+    const failure = new Error('Host could not retain the exact opening portions')
+    const terminations: GoalEpochStopContext[] = []
+    const boundary = new FakeGoalBoundary({
+      onGoalEpochIdentityMaterialized: async () => { throw failure },
+      onGoalTermination: async (context) => { terminations.push(context) },
+    })
+    await assert.rejects(boundary.startBoundedGoalEpoch(request({
+      initialContextText: 'These portion calls must not be injected after preparation fails.',
+    })), (error) => error === failure)
+    assert.equal(boundary.requests.filter(({ method }) => method === 'thread/start').length, 1)
+    assert.equal(boundary.requests.some(({ method }) => method === 'thread/inject_items'), false)
+    assert.equal(boundary.requests.some(({ method, params }) => method === 'thread/goal/set' && params.status === 'active'), false)
+    assert.equal(terminations.length, 1)
+    assert.equal(terminations[0]!.threadId, ROOT_THREAD_ID)
+    assert.equal(terminations[0]!.reason, 'turn_start_failure')
+    assert.ok(boundary.requests.some(({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID))
+    assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal, null)
+  })
+})
+
 test('root scientific data is appended as assistant history only before activation and refreshed on resume', async () => {
   const boundary = new FakeGoalBoundary()
   const initialContextText = '<root_data>{"orientation":"first","host_continuity":"first"}</root_data>'

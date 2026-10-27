@@ -2703,10 +2703,19 @@ Successful owner writes return exact changed treatment/membership facts and
 committed references; no automatic full orientation is appended to every call.
 Deliberate refresh and ordinary succession use the complete same-cut view.
 There is no delta-refresh API, consumption watermark or history-clearing
-mechanism. Measure the real initial provider request containing science,
-Strategy, corrections and proof attention together: complete tool-result paging
-does not make an oversized initial request usable. Faithful material exceeding
-physical capacity is an explicit supported-range limit, not a truncation license.
+mechanism. The Host's `opening-delivery.ts` now transports larger selected
+orientations as an explicitly partial initial item with exact header, ordered
+whole-treatment portions and a manifest through the existing private pager.
+The header retains complete Strategy, corrections, proof attention and other
+orientation fields; treatment portions retain enclosing qualifications and the
+authored order. All portions refer to the same selected snapshot, and original
+qualification-reference paths retain their meaning against that orientation.
+This is Host transport of owner-selected data, not a new scientific owner,
+relevance selection, consumption ledger or automatic synthesis. Measure the
+actual initial request and continuation behavior rather than crediting generic
+paging alone. Faithful material exceeding physical capacity still creates an
+explicit supported-range limit, not a truncation license. [Status](../../Status.md)
+separates source support, qualification, deployment and observed use.
 
 Independent proof attention includes every OPEN A1, including uncited or older
 Candidate revisions and truthful legacy-unspecified direction. Each includes

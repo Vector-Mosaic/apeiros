@@ -699,12 +699,14 @@ applies to every case. A truthfully unresolved mathematical question is
 different from a truncated body, an unavailable reference or unread
 material. Missing material must not be treated as fully encountered or
 filled with an invented interpretation. Recovery, narrowed reliance and
-unaffected inquiry follow the actual dependence. Faithful complete initial
-delivery does not by itself provide progressive delivery of an arbitrarily
-large account; paging later reads does not solve an oversized initial
-request. A physical capacity limit cannot silently justify removing
-qualifications, replacing mathematics with headlines, or claiming unlimited
-initial context. The delivery owner must carry that implementation limit.
+unaffected inquiry follow the actual dependence. The Host source now provides
+larger selected accounts through an explicitly partial initial item and exact
+header and whole-treatment portions. The private pager preserves the selected
+snapshot, qualifications and authored order; it does not decide what the
+executive understands or must investigate. [Status](../Status.md) keeps source,
+qualification, deployment and behavioral evidence separate. Physical capacity
+still cannot silently justify removing qualifications, replacing mathematics
+with headlines or claiming unlimited initial context.
 
 Likewise, the actual parent-to-child communication route and assignment
 custody can carry a correction, but do not prove its receipt, understanding

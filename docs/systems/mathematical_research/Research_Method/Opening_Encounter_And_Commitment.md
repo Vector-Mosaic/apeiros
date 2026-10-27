@@ -802,11 +802,14 @@ complete synthesis of all latent possibilities before succession.
 Existing orientation and retrieval contracts support the bounded executions,
 but do not perform scientific recognition, comprehension or readiness on the
 executive's behalf. The Host has no mathematical-review completion gate.
-Initial orientation currently uses a complete payload, with supported-range
-limits; later tool paging does not itself provide faithful progressive delivery
-of an oversized initial account. A delivery limitation cannot justify silent
-truncation, scientific deselection or invented content. The inheritance and
-implementation owners preserve that distinction and any needed delivery work.
+The Host source now connects larger initial accounts to exact retained header
+and ordered whole-treatment portions, preserving the selected meaning through
+its existing private pager. The initial item states what it does not contain;
+available, unread and incompletely delivered material remain distinct. This
+does not perform the executive's encounter, replace wider investigation or
+certify readiness. A delivery limitation still cannot justify silent truncation,
+scientific deselection or invented content. [Status](../Status.md) separates the
+source mechanism from qualification, deployment and observed scientific use.
 
 This design specifies governing behavior, not evidence that it is already
 deployed or that live executives enact it well. Scientific maintenance,

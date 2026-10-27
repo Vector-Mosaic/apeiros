@@ -439,13 +439,15 @@ accessible. The selected account available in several portions, some not yet
 examined, differs from a shorter generated account substituted for it. The
 second changes scientific exposure and needs its own justification.
 
-Current source delivers the selected initial orientation as a complete payload.
-It does not already implement automatic progressive encounter of an arbitrarily
-large initial account. Paging later tool results does not make an oversized
-initial request usable. When the selected design requires faithful larger
-delivery, that remains an implementation dependency rather than a capability to
-credit as already deployed. [Status](../Status.md) distinguishes the target,
-source and live behavior.
+The Host source now preserves a small selected orientation inline and provides
+larger accounts through exact header and ordered whole-treatment portions,
+using its existing private pager. The initial item explicitly identifies its
+partial delivery and the remaining portions; complete Strategy, enclosing
+qualifications, source-reference meaning and authored selection remain intact.
+This is transport, not automatic scientific encounter or a replacement account.
+It does not imply unlimited context, mathematical comprehension or an
+all-portions-read readiness gate. [Status](../Status.md) distinguishes this
+source capability, its qualification and deployment, and actual live use.
 
 Faithful scientific material exceeding physical capacity is a concrete
 supported-range limit. It is not permission to drop qualifications, replace

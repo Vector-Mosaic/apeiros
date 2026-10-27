@@ -830,12 +830,14 @@ owns those actual interfaces and limits. Positive encounter must use them for
 mathematical investigation rather than equating a search result or recorded
 link with recognition.
 
-The existing startup delivers the selected orientation as a complete payload;
-it does not already provide automatic faithful progressive delivery for an
-oversized initial scientific account. Paging later reads does not resolve that
-initial-delivery limitation. The inherited-account design specifies the
-scientific requirement; faithful large-input delivery remains an implementation
-question at its actual owner.
+The Host source now preserves a small selected orientation inline and supplies
+larger accounts through an explicitly partial initial item with exact header
+and ordered whole-treatment portions. The existing private pager carries the
+complete selected snapshot, including Strategy and qualifications; partitioning
+does not choose scientific significance or create a readiness gate. This source
+capability is distinct from its qualification, deployment and actual scientific
+use, as recorded in [Status](../Status.md). It does not establish automatic
+comprehension or remove the need for wider encounter.
 
 There is no Host-enforced full-review-completed gate to disable. The
 full-progression restriction is an instruction governing executive judgment.
