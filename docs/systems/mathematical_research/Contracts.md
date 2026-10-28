@@ -19,6 +19,41 @@ and schemas establish what is implemented. Tests and runtime establish what
 works. Historical Campaign, Card 11, qualification, receipt, and aggregate
 Mission artifacts remain provenance; they are not current contract owners.
 
+## Selected organization and supported contracts
+
+[Mission organization](Mission_Organization.md) owns the selected target of one
+continuing RH-wide Role1, substantially autonomous investigation executives,
+their researchers and helpers, and shared scientific ownership. Its
+[agent interfaces](Mission_Organization/Agent_Interfaces.md) and
+[concurrent change](Mission_Organization/Concurrent_Change.md) chapters specify
+the action meanings and responsibility boundaries that future executable
+contracts must preserve. They do not declare a new model-visible API, change a
+schema, install a role, or broaden a current caller's permissions.
+
+The request sets, root/Epoch bindings, direct-child grants and checkpoint
+effects below describe the currently implemented contracts. In particular,
+the nine-operation root console, one coordinating Executive Epoch, depth-two
+delegation and predecessor-grant/page revocation are current mechanisms, not
+permanent constraints on the selected organization. A Discovery Branch record
+is not an investigation appointment; an existing atomic checkpoint is not a
+generic responsibility-transfer operation.
+
+The target preserves one shared scientific Mission and Store/CAS while
+separating continuing work, current responsibility, working context and actual
+execution. Direct attributed contributions, scoped direction and independently
+managed succession require their actual caller/operation contracts. Exact
+permissions, native lifetime enforcement and the disposition of particular
+admitted operations remain applying design and implementation work. Existing
+operation identities, immutable references, dependency checks and result
+readback are useful foundations, not evidence that those extensions exist.
+
+Scientific interpretation, justified use, formal review, Admission, canonical
+mutation and public disclosure retain their distinct authorities. Neither a
+successful write nor a responsibility transition establishes mathematical
+truth, comprehension or downstream applicability. Promotion of the target
+does not authorize bypassing the supported contracts while their replacements
+remain unimplemented. [Status](Status.md) owns the actual implementation delta.
+
 ## Exact Evidence source navigation
 
 Deliberate ordinary Evidence reads add `source_navigation` inside the existing
@@ -105,13 +140,13 @@ change a verdict, admit a Candidate, or establish RH.
 
 ## Owner separation
 
-The successor uses one owner per semantic job:
+The currently implemented Mission uses one owner per semantic job:
 
 - Mission owns purpose, proof standard, non-goals, execution policy, lifecycle,
   the identities of its Strategy heads, and the independent enduring
   `scientific_context_id` binding.
-- Executive Epoch owns one period of coordinating authority and its
-  checkpoint/failure disposition.
+- The current Executive Epoch record owns one period of coordinating authority
+  and its checkpoint/failure disposition.
 - Context owns purpose-shaped scientific understanding and selection, with
   known omissions, restrictions, exact source roles, scoped dependency notices
   and optional independence treatment. It does not select Strategy.
@@ -207,7 +242,7 @@ status, or lifecycle authority.
 
 ## Exact Mission operation contract
 
-`MISSION_OPERATION_IDS` is exactly:
+The current `MISSION_OPERATION_IDS` declaration is exactly:
 
 ```text
 orient
@@ -800,6 +835,13 @@ when it remains useful.
 
 ## Checkpoint and recovery contract
 
+This is the current single-executive checkpoint and recovery contract. The
+selected [continuity and succession](Mission_Organization/Continuity_And_Succession.md)
+account distinguishes same-holder context renewal, effective replacement and
+scientific reorganization. It does not reinterpret this existing checkpoint as
+a role-scoped transfer or claim that current descendants already survive an
+executive replacement independently.
+
 A Continuation Checkpoint v2 persists exactly `schema_version`, `kind`,
 `checkpoint_id`, `mission_root`, `strategy_root`, `unresolved_pointers`,
 `predecessor_checkpoint`, `authoring_epoch_id`, and `project_commit`. Transitive
@@ -1027,11 +1069,14 @@ the operator cannot replace purpose, capabilities, authorization or mathematics.
 No authorized or bound epoch may remain at this transaction boundary. Existing
 formal Attempt intents/results remain their originally bound model on replay.
 The repository supplies no research token budget or hidden stop rule.
-Native delegation uses a depth-two V1 hierarchy. The root creates branch
-researchers; each researcher may create and directly synthesize whatever
-depth-two leaf-helper portfolio its branch needs. Leaf helpers cannot spawn, the
+The current native delegation contract uses a depth-two V1 hierarchy. The root
+creates branch researchers; each researcher may create and directly synthesize
+whatever depth-two leaf-helper portfolio its branch needs. Leaf helpers cannot spawn, the
 Mission boundary independently contains any depth-three spawn/thread event, and
 there is no repository lifetime worker-count ceiling.
+The selected organization does not preserve that native depth as a scientific
+hierarchy, but its implementation requires an explicitly supported replacement;
+these current enforcement checks are not disabled by documentation promotion.
 
 [Private operational or separate-project material omitted.]
 

@@ -11,6 +11,11 @@ owners, operating protocol, security boundaries or implementation documentation.
 [Vocabulary](Vocabulary.md#cumulative-research-meaning) owns the shared meanings;
 [Research Protocol](Operations/Research_Protocol.md) and the
 [scientific instructions](Instructions/AGENTS.md) apply them.
+The [Mission organization](Mission_Organization.md) applies these principles to
+continuing RH-wide and investigative responsibilities, their autonomy,
+communication, succession and execution. It is a connected architectural
+account, not a replacement for the mathematical method or a claim of live
+implementation.
 
 ## The central hypothesis
 
@@ -215,9 +220,13 @@ follows the mathematical job; extensive or full reconstruction remains available
 without a universal progression prerequisite. This does not authorize a
 latest-summary shortcut or narrow task-only retrieval.
 
-The opening and maintenance arrangement does not settle every wider orchestration
-choice. Operational units, allocation, role boundaries, checkpoint policy and
-backend compaction retain their actual owners. The separate conditional
+The opening and maintenance arrangement does not itself settle wider
+orchestration. The selected [Mission organization](Mission_Organization.md) now
+defines continuing investigative responsibility, Role1's RH-wide work and the
+relationship among roles, contexts, succession and concurrent scientific work.
+Its concrete scope permissions, resource allocation and native enforcement
+retain the explicit remaining decisions there; current checkpoint and backend
+compaction mechanisms remain facts at their implementation owners. The separate conditional
 historical-advisory procedure remains applicable to its own decisions; it does
 not limit the opening's broader encounter. Implementation, faithful large-input
 delivery and actual behavioral effectiveness remain distinct questions.

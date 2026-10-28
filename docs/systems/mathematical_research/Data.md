@@ -50,6 +50,17 @@ revision, and Admission Decision. Validation reads but does not rewrite it.
 
 ## Successor Mission Store
 
+This inventory describes implemented records and their actual compatibility
+contracts. The selected [Mission organization](Mission_Organization.md) retains
+one shared Mission and scientific Store/CAS; independent investigations and
+participant contexts do not create per-investigation database copies. Its
+distinctions between continuing investigation, mandate, current holder,
+historical authorship and execution are accepted meanings, not claims that new
+tables, schemas or transfer records already exist. A current Discovery Branch
+record is not an appointment of investigative responsibility. Concrete storage
+representation remains with the implementing owner and must preserve those
+meanings without replacing the existing scientific owners.
+
 Each Mission workspace has one SQLite database and one Evidence CAS. The
 inherited asymptotic foundation introduces schema `10` / root-digest `6`.
 Cumulative-research integration now selects schema `12` while retaining
@@ -595,7 +606,7 @@ one-hop target set before slicing pages and emits its native v1 integer
 continuation. Revisionless selectors, schema9/root5, migrated root5 historical
 rows, and explicit legacy compatibility routes retain exhaustive fallback; an
 integer cursor by itself does not select that fallback.
-Later executive writes remain invisible to that continuation but are visible
+Later owner writes remain invisible to that continuation but are visible
 to a later fresh query. Results carry exact handles, trust and match/edge
 provenance, cut and scope, continuation, omissions, and bounded coverage
 meaning.
@@ -603,9 +614,9 @@ meaning.
 The fixed-cut result is not persisted as another Mathematical Research owner,
 but any model-visible tool result becomes part of the specialist's protected
 Codex/App Server thread history under Workstation Control custody. Ending a
-caller/Epoch stops its live reads, not existing conversation history. All workers
-may request source bodies; protected thread retention and no-public-disclosure
-handling remain unchanged.
+caller/Epoch under the current implementation stops its live reads, not existing
+conversation history. All workers may request source bodies; protected thread
+retention and no-public-disclosure handling remain unchanged.
 
 Migration `0010` adds ordinary indexes for these existing authoritative rows;
 they are not another historical witness or query-state owner. The implementation
@@ -618,6 +629,13 @@ ordinary indexes; owner authority remains unchanged. Deployment and live
 activation remain separate decisions.
 
 ## Raw capture and Evidence CAS
+
+The Epoch/root/lineage bindings below are the current custody contract. Target
+continuity and current supervision are distinct from original creation and
+authorship; they do not rewrite provenance or by themselves add access to
+uncaptured predecessor plaintext. Any new cross-context custody route must
+establish its actual authority and exact material rather than infer either
+from a successor's appointment.
 
 A raw capture contains factual provenance and one or more readable artifacts.
 Artifact bytes are content-addressed. A digest deduplicates bytes only; it does

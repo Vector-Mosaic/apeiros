@@ -13,9 +13,9 @@ for autonomous work on RH. It must:
 
 1. bind one durable Mission to an exact owner-rooted or system-rooted
    effects envelope;
-2. let one Goal-mode coordinating Codex Executive Epoch embody
-   autonomous Strategy and select and continue mathematical work inside that
-   envelope;
+2. support one continuing RH-wide Role1 and independently led investigations
+   with their researchers and helpers, carrying their actual scoped authority
+   and continuing work across changes of context or responsible agent;
 3. automatically supply broad Mission-wide scientific Context independently
    of Strategy and give each delegated role the useful parent question and
    exact interfaces for its job, with lossless discovery beyond the maintained
@@ -39,8 +39,10 @@ for autonomous work on RH. It must:
 9. fail closed before any unbound provider, network, canonical, destructive,
    public, or other external effect.
 
-The unit of work is one autonomous Mission. A build card, verification target,
-or historical receipt is only a checkpoint.
+The continuing undertaking is one autonomous Mission. Investigations and
+assignments are revisable scientific units within it; an Epoch or conversation
+does not define their mathematical scope. A build card, verification target
+or historical receipt is only bounded engineering evidence.
 
 ## Present truth and non-goals
 
@@ -819,7 +821,27 @@ Mathematical Research owns:
   owns or persists mathematical meaning; and
 - the sole preparation route into canonical Admission.
 
-### Coordinating Codex and subordinate control
+### Continuing scientific responsibilities and shared control
+
+The selected target separates Role1's sustained RH-wide mathematical strategy
+from investigation executives' continuing investigative responsibility. Each
+has an independently managed context and execution boundary; researchers and
+helpers remain connected to continuing assignments and current supervision
+rather than being scientifically owned by their creator's conversation.
+The [organization account](../../Mission_Organization.md) owns this design,
+including visibility, autonomy, cross-level communication, transfer and
+concurrent change. The [Host design](../../../workstation_control/Architecture/RH_Participant_Hosting.md)
+owns its execution application.
+
+There is one shared scientific Mission and shared Core/Store/CAS. Direct
+attributed contributions preserve mathematics without making Role1 a save or
+message relay. Their preservation does not certify an interpretation, adopt a
+downstream use or change a commitment. Current responsibility determines
+permitted direction; original authorship and native lineage remain truthful.
+The shared owners enforce identities, authority and consequential transitions;
+they do not decide mathematical value or add another strategic supervisor.
+
+### Current coordinating executive and subordinate control
 
 [Private operational or separate-project material omitted.]
 
@@ -1051,12 +1073,24 @@ Owner-only actions remain owner-only where governing policy says so, including
 final shared-infrastructure destruction and public disclosure of a purported
 complete RH result. System policy cannot silently manufacture those rights.
 
-## One target topology
+## Shared target topology and current substrate
 
-The target uses existing owners rather than parallel mechanisms:
+The target extends the existing scientific and execution owners rather than
+creating independent science stores for each investigation. Role1 sustains the
+overall undertaking while investigation executives sustain their inquiries;
+any level can develop mathematics that changes the wider position. The shared
+owner makes effective responsibility explicit, and the Host enforces that
+relationship without treating native root status as unlimited authority.
+Succession can preserve warranted assignments and results without leaving a
+former holder able to issue new direction. Exact new record shapes, scoped
+operation permissions and concrete admitted-effect dispositions still require
+their applying contracts.
+
+The current single-executive substrate supplies these reusable owners and
+implemented boundaries:
 
 - the canonical RH state and validator remain the only mathematical authority;
-- one coordinating Codex task is the target adaptive Mission executive and
+- one coordinating Codex task is the implemented adaptive Mission executive and
   normal semantic control surface;
 - checkpointed, replaceable Goal-mode Executive Epochs carry that role, while
   one nonsemantic Mission Host reuses the existing Workstation Codex runtime
@@ -1067,8 +1101,8 @@ The target uses existing owners rather than parallel mechanisms:
 - one content-addressed Store/CAS path owns immutable raw captured bytes while
   Evidence owns independently correctable interpretation;
 - Mission, Discovery Branch, one Mission-wide Strategy lineage, first-class
-  Context, Evidence, and Candidate are the complete active noncanonical semantic
-  owners;
+  Context, Evidence, and Candidate are the current active noncanonical semantic
+  owners; a Branch record alone does not appoint an investigation executive;
 - the opportunity portfolio and owner-delta panorama are read-only projections
   that may be regenerated or deleted without knowledge loss;
 - research bet, creativity operator, residue, synthesis, collision, historical
@@ -1655,6 +1689,14 @@ success establishes access, not improved scientific judgment.
 
 ### Mission and Executive Epoch
 
+This section documents the current Mission and single-executive record
+contracts. The selected organization distinguishes enduring work, developed
+mandate, current holder, working context and execution. Its scoped effective
+transfers must not be inferred from these existing Epoch fields or from native
+root ancestry. The [continuity account](../../Mission_Organization/Continuity_And_Succession.md)
+owns those target relationships; new persisted representations remain applying
+design.
+
 A Mission revision binds at least:
 
 - Mission id and revision;
@@ -1788,8 +1830,10 @@ material to this existing Mathematical Research capture path before destructive
 cleanup. Native work receives no fabricated Session/Attempt ancestry. A formal
 Attempt remains in Workstation Control's effect and artifact custody and enters
 this path only through a verified result-envelope/artifact binding. Authentic
-late output may be captured factually after its producing epoch closes, but only
-an authorized current executive may interpret it.
+late output may be captured factually after its producing epoch closes. Under
+current console permissions, only an authorized current executive may interpret
+it. The target's direct scoped contributions retain this custody/interpretation
+distinction without making original parentage permanent current authority.
 
 Raw captured material begins pending. Evidence source locators identify the
 exact covered material. An optional, revisable
@@ -1832,8 +1876,12 @@ Context contains no Session identity, packet or rendered prompt, provider or
 resource reservation, exhaustive corpus catalog, consumption history, or
 research budget. Available material is derived; supplied material belongs to an
 assignment or formal Session; inspected is an actor assertion; genuinely
-relied-on material is an executive-authored Context dependency. Only adopted
-reliance drives local invalidation. Formal Sessions reference exact Context
+relied-on material is, under current authoring permissions, an executive-authored
+Context dependency. Recorded current-sensitive dependencies drive mechanical
+checking; they do not establish the full reach of an actual mathematical
+correction. The responsible agents examine consequential dependence, including
+dependence not yet represented in those records, before affected reliance.
+Formal Sessions reference exact Context
 revisions and never own or create them. Frozen manifests are derived only for a
 selected formal Attempt, Admission review, reproduction, or external-review job.
 
@@ -2078,6 +2126,13 @@ Campaign Branch.
 
 ### Mission-wide Strategy
 
+The following is the current single-executive Strategy record and operation
+contract. The selected organization retains coherent Mission-wide commitment
+under Role1 and distinct investigative judgment; it does not infer a parallel
+Strategy schema or new permissions from this existing record. Its
+[authority account](../../Mission_Organization/Authority_And_Investigative_Autonomy.md)
+governs how those responsibilities interact.
+
 One Mission-wide Strategy revision binds the integrated comparison across all
 affected serious opportunities: exact causal inputs and their
 decision-consequences; only serious displacing or complementary alternatives
@@ -2205,6 +2260,16 @@ lane. Ordinary executive reasoning or native delegation creates no Session or
 Attempt. A digest identifies bytes, not mathematical meaning or sufficiency.
 
 ## Autonomous Mission lifecycle
+
+The following lifecycle is the current implemented single-executive route.
+Its one active Executive Epoch, root-bound console and paging, terminal
+checkpoint and native descendant handling do not implement the selected
+independent Role1/investigation arrangement. That arrangement preserves the
+same science and custody meanings while requiring scoped responsibility and
+lifetime support through the [agent interfaces](../../Mission_Organization/Agent_Interfaces.md)
+and [succession account](../../Mission_Organization/Continuity_And_Succession.md).
+Current executable commands must not be repurposed as generic appointment or
+transfer operations before their actual contracts support those effects.
 
 ### Establish and activate
 
@@ -2382,8 +2447,11 @@ Only genuinely new exact meaning is written. A summary, known duplicate,
 unsupported analogy, unchanged meaning, or No-Result without independent
 residue is a semantic no-op with no revision or queue entry. Workers may propose
 bridges, translations, recombinations, obstructions, circularity attacks, or
-orthogonal hooks, but only the coordinating executive performs applicable
-Context collision and authors durable meaning.
+orthogonal hooks. In the current console mapping, only the coordinating
+executive performs the owner writes for applicable Context collision and
+durable interpretation. This mapping is not the selected target's limit on
+direct attributed contributions; scientific integration and current commitment
+remain separately accountable under that target.
 
 A worker-produced Strategy-shaped result remains a proposal and cannot revise
 Strategy until the coordinating Codex authors or explicitly approves the
@@ -3091,6 +3159,16 @@ causal trace. Ready structural mechanics, qualified research behavior and
 production introduction are separate claims.
 
 ## Current implementation boundary
+
+The selected [Mission organization](../../Mission_Organization.md) is not
+implemented by this source inventory. Existing captured assignments/results,
+shared worker reads and exact operation recovery are reusable capabilities;
+they do not establish Role1 plus independently led investigations, scoped
+current-holder transfer, warranted worker survival across executive replacement,
+or all-depth model-visible inspection of ongoing work. The new target preserves
+one shared Store/CAS and the existing proof constitution while changing those
+responsibility and lifetime relationships. Documentation publication supplies
+neither new runtime permissions nor deployment evidence.
 
 The direct successor's current source route has:
 

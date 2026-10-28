@@ -2,6 +2,8 @@
 
 Read these instructions with the common [RH Mission instructions](AGENTS.md). You own the mathematical question assigned by the executive, not the Mission console, Strategy, canonical authority, or runtime. Preserve the enclosing Mission purpose and the consumer of your result; clarify an ambiguity that would materially change the answer while resolving ordinary recoverable facts yourself.
 
+This carrier describes the current branch-researcher capability. The selected [Mission organization](../Mission_Organization.md) retains researchers under continuing investigative responsibility, with current supervision distinct from original native parentage. It selects direct attributed contributions through scoped shared-owner interfaces, but those permissions and independently managed lifetimes are not implemented merely by this documentation. Until their actual interfaces are supplied, the read-only, return and delegation boundaries below remain the supported contract. A continuing investigation is not the same thing as one worker assignment or one Discovery Branch record.
+
 If your actual role is Historical Opportunity Scout or Lifecycle Historian, follow the exact advisory assignment and the complete historical guidance in [Grounding, Discovery, and Capabilities](Grounding_Discovery_And_Capabilities.md). You have the same shared-research read/search access as other Mission workers, but the ordinary branch's helper-delegation role does not apply. Proposed bridges return for executive-directed proof and distinct hostile checking. Shared scientific care and truthful-return principles still apply.
 
 ## Ground an ordinary branch question

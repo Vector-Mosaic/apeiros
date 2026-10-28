@@ -16,6 +16,16 @@
 
 ## Current application surfaces
 
+The selected [Mission organization](Mission_Organization.md) separates sustained
+RH-wide Role1 responsibility from autonomous investigation executives and their
+researchers/helpers. That target is not the current runtime described here.
+The single root, root-only ordinary semantic console, depth-two native delegation,
+Epoch-bound pages and whole-Goal checkpoint lifecycle below remain implemented
+behavior. The target's scoped contributions, current supervision and independent
+participant succession require their own implementation; documentation does not
+grant those effects through existing tools. [Status](Status.md) distinguishes
+this role target from the separately completed opening implementation.
+
 Ordinary exact Evidence reads now expose their selected revision's ordered
 recorded source handles and literal scopes. Following a source remains a
 deliberate authorized read; startup/search do not gain raw material or an
@@ -133,15 +143,16 @@ The former Campaign slot is not an active execution contract.
 
 ## Noncanonical Mission behavior
 
-One explicit owner creates or opens one disposable Mission workspace. The
-workspace holds separate revision heads for Mission, Context, raw capture,
-Evidence meaning, Candidate, Discovery Branch, Strategy, Continuation
+In the current implementation, one explicit owner creates or opens one
+disposable Mission workspace. The workspace holds separate revision heads for
+Mission, Context, raw capture, Evidence meaning, Candidate, Discovery Branch,
+Strategy, Continuation
 Checkpoint, and optional formal Session state plus exact references and result
 binding to a Workstation-owned concrete Attempt. The Store derives identity,
 authority, ordering, timestamps, digests, and storage details; the model
 supplies mathematical meaning and decisions.
 
-The model-visible semantic surface has exactly nine operations:
+The current root's model-visible semantic surface has exactly nine operations:
 
 | Operation | Job |
 |---|---|
@@ -242,8 +253,8 @@ them.
 
 ## Adaptive research and learning
 
-The coordinating executive may do useful work itself or create whatever branch
-researcher portfolio serves the current mathematical frontier. A material
+The current coordinating executive may do useful work itself or create whatever
+branch researcher portfolio serves the current mathematical frontier. A material
 change in capability prompts consideration of consequences across the Mission,
 including unselected history, before a particular old connection is already
 suspected. Known interfaces can route exact retrieval; genuinely unlinked
@@ -350,25 +361,23 @@ sources. A fresh child receives its actual assignment and role-shaped exposure,
 not the full executive panorama merely by inheriting developer instructions.
 Final admitted-result closeout retains its narrower, separate instruction path.
 
-The retained full-progression implementation delivers release-owned executive
-instructions plus current-head discovery and the existing retained-history
-inventory, search, exact-read and traversal routes. Its instruction policy
-requires grounding in Mission, complete Strategy and independent Context,
-followed by the full scientific progression in manageable pieces while forming
-a plan. The initial scientific payload is bounded and does not include the
-whole archive. Same-Goal resume and compaction recover retained grounding rather
-than automatically beginning another fresh opening.
+The [selected executive opening](Research_Method/Executive_Opening.md) requires
+substantive inheritance, independent command, positive wider encounter and
+warranted commitment. It replaces the former universal full-progression
+prerequisite. Extensive or full historical reconstruction remains available for
+its scientific purpose; same-Goal resume and compaction recover continuing
+grounding rather than automatically beginning a fresh opening.
 
-The newly [selected target opening](Research_Method/Executive_Opening.md)
-replaces that universal progression prerequisite in the governing documentation
-with substantive inheritance, independent command, positive wider encounter
-and warranted commitment. Extensive historical reconstruction remains available
-for its actual scientific purpose. Source-document promotion does not change
-the already installed release or demonstrate that the new behavior occurred.
-[Status](Status.md#selected-executive-opening--october-27) owns that delta,
-including the remaining initial-delivery implementation question. Existing
-retrieval mechanisms support much of the target; their availability and focused
-tests establish neither comprehension nor better live research decisions.
+Source `0000000000000000000000000000000000000000` implements the release-owned
+instruction change and faithful larger initial delivery through the existing
+root/Epoch-bound private pager. Qualification, installation and observed
+same-Goal resume are recorded in
+[Status](Status.md#selected-executive-opening--october-27). Those completed
+effects are separate from the newly selected role organization. The delivered
+scientific payload does not automatically expand the entire archive or judge
+readiness. Availability, exact delivery and focused tests do not by themselves
+establish comprehension, adequate wider encounter or better research decisions;
+behavioral observations retain their actual scope at Status.
 
 An explicitly paired Evidence result and already-authored unfinished scientific
 treatment may use narrow same-transaction publication with necessary automatic
@@ -564,6 +573,12 @@ researcher refreshes current owner state and explicitly reissues it only when
 the operation remains warranted.
 
 ## Continuation, recovery, and stopping
+
+These are the current single-executive Host and Epoch effects. The target
+[continuity and succession](Mission_Organization/Continuity_And_Succession.md)
+arrangement preserves continuing investigations and warranted assignments
+across scoped replacement; it is not already supplied by this whole-Goal
+checkpoint or by resuming the same Goal after suspension.
 
 The executive checkpoints when compact continuity anchors and unresolved
 pointers will preserve a useful handoff. The model supplies the closed empty

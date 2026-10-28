@@ -19,6 +19,27 @@ role/guide routes apply the maintained framework to this scientific protocol.
 They preserve mathematical judgment and the existing owner boundaries, not
 repository engineering workflow or additional mandatory records/checks.
 
+The selected [Mission organization](../Mission_Organization.md) distributes
+these scientific responsibilities across one continuing RH-wide Role1 and
+continuing investigation executives with researchers and helpers. Role1
+integrates the wider mathematical position and commitments; executives direct
+and integrate their investigations with substantial judgment. This division
+does not reserve global mathematics to Role1 or reduce investigators to
+executors of a fixed proof plan. Findings at any level can change the wider
+position, while authority to change a commitment remains distinct from the
+truth or significance of the finding.
+
+The concrete tool, root/child, Epoch, paging, review and checkpoint procedures
+in this protocol describe the currently supported single-executive runtime.
+They retain their exact effects until replaced through their owners. They do
+not redefine the selected target as one perpetual scientific root, confer
+new write rights through documentation, or establish that scoped succession
+and independent investigative lifetimes are implemented. The target's full
+[interfaces](../Mission_Organization/Agent_Interfaces.md),
+[concurrent-change account](../Mission_Organization/Concurrent_Change.md) and
+[succession](../Mission_Organization/Continuity_And_Succession.md) govern that
+development; [Status](../Status.md) owns implementation and observation truth.
+
 Historical Campaign protocols and receipts preserve what earlier work did.
 They do not impose current lane counts, budgets, waves, predictions,
 qualification gates, or closeout receipts.
@@ -143,9 +164,10 @@ and Lifecycle Historian. Repository source and the current selected/bound
 Mission release implement their read-only Mission capability; [Status](../Status.md)
 owns exact release, runtime, activation, and use truth. The roles are ordinary temporary
 assignments, not persisted entities, coordinators, writers, proof authorities,
-monitors, queues, or standing workers. The executive remains the sole
-integrator and keeps the full nine-operation Mission console; the target
-specialists use the same default full shared-research reader as other Mission
+monitors, queues, or standing workers. In the current implementation the
+executive performs their owner interpretation and keeps the full nine-operation
+Mission console; the supported specialists use the same default full
+shared-research reader as other Mission
 workers. Their advisory Context and assignment focus the work, not source access.
 
 Alongside its own substantive fresh-epoch opening encounter above, the executive
@@ -200,11 +222,19 @@ preselecting historical candidates. A Scout return remains captured plaintext
 advice and cannot mutate an owner. Before the executive relies on a Scout
 proposal for a consequential lifecycle decision, a separate Lifecycle
 Historian tests the decision and its retained lineage. A promising bridge then
-goes to an ordinary proof worker and a separate hostile checker. Only the
-executive may interpret those returns into Context,
+goes to an ordinary proof worker and a separate hostile checker. Under the
+current console permissions, only the executive may interpret those returns into Context,
 Evidence, Branch, Candidate, Strategy, checkpoint, closeout, or successor
 meaning; the advisory sequence creates no automatic owner mutation or
 successor gate.
+
+In the selected organization, useful attributed contributions may be preserved
+directly under scoped owner authority. Their preservation does not adopt every
+proposed use or transfer investigative or Mission-wide direction to an adviser.
+The responsible executive and Role1 still examine the consequences within
+their respective responsibilities; neither must retype the contribution to
+make that integration accountable. Exact new operation permissions remain
+applying design rather than an exception to the current console contract.
 
 ## Select deliberately different bets
 
@@ -213,7 +243,8 @@ capacity, including zero. Diversity is semantic, not cosmetic. Bets should
 differ in the assumption attacked, representation used, source leverage,
 construction mechanism, falsifier, composition route, or independence purpose.
 
-The executive may work directly or create branch researchers. For a serious
+In the current execution arrangement, the executive may work directly or create
+branch researchers. For a serious
 branch, the ordinary functional pod is one researcher plus two leaf helpers it
 creates: an alternative constructor and a hostile checker. This is not a quota;
 the researcher may skip, reuse, or enlarge its helper portfolio when the
@@ -264,7 +295,10 @@ and indispensable ground. Do not manufacture a Context per worker. Exploratory
 work needs no Context merely because it ran; if an exploratory result becomes
 consequential, record the relevant question-shaped Context before relying on it.
 
-Do not ask a worker merely to “solve RH.” Do not force every worker to repeat
+For a bounded delegated assignment, do not merely ask a worker to “solve RH.”
+Give it a usable mathematical purpose; this is not a prohibition on Role1's
+RH-wide responsibility or an investigation's legitimate global inquiry.
+Do not force every worker to repeat
 the same background or incumbent approach.
 
 ## Context and creativity
@@ -435,7 +469,7 @@ The [composition and correction account](../Research_Method/Composition_And_Corr
 distinguishes actual content, justified role and changed investigative reason.
 Scientific Context evolves independently of which opportunity Strategy selects next.
 
-Then use `record_strategy` for one coherent Mission-wide judgment. Strategy
+In the current console, use `record_strategy` for one coherent Mission-wide judgment. Strategy
 must compare serious alternatives, explain selected/rejected bets, record
 causal learning from successes and failures, state creativity treatment,
 identify reconsideration/reversal/revival conditions, and choose `continue`.
@@ -450,6 +484,16 @@ for completeness.
 Strategy is qualitative. It has no numeric score, progress percentage,
 mandatory ranking formula, wave count, cumulative research budget, or automatic
 continuation rule.
+
+Under the selected organization, Mission-wide commitment belongs to Role1
+within the actual governing authority, while investigation executives can
+develop their questions and methods within their mandates. A proposed
+reframing that changes the wider undertaking needs its competent decision;
+local inquiry need not seek approval for every mathematical step. The
+[authority and autonomy account](../Mission_Organization/Authority_And_Investigative_Autonomy.md)
+preserves both informed disagreement and a coherent effective direction.
+This does not introduce parallel Strategy schemas or turn a researcher return
+into an automatic Mission-wide decision.
 
 ## When to use formal execution
 
@@ -488,6 +532,12 @@ effectful repair, test, deployment, or Mission-control action.
 
 ## Checkpoint and successor
 
+The following is the current single-executive checkpoint contract. Its
+terminal Epoch handoff is not the generic target contract for every change of
+context or responsible agent. Target succession preserves continuing work
+and current developed mandates at the affected responsibility; it does not
+require routine closure of unrelated investigations or warranted descendants.
+
 Checkpoint when compact continuity anchors and unresolved pointers will
 preserve a consequential handoff, before an intentional handoff, or before a
 risky operational stop. First persist Evidence, Branch posture, Candidate/A1
@@ -515,6 +565,13 @@ an admitted result instead requires the exact closeout-only Strategy reaction
 before terminal checkpoint.
 
 ## Potential proof or disproof
+
+The scientific claim, independent-review and Admission obligations in this
+section remain in force across the selected organization. Its exact direct-child
+bindings and inactive canonical-writer procedure are the currently supported
+mechanisms. Role1's wider view, a change of supervisor or a new native context
+does not erase actual authorship or exposure, confer Admission powers, or
+substitute organizational rank for a mathematical argument.
 
 State the strongest mathematical reach warranted by the exact hypotheses,
 domain, normalization, dependencies, and composition. Before intentionally

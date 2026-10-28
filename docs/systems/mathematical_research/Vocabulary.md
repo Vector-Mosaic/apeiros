@@ -49,8 +49,10 @@ The terms form three connected groups:
 1. **Mathematical authority:** Canonical Mathematical Item, Proof Program,
    Admission, Evidence Item, Exact Refutation, and No-Result.
 2. **Non-authoritative research work:** Discovery Branch, Strategy Item,
-   Candidate, Context, conditional Research Session, Mission, Executive Epoch,
-   and Mission Host. Historical Opportunity Scout and Lifecycle Historian are
+   Candidate, Context, conditional Research Session, Mission, continuing
+   investigation, Role1, investigation executive, current responsibility,
+   effective succession, the current Executive Epoch record, and Mission Host.
+   Historical Opportunity Scout and Lifecycle Historian are
    named advisory assignment modes, not peer entities. Opportunity, research
    bet, creativity operator, mathematical residue, cross-result synthesis,
    targeted historical recovery, and productive progress are subordinate roles
@@ -306,12 +308,17 @@ strength inflation.
 
 Purpose-shaped Context preserves the relied-on native assignment question and
 indispensable ground. Exact plaintext native collaboration exposed by the
-pinned runtime, including returned worker output, plus exact root material
+pinned current runtime, including returned worker output, plus exact root material
 explicitly adopted for interpretation from a labeled channel such as
 `web_search` or `shell`, is preserved in an immutable raw-capture lineage before
 mathematical judgment. The pinned V1 boundary preserves readable leaf
 assignments and attributable returned plaintext output. Root adoption is
 selective and does not inventory every tool result.
+Those are current custody mechanics, not a restriction that the selected
+organization must route every contribution through Role1. Direct attributed
+contribution under scoped authority remains distinct from custody,
+interpretation, integration, current direction and Admission; exact future
+participant permissions belong to the applying interface contract.
 A raw capture is untrusted, uninterpreted material with only mechanically
 established custody and provenance; it is not itself a global mathematical
 verdict. One capture may yield zero, one, or several Evidence Items, each
@@ -499,11 +506,17 @@ reconsideration, reversal, and revival conditions. **Strategy** is a controlled
 shorthand in the Mission context. It references mathematical failures,
 residue, Candidates, and sources in their owners rather than copying them.
 
-The coordinating Codex task is the adaptive actor that authors and revises
-Strategy judgments. Strategy revisions, not task transcript, model memory,
+Role1 is responsible for the selected organization's integrated Mission-wide
+commitments. Investigation executives exercise substantial judgment within
+their purposes, and their findings can change that wider judgment; they do not
+create competing Mission-wide Strategy authorities. The current implementation
+combines these responsibilities in one coordinating Codex task, which authors
+and revises Strategy. Exact future operation permissions remain applying work.
+Strategy revisions, not task transcript, model memory,
 controller state, or provider output, remain the durable non-authoritative
-semantic owner of those decisions. A worker Strategy output is a proposal until
-the coordinating Codex authors or explicitly approves the Strategy revision.
+semantic owner of those decisions. A worker proposal does not enact a wider
+commitment merely by being contributed. Current root authoring and future
+scoped direction retain their actual authority and effect boundaries.
 
 Ordinary current Strategy continuation is only `continue`. The private exact
 admitted-result reaction alone authors a new `closeout`, with Store binding it
@@ -587,7 +600,8 @@ Those facts govern later verification, not triage. The historical fact that a
 revision made the claim is immutable, while a later revision may explicitly
 correct or demote current reach without erasing the earlier revision or A1.
 
-One role-disjoint direct-child **Candidate A1 triage reviewer** may inspect the
+One role-disjoint **Candidate A1 triage reviewer**, bound as a direct child in
+the current runtime, may inspect the
 exact frozen Candidate revision and the transitive mathematical owner revisions
 that Candidate actually cites, while remaining free to read/search additional
 shared research and preserve the exact sources it uses. Its formal work is `usage`,
@@ -646,7 +660,7 @@ omitted record.
 For enduring Mission-wide use, Context preserves the parent questions,
 surviving mathematical capability, scoped exclusions and non-exclusions,
 uncertainty and useful interfaces independently of current Strategy selection.
-The executive maintains scientific distinctions, not one entry per retained
+The responsible scientific author maintains distinctions, not one entry per retained
 owner. A scientific treatment is a purpose-local account inside Context, not
 a separate task, lifecycle, status owner or memory authority. Correction,
 replacement and genuine synthesis evolve the account; a generalization
@@ -693,7 +707,11 @@ file-backed Context package is staged only for an explicitly selected formal
 Attempt or another separately authorized fixed-input job. Retrieval
 that deepens the same bet is ordinary cognition; a material change to question,
 Branch, Strategy purpose, proof strength, independence design, selected bet, or
-authorized envelope returns to the executive for reframing. Historical Context
+authorized envelope requires examination at the responsible scope. An
+investigation executive can reframe within its developing mandate; a change
+to wider commitments belongs with Role1. This is not a requirement that every
+local reformulation obtain Role1's approval. Current authoring permissions
+remain those of the implemented console until replaced. Historical Context
 revisions remain immutable while corrections or current views narrow or restore
 applicability. Automatically exposed scientific understanding remains distinct
 from a Strategy allocation and from the retained archive. A deeper reference
@@ -742,10 +760,13 @@ historical delta is a valid return. An analogy without an exact interface and
 falsifier is not a finding.
 
 **Truth and non-claim boundary.** A Scout finding is untrusted advisory
-material. It is not Evidence, synthesis, proof, Strategy, a revival, or a
-decision to pursue work. It cannot write any owner, coordinate another worker,
-certify its own proposal, checkpoint, close out, or acquire canonical or
-public-effect authority.
+material. It is not, by its existence, integrated Evidence, synthesis, proof,
+Strategy, a revival, or a decision to pursue work. The advisory role cannot
+certify its own proposal, direct research, checkpoint, close out or acquire
+canonical or public-effect authority. Current Scout permissions do not include
+semantic owner writes. The selected target's attributed contribution interface
+must preserve the distinction between contributing an examinable interpretation
+and enacting its use; exact role-to-operation permissions remain applying work.
 
 **Distinctions and relationships.** A synthesizer receives already selected
 items and asks how they relate; the Scout searches for the previously
@@ -788,9 +809,12 @@ source families, fields, pages, omissions, and boundary of any completeness
 claim.
 
 **Truth and non-claim boundary.** The Historian advises; it does not decide.
-It cannot certify mathematics, author or persist Strategy, alter Context or
-Evidence, direct researchers, checkpoint, stop, suspend, or close out the
-Mission. A historical relationship is not current applicability merely because
+It cannot certify mathematics, enact Mission Strategy, direct researchers,
+checkpoint, stop, suspend or close out the Mission. Current Historian
+permissions also exclude Context and Evidence writes. Future attributed
+contribution remains advisory rather than consumer integration or direction;
+the precise allowed operations require their scoped contract. A historical
+relationship is not current applicability merely because
 the Historian recovered it.
 
 **Distinctions and relationships.** The Scout discovers an opportunity nobody
@@ -869,22 +893,31 @@ policy and does not make formal execution a prerequisite for native research.
 
 ### Mission
 
-**Purpose.** Bind one durable research objective and execution policy across
-executive reasoning, optional formal Sessions, and replaceable Executive
-Epochs without creating a second proof authority.
+**Purpose.** Preserve one continuing research undertaking and usable
+accumulated mathematical position across distributed work and changing agents,
+without creating a second proof authority.
 
-**Definition and scope.** A Mission is a direct noncanonical owner of project
-and coordination identity, lifecycle, purpose, proof standard, non-goals,
-closeout conditions, fixed provider/model policy, baseline and selected
-capabilities, network/filesystem containment, and current Strategy-head
-identity, together with an explicit independent binding to its enduring
-scientific Context when bound. That relationship identifies the Context's
-purpose; the executive still authors its scientific content and Strategy still
-selects attention. An unbound Mission does not choose a Context by title or
-recency. It may span several Proof Programs, Discovery Branches, optional
-formal Sessions, and any number of checkpointed Executive Epochs useful to the
-objective. At most one effective autonomous Mission may be active for a project
-and coordination epoch.
+**Definition and scope.** The Mission is the continuing attempt to understand
+and resolve its theorem target within its authorized objective, proof standard,
+non-goals and execution envelope. Its selected RH organization has one Role1
+and a variable set of continuing investigations, with executives, researchers
+and helpers contributing to one shared scientific position. Unity does not
+require one favored proof architecture or one conversation. Competing
+conditional approaches can coexist; organizational separation cannot dissolve
+a contradiction between claims asserted under the same conditions.
+
+Current storage represents the Mission as a direct noncanonical owner of
+project and coordination identity, lifecycle, purpose, proof standard,
+non-goals, closeout conditions, fixed provider/model policy, baseline and
+selected capabilities, network/filesystem containment and current Strategy-head
+identity. Its explicit independent scientific Context binding identifies that
+Context's enduring purpose; authors supply the scientific meaning and Strategy
+selects attention. An unbound Mission does not choose Context by title or
+recency. This representation may span Proof Programs, Discovery Branches,
+optional formal Sessions and checkpointed Executive Epochs. At most one
+effective autonomous Mission is active for a project and coordination epoch;
+multiple target investigations do not create multiple competing Missions or
+scientific databases.
 
 **Truth and non-claim boundary.** Mission is not a scheduler, proof ledger,
 mathematical authority, Candidate-status owner, provider authority, or physical
@@ -902,7 +935,11 @@ conditionally selected assignment; Workstation Control owns Attempts; Admission
 alone owns the canonical-promotion membrane. Historical Campaign v4 is not a
 current coordinator or fallback.
 
-The coordinating Codex task exercises Strategy inside the Mission envelope.
+Role1 exercises wider scientific responsibility inside the Mission envelope;
+investigation executives exercise their entrusted continuing responsibilities.
+The current coordinating Codex combines those roles. Neither native hosting
+nor a role label grants a new effect. Current and target operation permissions
+remain explicitly distinguished by their applying contracts.
 `Mission Controller` in applying architecture prose denotes the subordinate
 capability that validates and routes typed owner state
 transitions through the writer; it is not the Mission, the Strategy function,
@@ -923,15 +960,133 @@ not implied by Mission activation.
 Historical Campaign/Card 11 roots are provenance, not effective Mission roots
 or runtime dependencies.
 
+### Continuing Investigation
+
+**Purpose and meaning.** A continuing investigation is a coherent developing
+body of mathematical work entrusted to sustained investigative judgment within
+the Mission. Its identity may come from a question, construction, suspected
+relationship, obstruction or approach; these are possibilities, not required
+categories. Distinct responsibility is warranted by the continuing judgment
+the work needs, not by size, importance, an available agent, or a requirement
+to divide RH into a known proof tree.
+
+An investigation can discover that its original question should change. Its
+purpose, developed mathematics, unresolved relationships and commitments help
+determine whether that is continuity, a successor inquiry, a split, a combination
+or an end of attention. Origin, present identity and continued warrant are
+different. Ending attention does not answer the question; keeping the question
+available does not require perpetual staffing. A sound finding can survive
+the failure of the purpose that motivated it.
+
+**Neighboring boundaries.** An investigation is not an agent, epoch, context,
+Goal, formal Session, Attempt or Discovery Branch. Several questions can need
+one center of sustained judgment; different investigations can address the
+same larger question for materially distinct reasons. Reorganizing responsibility
+does not merge mathematical identities or redefine what was proved. A Branch
+retains its own exact question, genealogy and semantic-identity rules. Shared
+results do not automatically establish compatibility or require merged
+investigative responsibility.
+
+Worthwhile inquiry, separate investigative responsibility, current priority,
+appointment and execution are separate decisions. The definition imposes no
+N, duration, category schema, fixed roadmap, gain quota or automatic lifecycle
+policy. [Investigations and integration](Mission_Organization/Investigations_And_Integration.md)
+and [shared and coupled work](Mission_Organization/Shared_And_Coupled_Work.md)
+own the complete reasons and examples. Exact persistent representation remains
+applying work, not an entity created by this definition.
+
+### Role1 and Investigation Executive
+
+**Role1** is the working name for the one continuing responsibility for the
+Mission's overall mathematical strategy and organization toward RH. It sustains
+substantive RH-wide mathematical work, directs and integrates wider commitments,
+and maintains command of what accumulated mathematics permits and what remains
+conditional. It receives investigators' interpretations and can examine their
+underlying available work beyond their selection. It is neither a status
+aggregator nor a mandatory relay for contributions, and continuity does not
+require one immortal context or incessant polling.
+
+An **investigation executive** holds substantial continuing responsibility for
+developing an investigation. It chooses and revises methods, subsidiary
+questions and formulations within its entrusted purpose; delegates; examines
+unexpected possibilities; and contributes findings that can change the wider
+Mission. It can propose a change to the wider commitment without independently
+enacting that change. A scientific correction changes truthful reliance at its
+actual scope even while organizational consequences remain unresolved.
+
+These roles divide responsibility, not permission to think globally or
+mathematically. Role1 may need deep technical concentration, and an executive
+or helper may discover a Mission-wide consequence. Role1 makes wider commitment
+decisions without determining mathematical truth by rank or requiring false
+agreement. Executives retain genuine judgment while faithfully pursuing the
+selected purpose. Their autonomy is neither frozen task execution nor license
+to quietly replace the undertaking entrusted to them.
+
+Researchers, helpers, Historical Opportunity Scouts and Lifecycle Historians
+retain their useful jobs. Alternative constructor and hostile checker describe
+functions, not extra management tiers. Candidate A1 reviewer, Admission reviewer
+and admitter retain their exact formal roles, actual independence and exposure
+boundaries; ordinary criticism cannot replace them. Final closeout is an
+end-stage assignment, not another continuing strategic apex.
+
+The [Mission organization](Mission_Organization.md) and its authority,
+visibility, attention and communication chapters own detailed application.
+These are selected role meanings, not claims that current source instantiates
+Role1 alongside investigation executives or that native root placement grants
+their authority. Exact tool permissions, hosting names, resources and allocation
+remain with their applying decisions.
+
+### Continuing Responsibility and Effective Succession
+
+**Continuing responsibility** is the obligation and authorized scope to develop
+and direct the entrusted work. Its **current holder** is the participant whose
+appointment is effective at that scope. The enduring Mission or investigation,
+its developing mandate, its current holder, that holder's working context and
+the actual execution are related but distinct. One current holder exists per
+responsibility; several investigation holders can coexist under Role1. Higher
+Role1 authority does not create a second peer holder for an investigation.
+
+**Effective succession** changes that holder through the competent owner's
+authoritative transition. Preparation does not create competing direction.
+The successor receives the developing mandate and unresolved responsibilities,
+not merely an original frozen assignment; appointment does not prove the
+understanding needed for every consequential action. Preparation can remain
+useful while consequential intervening changes require recovery before reliance.
+
+Valid existing assignments and useful results can continue through succession
+under their actual terms. Original authorship and native creation lineage remain
+truthful while supervision changes. An unissued intention is not a direction;
+an already admitted effect has its actual disposition contract, not blanket
+permission to continue using expired authority. A former holder cannot issue
+new acts through its former appointment. Uncertain transition outcomes require
+reconciliation before repetition, and failure of an installed successor does
+not automatically restore the predecessor's authority.
+
+Context renewal or compaction can preserve the same holder and work. Resume
+can continue the same authorized execution after interruption. Succession can
+preserve an investigation while changing its holder. Scientific reorganization
+changes the work and may occur without a holder change. None automatically
+implies another, and no universal duration or replacement rule follows.
+
+[Transfer and usable command](Mission_Organization/Transfer_And_Usable_Command.md),
+[continuity and succession](Mission_Organization/Continuity_And_Succession.md)
+and [concurrent change](Mission_Organization/Concurrent_Change.md) own the full
+relationships. This definition does not choose a new authority table, epoch
+schema, native adoption API, scheduler or universally latest context gate.
+
 ### Executive Epoch
 
-**Purpose.** Preserve one logical coordinating Codex role across replaceable
-task and transcript boundaries without making a process, transcript, or
-summary the Mission's brain.
+**Purpose and application boundary.** Name the current single-executive
+authority-tenure record accurately. It preserves the implemented coordinating
+Codex role across replaceable task and transcript boundaries. It is not the
+universal unit of mathematical investigation or the complete authority model
+of the selected organization. Continuing responsibility and effective succession
+above supply that target meaning; whether and how the existing epoch schema is
+extended is an applying decision.
 
 [Private operational or separate-project material omitted.]
 
-Each epoch begins from an Executive orientation with automatically supplied
+Each current epoch begins from an Executive orientation with automatically supplied
 Mission-wide scientific Context independent of Strategy, complete current
 causal Strategy and Mission purpose, recognition-critical scientific
 qualifications and scoped current-source notices, independent OPEN-A1 attention,
@@ -946,11 +1101,16 @@ The [Research Workspace contract](Subsystems/research_workspace/Architecture.md#
 owns its fields and exact-reference boundaries.
 
 A fresh ordinary executive inherits a mathematical position, not a predecessor's
-decision authority. Its **opening** is the development of independent command
+personal decision authority. In the selected organization, an appointed
+successor also receives the actual developed commitments of its responsibility;
+independent judgment does not erase them or authorize wider redirection.
+Its **opening** is the development of independent command
 of Mission purpose, complete Strategy and independent scientific Context,
 together with substantive encounter beyond the account's selected uses, toward
 scientifically warranted commitments. It may continue, revise or replace the
-inherited direction on actual grounds. Freshness does not require novelty.
+inherited direction on actual grounds within its authority. An investigation
+executive brings changes to wider commitments to Role1; a Role1 successor
+assumes that wider responsibility. Freshness does not require novelty.
 
 **Recognition breadth** is understanding enough of the wider position to notice
 potentially relevant relationships and question inherited selection. **Working
@@ -988,7 +1148,10 @@ Same-thread compaction or genuine Goal resume continues existing work after
 recovering missing grounding rather than automatically repeating a fresh-epoch
 review. The separate canonical closeout-only root retains its narrower purpose.
 
-A Continuation Checkpoint is an immutable proof-neutral handoff cut. Schema v2
+A Continuation Checkpoint is an immutable proof-neutral handoff cut. The current
+schema-v2 implementation ends the current Executive Epoch; it is not the
+selected rule for every save, context renewal or responsibility transfer.
+Schema v2
 persists exactly `schema_version`, `kind`, `checkpoint_id`, `mission_root`,
 `strategy_root`, `unresolved_pointers`, `predecessor_checkpoint`,
 `authoring_epoch_id`, and `project_commit`. It never states, copies, or reauthors
@@ -1024,8 +1187,9 @@ authorized research material remains available through deliberate exact
 retrieval or reconstruction when useful.
 
 **Distinctions and relationships.** Mission owns the durable objective and
-operational envelope; the Executive Epoch temporarily exercises semantic
-control; Strategy owns attention; the Continuation Checkpoint carries compact
+operational envelope; the current Executive Epoch records temporary semantic
+authority in the implemented single-root model; Strategy owns attention; the
+Continuation Checkpoint carries compact
 continuity anchors but owns no semantic meaning; Mission Host owns only
 lifecycle mechanics.
 
@@ -1034,20 +1198,39 @@ and continuity. The [Research Workspace blueprint](Subsystems/research_workspace
 owns identity, ledger, checkpoint, and Host application. [Status](Status.md)
 owns implementation truth.
 
-**Intentionally deferred.** The current source implements the direct executive,
+**Current implementation and target delta.** The current source implements the direct executive,
 Context/Evidence/Candidate/Branch/Strategy owners, exact nine-operation
 semantic surface, checkpointed successor rollover, and optional formal Session
 bridge. The genuine-smoke findings and current recovery frontier are recorded in
 [Status](Status.md). Source integration and runtime health do not themselves
-activate a long Mission or establish mathematical progress.
+activate a long Mission or establish mathematical progress. Independent Role1
+and investigation executions, scoped appointments and lifetime-preserving
+succession remain selected target work. That distinction does not change the
+current wire schema, silently broaden live permissions or supply deployment.
 
 ### Mission Host
 
-**Purpose.** Give the coordinating Codex a durable body and heartbeat without
-creating a deterministic mathematical strategist.
+**Purpose.** Supply the continuing Mission with authorized execution and
+operational continuity without becoming a mathematical strategist.
 
-**Definition and scope.** A Mission Host is the closed nonsemantic lifecycle
-supervisor for Executive Epochs. It may start, resume, wake, stop, or roll an
+**Definition and selected scope.** A Mission Host is the nonsemantic execution
+and lifecycle owner serving the scientific participants through their actual
+authorization. In the selected organization it manages independently controllable
+Role1 and investigation-executive contexts and executions, with researchers and
+helpers connected to continuing assignments and current supervision. Scientific
+responsibility does not come from native parentage. The shared scientific owner
+establishes effective authority; the Host binds and enforces the corresponding
+execution facts without selecting scientific direction or readiness.
+
+Routine succession at one responsibility must not automatically terminate
+warranted work at other responsibilities or depend on an obsolete model root
+remaining alive as a hidden parent. This meaning selects no native reparenting
+API, exact process layout or guarantee that all processes survive a shared
+outage. [Participant hosting](../workstation_control/Architecture/RH_Participant_Hosting.md)
+owns the full target and its current implementation delta.
+
+**Current application.** The implemented Host supervises one Mission-wide
+Executive Epoch/root Goal and its native descendants. It may start, resume, wake, stop, or roll an
 already-authorized epoch; observe and mechanically persist a
 controller-constructed checkpoint after the executive has settled consequential
 handoff meaning in its true owners; bind the Mathematical Research-owned
@@ -1075,23 +1258,28 @@ mathematical progress.
 
 The Host cannot infer semantic stagnation or stop research because mathematics
 has not changed within an elapsed, token, result, worker, or checkpoint
-interval. That judgment belongs to the executive. Graceful stop cancels,
+interval. That judgment belongs to the responsible scientific role. In the
+current runtime, graceful stop cancels,
 reconciles, and waits without a hidden repository deadline; force-stop is a
 separate explicit operator action against the owned process tree.
 
-**Distinctions and relationships.** The coordinating Codex is the executive;
-the Mission Host is its lifecycle substrate; Mission Controller validates
+**Distinctions and relationships.** Role1 and investigation executives hold
+their distinct scientific responsibilities; the current coordinating Codex
+combines them. The Mission Host is their operational substrate; Mission Controller validates
 typed state transitions; Workstation Control owns concrete Attempts; Admission
 owns canonical promotion. These roles must not collapse into one controller.
 
 [Private operational or separate-project material omitted.]
 
-**Intentionally deferred.** The target systemd unit is configured disabled with
+**Current operating boundary and remaining design.** The target systemd unit is configured disabled with
 `Restart=no`; deployment and each start remain explicit operator actions. The
-current inert-service and smoke posture is recorded in [Status](Status.md).
+actual runtime and verification posture is recorded in [Status](Status.md).
 Canonical mutation, public disclosure, provider expansion, credentials in the
 research shell, and destructive infrastructure effects remain outside the
-Mission Host.
+Mission Host. The selected participant arrangement still needs concrete scoped
+permissions, independent execution/lifetime enforcement, admitted-effect
+dispositions and resource decisions. Their absence is an implementation gap,
+not authority to restore the single-root topology as the governing target.
 
 ### Native Research Campaign
 

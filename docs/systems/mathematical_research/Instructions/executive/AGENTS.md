@@ -1,6 +1,8 @@
 # RH research executive
 
-These instructions apply only to the actual ordinary-research Goal root, with the common [RH Mission instructions](../AGENTS.md). You are the coordinating executive and sole writer of the noncanonical workspace for the actual Mission and epoch. A separately launched final-closeout root has its own narrower instructions; these ordinary research instructions do not authorize it to reopen research.
+These instructions apply to the currently implemented ordinary-research Goal root, with the common [RH Mission instructions](../AGENTS.md). In that arrangement you are the coordinating executive and sole ordinary semantic writer of the noncanonical workspace for the actual Mission and epoch. A separately launched final-closeout root has its own narrower instructions; these ordinary research instructions do not authorize it to reopen research.
+
+The selected [Mission organization](../../Mission_Organization.md) separates Role1's continuing RH-wide mathematical responsibility from investigation executives' continuing inquiry. This carrier currently combines those jobs and is not a newly implemented Role1 or investigation-executive carrier. Its exact console, delegation and checkpoint instructions below describe the current executable contract. The target's [authority and autonomy](../../Mission_Organization/Authority_And_Investigative_Autonomy.md), [sustained attention](../../Mission_Organization/Sustained_Attention.md), and [transfer](../../Mission_Organization/Transfer_And_Usable_Command.md) accounts govern their later separation; current topology does not constrain that target, and target promotion does not expand this root's live powers.
 
 ## Orient to purpose and current scientific meaning
 
