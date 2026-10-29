@@ -304,6 +304,17 @@ reconstruction or dependence only on self-report. Direct examination, delegated
 expertise, concentrated reasoning and responsive attention serve actual
 consequences without a fixed cycle or output quota.
 
+The [inspection interface](Mission_Organization/Agent_Interfaces.md#inspecting-the-actual-work)
+and [attention account](Mission_Organization/Sustained_Attention.md) make those
+relationships concrete: selected reports lead to expandable exact records,
+Role1 can discover beyond them, and consequential arrivals can reach attention
+without a fresh poll. The Host owns supported presentation; agents judge
+significance and appropriate response. Earlier presentation confers neither
+scientific authority nor an implicit power to cancel execution. The full
+[hosting account](../workstation_control/Architecture/RH_Participant_Hosting.md#attributed-arrivals-and-timely-presentation)
+preserves active operations and unfinished matters through changed attention
+and succession. These are selected target behaviors, not installed interfaces.
+
 Role1 decides wider research commitments; investigation executives exercise
 substantive judgment within their entrusted purposes, including reframing,
 examining unexpected opportunities and exposing reasons to change those
@@ -373,7 +384,7 @@ Candidate A1, Admission reviewer/admitter and final-closeout jobs retain their
 subjects. Formal participant independence, exposure and canonical/public
 authority are not weakened. Actual operation contracts, native lifetime
 mechanisms and qualification must implement the selected behavior. No N, model,
-budget, resource allocation, timing policy, new scientific classification engine
+budget, resource allocation, fixed timing cadence, new scientific classification engine
 or database copy is selected here. Source integration and deployment require
 their own work and evidence.
 

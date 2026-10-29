@@ -19,10 +19,14 @@ capability means. [Vocabulary](../Vocabulary.md) owns shared system meanings.
 supports decisions and engagement without absorbing every investigation into
 Role1. The [participant hosting and custody owner](../../workstation_control/Architecture/RH_Participant_Hosting.md#custody-through-continuing-work)
 defines the continuing access, execution control and retirement arrangements
-that make recorded work usable beyond its creator. This chapter owns what that
-access contributes to scientific examination and judgment; it does not create
-a second lifecycle or retention owner. These are target responsibilities. The
-current implementation and its visibility limits remain distinct, as explained
+that make recorded work usable beyond its creator. The
+[agent inspection interface](Agent_Interfaces.md#inspecting-the-actual-work)
+owns the practical encounter with arrangements, actual instructions, expandable
+recorded activity, exact results and current treatments. This chapter owns what
+that access contributes to scientific examination and judgment; it does not
+create a second interface, lifecycle or retention owner. These are target
+responsibilities. The current implementation and its visibility limits remain
+distinct, as explained
 below and in [Status](../Status.md).
 
 ## Complementary sources of understanding
@@ -60,6 +64,17 @@ level, alongside executives' interpretations. It can examine underlying work
 without first obtaining another self-report and without waiting for a reported
 problem. Its access must not depend exclusively on intervening executives
 recognizing and selecting the details that matter to the wider undertaking.
+
+The [practical inspection encounter](Agent_Interfaces.md#inspecting-the-actual-work)
+shows how Role1 can move from an investigation, assignment or artifact into
+actual instructions, ongoing recorded work and exact supporting mathematics.
+Expandable examination and substantive dialogue support one another without
+requiring a universal order. Following recorded changes can preserve continuity
+of examination while Role1 returns to other mathematics; neither the entry
+point nor a previously chosen subject to follow defines everything it may
+later discover. The [attention account](Sustained_Attention.md#information-arrival-and-deliberate-examination)
+develops that relationship to unsolicited developments and their scientific
+consequences.
 
 Self-report can omit consequential meaning without dishonesty or carelessness.
 An executive can correctly report a local achievement while missing a
@@ -560,13 +575,16 @@ outlast a transport handle while still needing a supported route for its next
 reader. A result's presence, a stored identifier and a retained transcript are
 not interchangeable evidence of that route.
 
-The deeper target organization needs explicitly designed and verified access
-that fulfills the recorded-work requirement. Existing capability should be
+The [selected inspection encounter](Agent_Interfaces.md#inspecting-the-actual-work)
+defines the practical information and access relationships without final tool
+names, schemas or a fixed endpoint count. Implemented access still needs to
+fulfill and demonstrate those relationships. Existing capability should be
 reused where it fits without assuming either that no foundation exists or that
-the target is already implemented. Detailed interfaces, delivery and actual
-coverage, surviving access and retirement belong to the
+the target is already implemented. Practical inspection belongs to that
+interface owner; supported delivery, actual execution, surviving access and
+retirement belong to the
 [participant hosting owner](../../workstation_control/Architecture/RH_Participant_Hosting.md)
-and the competent scientific and execution interfaces. Visibility does not grant
+and the competent scientific and execution owners. Visibility does not grant
 another role's effect powers, alter the formal review or Admission boundaries, reveal
 unavailable private reasoning, or determine an inspection schedule. The governing
 target design does not establish deployment or the empirical quality of Role1's

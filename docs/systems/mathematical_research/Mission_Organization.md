@@ -109,6 +109,28 @@ reasoning or establish that inspection itself supplies understanding.
 legitimate concentration and responsiveness without continuous polling,
 mandatory interruption or a second strategic agent above Role1.
 
+The [concrete inspection encounter](Mission_Organization/Agent_Interfaces.md#inspecting-the-actual-work)
+connects that access to continuing investigations, original and revised
+assignments, expressed work, exact results and actual calculation owners.
+Deliberate inspection, followed developments and unsolicited notices are
+complementary entry paths into the same attributable work. Producer selection
+and prior following do not bound discovery; extensive access does not require
+universal transcript ingestion. The attention owner develops what should arrive,
+what Role1 must be able to seek, and how consequences of waiting inform its
+response. The Host's [presentation account](../workstation_control/Architecture/RH_Participant_Hosting.md#attributed-arrivals-and-timely-presentation)
+makes timely requests encounterable at the next supported input opportunity,
+without treating presentation as understanding, scientific direction or forceful
+execution control.
+
+These capabilities preserve distributed research and RH-wide judgment together.
+An executive can correct local reliance while Role1 examines wider consequences;
+an overlooked restricted result can become useful through a newly recognized
+connection. Current action still uses competent authority and actual operation
+conditions. A change in attention does not dispose of a pending save or
+calculation, and a predecessor's receipt does not resolve a consequential matter
+for its successor. The applying owners retain the cases and qualifications;
+this arrangement creates no compulsory report/inspection/synthesis cycle.
+
 Shared Mathematical Research owners preserve scientific records and enforce
 authentic role-scoped effects. Workstation Control owns concrete execution,
 containment and native lifecycle. Neither mechanically decides mathematical
@@ -364,7 +386,11 @@ contribution, scoped shared maintenance, effective succession and affected-scope
 reconciliation. Its applying account selects role permissions, scientific-write
 boundaries, assignment establishment and bounded launch, revision and withdrawal,
 and custody, control, retirement and faithful pause/recovery through continuing
-owners. Automatic ordinary-capacity continuation is selected; its supported
+owners. Concrete inspection, information arrival and timely-attention handling
+are also selected, including direct access beyond selected reports and supported
+presentation without an implied cancellation power. Their agent-callable
+operations, source connections, actual native input behavior and focused
+qualification remain implementation work. Automatic ordinary-capacity continuation is selected; its supported
 wake mechanism, operational-state enforcement and the replacement backup-source
 trigger remain applying work. Whether particular calculations or unaffected
 participants continue during a differently scoped account outage remains an

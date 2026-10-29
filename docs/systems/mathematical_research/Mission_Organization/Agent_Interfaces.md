@@ -183,27 +183,185 @@ determine representation; staffing does not manufacture mathematical boundaries.
 Role1 can inspect investigations and subordinate work directly. Executives
 have corresponding access within their responsibility as well as the shared
 scientific access of Mission participants. Inspection supports judgment beyond
-what another participant selected for a report.
+what another participant selected for a report. Role1 needs usable access from
+its own context without requiring an executive to forward another account.
+It can follow a scientific question into its supporting work and discover work
+that its present questions or executives' reports have not brought to attention.
 
-Useful access connects mandates, assignments and supervision with execution
-state, authored communications, results and preserved working material, exact
-scientific records and relevant changes. A reported result leads to its
-mathematics. Active work leads to the question and direction governing it.
-Historical results retain their authors and circumstances after supervision
-changes.
+The practical encounter below connects continuing work, recorded activity,
+mathematics and actual execution. Its views are complementary; the sequence is
+illustrative, not a compulsory traversal beginning with a Mission overview.
+It selects information and access relationships, not final tool names, a fixed
+endpoint count or a claim that the interfaces are already implemented.
+[Visibility and mathematical command](Visibility_And_Mathematical_Command.md)
+owns what this access contributes to scientific judgment.
 
-This is selective examination, not continuous ingestion of every transcript.
-Recorded activity is not access to unexpressed thought. A running process does
-not establish useful mathematical progress. An empty selected view may mean no
-result, incomplete coverage or unavailable material; the interface must not
-equate them.
+### Discovering the arrangement and actual instructions
 
-Reading a helper's work changes neither its supervisor nor the investigation's
-holder. Asking for explanation does not transfer responsibility to Role1.
-If an exchange becomes direction, its consequential meaning passes through the
-appropriate authority and shared owners. [Visibility and mathematical command](Visibility_And_Mathematical_Command.md)
-owns the scientific use of inspection. The existing operator observer does
-not itself prove that the target agent-facing routes are implemented.
+Consider investigation A developing a construction. Its executive assigns
+researcher R to investigate an estimate. R has helper H examining a difficult
+case, and H starts calculation C. Investigation B is considering an application
+that might use A's construction. Role1 wants to understand whether A's
+developing work changes what B can attempt.
+
+Inspection associated with A connects the continuing investigation to its
+current purpose and governing direction, current executive, R's assignment,
+H's subsidiary assignment, C, available results and relevant execution status.
+Those relationships lead to direct examination of the underlying work. An
+existing assignment reference can provide the entry; Role1 need not first
+traverse the global arrangement.
+
+The view is factual about that arrangement. The executive's claim that the
+estimate is promising remains its interpretation; C's successful exit is an
+execution fact.
+Neither becomes a system-generated judgment of good mathematical progress.
+The view remains useful without a reported problem. Role1 may seek a connection
+with B, broader exposure or an older result newly relevant to its thinking.
+Access does not require an incident or a justification accepted by A's executive.
+
+Role1 can examine what R and H were actually asked to establish or investigate:
+the issued instructions, their authors, relevant revisions and relationships
+to the investigation. An estimate assignment could mean checking a finite
+range, finding a counterexample, investigating parameter dependence or proving
+a general statement. Those different meanings must remain available instead
+of being collapsed into a short activity label.
+
+Original and revised assignments remain distinguishable. A historical result
+is connected to the question its author actually received, not presented as
+though produced under today's instructions. Original creator, current
+supervisor and present direction are connected facts with different meanings.
+
+### Examining ongoing recorded work
+
+Role1 can examine H's recorded work around the estimate, including relevant
+tool calls and results, without obtaining a new model-authored report. Where
+records exist, the expandable sequence includes expressed arguments, messages,
+commands, tool requests, returned results and produced material. Final output
+alone need not explain the circumstances under which a conclusion was reached.
+
+Initial delivery can be bounded so that a long conversation or calculation
+does not overwhelm the reader's context. It remains distinguishable from the
+whole available record and supports continuation, full-item access and
+expansion of surrounding context. Selected or filtered views cannot become
+the only accessible material; that would reproduce dependence on another
+participant's selection inside the inspection machinery.
+
+Different questions require fitting readings:
+
+- To learn recent developments, Role1 can obtain a bounded account of recorded
+  activity with its actual coverage and continuation.
+- To understand a result's circumstances, it can expand the relevant exchanges
+  and operations around the result rather than receive only its final answer.
+- To examine an exact tool return, it can reach the retained original with
+  its source and actual availability.
+- To follow developments since an earlier examination, it can obtain subsequent
+  recorded activity with missing coverage disclosed.
+
+These are reading needs, not a selected four-tool API. Continuation follows
+the position actually delivered. Where a source-bound cursor or equivalent
+position is used, a later snapshot or reported latest position must not be
+substituted for intervening activity that was never supplied. A current
+snapshot can answer a current-state question without establishing complete
+historical coverage.
+
+Recorded activity is not access to unexpressed thought. An empty selected view
+may mean no result, incomplete coverage or unavailable material; those meanings
+must not be silently equated. Source, observation time, coverage and availability
+remain truthful where they bear on reliance. This supports purposeful selective
+examination without requiring continuous ingestion of every transcript.
+
+### From a recorded result to its scientific treatment
+
+If H says that the construction works over the tested range, Role1 can reach
+the exact result or argument, its assumptions and qualifications, the scientific
+record or artifact, relevant calculation or tool output, and later corrections
+or maintained treatments that change current use.
+
+The original response can explain how the conclusion arose. Its current
+scientific treatment explains what the Mission now considers supported, with
+the relevant qualifications. These serve different purposes. If original
+material is unavailable, the interface says so; a new query or reconstructed
+argument can help but remains new work, not the recovered original. A convenient
+current account cannot silently replace exact historical evidence when that
+evidence is the subject of examination.
+
+H may have established a weaker property insufficient for A's original purpose
+but potentially adequate for B, without that property dominating A's report.
+Direct examination lets Role1 discover this possibility. It does not establish
+B's application: objects, assumptions and the proposed use still require their
+mathematical examination. The scientific distinction is developed in the
+[weaker-result example](Visibility_And_Mathematical_Command.md#a-weaker-local-result-can-acquire-a-wider-role).
+
+Records complement investigator command. Role1 can ask A's executive whether
+H's weaker property is compatible with B's intended use. The executive may
+explain a connection already understood, a missing condition or a difference
+between the underlying objects. Its sustained understanding can be difficult
+to reconstruct from records alone, while Role1 may supply a wider connection
+the executive had not prioritized. Independent examination and substantive
+dialogue both remain available; neither is universally prerequisite to the other.
+
+Reading H's work changes neither its supervisor nor A's holder. Asking for
+explanation does not transfer responsibility to Role1. If an exchange becomes
+direction or changes the assignment, that consequential effect uses the
+appropriate authority and shared owners. Direct contact must not create hidden
+competing supervision; [cross-level communication](Cross_Level_Communication.md)
+owns that boundary.
+
+### Calculation status through the actual execution owner
+
+Role1 can ask what computation produced an output and what its current
+disposition is through C's actual execution owner. Depending on the
+question, useful facts include exact job identity, inputs, relevant parameters,
+available progress, retained output, completion or failure, and supported
+continuation state.
+
+A recorded command proves neither that its process remains alive nor that its
+reported progress is current. A saved progress message can describe earlier
+state. A successful exit does not establish the intended mathematical conclusion.
+The interface connects the relevant recorded material to actual owner readback
+without requiring operator source archaeology or general server-administration
+access. A running process does not establish useful mathematical progress.
+
+Inspection itself does not cancel, restart or modify C. Those are distinct
+effects with their actual authority, dependencies and consequences. The
+[calculation owner account](../../workstation_control/Architecture/RH_Participant_Hosting.md#calculations-and-their-execution-owners)
+preserves exact custody, control and recovery. Recorded command activity and a
+supported live job route must not be treated as interchangeable capabilities.
+
+### Changing holders, broader discovery and following work
+
+If A1 is replaced by A2 while Role1 examines H's argument, the original argument
+and earlier assignment remain available. Current A2 responsibility and any
+changed direction can also be discovered. Exact historical material, current
+responsibility and assignment, and observation time and coverage remain distinct.
+
+The Mission does not freeze while Role1 reads. Every new event does not invalidate
+all earlier understanding, but a consequential action uses the relevant current
+authority and conditions. Historical examination retains its original meaning.
+As activity grows, Role1 can continue from what it actually received, with gaps
+disclosed rather than treating a fresh snapshot as the missing interval.
+
+Discovery cannot be limited to work highlighted by current executive accounts.
+Role1 can find subordinate work through maintained relationships, approach
+from a scientific artifact, or revisit retained work from an earlier investigation.
+Deep access to an already selected item is insufficient if hidden selection
+restrictions prevent other consequential work from becoming visible enough
+to examine. This is broader discoverability, not an obligation to inspect
+every retained item.
+
+Role1 can deliberately follow relevant changes, ask what changed since earlier
+examination, or wait for an operation or body of work to produce further recorded
+activity. It can return to RH-wide mathematics without continually retrieving
+identical records. Following known work does not restrict later discovery to
+what Role1 previously knew enough to follow.
+
+The [attention account](Sustained_Attention.md#information-arrival-and-deliberate-examination)
+owns scientific reasons for unsolicited arrival, examination, timely attention
+and responsible deferral.
+The [Host's presentation account](../../workstation_control/Architecture/RH_Participant_Hosting.md#attributed-arrivals-and-timely-presentation)
+owns supported delivery and its execution consequences. Direct inspection,
+arrivals and following are complementary ways to encounter work; availability,
+notification, examination and changed reliance remain different outcomes.
 
 ## Contributing and integrating mathematics
 
@@ -618,17 +776,34 @@ require authority to replace its maintained treatment.
 
 The role/effect/treatment permission model, effective-time authorization,
 continuing scoped delegation, independent and atomic publication boundaries,
-and original-outcome recovery are selected target meanings. Assignment,
-succession, custody and retirement also have their selected applying owners.
+original-outcome recovery and practical inspection encounter are selected
+target meanings. Assignment, succession, custody and retirement also have
+their selected applying owners.
 They are no longer wholly unspecified subjects merely because the earlier
 architecture deferred their development.
+
+Existing shared scientific retrieval, bounded operator activity and exact
+recorded-content readers provide useful foundations for inspection. The
+[visibility account](Visibility_And_Mathematical_Command.md#target-capability-and-implementation-boundary)
+and [Host custody account](../../workstation_control/Architecture/RH_Participant_Hosting.md#custody-through-continuing-work)
+retain their actual scope and limits. Operator selection currently follows
+Mission, Epoch and native root; that is not already an authorized agent-facing
+encounter organized around continuing investigations, assignments and current
+responsibility. Operator sources are not automatically model-visible, private
+page handles do not become successor handles, and recorded command activity
+is not fresh live calculation status. The finite remote-compute owner does
+not govern every arbitrary researcher shell job. The interface must connect
+the actual applicable owners rather than imply a generic capability they do
+not supply.
 
 The current exact nine-operation root console, root/Epoch-bound mutation
 authority, native depth-two hierarchy, caller-bound pages and existing formal
 grants remain actual implementation. They do not prove the independently
 managed target is live. Exact schemas, native realization and qualification
-must implement the selected meanings; this promotion adds no runtime action,
-schema field, role installation or current caller permission. Participant
+must implement the selected meanings, including bounded expansion, exact
+originals, truthful source coverage and continuing authorized inspection.
+This design adds no runtime action, schema field, role installation or current
+caller permission. Participant
 counts, models, accounts, resources, budgets and scheduling remain separate
 decisions.
 

@@ -30,6 +30,16 @@ the action meanings and responsibility boundaries that future executable
 contracts must preserve. They do not declare a new model-visible API, change a
 schema, install a role, or broaden a current caller's permissions.
 
+The selected inspection and attention extension connects attributable work to
+continuing responsibilities through expandable exact reads, meaningful arrivals
+and timely requests. The [inspection owner](Mission_Organization/Agent_Interfaces.md#inspecting-the-actual-work)
+and [attention owner](Mission_Organization/Sustained_Attention.md) define the
+scientific interaction; [participant hosting](../workstation_control/Architecture/RH_Participant_Hosting.md#attributed-arrivals-and-timely-presentation)
+owns supported presentation and execution consequences. These meanings select
+neither a fixed operation count nor new wire fields. Existing scientific-read,
+operator-observation and caller-bound page contracts retain their actual scope
+until an authorized implementation supplies the connected agent-facing route.
+
 The request sets, root/Epoch bindings, direct-child grants and checkpoint
 effects below describe the currently implemented contracts. In particular,
 the nine-operation root console, one coordinating Executive Epoch, depth-two

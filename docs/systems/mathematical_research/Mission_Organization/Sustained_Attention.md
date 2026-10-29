@@ -21,6 +21,15 @@ does not select schedules, context lengths, staffing counts or a monitoring
 service, and does not claim that the live implementation already realizes the
 target.
 
+The [agent-interface inspection account](Agent_Interfaces.md#inspecting-the-actual-work)
+owns practical access to assignments, ongoing recorded work, exact results and
+their changing relationships. The [Host presentation account](../../workstation_control/Architecture/RH_Participant_Hosting.md#attributed-arrivals-and-timely-presentation)
+owns supported delivery and execution behavior. This chapter explains why
+material deserves attention, how Role1 deliberately seeks beyond incoming
+selection, and how its judgment preserves both concentration and timely
+response. Scientific significance, actual delivery and authority to change
+work remain distinct.
+
 ## An active agenda concerning the whole undertaking
 
 Role1 has consequential mathematical questions of its own about what the
@@ -265,6 +274,105 @@ think globally does not solve the problem. Investigation count, communication
 and execution arrangements must make the responsibility feasible. This
 requirement selects no numerical limit or additional management layer.
 
+Better notification wording alone cannot repair a pattern in which Role1
+continually receives more consequential demands than it can understand while
+doing its own mathematics. The distribution of responsibility, quality of local
+interpretation and decisions genuinely requiring Role1 need examination.
+Suppressing arrivals would conceal the problem; requiring Role1 to inspect
+everything would reproduce it. The arrangement must support the depth and
+changing relationships from which usable cumulative capability toward RH could
+emerge, rather than optimize only for a quiet inbox or visible activity.
+
+## Information arrival and deliberate examination
+
+Role1 should receive consequential developments without having to guess that
+they occurred. Some work should reach it without another request because its
+continuing responsibility already supplies the reason for communication:
+
+- Requested or followed work answers a question, encounters a consequential
+  limitation or becomes unable to complete its purpose. A calculation or
+  examination on which Role1's next step depends reaches an actual outcome.
+- An executive, researcher or helper identifies a correction, newly available
+  ingredient, possible connection, limitation on an intended application or
+  reason to reconsider a wider commitment.
+- A decision needed by warranted work exceeds the sender's responsibility,
+  such as changing another investigation's commitment or a Mission-wide
+  direction.
+- An execution or responsibility change matters to Role1's work: an
+  investigation loses its responsible executive, a requested action fails, or
+  an unresolved operation reaches a terminal outcome.
+
+These are reasons for arrival, not mandatory message categories. The competent
+owner communicates actual execution or responsibility facts without supplying
+an invented scientific interpretation. An executive should also be able to
+conduct substantial research without announcing every internal development
+Mission-wide. Every completed tool call, intermediate calculation and local
+revision need not enter Role1's active context; the relevant recorded material
+remains directly inspectable.
+
+Local handling must not conceal consequences extending beyond it. Repairing a
+local derivation can suffice when no affected reasoning is used elsewhere. If
+Role1 or another investigation relies on the unrepaired statement, the
+correction must reach that reliance. Conversely, the author need not establish
+the full downstream significance before raising a concrete concern. Requiring
+a helper to reconstruct the whole Mission first would discard a benefit of
+distributed expertise.
+
+A useful notice connects a development to its subject: what changed, what is
+established or suspected, which question or use may be affected, and why
+attention now or later could matter. It connects to the actual supporting
+work so Role1 can examine the argument, assignment, output or correction and
+ask for needed clarification. These are qualities of intelligible
+communication, not compulsory reporting fields. “New result available” can
+suffice when Role1 awaits that exact result, while a short mathematical
+qualification can convey more than a long standardized report in another
+situation.
+
+For example, a helper can explain that an estimate holds for each fixed
+parameter while a proposed application appears to require control as the
+parameter varies, and that it has not determined whether another argument
+supplies that control. This is an examinable concern, not a refutation of the
+application. Its unresolved wider implications do not make it inconsequential.
+An executive's judgment that a stronger estimate opens a route remains an
+interpretation, distinct from the estimate and the proposed application. A
+Host's report that a calculation finished establishes no mathematical
+importance merely by announcing completion.
+
+A researcher or helper need not obtain its executive's agreement before Role1
+can encounter a substantive concern or opportunity. Different executive
+understanding can accompany the matter rather than suppress it. Direct access
+does not grant the sender authority to redirect the investigation. Where an
+exchange affects current work, the responsible executive remains connected to
+the resulting understanding and direction under the
+[cross-level communication account](Cross_Level_Communication.md).
+
+Unsolicited communication cannot supply all the breadth Role1 needs. Producers
+usually recognize significance relative to questions they already consider.
+A failed construction may contain a reusable component; two modest results
+may jointly change what is possible; an old qualification may become decisive
+when an intended application changes. Role1's own mathematical work must
+generate reasons to seek such material, including relationships not examined
+together, older or peripheral results, shared assumptions and work whose
+interpretation is narrower than its content. Those are possible inquiries,
+not a recurring inspection checklist.
+
+The absence of a notice does not establish that nothing consequential is
+happening. Independent examination also does not require continually searching
+every retained record. Role1 can form questions, discover material and challenge
+the selection presented to it through the inspection arrangement. It can move
+directly from an assignment, artifact or question into relevant work without a
+mandatory traversal of the whole Mission. Exact records and substantive
+dialogue with an investigator complement one another; neither always has to
+precede the other.
+
+Following selected work helps Role1 return to other mathematics without
+repeatedly retrieving unchanged material. It can seek subsequent developments
+on a compatibility question or ask what changed since its last examination.
+The actual coverage and missing material remain visible through the inspection
+owner. Prior choices of what to follow must not become the boundary of future
+discovery: unexpected connections and qualifications must remain reachable
+even when Role1 did not previously know to request them.
+
 ## Responsiveness follows consequence and actual reliance
 
 A consequential development should be able to affect the understanding,
@@ -272,13 +380,15 @@ reliance or commitment to which it matters. Role1 judges both its significance
 and when its consequence needs attention, while preserving the value of its
 current concentrated work.
 
-Availability, attention, understanding and response are different achievements.
-A result may exist without having been encountered. A report can arrive
-without its implications being understood. An implication can be understood
-before the appropriate organizational response is settled. Direct access and
-executive interpretation both support judgment, but successful delivery or a
-seen marker does not establish scientific integration. A consequential
-qualification must reach the reasoning that depends on it.
+Availability, notification, examination, understanding and response are different
+achievements. A result may exist without having been encountered. A notice can
+arrive without its implications being understood. An implication can be
+understood before the appropriate organizational response is settled. A matter
+can need timely attention before anyone knows whether it will change the
+direction. Direct access and executive interpretation both support judgment,
+but successful delivery or a seen marker does not establish scientific
+integration. A consequential qualification must reach the reasoning that
+depends on it.
 
 Meaningful response need not change an assignment. It can sustain the existing
 commitment on better grounds, identify a narrower consequence, commission
@@ -293,6 +403,23 @@ count, sender rank, novelty and arrival order do not determine timing.
 Actual reliance and commitments supply the relevant basis. This creates no
 universal response deadline.
 
+The timing question is what could become materially worse, misleading or
+unnecessarily committed if the development waits until Role1's next suitable
+point of attention, considered alongside what interruption would cost the
+current work. A developing argument can require several relationships to
+remain in working command; repeated fragmentation can consume effort without
+improving judgment. Protecting that command cannot justify knowingly
+unsupported reliance or indefinite postponement of a decision other warranted
+work needs.
+
+A challenge to a present premise, an approaching consequential decision, or an
+executive's need for a Mission-wide choice can warrant earlier attention. So
+can a positive opportunity that may make an imminent substantial commitment
+unnecessary or poorly directed. None requires certainty that the current
+direction is wrong. A sufficiently grounded possibility can warrant examination
+before commitment; labels such as urgent, important or breakthrough do not
+establish the consequences of delay.
+
 A development can warrant attention before its full consequences are known.
 An investigator need not map every downstream effect before reporting a
 specific mismatch, weakened justification or unexpected connection. Reporting
@@ -302,6 +429,73 @@ examination without claiming the former. Role1 needs enough ground to
 recognize why examination is worthwhile; it need not finish the examination
 before deciding it should occur. Otherwise, selecting attention would require
 complete prior attention to everything.
+
+## Timely attention without transfer of control
+
+A participant can ask Role1 to examine a matter before a consequential use or
+decision. The request should identify the affected use, actual finding, remaining
+uncertainty and reason timing matters. It can honestly acknowledge incomplete
+knowledge of Role1's position. A helper need not know Role1's entire current
+understanding before raising a specific concern; perhaps another justification
+already resolves it.
+
+For example:
+
+> Before relying on this preservation argument for the varying-parameter
+> construction, please examine its fixed-parameter condition. I have not
+> established whether the stronger conclusion is false or whether another
+> argument supplies it, and do not know whether you have already resolved it.
+
+A positive request can likewise ask Role1 to examine a transformation before
+committing an investigation to constructing a stronger object: the
+transformation might make a weaker object sufficient, while its preservation
+condition remains unresolved. Neither request establishes the anticipated
+mathematical conclusion. Both can give a concrete reason for timely attention.
+
+Requesting attention and controlling another participant are separate actions.
+The sender supplies grounds; the Host makes the attributed request encounterable
+at the next supported input opportunity without requiring a fresh poll; Role1
+judges the scientific consequence and appropriate response. That normal
+presentation requirement is stronger than background retention, while stronger
+execution interruption retains separate authority. The
+[Host presentation and delivery-state account](../../workstation_control/Architecture/RH_Participant_Hosting.md#attributed-arrivals-and-timely-presentation)
+owns what happens during a model turn, tool wait, pause or succession and what
+actual delivery can be claimed. A supported input opportunity is not proof that
+Role1 has completed a useful mathematical portion of its argument.
+
+Earlier presentation does not certify a defect, turn a proposed alternative
+into direction, or increase the sender's powers. A request cannot by itself
+terminate Role1's model operation, cancel its pending save, stop a calculation
+or withdraw an investigation. “I need to think about this now” and “this
+activity should stop” remain distinct decisions with their respective actions.
+If examination warrants a change to ongoing work, actual direction and control
+must make it effective; changing attention alone leaves existing assignments
+and execution governed by their current authority.
+
+The requirement must be effective, not merely nominal. A request stored in the
+background is not necessarily encountered; a consequential request cannot be
+made invisible until succession merely because Role1 is occupied. Where the
+chosen execution arrangement cannot make input usable soon enough for the
+scientific need, that is an implementation deficiency to resolve explicitly.
+It does not grant every sender an unconditional stop power. The Host's existing
+authority over operational failure remains distinct from scientific attention.
+
+Role1 can make an initial attention judgment before completing the entire
+investigation of the message. It may recognize that the issue bears on present
+reasoning or an approaching commitment, is already addressed by support it
+actually has, needs a narrow qualification or local examination, or can
+responsibly await fuller interpretation. These are forms of judgment, not a
+compulsory questionnaire.
+
+If Role1's combination uses only the fixed-parameter case, its current
+inference may survive while the broader extension remains uncertain. It can
+continue the sound argument and retain the extension as unfinished. If the
+varying-parameter claim is essential to its next step, it must change current
+reliance: examine support, seek another justification or continue explicitly
+conditionally. A serious concern can warrant examination without establishing
+falsity. An established loss of support cannot be set aside while Role1 decides
+which replacement strategy to prefer. Neither case automatically stops the
+whole Mission.
 
 ## Truthful conduct while consequences are being examined
 
@@ -318,6 +512,15 @@ obligation is truthful reliance; the wider decision about repairing,
 replacing, reorganizing or discontinuing a route may require further inquiry.
 There is no forced choice between continuing everything unchanged and
 suspending the Mission until Role1 personally completes every examination.
+
+An executive need not wait for Role1 to notice a message before qualifying an
+unsupported local claim, preserving an unaffected result, examining a domain
+condition or pursuing a repair within its authority. Role1 needs attention
+where the issue affects its own reasoning, a wider commitment or a decision
+belonging to its responsibility. Local containment does not by itself settle
+that wider consequence. A cross-investigation combination or the reason to
+maintain a commitment may still need examination after the local work is
+accurately qualified.
 
 Suppose an argument supports \(P(x)\) for \(x\in X_0\), rather than every
 \(x\in X\) as previously treated, and investigation B uses a particular
@@ -340,6 +543,13 @@ an application, or an existing inquiry can develop a connection. Role1 still
 needs command of what that examination establishes for its own wider decision.
 Delegation of examination is not itself resolution or incorporation.
 
+If Role1's inference depends on the delegated answer, commissioning its
+examination does not make that inference sound meanwhile. An executive can
+study whether an alternative is feasible while Role1 retains the wider
+commitment decision. The question remains open until the required understanding
+is available, without making Role1 the point through which every responsible
+local response must pass.
+
 ## Protecting concentration and revisiting deferral
 
 Protecting coherent thought can be scientifically valuable. Repeated
@@ -354,6 +564,14 @@ concentration. Nor can personally interesting detail indefinitely displace a
 wider decision that ongoing investigations now require. The judgment includes
 both the value of continuity and the consequence of delayed attention; neither
 uninterrupted concentration nor immediate reaction is the universal ideal.
+
+Protection is therefore an informed choice, such as finishing an argument that
+the development does not affect before considering its consequence for the
+next commitment. It is not a blanket instruction to ignore arrivals until the
+current undertaking ends. If later material reveals that the argument does
+use the disputed condition, the reason for deferral changes. Role1 can explain
+what result it is awaiting or which decision should wait for an investigation,
+but those expectations cannot define the only developments permitted to matter.
 
 Positive opportunities deserve responsiveness too. A construction may supply a
 condition another inquiry lacks; a weaker consumer argument may make an old
@@ -371,6 +589,25 @@ a concern can become consequential when a new argument relies on the affected
 premise; several small developments can change the value of a retained
 possibility. The relationship to circumstances that could make it matter must
 remain usable in the Mission's continuing understanding.
+
+For a consequential deferred matter, continuing work retains enough of what
+remains open and why later attention could matter. Role1's working account, a
+retained exchange or an investigation's current position may supply that
+continuity; no new administrative record is required for every unread message.
+“Not now” must not silently mean irrelevant, resolved or already incorporated.
+A familiar subject can acquire a new affected use or a new reason for attention.
+Repeated notices may be redundant, but that cannot be inferred merely from the
+result's name.
+
+Not every request requires a formal reply. Where another participant's next
+warranted action depends on Role1's decision, however, the exchange needs enough
+clarity to avoid leaving it to guess whether the request was rejected,
+overlooked, deferred or never delivered. This follows the actual dependency,
+not a universal acknowledgement ritual. The
+[delivery and unfinished-attention owner](../../workstation_control/Architecture/RH_Participant_Hosting.md#delivery-state-and-unfinished-attention)
+preserves the distinction between failed delivery and unresolved scientific
+attention without making the sender repeatedly manufacture messages to keep
+the original matter available.
 
 This is not a duty to investigate every retained possibility eventually. Some
 remain useful resources without active inquiries; others cease to matter;
@@ -415,20 +652,63 @@ can inherit only the latest concentration and quietly replace the broader
 agenda. The scientific inheritance and succession owners apply this
 requirement without making an entire transcript the inherited position.
 
+A consequential request awaiting attention belongs to the continuing
+responsibility through succession. If the predecessor examined it, the
+successor needs the resulting understanding where relevant: whether the concern
+was resolved, only one application survived, or fuller examination remains
+deferred. Delivery or acknowledgement alone cannot supply that account. An
+exact question about the predecessor's reasoning retains its original author;
+the successor can recover recorded reasoning or develop a new explanation
+without becoming that author. A matter about current reliance belongs to the
+current holder even when it arose earlier.
+
+Changing circumstances can also change the reason for attention. A late concern
+about a withdrawn construction does not restore the construction as active
+work. Its mathematical content can remain useful while the requested timing
+no longer applies. Unfinished consequential attention must not disappear through
+ambiguity about whether someone already handled it, and superseded timing must
+not retain authority merely because a request is old and unanswered.
+
 The combined arrangement allows a concentrated inquiry, delegated depth and
-responsiveness to coexist. For example, Role1 can examine the compatibility of
-two constructions, defer an improved estimate that does not affect its current
-argument, and address a narrowed preservation lemma that does. The developing
-transformation inquiry can then receive sustained executive responsibility
+responsiveness to coexist. While Role1 examines whether two constructions can
+be combined, an improved estimate can become available for later examination
+because it affects neither the current argument nor an imminent commitment.
+A helper's qualification of a preservation lemma used in that combination
+deserves earlier attention. Examination can show that Role1's particular case
+survives; no redirection is required to justify having examined it.
+
+A calculation finishing in another investigation need not interrupt Role1
+when its executive can interpret and use it autonomously. The same completion
+has a different consequence if Role1 awaits it to choose between substantial
+commitments. A researcher's proposed transformation may deserve prompt
+examination when it could eliminate the compatibility condition the Mission is
+about to spend substantial effort supplying, while remaining an unproved
+possibility. Similar kinds of event receive different treatment because their
+relationships to current work differ.
+
+The transformation inquiry can acquire sustained executive responsibility
 while Role1 continues examining what it supplies to the larger routes and
 returns to other RH-wide questions. This illustrates possible relationships,
-not a mandatory idea-to-delegation-to-synthesis sequence.
+not a mandatory idea-to-delegation-to-synthesis sequence. An outstanding save
+or calculation retains its original outcome and authorized disposition when
+attention changes; the hosting and continuity owners govern its execution,
+rather than an attention change silently cancelling or repeating it.
 
 The target is continuity of wider scientific responsibility through changing
 focus. Execution must make consequential findings able to reach the relevant
 judgment without replacing sustained mathematics with constant interruption,
-uniform inspection, fixed cycles or reporting quotas. Exact message delivery,
-turn handling, interruption, context arrangements and resource allocation need
-their applying designs and evidence. Their absence from this chapter does not
-weaken the scientific requirement or establish that existing execution already
-satisfies it.
+uniform inspection, fixed cycles or reporting quotas. Direct inspection,
+substantive communication and deliberate broader inquiry support different
+parts of that purpose. Prompt supported presentation lets Role1 judge what
+needs attention; it does not give delivery software mathematical authority.
+
+The applying interface and hosting owners specify practical access, attributed
+arrivals, the next supported presentation opportunity, truthful delivery state
+and preservation of ongoing operations. Exact tool names, wire fields, native
+execution integration and resource allocation remain applying choices with
+evidence needed for their actual claims. A current operator reader is not by
+itself an agent-visible interface, and a queued request is not proof of timely
+usable encounter. This selected design establishes neither implementation nor
+the empirical quality of Role1's judgment. It adds no monitoring service,
+general cancellation power, compulsory inspection schedule or universal test
+count.
