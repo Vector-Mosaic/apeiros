@@ -233,8 +233,9 @@ directly under scoped owner authority. Their preservation does not adopt every
 proposed use or transfer investigative or Mission-wide direction to an adviser.
 The responsible executive and Role1 still examine the consequences within
 their respective responsibilities; neither must retype the contribution to
-make that integration accountable. Exact new operation permissions remain
-applying design rather than an exception to the current console contract.
+make that integration accountable. The selected permissions are developed in
+[agent interfaces](../Mission_Organization/Agent_Interfaces.md); their
+implementation remains separate from the current console contract.
 
 ## Select deliberately different bets
 

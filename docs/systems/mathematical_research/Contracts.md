@@ -40,12 +40,15 @@ generic responsibility-transfer operation.
 
 The target preserves one shared scientific Mission and Store/CAS while
 separating continuing work, current responsibility, working context and actual
-execution. Direct attributed contributions, scoped direction and independently
-managed succession require their actual caller/operation contracts. Exact
-permissions, native lifetime enforcement and the disposition of particular
-admitted operations remain applying design and implementation work. Existing
-operation identities, immutable references, dependency checks and result
-readback are useful foundations, not evidence that those extensions exist.
+execution. Scoped permissions, scientific-write and assignment behavior,
+admitted-effect dispositions and continuing custody, control and retirement
+semantics are selected in the linked agent-interface and concurrency owners
+and [continuity and succession](Mission_Organization/Continuity_And_Succession.md).
+Their actual caller/operation contracts, native lifetime/access/control
+mechanisms, original-outcome recovery and coordinated disposal still require
+implementation and focused qualification. Existing operation identities,
+immutable references, dependency checks and result readback are useful
+foundations, not evidence that those extensions exist.
 
 Scientific interpretation, justified use, formal review, Admission, canonical
 mutation and public disclosure retain their distinct authorities. Neither a

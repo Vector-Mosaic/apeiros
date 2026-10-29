@@ -368,7 +368,11 @@ Responsibility requires the practical means to exercise it: access to necessary
 mathematics, visibility of ongoing work and arriving results, and communication
 and direction within the assigned authority. Access alone establishes neither
 responsibility nor understanding; an appointment without those means is also
-inadequate. Concrete permissions and runtime interfaces remain applying work.
+inadequate. The [agent interfaces](Agent_Interfaces.md) now define the selected
+scoped permissions and effective-operation boundaries. Their concrete runtime
+realization remains implementation work, including the continuing access and
+control developed by the
+[participant-hosting owner](../../workstation_control/Architecture/RH_Participant_Hosting.md).
 
 Role1 retains the wider undertaking, can examine subordinate work, contribute
 arguments, identify missed relationships and revise wider commitments within

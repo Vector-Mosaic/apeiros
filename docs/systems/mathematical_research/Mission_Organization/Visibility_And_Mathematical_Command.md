@@ -17,8 +17,13 @@ capability means. [Vocabulary](../Vocabulary.md) owns shared system meanings.
 [sustained attention](Sustained_Attention.md) and
 [cross-level communication](Cross_Level_Communication.md) develop how command
 supports decisions and engagement without absorbing every investigation into
-Role1. These are target responsibilities. The current implementation and its
-visibility limits remain distinct, as explained below and in [Status](../Status.md).
+Role1. The [participant hosting and custody owner](../../workstation_control/Architecture/RH_Participant_Hosting.md#custody-through-continuing-work)
+defines the continuing access, execution control and retirement arrangements
+that make recorded work usable beyond its creator. This chapter owns what that
+access contributes to scientific examination and judgment; it does not create
+a second lifecycle or retention owner. These are target responsibilities. The
+current implementation and its visibility limits remain distinct, as explained
+below and in [Status](../Status.md).
 
 ## Complementary sources of understanding
 
@@ -68,9 +73,11 @@ each level; recorded work underway and returned outputs; mathematical artifacts,
 arguments and qualifications; relevant tool calls, results and execution status;
 and the relationships among executives, researchers and helpers. Available
 recorded content is not complete access to an agent's private understanding.
-The interface must preserve the actual source, coverage and availability limits.
-It must not imply that unexpressed considerations or hidden reasoning have been
-observed.
+The interface must preserve the actual source, age, coverage and availability
+limits of consequential observations. A captured answer is not necessarily a
+complete conversation; the latest retained progress is not necessarily a fresh
+confirmation of execution. The interface must not imply that unexpressed
+considerations or hidden reasoning have been observed.
 
 An activity record may establish that an attempt occurred or an output returned.
 It does not independently establish the argument's correctness or the quality
@@ -93,6 +100,122 @@ problem, a repair already underway or a consequence of the proposed change.
 Role1 can use and challenge that explanation. The force of direct exchanges and
 directions is governed by the separate authority and communication accounts,
 not silently decided by the inspection interface.
+
+## Discovering continuing work beyond its creator
+
+Inspection begins from the continuing investigation or assignment, not only
+from a predecessor's private thread handle. If A1 launched researcher R, R
+launched helper H and H started calculation C, A2 must be able to discover the
+relevant work after succeeding A1 without asking the departed participants to
+remember that chain. Role1 has the corresponding visibility across subordinate
+levels; researchers and helpers have appropriate access to their own delegated
+work.
+
+The available view connects participants and calculations to their current
+supervisory relationships, effective assignments, instructions and revisions
+actually issued, recorded activity, results, relevant execution facts and
+unresolved operations. Scientific identity leads to the actual work and its
+execution; it does not replace their exact identities. A2 becoming responsible
+does not make it R's original creator or author of A1's direction. A historical
+result retains its actual assignment and circumstances even when the work's
+present purpose has changed.
+
+These connections support both scientific inquiry and accurate operational
+understanding. Role1 may need the exact argument a helper produced; A2 may need
+to know whether a missing result is still being produced, merely unavailable in
+the selected view, or attached to an unsettled operation. Those questions need
+different evidence. Retained state can remain informative when fresh inspection
+fails, but it cannot be presented as a fresh successful observation. Missing
+coverage must remain distinct from evidence that no work or result exists.
+
+Broad shared scientific reading remains available to active Mission workers.
+Execution inspection does not narrow that reading into investigation-specific
+silos or revive source-family, packet or per-worker read grants. Conversely,
+shared research access does not open protected credentials or every private
+operational record. Actual formal submission powers and review-independence
+requirements retain their own subjects under [Security](../Security.md).
+Inspection neither transfers another participant's effect powers nor erases
+prior authorship or exposure relevant to an independently controlled act.
+
+Access follows the actual applicable authority. A preparing successor can
+inspect what its preparation permits without becoming a second current
+executive. After effective transfer it uses its own authorized access under
+the new responsibility; possession of the predecessor's identifiers is not
+impersonation authority. Where material exists durably, the successor obtains
+an authorized view of that exact material. It does not need the predecessor's
+private credentials or caller-bound result-page handle.
+
+This arrangement leaves scientific exchange distinct from governing control.
+A question about why A1 chose a normalization concerns A1's expressed reasoning.
+A warning that the normalization undermines A's current consumer concerns the
+continuing responsibility. A2 can examine A1's records or develop its own
+reconstruction, but cannot manufacture A1's original explanation. A previously
+delivered warning can also leave an unresolved consequence that A2 must be able
+to discover. Successful delivery to A1 is not evidence that the issue was
+understood or handled. The hosting and communication owners carry the actual
+routing and control distinctions; visibility requires that the relevant work
+remain examinable without restoring A1's former authority.
+
+## Recorded reasoning remains usable through retirement
+
+Ending an agent's execution does not by itself end the value of its expressed
+reasoning. A conversation can contain a partial derivation, the grounds for a
+construction, a consequential objection or a qualification absent from its
+final report. If only the departing executive's selected account remains,
+Role1 and its successor may lose the ability to challenge that account or
+notice a consequence the executive did not recognize. Retirement must preserve
+the material needed for the independent examination the design enables.
+
+For example, a successor may inherit the statement that a uniform estimate is
+available while the sole derivation establishes uniformity only over a
+restricted parameter range. Preserving the favorable statement while losing
+the derivation would remove the information that determines whether the
+estimate can be used. The useful argument, assumptions and limitations must
+remain available in an appropriate form: the original recorded argument, a
+faithful scientific artifact linked to its origin, or an existing exact source
+that already supplies what the examination requires. The mere existence of a
+summary does not establish that the original can be discarded.
+
+Original reasoning, a later reconstruction and a new query are different
+sources of understanding. Rerunning a query against the present scientific
+state need not recover the historical result on which A1 relied. A2 can derive
+a valid argument that fills a gap without thereby recovering what A1 actually
+thought. Preserve the exact source and meaning relevant to the question being
+asked, rather than treating any plausible replacement as the same evidence.
+
+Retained conversation is also not automatically the current scientific
+position. It can contain mistaken claims, abandoned formulations, unissued
+intentions and directions that have been superseded. What was asserted or
+considered must remain distinguishable from what is currently established or
+governing. Retirement does not validate a tentative argument, and a later
+interpretation keeps its own author and grounds. A late result remains
+examinable without automatically satisfying a revised assignment or reviving
+withdrawn work.
+
+The access requirement is substantive. A retained thread identifier does not
+prove that its content is retrievable. A selected capture may retain an answer
+while omitting exchanges that qualified it. If useful content exists only in
+temporary transport, its needed content and provenance must become available
+through appropriate custody before that transport is retired. Once the exact
+material is genuinely accessible through its proper owner, obsolete transport
+copies need not remain merely because the first recipient used them. The
+[hosting and retirement arrangement](../../workstation_control/Architecture/RH_Participant_Hosting.md#retirement-and-surviving-material)
+owns the dependencies and unresolved effects that govern this transition.
+
+Planned retirement should preserve consequential reasoning otherwise available
+only in the incumbent's working context where useful. This does not require
+narration of every thought or reconstruction of private unexpressed reasoning.
+After unexpected loss, the Mission works from what was actually retained and
+keeps missing understanding explicit until recovered or reconstructed. It must
+not assume that a summary is complete because its author is unavailable.
+
+Useful recorded content can outlive its model session without keeping that
+participant secretly active. Nor does retaining it require a universal complete
+transcript archive or permanent preservation of every transient sentence. The
+scientific, explanatory and operational value of the content determines what
+examination needs; the competent custody owners preserve usable access and
+handle resource retirement. This chapter does not select retention periods,
+additional replicas or a new preservation service.
 
 ## Executive interpretation remains a mathematical resource
 
@@ -344,6 +467,33 @@ the investigations: a narrower claim, an additional question, a new connection
 or a stronger basis for continuity can be the appropriate consequence. The
 result does not mark \(G\) established merely because \(G_0\) found a use.
 
+## Retained mathematics remains available beyond the current strategy
+
+The weaker-result example can remain consequential after its original
+investigation and every participant involved have ended. A construction, a
+restricted estimate, a precisely understood failure or an unfinished argument
+may support a use the current strategy has not identified. Immediate use by
+the present strategy therefore cannot be the sole criterion for scientific
+retention. Mathematical substance, recoverability, explanatory value and
+plausible future use matter without requiring a known route to RH.
+
+The preserved material must retain its actual strength. A construction, a
+proved restricted estimate and a conjectured transformation are not one
+undifferentiated success; nor does unfinished work imply that nothing useful
+was gained. A failure account needs its actual scope: a construction can fail
+under particular conditions without ruling out every argument or route. These
+distinctions determine what later researchers can examine, combine or correct.
+The scientific owners preserve those meanings and their relationships;
+retirement does not silently replace their history or interpretation rules.
+
+Availability is not compulsory exposure. Retaining an argument for possible
+future examination does not require inserting it into every successor's
+opening or making every executive reread its production history. The selected
+opening and the judgment being made govern what needs attention. A useful
+archive can support independent encounter without becoming another mandatory
+full-progression review. Equally, preserving bytes without a usable way to
+discover and examine them does not supply the cumulative capability intended.
+
 ## Role1's mathematical work guides observation and remains correctable
 
 Role1 must itself examine what accumulated work permits, develop and challenge
@@ -401,12 +551,23 @@ for ongoing inspection of every descendant has not been established by this
 source comparison; that is a limit of the evidence, not proof of absolute
 native impossibility.
 
+The current caller-, Goal-, grant- and Epoch-bound page handles do not become
+another participant's handles through succession. Current native state reads
+can also expose retained state when a fresh read fails. Those are concrete
+implementation limits to respect, not reasons to weaken the target's own
+authorized access or honest observation requirements. Historical custody can
+outlast a transport handle while still needing a supported route for its next
+reader. A result's presence, a stored identifier and a retained transcript are
+not interchangeable evidence of that route.
+
 The deeper target organization needs explicitly designed and verified access
 that fulfills the recorded-work requirement. Existing capability should be
 reused where it fits without assuming either that no foundation exists or that
 the target is already implemented. Detailed interfaces, delivery and actual
-coverage belong to their applying owners. Visibility does not grant another
-role's effect powers, alter the formal review or Admission boundaries, reveal
+coverage, surviving access and retirement belong to the
+[participant hosting owner](../../workstation_control/Architecture/RH_Participant_Hosting.md)
+and the competent scientific and execution interfaces. Visibility does not grant
+another role's effect powers, alter the formal review or Admission boundaries, reveal
 unavailable private reasoning, or determine an inspection schedule. The governing
 target design does not establish deployment or the empirical quality of Role1's
 judgment.

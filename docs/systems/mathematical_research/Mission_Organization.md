@@ -117,11 +117,26 @@ and exact history support the undertaking; independent participants do not
 receive competing scientific databases or private authoritative copies.
 
 Central coordination does not mean that every result, read or save passes
-through Role1's conversation. Participants examine and contribute through
-their permitted shared interfaces. The mathematical consequences must reach
-the responsible reasoning at their actual scope. Direct contribution,
-attributed interpretation, justified downstream use, direction and formal
-Admission retain their different meanings.
+through Role1's conversation. Authorized researchers and helpers preserve
+their own attributed contributions directly, including tentative arguments,
+corrections and useful partial results at their actual strength. Maintenance
+of shared scientific understanding follows the affected subject and an
+explicit responsibility or delegation; authorship supplies neither a permanent
+editing veto nor authority over every future use. Context maintenance is not
+an automatic consequence of contribution permission.
+
+Direct contribution, attributed interpretation, maintained understanding,
+justified downstream use, direction and formal Admission retain their
+different meanings. A current account can be coherent while an implication
+remains disputed, provided the grounds, surviving uses and unresolved
+consequences remain intelligible. Publication authority, rank, agreement and
+write order do not decide mathematical truth. The full
+[agent-interface account](Mission_Organization/Agent_Interfaces.md) owns these
+permissions; [concurrent change](Mission_Organization/Concurrent_Change.md)
+develops overlapping revisions, disputed corrections and their effect on
+actual reliance. Scientific work can lead its maintained account temporarily,
+but consequential understanding must reach the relevant account and
+responsibility rather than remain confined to its author's conversation.
 
 [Authority and investigative autonomy](Mission_Organization/Authority_And_Investigative_Autonomy.md)
 develops what executives can decide within their investigations, what changes
@@ -157,6 +172,28 @@ and physical process survival remain separate properties. Separate private
 working areas can support execution while useful calculations and results
 remain connected to the enduring assignment and shared science.
 
+Custody, current authority and technical control retain different jobs.
+Continuing work leads to its actual participants, calculations, retained
+material and unresolved operations through the shared Mission and execution
+owners, without depending on the creator's continued conversation. Addressing
+a continuing responsibility differs from asking an exact former participant
+for its explanation. Current holders receive their own authorized access to
+needed exact content; caller-bound handles and private credentials are not
+inherited powers.
+
+Ending authority, ending execution and deleting material are also distinct.
+A successor may hold responsibility while a calculation continues, an original
+operation remains unresolved or an input under the predecessor's workspace
+remains necessary. These remainders need continuing custody and responsibility,
+not an immortal predecessor. Disposal accounts for pending launches, readers
+and writers as well as observed current users. Scientific retention follows
+the useful mathematics and examination it supports, including plausible later
+reuse; immediate relevance to the current Strategy is not its sole test.
+Temporary transport and scratch can end when their real dependencies do.
+The [hosting owner](../workstation_control/Architecture/RH_Participant_Hosting.md)
+develops these distinctions without adding a retention service, physical
+disk-failure backup requirement or mandatory exposure of all retained history.
+
 ## Actions with clear effects
 
 The [agent-interface account](Mission_Organization/Agent_Interfaces.md) explains
@@ -173,9 +210,31 @@ comes from the authentic caller and owner state, not a model's claimed title.
 
 The owner reports the effect it actually established. Independent successful
 effects need not disappear when another proposal is rejected. Genuinely
-inseparable changes must preserve their required atomic relationship. A lost
-reply requires reconciliation of the original outcome before an action is
-repeated in a way that could duplicate or compound it.
+atomic publications retain their boundary: failure of an Evidence–Context
+pair is not silently converted into successful independent Evidence
+publication. Separately preserved material keeps its own outcome. A later
+different publication is a new authorized action, not a recovery fiction.
+A lost reply requires reconciliation of the original outcome before an action
+is repeated in a way that could duplicate or compound it.
+
+For a combined assignment-and-researcher-start action, the competent owner
+establishes the assignment and its bounded launch authorization before
+releasing research execution. Holder-only succession does not cancel that
+effective work or require its reissue. Assignment, original launch and actual
+participant identities remain connected but distinct. A withdrawn assignment
+prevents later dispatch under that authorization; an already dispatched
+native effect must be reconciled and brought under the current disposition,
+even if its participant appears after withdrawal.
+
+Revision, suspension, withdrawal and execution stop have different effects.
+Changing direction must reach affected work, while actual execution control
+cannot depend solely on eventual model cooperation. Continuing helpers and
+calculations need a valid purpose, current responsibility and usable control.
+Bounded preservation or reconciliation after withdrawal does not authorize
+indefinite substantive pursuit. The
+[continuity account](Mission_Organization/Continuity_And_Succession.md) and
+[succession cases](Mission_Organization/Succession_Cases.md) develop this
+lifecycle; the Host applies its actual execution consequences.
 
 The current nine-operation console and root-only semantic permissions remain
 accurate current contracts at [Contracts](Contracts.md); they are not the
@@ -202,12 +261,21 @@ new holder. The successor inherits the developing mandate, not a stale
 snapshot taken when preparation began or an unapproved expansion smuggled
 into the transfer.
 
-Earlier valid assignments and results retain their actual meanings. An
-already admitted effect settles only under its applicable contract; this is
-not a blanket privilege for every old queued request. Unissued intentions
-remain intentions, and new direction under expired authority is not admitted.
-Late results preserve original authorship and assumptions while becoming
-available to current responsibility.
+Earlier valid assignments and results retain their actual meanings. New
+governing changes require the competent current authority when they become
+effective; a preliminary check, queue entry or earlier intention cannot carry
+expired general authority across transfer. An original operation may retain
+a specific valid bounded completion path, determined by its actual contract.
+A committed effect, a pending request and an authorized remaining effect
+therefore have different dispositions. Holder-only succession need not end
+continuing assignment or maintenance grants; their actual terms govern.
+
+Late results preserve original authorship, assignment and assumptions while
+becoming available to current responsibility. The successor recovers original
+outcomes through its own authorized access, without impersonating the former
+holder or republishing a committed result as its own. A new permission to
+continue work does not erase an outstanding cancellation; that effect must be
+reconciled before dependent resumption or replacement.
 
 Appointment is not proof of complete understanding. The successor owns
 unresolved questions and acts according to the command actually needed for
@@ -271,10 +339,13 @@ deadline or requirement that Role1 personally clear every uncertainty.
 
 The behavioral target establishes enduring responsibilities, substantive
 autonomy and integration, independent participant lifetimes, direct attributed
-contribution, effective succession and affected-scope reconciliation. It does
-not select N, models, account/budget changes, resource allocation, scheduling
-ratios or a fixed replacement cadence. Always-on responsibility means useful
-sustained mathematical work and responsiveness, not mandatory busy polling.
+contribution, scoped shared maintenance, effective succession and affected-scope
+reconciliation. Its applying account selects role permissions, scientific-write
+boundaries, assignment establishment and bounded launch, revision and withdrawal,
+and custody, control and retirement through continuing owners. It does not
+select N, models, account/budget changes, resource allocation, scheduling ratios
+or a fixed replacement cadence. Always-on responsibility means useful sustained
+mathematical work and responsiveness, not mandatory busy polling.
 
 Actual concurrent execution is limited by the selected resources and must
 account for memory, computation, I/O and other useful work. Shared storage can
@@ -283,13 +354,17 @@ Many running conversations without coherent integration would not satisfy
 this design; several nominal roles waiting behind one conversational relay
 would not satisfy its purpose either.
 
-Applying work must determine the exact role/scope permissions for concrete
-operations, how shared-owner changes interact, which admitted effects can
-settle through each transition, and how the native execution arrangement
-preserves access and control. Wire schemas, process layouts and tool names
-must serve those decisions. Some cases may expose a genuine unresolved
-semantic question; those remain explicit rather than being answered through
-convenient implementation defaults.
+Implementation must realize the selected permissions and effect boundaries
+in each concrete operation, coordinate them with actual authority transitions,
+and provide supported native access, control, original-outcome recovery and
+disposal coordination. Wire schemas, process layouts and tool names remain
+implementation choices; the accepted behavior is not reopened merely because
+current code lacks it. Each operation must make its effective point, valid
+remaining effects and relevant intervening conditions concrete. A genuinely
+unsettled semantic case remains explicit rather than being decided through
+runtime convenience. Mechanism and focused qualification must demonstrate the
+properties claimed, including across failed startup, late outcomes and Host
+recovery.
 
 Current source supplies useful scientific owners, exact history, retrieval,
 custody and operation recovery. It also contains a single nonterminal Mission

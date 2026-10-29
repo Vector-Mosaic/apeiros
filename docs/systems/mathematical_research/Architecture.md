@@ -324,13 +324,18 @@ unresolved obligations survive according to their meaning. Original authorship
 and native creation lineage remain truthful while current supervision changes.
 
 The shared Mathematical Research owners maintain one scientific workspace and
-authoritative responsibility state. Participants contribute directly through
-their scoped interfaces; Role1 is not a mandatory save or message relay. Custody,
-author interpretation, integration, direction and formal Admission remain
-distinct. The single Store writer is an integrity mechanism, not a requirement
-that one model author every scientific contribution. Mechanically successful
-writes do not establish joint mathematical usability, and owner conflicts do
-not by themselves establish scientific contradiction.
+authoritative responsibility state. Authorized participants preserve their own
+attributed contributions directly; Role1 is not a mandatory save or message
+relay. Maintaining a shared scientific treatment requires authority over its
+actual subject, while a contribution or objection can remain available without
+permission to replace that treatment. Custody, author interpretation,
+maintenance, justified use, direction and formal Admission remain distinct.
+The single Store writer is an integrity mechanism, not a requirement that one
+model author every scientific contribution. Mechanically successful writes do
+not establish joint mathematical usability, and owner conflicts do not by
+themselves establish scientific contradiction. A maintained account represents
+the warranted position, including consequential unresolved disagreement; neither
+rank nor the winning write settles the mathematics.
 
 Workstation Control's [participant hosting design](../workstation_control/Architecture/RH_Participant_Hosting.md)
 provides independently managed Role1 and investigation-executive contexts and
@@ -353,16 +358,24 @@ to continue acting through expired authority. Uncertain outcomes are reconciled
 before effects are repeated.
 
 The [complete organization account](Mission_Organization.md) owns the connected
-explanations, illustrative cases and intentional boundaries. It preserves the
-existing advisory specialists, researchers and helpers and the distinct
-Candidate A1, Admission reviewer/admitter and final-closeout jobs. Formal
-participant independence, exposure and canonical/public authority are not
-weakened by the new reporting organization. Exact operation permissions,
-native lifetime enforcement, particular admitted-effect dispositions, resource
-allocation and executable contracts remain applying decisions. No N, model,
-budget, timing policy, new scientific classification engine or database copy is
-selected by this architecture. Source integration and deployment require their
-own work and evidence.
+explanations, illustrative cases and intentional boundaries. Its
+[agent interfaces](Mission_Organization/Agent_Interfaces.md) and
+[concurrent change](Mission_Organization/Concurrent_Change.md) select the
+scientific permissions, shared-maintenance and effective-authority boundaries.
+Its continuity and succession cases select assignment launch, revision and
+withdrawal through changing holders; participant hosting owns the corresponding
+custody, control and retirement behavior. A bounded launch is authorized before
+research execution is released. Current direction and unresolved original
+effects remain distinguishable, and new permission cannot erase a pending stop.
+
+Existing advisory specialists, researchers and helpers and the distinct
+Candidate A1, Admission reviewer/admitter and final-closeout jobs retain their
+subjects. Formal participant independence, exposure and canonical/public
+authority are not weakened. Actual operation contracts, native lifetime
+mechanisms and qualification must implement the selected behavior. No N, model,
+budget, resource allocation, timing policy, new scientific classification engine
+or database copy is selected here. Source integration and deployment require
+their own work and evidence.
 
 ### Current single-executive runtime and subordinate control
 
@@ -607,8 +620,9 @@ helpers and advisory specialists. Alternative constructor and hostile checker
 are useful functions, not new management tiers. A1 and Admission retain their
 distinct formal jobs and independence. The current native delegation model
 below supplies reusable capabilities; its depth-two shape and root-only
-interpretation are implementation limits, not the selected role hierarchy or
-a complete permission design for its future participants.
+interpretation are implementation limits, not the selected role hierarchy.
+The [agent interfaces](Mission_Organization/Agent_Interfaces.md) own the selected
+role-scoped contribution, maintenance, delegation and governing permissions.
 
 Native Codex subagents are the current adaptive cognitive workforce. The root
 executive creates branch researchers and dynamically chooses exploration,
@@ -721,10 +735,17 @@ new Branch merely because another worker performs them.
 The selected [agent interfaces](Mission_Organization/Agent_Interfaces.md) define
 establishing investigations, delegation, inspection, contribution, direction
 and effective transfer as action meanings, not a fixed six-tool schema or
-mandatory workflow. Current root-only schemas and permissions remain in force
-until their implementation is deliberately replaced. The following nine-job
-console is the implemented scientific surface, not a ceiling on the selected
-organization or authority for workers to bypass current enforcement.
+mandatory workflow. Their scoped permissions distinguish preserved original
+material, authored Evidence, maintained Context, governing commitments and
+formal Admission. New governing effects require current competent authority
+when effective; an earlier submitted request does not carry expired authority.
+Independently committed contributions survive another effect's failure, while
+a genuinely atomic publication retains its complete boundary.
+
+Current root-only schemas and permissions remain in force until their
+implementation is deliberately replaced. The following nine-job console is the
+implemented scientific surface, not a ceiling on the selected organization or
+authority for workers to bypass current enforcement.
 
 The current executive receives a thin semantic console with nine optional capabilities:
 `orient`, `retrieve`, `record_context`, `interpret_material`,
@@ -2312,11 +2333,15 @@ Executive Epoch, one root Goal in the Host boundary, root-only ordinary semantic
 writes, native root/parent/child custody and whole-tree lifecycle constraints.
 Shared Store/CAS, exact source reads, immutable revisions and original-operation
 reconciliation are reusable substrate, not proof of independently managed
-investigation executives or scoped succession. The exact remaining permissions,
-native lifetime mechanisms, admitted-effect handling and resource choices must
-be designed and qualified at their actual owners. Current runtime use continues
-through its supported contract until that replacement is implemented and
-separately deployed.
+investigation executives or scoped succession. The selected applying account
+now defines role-scoped scientific contribution and maintenance, effective
+authority, assignment launch/revision/withdrawal, and custody, control and
+retirement. Concrete operation contracts must realize those boundaries,
+including valid bounded completion, original-outcome recovery and late-effect
+handling. Supported native lifetime/access/control mechanisms, schemas, process
+layouts and resource choices remain implementation work or explicit unselected
+decisions at their owners. Current runtime use continues through its supported
+contract until that replacement is implemented and separately deployed.
 
 Independent scientific Context binding/exposure, Context v3 and Candidate v4
 selected-use semantics, role-aware basis consumers, narrow paired publication,

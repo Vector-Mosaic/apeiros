@@ -346,35 +346,347 @@ successor must become responsible for global mathematics, not merely reports;
 A's successor must become responsible for investigative judgment, not merely
 relaying between helpers and Role1.
 
-## Old direction, admitted effects and new stale acts
+## Assignment establishment and bounded launch across succession
 
-Ending the predecessor's ability to create new commitments is different from
-cancelling work validly established earlier.
+A combined assignment-and-start action establishes the scientific assignment
+and its bounded launch authorization in the shared owner before research
+execution is released. Once an executive effectively establishes that work
+and authorizes one researcher to carry it, it belongs to the continuing
+investigation. Replacing the executive alone does not cancel startup; the
+Host can fulfill the commitment while its authorization and applicable
+conditions remain valid.
 
-An assignment A1 validly issued may continue after A2 takes over. A redirection
-A1 merely drafted is not binding. An admitted operation still completing needs
-its outcome collected or reconciled under its actual contract. A queued request
-that would newly exercise A1's expired authority cannot simply execute because
-A1 used to have that permission. Transport timing does not determine these
-distinctions.
+The action preserves the continuing investigation, the entrusted question
+and its reason, relevant grounds and qualifications, permissions, the actual
+authorizing holder, and the bounded execution commitment. Existing scientific
+material should be referenced where it already supplies the content. These
+meanings do not impose a long assignment form, predetermined lemma sequence
+or complete route to RH. Discovering a better question can be part of the
+assignment. They also do not make every assignment a new launch: assigning
+additional work to an existing researcher is a different action.
 
-A valid earlier direction can arrive late and remain applicable, or may have
-been superseded. Resolve what was established, what still governs and what the
-recipient is now being asked to do; message age alone cannot select the answer.
+Authorization for one researcher does not authorize an indefinite series of
+replacements, extra helpers or additional resources because startup is
+inconvenient. Deliberately authorizing several researchers remains possible
+under its actual authority. The one-researcher scope prevents uncertainty from
+multiplying a commitment that authorized one.
 
-An admitted effect may have a bounded completion path without granting an
-unlimited tail of old authority. Its owner determines the admitted scope,
-remaining effects and outcome. A specific effect that cannot safely overlap a
-successor's conflicting action may need to settle or be reconciled first.
-That is not a requirement for every worker to finish or the whole Mission to
-stop. Admission does not bypass ordinary scientific or data-consistency checks:
-a legitimate operation can still encounter conflict or fail truthfully.
+Effective establishment is ordered with the responsibility transition. If A1
+establishes the assignment while it holds the competent authority, A2 inherits
+supervision after transfer. If A2 assumes responsibility first, A1's pending
+proposal cannot establish new work under expired authority merely because it
+was sent earlier. A preliminary permission check cannot be reused after
+transfer to commit the obsolete holder's decision. The owner coordinates the
+authority decision with the effective transition at the affected responsibility,
+without globally stopping independent work.
 
-The successor needs visibility of consequential effects in flight so it does
-not duplicate a change, conflict with an unresolved operation or infer from a
-missing reply that nothing happened. Independent successful effects remain
-preserved when a different effect is rejected. Exact owner contracts, rather
-than a generic grandfather rule, determine what can settle through transition.
+A2 may establish useful work proposed by A1 under current authority, preserving
+its origin. That is not retroactive validation of A1's expired powers. The
+[agent interfaces](Agent_Interfaces.md) and [concurrent-change account](Concurrent_Change.md)
+own the related scientific-write and effective-permission distinctions;
+assignment establishment must preserve the same actual authority boundary.
+
+## Startup fulfills the continuing commitment
+
+After effective establishment, Host startup fulfills an existing bounded
+commitment. It does not need A1's conversation to stay alive, A1's call to
+remain open or A2 to reissue the assignment as its new author. A1 remains the
+original issuer; A2 is current supervisor; the researcher belongs to the
+continuing assignment and investigation.
+
+The assignment, logical launch action and actual participant must remain
+connected but distinct. The assignment identifies the work and can survive
+executive replacement. The launch identifies this authorized attempt to obtain
+execution. The participant identifies the execution that actually materialized,
+including its native identity and context. Recovering the same action's outcome
+must not create another assignment or researcher.
+
+One convenient interface can expose these meanings while truthfully reporting
+partial outcomes: assignment committed but execution identity unresolved;
+context created but research not yet begun; or valid assignment with a failed
+startup. Such an execution failure is neither evidence against the question
+nor proof that the assignment never existed. An apparently unstaffed question
+must not cause A2 to create another researcher while the original launch is
+still being fulfilled.
+
+Research must be released under the effective assignment and valid launch
+permission. An implementation may create an inert context, bind identity and
+supply inheritance before activation if the real native route supports that.
+If creation itself begins work, authorization must precede creation. An
+after-the-fact completed-spawn observation cannot be the sole authorization
+boundary where the first child turn can precede it. The
+[participant-hosting owner](../../workstation_control/Architecture/RH_Participant_Hosting.md)
+owns concrete custody, startup and control; these requirements do not assert
+that the current native spawn path implements the selected contract.
+
+Startup uses the governing assignment without requiring the whole Mission to
+remain unchanged. Holder-only succession leaves it valid. A clarification or
+new source can improve inheritance without requiring a new appointment.
+A changed purpose, revoked permission, withdrawn assignment or material
+resource condition can instead affect whether it may start. A scientific
+correction may leave the inquiry warranted while changing what its starting
+account can truthfully present as established.
+
+The Host does not decide whether old and new questions are mathematically
+interchangeable. Responsible agents interpret the consequence and make the
+effective direction usable to the execution owner. A genuinely unresolved
+change constrains the affected launch, not unrelated investigations.
+
+## Withdrawal and dispatch ordering
+
+Withdrawal of a not-yet-running assignment must prevent later release under
+the withdrawn authorization. Merely recording withdrawal while a queued Host
+request can still start research is inadequate. A valid native dispatch may
+already be in flight, requiring a different treatment.
+
+| Actual relationship | Required consequence |
+|---|---|
+| Withdrawal becomes effective before research dispatch is authorized | Do not release research under the withdrawn authorization. |
+| Dispatch was validly authorized first, but the native outcome is pending | Recover the actual outcome and enforce the current withdrawal disposition against any participant that materializes. |
+| Execution has already started | Apply withdrawal as a real change to active work through its authorized stopping or redirection effect. |
+| The native outcome is unknown | Preserve the original uncertainty; do not report noncreation or launch a replacement blindly. |
+
+A check immediately before a native call does not by itself settle a race
+between that check and the native effect. The owners preserve the governing
+order and handle the actual late outcome. This does not promise that no
+inference occurs after a withdrawal request arrives. It distinguishes the
+effective withdrawal from completion of the execution effect. “Withdrawal
+recorded; startup outcome unresolved” differs from “researcher confirmed
+stopped,” and the normal interface should expose that difference.
+
+There are two distinct original outcomes to recover after a lost reply.
+Did the shared-owner assignment and launch authorization become effective?
+Did a native participant actually materialize or begin executing? Recovery of
+the first does not answer the second. Absence of a returned participant identity
+or an inconclusive lookup is not evidence of noncreation.
+
+The unresolved launch must remain visible as part of the investigation so that
+the Host and successor do not independently repair the same apparent absence.
+If the original participant is found, recover its control, attribution and
+routing. If noncreation is established and authorization remains valid, a
+further appropriate attempt can fulfill that logical launch without inventing
+another scientific assignment. A native route unable to resolve its own
+possible creation has a concrete capability gap to address before relying on
+safe recovery; it grants neither permission to assume failure nor grounds to
+freeze unrelated work.
+
+When a researcher starts after A2 succeeds A1, its usable inheritance should
+identify the assignment's current meaning, A1's original issuance and A2's
+current supervision. It must not invent A2 as the author or preserve A1 as
+supervisor through an old prompt. Its first output must be discoverable through
+the continuing assignment, not only a departed creator's private inbox.
+Successful startup establishes these operational relationships, not sound
+method choice, understanding or mathematical progress.
+
+## Revising, suspending and withdrawing active work
+
+An effective revision changes what the researcher is authorized and expected
+to pursue. Withdrawal ends that particular research commitment. Their
+execution consequences must reach the affected activity while preserving
+useful mathematics and separately warranted work.
+
+| Action | Meaning |
+|---|---|
+| Revise an assignment | Change the governing question, scope, priority, condition or expected contribution; some existing work can remain appropriate. |
+| Suspend an assignment | Pause pursuit under the selected conditions while retaining responsibility and useful state; any permitted continuing activity must remain clear. |
+| Withdraw an assignment | End the commitment to pursue it; further substantive work needs another valid basis. |
+| Stop a particular execution | Interrupt or end the specified participant, helper, command or calculation without thereby resolving or abandoning its mathematical question. |
+
+These meanings can be combined but not silently equated. Withdrawing an
+assignment may include stopping its researcher and dependent calculations.
+Revision may stop one calculation and retain a helper. Stopping a malfunctioning
+calculation can leave its question warranted. Closing a context can be
+succession rather than withdrawal. The action must preserve its intended
+consequence rather than derive it from the easiest native stop operation.
+
+Effective direction can precede delivery, understanding and physical
+application. A recorded revision, delivered message or acknowledgment does not
+prove that a helper changed its reasoning or a calculation stopped. The
+researcher must develop and apply the scientific meaning; the execution owner
+must enforce changed permissions and requested execution effects. An explicit
+stop must not depend only on the model eventually reading a message. Delayed
+delivery cannot leave obsolete authority indefinitely usable for new launches.
+
+If an assignment still concerns a transformation but its preservation proof is
+now qualified, the researcher must incorporate that qualification. Software
+does not certify understanding by saving the direction. If authorization for
+one calculation is withdrawn, the execution owner prevents new release under
+it and handles the real execution already in progress. Neither requires
+rereading the entire Mission before every ordinary step.
+
+For example, a valid consumer revision may replace a uniform estimate with an
+averaged estimate. The researcher can judge that its helper's lemma supports
+both, that some calculated quantities remain useful or that an unfinished
+derivation contains a reusable representation. The executive need not direct
+every proof step or separately approve each surviving lemma. Yet indefinite
+continuation of the old uniform program is not justified merely by interest
+or invested effort. It needs prospective value within the revised remit or
+an explicit decision retaining it. A nearly complete estimate can warrant
+completion on actual grounds; “nearly complete” and value both need a basis.
+The old statement and provenance must not be relabeled as though it always
+answered the new question.
+
+## Continuing helpers and calculations
+
+Helpers and calculations follow their actual dependence on the changed work,
+not native ancestry alone. If H supports only the withdrawn assignment and no
+valid decision retains it, its substantive pursuit ends with that scope,
+subject to its actual closeout disposition. It must not continue merely because
+nobody sent a second message. If H has separately authorized continuing work,
+withdrawal elsewhere does not automatically end it.
+
+A calculation may serve several investigations or have a useful remainder
+deliberately retained elsewhere. Another investigation's interest is a reason
+to consider continuation, not authority for execution. What continues needs
+valid purpose and permission, a current responsible holder, usable access and
+coherent control. Often these already exist and simply survive succession.
+When the supervising assignment actually ends, the continuing relationship
+must become effective rather than remain dependent on a departing conversation.
+One shared calculation must not have incompatible cancellation decisions from
+two participants each believing they exclusively control it.
+
+This does not transfer every helper to Role1. Actual executives and researchers
+can retain suitable responsibilities, with Role1 handling wider commitments
+when affected. Original authorship and creation lineage remain unchanged.
+Potential future usefulness is not a permanent exemption from stopping.
+
+The [participant-hosting design](../../workstation_control/Architecture/RH_Participant_Hosting.md)
+owns locating, inspecting and controlling actual participant, helper, command
+and remote-calculation execution. Interruption of a conversation is not proof
+that all such work ended. The relationship to real activity must exist while
+it runs, rather than depend at cancellation time on asking an unavailable
+researcher which command it launched. Native ancestry helps identify activity;
+it does not define scientific scope. A broad subtree stop can destroy shared
+work, while a separately managed affected participant may not be in that tree.
+
+## Bounded preservation and execution closeout
+
+Withdrawal ends further substantive pursuit but leaves the bounded authority
+actually needed to preserve existing work, collect results, save a supported
+computation checkpoint, reconcile effects or perform the selected stop.
+This is not an indefinite research continuation grant. Saving a partial
+argument differs from improving it; collecting completed output differs from
+extending a calculation; explaining an unfinished proof differs from
+commissioning another lemma.
+
+A specifically retained remainder can be valuable under actual grounds and
+covering authority. Closeout need not wait for a polished final report before
+anything may stop. Preserve useful material and explanations actually
+available; private unexpressed understanding cannot be promised recovered.
+
+A calculation's actual disposition may be supported signal-stop with a real
+resume checkpoint, collection of an already-produced result, explicitly
+retained bounded completion, transfer to another authorized responsibility,
+or termination of the identified execution under covering authority. These
+outcomes are not interchangeable. A progress log is not durable resumable
+computation, and partial output can be useful without being the promised final
+result. The existing substantial-computation requirements for progress,
+feasibility, useful resource use and demonstrated interruption/recovery retain
+their own force; resumability must not be invented only when cancellation is
+wanted.
+
+A bounded remainder needs credible remaining-work grounds. A failed graceful
+stop does not automatically authorize broad killing or an invented deadline.
+Diagnose through the actual owner and apply the selected authority and
+protections; expose a genuinely uncovered destructive effect or consequential
+loss precisely. Neither uncertainty nor protection justifies leaving obsolete
+activity running indefinitely without an accountable disposition.
+
+Stopping, retirement and deletion have different subjects. Ending execution
+does not authorize deleting useful results, needed inputs or resume state.
+The full material-dependency, pending-operation and disposal rules belong to
+[participant custody and retirement](../../workstation_control/Architecture/RH_Participant_Hosting.md#retirement-and-surviving-material).
+The continuing scientific responsibility must retain a usable route to useful
+material and outcomes, not require the former context to remain alive forever.
+An absence of present readers does not establish that an old working area is
+unused: an authorized pending launch, publication or future output can still
+depend on it. Disposal must account for those concrete dependencies without
+requiring every Mission participant to become idle.
+
+## Late effects and renewed permission
+
+Stopping must account for affected operations already in flight. A helper or
+calculation may materialize after withdrawal and after the initial visible
+participant list was obtained. Recover its original launch and apply the current
+disposition. It cannot escape as an orphan merely because its identity appeared
+late. Publications and results also have their actual boundaries: some effects
+have already committed, others can still be prevented. Do not assume every
+pending effect is cancellable alike or grant every admitted effect unrestricted
+completion. The [scientific-write account](Agent_Interfaces.md) and
+[concurrent-change account](Concurrent_Change.md) retain atomic publication
+and independent-material meanings.
+
+A result received during cancellation keeps its content, qualifications,
+authorship and actual execution circumstances. Its receipt does not restore the
+withdrawn commitment or show it answers a revised question. A useful file does
+not necessarily prove that associated writers have stopped; confirmed stopping
+does not prove that useful output was collected. Scientific preservation and
+execution reconciliation remain distinct where both matter.
+
+Renewed permission does not erase an outstanding earlier effect. Suppose
+withdrawal dispatched cancellation, and a later decision restores the research
+before cancellation settled. The new commitment can authorize further work,
+but the old cancellation can still arrive and stop it. Before relying on
+continuation, reconcile that cancellation and establish which execution can
+proceed. Where supported, cancellation might be verifiably withdrawn before
+effect; otherwise complete its stop and use an authorized resume or replacement.
+The real capability and outcome determine the route, not merely changing
+assignment state back to active.
+
+Two protections apply together:
+
+- A stop for one exact execution must not hit its replacement through a reused
+  identity.
+- Withdrawal of a continuing assignment cannot be bypassed by giving its
+  replacement execution a new identity.
+
+Precise execution identity and governing assignment scope do different jobs.
+Late output from the old execution likewise must not overwrite the
+replacement's material through a reused path; concrete binding and custody
+belong to the hosting owner. Later permission does not retroactively authorize
+an earlier unauthorized action or turn an unknown outcome into known failure.
+
+Replacement also needs the original execution's actual disposition. Preparing
+a successor can overlap with existing execution where authorized, but that
+does not settle an uncertain original launch or permit competing holders.
+These requirements preserve original-action recovery without adding a new
+approval layer.
+
+## Successors and outstanding obligations
+
+A successor receives current scientific responsibility and unresolved effects,
+not merely a label that the work is active or a statement that cancellation
+was requested. It needs the relevant original launch, stop, publication,
+participant and result outcomes. It becomes responsible for their current
+consequences without becoming their author.
+
+Thus R2 can inherit R1's continuing assignment, H's valid work and C's pending
+cancellation. A2 can inherit A1's effective revision and its incomplete
+execution consequences. Lost acknowledgments do not authorize a fresh launch,
+a materially different cancellation or an assumption of terminality. Recover
+the original action and outcome. A replacement depending on the old execution's
+absence cannot be launched on an unestablished assumption of absence.
+Independent work can proceed where its own conditions are adequate.
+
+An effective transfer can precede completion of bounded predecessor effects or
+retirement cleanup when current responsibility, discovery, access and control
+remain effective. This does not grant the predecessor continuing general powers
+or let cleanup delete what pending work still needs. The
+[hosting lifecycle](../../workstation_control/Architecture/RH_Participant_Hosting.md#disposal-with-pending-users-and-writers)
+owns the concrete retention and control obligations; transfer must not require
+the departing agent to remain alive as their only custodian.
+
+The owner reports each actual effect. A withdrawal can be effective while its
+calculation is still stopping; a warranted assignment can have unresolved
+startup; a successor can hold responsibility while an old effect remains
+unknown. These intermediate situations need accountable continuation, not a
+single misleading success/failure label or manual advancement through a fixed
+workflow. For revision, completion concerns affected work proceeding under the
+changed direction; message receipt alone may not establish it. For stopping,
+completion concerns the identified execution and late effects in scope. For
+withdrawal, ended commitment and remaining closeout remain separately visible.
+Evidence follows the consequential change, not a reporting ritual for every
+harmless clarification.
 
 ## Routing and results across the boundary
 
@@ -391,11 +703,22 @@ enough information to understand changed direction, rather than guessing from
 a new agent's appearance. Unaffected assignments do not need universal renewed
 authorization or an acknowledgment by every helper before continuing.
 
+Access to those relationships begins from the continuing investigation or
+assignment rather than a predecessor's private execution handle. The current
+holder obtains its own authorized access; succession is not impersonation or
+inheritance of the predecessor's credentials. Exact retained material remains
+distinguishable from a new query of current state. The
+[hosting custody account](../../workstation_control/Architecture/RH_Participant_Hosting.md#custody-through-continuing-work)
+owns the concrete discovery and access relationships.
+
 An arriving result remains attached to its actual assignment, authors,
 mathematics, qualifications and execution outcome. Closing an old context must
 not strand it in a private destination. The current holder can discover and
 examine it through the continuing responsibility. Predecessor observations and
-successor interpretations remain distinguishable.
+successor interpretations remain distinguishable. A successor's reconstruction
+of what an unavailable predecessor might have meant is new reasoning, not
+recovered testimony. A message delivered to the former holder can leave a
+consequential obligation that still belongs to the continuing responsibility.
 
 Preservation, delivery, reading, understanding, correctness and justified
 application are separate achievements. These distinctions govern reliance;
@@ -514,10 +837,13 @@ worker does not establish its assignment's warrant. Existing owners should
 serve these jobs where fitting, without a separate database per investigation,
 new memory system per executive or record for each thought.
 
-Exact scoped-operation permissions, admitted-effect dispositions in concrete
-cases, native lifetime enforcement, process layout, resource allocation and
-qualification remain applying design work. They must preserve the accepted
-relationships rather than make native convenience determine scientific units.
+The concrete assignment, launch, revision, withdrawal and original-effect
+relationships in this chapter are selected behavior. The linked agent interfaces
+own scientific-write permissions and the hosting owner owns participant custody,
+control and retirement. Exact native realization, wire/storage schemas, process
+layout, resource allocation and qualification remain applying work. An unresolved
+concrete permission case must stay explicit; the implementation cannot weaken
+these selected relationships or let native convenience determine scientific units.
 The lifecycle's purpose is sustained useful mathematical capability: continuity
 for deep work, independent judgment for reconsideration, coherent authority for
 action, and the ability to change holders when that serves the responsibility.

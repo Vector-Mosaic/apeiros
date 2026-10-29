@@ -224,9 +224,12 @@ The opening and maintenance arrangement does not itself settle wider
 orchestration. The selected [Mission organization](Mission_Organization.md) now
 defines continuing investigative responsibility, Role1's RH-wide work and the
 relationship among roles, contexts, succession and concurrent scientific work.
-Its concrete scope permissions, resource allocation and native enforcement
-retain the explicit remaining decisions there; current checkpoint and backend
-compaction mechanisms remain facts at their implementation owners. The separate conditional
+Its applying account selects scoped contribution and maintenance, effective
+direction and succession, assignment lifecycle, and custody and retirement
+without treating permission as mathematical warrant. Actual native enforcement
+and resource choices retain the remaining decisions there; current checkpoint
+and backend compaction mechanisms remain facts at their implementation owners.
+The separate conditional
 historical-advisory procedure remains applicable to its own decisions; it does
 not limit the opening's broader encounter. Implementation, faithful large-input
 delivery and actual behavioral effectiveness remain distinct questions.

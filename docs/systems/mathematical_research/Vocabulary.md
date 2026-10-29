@@ -315,10 +315,13 @@ mathematical judgment. The pinned V1 boundary preserves readable leaf
 assignments and attributable returned plaintext output. Root adoption is
 selective and does not inventory every tool result.
 Those are current custody mechanics, not a restriction that the selected
-organization must route every contribution through Role1. Direct attributed
-contribution under scoped authority remains distinct from custody,
-interpretation, integration, current direction and Admission; exact future
-participant permissions belong to the applying interface contract.
+organization must route every contribution through Role1. The selected
+organization permits direct attributed scientific contribution within the
+participant's actual assignment and authority. Contribution remains distinct
+from custody, maintenance of an existing scientific treatment, integration,
+current direction and Admission. Their scoped authority and effective-operation
+boundaries are selected in [Mission organization](Mission_Organization.md);
+concrete operation schemas and enforcement remain implementation work.
 A raw capture is untrusted, uninterpreted material with only mechanically
 established custody and provenance; it is not itself a global mathematical
 verdict. One capture may yield zero, one, or several Evidence Items, each
@@ -511,11 +514,14 @@ commitments. Investigation executives exercise substantial judgment within
 their purposes, and their findings can change that wider judgment; they do not
 create competing Mission-wide Strategy authorities. The current implementation
 combines these responsibilities in one coordinating Codex task, which authors
-and revises Strategy. Exact future operation permissions remain applying work.
+and revises Strategy. In the selected organization, a new governing commitment
+requires the competent current holder's authority when the change becomes
+effective; submission or an earlier permission check does not preserve expired
+authority.
 Strategy revisions, not task transcript, model memory,
 controller state, or provider output, remain the durable non-authoritative
 semantic owner of those decisions. A worker proposal does not enact a wider
-commitment merely by being contributed. Current root authoring and future
+commitment merely by being contributed. Current root authoring and selected
 scoped direction retain their actual authority and effect boundaries.
 
 Ordinary current Strategy continuation is only `continue`. The private exact
@@ -660,13 +666,23 @@ omitted record.
 For enduring Mission-wide use, Context preserves the parent questions,
 surviving mathematical capability, scoped exclusions and non-exclusions,
 uncertainty and useful interfaces independently of current Strategy selection.
-The responsible scientific author maintains distinctions, not one entry per retained
-owner. A scientific treatment is a purpose-local account inside Context, not
-a separate task, lifecycle, status owner or memory authority. Correction,
+The authorized scientific maintainer preserves distinctions, not one entry per
+retained owner. A scientific treatment is a purpose-local account inside Context,
+not a separate task, lifecycle, status owner or memory authority. Correction,
 replacement and genuine synthesis evolve the account; a generalization
 subsumes an instance only for uses it actually covers. Navigation grouping does
 not establish equivalence, and stronger instance-specific results or exceptions
 remain distinguishable.
+
+In the selected organization, maintenance authority attaches to the actual
+scientific subject or treatment and its continuing responsibility or explicit
+delegation. A researcher can hold that authority within its scope. Direct
+contribution and original authorship do not themselves authorize revision of
+a maintained treatment, grant an author a permanent veto over warranted
+correction, or authorize editing enclosing restrictions, exposure or
+independence meaning. Permission to maintain an account does not establish
+mathematical correctness or settle a substantive dispute. Exact historical
+revisions and attribution retain their meanings.
 
 Recognition exposure, actual reliance and exact historical backing are distinct
 source roles. A source use can name an exact treatment within an exact Context
@@ -764,9 +780,11 @@ material. It is not, by its existence, integrated Evidence, synthesis, proof,
 Strategy, a revival, or a decision to pursue work. The advisory role cannot
 certify its own proposal, direct research, checkpoint, close out or acquire
 canonical or public-effect authority. Current Scout permissions do not include
-semantic owner writes. The selected target's attributed contribution interface
-must preserve the distinction between contributing an examinable interpretation
-and enacting its use; exact role-to-operation permissions remain applying work.
+semantic owner writes. The selected target permits direct attributed preservation
+and interpretation of findings within the authorized advisory assignment. That
+contribution does not enact its proposed use or grant maintenance authority over
+another scientific treatment; any such maintenance grant retains its own actual
+scope.
 
 **Distinctions and relationships.** A synthesizer receives already selected
 items and asks how they relate; the Scout searches for the previously
@@ -811,11 +829,12 @@ claim.
 **Truth and non-claim boundary.** The Historian advises; it does not decide.
 It cannot certify mathematics, enact Mission Strategy, direct researchers,
 checkpoint, stop, suspend or close out the Mission. Current Historian
-permissions also exclude Context and Evidence writes. Future attributed
-contribution remains advisory rather than consumer integration or direction;
-the precise allowed operations require their scoped contract. A historical
-relationship is not current applicability merely because
-the Historian recovered it.
+permissions also exclude Context and Evidence writes. The selected target
+permits direct attributed preservation and interpretation of findings within
+the authorized advisory assignment. Such contribution remains distinct from
+consumer integration, governing direction and authority to revise another
+maintained treatment. A historical relationship is not current applicability
+merely because the Historian recovered it.
 
 **Distinctions and relationships.** The Scout discovers an opportunity nobody
 selected; the Historian challenges a specific decision with relevant history;
@@ -1031,10 +1050,10 @@ end-stage assignment, not another continuing strategic apex.
 
 The [Mission organization](Mission_Organization.md) and its authority,
 visibility, attention and communication chapters own detailed application.
-These are selected role meanings, not claims that current source instantiates
-Role1 alongside investigation executives or that native root placement grants
-their authority. Exact tool permissions, hosting names, resources and allocation
-remain with their applying decisions.
+These are selected role meanings and scoped authority boundaries, not claims
+that current source instantiates Role1 alongside investigation executives or
+that native root placement grants authority. Concrete operation schemas, native
+mechanisms, hosting names, resources and allocation remain applying decisions.
 
 ### Continuing Responsibility and Effective Succession
 
@@ -1055,12 +1074,34 @@ useful while consequential intervening changes require recovery before reliance.
 
 Valid existing assignments and useful results can continue through succession
 under their actual terms. Original authorship and native creation lineage remain
-truthful while supervision changes. An unissued intention is not a direction;
-an already admitted effect has its actual disposition contract, not blanket
-permission to continue using expired authority. A former holder cannot issue
-new acts through its former appointment. Uncertain transition outcomes require
-reconciliation before repetition, and failure of an installed successor does
-not automatically restore the predecessor's authority.
+truthful while supervision changes. A submitted or checked request is not an
+effective direction; an already admitted effect has its actual disposition
+contract, not blanket permission to continue using expired authority. A former
+holder cannot issue new acts through its former appointment. Uncertain
+transition outcomes require reconciliation before repetition, and failure of
+an installed successor does not automatically restore the predecessor's
+authority.
+
+Assignment identity names the continuing entrusted work; bounded launch
+authorization permits its specified execution; participant identity names the
+execution that actually materializes. These remain connected but distinct.
+A combined assignment-and-launch action establishes its assignment and bounded
+authorization before releasing research execution. Holder-only succession does
+not cancel valid existing work or require reissue under a new author. Actual
+changes to the assignment, permission or execution conditions require their
+affected disposition. An uncertain launch must be reconciled before a
+potentially duplicate launch.
+
+Revision changes governing work; suspension pauses its pursuit under the
+selected conditions; withdrawal ends the particular research commitment;
+stopping an execution does not itself settle or abandon the mathematical
+question. Withdrawal ends further substantive pursuit under that commitment
+while bounded preservation, reconciliation and stopping retain their actual
+scope. Valid separately authorized work can continue with coherent
+responsibility and control. Effective direction, delivery, scientific
+application and completed execution effects remain distinct facts. A renewed
+permission does not erase an outstanding original cancellation; dependent
+resumption or replacement must account for its actual outcome.
 
 Context renewal or compaction can preserve the same holder and work. Resume
 can continue the same authorized execution after interruption. Succession can
@@ -1229,6 +1270,17 @@ API, exact process layout or guarantee that all processes survive a shared
 outage. [Participant hosting](../workstation_control/Architecture/RH_Participant_Hosting.md)
 owns the full target and its current implementation delta.
 
+Custody of work, scientific responsibility and technical execution control
+are distinct. Continuing work must make its actual participants, calculations,
+useful material and unresolved operations discoverable through competent
+owners without requiring the creator's conversation to remain alive. A
+successor obtains its own authorized access rather than inheriting credentials
+or caller-bound handles. Ending authority, ending execution and disposing of
+material are separate: useful mathematics, required working inputs and
+unresolved effects retain their actual owners and lifecycles. Retirement
+accounts for outstanding dependencies and late outcomes without requiring the
+whole Mission to drain.
+
 **Current application.** The implemented Host supervises one Mission-wide
 Executive Epoch/root Goal and its native descendants. It may start, resume, wake, stop, or roll an
 already-authorized epoch; observe and mechanically persist a
@@ -1276,10 +1328,12 @@ owns canonical promotion. These roles must not collapse into one controller.
 actual runtime and verification posture is recorded in [Status](Status.md).
 Canonical mutation, public disclosure, provider expansion, credentials in the
 research shell, and destructive infrastructure effects remain outside the
-Mission Host. The selected participant arrangement still needs concrete scoped
-permissions, independent execution/lifetime enforcement, admitted-effect
-dispositions and resource decisions. Their absence is an implementation gap,
-not authority to restore the single-root topology as the governing target.
+Mission Host. The selected participant arrangement defines scoped role
+authority, direct contribution and maintenance, assignment launch/revision/
+withdrawal, and participant custody/control/retirement. Concrete operation
+schemas, native execution and lifetime enforcement, outcome-recovery mechanisms
+and resource decisions remain implementation work. Those gaps do not restore
+the single-root topology as the governing target.
 
 ### Native Research Campaign
 

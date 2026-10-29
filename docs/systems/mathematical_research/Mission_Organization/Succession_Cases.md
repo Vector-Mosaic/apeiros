@@ -455,6 +455,259 @@ judgment. Role1, B and warranted subordinate work continue coherently. Sound
 mathematics survives, while unsupported expectations do not acquire authority
 through inheritance.
 
+## Assignment launch, changing work and retirement across succession
+
+The same local transition must remain coherent when the assignment is effective
+but its execution has not yet begun. This case follows an authorized researcher
+from launch through changed direction, helper continuation, cancellation and
+retirement. It applies the concrete lifecycle in
+[Continuity and succession](Continuity_And_Succession.md#assignment-establishment-and-bounded-launch-across-succession);
+physical custody and disposal remain with the
+[participant-hosting owner](../../workstation_control/Architecture/RH_Participant_Hosting.md).
+
+Suppose A1 establishes assignment R: examine an estimate for a transformation,
+identify missing conditions and explain their significance for the intended
+consumer. It authorizes one researcher within existing execution and resource
+boundaries. This is a coherent exploratory inquiry, not a prescribed chain of
+lemmas. A2 is preparing to lead A while the researcher has not yet started.
+
+### Effective assignment, pending native launch
+
+A1's combined assignment-and-start action makes the assignment and bounded
+launch authorization effective before releasing research. If that occurs while
+A1 still has competent authority, transfer to A2 does not itself revoke the
+commitment. The Host can fulfill the original logical launch, L, with A1 as
+original issuer and A2 as current supervisor. A2 need not reissue the assignment.
+A1's original conversation or open call need not remain alive.
+
+If transfer happens first and A1's proposal is still merely queued, it cannot
+establish new work afterward using a preliminary check of expired authority.
+A2 may establish the proposed inquiry under current authority after considering
+its actual meaning. That preserves the proposal's origin without retroactively
+making A1's action effective.
+
+The assignment, L and the participant that materializes are different facts.
+The shared action may be known committed while L's native outcome is unresolved.
+A context may exist before research is released only if the actual route
+supports that separation. Where creation starts execution, the effective
+assignment and release permission must precede creation; observing a completed
+spawn after a child has already started cannot supply that earlier boundary.
+
+A2 sees the pending launch as part of A's continuing work. It does not create a
+second researcher because no participant ID has yet returned. An inconclusive
+lookup is not proof of absence. The Host recovers the original outcome and, if
+it finds the participant, restores its actual control and result route. Where
+noncreation is established and authorization still applies, an appropriate
+further attempt may fulfill L. It does not create another scientific commitment
+or authorize an indefinite replacement series.
+
+Ordinary startup delay or failure says something about execution, not whether
+the question was worthwhile. The interface can truthfully show an effective
+assignment with unstarted or uncertain execution. It must not compress those
+facts into a false claim that the assignment never existed or that research
+already succeeded.
+
+### A new holder and a changed launch disposition
+
+First suppose the assignment remains valid. The researcher begins with the
+governing question and qualifications, A1's original issuance and A2's current
+supervision. Its result is available through R rather than only a private
+message to A1. Successful launch does not establish that it understood those
+qualifications or chose a productive approach.
+
+Now vary one fact: A2 withdraws R before research dispatch is authorized.
+The launch must not be released under the withdrawn commitment. This is a real
+control effect, not just a new line in the assignment account.
+
+If dispatch was validly authorized before withdrawal and the native outcome is
+still pending, the Host reconciles whatever participant actually materializes
+and applies the current stopping or other selected disposition. There may
+already have been inference in flight. Withdrawal's effective state and
+confirmed physical stopping therefore remain separate. The late participant
+must not escape control because it did not appear in the original visible
+participant list.
+
+A refinement can have a less disruptive consequence. A2 may clarify the
+question, supply a new exact source or correct an inherited claim of
+unrestricted preservation while leaving the inquiry warranted. The starting
+account and direction need that affected correction, not automatic replacement
+of the researcher or regeneration after every unrelated Mission save. A
+materially different purpose or permission change needs the competent actual
+decision; “use the latest prompt” cannot authorize it silently.
+
+### A uniform question becomes an averaged question
+
+Return to the continuing researcher. R is developing a uniform estimate.
+It has delegated a lemma to helper H and begun calculation C1 over a difficult
+family of cases. B now validly revises its consumer so that an averaged estimate
+suffices. A2 redirects R accordingly, retains H's useful lemma work and withdraws
+C1's obsolete uniform-case exploration.
+
+The direction becomes effective before every participant necessarily understands
+or executes it. R has to examine what the consumer change means, how the earlier
+derivation can be reused and which computed quantities remain useful. H's lemma
+can support both questions and remain warranted. A2 need not separately approve
+each proof step or recover every helper context.
+
+R's initiative does not make the revision optional. Continuing the old uniform
+program requires prospective value within the revised responsibility or an
+explicit decision retaining it. Substantial investment alone is insufficient.
+A nearly complete stronger estimate might be worth finishing if its actual
+remaining work and utility justify that choice; the phrase “almost finished”
+is not an unbounded completion grant.
+
+Earlier mathematics keeps its original statement, conditions and authorship.
+The new question does not relabel it as though it always answered the averaged
+problem. If a result answers the new need, that relationship is established by
+mathematical reasoning, not by the revision's effective date.
+
+C1's selected stopping disposition is carried out through its execution owner.
+Interrupting R's turn is not evidence that C1 or its descendants stopped.
+The actual operation and execution must be discoverable without relying on
+R to remember a private command. A stop message or acknowledged request is not
+confirmation of terminality, and software delivery does not establish that R
+has incorporated the new scientific meaning.
+
+### Researcher succession during an unresolved stop
+
+R1 now needs a successor while H remains warranted and cancellation of C1 is
+still pending. R2 inherits the current averaged assignment, H's continuing
+supervision relationship, the actual cancellation operation and any material
+already produced. It does not recreate H or issue a new calculation merely
+because R1's conversation ended.
+
+A late helper from an earlier affected launch can also become visible during
+this interval. Its original launch and present disposition must be reconciled.
+If its only basis was withdrawn, its work does not continue because its identity
+arrived after the initial stop list. If it has a valid retained basis, it
+continues under a real responsible holder and usable control.
+
+Suppose C1 returns an authentic complete result while the cancellation response
+is missing. The result is preserved with its actual content and outcome
+evidence; it can be useful despite the changed question. Its arrival does not
+reopen the old commitment, prove that it fulfills the averaged assignment or
+establish that every relevant writer has stopped. Partial output would be kept
+at its actual strength instead. Conversely, confirmed stopping would not prove
+that the result had been collected. The successor owns both questions where
+they matter.
+
+The result's original author and operation remain intact. R2 can interpret it
+without pretending to have produced it. A2 can understand which parts of the
+revised assignment remain open without inferring failure from an absent reply.
+Unrelated investigations and adequately supported work proceed; uncertainty
+limits the actions that depend on its outcome.
+
+### Renewed permission while the original cancellation remains in flight
+
+Suppose a subsequent mathematical development makes the uniform line worthwhile
+again, and the competent authority restores a commitment to pursue it. That
+permission does not erase C1's earlier cancellation.
+
+Starting or resuming work merely because the assignment is marked active could
+allow the old cancellation to arrive afterward and stop it. The owner first
+reconciles the original action and determines which actual execution can
+continue. A supported and confirmed withdrawal of cancellation before effect
+is one possible route. Completing the stop and then performing an authorized
+resume or replacement is another. The case does not assume the native route
+supports either specific mechanism without evidence.
+
+If a replacement C2 is authorized, a stop addressed to C1 must not strike C2
+through a reused identity. Late output from C1 must not overwrite C2's material
+through a reused path. At the same time, a withdrawal that concerned the
+continuing assignment still governs C2; changing execution identity cannot
+bypass it. Precise native control and governing scientific scope protect
+different interests.
+
+The later decision does not rewrite the history of C1's valid stop or authorize
+an earlier effect retroactively. An unknown original launch does not become a
+known failure because a replacement seems convenient. Preparation of a new
+holder can overlap with permitted continuing execution; it does not resolve
+that uncertainty or create two holders of the same responsibility.
+
+### Withdrawal with separately warranted work
+
+Suppose R's assignment is later withdrawn altogether. H's lemma may still
+matter to investigation B. That interest alone does not authorize H to keep
+running after its sole commitment ends. A competent decision must retain or
+transfer its work under a valid purpose, current supervision and accessible
+control. If H already has a separately authorized continuing assignment, it
+can survive on that basis without a new ceremony.
+
+There is no requirement to send H to Role1 personally. The appropriate executive
+or researcher can supervise it. Shared calculations likewise need coherent
+control: A and B cannot each assume exclusive cancellation power over the same
+execution. Where no other valid basis exists, substantive work ends with the
+withdrawn commitment, subject to its actual preservation and stopping scope.
+
+R can preserve an existing derivation, collect a produced result, save a real
+supported resume checkpoint or explain an unresolved effect. It cannot keep
+improving the proof, enlarge the calculation or commission a finishing lemma
+under an indefinite “closeout” label. A specifically retained bounded remainder
+can be appropriate under covering authority and credible remaining-work grounds.
+A polished final report is not a universal prerequisite to stopping, and private
+unexpressed reasoning cannot be promised preserved.
+
+For a calculation, the distinction between a useful progress log, partial
+scientific evidence, final output and genuine resumable state remains concrete.
+The substantial-computation requirements must already support appropriate
+interruption and recovery; a cancellation need cannot make an uncheckpointed
+job resumable. A failed graceful stop requires diagnosis and its actual
+authorized control route, not automatic broad killing, a new hidden deadline
+or indefinite unowned continuation.
+
+### Effective succession before disposal
+
+A2 can be the effective executive while old launch, cancellation, publication
+and material obligations are still being reconciled. Its appointment need not
+wait for every cleanup operation, and it does not automatically authorize
+deleting A1's workspace. The remaining obligations must be discoverable,
+accessible and controlled through continuing owners. A2 need not personally
+perform each stop or file operation, and A1 need not remain alive to retain
+their private handles.
+
+Suppose a scientific publication initiated by A1 has an uncertain reply.
+Readback later confirms that the original publication committed under its
+actual contract. Its original effect and authorship remain; A2 does not publish
+it a second time or impersonate A1. If the original operation has not yet
+committed, its own actual contract determines whether it retains an explicit, still-valid bounded completion path.
+Succession does not automatically reduce that authorized publication to raw
+custody or require A2 to republish it. Its remaining permission and scientific
+preconditions still govern. Where that path does not apply and a new
+publication is appropriate, the new action needs its own current authority
+and actual scientific preconditions. A merely queued old request cannot use
+preparation alone as permission to establish a new effect under expired role
+authority. The
+[scientific-write interface](Agent_Interfaces.md) owns those exact distinctions;
+this case does not make all admitted operations alike.
+
+C1 may still require an input located in A1's former working area. A pending
+launch may require an inheritance file, or late output may still be destined
+for a location being considered for retirement. No current reader at one instant
+proves those dependencies absent. Useful arguments, actual operation outcomes
+and needed inputs retain their appropriate custody. Unrelated disposable scratch
+can retire at its proper scope without waiting for the whole Mission to become
+idle. Full pending-reader/writer and material-disposal decisions remain with
+the [hosting retirement owner](../../workstation_control/Architecture/RH_Participant_Hosting.md#retirement-and-surviving-material).
+
+A1's general authority can remain ended throughout. Its optional bounded
+explanation remains attributable to it; A2's later reconstruction is A2's
+reasoning rather than recovered testimony from the predecessor. Current
+authorized access is not inherited personal credentials or a need to preserve
+the old context as an operational fixture.
+
+This case can therefore finish with R stopped, H legitimately continuing under
+another responsibility, C1's useful result available, a known effective
+successor and one precisely retained execution uncertainty. That is a truthful
+continuing state. Calling every part simply “assignment closed,” or insisting
+that every consequence be completed atomically before any transition becomes
+effective, would both misrepresent it.
+
+The useful outcome is coherent direction reaching actual work, valid independent
+continuation, preserved scientific meaning and owned reconciliation of original
+effects. These are selected semantics to implement; the case creates no new
+resource allocation, generic workflow engine, approval layer, lifetime promise
+or claim that the current native system already realizes them.
+
 ## One succession account at two scopes
 
 Both cases transfer continuing scientific responsibility to a successor who
