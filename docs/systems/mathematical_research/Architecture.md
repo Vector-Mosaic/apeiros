@@ -524,7 +524,19 @@ The selected Host serves independently managed participants as described in
 [participant hosting](../workstation_control/Architecture/RH_Participant_Hosting.md)
 and [continuity and succession](Mission_Organization/Continuity_And_Succession.md).
 Its operational powers do not determine scientific purpose, appointment or
-readiness. The following is the current single-executive lifecycle, including
+readiness. The selected
+[pause-and-recovery account](../workstation_control/Architecture/RH_Participant_Hosting.md#scoped-stop-interruption-and-failure)
+allocates scientific authority to Core, operational pause and eligible automatic
+capacity recovery to the Host, computation recovery to job owners, and exact
+scientific cuts and selected backup protection to their existing owners.
+Independent responsibility does not prevent a deliberately coordinated
+maintenance stop. Recovery follows actual surviving work and original effects;
+capacity returning does not release a separate pause or appoint a successor.
+The old global Epoch/checkpoint/descendant-stop/source-publication bundle is to
+be replaced where it conflicts with these responsibilities, without discarding
+needed history or recovery functions.
+
+The following is the current single-executive lifecycle, including
 the exact existing checkpoint and usage-suspension contract. Whole-tree
 containment here is not the target rule for scoped executive succession.
 
@@ -597,7 +609,7 @@ Arming does not signal the active Goal or alter Strategy. After the checkpoint
 is durable and the root and descendants are contained, the Host consumes that
 intent and exits before successor admission. This is Workstation-owned process
 lifecycle intent, not a mathematical event, pause, timer, progress threshold,
-or error reaction. The target systemd unit is configured disabled with `Restart=no`;
+or error reaction. The current supported systemd configuration is disabled with `Restart=no`;
 a new process starts only on an explicit operator command and reconciles
 durable state before work. This is a configuration contract, not a claim about
 current remote state. Provider usage exhaustion suspends rather than fails the
@@ -2336,11 +2348,16 @@ reconciliation are reusable substrate, not proof of independently managed
 investigation executives or scoped succession. The selected applying account
 now defines role-scoped scientific contribution and maintenance, effective
 authority, assignment launch/revision/withdrawal, and custody, control and
-retirement. Concrete operation contracts must realize those boundaries,
+retirement, coordinated stopping and automatic ordinary-usage continuation.
+The latter is selected behavior, not a claim that the current explicit-start
+release already performs it. Concrete operation contracts must realize those boundaries,
 including valid bounded completion, original-outcome recovery and late-effect
 handling. Supported native lifetime/access/control mechanisms, schemas, process
 layouts and resource choices remain implementation work or explicit unselected
-decisions at their owners. Current runtime use continues through its supported
+decisions at their owners. Supported capacity-wake behavior, persistent pause
+enforcement and replacement of the old backup-source trigger remain applying
+work; differently scoped account-outage calculation policy remains explicit.
+Current runtime use continues through its supported
 contract until that replacement is implemented and separately deployed.
 
 Independent scientific Context binding/exposure, Context v3 and Candidate v4

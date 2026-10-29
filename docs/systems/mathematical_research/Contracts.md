@@ -50,6 +50,8 @@ implementation and focused qualification. Existing operation identities,
 immutable references, dependency checks and result readback are useful
 foundations, not evidence that those extensions exist.
 
+[Private operational or separate-project material omitted.]
+
 Scientific interpretation, justified use, formal review, Admission, canonical
 mutation and public disclosure retain their distinct authorities. Neither a
 successful write nor a responsibility transition establishes mathematical

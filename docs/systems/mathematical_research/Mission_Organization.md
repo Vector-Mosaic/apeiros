@@ -335,6 +335,27 @@ reliance cannot silently recover its former unsupported answer when attention
 or responsibility changes. This is not a universal acknowledgment protocol,
 deadline or requirement that Role1 personally clear every uncertainty.
 
+## Lifecycle, interruption and continuing work
+
+The [continuity owner](Mission_Organization/Continuity_And_Succession.md)
+and [participant-hosting owner](../workstation_control/Architecture/RH_Participant_Hosting.md#scoped-stop-interruption-and-failure)
+connect independent lifetimes with planned maintenance, acceptable stopping,
+unexpected usage exhaustion and recovery. Operational interruption preserves
+the continuing undertaking without claiming that every context or process
+survived. Core owns current responsibility and scientific permissions; Host
+and job owners establish execution and original outcomes. A deliberately
+scoped stop can encompass the whole Mission without making ordinary
+succession a global ending.
+
+[Private operational or separate-project material omitted.]
+
+Epochs and checkpoints retain only useful functions at their proper owners.
+The old coupling of one global executive tenure, terminal scientific handoff,
+descendant containment and backup-source trigger must not govern the new
+organization. Exact history, usable inheritance, computation checkpoints and
+selected recovery protection remain distinct needs; none requires a universal
+per-role epoch or a new scientific beginning after every interruption.
+
 ## Selected meaning, current realization and remaining decisions
 
 The behavioral target establishes enduring responsibilities, substantive
@@ -342,8 +363,13 @@ autonomy and integration, independent participant lifetimes, direct attributed
 contribution, scoped shared maintenance, effective succession and affected-scope
 reconciliation. Its applying account selects role permissions, scientific-write
 boundaries, assignment establishment and bounded launch, revision and withdrawal,
-and custody, control and retirement through continuing owners. It does not
-select N, models, account/budget changes, resource allocation, scheduling ratios
+and custody, control, retirement and faithful pause/recovery through continuing
+owners. Automatic ordinary-capacity continuation is selected; its supported
+wake mechanism, operational-state enforcement and the replacement backup-source
+trigger remain applying work. Whether particular calculations or unaffected
+participants continue during a differently scoped account outage remains an
+actual policy question, not an implicit blanket stop or continuation rule. The
+design does not select N, models, account/budget changes, resource allocation, scheduling ratios
 or a fixed replacement cadence. Always-on responsibility means useful sustained
 mathematical work and responsiveness, not mandatory busy polling.
 

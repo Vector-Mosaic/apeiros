@@ -2271,6 +2271,8 @@ and [succession account](../../Mission_Organization/Continuity_And_Succession.md
 Current executable commands must not be repurposed as generic appointment or
 transfer operations before their actual contracts support those effects.
 
+[Private operational or separate-project material omitted.]
+
 ### Establish and activate
 
 1. Load and validate the exact canonical Research State bytes from the fixed

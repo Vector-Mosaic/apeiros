@@ -16,7 +16,12 @@ and the [Mission Host operating owner](../../workstation_control/Operations/remo
 retain actual implementation and operating facts. Their current epoch,
 checkpoint and process behavior does not silently define the target lifecycle.
 This chapter creates no additional scientific apex, resource grant, fixed
-succession schedule or proof authority.
+succession schedule or proof authority. The
+[participant-hosting owner](../../workstation_control/Architecture/RH_Participant_Hosting.md)
+applies this lifecycle to coordinated stopping, acceptable stopping points,
+usage exhaustion and operational recovery. Ordinary usage exhaustion has a
+selected automatic-continuation policy; that target is distinct from the
+current explicit-resume implementation.
 
 ## Work, responsibility, context and execution
 
@@ -46,6 +51,14 @@ constructions, questions, corrections, possible relationships and strategic
 reasoning. It is not reducible to Role1's latest summary or current context.
 Role1 needs integrated understanding connected to that mathematics, not a
 central account whose assertions acquire authority merely through placement.
+
+Continuing scientific identity does not prove that every execution survived.
+Recovery must preserve the distinction among warranted work, current
+responsibility, actually usable execution, retained material and original
+operation outcomes. A valid assignment is not successful startup; a running
+researcher is not proof of a still-valid assignment; a preserved result is not
+proof that its significance has been understood. The relevant scientific and
+execution owners establish these different facts.
 
 The same Mission can contain competing incomplete approaches, results with
 uncertain future uses, unresolved relationships and unfinished RH-wide
@@ -184,6 +197,14 @@ decisions.
 
 [Private operational or separate-project material omitted.]
 
+Same-holder continuation need not retain one operating-system process forever.
+Reconnection, a process restart or supported context renewal can change physical
+execution without appointing another holder. Their actual identities and
+outcomes remain truthful. Conversely, a retained thread identifier does not
+establish usable continuation. If a different holder is required, use the
+selected succession authority rather than call an unrecorded replacement a
+resume.
+
 **Actual replacement** is warranted when another instance is needed or offers
 a substantive advantage in sustaining the responsibility. It can be necessary
 after unrecoverable execution or useful before total incapacity. The Mission
@@ -211,6 +232,61 @@ fixed turn allowance, replacement after a number of compactions, recent-output
 requirement or timer for meaningful research. A useful planned succession can
 occur at a coherent point without the inquiry finishing or its whole worker
 tree becoming idle.
+
+## Operational pause and authorized continuation
+
+Independent lifetimes govern what ordinarily continues when one participant
+renews or changes. Deliberately scoped interruption governs what must stop for
+a particular operational reason. Role1 succession must not routinely end
+warranted investigations, but authorized whole-Mission maintenance can require
+their executions to stop together. That scope follows the actual maintenance
+need and authority, not accidental native ancestry or simultaneous
+mathematical completion.
+
+An operational pause normally restricts execution without withdrawing the
+scientific assignments or changing their holders. Resumption releases the
+applicable restriction; it does not require assignments to be reissued as
+though they had ceased to exist. An investigation or assignment can also have
+an effective scientific suspension or withdrawal, whose meaning remains
+distinct. Restoring a process or an account does not clear those decisions.
+
+Core preserves current responsibilities, commitments and scientific
+permissions. The Host preserves the operational pause and applies its
+execution consequences through actual participant and calculation owners.
+Role1 can preserve useful understanding but need not locate and persuade every
+worker to stop. The system must retain custody and control while work runs,
+so that interruption and recovery can proceed without another model turn.
+This is operational capability, not another scientific supervisor or a grant
+for the Host to choose a new research direction.
+
+[Private operational or separate-project material omitted.]
+
+Capacity availability is not itself permission. Maintenance requested during a
+quota suspension remains effective after a reset; completed maintenance does
+not establish that model capacity returned. The
+[resumption owner](../../workstation_control/Architecture/RH_Participant_Hosting.md#explicit-and-automatic-resumption)
+develops current-state recovery, supported availability/continuation attempts,
+and the treatment of remaining restrictions. The policy does not prescribe a
+new hold-registry service, fixed retry count or repeated replacement launches.
+
+Planned maintenance can preserve available reasoning before supported
+interruption. Unexpected exhaustion may remove that opportunity. Both preserve
+what actually survived: incomplete reasoning remains incomplete, committed
+saves remain committed, completed helpers remain completed, and withdrawn
+assignments remain withdrawn. Valid later work is not discarded or rolled back
+to an older executive checkpoint merely because that checkpoint supplies a
+tidier handoff. The detailed
+[stopping account](../../workstation_control/Architecture/RH_Participant_Hosting.md#scoped-stop-interruption-and-failure)
+and [original-execution recovery](../../workstation_control/Architecture/RH_Participant_Hosting.md#recovery-through-the-original-execution)
+own the operational cases and their evidence boundaries.
+
+An interrupted holder recovers command needed for its actual upcoming decisions.
+Useful available context can suffice; missing reasoning or consequential changes
+need corresponding examination. Resume does not impose a fresh global opening,
+new scientific synthesis or mandatory checkpoint on every participant.
+Role1 does not scientifically reapprove every unchanged assignment before
+researchers can continue. Adequate current authority, supervision, control and
+relevant scientific grounds are required at the affected scope.
 
 ## Initiation, selection and appointment authority
 
@@ -422,10 +498,10 @@ that the current native spawn path implements the selected contract.
 Startup uses the governing assignment without requiring the whole Mission to
 remain unchanged. Holder-only succession leaves it valid. A clarification or
 new source can improve inheritance without requiring a new appointment.
-A changed purpose, revoked permission, withdrawn assignment or material
-resource condition can instead affect whether it may start. A scientific
-correction may leave the inquiry warranted while changing what its starting
-account can truthfully present as established.
+A changed purpose, revoked permission, withdrawn assignment, effective
+operational restriction or material resource condition can instead affect
+whether it may start. A scientific correction may leave the inquiry warranted
+while changing what its starting account can truthfully present as established.
 
 The Host does not decide whether old and new questions are mathematically
 interchangeable. Responsible agents interpret the consequence and make the
@@ -492,8 +568,13 @@ useful mathematics and separately warranted work.
 | Withdraw an assignment | End the commitment to pursue it; further substantive work needs another valid basis. |
 | Stop a particular execution | Interrupt or end the specified participant, helper, command or calculation without thereby resolving or abandoning its mathematical question. |
 
-These meanings can be combined but not silently equated. Withdrawing an
-assignment may include stopping its researcher and dependent calculations.
+These meanings can be combined but not silently equated. A Host pause for
+maintenance or unavailable model capacity can stop execution while the
+scientific assignment and current responsibility remain effective; it does not
+need to manufacture an assignment withdrawal for every participant. A real
+assignment suspension retains its own conditions and is not cleared by a Host
+restart. Withdrawing an assignment may include stopping its researcher and
+dependent calculations.
 Revision may stop one calculation and retain a helper. Stopping a malfunctioning
 calculation can leave its question warranted. Closing a context can be
 succession rather than withdrawal. The action must preserve its intended
@@ -748,10 +829,10 @@ resolves consequential conflict coherently.
 ## Active reliance during recovery
 
 Recovery is purposeful and responsive without reducing the role to its inbox.
-The successor develops command needed for pending decisions while retaining
-recognition breadth and its own substantive research. It does not need a full
-historical reconstruction before every decision or a complete answer to every
-issue before other work continues.
+A successor or returning holder develops command needed for pending decisions
+while retaining recognition breadth and its own substantive research. It does
+not need a full historical reconstruction before every decision or a complete
+answer to every issue before other work continues.
 
 Continuing an inquiry, doing conditional mathematics and relying on an
 established premise are different acts. A can investigate \(G\) while B
@@ -775,6 +856,15 @@ inquiry where useful. Workers need not invent peripheral activity to appear
 busy. Pending does not mean abandoned, but must not become an indefinite
 “orientation pending” excuse or concealed reliance on an answer not known.
 There is no fixed grace period or automatic extra scientific apex.
+
+Scoped scientific recovery does not establish eligibility for maintenance.
+A can recover control or continue warranted independent work while B's save
+outcome remains unresolved. Maintenance that requires both investigations and
+the shared writer to be stopped still needs that actual stopping boundary.
+Unfinished interpretation may remain unfinished; uncertainty that could conceal
+an active writer cannot be treated as merely missing mathematical understanding.
+The Host reports what has actually stopped or remains unresolved under its
+[selected stopping account](../../workstation_control/Architecture/RH_Participant_Hosting.md#acceptable-stopping-points).
 
 The inheritance remains a developing present. New findings and changed consumer
 requirements can alter the needed preparation or even the reason for a planned
@@ -802,6 +892,62 @@ actually preserved, do not invent private intentions, and retain explicit
 uncertainty. Reconcile consequential missing replies before repeating effects.
 Operational recovery establishes facts; it does not interpret mathematical
 significance, select a new research direction or declare completed work.
+The standing ordinary-usage continuation policy allows the Host to restore
+eligible execution without a new scientific commitment from Role1. It does not
+resolve an uncertain appointment, ignore a pending cancellation or reinstate a
+former holder. Original-operation recovery and current authority remain the
+basis for the actual continuation.
+
+## Useful handoffs without a global epoch cycle
+
+A scientific handoff can preserve an exact useful position: relevant mathematics,
+commitments, unresolved questions, qualifications and available working
+reasoning. Its value is what the next holder can recover and use. Existing
+scientific records and exact references may supply much of that position;
+a new checkpoint object or model-authored summary is not required merely
+because a process paused or a context renewed.
+
+A fixed historical cut remains distinct from the developing present. It can
+show what was available or used at the handoff, without making valid later work
+disappear or exempting current reliance from a consequential correction.
+Substantive inheritance must support the receiving responsibility, and a
+successor must become able to judge its pending work. Neither delivering a cut
+nor recording a successful transfer certifies that command.
+
+Scientific handoff, authority transfer, execution interruption and computation
+recovery therefore have separate effects. Saving a handoff position does not
+by itself terminate the author or its descendants. Effective transfer changes
+the holder without requiring every subordinate to finish. A calculation needs
+its actual saved state if resumption relies on it; a conversation checkpoint
+cannot perform that job. The
+[hosting lifecycle allocation](../../workstation_control/Architecture/RH_Participant_Hosting.md#lifecycle-functions-without-a-universal-epoch-boundary)
+connects these meanings to their competent owners.
+
+An epoch remains useful only to the extent that it supplies a needed function.
+It may describe a historical tenure or execution period; alternatively, current
+responsibility and execution records may already provide that information.
+There is no mandatory extra active epoch layer. In particular, one global epoch
+must not determine when all investigations end, when all holders change, or
+which agent possesses scientific authority. A title or native root identity
+cannot replace the authenticated holder and scoped permissions.
+
+Existing useful historical epoch and checkpoint records can remain interpretable
+where they identify mathematics, authorship or prior authority. Retiring their
+old live-control role does not authorize deleting that history. Nor does useful
+history require indefinite retention of obsolete active control or a second
+source of current authority. Actual consumers and dependencies determine the
+concrete record and reader treatment.
+
+The selected normal backup function also has its own purpose. A consistent
+source can protect an exact scientific cut without every investigation ending.
+That protection does not establish successor understanding, and effective
+succession does not prove that later writes are protected. The
+[recovery-source account](../../workstation_control/Architecture/RH_Participant_Hosting.md#recovery-sources-and-scientific-continuity)
+requires preserving the selected recovery function while replacing its old
+dependence on global executive termination. It does not require a full database
+source for each context change, new holder or helper completion. The concrete
+replacement trigger remains applying work under the actual storage and backup
+owners, not a new scientific epoch rule or an expansion of backup scope.
 
 ## Independent lifetimes and implementation boundaries
 
@@ -819,31 +965,59 @@ recovery. “Always on” requires sustained substantive attention and responsiv
 not literally uninterrupted inference and not a persistent title backed only
 by occasional status checks.
 
+The current implementation combines a single active Mission Executive Epoch,
+root-scoped scientific mutation, a terminal checkpoint and descendant
+containment. Its checkpoint path also invokes backup-source publication.
 Current same-thread compaction, same-Goal resume, proof-neutral checkpoint
-custody, factual terminalization and exact operation reconciliation are useful
-mechanisms at their actual scopes. The current runtime's coupling of an
-executive boundary with descendant containment cannot be renamed independent
-succession. Raising a delegation-depth value likewise does not establish the
-new responsibility organization. Concrete lifetime control, routing and scoped
-authority must realize the selected target while preserving existing valid
-custody and uncertain-outcome protections.
+custody, factual terminalization and exact operation reconciliation remain useful
+mechanisms at their actual scopes. They do not establish the selected independent
+organization or automatic ordinary-usage recovery merely by existing. Current
+operating procedures remain descriptions of the implemented runtime.
 
-The scientific owners and execution owners remain connected without duplicate
-authority. The former preserve established, conditional, unresolved and
-corrected mathematics. The latter establish current responsibility, active
-work, effective direction and operation facts. An appointment does not establish
-a theorem interpretation; a theorem does not identify who directs; a running
-worker does not establish its assignment's warrant. Existing owners should
-serve these jobs where fitting, without a separate database per investigation,
-new memory system per executive or record for each thought.
+The target must replace the incompatible couplings: one global epoch as the
+authority structure of the independently managed organization, native root
+status as a proxy for scientific permission, checkpoint termination of warranted
+subordinate work, and recovery-source preparation dependent on global executive
+termination. It must also avoid making a global terminal checkpoint necessary
+for pause, renewal or succession. Useful functions must retain competent owners
+while those couplings disappear. Separate roots, a larger delegation depth or
+renamed epoch records alone do not realize that change. Concrete lifetime control,
+routing, permissions and original-outcome recovery must satisfy the selected
+behavior.
 
-The concrete assignment, launch, revision, withdrawal and original-effect
-relationships in this chapter are selected behavior. The linked agent interfaces
-own scientific-write permissions and the hosting owner owns participant custody,
-control and retirement. Exact native realization, wire/storage schemas, process
-layout, resource allocation and qualification remain applying work. An unresolved
-concrete permission case must stay explicit; the implementation cannot weaken
-these selected relationships or let native convenience determine scientific units.
+Research Core and existing scientific owners preserve current responsibility,
+assignments, effective permissions and scientific changes. The Host manages
+actual participant execution and operational restrictions; calculation owners
+manage their real jobs; the Store and artifact owners retain mathematics,
+history and needed material. These responsibilities remain connected without
+duplicate authority or another lifecycle service. An appointment does not
+establish a theorem interpretation; a theorem does not identify who directs;
+a running worker does not establish its assignment's warrant. Existing owners
+serve these jobs without a separate database per investigation, new memory
+system per executive or record for each thought.
+
+The concrete assignment, launch, revision, withdrawal, pause, continuation and
+original-effect relationships in this chapter are selected behavior. The
+linked agent interfaces own scientific-write permissions and the hosting owner
+owns participant custody, control, operational cases and retirement. Ordinary
+usage exhaustion has a selected automatic-continuation policy, not an unresolved
+choice between automatic and explicit recovery. Independent deliberate pauses
+and exceptional decisions retain their actual authority.
+
+Exact native realization, wire/storage schemas, process layout, resource
+allocation, capacity detection and wake behavior, backup-source trigger and
+qualification remain applying work. Whether particular controlled calculations
+or unaffected participants continue during a differently scoped account-only
+interruption remains an actual policy question; the developed shared-account
+case suspends its calculation. A particular maintenance operation determines
+its required stop scope. These remaining choices do not justify retaining the
+old global lifecycle by default. Ordinary faithful engineering does not reopen
+settled behavior, while changes to scientific scheduling, authority, resources,
+tolerated loss or recovery scope require their actual decision.
+
 The lifecycle's purpose is sustained useful mathematical capability: continuity
 for deep work, independent judgment for reconsideration, coherent authority for
 action, and the ability to change holders when that serves the responsibility.
+Independent lifetimes, deliberately scoped interruption and recovery from actual
+survivors support that purpose together. No runtime boundary manufactures a
+scientific beginning or certifies completed research.

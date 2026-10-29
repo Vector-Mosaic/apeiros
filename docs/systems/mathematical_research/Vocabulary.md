@@ -1122,8 +1122,13 @@ authority-tenure record accurately. It preserves the implemented coordinating
 Codex role across replaceable task and transcript boundaries. It is not the
 universal unit of mathematical investigation or the complete authority model
 of the selected organization. Continuing responsibility and effective succession
-above supply that target meaning; whether and how the existing epoch schema is
-extended is an applying decision.
+above supply that target meaning. The selected lifecycle allocates authority,
+execution, exact history and recovery to their competent owners rather than
+preserving the old global epoch bundle. An epoch record may retain a useful
+historical or operational job, but must not duplicate current responsibility
+or determine scientific investigation boundaries merely because it exists.
+Its adaptation or retirement, including needed historical readers, is an
+applying decision; extension is not assumed.
 
 [Private operational or separate-project material omitted.]
 
@@ -1192,7 +1197,12 @@ review. The separate canonical closeout-only root retains its narrower purpose.
 A Continuation Checkpoint is an immutable proof-neutral handoff cut. The current
 schema-v2 implementation ends the current Executive Epoch; it is not the
 selected rule for every save, context renewal or responsibility transfer.
-Schema v2
+The [target lifecycle](Mission_Organization/Continuity_And_Succession.md)
+separates useful scientific handoff cuts, operational recovery facts, actual
+computation checkpoints and selected backup sources. One does not establish
+the others. A pause need not create another artifact where existing records
+supply the required continuity. Needed historical references remain meaningful
+when obsolete live control is retired. The current schema v2
 persists exactly `schema_version`, `kind`, `checkpoint_id`, `mission_root`,
 `strategy_root`, `unresolved_pointers`, `predecessor_checkpoint`,
 `authoring_epoch_id`, and `project_commit`. It never states, copies, or reauthors
@@ -1280,6 +1290,8 @@ material are separate: useful mathematics, required working inputs and
 unresolved effects retain their actual owners and lifecycles. Retirement
 accounts for outstanding dependencies and late outcomes without requiring the
 whole Mission to drain.
+
+[Private operational or separate-project material omitted.]
 
 **Current application.** The implemented Host supervises one Mission-wide
 Executive Epoch/root Goal and its native descendants. It may start, resume, wake, stop, or roll an
