@@ -229,13 +229,13 @@ Each child independently admits the selected release and native bytes, opens
 fresh owner state and authenticates current authority. Within that request,
 repeated library admission may reuse a verified digest only while the opened
 file's full identity and custody remain unchanged. The token is process-bound
-and cannot authorize another request or fork. Read-only facade setup and
-current-Epoch binding share one request-local snapshot; that snapshot closes
-before semantic dispatch opens its own current snapshot. Mutable authority,
+and cannot authorize another request or fork. Read-only facade setup and the
+retained Epoch or new participant binding use request-local owner state; that
+snapshot closes before semantic dispatch opens its own current snapshot. Mutable authority,
 connections and transactions are never retained across requests.
 
-Checkpoint acknowledgement and physical source publication have distinct
-lifetimes. Only the checkpoint owner's authenticated acquisition boundary may
+The retained checkpoint acknowledgement and physical source publication have
+distinct lifetimes. Only that source owner's authenticated acquisition boundary may
 release the original durable semantic response early. The same owned child
 then finishes the source job, writing a separate private finalizer result.
 Goal succession does not cancel that acquired job. Host shutdown retains and
@@ -245,6 +245,15 @@ the existing containment/readback route for the actually current Goal; it does
 not retroactively replace the committed checkpoint response or fence a stale
 source Epoch. Safe cancellation or source abandonment remains distinct from
 successful publication.
+
+The participant implementation also exposes operational recovery-source demand
+independently of scientific checkpointing. It uses the same protected snapshot,
+early-acquisition and terminal-finalizer separation; a scoped responsibility
+transfer creates neither a checkpoint nor a backup. Its original-operation read
+reports the actual pending or terminal source outcome without repeating a copy.
+Publication, ordinary receiver acceptance and producer finalization remain
+separate facts. This source route is under qualification, not a claim of a new
+installed backup generation or changed backup schedule.
 
 ## Architectural decision
 
@@ -313,7 +322,9 @@ significance and appropriate response. Earlier presentation confers neither
 scientific authority nor an implicit power to cancel execution. The full
 [hosting account](../workstation_control/Architecture/RH_Participant_Hosting.md#attributed-arrivals-and-timely-presentation)
 preserves active operations and unfinished matters through changed attention
-and succession. These are selected target behaviors, not installed interfaces.
+and succession. The participant source described below implements these
+interfaces for qualification; their presence is not installed behavior or
+evidence that the agents exercise the intended judgment.
 
 Role1 decides wider research commitments; investigation executives exercise
 substantive judgment within their entrusted purposes, including reframing,
@@ -385,18 +396,88 @@ subjects. Formal participant independence, exposure and canonical/public
 authority are not weakened. Actual operation contracts, native lifetime
 mechanisms and qualification must implement the selected behavior. No N, model,
 budget, resource allocation, fixed timing cadence, new scientific classification engine
-or database copy is selected here. Source integration and deployment require
-their own work and evidence.
+or database copy is selected by the design. The authorized implementation keeps
+the existing model, production account and budget arrangements and introduces
+no arbitrary simultaneous-investigation or worker limit. Source qualification
+and deployment require their own evidence.
+
+### Participant implementation under qualification
+
+The October 29 source adds `mission_organization.py`, `participant_authority.py`
+and `participant_interface.py` to the existing Core, with organization
+persistence and effect-time authorization in the same Workspace Store. These
+are implementations of the selected organization, not replacements for its
+scientific meanings. [Contracts](Contracts.md#participant-organization-and-scientific-contracts)
+owns their applying interfaces. The production opening90f6 baseline remains a
+separate deployed fact in [Status](Status.md); this section claims source
+capability only, pending combined-source staging qualification and deployment.
+
+Continuing responsibilities and assignments have immutable revisions and current
+heads. Participant records bind their actual role, continuing work, execution
+and native thread. Launch records distinguish authorization, dispatch and
+materialization. Maintenance grants bind the particular owner or Context
+treatment and the continuing responsibility, assignment or participant to which
+the grant belongs. Native root topology is not scientific authority; neither a
+claimed role nor an obsolete Executive Epoch grants the new participant powers.
+
+The Host conveys the authenticated participant/execution/native-thread binding.
+Core derives current authority, and the Store checks it again against the actual
+affected records within the committing transaction. Preparation does not create
+a second holder. An effective transfer changes the holder against the expected
+current revision, digest and incumbent; it does not rewrite the mandate,
+authorship, earlier results or continuing subordinate assignments. Original
+operation recovery remains distinct from issuing a new effect under the
+successor's authority.
+
+The participant scientific facade reuses the existing semantic owners and exact
+readers. Contributions can be preserved directly at their actual strength;
+revision of an existing maintained treatment needs its actual scope. Mission-wide
+Strategy changes belong to current Role1. Scientific-effect projections identify
+the records and treatments actually changed, so a contribution cannot acquire
+general editing authority by sharing an operation with another effect. Atomic
+Evidence–Context publication retains its boundary, while separately committed
+synthesis consequences retain their own outcomes. Shared reading supplies no
+maintenance, direction, formal-review, Admission or canonical power.
+
+Workstation Control source supplies `ParticipantMissionHost`, participant
+execution/result custody, scoped operational control, inspection and
+communication owners. Each independent participant has its own native execution
+binding; current supervision comes from Core. The shared Host coordinates actual
+launch, input, stop and recovery effects without selecting mathematics. Exact
+participant-scoped result pages and recorded work can support inspection beyond
+self-report. Delivery and attention state do not certify comprehension,
+scientific incorporation or mathematical agreement. The Host's entrypoint,
+product integration and runtime evidence belong to its own owners and
+[Status](Status.md); source modules alone do not replace the deployed service.
+
+New participant continuity rejects the old semantic `checkpoint` operation.
+Responsibility transfer, context continuation, operational pause, process
+recovery and backup-source preparation have separate owners. Historical Epochs,
+checkpoint cuts, exact source material, formal Sessions and operation outcomes
+remain readable with their original meaning. The participant orientation reuses
+scientific inheritance while explicitly identifying a historical checkpoint as
+non-authoritative for the current appointment. Retaining this history does not
+retain the old whole-Mission succession cycle as the new scheduler.
+
+The schema13/root6 control extension adds organization state to the existing
+Store and journal. It does not create a second scientific database, replace the
+native scientific index or replay the corpus to derive a different research
+position. The actual migration, native provenance, recovery compatibility and
+qualification scope remain owned by the Workspace and recovery implementations;
+source presence alone establishes none of their runtime outcomes.
 
 ### Current single-executive runtime and subordinate control
 
-The current source and deployed instruction model combine overall Mission
-strategy and investigative leadership in one coordinating Codex, across
+This section describes the retained single-executive implementation and deployed
+opening90f6 baseline, not the participant implementation above. That model combines
+overall Mission strategy and investigative leadership in one coordinating Codex, across
 replaceable **Executive Epochs**. One such epoch holds the implemented
 Mission-wide executive authority at a time. This section records that narrower
-current contract and useful substrate; it does not constrain the selected
+compatibility contract and useful substrate; it does not constrain the selected
 multi-investigation target above. In this section, `root`, `the executive`, and
-root-only effects refer to that current implemented participant.
+root-only effects refer to that retained single-executive participant. Its
+current-source references below concern this path, not a requirement to route
+new participants through a fictitious global Epoch.
 
 [Private operational or separate-project material omitted.]
 
@@ -547,7 +628,7 @@ The old global Epoch/checkpoint/descendant-stop/source-publication bundle is to
 be replaced where it conflicts with these responsibilities, without discarding
 needed history or recovery functions.
 
-The following is the current single-executive lifecycle, including
+The following is the retained single-executive lifecycle, including
 the exact existing checkpoint and usage-suspension contract. Whole-tree
 containment here is not the target rule for scoped executive succession.
 
@@ -641,9 +722,9 @@ In the selected organization, investigation executives carry the current
 executive's substantial investigative capability and can use researchers,
 helpers and advisory specialists. Alternative constructor and hostile checker
 are useful functions, not new management tiers. A1 and Admission retain their
-distinct formal jobs and independence. The current native delegation model
+distinct formal jobs and independence. The retained native delegation model
 below supplies reusable capabilities; its depth-two shape and root-only
-interpretation are implementation limits, not the selected role hierarchy.
+interpretation describe that path, not the participant role hierarchy.
 The [agent interfaces](Mission_Organization/Agent_Interfaces.md) own the selected
 role-scoped contribution, maintenance, delegation and governing permissions.
 
@@ -765,10 +846,12 @@ when effective; an earlier submitted request does not carry expired authority.
 Independently committed contributions survive another effect's failure, while
 a genuinely atomic publication retains its complete boundary.
 
-Current root-only schemas and permissions remain in force until their
-implementation is deliberately replaced. The following nine-job console is the
-implemented scientific surface, not a ceiling on the selected organization or
-authority for workers to bypass current enforcement.
+The following nine-job console is the retained single-executive contract.
+The participant facade reuses its scientific jobs with authenticated
+participant authority and omits terminal `checkpoint`; organization,
+inspection, communication and operational recovery have their own owners.
+The selected binding determines the supported route. A worker cannot bypass
+either route's current enforcement by claiming another role.
 
 The current executive receives a thin semantic console with nine optional capabilities:
 `orient`, `retrieve`, `record_context`, `interpret_material`,
@@ -2194,10 +2277,11 @@ owner-governed boundary and is never an Admission side effect.
 
 ## Implemented successor design
 
-This section describes the implemented direct single-executive successor to the
-retired Campaign architecture, not the newly selected Role1/investigation
-organization. Its source capability is reusable substrate, not implementation
-of independently managed investigation executives. Exact deployment, smoke,
+This section records the direct single-executive successor to the retired
+Campaign architecture and its retained contracts and historical evidence. The
+participant implementation is described separately above; statements about a
+root, direct child, active Epoch or selected/bound release in this section do
+not describe its new authority or lifetime model. Exact deployment, smoke,
 service, and repair-verification truth is owned by
 [Status](Status.md).
 
@@ -2350,26 +2434,17 @@ and the repair and recovery-smoke frontier before any long-run start decision.
 
 ## Implementation and runtime boundary
 
-The selected [Mission organization](Mission_Organization.md) is not implemented
-by documentation publication. Current code still has one active Mission-wide
-Executive Epoch, one root Goal in the Host boundary, root-only ordinary semantic
-writes, native root/parent/child custody and whole-tree lifecycle constraints.
-Shared Store/CAS, exact source reads, immutable revisions and original-operation
-reconciliation are reusable substrate, not proof of independently managed
-investigation executives or scoped succession. The selected applying account
-now defines role-scoped scientific contribution and maintenance, effective
-authority, assignment launch/revision/withdrawal, and custody, control and
-retirement, coordinated stopping and automatic ordinary-usage continuation.
-The latter is selected behavior, not a claim that the current explicit-start
-release already performs it. Concrete operation contracts must realize those boundaries,
-including valid bounded completion, original-outcome recovery and late-effect
-handling. Supported native lifetime/access/control mechanisms, schemas, process
-layouts and resource choices remain implementation work or explicit unselected
-decisions at their owners. Supported capacity-wake behavior, persistent pause
-enforcement and replacement of the old backup-source trigger remain applying
-work; differently scoped account-outage calculation policy remains explicit.
-Current runtime use continues through its supported
-contract until that replacement is implemented and separately deployed.
+The selected [Mission organization](Mission_Organization.md) remains the design
+authority for the participant source now under qualification. Core/Store
+organization and participant authority, scientific writers, scoped Host
+execution, custody, inspection, communication, pause/recovery and independent
+source preparation must be qualified as the actual combined source. A module,
+mocked contract or successful local source edit does not establish the complete
+execution behavior. In particular, active-work succession, late original
+outcomes, native interruption, persistent pauses, automatic capacity recovery
+and usable ordinary backup protection require their applicable evidence.
+
+[Private operational or separate-project material omitted.]
 
 Independent scientific Context binding/exposure, Context v3 and Candidate v4
 selected-use semantics, role-aware basis consumers, narrow paired publication,

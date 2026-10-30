@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import childProcess from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -21,6 +21,10 @@ import {
 } from './mission-bridge.js'
 import { MissionExecutionObserver, observeMissionProcessSource } from './execution-observer.js'
 import { createLogger } from '../../../packages/codex-thread-core/dist/logger.js'
+import { createParticipantRuntime } from './participant-runtime.js'
+import type { ParticipantControl } from './participant-control.js'
+import { ParticipantNotifications } from './participant-notifications.js'
+import type { ParticipantBoundaryFactory } from './participant-host.js'
 import {
   MissionHost,
   ScientificContentValidationError,
@@ -361,7 +365,7 @@ export function parseMissionHostInvocation(argv: readonly string[]): null | Read
   if (argv.length !== 3 || argv[0] !== '--reconcile-stopped' ||
       !/^epoch:[0-9a-f]{64}$/.test(argv[1]!) ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(argv[2]!)) {
-    throw new Error('RH Mission Host accepts no free-form argv; the dispatcher supplies constrained environment bindings')
+    throw new Error('RH Mission Host accepts only exact historical stopped reconciliation arguments; its runtime bindings are explicit environment settings')
   }
   return { executiveEpochId: argv[1]!, rootThreadId: argv[2]! }
 }
@@ -467,10 +471,19 @@ export async function acquireMissionStartupLock(
   return lock
 }
 
-export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+/** The actual process composition; fixtures replace native/model execution, not the owners under test. */
+export interface MissionHostProcessOverrides {
+  config?: MissionHostConfig
+  participantBoundaries?: ParticipantBoundaryFactory
+}
+
+export async function runMissionHostProcess(
+  env: NodeJS.ProcessEnv = process.env,
+  overrides: MissionHostProcessOverrides = {},
+): Promise<void> {
   const recovery = parseMissionHostInvocation(process.argv.slice(2))
   const notificationConfiguration = readAgentCommunicationsNotificationConfig(env)
-  const config = readMissionHostConfigFromEnvironment(env)
+  const config = overrides.config ?? readMissionHostConfigFromEnvironment(env)
   clearAgentCommunicationsEnvironmentForChildren(process.env)
   if (notificationConfiguration.warning !== null) {
     process.stderr.write(`${JSON.stringify({
@@ -537,6 +550,35 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
     process.stdout.write(`${JSON.stringify({ status: 'ok', mission_id: config.missionId, result })}\n`)
     return
   }
+  const binding = { mission_id: config.missionId, release_sha: config.releaseSha, workspace_root: config.missionWorkspaceRoot }
+  const abortController = new AbortController()
+  let participantControl: ParticipantControl | null = null
+  let stopRequested = false
+  let stopOperationId: string | null = null
+  let stopPromise: Promise<void> | null = null
+  const requestStop = () => {
+    stopRequested = true
+    stopOperationId ??= randomUUID()
+    if (stopPromise !== null || participantControl === null) return
+    stopPromise = participantControl.execute({ operation_id: stopOperationId, operation: 'pause', binding,
+      input: { reason: 'operator', detail: 'Native operator requested this Host to stop.' } }).then(() => {
+      abortController.abort('operator_stop')
+    })
+    void stopPromise.catch(error => {
+      process.stderr.write(`${JSON.stringify({ status: 'error', subsystem: 'participant_stop', error: serializeErrorForLog(error) })}\n`)
+    })
+  }
+  // Capture an explicit stop during ownership reconstruction too. The control
+  // owner persists it as soon as its ledger is ready, before any native launch.
+  process.on('SIGINT', requestStop)
+  process.on('SIGTERM', requestStop)
+  const rejectOldForceStop = () => process.stderr.write(`${JSON.stringify({ status: 'rejected', reason: 'Use exact participant control; singleton force-stop is retired.' })}\n`)
+  process.on('SIGUSR2', rejectOldForceStop)
+  const removeSignalHandlers = () => {
+    process.off('SIGINT', requestStop)
+    process.off('SIGTERM', requestStop)
+    process.off('SIGUSR2', rejectOldForceStop)
+  }
   try {
     executionObserver = new MissionExecutionObserver(config, {
       limits: config.observationLimits, source: await observeMissionProcessSource(config),
@@ -546,50 +588,159 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
       mission_id: config.missionId, state: 'degraded', error_code: 'initialization_failed',
     })
   }
-  await consumePendingForceStop(config.runtimeDir, createHost)
-  const host = createHost()
-  const abortController = new AbortController()
-  let forceStopPromise: Promise<void> | null = null
-  const requestStop = () => abortController.abort('operator_stop')
-  const requestForceStop = () => {
-    abortController.abort('explicit_force_stop')
-    forceStopPromise ??= host.requestExplicitForceStop()
-    void forceStopPromise.catch(() => undefined)
+  let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | null = null
+  let participantBridge: PythonMissionBridge | null = null
+  const notifications = new ParticipantNotifications(config.missionId, notificationSink)
+  // The singleton class is reachable only above for exact historical stopped
+  // execution reconciliation. The current runtime has one shared owner and
+  // independently managed participant lifetimes.
+  const quiescencePath = path.join(config.runtimeDir, 'participant-quiescence.json')
+  try {
+    await consumePendingForceStop(config.runtimeDir, createHost)
+    try {
+      await fs.promises.lstat(path.join(config.runtimeDir, SINGLE_EPOCH_CANARY_PENDING_FILE))
+      throw new Error('An unresolved legacy single-epoch canary requires its original operator reconciliation before independent participant activation')
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    try { await fs.promises.unlink(quiescencePath) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    const participantBoundaries: ParticipantBoundaryFactory = overrides.participantBoundaries ?? {
+      create(workspaceRoot, callbacks) {
+        return new CodexAppServerBoundary(config.codexCliPath, workspaceRoot, {
+          restartOnUnexpectedExit: false,
+          goalPolicy: {
+            permissionProfileId: config.permissionProfileId, expectedCliVersion: config.expectedCliVersion,
+            expectedModelProvider: config.expectedModelProvider, expectedModel: config.expectedModel,
+            reasoningEffort: config.reasoningEffort, modelCatalogPath: config.modelCatalogPath,
+            appServerCwd: config.runtimeDir, protectedRoot: config.codexHome, readOnlyRoots: [config.repoRoot],
+          },
+          trustedMcpServerIds: config.trustedMcpServerIds, trustedAppIds: config.trustedAppIds,
+          dynamicToolHandler: callbacks.onDynamicToolCall,
+          isIndependentDynamicToolRead: callbacks.isIndependentDynamicToolRead,
+          onGoalEpochDiagnostic: callbacks.onGoalEpochDiagnostic,
+          onExecutionObservation: callbacks.onExecutionObservation,
+          onNativeMaterialObserved: callbacks.onNativeMaterialObserved,
+          onGoalTermination: callbacks.onGoalTermination, onMissionFence: callbacks.onMissionFence,
+          onManagedParticipantIdentityMaterialized: callbacks.onManagedParticipantIdentityMaterialized,
+          onParticipantInputOpportunity: callbacks.onParticipantInputOpportunity,
+        })
+      },
+    }
+    participantBridge = new PythonMissionBridge(config)
+    // Initialization reconstructs ownership only. No native participant starts
+    // until host.run below, so this failure path has no created native work.
+    runtime = await createParticipantRuntime(config, participantBridge, participantBoundaries, executionObserver, notifications, async control => {
+      participantControl = control
+      if (stopRequested) { requestStop(); await stopPromise }
+    })
+    await runtime.server.start()
+  } catch (error) {
+    const failures: unknown[] = [error]
+    // Initialization is no longer accepting signals. Join any already accepted
+    // pause before closing its durable owner or releasing this process's lease.
+    removeSignalHandlers()
+    if (stopPromise !== null) {
+      try { await stopPromise } catch (stopError) { failures.push(stopError) }
+    }
+    let closed = false
+    try {
+      if (runtime !== null) await runtime.close()
+      else {
+        await participantBridge?.close()
+        await (participantControl as ParticipantControl | null)?.close()
+      }
+      closed = true
+    } catch (closeError) { failures.push(closeError) }
+    // No native run has started on this path. Still, a failed owner close is
+    // not permission to release its lease or publish a quiescence assertion.
+    if (closed) {
+      await executionObserver?.close().catch(() => undefined)
+      try { await lock.release() } catch (releaseError) { failures.push(releaseError) }
+    }
+    throw failures.length === 1 ? error : new AggregateError(failures, 'Participant Host initialization and cleanup failed')
   }
-  process.once('SIGINT', requestStop)
-  process.once('SIGTERM', requestStop)
-  process.on('SIGUSR2', requestForceStop)
-
   let failure: unknown
   let failed = false
   try {
-    const result = await host.run(abortController.signal)
+    if (stopRequested) { requestStop(); await stopPromise }
+    const oldCheckpointMarker = path.join(config.runtimeDir, CHECKPOINT_STOP_PENDING_FILE)
+    try {
+      const marker = await fs.promises.lstat(oldCheckpointMarker)
+      if (!marker.isFile() || marker.isSymbolicLink() || marker.size !== 0) throw new Error('Legacy stop marker is not an empty regular file')
+      // Preserve an already-issued explicit stop across the deployment transition;
+      // do not wait for or manufacture a scientific terminal checkpoint.
+      requestStop()
+      await stopPromise
+      await fs.promises.unlink(oldCheckpointMarker)
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    const result = await runtime.host.run(abortController.signal)
     process.stdout.write(`${JSON.stringify({ status: 'ok', mission_id: config.missionId, result })}\n`)
   } catch (error) {
     failed = true
     failure = error
+    requestStop()
+    if (stopOperationId !== null) notifications.hostFailure(stopOperationId, error)
   }
-  if (forceStopPromise !== null) {
-    try {
-      await forceStopPromise
-    } catch (error) {
-      failure = failed
-        ? new AggregateError([failure, error], 'RH Mission Host failed during explicit force-stop')
-        : error
-      failed = true
+  if (stopPromise !== null) {
+    try { await stopPromise }
+    catch (error) { failure = failed ? new AggregateError([failure, error], 'Participant Host failure and stop restriction failure') : error; failed = true }
+  }
+  // Keep the control socket and runtime lease while any calculation, source
+  // finalizer or unknown original operation prevents an actual stopping point.
+  // Operator readback exposes the pending reason; elapsed time is not containment.
+  if (stopOperationId !== null) {
+    while (true) {
+      const original = await runtime.control.execute({ operation_id: randomUUID(), operation: 'operation', binding, input: { operation_id: stopOperationId } })
+      const operation = original.operation as Record<string, unknown> | undefined
+      if (operation?.state === 'completed') break
+      await new Promise<void>(resolve => setTimeout(resolve, config.pollIntervalMs))
     }
   }
-  process.off('SIGINT', requestStop)
-  process.off('SIGTERM', requestStop)
-  process.off('SIGUSR2', requestForceStop)
-  // Owner children, including post-response checkpoint finalizers, outlive neither
-  // this transport nor the runtime lock. Diagnostics drain only after their terminal.
-  try {
-    await host.close()
-  } catch (error) {
-    failure = failed ? new AggregateError([failure, error], 'RH Mission Host failed during bridge close') : error
-    failed = true
+  let stoppedStatus = await runtime.control.execute({ operation_id: randomUUID(), operation: 'status', binding, input: {} })
+  while ((stoppedStatus.host as { recovery?: { status?: string } } | undefined)?.recovery?.status !== 'ready') {
+    await new Promise<void>(resolve => setTimeout(resolve, config.pollIntervalMs))
+    stoppedStatus = await runtime.control.execute({ operation_id: randomUUID(), operation: 'status', binding, input: {} })
   }
+  let firstCloseFailure: unknown = null
+  while (true) {
+    try { await runtime.close(); break }
+    catch (error) {
+      if (firstCloseFailure === null) {
+        firstCloseFailure = error
+        failure = failed ? new AggregateError([failure, error], 'Participant failure and incomplete owner close') : error
+        failed = true
+        process.stderr.write(`${JSON.stringify({ status: 'pending', subsystem: 'participant_close', error: serializeErrorForLog(error) })}\n`)
+      }
+    }
+    // An unfinished close retains its socket and lease. Revisit it only after
+    // the actual stopping and source owners again establish their readiness;
+    // a prior completed pause receipt alone is not fresh containment evidence.
+    while (true) {
+      await new Promise<void>(resolve => setTimeout(resolve, config.pollIntervalMs))
+      try {
+        const participants = await runtime.host.pause('operator_stop', stopOperationId ?? undefined)
+        stoppedStatus = await runtime.control.execute({ operation_id: randomUUID(), operation: 'status', binding, input: {} })
+        if (participants.status === 'stopped'
+            && (stoppedStatus.host as { recovery?: { status?: string } } | undefined)?.recovery?.status === 'ready') break
+      } catch { /* The affected owner remains unresolved and visible through control. */ }
+    }
+  }
+  // The socket has now stopped accepting operations and its accepted work has
+  // drained. Retain that final control state, not a snapshot taken before close.
+  stoppedStatus = await runtime.control.execute({ operation_id: randomUUID(), operation: 'status', binding, input: {} })
+  if ((stoppedStatus.host as { recovery?: { status?: string } } | undefined)?.recovery?.status !== 'ready') {
+    throw new Error('Participant recovery did not remain settled through Host close')
+  }
+  removeSignalHandlers()
+  const quiescence = { schema_version: 'workstation_control.rh_participant_quiescence.v1',
+    ...binding, runtime_dir: config.runtimeDir, completed_at: new Date().toISOString(), status: 'quiescent',
+    host_status: stoppedStatus.host, control_state: stoppedStatus.state }
+  const temporary = `${quiescencePath}.${randomUUID()}.tmp`
+  const handle = await fs.promises.open(temporary, 'wx', 0o600)
+  try { await handle.writeFile(JSON.stringify(quiescence)); await handle.sync() } finally { await handle.close() }
+  await fs.promises.rename(temporary, quiescencePath)
+  const parentDirectory = await fs.promises.open(config.runtimeDir, 'r')
+  try { await parentDirectory.sync() } finally { await parentDirectory.close() }
+
   // Research and required containment have finished; diagnostic drain is bounded
   // independently and cannot turn their outcome into a Mission failure.
   let observationDrainTimer: NodeJS.Timeout | undefined

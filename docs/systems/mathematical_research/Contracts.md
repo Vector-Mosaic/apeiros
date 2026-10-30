@@ -26,9 +26,11 @@ continuing RH-wide Role1, substantially autonomous investigation executives,
 their researchers and helpers, and shared scientific ownership. Its
 [agent interfaces](Mission_Organization/Agent_Interfaces.md) and
 [concurrent change](Mission_Organization/Concurrent_Change.md) chapters specify
-the action meanings and responsibility boundaries that future executable
-contracts must preserve. They do not declare a new model-visible API, change a
-schema, install a role, or broaden a current caller's permissions.
+the action meanings and responsibility boundaries the executable contracts
+must preserve. The participant implementation below is source under
+qualification as of October 29; documentation and source presence do not
+install a role or broaden a deployed caller's permissions. The still-deployed
+opening90f6 release and its evidence remain separately recorded in [Status](Status.md).
 
 The selected inspection and attention extension connects attributable work to
 continuing responsibilities through expandable exact reads, meaningful arrivals
@@ -36,12 +38,15 @@ and timely requests. The [inspection owner](Mission_Organization/Agent_Interface
 and [attention owner](Mission_Organization/Sustained_Attention.md) define the
 scientific interaction; [participant hosting](../workstation_control/Architecture/RH_Participant_Hosting.md#attributed-arrivals-and-timely-presentation)
 owns supported presentation and execution consequences. These meanings select
-neither a fixed operation count nor new wire fields. Existing scientific-read,
-operator-observation and caller-bound page contracts retain their actual scope
-until an authorized implementation supplies the connected agent-facing route.
+neither a fixed operation count nor new wire fields. Participant inspection and
+communication source now connects these meanings to the shared owners;
+scientific reads, operator observation and caller-bound pages retain their
+distinct subjects and authority. Source, qualification and live use remain
+different claims.
 
-The request sets, root/Epoch bindings, direct-child grants and checkpoint
-effects below describe the currently implemented contracts. In particular,
+The root/Epoch bindings, direct-child grants and terminal checkpoint effects
+below describe the retained single-executive contracts and deployed baseline.
+They do not supply authority for the new participant facade. In particular,
 the nine-operation root console, one coordinating Executive Epoch, depth-two
 delegation and predecessor-grant/page revocation are current mechanisms, not
 permanent constraints on the selected organization. A Discovery Branch record
@@ -54,11 +59,12 @@ execution. Scoped permissions, scientific-write and assignment behavior,
 admitted-effect dispositions and continuing custody, control and retirement
 semantics are selected in the linked agent-interface and concurrency owners
 and [continuity and succession](Mission_Organization/Continuity_And_Succession.md).
-Their actual caller/operation contracts, native lifetime/access/control
-mechanisms, original-outcome recovery and coordinated disposal still require
-implementation and focused qualification. Existing operation identities,
-immutable references, dependency checks and result readback are useful
-foundations, not evidence that those extensions exist.
+Their participant caller/operation contracts and native lifetime/access/control
+owners are now represented in source, including original-outcome recovery and
+continued custody. Combined-source integration and focused qualification must
+establish the actual behavior. Existing operation identities, immutable
+references, dependency checks and result readback do not alone demonstrate
+safe active-work succession, recovery or disposal.
 
 [Private operational or separate-project material omitted.]
 
@@ -66,8 +72,113 @@ Scientific interpretation, justified use, formal review, Admission, canonical
 mutation and public disclosure retain their distinct authorities. Neither a
 successful write nor a responsibility transition establishes mathematical
 truth, comprehension or downstream applicability. Promotion of the target
-does not authorize bypassing the supported contracts while their replacements
-remain unimplemented. [Status](Status.md) owns the actual implementation delta.
+does not authorize bypassing the installed contracts. [Status](Status.md) owns
+the actual source, qualification and deployment delta.
+
+## Participant organization and scientific contracts
+
+`mission_organization.py` owns closed organization requests and current
+participant permissions; `participant_interface.py` composes them with the
+existing scientific owners. The Store owns persistent revisions, effective
+transitions and original command outcomes. The private Host/CLI bridge carries
+the exact authenticated binding `{participant_id, execution_id, native_thread_id}`.
+These are actual execution facts, not model-authored fields or a manufactured
+Executive Epoch. Native root status, a claimed title and an earlier request
+admission supply no independent authority.
+
+Organization requests have `{operation_id, operation, input}`. The Host supplies
+the stable original-operation identity; `organization_operation_inputs()` and
+its optional-input companion own each closed input shape. The operations
+establish and revise investigations and assignments, prepare successors,
+transfer responsibility, grant or revoke scoped maintenance, and report actual
+execution. Host-only bootstrap, dispatch authorization and materialization
+binding are separate authenticated routes; participant requests cannot set a
+flag to acquire those powers. Results expose the original operation, completed
+effect, changed exact records and whether that result was replayed. They do not
+equate appointment, dispatch and a successfully materialized execution.
+
+The Store evaluates current holder, role, continuing-work disposition, relevant
+record revision/digest and scientific-effect scope inside the committing
+transaction. Preparation permits its actual examination and contribution scope,
+not competing direction. Transfer binds the expected incumbent and current
+target revision/digest. Continuing assignments and their grants can survive a
+holder change on their actual terms; a participant-bound grant is not inherited
+by impersonating its former holder. Revocation, withdrawal, changed authority
+and original bounded effects retain their different meanings.
+
+`read_organization` supplies `usage`, exact `read`, bounded `list` and scoped
+`inspect`. Record reads expose identity, revision, payload digest and the
+document. A `next_after` continuation denotes remaining enumeration, not a
+scientific dependency or authority grant. Inspection relates a continuing
+responsibility or assignment to actual retained participant identities; its
+coverage must remain explicit. Shared scientific access is broader than
+permission to inspect another investigation's operational records.
+`authorize_communication` distinguishes ordinary correspondence, inspection and
+attention disposition. Sending an argument is not revising another assignment
+or asserting that an issue was understood. The `workspace_binding` read is
+private Host-only and supplies the actual Store root identity for operational
+recovery; no agent supplies or derives it from a path string.
+
+`execute_participant_semantic_operation` reuses the existing closed scientific
+request/result shapes for `orient`, `retrieve`, `record_context`,
+`interpret_material`, `record_candidate`, `record_branch`, `synthesize` and
+`record_strategy`. Actual permissions follow the requested effect, not merely
+the availability of the operation name. The old terminal `checkpoint` is
+rejected on this route. Participant orientation composes scientific inheritance
+with current responsibility and explicitly states that the historical
+checkpoint is not current appointment authority. Exact retained Epoch and
+checkpoint readers remain available for their historical purposes.
+
+Direct attributed contributions do not require Role1 to republish them. A
+revision of an existing maintained owner or Context treatment requires its
+actual maintenance scope; changing enclosing meaning is not implicitly covered
+by authority over one treatment. Current Role1 alone changes Mission-wide
+Strategy commitments. Scientific owners derive the actual affected-record
+projection and the Store checks it against the physical writes. Neither a
+successful permission check nor a successful write certifies mathematical
+correctness, shared understanding or justified downstream use.
+
+Scientific effects carry a separate private Host `operation_id`, leaving the
+model's semantic request unchanged. `participant_operations.py` binds the
+original request and its independently committing units to the existing Store
+command journal. `original_participant_operation` reads those original outcomes
+under the recovering participant's authorized access. It does not re-execute
+the facade against new heads or confer the predecessor's authority. Host result
+custody preserves the complete response; a missing response and absent selected
+receipt are not proof of failure. Partial synthesis consequences retain their
+own outcomes, while an atomic Evidence–Context publication cannot become
+successful independent Evidence merely because its paired update failed.
+
+`execute_participant_research_read` uses the shared scientific reader and
+returns `mathematical_research.participant_research_read_result.v1`: Mission,
+participant, execution and native-thread identities, mode, project-commit cut
+and the ordinary reader result. Query continuation retains its selected cut
+and caller. A successor obtains its own authorized access rather than reusing
+another execution's private page capability. This route adds no corpus index,
+history-wide scan, maintenance permission or formal submission power.
+
+`capture_participant_material_observation` binds exact observed material to its
+actual participant and continuing work through Raw Capture/CAS. Retained
+authorship can support late custody without restoring governing authority.
+Observation, interpretation, maintained integration, assignment completion and
+scientific use remain different effects.
+
+Formal actions use `issue_participant_formal_grant`,
+`execute_participant_formal`, `open_participant_admission_case` and the existing
+formal Attempt owner with participant authority. Grant issuance accepts the
+exact target participant and assignment revision; the role, frozen target and
+Context come from the current assignment's `formal_scope`, not self-declared
+grant fields or fictitious native parentage. Candidate A1 reviewer, Admission
+reviewer and admitter retain their distinct scopes and independence checks.
+Personal formal grants do not transfer with executive responsibility. Existing
+formal response schemas, exact original Session/Attempt identity, unknown-effect
+reconciliation and canonical/public exclusions remain in force.
+Effectful formal submission and Admission Case opening carry the same separate
+private original-operation identity as other participant effects. Recovery
+inspects that original outcome before attempting a fresh submission under a
+changed grant; it does not require a successor to impersonate the formal author.
+
+[Private operational or separate-project material omitted.]
 
 ## Exact Evidence source navigation
 
@@ -155,13 +266,18 @@ change a verdict, admit a Candidate, or establish RH.
 
 ## Owner separation
 
-The currently implemented Mission uses one owner per semantic job:
+Both supported authority paths reuse one owner per scientific job. The
+participant path adds the organization owners described above; the retained
+single-executive path keeps its historical Epoch/checkpoint bindings:
 
 - Mission owns purpose, proof standard, non-goals, execution policy, lifecycle,
   the identities of its Strategy heads, and the independent enduring
   `scientific_context_id` binding.
-- The current Executive Epoch record owns one period of coordinating authority
-  and its checkpoint/failure disposition.
+- Responsibility, assignment, participant, launch and maintenance-grant records
+  own the new continuing organization and its effective permissions. They do
+  not replace scientific Context, Evidence or Strategy.
+- The retained Executive Epoch record owns its original period of coordinating
+  authority and checkpoint/failure disposition, not a participant appointment.
 - Context owns purpose-shaped scientific understanding and selection, with
   known omissions, restrictions, exact source roles, scoped dependency notices
   and optional independence treatment. It does not select Strategy.
@@ -189,6 +305,17 @@ or state machine.
 ## Store and identity contract
 
 The Research Workspace uses one SQLite semantic writer and one Evidence CAS.
+The participant source adds schema13 under the existing root6 contract. Its
+stopped offline schema12-to-13 migration adds typed organization revision/head
+tables and authenticated current control commitments. It preserves the native
+index witness and existing scientific rows, applies an empty native delta for
+the control transition, and updates the bounded metadata tables whose
+constraints must admit the new control records. It does not rebuild the
+scientific corpus or native content index. Qualification of the actual combined
+source and selected production cut remains separate; this is no assertion that
+production has already migrated. Historical generations and original source
+provenance keep their version-aware readers and recovery rules.
+
 The inherited local Store foundation adds schema10/root6 while retaining exact
 schema9/root5 support. The accepted cumulative-research physical design now
 selects schema12/profile2 content-access commitments under root6, replacing the
@@ -257,7 +384,7 @@ status, or lifecycle authority.
 
 ## Exact Mission operation contract
 
-The current `MISSION_OPERATION_IDS` declaration is exactly:
+The retained scientific `MISSION_OPERATION_IDS` declaration is exactly:
 
 ```text
 orient
@@ -270,6 +397,12 @@ synthesize
 record_strategy
 checkpoint
 ```
+
+The participant facade uses the first eight jobs and rejects terminal
+`checkpoint`, as specified above. The following Epoch-specific binding and
+checkpoint rules describe the retained single-executive route; they are not
+additional authority requirements for participants. Both routes preserve the
+same scientific content and proof-strength rules where the operation is shared.
 
 Each request is a closed object with one `schema_version`, one exact operation,
 and only that operation's readable semantic input. Read operations return
@@ -450,7 +583,8 @@ valid sibling consequence already committed through its ordinary owner.
 
 `rh_mission.py` may preview write operations, but direct CLI mutation is
 blocked. Actual mutation requires the private Mission Host bridge and its
-current Goal binding. Host lifecycle, raw-capture, reconstruction, failure,
+actual participant binding or retained current Goal binding. Host lifecycle,
+raw-capture, reconstruction, failure,
 and formal-execution actions are operational plumbing and are not additional
 semantic operations.
 
@@ -482,7 +616,7 @@ an exact historical revision retains its immutable meaning. Current reads
 include Mission and Session; historical selections retain their eight-family
 data model, not a permission-selected subset.
 
-The reader has no writer lease, root semantic-operation dispatch, formal
+The reader has no writer lease, semantic-operation dispatch, formal
 Attempt, Strategy or formal-review submission route. A1 and Admission keep
 their exact target and role-specific non-read assignment powers independently
 of shared reads. Existing source projections, index and exact readers remain
@@ -700,17 +834,21 @@ complete-target A1 detection and exact Candidate revision preservation do not
 change.
 
 Candidate v2 retains its historical wording-based A1 interpretation only for
-existing v2 revisions. Every new Candidate revision uses v3. Its optional
+existing v2 revisions. V3 introduced the explicit complete-target assertion;
+v4 retains sparse purpose-shaped content and selected Context treatment
+references. New participant-authored revisions use v5 for actual participant
+provenance, while the retained Epoch writer uses v4. Earlier revisions keep
+their exact version-aware readers and mathematical meaning. The optional
 `complete_target_claim` records the Candidate author's semantic assertion that
 the exact Candidate purports to prove or disprove RH; it has no truth or
 Admission authority. Presence of that field requires the Store to atomically
 retain the Candidate and OPEN A1. Proof completeness, Evidence linkage, review
 state, confidence, and source readiness are not Candidate/A1 prerequisites.
-Existing structural validation, direct Executive Epoch authority, atomicity,
-and Store integrity remain mandatory.
+Existing structural validation, applicable participant or retained Executive
+Epoch authority, atomicity and Store integrity remain mandatory.
 
 Candidate identity follows the mathematics rather than its serialization
-version, so one stable Candidate may advance from a v2 revision to v3. A later
+version, so one stable Candidate can advance through supported revisions. A later
 revision may explicitly correct or demote current complete-target reach with a
 mathematical basis. The prior revision and its A1 remain immutable history and
 cannot be erased or silently resolved by that correction.
@@ -735,8 +873,10 @@ a new owner, receipt, or semantic operation. Advancing a Candidate head neither
 aliases nor hides an older exact OPEN A1, and a resolved A1 remains readable
 history but is not a checkpoint blocker.
 
-Candidate A1 triage is a separate role-scoped plane and does not enlarge the
-exact nine root Mission operations. One grant binds one registered direct-child
+Candidate A1 triage is a separate role-scoped plane. The participant formal
+binding above replaces native-parent authority for that path while retaining
+the exact scientific target and independence conditions. In the retained root
+route, one grant binds one registered direct-child
 reviewer to one exact OPEN Candidate identity, revision, payload digest,
 Context, assignment, and Candidate-authored transitive mathematical owner
 closure. Its formal interface has `usage`, target-packet `retrieve`, and
@@ -850,12 +990,47 @@ when it remains useful.
 
 ## Checkpoint and recovery contract
 
-This is the current single-executive checkpoint and recovery contract. The
+The participant source separates operational recovery from scientific
+succession. `operational_recovery_source.py` owns an exact demand bound to
+`operation_id`, Mission, selected release, actual Workspace root identity and
+the receiver's already-protected cut. A recovery cut is exactly
+`{project_commit, root_digest, canonical_authority_digest, source_root_identity}`.
+The Host and CLI validate the installed binding; Core derives and authenticates
+the actual cut. No participant invents a cut or uses an old checkpoint to assert
+that newer writes are protected.
+
+`prepare_recovery_source` can return an acquired cut while its protected bulk
+source job remains active. Its separate terminal distinguishes `published`,
+`source_available`, `no_newer_cut`, `safe_skip` and `unsafe_failure`.
+`source_available` means an eligible existing source should be consumed before
+creating another database-sized copy; it is not a new publication. A skip is not
+successful backup protection. `read_recovery_source` recovers the exact retained
+original demand without another copy. A pending original returns
+`outcome_unresolved` with its retained phase rather than permitting replay.
+`reconcile_recovery_source` is a distinct private effect that reconciles the
+original source/writer state; it cannot substitute a fresh preparation or
+grant general resume authority. A later reconciliation preserves the original
+failure rather than rewriting it as an originally successful run. Only that
+exact operation's safe reconciliation can clear its source-continuation failure;
+unrelated restrictions remain.
+
+The source uses the existing single writer, protected snapshot and publication
+owners. Acquired source work and its terminal are tracked independently of an
+agent's scientific lifetime. The ordinary receiver still has to accept the
+actual exported generation and the producer has to finalize that exact source.
+Source acquisition or publication alone proves neither step. Recovery manifests
+and portable facts carry the recovery cut separately from an optional historical
+checkpoint. Old checkpoint-source formats retain their exact compatibility
+meaning. This implementation does not change the selected backup destination,
+schedule or retention policy and does not require a new scientific checkpoint
+to protect later accepted writes.
+
+The rest of this section is the retained single-executive checkpoint contract. The
 selected [continuity and succession](Mission_Organization/Continuity_And_Succession.md)
 account distinguishes same-holder context renewal, effective replacement and
 scientific reorganization. It does not reinterpret this existing checkpoint as
-a role-scoped transfer or claim that current descendants already survive an
-executive replacement independently.
+a role-scoped transfer. The participant operation above and scoped Host
+lifecycle replace that coupling only after their own qualification and deployment.
 
 A Continuation Checkpoint v2 persists exactly `schema_version`, `kind`,
 `checkpoint_id`, `mission_root`, `strategy_root`, `unresolved_pointers`,
@@ -936,7 +1111,12 @@ readiness obligation. It also does not limit which shared sources reviewers
 may consult: exact cited Evidence/Context/Branch/Candidate references may be
 outside the authored Case basis while the reviewed target and delta stay fixed.
 
-Case, Review, and Decision are durable across Executive Epochs. The reviewer
+Case, Review and Decision are durable across changes of responsible agent.
+The participant path binds formal actors through their exact current assignments
+and actual executions, with independent role/target checks; it does not invent
+direct-child ancestry or transfer personal formal authority to a successor.
+The following Epoch/direct-child grant and alias rules describe the retained
+root route. The reviewer
 and admitter may act in different epochs under different roots. Each actor is
 authenticated as a registered direct child of its own active root through its
 current role, Context, assignment, and grant. The actual Candidate-author,
@@ -987,8 +1167,8 @@ the new route. Their six legacy Admission JSON schemas—`admission_case.v1`,
 `admission_review.v1`, `admission_decision.v1`,
 `research_admission_case_outcome.v1`, `research_admission_review_outcome.v1`,
 and `research_admission_decision_outcome.v1`—are likewise not current contracts.
-The exact nine Mission operations remain unchanged; Admission is a separate
-Mathematical-Research-owned plane, not a tenth operation.
+Admission remains a separate Mathematical-Research-owned plane rather than an
+ordinary scientific-console operation under either authority path.
 
 The Host names that plane explicitly. Active-root-only
 `rh_mission_admission_open` freezes the Case, and active-root-only
@@ -1084,14 +1264,16 @@ the operator cannot replace purpose, capabilities, authorization or mathematics.
 No authorized or bound epoch may remain at this transaction boundary. Existing
 formal Attempt intents/results remain their originally bound model on replay.
 The repository supplies no research token budget or hidden stop rule.
-The current native delegation contract uses a depth-two V1 hierarchy. The root
+The retained native delegation contract uses a depth-two V1 hierarchy. The root
 creates branch researchers; each researcher may create and directly synthesize
 whatever depth-two leaf-helper portfolio its branch needs. Leaf helpers cannot spawn, the
 Mission boundary independently contains any depth-three spawn/thread event, and
 there is no repository lifetime worker-count ceiling.
-The selected organization does not preserve that native depth as a scientific
-hierarchy, but its implementation requires an explicitly supported replacement;
-these current enforcement checks are not disabled by documentation promotion.
+The participant organization uses explicit continuing responsibilities and
+assignments with role-scoped delegation instead of treating that native depth
+as its scientific hierarchy. The retained checks are not disabled on the old
+route. Neither route gains an arbitrary simultaneous-worker or lifetime-count
+ceiling from the new design; actual resource and safety constraints remain.
 
 [Private operational or separate-project material omitted.]
 

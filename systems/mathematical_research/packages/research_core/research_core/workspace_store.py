@@ -124,6 +124,7 @@ from .workspace_schema import (
     WorkspaceSchemaError,
     _MigrationCapability,
     _OfflineMigrationExecution,
+    _StoppedSchema13Execution,
     _apply_migrations,
     _connect_workspace,
     _expected_schema_object_digest_for_version,
@@ -852,6 +853,8 @@ class RevisionCommandFamily(str, Enum):
 
 
 class AuxiliaryTable(str, Enum):
+    MISSION_ORGANIZATION_REVISION = "mission_organization_revision"
+    MISSION_ORGANIZATION_HEAD = "mission_organization_head"
     EXECUTIVE_EPOCH_EVENT = "executive_epoch_event"
     CONTINUATION_CHECKPOINT = "continuation_checkpoint"
     BLOB = "blob"
@@ -1069,6 +1072,7 @@ _EVIDENCE_REVISION_COMMAND_KINDS = frozenset(
 )
 _SUCCESSOR_STORAGE_COMMAND_KINDS = frozenset(
     {
+        "commit_mission_organization_operation",
         "authorize_executive_epoch",
         "bind_executive_epoch",
         "checkpoint_executive_epoch",
@@ -1392,6 +1396,9 @@ class _SuccessorStorageCommandSource:
     expected_target_revision: int | None
     expected_target_payload_digest: str | None
     dependency_heads: tuple[tuple[str, int, str], ...]
+    participant_authority: Mapping[str, Any] | None = None
+    participant_preparation_authority: Mapping[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
+    organization_entrustment: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "family", RevisionCommandFamily(self.family))
@@ -1409,7 +1416,33 @@ class _SuccessorStorageCommandSource:
             raise ValueError("successor storage command has the wrong owner family")
         if self.command_kind not in _SUCCESSOR_STORAGE_COMMAND_KINDS:
             raise ValueError("successor storage command kind is not closed")
-        if self.command_kind == "commit_raw_capture":
+        if self.participant_authority is not None:
+            if self.executive_epoch_id is not None:
+                raise ValueError("participant authority cannot impersonate an Executive Epoch")
+            if not isinstance(self.participant_authority, Mapping):
+                raise ValueError("participant authority must be an exact mapping")
+            # Resolved revision snapshots are readbacks, not request identity.
+            # Current permission is derived again inside the commit transaction.
+            normalized_authority = deep_freeze({
+                **self.participant_authority, "authorization": {},
+            })
+            if self.participant_preparation_authority is None:
+                object.__setattr__(self, "participant_preparation_authority", deep_freeze(self.participant_authority))
+            elif (
+                not isinstance(self.participant_preparation_authority, Mapping)
+                or deep_freeze({**self.participant_preparation_authority, "authorization": {}})
+                != normalized_authority
+            ):
+                raise ValueError("participant preparation authority differs from its normalized request identity")
+            # Revalidating the source must retain the original author facts;
+            # the normalized request no longer contains that preparation view.
+            object.__setattr__(self, "participant_authority", normalized_authority)
+        elif self.participant_preparation_authority is not None:
+            raise ValueError("participant preparation authority lacks its normalized request identity")
+        elif self.command_kind == "commit_mission_organization_operation":
+            if self.executive_epoch_id is not None:
+                raise ValueError("organization operations do not belong to an Executive Epoch")
+        elif self.command_kind == "commit_raw_capture":
             if self.executive_epoch_id is not None:
                 _require_text(self.executive_epoch_id, "executive_epoch_id")
         elif self.command_kind in {
@@ -1433,6 +1466,10 @@ class _SuccessorStorageCommandSource:
             if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
                 raise ValueError(f"successor {label} digest must be lowercase SHA-256")
         object.__setattr__(self, "semantic_payload", deep_freeze(self.semantic_payload))
+        if self.organization_entrustment is not None:
+            if self.participant_authority is None or self.command_kind not in {"commit_context_revision", "commit_scientific_context_publication"}:
+                raise ValueError("Context entrustment belongs to an actual participant Context publication")
+            object.__setattr__(self, "organization_entrustment", deep_freeze(self.organization_entrustment))
         if (self.expected_target_revision is None) != (
             self.expected_target_payload_digest is None
         ):
@@ -1487,6 +1524,10 @@ class _SuccessorStorageCommandSource:
             "expected_target_revision": self.expected_target_revision,
             "expected_target_payload_digest": self.expected_target_payload_digest,
             "dependency_heads": [list(item) for item in self.dependency_heads],
+            **({"participant_authority": self.participant_authority}
+               if self.participant_authority is not None else {}),
+            **({"organization_entrustment": self.organization_entrustment}
+               if self.organization_entrustment is not None else {}),
         }
 
 
@@ -1778,15 +1819,15 @@ class OwnerContentStorageMaintenanceReport:
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceCheckpointSourceMetadata:
-    """Validated checkpoint metadata, deliberately not a database byte proof."""
+    """Validated fixed-slot metadata, deliberately not a database byte proof."""
 
     path: Path
     state: str
     claim_id: str | None
     mission_id: str
-    checkpoint_id: str
-    checkpoint_sha256: str
-    checkpoint_project_commit: int
+    checkpoint_id: str | None
+    checkpoint_sha256: str | None
+    checkpoint_project_commit: int | None
     project_id: str
     source_root_identity: str
     canonical_authority_digest: str
@@ -1801,8 +1842,25 @@ class WorkspaceCheckpointSourceMetadata:
     migration_digest: str
     schema_object_digest: str
     byte_length: int
+    source_kind: str = field(default="checkpoint", kw_only=True)
 
     def __post_init__(self) -> None:
+        if self.source_kind not in {"checkpoint", "recovery"}:
+            raise ValueError("source kind is unsupported")
+        if (self.schema_version == 13) != (self.source_kind == "recovery"):
+            raise ValueError("source kind differs from its authenticated Store generation")
+        checkpoint = (self.checkpoint_id, self.checkpoint_sha256, self.checkpoint_project_commit)
+        if all(value is None for value in checkpoint):
+            if self.source_kind != "recovery":
+                raise ValueError("legacy checkpoint source requires its completed checkpoint")
+        elif (not isinstance(self.checkpoint_id, str) or not self.checkpoint_id
+                or not isinstance(self.checkpoint_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", self.checkpoint_sha256) is None
+                or type(self.checkpoint_project_commit) is not int
+                or self.checkpoint_project_commit < 0
+                or type(self.project_commit) is not int
+                or self.checkpoint_project_commit > self.project_commit):
+            raise ValueError("source historical checkpoint binding is invalid")
         if self.state not in {"latest_unclaimed", "claimed"}:
             raise ValueError("checkpoint source state is unsupported")
         if (self.state == "claimed") != (self.claim_id is not None):
@@ -1812,7 +1870,6 @@ class WorkspaceCheckpointSourceMetadata:
         ):
             raise ValueError("checkpoint source claim identity is not portable")
         for value, label in (
-            (self.checkpoint_sha256, "checkpoint digest"),
             (self.source_root_identity, "source root identity"),
             (self.canonical_authority_digest, "canonical authority digest"),
             (self.root_digest, "root digest"),
@@ -1829,7 +1886,6 @@ class WorkspaceCheckpointSourceMetadata:
             not isinstance(value, str) or not value
             for value in (
                 self.mission_id,
-                self.checkpoint_id,
                 self.project_id,
                 self.prior_writer_owner,
                 self.operating_mode,
@@ -1839,7 +1895,6 @@ class WorkspaceCheckpointSourceMetadata:
         if any(
             isinstance(value, bool) or not isinstance(value, int) or value < minimum
             for value, minimum in (
-                (self.checkpoint_project_commit, 0),
                 (self.prior_writer_epoch, 1),
                 (self.project_commit, 0),
                 (self.schema_version, 1),
@@ -1848,6 +1903,20 @@ class WorkspaceCheckpointSourceMetadata:
             )
         ):
             raise ValueError("checkpoint source numeric bindings are invalid")
+
+    @property
+    def recovery_cut(self) -> dict[str, Any]:
+        return {"project_commit": self.project_commit, "root_digest": self.root_digest,
+            "canonical_authority_digest": self.canonical_authority_digest,
+            "source_root_identity": self.source_root_identity}
+
+    @property
+    def historical_checkpoint(self) -> dict[str, Any] | None:
+        if self.checkpoint_id is None:
+            return None
+        return {"checkpoint_id": self.checkpoint_id,
+            "checkpoint_sha256": self.checkpoint_sha256,
+            "checkpoint_project_commit": self.checkpoint_project_commit}
 
     def bind_database_digest(self, database_sha256: str) -> WorkspaceCheckpointSource:
         """Bind a digest earned by the owning byte verifier, not a metadata read."""
@@ -1860,6 +1929,11 @@ class WorkspaceCheckpointSourceMetadata:
                 "prior_writer_epoch", "prior_writer_owner", "project_commit", "root_digest",
                 "transition_head_digest")},
         }
+        if self.source_kind == "recovery":
+            body["schema_version"] = "mathematical_research.recovery_source_incarnation.v1"
+            for name in ("checkpoint_id", "checkpoint_sha256", "checkpoint_project_commit"):
+                del body[name]
+            body["historical_checkpoint"] = self.historical_checkpoint
         return WorkspaceCheckpointSource(**asdict(self), database_sha256=database_sha256,
             source_incarnation=_digest(canonical_json_bytes(body)))
 
@@ -1880,7 +1954,7 @@ class WorkspaceCheckpointSource(WorkspaceCheckpointSourceMetadata):
     def source_binding_payload(self) -> dict[str, Any]:
         """Return the path-free binding retained by pending ASR state and BackupSet."""
 
-        return {
+        payload = {
             "schema_version": "mathematical_research.checkpoint_source.v1",
             "source_incarnation": self.source_incarnation,
             "mission_id": self.mission_id,
@@ -1898,6 +1972,13 @@ class WorkspaceCheckpointSource(WorkspaceCheckpointSourceMetadata):
             "database_sha256": self.database_sha256,
             "database_length": self.byte_length,
         }
+
+        if self.source_kind == "recovery":
+            payload["schema_version"] = "mathematical_research.recovery_source.v1"
+            for name in ("checkpoint_id", "checkpoint_sha256", "checkpoint_project_commit"):
+                del payload[name]
+            payload["historical_checkpoint"] = self.historical_checkpoint
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -1929,9 +2010,13 @@ class WorkspaceCheckpointSourceAdmission:
             raise ValueError("checkpoint source admission requires exact immutable file custody")
 
     def to_mapping(self) -> dict[str, Any]:
+        metadata = {**asdict(self.metadata), "path": str(self.metadata.path)}
+        if self.metadata.source_kind == "checkpoint":
+            # Old pending journals bind these exact bytes. A default field must
+            # not turn a recovered legacy admission into another admission.
+            del metadata["source_kind"]
         return {"schema": "research_core.checkpoint_source_admission.v1",
-            "metadata": {**asdict(self.metadata), "path": str(self.metadata.path)},
-            "file_identity": list(self.file_identity)}
+            "metadata": metadata, "file_identity": list(self.file_identity)}
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> WorkspaceCheckpointSourceAdmission:
@@ -1962,6 +2047,7 @@ class CheckpointSourceHandoffResult:
     capacity_required_bytes: int | None = None
     capacity_available_bytes: int | None = None
     capacity_reserve_bytes: int | None = None
+    source_kind: str = field(default="checkpoint", kw_only=True)
 
     def __post_init__(self) -> None:
         if self.status not in {
@@ -1970,8 +2056,12 @@ class CheckpointSourceHandoffResult:
             "snapshot_skipped_writer_preserved",
         }:
             raise ValueError("checkpoint source handoff status is unsupported")
-        if not self.checkpoint_completed:
-            raise ValueError("checkpoint source handoff cannot represent an open checkpoint")
+        if self.source_kind not in {"checkpoint", "recovery"}:
+            raise ValueError("source handoff kind is unsupported")
+        if type(self.checkpoint_completed) is not bool or self.checkpoint_completed != (self.source_kind == "checkpoint"):
+            raise ValueError("source handoff cannot invent or omit a scientific checkpoint outcome")
+        if self.source is not None and self.source.source_kind != self.source_kind:
+            raise ValueError("source handoff kind differs from its published binding")
         if (self.status == "published") != (self.source is not None):
             raise ValueError("checkpoint source handoff publication binding is inconsistent")
         if (self.status == "published") == (self.capture_failure_code is not None):
@@ -2752,6 +2842,7 @@ _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
             RevisionCommandFamily.STRATEGY: frozenset({"commit_strategy_revision"}),
             RevisionCommandFamily.HOST: frozenset(
                 {
+                    "commit_mission_organization_operation",
                     "authorize_executive_epoch",
                     "bind_executive_epoch",
                     "checkpoint_executive_epoch",
@@ -2823,6 +2914,8 @@ _FAMILY_AUXILIARY_TABLES: Mapping[RevisionCommandFamily, frozenset[AuxiliaryTabl
             RevisionCommandFamily.CONTEXT: frozenset({
                 AuxiliaryTable.EVIDENCE_ITEM_REVISION,
                 AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE,
+                AuxiliaryTable.MISSION_ORGANIZATION_REVISION,
+                AuxiliaryTable.MISSION_ORGANIZATION_HEAD,
             }),
             RevisionCommandFamily.SESSION: frozenset(),
             RevisionCommandFamily.CANDIDATE: _CANDIDATE_A1_AUXILIARY_TABLES,
@@ -2830,6 +2923,8 @@ _FAMILY_AUXILIARY_TABLES: Mapping[RevisionCommandFamily, frozenset[AuxiliaryTabl
             RevisionCommandFamily.STRATEGY: frozenset(),
             RevisionCommandFamily.HOST: frozenset(
                 {
+                    AuxiliaryTable.MISSION_ORGANIZATION_REVISION,
+                    AuxiliaryTable.MISSION_ORGANIZATION_HEAD,
                     AuxiliaryTable.EXECUTIVE_EPOCH_EVENT,
                     AuxiliaryTable.CONTINUATION_CHECKPOINT,
                 }
@@ -3111,7 +3206,7 @@ _ROOT4_AUXILIARY_SPECS: Mapping[AuxiliaryTable, _AuxiliarySpec] = MappingProxyTy
         ),
         AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION: _spec(
             "transition_id command_id writer_epoch migration_execution_id migration_attempt_id plan_sha256 verified_backup_manifest_sha256 source_project_commit source_root_digest source_transition_head_digest canonical_authority_digest source_schema_version target_schema_version source_root_digest_version target_root_digest_version target_migration_set_digest target_schema_object_digest canonical_effect created_at",
-            "transition_id command_id writer_epoch migration_execution_id migration_attempt_id plan_sha256 verified_backup_manifest_sha256 source_project_commit source_root_digest canonical_authority_digest source_schema_version target_schema_version source_root_digest_version target_root_digest_version target_migration_set_digest target_schema_object_digest canonical_effect created_at",
+            "transition_id command_id writer_epoch migration_execution_id migration_attempt_id plan_sha256 source_project_commit source_root_digest canonical_authority_digest source_schema_version target_schema_version source_root_digest_version target_root_digest_version target_migration_set_digest target_schema_object_digest canonical_effect created_at",
             "transition_id",
             stored_row_digest=True,
         ),
@@ -3229,7 +3324,7 @@ _AUXILIARY_SPECS: Mapping[AuxiliaryTable, _AuxiliarySpec] = MappingProxyType(
         ),
         AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION: _spec(
             "annotation_id revision capture_id annotation_kind exact_scope_json lifecycle predecessor_revision created_actor created_epoch_id created_at payload_digest",
-            "annotation_id revision capture_id exact_scope_json lifecycle created_actor created_epoch_id payload_digest",
+            "annotation_id revision capture_id exact_scope_json lifecycle created_actor payload_digest",
             "annotation_id revision",
             json_columns="exact_scope_json",
             constants={"annotation_kind": "reviewed-no-current-semantic-delta"},
@@ -4379,7 +4474,7 @@ def _current_mission_unresolved_owner_facts_from_connection(
     """Project explicit unresolved facts from exact current owner heads."""
 
     metadata = connection.execute("SELECT * FROM workspace_metadata WHERE singleton = 1").fetchone()
-    if metadata is not None and int(metadata["schema_version"]) == 12:
+    if metadata is not None and int(metadata["schema_version"]) in {12, 13}:
         from .owner_content_index import presence_directory_key
         from .owner_content_access import _index
         binding = _owner_content_binding_at_cut(
@@ -4910,6 +5005,7 @@ def _scientific_evidence_source(source: _SuccessorStorageCommandSource) -> _Succ
     previous = member["expected_head"]
     return replace(
         source, family=RevisionCommandFamily.EVIDENCE,
+        organization_entrustment=None,
         command_kind=_EVIDENCE_MEANING_COMMAND_KIND,
         semantic_payload={key: member[key] for key in ("record", "sources", "interpreted_inputs")},
         target_head_key=f"evidence:{member['record']['evidence_id']}",
@@ -5026,6 +5122,7 @@ def _scientific_publication_result_from_receipt(
     journal = _validated_commit_envelope(connection, project_id=store.project_id, commit_no=project_commit)
     if journal is None or journal.row["command_kind"] != "commit_scientific_context_publication":
         raise WorkspaceIntegrityError("scientific publication lacks its exact journal")
+    _require_context_entrustment_origin(connection, journal=journal)
     if set(receipt) != {"mission_id", "request_sha256", "context_references", "evidence_reference",
                         "context_members", "evidence_member", "changed_treatments", "exposure_required", "semantic_noop"}:
         raise WorkspaceIntegrityError("scientific publication receipt has the wrong closed shape")
@@ -5974,6 +6071,757 @@ def _validate_stopped_scientific_revision_history(
         raise WorkspaceIntegrityError("stopped scientific revision historical source envelope differs")
 
 
+_ORGANIZATION_RECORD_KINDS = frozenset({
+    "responsibility", "assignment", "participant", "launch", "maintenance_grant",
+})
+
+
+def _context_control_auxiliary(auxiliary_writes):
+    """Separate the sole derived responsibility update from scientific rows.
+
+    This is only the physical shape gate. Current authority and the exact
+    derivation are checked inside the committing transaction by the source owner.
+    """
+    tables = {AuxiliaryTable.MISSION_ORGANIZATION_REVISION, AuxiliaryTable.MISSION_ORGANIZATION_HEAD}
+    controls = tuple(item for item in auxiliary_writes if item.table in tables)
+    scientific = tuple(item for item in auxiliary_writes if item.table not in tables)
+    if not controls:
+        return (), scientific
+    if tuple(item.table for item in controls) != (
+        AuxiliaryTable.MISSION_ORGANIZATION_REVISION, AuxiliaryTable.MISSION_ORGANIZATION_HEAD
+    ):
+        raise WorkspaceIntegrityError("Context entrustment must contain one responsibility revision/head pair")
+    revision, head = (item.values for item in controls)
+    shared = ("mission_id", "record_kind", "record_id", "revision", "payload_digest")
+    if (revision["record_kind"] != "responsibility"
+        or any(revision[key] != head[key] for key in shared)
+        or type(revision["predecessor_revision"]) is not int
+        or revision["predecessor_revision"] < 1
+        or revision["revision"] != revision["predecessor_revision"] + 1):
+        raise WorkspaceIntegrityError("Context entrustment exceeds its existing responsibility owner")
+    return controls, scientific
+
+
+def _require_context_entrustment_origin(
+    connection, *, journal, projection=None, require_projection_match=False,
+):
+    """Authenticate frozen control effects without consulting today's authority.
+
+    A successor can recover an original publication after responsibility moved.
+    The old receipt still names precisely its original immutable revision and
+    head selection; the mutable head need not still select that revision.
+    """
+    control_tables = {AuxiliaryTable.MISSION_ORGANIZATION_REVISION.value,
+                      AuxiliaryTable.MISSION_ORGANIZATION_HEAD.value}
+    controls = tuple(item for item in journal.auxiliary_writes if item["table"] in control_tables)
+    row = connection.execute("SELECT result_json FROM command_result WHERE command_id=?",
+                             (journal.row["command_id"],)).fetchone()
+    if row is None:
+        raise WorkspaceIntegrityError("Context publication lost its authenticated command result")
+    result = loads_strict_json_object(str(row["result_json"]))["result"]
+    frozen = result.get("organization_entrustment")
+    if require_projection_match and canonical_json_bytes(frozen) != canonical_json_bytes(projection):
+        raise WorkspaceIntegrityError("replayed Context entrustment differs from its original receipt")
+    if frozen is None:
+        if controls:
+            raise WorkspaceIntegrityError("Context control effects lack their frozen entrustment")
+        return False
+    if journal.row["command_kind"] not in {"commit_context_revision", "commit_scientific_context_publication"}:
+        raise WorkspaceIntegrityError("Context entrustment has a different scientific origin")
+    participant = result.get("participant_operation")
+    if (not isinstance(participant, Mapping)
+        or participant.get("command_kind") != journal.row["command_kind"]
+        or not isinstance(participant.get("binding"), Mapping)
+        or frozen.get("actor") != journal.row["actor"]):
+        raise WorkspaceIntegrityError("Context entrustment lost its original participant attribution")
+    mission_id = _require_text(participant["mission_id"], "mission_id")
+    expected = _entrustment_auxiliary_from_projection(frozen, mission_id)
+    shaped, scientific = _context_control_auxiliary(expected)
+    if not shaped or scientific:
+        raise WorkspaceIntegrityError("Context entrustment receipt has no exact control pair")
+    writes = frozen["writes"]
+    if len(writes) != 1:
+        raise WorkspaceIntegrityError("Context entrustment receipt repeats a responsibility")
+    write = writes[0]
+    derived = frozen["result"]
+    if (not isinstance(derived, Mapping) or set(derived) != {"responsibility_id", "entrusted_contexts"}
+        or derived["responsibility_id"] != write["record_id"]
+        or not isinstance(derived["entrusted_contexts"], (list, tuple))
+        or not derived["entrusted_contexts"]
+        or any(not isinstance(identity, str) or not identity for identity in derived["entrusted_contexts"])
+        or len(set(derived["entrusted_contexts"])) != len(derived["entrusted_contexts"])
+        or any(not any(ref.startswith(f"context:{identity}@") for ref in journal.changed_head_references)
+               for identity in derived["entrusted_contexts"])):
+        raise WorkspaceIntegrityError("Context entrustment is not bound to the actual Context effects")
+    before = connection.execute(
+        "SELECT document_json,payload_digest FROM mission_organization_revision "
+        "WHERE mission_id=? AND record_kind='responsibility' AND record_id=? AND revision=?",
+        (mission_id, write["record_id"], write["expected_revision"]),
+    ).fetchone()
+    from .mission_organization import organization_document_digest
+    before_document = None if before is None else loads_strict_json_object(str(before["document_json"]))
+    if (before_document is None or before["payload_digest"] != write["expected_payload_digest"]
+        or organization_document_digest(before_document) != write["expected_payload_digest"]
+        or canonical_json_bytes({k: v for k, v in before_document.items() if k != "maintenance_scopes"})
+        != canonical_json_bytes({k: v for k, v in write["document"].items() if k != "maintenance_scopes"})
+        or write["document"]["current_holder_participant_id"] != participant["binding"].get("participant_id")):
+        raise WorkspaceIntegrityError("Context entrustment altered the holder or another responsibility meaning")
+    projected = []
+    commit_no = int(journal.row["project_commit_no"])
+    for item in expected:
+        spec = _ROOT6_AUXILIARY_SPECS[item.table]
+        values = {column: item.values.get(column) for column in spec.columns}
+        values["project_commit_no"] = commit_no
+        if spec.auto_created_at:
+            values["created_at"] = journal.row["created_at"]
+        for column in spec.json_columns:
+            if values[column] is not None:
+                values[column] = canonical_json_bytes(values[column]).decode("utf-8")
+        reference = {"table": item.table.value,
+            "primary_key": {key: values[key] for key in spec.primary_key},
+            "row_digest": _row_digest(item.table.value, values)}
+        projected.append(reference)
+        if item.table is AuxiliaryTable.MISSION_ORGANIZATION_REVISION:
+            actual = connection.execute(
+                "SELECT * FROM mission_organization_revision WHERE mission_id=? "
+                "AND record_kind=? AND record_id=? AND revision=?",
+                tuple(values[key] for key in spec.primary_key),
+            ).fetchone()
+            if (actual is None or any(actual[key] != value for key, value in values.items())
+                or actual["row_digest"] != reference["row_digest"]):
+                raise WorkspaceIntegrityError("Context entrustment lost its original immutable control effect")
+    if canonical_json_bytes(controls) != canonical_json_bytes(projected):
+        raise WorkspaceIntegrityError("Context entrustment differs from its journaled control projection")
+    return True
+
+
+def _organization_record_from_connection(
+    connection: sqlite3.Connection, *, project_id: str, mission_id: str,
+    record_kind: str, record_id: str, revision: int | None = None,
+) -> Mapping[str, Any] | None:
+    """Authenticate one typed control revision and, when selected, its current head."""
+    from .mission_organization import validate_organization_document, organization_document_digest
+
+    if record_kind not in _ORGANIZATION_RECORD_KINDS:
+        raise ValueError("unknown Mission organization record kind")
+    _require_text(mission_id, "mission_id")
+    _require_text(record_id, "organization record_id")
+    if revision is not None and (type(revision) is not int or revision < 1):
+        raise ValueError("organization revision must be positive")
+    key = (mission_id, record_kind, record_id)
+    head = None
+    if revision is None:
+        current_binding = _current_dependency_lookup(connection, project_id=project_id,
+            family="mission_organization", scope={"mission_id": mission_id,
+                "record_kind": record_kind, "record_id": record_id})
+        head = connection.execute(
+            "SELECT * FROM mission_organization_head WHERE mission_id=? AND record_kind=? AND record_id=?", key,
+        ).fetchone()
+        latest = connection.execute(
+            "SELECT revision FROM mission_organization_revision WHERE mission_id=? AND record_kind=? AND record_id=? "
+            "ORDER BY revision DESC LIMIT 1", key,
+        ).fetchone()
+        if head is None:
+            if latest is not None or current_binding is not None:
+                raise WorkspaceIntegrityError("organization revision has lost its current head")
+            return None
+        if current_binding != {key: head[key] for key in ("revision", "payload_digest", "project_commit_no")}:
+            raise WorkspaceIntegrityError("organization head differs from its authenticated current commitment")
+        revision = int(head["revision"])
+        if latest is None or int(latest["revision"]) != revision:
+            raise WorkspaceIntegrityError("organization head is not its latest committed revision")
+    row = connection.execute(
+        "SELECT * FROM mission_organization_revision WHERE mission_id=? AND record_kind=? AND record_id=? AND revision=?",
+        (*key, revision),
+    ).fetchone()
+    if row is None:
+        if head is not None:
+            raise WorkspaceIntegrityError("organization head lost its exact revision")
+        return None
+    spec = _ROOT6_AUXILIARY_SPECS[AuxiliaryTable.MISSION_ORGANIZATION_REVISION]
+    digest = _row_digest(AuxiliaryTable.MISSION_ORGANIZATION_REVISION.value,
+                         {column: row[column] for column in spec.columns})
+    document = validate_organization_document(loads_strict_json_object(str(row["document_json"])))
+    if (document["mission_id"] != mission_id or document["record_kind"] != record_kind
+        or document["record_id"] != record_id or str(row["row_digest"]) != digest
+        or organization_document_digest(document) != str(row["payload_digest"])
+        or row["predecessor_revision"] != (None if revision == 1 else revision - 1)):
+        raise WorkspaceIntegrityError("organization revision content or predecessor is corrupt")
+    journal = _validated_commit_envelope(connection, project_id=project_id,
+                                         commit_no=int(row["project_commit_no"]))
+    reference = {"table": AuxiliaryTable.MISSION_ORGANIZATION_REVISION.value,
+                 "primary_key": {"mission_id": mission_id, "record_kind": record_kind,
+                                 "record_id": record_id, "revision": revision},
+                 "row_digest": digest}
+    if journal is None or reference not in journal.auxiliary_writes:
+        raise WorkspaceIntegrityError("organization revision lacks its exact committed origin")
+    if journal.row["command_kind"] != "commit_mission_organization_operation":
+        if (journal.row["command_kind"] not in {"commit_context_revision", "commit_scientific_context_publication"}
+            or not _require_context_entrustment_origin(connection, journal=journal)):
+            raise WorkspaceIntegrityError("organization revision is not an exact derived Context entrustment")
+    if head is not None:
+        expected_head = {"mission_id": mission_id, "record_kind": record_kind, "record_id": record_id,
+                         "revision": revision, "payload_digest": str(row["payload_digest"]),
+                         "project_commit_no": int(row["project_commit_no"])}
+        head_reference = {"table": AuxiliaryTable.MISSION_ORGANIZATION_HEAD.value,
+            "primary_key": {"mission_id": mission_id, "record_kind": record_kind, "record_id": record_id},
+            "row_digest": _row_digest(AuxiliaryTable.MISSION_ORGANIZATION_HEAD.value, expected_head)}
+        if dict(head) != expected_head or head_reference not in journal.auxiliary_writes:
+            raise WorkspaceIntegrityError("organization head differs from its original committed selection")
+    return deep_freeze({"mission_id": mission_id, "record_kind": record_kind, "record_id": record_id,
+        "revision": revision, "payload_digest": str(row["payload_digest"]), "document": document,
+        "predecessor_revision": row["predecessor_revision"], "created_actor": str(row["created_actor"]),
+        "created_at": str(row["created_at"]), "project_commit_no": int(row["project_commit_no"])})
+
+
+def _organization_page_keys(
+    connection: sqlite3.Connection, *, mission_id: str, record_kind: str,
+    after_id: str, limit: int, scope_kind: str | None, scope_id: str | None,
+    responsibility_id: str | None,
+) -> tuple[str, ...]:
+    """Select bounded current keys before authenticating any record bodies.
+
+    Every membership edge comes from an exact current revision. The fixed SQL
+    indexes select the requested responsibility/assignment, rather than scanning
+    all participants and filtering their hydrated bodies in Python. Assignment
+    ancestry is logical membership, never the identity of the original creator.
+    """
+    parameters = {"mission_id": mission_id, "scope_id": scope_id,
+                  "responsibility_id": responsibility_id, "after_id": after_id,
+                  "limit": limit, "record_kind": record_kind}
+    head_join = (
+        " JOIN mission_organization_head h ON h.mission_id=r.mission_id"
+        " AND h.record_kind=r.record_kind AND h.record_id=r.record_id"
+        " AND h.revision=r.revision AND h.payload_digest=r.payload_digest "
+    )
+
+    def members(kind: str, index: str, predicate: str, *, keyset: bool = False) -> str:
+        # All three inputs are closed SQL fragments chosen below, never caller
+        # strings. Historical revisions cannot confer current membership.
+        return (
+            "SELECT r.record_id AS record_id FROM mission_organization_revision r INDEXED BY "
+            + index + head_join + "WHERE r.mission_id=:mission_id AND r.record_kind='"
+            + kind + "' AND " + predicate
+            + (" AND r.record_id>:after_id" if keyset else "")
+        )
+
+    if scope_kind is None or scope_kind == "participant":
+        query = ("SELECT record_id FROM mission_organization_head WHERE mission_id=:mission_id"
+                 " AND record_kind=:record_kind AND record_id>:after_id")
+        if scope_kind == "participant":
+            query += " AND record_id=:scope_id"
+        query += " ORDER BY record_id LIMIT :limit"
+        return tuple(str(row[0]) for row in connection.execute(query, parameters))
+
+    if scope_kind == "assignment":
+        assignments = (
+            "SELECT :scope_id UNION SELECT r.record_id FROM scope_assignments parent"
+            " JOIN mission_organization_revision r INDEXED BY mission_organization_assignment_parent"
+            " ON r.mission_id=:mission_id AND r.record_kind='assignment'"
+            " AND json_extract(r.document_json,'$.parent_assignment_id')=parent.record_id"
+            " AND json_extract(r.document_json,'$.responsibility_id')=:responsibility_id"
+            + head_join
+        )
+        participants = members("participant", "mission_organization_participant_assignment",
+            "json_extract(r.document_json,'$.assignment_id') IN (SELECT record_id FROM scope_assignments) AND json_extract(r.document_json,'$.responsibility_id')=:responsibility_id")
+    else:
+        assignments = members("assignment", "mission_organization_assignment_responsibility",
+            "json_extract(r.document_json,'$.responsibility_id')=:responsibility_id")
+        participants = members("participant", "mission_organization_participant_responsibility",
+            "json_extract(r.document_json,'$.responsibility_id')=:responsibility_id")
+    ctes = ("WITH RECURSIVE scope_assignments(record_id) AS (" + assignments
+            + "), scope_participants(record_id) AS (" + participants + ") ")
+    if record_kind == "responsibility":
+        selection = ("SELECT record_id FROM mission_organization_head WHERE mission_id=:mission_id"
+                     " AND record_kind='responsibility' AND record_id=:responsibility_id"
+                     " AND record_id>:after_id")
+    elif record_kind == "assignment":
+        if scope_kind == "responsibility":
+            selection = members("assignment", "mission_organization_assignment_responsibility",
+                "json_extract(r.document_json,'$.responsibility_id')=:responsibility_id", keyset=True)
+        else:
+            selection = ("SELECT record_id FROM mission_organization_head WHERE mission_id=:mission_id"
+                         " AND record_kind='assignment' AND record_id>:after_id"
+                         " AND record_id IN (SELECT record_id FROM scope_assignments)")
+    elif record_kind == "participant":
+        if scope_kind == "responsibility":
+            selection = members("participant", "mission_organization_participant_responsibility",
+                "json_extract(r.document_json,'$.responsibility_id')=:responsibility_id", keyset=True)
+        else:
+            selection = members("participant", "mission_organization_participant_assignment",
+                "json_extract(r.document_json,'$.assignment_id') IN (SELECT record_id FROM scope_assignments)"
+                " AND json_extract(r.document_json,'$.responsibility_id')=:responsibility_id", keyset=True)
+    else:
+        is_launch = record_kind == "launch"
+        relation = "target" if is_launch else "grantee"
+        index = "mission_organization_launch_target" if is_launch else "mission_organization_revision_grantee"
+        branches = [members(record_kind, index,
+            "json_extract(r.document_json,'$." + relation + "_kind')='responsibility'"
+            " AND json_extract(r.document_json,'$." + relation + "_id')=:responsibility_id", keyset=True),
+            members(record_kind, index,
+            "json_extract(r.document_json,'$." + relation + "_kind')='assignment'"
+            " AND json_extract(r.document_json,'$." + relation + "_id') IN (SELECT record_id FROM scope_assignments)", keyset=True)]
+        if not is_launch:
+            branches.append(members(record_kind, index,
+                "json_extract(r.document_json,'$.grantee_kind')='participant'"
+                " AND json_extract(r.document_json,'$.grantee_id') IN (SELECT record_id FROM scope_participants)", keyset=True))
+        # Grantee/target kinds are disjoint, so UNION ALL cannot repeat a current
+        # record and need not perform a duplicate-elimination pass.
+        selection = " UNION ALL ".join(branches)
+    query = ctes + selection + " ORDER BY record_id LIMIT :limit"
+    return tuple(str(row[0]) for row in connection.execute(query, parameters))
+
+
+class _OrganizationRecords(Mapping[tuple[str, str], Mapping[str, Any]]):
+    """Transaction-scoped exact-key view; authorization never reloads the corpus."""
+
+    def __init__(self, connection: sqlite3.Connection, project_id: str, mission_id: str):
+        self.connection, self.project_id, self.mission_id = connection, project_id, mission_id
+        self.cache: dict[tuple[str, str], Mapping[str, Any] | None] = {}
+
+    def __getitem__(self, key: tuple[str, str]) -> Mapping[str, Any]:
+        if key not in self.cache:
+            self.cache[key] = _organization_record_from_connection(self.connection,
+                project_id=self.project_id, mission_id=self.mission_id, record_kind=key[0], record_id=key[1])
+        record = self.cache[key]
+        if record is None:
+            raise KeyError(key)
+        return record
+
+    def __iter__(self):
+        return iter(tuple((str(row[0]), str(row[1])) for row in self.connection.execute(
+            "SELECT record_kind, record_id FROM mission_organization_head WHERE mission_id=? ORDER BY record_kind, record_id",
+            (self.mission_id,))))
+
+    def __len__(self) -> int:
+        return int(self.connection.execute("SELECT COUNT(*) FROM mission_organization_head WHERE mission_id=?",
+                                           (self.mission_id,)).fetchone()[0])
+
+    def native_binding_participant_ids(self, *, execution_id: str, native_thread_id: str) -> tuple[str, ...]:
+        """Discover exact current binding collisions without loading all participants."""
+        result: set[str] = set()
+        for field, index, value in (
+            ("execution_id", "mission_organization_participant_execution", execution_id),
+            ("native_thread_id", "mission_organization_participant_thread", native_thread_id),
+        ):
+            _require_text(value, field)
+            result.update(str(row[0]) for row in self.connection.execute(
+                "SELECT r.record_id FROM mission_organization_revision r INDEXED BY " + index
+                + " JOIN mission_organization_head h ON h.mission_id=r.mission_id"
+                " AND h.record_kind=r.record_kind AND h.record_id=r.record_id"
+                " AND h.revision=r.revision AND h.payload_digest=r.payload_digest"
+                " WHERE r.mission_id=? AND r.record_kind='participant'"
+                " AND json_extract(r.document_json,'$." + field + "')=?",
+                (self.mission_id, value)))
+        return tuple(sorted(result))
+
+    def maintenance_grant_ids(self, *, participant_id: str, responsibility_id: str,
+                              assignment_id: str | None, current_holder: bool,
+                              preparing: bool) -> tuple[str, ...]:
+        grantees = [("participant", participant_id)]
+        if current_holder and not preparing:
+            grantees.append(("responsibility", responsibility_id))
+            if assignment_id is not None:
+                grantees.append(("assignment", assignment_id))
+        result: set[str] = set()
+        for kind, identity in grantees:
+            result.update(str(row[0]) for row in self.connection.execute(
+                "SELECT r.record_id FROM mission_organization_revision r "
+                "JOIN mission_organization_head h ON h.mission_id=r.mission_id AND h.record_kind=r.record_kind "
+                "AND h.record_id=r.record_id AND h.revision=r.revision AND h.payload_digest=r.payload_digest "
+                "WHERE r.mission_id=? AND r.record_kind='maintenance_grant' "
+                "AND json_extract(r.document_json,'$.grantee_kind')=? "
+                "AND json_extract(r.document_json,'$.grantee_id')=?",
+                (self.mission_id, kind, identity)))
+        return tuple(sorted(result))
+
+
+def _organization_state(connection: sqlite3.Connection, *, project_id: str, mission_id: str):
+    from .mission_organization import OrganizationState
+    return OrganizationState(mission_id, _OrganizationRecords(connection, project_id, mission_id))
+
+
+def _organization_auxiliary(change: Any, *, mission_id: str, actor: str) -> tuple[AuxiliaryWrite, ...]:
+    from .mission_organization import organization_document_digest
+    rows: list[AuxiliaryWrite] = []
+    seen: set[tuple[str, str]] = set()
+    for item in change.writes:
+        key = (item.record_kind, item.record_id)
+        if key in seen or item.record_kind not in _ORGANIZATION_RECORD_KINDS:
+            raise WorkspaceIntegrityError("organization operation repeats or invents a control owner")
+        seen.add(key)
+        revision = 1 if item.expected_revision is None else item.expected_revision + 1
+        shared = {"mission_id": mission_id, "record_kind": item.record_kind, "record_id": item.record_id,
+                  "revision": revision, "payload_digest": organization_document_digest(item.document)}
+        rows.append(AuxiliaryWrite(AuxiliaryTable.MISSION_ORGANIZATION_REVISION,
+            {**shared, "predecessor_revision": item.expected_revision,
+             "document_json": item.document, "created_actor": actor}))
+        rows.append(AuxiliaryWrite(AuxiliaryTable.MISSION_ORGANIZATION_HEAD, shared))
+    return tuple(rows)
+
+
+def _derive_organization_change(connection, *, project_id, mission_id, request, binding, host_action):
+    from .mission_organization import derive_organization_operation, bootstrap_context_scopes, OrganizationChange
+    state = _organization_state(connection, project_id=project_id, mission_id=mission_id)
+    change = derive_organization_operation(state, request, binding=binding, host=host_action)
+    if request["operation"] != "bootstrap":
+        return change
+    mission = _typed_head_from_connection(connection, TypedWorkspaceId(IdentityKind.MISSION, mission_id))
+    if mission is None:
+        raise StaleCommandError("organization bootstrap Mission is absent")
+    document = loads_strict_json_object(str(mission["payload_json"]))
+    context_id = document.get("scientific_context_id")
+    if context_id is None:
+        return change
+    identity = TypedWorkspaceId(IdentityKind.CONTEXT, str(context_id))
+    context = _typed_head_from_connection(connection, identity)
+    if context is None:
+        raise StaleCommandError("organization bootstrap lost the selected scientific Context")
+    _require_historical_typed_revision_origin(connection, project_id=project_id, object_id=identity, row=context)
+    scopes = bootstrap_context_scopes(mission_id, (loads_strict_json_object(str(context["payload_json"])),))
+    updated = []
+    for item in change.writes:
+        if item.record_kind == "responsibility" and item.record_id == mission_id + ".role1":
+            material = deep_thaw(item.document)
+            unique = {canonical_payload(scope).sha256: scope for scope in (*material["maintenance_scopes"], *scopes)}
+            material["maintenance_scopes"] = list(unique.values())
+            item = replace(item, document=material)
+        updated.append(item)
+    return OrganizationChange(tuple(updated), change.result)
+
+
+def _validate_organization_transaction(
+    connection: sqlite3.Connection, *, project_id: str, source: _SuccessorStorageCommandSource,
+    prepared_auxiliary: Sequence[_PreparedAuxiliary], commit_no: int,
+) -> None:
+    semantic = source.semantic_payload
+    if set(semantic) != {"mission_id", "request", "binding", "host_action", "actor", "result"}:
+        raise WorkspaceIntegrityError("organization operation lost its closed source")
+    if not connection.in_transaction:
+        raise WorkspaceIntegrityError("organization authority requires the committing transaction")
+    mission_id = _require_text(semantic["mission_id"], "mission_id")
+    change = _derive_organization_change(connection, project_id=project_id, mission_id=mission_id,
+        request=semantic["request"], binding=semantic["binding"], host_action=semantic["host_action"])
+    expected = _organization_auxiliary(change, mission_id=mission_id, actor=semantic["actor"])
+    if canonical_payload(change.result).sha256 != canonical_payload(semantic["result"]).sha256:
+        raise StaleCommandError("organization result changed before commit")
+    _require_organization_auxiliary_projection(prepared_auxiliary, expected, commit_no=commit_no)
+
+
+def _require_organization_auxiliary_projection(prepared_auxiliary, expected, *, commit_no):
+    if len(expected) != len(prepared_auxiliary):
+        raise WorkspaceIntegrityError("organization projection has unexpected rows")
+    for wanted, actual in zip(expected, prepared_auxiliary):
+        if wanted.table is not actual.table or any(
+            actual.values[key] != (canonical_payload(value).text if key == "document_json" else value)
+            for key, value in wanted.values.items()
+        ) or int(actual.values["project_commit_no"]) != commit_no:
+            raise WorkspaceIntegrityError("organization projection differs from its current authorized effect")
+
+
+def _participant_context_changes(
+    connection: sqlite3.Connection, *, command_kind: str,
+    semantic_payload: Mapping[str, Any], expected_revision: int | None = None,
+    expected_payload_digest: str | None = None,
+) -> tuple[Mapping[str, Any], ...]:
+    if command_kind == "commit_scientific_context_publication":
+        members = semantic_payload["contexts"]
+    elif command_kind == "commit_context_revision":
+        members = ({"context_id": semantic_payload["context_id"], "payload": semantic_payload,
+            "expected_head": None if expected_revision is None else {
+                "revision": expected_revision, "payload_sha256": expected_payload_digest}},)
+    else:
+        return ()
+    changes = []
+    for member in members:
+        before = None
+        previous = member["expected_head"]
+        if previous is not None:
+            row = connection.execute("SELECT payload_json,payload_digest FROM context_revision WHERE object_id=? AND revision=?",
+                (member["context_id"], previous["revision"])).fetchone()
+            if row is None or row["payload_digest"] != previous["payload_sha256"]:
+                raise StaleCommandError("Context entrustment lost its exact mathematical preimage")
+            before = loads_strict_json_object(str(row["payload_json"]))
+        changes.append({"context_id": member["context_id"], "before": before, "after": member["payload"]})
+    return tuple(changes)
+
+
+def _context_entrustment_projection(state, binding, changes, actor):
+    from .mission_organization import derive_context_entrustment
+    change = derive_context_entrustment(state, binding, changes)
+    if not change.writes:
+        return None, ()
+    projection = {"actor": actor, "writes": [{"record_kind": item.record_kind,
+        "record_id": item.record_id, "document": deep_thaw(item.document),
+        "expected_revision": item.expected_revision,
+        "expected_payload_digest": item.expected_payload_digest} for item in change.writes],
+        "result": deep_thaw(change.result)}
+    return deep_freeze(projection), _organization_auxiliary(change, mission_id=state.mission_id, actor=actor)
+
+
+def _entrustment_auxiliary_from_projection(projection, mission_id):
+    from .mission_organization import OrganizationChange, OrganizationWrite
+    if projection is None:
+        return ()
+    if not isinstance(projection, Mapping) or set(projection) != {"actor", "writes", "result"}:
+        raise WorkspaceIntegrityError("Context entrustment has a different closed projection")
+    change = OrganizationChange(tuple(OrganizationWrite(**item) for item in projection["writes"]), projection["result"])
+    return _organization_auxiliary(change, mission_id=mission_id, actor=projection["actor"])
+
+
+def _validated_participant_entrustment(
+    connection: sqlite3.Connection, *, project_id: str, source: _SuccessorStorageCommandSource,
+    prepared_auxiliary: Sequence[_PreparedAuxiliary], commit_no: int,
+):
+    authority = source.participant_authority
+    assert authority is not None
+    state = _organization_state(connection, project_id=project_id, mission_id=authority["mission_id"])
+    if source.command_kind not in {"commit_context_revision", "commit_scientific_context_publication"}:
+        return state
+    if source.command_kind == "commit_context_revision" and source.target_head_key != "context:" + str(source.semantic_payload.get("context_id")):
+        raise WorkspaceIntegrityError("Context maintenance scope differs from its actual written owner")
+    changes = _participant_context_changes(connection, command_kind=source.command_kind,
+        semantic_payload=source.semantic_payload, expected_revision=source.expected_target_revision,
+        expected_payload_digest=source.expected_target_payload_digest)
+    actor = source.organization_entrustment["actor"] if source.organization_entrustment is not None else "entrustment-no-write"
+    expected, writes = _context_entrustment_projection(state, authority["binding"], changes, actor)
+    if canonical_payload(expected).sha256 != canonical_payload(source.organization_entrustment).sha256:
+        raise StaleCommandError("Context maintenance entrustment changed before publication")
+    actual = tuple(item for item in prepared_auxiliary if item.table in {
+        AuxiliaryTable.MISSION_ORGANIZATION_REVISION, AuxiliaryTable.MISSION_ORGANIZATION_HEAD})
+    # Compare pre-insertion, with the same auto-filled cut/timestamp rules as the
+    # exact organization transaction. Never trust a declared permission scope.
+    _require_organization_auxiliary_projection(actual, writes, commit_no=commit_no)
+    if expected is not None:
+        for item in expected["writes"]:
+            state.records.cache[(item["record_kind"], item["record_id"])] = deep_freeze({
+                "revision": 1 if item["expected_revision"] is None else item["expected_revision"] + 1,
+                "payload_digest": canonical_payload(item["document"]).sha256,
+                "document": item["document"],
+            })
+    return state
+
+
+def _validate_participant_formal_capture_custody(
+    connection, *, project_id, mission_id, authority, record, artifacts,
+):
+    """Admit verified formal output custody without inventing worker ancestry.
+
+    The current native caller is the custodian. Original Attempt authorship is
+    separately retained from the verified runtime intent/result binding.
+    Capturing the result is not an interpretation or canonical admission.
+    """
+    from .mission_organization import authorize_participant_custody
+    from .formal_session import _validate_formal_session_store_payload
+    state = _organization_state(connection, project_id=project_id, mission_id=mission_id)
+    authorize_participant_custody(state, authority["binding"])
+    provenance = record["provenance"]
+    required = {"kind", "attempt_id", "result_digest_sha256", "session_id", "session_digest_sha256"}
+    if (set(provenance) not in (required, required | {"original_participant_binding"})
+        or provenance["kind"] != "workstation_attempt_result"
+        or record.get("mission_id") != mission_id or record.get("capture_kind") != "output"
+        or record.get("executive_epoch_id") is not None
+        or record.get("assignment_id") != provenance["session_id"]
+        or not isinstance(provenance["attempt_id"], str) or not provenance["attempt_id"]
+        or any(re.fullmatch(r"[0-9a-f]{64}", str(provenance[key])) is None
+               for key in ("result_digest_sha256", "session_digest_sha256"))):
+        raise WorkspaceIntegrityError("Formal Capture has invalid closed result custody")
+    session_id = _require_text(provenance["session_id"], "formal Capture Session")
+    session = connection.execute("SELECT * FROM session_revision WHERE object_id=? AND revision=1",
+                                 (session_id,)).fetchone()
+    if session is None or session["payload_digest"] != provenance["session_digest_sha256"]:
+        raise StaleCommandError("Formal Capture differs from its exact Session genesis")
+    _require_historical_typed_revision_origin(connection, project_id=project_id,
+        object_id=TypedWorkspaceId(IdentityKind.SESSION, session_id), row=session, allow_legacy_fallback=True)
+    _validate_formal_session_store_payload(loads_strict_json_object(str(session["payload_json"])),
+        project_id=project_id, mission_id=mission_id, session_id=session_id)
+    expected_observation = "formal-attempt-result:" + _digest(canonical_json_bytes({
+        "domain": "mathematical_research.formal_attempt_observation.v1",
+        "attempt_id": provenance["attempt_id"], "result_digest_sha256": provenance["result_digest_sha256"],
+    }))
+    completion = record.get("completion")
+    if (record.get("observation_id") != expected_observation
+        or not isinstance(completion, Mapping)
+        or set(completion) != {"attempt_state", "provider_effect_certainty"}
+        or completion["attempt_state"] not in {"prepared", "launch_requested", "running", "cancel_requested",
+            "force_stop_requested", "succeeded", "failed", "cancelled", "force_stopped", "unknown", "fenced"}
+        or completion["provider_effect_certainty"] not in {"none", "known", "unknown"}):
+        raise WorkspaceIntegrityError("Formal Capture is not the exact Attempt observation")
+    if (completion["provider_effect_certainty"] == "unknown"
+        or completion["attempt_state"] not in {"succeeded", "failed", "cancelled", "force_stopped", "fenced"}):
+        if any(item.get("role") != "evidence_only" for item in artifacts):
+            raise WorkspaceIntegrityError("Uncertain formal output can only remain factual Evidence custody")
+    if "original_participant_binding" in provenance:
+        latest_commit = int(connection.execute(
+            "SELECT MAX(commit_no) AS value FROM project_commit").fetchone()["value"])
+        _historical_participant_identity(connection, project_id=project_id, mission_id=mission_id,
+            binding=provenance["original_participant_binding"], before_commit=latest_commit + 1)
+
+
+def _validate_participant_scientific_authority(
+    connection: sqlite3.Connection, *, project_id: str, root_identity: str,
+    source: _SuccessorStorageCommandSource,
+    organization_state=None,
+) -> str:
+    from .mission_organization import authorize_scientific_effect
+    authority = source.participant_authority
+    if not isinstance(authority, Mapping) or set(authority) - {"operation_id"} != {
+        "schema_version", "project_id", "root_identity", "canonical_authority_digest",
+        "mission_id", "binding", "authorization",
+    }:
+        raise WorkspaceIntegrityError("participant authority has the wrong closed shape")
+    metadata = connection.execute("SELECT canonical_authority_digest FROM workspace_metadata WHERE singleton=1").fetchone()
+    if (authority["schema_version"] != 1 or authority["project_id"] != project_id
+        or authority["root_identity"] != root_identity or metadata is None
+        or authority["canonical_authority_digest"] != metadata["canonical_authority_digest"]):
+        raise StaleCommandError("participant authority belongs to another workspace authority")
+    mission_id = _require_text(authority["mission_id"], "participant mission_id")
+    if source.command_kind == "commit_raw_capture":
+        from .mission_organization import authorize_participant, authorize_participant_custody
+        record = source.semantic_payload["record"]
+        provenance = record.get("provenance", {})
+        if provenance.get("kind") == "workstation_attempt_result":
+            _validate_participant_formal_capture_custody(connection, project_id=project_id,
+                mission_id=mission_id, authority=authority, record=record, artifacts=source.semantic_payload["artifacts"])
+            return mission_id
+        if record.get("mission_id") != mission_id or any(
+            provenance.get(key) != authority["binding"].get(key)
+            for key in ("participant_id", "execution_id", "native_thread_id")
+        ):
+            raise StaleCommandError("raw Capture differs from its actual participant execution")
+        state = _organization_state(connection, project_id=project_id, mission_id=mission_id)
+        if provenance.get("bridge") == "managed_participant_observation":
+            facts = authorize_participant_custody(state, authority["binding"])
+        elif provenance.get("bridge") == "participant_interpret_material":
+            facts = authorize_participant(state, authority["binding"])
+            if facts["work_disposition"] != "continue":
+                raise StaleCommandError("new interpreted material requires continuing investigative authority")
+        else:
+            raise WorkspaceIntegrityError("participant Capture has no closed native custody provenance")
+        if (record.get("assignment_id") != (facts["assignment_id"] or facts["native_thread_id"])
+            or provenance.get("responsibility_id") != facts["responsibility_id"]
+            or provenance.get("assignment_id") != facts["assignment_id"]):
+            raise StaleCommandError("raw Capture differs from its continuing work attribution")
+        return mission_id
+    mission = _typed_head_from_connection(connection, TypedWorkspaceId(IdentityKind.MISSION, mission_id))
+    if mission is None:
+        raise StaleCommandError("participant Mission is absent")
+    mission_document = loads_strict_json_object(str(mission["payload_json"]))
+    if not mission_document.get("effective") or mission_document.get("lifecycle") != "active":
+        raise StaleCommandError("participant Mission is not effective")
+    semantic = {**deep_thaw(source.semantic_payload),
+                "organization_effects": _participant_scientific_effect_scopes(connection, source)}
+    if source.command_kind == "commit_capture_scope_annotation_revision":
+        capture = _validated_raw_capture_read_from_connection(connection, project_id=project_id,
+            capture_id=str(source.semantic_payload["capture_id"]))
+        if capture is None or capture["record"]["mission_id"] != mission_id:
+            raise StaleCommandError("participant annotation lost its exact same-Mission Capture")
+        semantic["organization_capture_source"] = {
+            "participant_id": capture["record"].get("provenance", {}).get("participant_id"),
+        }
+    facts = authorize_scientific_effect(organization_state or _organization_state(connection, project_id=project_id, mission_id=mission_id),
+        authority["binding"], source.command_kind, semantic)
+    if source.command_kind == "commit_candidate_revision":
+        _validate_participant_candidate_provenance(connection, project_id=project_id,
+            source=source, facts=facts)
+    declared = source.semantic_payload.get("mission_id")
+    record = source.semantic_payload.get("record")
+    if declared is None and isinstance(record, Mapping):
+        declared = record.get("mission_id")
+        if declared is None and isinstance(record.get("subject"), Mapping):
+            declared = record["subject"].get("mission_id")
+    if declared is not None and declared != mission_id:
+        raise StaleCommandError("participant scientific effect belongs to another Mission")
+    return mission_id
+
+
+def _validate_participant_candidate_provenance(
+    connection: sqlite3.Connection, *, project_id: str,
+    source: _SuccessorStorageCommandSource, facts: Mapping[str, Any],
+) -> None:
+    """Preserve original ancestry without accepting a fabricated native author."""
+    material = source.semantic_payload
+    provenance = material.get("provenance", {})
+    if provenance.get("kind") not in {"mission_participant", "native_executive_epoch"}:
+        # Formal Attempt ancestry has its distinct authenticated source owner.
+        return
+    authority = source.participant_preparation_authority
+    assert authority is not None
+    binding = authority["binding"]
+    prepared = {key: value for key, value in authority.items() if key != "operation_id"}
+    expected = {"kind": "mission_participant", **deep_thaw(binding),
+        "responsibility_id": facts["responsibility_id"], "assignment_id": facts["assignment_id"],
+        "authority_sha256": canonical_payload(prepared).sha256}
+    if deep_thaw(provenance) == expected:
+        return
+    references = []
+    if source.expected_target_revision is not None:
+        references.append({"candidate_id": material["candidate_id"],
+            "revision": source.expected_target_revision,
+            "digest_sha256": source.expected_target_payload_digest})
+    references.extend(edge["candidate_ref"] for edge in material.get("genealogy", ()))
+    for reference in references:
+        identity = TypedWorkspaceId(IdentityKind.CANDIDATE, str(reference["candidate_id"]))
+        row = _typed_head_from_connection(connection, identity)
+        if row is None or row["revision"] != reference["revision"] or row["payload_digest"] != reference["digest_sha256"]:
+            continue
+        _require_historical_typed_revision_origin(connection, project_id=project_id, object_id=identity,
+            row=row, allow_legacy_fallback=True)
+        ancestor = loads_strict_json_object(str(row["payload_json"]))
+        if ancestor.get("mission_id") == material["mission_id"] and deep_thaw(ancestor.get("provenance")) == deep_thaw(provenance):
+            return
+    raise StaleCommandError("Candidate native ancestry is neither its actual author nor an exact linked predecessor")
+
+
+def _participant_scientific_effect_scopes(
+    connection: sqlite3.Connection, source: _SuccessorStorageCommandSource,
+) -> tuple[Mapping[str, Any], ...]:
+    """Derive permission scope from the issued physical owner projection.
+
+    A changed enclosing Context account requires whole-account permission;
+    treatment-only changes use their actual before/after difference, including
+    removals. Model-provided relevance or scope labels cannot narrow this set.
+    """
+    def effect(kind: str, identity: str, creation: bool, treatments=None):
+        return {"owner_kind": kind, "owner_id": identity,
+                "treatment_ids": treatments, "creation": creation}
+
+    semantic = source.semantic_payload
+    if source.command_kind == "commit_scientific_context_publication":
+        effects: list[Mapping[str, Any]] = []
+        for member in semantic["contexts"]:
+            identity, after, before_ref = member["context_id"], member["payload"], member["expected_head"]
+            before = None
+            if before_ref is not None:
+                row = connection.execute("SELECT payload_json,payload_digest FROM context_revision WHERE object_id=? AND revision=?",
+                                         (identity, before_ref["revision"])).fetchone()
+                if row is None or row["payload_digest"] != before_ref["payload_sha256"]:
+                    raise StaleCommandError("participant Context scope lost its frozen preimage")
+                before = loads_strict_json_object(str(row["payload_json"]))
+            if after.get("schema_version") == 3:
+                if before is None or canonical_payload({k:v for k,v in before.items() if k != "treatments"}).sha256 != canonical_payload(
+                    {k:v for k,v in after.items() if k != "treatments"}).sha256:
+                    effects.append(effect("context_account", identity, before is None))
+                old, new = {} if before is None else before.get("treatments", {}), after.get("treatments", {})
+                treatments = sorted(key for key in set(old) | set(new)
+                    if canonical_payload(old.get(key)).sha256 != canonical_payload(new.get(key)).sha256)
+                if treatments:
+                    effects.append(effect("context", identity, before is None, treatments))
+            elif before is None or canonical_payload(before).sha256 != canonical_payload(after).sha256:
+                effects.append(effect("context", identity, before is None))
+        evidence = semantic.get("evidence")
+        if evidence is not None and evidence["changed"]:
+            effects.append(effect("evidence", evidence["record"]["evidence_id"], evidence["expected_head"] is None))
+        return tuple(effects)
+    if source.target_head_key is not None:
+        kind, identity = source.target_head_key.split(":", 1)
+        return (effect(kind, identity, source.expected_target_revision is None),)
+    record = semantic.get("record", {})
+    if source.command_kind == "commit_raw_capture":
+        return (effect("capture", str(record["capture_id"]), True),)
+    raise WorkspaceIntegrityError("participant scientific command has no exact owner effect")
+
+
 def _validate_successor_epoch_transaction(
     connection: sqlite3.Connection,
     *,
@@ -5985,6 +6833,42 @@ def _validate_successor_epoch_transaction(
     cas: EvidenceCAS | None = None,
 ) -> None:
     """Gate successor writes on one exact live Epoch inside the sole transaction."""
+
+    if source.command_kind == "commit_mission_organization_operation":
+        _validate_organization_transaction(connection, project_id=project_id, source=source,
+                                           prepared_auxiliary=prepared_auxiliary, commit_no=commit_no)
+        return
+
+    if source.participant_authority is not None:
+        organization_state = _validated_participant_entrustment(connection, project_id=project_id,
+            source=source, prepared_auxiliary=prepared_auxiliary, commit_no=commit_no)
+        mission_id = _validate_participant_scientific_authority(
+            connection, project_id=project_id, root_identity=root_identity, source=source,
+            organization_state=organization_state,
+        )
+        if source.command_kind == "commit_context_revision":
+            if source.semantic_payload.get("schema_version") == 3:
+                raise ValueError("scientific Context requires its scoped publication route")
+            if source.target_head_key is not None:
+                current = _typed_head_from_connection(connection, TypedWorkspaceId.parse(source.target_head_key))
+                if current is not None and loads_strict_json_object(str(current["payload_json"])).get("schema_version") == 3:
+                    raise ValueError("legacy Context route cannot replace scientific Context")
+        _validate_successor_scientific_dependencies(connection, project_id=project_id,
+            mission_id=mission_id, source=source)
+        if source.command_kind == "commit_scientific_context_publication":
+            evidence_source = _scientific_evidence_source(source)
+            if evidence_source is not None:
+                _validate_successor_epoch_transaction(connection, project_id=project_id,
+                    source=evidence_source, prepared_auxiliary=prepared_auxiliary,
+                    commit_no=commit_no, root_identity=root_identity, cas=cas)
+        return
+
+    if int(connection.execute("PRAGMA user_version").fetchone()[0]) >= 13 and source.command_kind not in {
+        "initialize_direct_mission_genesis", "bind_mission_scientific_context",
+        _SCIENTIFIC_INITIALIZATION_COMMAND_KIND, _SCIENTIFIC_REVISION_COMMAND_KIND,
+        "migrate_mission_model_policy", "reauthorize_mission_revision",
+    }:
+        raise StaleCommandError("continuing Mission operations require participant authority; legacy Epoch control is history-only")
 
     if source.command_kind == _SCIENTIFIC_REVISION_COMMAND_KIND:
         if prepared_auxiliary:
@@ -6609,6 +7493,24 @@ def _validate_successor_epoch_transaction(
                 raise StaleCommandError(
                     "Candidate native provenance differs from the active Store epoch binding"
                 )
+    _validate_successor_scientific_dependencies(connection, project_id=project_id,
+        mission_id=mission_id, source=source)
+
+    if source.command_kind == "commit_scientific_context_publication":
+        evidence_source = _scientific_evidence_source(source)
+        if evidence_source is not None:
+            _validate_successor_epoch_transaction(
+                connection, project_id=project_id, source=evidence_source,
+                prepared_auxiliary=prepared_auxiliary, commit_no=commit_no,
+                root_identity=root_identity, cas=cas,
+            )
+
+
+def _validate_successor_scientific_dependencies(
+    connection: sqlite3.Connection, *, project_id: str, mission_id: str,
+    source: _SuccessorStorageCommandSource,
+) -> None:
+    """Preserve common scientific dependency checks under either execution model."""
     _require_successor_capture_dependencies(
         connection,
         project_id=project_id,
@@ -6648,17 +7550,6 @@ def _validate_successor_epoch_transaction(
                 raise StaleCommandError(
                     "derived Evidence premise belongs to another Mission"
                 )
-
-
-    if source.command_kind == "commit_scientific_context_publication":
-        evidence_source = _scientific_evidence_source(source)
-        if evidence_source is not None:
-            _validate_successor_epoch_transaction(
-                connection, project_id=project_id, source=evidence_source,
-                prepared_auxiliary=prepared_auxiliary, commit_no=commit_no,
-                root_identity=root_identity, cas=cas,
-            )
-
 
 def _validate_successor_lifecycle_storage(
     connection: sqlite3.Connection,
@@ -7336,6 +8227,11 @@ def _require_formal_session_capture_dependency(
             }
         )
     )
+    original_binding = record.get("provenance", {}).get("original_participant_binding")
+    if original_binding is not None:
+        _historical_participant_identity(connection, project_id=project_id,
+            mission_id=mission_id, binding=original_binding, before_commit=origin[1])
+        expected_provenance["original_participant_binding"] = deep_thaw(original_binding)
     completion = record.get("completion")
     if (
         canonical_payload(flattened_capture).sha256
@@ -7836,6 +8732,34 @@ def _require_annotation_epoch_before_origin(
         )
 
 
+def _require_annotation_author_before_origin(
+    connection: sqlite3.Connection, *, project_id: str, mission_id: str,
+    executive_epoch_id: str | None, origin_commit: int,
+) -> None:
+    if executive_epoch_id is not None:
+        _require_annotation_epoch_before_origin(connection, project_id=project_id,
+            mission_id=mission_id, executive_epoch_id=executive_epoch_id, origin_commit=origin_commit)
+        return
+    journal = _validated_commit_envelope(connection, project_id=project_id, commit_no=origin_commit)
+    row = connection.execute("SELECT result_json FROM command_result WHERE project_commit_no=?", (origin_commit,)).fetchone()
+    receipt = None if row is None else loads_strict_json_object(str(row["result_json"])).get("result", {}).get("participant_operation")
+    if (journal is None or journal.row["command_kind"] != "commit_capture_scope_annotation_revision"
+        or not isinstance(receipt, Mapping) or receipt.get("mission_id") != mission_id):
+        raise WorkspaceIntegrityError("annotation lost its original participant authorship")
+    binding = receipt.get("binding", {})
+    historical = connection.execute(
+        "SELECT revision FROM mission_organization_revision WHERE mission_id=? AND record_kind='participant' "
+        "AND record_id=? AND project_commit_no<? ORDER BY revision DESC LIMIT 1",
+        (mission_id, binding.get("participant_id"), origin_commit),
+    ).fetchone()
+    participant = None if historical is None else _organization_record_from_connection(connection,
+        project_id=project_id, mission_id=mission_id, record_kind="participant",
+        record_id=binding["participant_id"], revision=int(historical["revision"]))
+    if participant is None or any(participant["document"].get(key) != binding.get(key)
+                                  for key in ("execution_id", "native_thread_id")):
+        raise WorkspaceIntegrityError("annotation participant differs from its historical native execution")
+
+
 def _require_exact_annotation_dependency(
     connection: sqlite3.Connection,
     *,
@@ -7880,11 +8804,11 @@ def _require_exact_annotation_dependency(
             "capture annotation lost its exact prior raw Capture"
         )
     mission_id = str(capture["record"]["mission_id"])
-    _require_annotation_epoch_before_origin(
+    _require_annotation_author_before_origin(
         connection,
         project_id=project_id,
         mission_id=mission_id,
-        executive_epoch_id=str(row["created_epoch_id"]),
+        executive_epoch_id=row["created_epoch_id"],
         origin_commit=origin_commit,
     )
     return payload, capture, origin_commit
@@ -7900,6 +8824,12 @@ def _require_replayed_successor_effect(
 ) -> None:
     """Authenticate the exact persisted effect selected by replay or no-op."""
 
+    if source.command_kind in {"commit_context_revision", "commit_scientific_context_publication"}:
+        journal = _validated_commit_envelope(connection, project_id=project_id, commit_no=project_commit)
+        if journal is None or journal.row["command_kind"] != source.command_kind:
+            raise WorkspaceIntegrityError("replayed Context has a different original command")
+        _require_context_entrustment_origin(connection, journal=journal,
+            projection=source.organization_entrustment, require_projection_match=True)
     if source.command_kind == _SCIENTIFIC_REVISION_COMMAND_KIND:
         journal = _validated_commit_envelope(connection, project_id=project_id, commit_no=project_commit)
         context = source.semantic_payload["context"]
@@ -8284,11 +9214,11 @@ def _require_replayed_successor_effect(
         raise WorkspaceIntegrityError(
             "replayed capture annotation lost its exact prior Capture"
         )
-    _require_annotation_epoch_before_origin(
+    _require_annotation_author_before_origin(
         connection,
         project_id=project_id,
         mission_id=str(capture["record"]["mission_id"]),
-        executive_epoch_id=str(row["created_epoch_id"]),
+        executive_epoch_id=row["created_epoch_id"],
         origin_commit=project_commit,
     )
 
@@ -9611,7 +10541,7 @@ def _typed_scope_source_at_cut(
         and audit.project_id == project_id
     )
     sealed_sources = (
-        int(metadata["schema_version"]) == 12
+        int(metadata["schema_version"]) in {12, 13}
         and int(metadata["root_digest_version"]) == 6
         and not independently_audited
     )
@@ -9975,7 +10905,7 @@ def _require_historical_typed_revision_origin(
             return 1
     if (
         journal is None
-        and int(metadata["schema_version"]) == 12
+        and int(metadata["schema_version"]) in {12, 13}
         and root_digest_version == 6
         and not active_audit
     ):
@@ -10029,6 +10959,7 @@ _CURRENT_DEPENDENCY_FAMILIES = frozenset(
         "candidate_a1_mission",
         "mission_continuity",
         "inherited_current_head",
+        "mission_organization",
     }
 )
 _CURRENT_DEPENDENCY_EMPTY_ROOT = _digest(
@@ -10087,11 +11018,14 @@ def _current_dependency_scope_key(
         "candidate_a1_mission": {"mission_id"},
         "mission_continuity": {"mission_id"},
         "inherited_current_head": {"kind", "object_id"},
+        "mission_organization": {"mission_id", "record_kind", "record_id"},
     }[family]
     if set(scope) != expected_keys:
         raise WorkspaceIntegrityError(
             "current dependency scope has the wrong closed shape"
         )
+    if family == "mission_organization" and scope["record_kind"] not in _ORGANIZATION_RECORD_KINDS:
+        raise WorkspaceIntegrityError("organization current dependency has an unknown record kind")
     numeric_keys = {"revision", "candidate_revision"}
     for key in expected_keys - numeric_keys:
         value = scope[key]
@@ -13470,6 +14404,164 @@ def _evidence_from_semantic_record(
     )
 
 
+def _historical_participant_identity(
+    connection, *, project_id, mission_id, binding, before_commit,
+):
+    """Authenticate original identity without importing today's responsibility."""
+    from .participant_authority import validated_participant_binding
+    try:
+        identity = validated_participant_binding(binding)
+    except (TypeError, ValueError) as exc:
+        raise WorkspaceIntegrityError("Original participant identity is invalid") from exc
+    row = connection.execute(
+        "SELECT revision FROM mission_organization_revision WHERE mission_id=? "
+        "AND record_kind='participant' AND record_id=? AND project_commit_no<? "
+        "AND json_extract(document_json, '$.execution_id')=? "
+        "AND json_extract(document_json, '$.native_thread_id')=? "
+        "ORDER BY revision DESC LIMIT 1",
+        (mission_id, identity["participant_id"], before_commit,
+         identity["execution_id"], identity["native_thread_id"]),
+    ).fetchone()
+    participant = None if row is None else _organization_record_from_connection(
+        connection, project_id=project_id, mission_id=mission_id,
+        record_kind="participant", record_id=identity["participant_id"],
+        revision=int(row["revision"]),
+    )
+    if participant is None or any(
+        participant["document"].get(key) != identity[key]
+        for key in ("execution_id", "native_thread_id")
+    ):
+        raise WorkspaceIntegrityError("Original identity has no authenticated prior native execution")
+    return deep_freeze(deep_thaw(identity))
+
+
+def _participant_publisher_at_commit(connection, *, project_id, mission_id, commit_no, command_kind):
+    journal = _validated_commit_envelope(connection, project_id=project_id, commit_no=commit_no)
+    if journal is None:
+        raise WorkspaceIntegrityError("Publication lacks its exact command envelope")
+    row = connection.execute("SELECT result_json FROM command_result WHERE command_id=?",
+        (str(journal.row["command_id"]),)).fetchone()
+    if row is None:
+        raise WorkspaceIntegrityError("Publication lost its original command result")
+    receipt = loads_strict_json_object(str(row["result_json"]))["result"].get("participant_operation")
+    if receipt is None:
+        return None
+    if (journal.row["command_kind"] != command_kind
+        or not isinstance(receipt, Mapping) or receipt.get("mission_id") != mission_id
+        or receipt.get("command_kind") != command_kind
+        or re.fullmatch(r"[0-9a-f]{64}", str(receipt.get("request_digest"))) is None):
+        raise WorkspaceIntegrityError("Publication receipt differs from its authenticated command")
+    identity = _historical_participant_identity(connection, project_id=project_id,
+        mission_id=mission_id, binding=receipt.get("binding", {}), before_commit=commit_no)
+    if journal.row["actor"] != "mission-participant:" + identity["participant_id"] + ":" + identity["execution_id"]:
+        raise WorkspaceIntegrityError("Publication actor differs from its original participant receipt")
+    return identity
+
+
+def _epoch_author_identity(connection, *, mission_id, executive_epoch_id):
+    chain = _read_executive_epoch_events_from_connection(connection,
+        executive_epoch_id=executive_epoch_id, mission_id=mission_id)
+    bound = tuple(item for item in chain if str(item["event_kind"]) == "bound")
+    if len(bound) != 1:
+        raise WorkspaceIntegrityError("Candidate ancestry has no exact bound native root")
+    return {"native_thread_id": str(bound[0]["event"]["goal_thread_id"]),
+            "participant_id": None, "execution_id": None}
+
+
+def _candidate_author_identity(
+    connection: sqlite3.Connection, candidate: Mapping[str, Any], *,
+    candidate_revision: int | None = None, candidate_digest: str | None = None,
+) -> Mapping[str, Any] | None:
+    """Keep scientific ancestry distinct from this revision's actual publisher.
+
+    Independence covers both. Inherited provenance does not become a claim that
+    a successor publisher is the original researcher. Current holders are never
+    substituted for either historical identity.
+    """
+    mission_id, candidate_id = candidate.get("mission_id"), candidate.get("candidate_id")
+    provenance = candidate.get("provenance", {})
+    if (not isinstance(mission_id, str) or not isinstance(candidate_id, str)
+        or type(candidate_revision) is not int or candidate_revision < 1
+        or re.fullmatch(r"[0-9a-f]{64}", str(candidate_digest)) is None):
+        return None
+    project_id = str(connection.execute(
+        "SELECT project_id FROM workspace_metadata WHERE singleton=1").fetchone()["project_id"])
+    row = connection.execute("SELECT * FROM candidate_revision WHERE object_id=? AND revision=?",
+        (candidate_id, candidate_revision)).fetchone()
+    if row is None or str(row["payload_digest"]) != candidate_digest:
+        raise WorkspaceIntegrityError("Candidate authorship does not bind its exact revision")
+    object_id = TypedWorkspaceId(IdentityKind.CANDIDATE, candidate_id)
+    _validate_typed_revision_row(object_id, row)
+    origin = _require_historical_typed_revision_origin(connection,
+        project_id=project_id, object_id=object_id, row=row, allow_legacy_fallback=True)
+    publisher = _participant_publisher_at_commit(connection, project_id=project_id,
+        mission_id=mission_id, commit_no=origin, command_kind="commit_candidate_revision")
+    original = None
+    if provenance.get("kind") == "mission_participant":
+        original = _historical_participant_identity(connection, project_id=project_id,
+            mission_id=mission_id, binding={key: provenance[key] for key in
+                ("participant_id", "execution_id", "native_thread_id")}, before_commit=origin)
+    elif provenance.get("kind") == "native_executive_epoch":
+        original = _epoch_author_identity(connection, mission_id=mission_id,
+            executive_epoch_id=provenance["executive_epoch_id"])
+    elif provenance.get("kind") == "formal_attempt" and publisher is not None:
+        session_ref, attempt_ref = provenance["session_ref"], provenance["attempt_ref"]
+        session_id = str(session_ref["session_id"])
+        session = connection.execute("SELECT * FROM session_revision WHERE object_id=? AND revision=?",
+            (session_id, int(session_ref["revision"]))).fetchone()
+        if session is None or session["payload_digest"] != session_ref["digest_sha256"]:
+            raise WorkspaceIntegrityError("Formal Candidate lost its exact Session ancestry")
+        session_origin = _require_historical_typed_revision_origin(connection,
+            project_id=project_id, object_id=TypedWorkspaceId(IdentityKind.SESSION, session_id), row=session)
+        document = _require_formal_session_capture_dependency(connection,
+            project_id=project_id, mission_id=mission_id, session_id=session_id,
+            document=loads_strict_json_object(str(session["payload_json"])), owner_origin_commit=session_origin)
+        terminal = document.get("terminal_binding")
+        if (not isinstance(terminal, Mapping)
+            or terminal["attempt_result_ref"]["attempt_id"] != attempt_ref["attempt_id"]
+            or terminal["attempt_result_ref"]["result_digest_sha256"] != attempt_ref["digest_sha256"]
+            or session_origin >= origin):
+            raise WorkspaceIntegrityError("Formal Candidate differs from its prior exact Attempt result")
+        capture_ref = terminal["raw_capture_ref"]
+        if capture_ref is not None:
+            capture = _validated_raw_capture_read_from_connection(connection, project_id=project_id,
+                capture_id=str(capture_ref["capture_id"]))
+            capture_origin = _validated_raw_capture_origin_row_from_connection(connection, project_id=project_id,
+                capture_id=str(capture_ref["capture_id"]))
+            original_binding = capture["record"]["provenance"].get("original_participant_binding")
+            if original_binding is not None:
+                original = _historical_participant_identity(connection, project_id=project_id,
+                    mission_id=mission_id, binding=original_binding, before_commit=capture_origin[1])
+            elif capture["record"].get("executive_epoch_id") is not None:
+                original = _epoch_author_identity(connection, mission_id=mission_id,
+                    executive_epoch_id=capture["record"]["executive_epoch_id"])
+        if original is None and publisher is not None:
+            raise WorkspaceIntegrityError("Managed formal Candidate lacks its original Attempt author custody")
+    if original is None:
+        # Historical formal records retain their original pre-organization rule;
+        # it is never used to invent authorship for a managed publication.
+        event = connection.execute(
+            "SELECT executive_epoch_id,event_kind FROM executive_epoch_event WHERE mission_id=? "
+            "AND project_commit_no<? ORDER BY project_commit_no DESC,event_ordinal DESC LIMIT 1",
+            (mission_id, origin)).fetchone()
+        if event is None or event["event_kind"] != "bound":
+            return None
+        original = _epoch_author_identity(connection, mission_id=mission_id,
+            executive_epoch_id=str(event["executive_epoch_id"]))
+    contributors = [deep_thaw(original)]
+    if publisher is not None and publisher not in contributors:
+        contributors.append(deep_thaw(publisher))
+    return deep_freeze({**deep_thaw(original), "contributors": contributors})
+
+
+def _candidate_identity_conflicts(identity, *, thread_id, participant_id=None):
+    return identity is not None and any(
+        item["native_thread_id"] == thread_id
+        or (participant_id is not None and item["participant_id"] == participant_id)
+        for item in identity["contributors"]
+    )
+
+
 def _candidate_author_root_thread(
     connection: sqlite3.Connection,
     candidate: Mapping[str, Any],
@@ -13477,107 +14569,44 @@ def _candidate_author_root_thread(
     candidate_revision: int | None = None,
     candidate_digest: str | None = None,
 ) -> str | None:
-    """Resolve the root that authored one exact Candidate revision.
+    identity = _candidate_author_identity(connection, candidate,
+        candidate_revision=candidate_revision, candidate_digest=candidate_digest)
+    return None if identity is None else str(identity["native_thread_id"])
 
-    Native Candidates carry their Executive Epoch directly.  Formal-attempt
-    Candidates intentionally carry formal mathematical provenance instead, so
-    their author is reconstructed from the immutable Candidate commit and the
-    unique Executive Epoch lifecycle containing that project commit.  This
-    uses existing causal custody rather than adding a second author record.
-    """
 
-    provenance = candidate.get("provenance")
-    mission_id = candidate.get("mission_id")
-    if not isinstance(mission_id, str):
-        return None
-    executive_epoch_id: str | None = None
-    if isinstance(provenance, Mapping) and provenance.get("kind") == (
-        "native_executive_epoch"
-    ):
-        declared_epoch = provenance.get("executive_epoch_id")
-        if isinstance(declared_epoch, str):
-            executive_epoch_id = declared_epoch
+def _participant_formal_capture_matches(capture, actor, mission_id):
+    from .participant_formal import participant_formal_capture_matches
+    return participant_formal_capture_matches(capture, actor, mission_id)
 
-    if executive_epoch_id is None:
-        candidate_id = candidate.get("candidate_id")
-        if (
-            not isinstance(candidate_id, str)
-            or not isinstance(candidate_revision, int)
-            or candidate_revision < 1
-            or not isinstance(candidate_digest, str)
-            or re.fullmatch(r"[0-9a-f]{64}", candidate_digest) is None
-        ):
-            return None
-        candidate_object_id = TypedWorkspaceId(IdentityKind.CANDIDATE, candidate_id)
-        persisted = connection.execute(
-            "SELECT * FROM candidate_revision "
-            "WHERE object_id = ? AND revision = ?",
-            (candidate_id, candidate_revision),
-        ).fetchone()
-        if persisted is None or str(persisted["payload_digest"]) != candidate_digest:
-            raise WorkspaceIntegrityError(
-                "Candidate author reconstruction does not bind the exact revision"
-            )
-        _validate_typed_revision_row(candidate_object_id, persisted)
-        changed_head = f"candidate:{candidate_id}@{candidate_revision}"
-        changed_heads_json = canonical_payload([changed_head]).text
-        matching_commits = tuple(
-            int(row["project_commit_no"])
-            for row in connection.execute(
-                "SELECT project_commit_no FROM transition_journal "
-                "WHERE command_kind = 'commit_candidate_revision' "
-                "AND changed_heads_json = ? ORDER BY project_commit_no LIMIT 2",
-                (changed_heads_json,),
-            )
-        )
-        if len(matching_commits) != 1:
-            if not matching_commits:
-                return None
-            raise WorkspaceIntegrityError(
-                "Candidate revision has ambiguous authoring transitions"
-            )
-        candidate_commit = matching_commits[0]
-        metadata = connection.execute(
-            "SELECT project_id FROM workspace_metadata WHERE singleton = 1"
-        ).fetchone()
-        if metadata is None:
-            raise WorkspaceIntegrityError(
-                "Candidate author reconstruction lacks workspace metadata"
-            )
-        journal = _validated_commit_envelope(
-            connection,
-            project_id=str(metadata["project_id"]),
-            commit_no=candidate_commit,
-        )
-        if journal is None:
-            raise WorkspaceIntegrityError(
-                "Candidate revision has no journaled authoring transition"
-            )
-        _require_typed_revision_binding(journal, candidate_object_id, persisted)
-        latest_epoch_event = connection.execute(
-            "SELECT executive_epoch_id, event_kind FROM executive_epoch_event "
-            "WHERE mission_id = ? AND project_commit_no < ? "
-            "ORDER BY project_commit_no DESC, event_ordinal DESC LIMIT 1",
-            (mission_id, candidate_commit),
-        ).fetchone()
-        if (
-            latest_epoch_event is None
-            or str(latest_epoch_event["event_kind"]) != "bound"
-        ):
-            return None
-        executive_epoch_id = str(latest_epoch_event["executive_epoch_id"])
 
-    chain = _read_executive_epoch_events_from_connection(
-        connection,
-        executive_epoch_id=executive_epoch_id,
-        mission_id=mission_id,
-    )
-    bound = tuple(item for item in chain if str(item["event_kind"]) == "bound")
-    if len(bound) != 1:
-        raise WorkspaceIntegrityError(
-            "Candidate A1 author provenance has no exact bound root thread"
-        )
-    return str(bound[0]["event"]["goal_thread_id"])
+def _validate_formal_participant_source(
+    connection, *, source, record, project_id, mission_id, replay,
+):
+    from .participant_formal import validate_formal_actor_source, validate_formal_commit
+    actor = (None if isinstance(record, AdmissionCaseRecord)
+             else record.admitter if isinstance(record, AdmissionDecisionRecord)
+             else record.reviewer)
+    authority = source.participant_authority
+    if authority is None:
+        if actor is not None and actor.participant_binding is not None:
+            raise WorkspaceIntegrityError("Managed formal record lacks its original participant authority")
+        return
+    if authority.get("mission_id") != mission_id:
+        raise WorkspaceIntegrityError("Formal source authority belongs to another Mission")
+    if actor is not None and actor.participant_binding is None:
+        raise WorkspaceIntegrityError("Managed formal authority cannot claim legacy child provenance")
+    try:
+        if actor is not None:
+            validate_formal_actor_source(actor, authority)
+        if not replay:
+            validate_formal_commit(
+                _organization_state(connection, project_id=project_id, mission_id=mission_id),
+                authority, source.command_kind, record,
+            )
+    except (KeyError, TypeError, ValueError) as exc:
+        error = WorkspaceIntegrityError if replay else StaleCommandError
+        raise error("Formal participant authority differs from its exact original or effective assignment") from exc
+
 
 
 def _validate_candidate_a1_triage_inputs(
@@ -13646,32 +14675,39 @@ def _validate_candidate_a1_triage_inputs(
         journal_index=journal_index,
     )
 
-    chain = _read_executive_epoch_events_from_connection(
-        connection,
-        executive_epoch_id=str(source.executive_epoch_id),
-        mission_id=candidate_ref.mission_id,
-    )
-    bound = tuple(item for item in chain if str(item["event_kind"]) == "bound")
-    if len(bound) != 1:
-        raise WorkspaceIntegrityError(
-            "Candidate A1 triage requires one exact active root thread"
-        )
-    root_thread_id = str(bound[0]["event"]["goal_thread_id"])
     reviewer = triage.reviewer
-    if (
-        reviewer.root_thread_id != root_thread_id
-        or reviewer.parent_thread_id != root_thread_id
-        or reviewer.reviewer_thread_id == root_thread_id
-    ):
-        raise StaleCommandError(
-            "Candidate A1 triage reviewer is not the active root's exact direct child"
+    _validate_formal_participant_source(connection, source=source, record=triage,
+        project_id=store.project_id, mission_id=candidate_ref.mission_id, replay=replay)
+    if reviewer.participant_binding is None:
+        chain = _read_executive_epoch_events_from_connection(
+            connection,
+            executive_epoch_id=str(source.executive_epoch_id),
+            mission_id=candidate_ref.mission_id,
         )
-    candidate_author_root = _candidate_author_root_thread(
+        bound = tuple(item for item in chain if str(item["event_kind"]) == "bound")
+        if len(bound) != 1:
+            raise WorkspaceIntegrityError(
+                "Candidate A1 triage requires one exact active root thread"
+            )
+        root_thread_id = str(bound[0]["event"]["goal_thread_id"])
+        if (
+            reviewer.root_thread_id != root_thread_id
+            or reviewer.parent_thread_id != root_thread_id
+            or reviewer.reviewer_thread_id == root_thread_id
+        ):
+            raise StaleCommandError(
+                "Candidate A1 triage reviewer is not the active root's exact direct child"
+            )
+    candidate_author = _candidate_author_identity(
         connection,
         candidate,
         candidate_revision=candidate_ref.revision,
         candidate_digest=candidate_ref.digest_sha256,
     )
+    candidate_author_root = None if candidate_author is None else candidate_author["native_thread_id"]
+    if _candidate_identity_conflicts(candidate_author, thread_id=reviewer.reviewer_thread_id,
+        participant_id=(None if reviewer.participant_binding is None else reviewer.participant_binding["participant_id"])):
+        raise StaleCommandError("Candidate author or publisher cannot review its own revision")
     historical_author = candidate.get("author")
     historical_principal = (
         historical_author.get("principal_id")
@@ -13734,7 +14770,8 @@ def _validate_candidate_a1_triage_inputs(
     if capture is None:
         raise StaleCommandError("Candidate A1 triage reviewer capture is absent")
     capture_provenance = capture["provenance"]
-    if (
+    if ((not _participant_formal_capture_matches(capture, reviewer, candidate_ref.mission_id))
+        if reviewer.participant_binding is not None else (
         str(capture["mission_id"]) != candidate_ref.mission_id
         or str(capture["capture_kind"]) != "output"
         or str(capture["assignment_id"]) != reviewer.reviewer_thread_id
@@ -13743,7 +14780,7 @@ def _validate_candidate_a1_triage_inputs(
         or capture_provenance.get("root_thread_id") != reviewer.root_thread_id
         or capture_provenance.get("parent_thread_id") != reviewer.parent_thread_id
         or capture_provenance.get("child_thread_id") != reviewer.reviewer_thread_id
-    ):
+    )):
         raise StaleCommandError(
             "Candidate A1 triage reviewer capture differs from its exact child lineage"
         )
@@ -14090,6 +15127,11 @@ def _admission_lineage_authority_violation(
         or decision.review_ref != review_ref
     ):
         return "Decision lineage differs"
+    if (review.reviewer.participant_binding is not None
+        and decision.admitter.participant_binding is not None
+        and review.reviewer.participant_binding["participant_id"]
+            == decision.admitter.participant_binding["participant_id"]):
+        return "Admission reviewer and admitter are the same participant across executions"
     candidate_author_thread_id = case.candidate_author_thread_id
     if (
         case.triage_reviewer_thread_id == candidate_author_thread_id
@@ -14219,7 +15261,8 @@ def _admission_capture_matches_actor(
         if capture is None
         else capture["provenance"]
     )
-    if (
+    if ((not _participant_formal_capture_matches(capture, actor, mission_id))
+        if actor.participant_binding is not None else (
         capture is None
         or str(capture["mission_id"]) != mission_id
         or str(capture["capture_kind"]) != "output"
@@ -14228,7 +15271,7 @@ def _admission_capture_matches_actor(
         or provenance.get("root_thread_id") != actor.root_thread_id
         or provenance.get("parent_thread_id") != actor.parent_thread_id
         or provenance.get("child_thread_id") != actor.thread_id
-    ):
+    )):
         raise StaleCommandError(
             "Admission submission capture differs from its exact granted child"
         )
@@ -14294,6 +15337,8 @@ def _validate_complete_claim_admission_inputs(
         raise WorkspaceIntegrityError("Admission target identity is stale")
 
     candidate_ref = record.candidate_ref
+    _validate_formal_participant_source(connection, source=source, record=record,
+        project_id=store.project_id, mission_id=candidate_ref.mission_id, replay=replay)
     candidate_row = connection.execute(
         "SELECT payload_json, payload_digest FROM candidate_revision "
         "WHERE object_id = ? AND revision = ?",
@@ -14329,6 +15374,16 @@ def _validate_complete_claim_admission_inputs(
     if triage_evidence is None:
         raise WorkspaceIntegrityError("Admission-ready triage Evidence is absent")
     triage = candidate_a1_triage_from_evidence(triage_evidence)
+    formal_actor = (None if isinstance(record, AdmissionCaseRecord)
+                    else record.reviewer if isinstance(record, AdmissionReviewRecord) else record.admitter)
+    if formal_actor is not None:
+        actor_id = None if formal_actor.participant_binding is None else formal_actor.participant_binding["participant_id"]
+        candidate_author = _candidate_author_identity(connection, candidate,
+            candidate_revision=candidate_ref.revision, candidate_digest=candidate_ref.digest_sha256)
+        if (_candidate_identity_conflicts(candidate_author, thread_id=formal_actor.thread_id, participant_id=actor_id)
+            or (actor_id is not None and triage.reviewer.participant_binding is not None
+                and triage.reviewer.participant_binding["participant_id"] == actor_id)):
+            raise StaleCommandError("Admission actor retains a conflicting author or triage identity")
 
     if isinstance(record, AdmissionCaseRecord):
         expected_triage = AdmissionEvidenceRef(
@@ -14546,20 +15601,23 @@ def _validate_family_scope(
             raise ValueError("capture command exceeds its exact owner projection")
         return
     if family is RevisionCommandFamily.CONTEXT:
+        controls, scientific_auxiliary = _context_control_auxiliary(auxiliary_writes)
+        if controls and not writes:
+            raise ValueError("Context entrustment requires an actual Context revision")
         if scientific_publication:
-            evidence_rows = tuple(item for item in auxiliary_writes if item.table is AuxiliaryTable.EVIDENCE_ITEM_REVISION)
+            evidence_rows = tuple(item for item in scientific_auxiliary if item.table is AuxiliaryTable.EVIDENCE_ITEM_REVISION)
             if len(evidence_rows) > 1 or len(evidence_head_advances) > 1 or (
                 bool(evidence_rows) != bool(evidence_head_advances)
             ) or any(write.object_id.kind is not IdentityKind.CONTEXT for write in writes):
                 raise ValueError("scientific publication exceeds its Context/one-Evidence owner projection")
-            if not evidence_rows and auxiliary_writes:
+            if not evidence_rows and scientific_auxiliary:
                 raise ValueError("scientific publication source rows require its one paired Evidence")
             return
         if (
             command_kind != "commit_context_revision"
             or len(writes) != 1
             or writes[0].object_id.kind is not IdentityKind.CONTEXT
-            or auxiliary_writes
+            or scientific_auxiliary
             or evidence_head_advances
         ):
             raise ValueError("Context command exceeds its exact owner projection")
@@ -14649,6 +15707,13 @@ def _validate_family_scope(
             )
         return
     if family is RevisionCommandFamily.HOST:
+        if command_kind == "commit_mission_organization_operation":
+            if (writes or evidence_head_advances
+                or any(item.table not in {AuxiliaryTable.MISSION_ORGANIZATION_REVISION,
+                                          AuxiliaryTable.MISSION_ORGANIZATION_HEAD}
+                       for item in auxiliary_writes)):
+                raise ValueError("organization command exceeds its closed control projection")
+            return
         tables = tuple(item.table for item in auxiliary_writes)
         expected_tables = (
             (
@@ -15034,7 +16099,8 @@ def _candidate_a1_triage_from_connection(
         if capture is None
         else capture["provenance"]
     )
-    if (
+    if ((not _participant_formal_capture_matches(capture, triage.reviewer, mission_id))
+        if triage.reviewer.participant_binding is not None else (
         capture is None
         or str(capture["mission_id"]) != mission_id
         or str(capture["capture_kind"]) != "output"
@@ -15047,7 +16113,7 @@ def _candidate_a1_triage_from_connection(
         != triage.reviewer.parent_thread_id
         or capture_provenance.get("child_thread_id")
         != triage.reviewer.reviewer_thread_id
-    ):
+    )):
         raise WorkspaceIntegrityError(
             "Candidate A1 triage capture differs from reviewer provenance"
         )
@@ -15886,7 +16952,7 @@ def _candidate_mission_identity(candidate: Mapping[str, Any]) -> str:
 
 
 def _candidate_document_requires_a1(candidate: Mapping[str, Any]) -> bool:
-    if candidate.get("schema_version") in {2, 3, 4}:
+    if candidate.get("schema_version") in {2, 3, 4, 5}:
         from .candidate_revision import (
             candidate_a1_requirement,
             validate_candidate_revision,
@@ -16326,7 +17392,7 @@ def _validate_durable_candidate_document(
             int(metadata["root_digest_version"]),
             str(metadata["operating_mode"]),
         )
-        and candidate.get("schema_version") in {2, 3, 4}
+        and candidate.get("schema_version") in {2, 3, 4, 5}
     )
     if successor_candidate:
         from .candidate_revision import (
@@ -18209,7 +19275,7 @@ def _root6_schema_contract_at_cut(
     if has_profile(connection):
         physical_schema = schema_at_cut(connection, project_commit_no, physical_schema)
     version = physical_schema.schema_version
-    if version not in {10, 12}:
+    if version not in {10, 12, 13}:
         raise WorkspaceIntegrityError("root6 schema proof names another generation")
     if version == 12:
         transitions = tuple(connection.execute(
@@ -18246,7 +19312,7 @@ def _owner_content_binding_at_cut(
     metadata = connection.execute("SELECT * FROM workspace_metadata WHERE singleton = 1").fetchone()
     if metadata is None or str(metadata["project_id"]) != project_id:
         raise WorkspaceIntegrityError("owner-content source has no matching Store")
-    if (int(metadata["schema_version"]), int(metadata["root_digest_version"])) != (12, 6):
+    if (int(metadata["schema_version"]), int(metadata["root_digest_version"])) not in {(12, 6), (13, 6)}:
         raise OwnerContentIndexUnavailableError("indexed search requires the explicit schema12 introduction; exact reads remain available")
     if type(source_project_commit) is not int or not 0 <= source_project_commit <= int(metadata["current_project_commit"]):
         raise ValueError("owner-content source cut is outside retained Store history")
@@ -18314,7 +19380,7 @@ def _root6_transition_bindings_at_cut(
     verified_schema: SchemaContractVerification | SchemaVerification | None = _profile_anchor_schema
     if _profile_anchor_schema is not None and (
         not isinstance(_profile_anchor_schema, SchemaContractVerification)
-        or _profile_anchor_schema.schema_version != 12
+        or _profile_anchor_schema.schema_version not in {12, 13}
         or schema_contract != {
             "schema_version": _profile_anchor_schema.schema_version,
             "migration_set_digest": _profile_anchor_schema.migration_digest,
@@ -18328,7 +19394,7 @@ def _root6_transition_bindings_at_cut(
             project_id=project_id,
         )
         if active_schema is not None:
-            if active_schema.schema_version not in {10, 12}:
+            if active_schema.schema_version not in {10, 12, 13}:
                 raise WorkspaceIntegrityError(
                     "root6 audit schema proof names another generation"
                 )
@@ -18415,7 +19481,7 @@ def _root6_transition_bindings_at_cut(
                 0,
             ),
             owner_content_index=(
-                _empty_owner_content_descriptor() if schema_contract["schema_version"] == 12 else None
+                _empty_owner_content_descriptor() if schema_contract["schema_version"] in {12, 13} else None
             ),
         )
         if cache is not None:
@@ -18481,7 +19547,7 @@ def _root6_transition_bindings_at_cut(
     if _profile_anchor_schema is None:
         from .native_store_profile import validate_cut_descriptor
         validate_cut_descriptor(connection, project_commit_no, owner_content_index)
-    if (owner_content_index is not None) != (schema_contract["schema_version"] == 12):
+    if (owner_content_index is not None) != (schema_contract["schema_version"] in {12, 13}):
         raise WorkspaceIntegrityError("owner-content index binding differs from its schema cut")
     try:
         changed_heads, changed_heads_payload = _canonical_read_field(connection, row, "changed_heads_json")
@@ -20013,13 +21079,13 @@ def _validate_schema_root_transition_uncached(
     current_root_version = int(metadata["root_digest_version"])
     current_user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
     historical_under_root5 = (
-        (current_schema_version, current_root_version) in {(9, 5), (10, 6), (12, 6)}
+        (current_schema_version, current_root_version) in {(9, 5), (10, 6), (12, 6), (13, 6)}
         and current_user_version == current_schema_version
         and target_schema == 7
     )
     current_legacy_root4 = (
         ((target_schema == 7 and current_schema_version in {7, 8} and current_root_version == 4)
-         or (target_schema in {10, 12} and current_schema_version in {10, 12}
+         or (target_schema in {10, 12} and current_schema_version in {10, 12, 13}
              and target_schema <= current_schema_version
              and current_root_version == 6))
         and current_user_version == current_schema_version
@@ -20688,6 +21754,590 @@ def _validated_schema_v10_root_transition(
     )
 
 
+# Native schema12/root6 -> schema13/root6 preserves the original introduction,
+# scientific rows and native pages. This is deliberately separate from the
+# schema10->12 bootstrap, which audits and rebuilds the retained search corpus.
+
+@dataclass(frozen=True, slots=True)
+class _SchemaV13RootTransition:
+    connection_identity: int
+    database: Path
+    capability: _MigrationCapability = field(repr=False, compare=False)
+    execution: _OfflineMigrationExecution | _StoppedSchema13Execution = field(repr=False, compare=False)
+    metadata: Mapping[str, Any]
+    source_contract: Mapping[str, Any]
+    target_contract: Mapping[str, Any]
+    source_binding: Mapping[str, Any]
+    native_witness: tuple[str, str]
+    writer_epoch: int
+    transition_id: str
+    command_id: str
+
+
+def _schema13_physical_contract_in_migration(
+    connection: sqlite3.Connection, *, version: int,
+    capability: _MigrationCapability,
+) -> Mapping[str, Any]:
+    """Exact physical proof under the existing exclusive FK-off capability.
+
+    This does not relax an ordinary Store connection. Only the offline schema
+    owner restores FK enforcement and admits the committed Store afterward.
+    """
+    from . import workspace_schema as schema
+    from .native_store_profile import declared_physical_contract, has_profile
+
+    if (type(capability) is not _MigrationCapability
+            or capability.purpose not in {"offline_upgrade", "stopped_schema13"} or not capability.offline_proof
+            or not connection.in_transaction
+            or _connection_database_path(connection) != capability.database.resolve(strict=True)):
+        raise WorkspaceIntegrityError("schema13 requires the exact exclusive offline capability")
+    profile = connection_profile(connection)
+    if (profile.foreign_keys or profile.journal_mode != "wal" or profile.synchronous != 2
+            or not schema._has_active_busy_retry_profile(profile) or profile.trusted_schema):
+        raise WorkspaceIntegrityError("schema13 migration connection differs from its FK-off boundary")
+    contract = declared_physical_contract(version)
+    migrations = tuple(item for item in load_migrations() if item.version <= version)
+    expected = {item.version: (item.name, item.digest_sha256) for item in migrations}
+    if (not has_profile(connection)
+            or int(connection.execute("PRAGMA user_version").fetchone()[0]) != version
+            or schema._applied_migrations(connection) != expected
+            or schema_object_digest(connection) != contract["schema_object_digest"]
+            or migration_set_digest(migrations) != contract["migration_set_digest"]
+            or any(str(row[1]) not in {"main", "temp"} for row in connection.execute("PRAGMA database_list"))):
+        raise WorkspaceIntegrityError("schema13 migration physical contract differs")
+    return deep_freeze(contract)
+
+
+def _schema13_exact_cut(
+    connection: sqlite3.Connection, *, project_id: str, cut: int,
+    schema_contract: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Authenticate one native root6 cut without schema/profile recursion.
+
+    Only the fixed journal bindings are selected; neither retained auxiliary
+    inventories nor scientific rows, payloads or the historical chain are read.
+    Schema authority is supplied by the exact offline capture or by the physical
+    schema owner validating the immutable schema13 boundary.
+    """
+    from .native_store import validate_descriptor
+
+    if type(cut) is not int or cut < 1:
+        raise WorkspaceIntegrityError("schema13 requires a published native source cut")
+    commit = _exact_commit_row(connection, cut)
+    previous = _exact_commit_row(connection, cut - 1)
+    row = connection.execute(
+        "SELECT sequence_no,project_id,project_commit_no,command_id,command_kind,"
+        "request_digest,actor,writer_epoch,changed_heads_json,auxiliary_writes_digest,"
+        "evidence_head_advances_digest,authorization_json,canonical_effect,"
+        "predecessor_digest,created_at,changed_head_rows_json,result_payload_digest,"
+        "current_dependency_root_digest,current_dependency_entry_count,"
+        "capture_coverage_root_digest,capture_coverage_entry_count,"
+        "owner_content_index_json,digest_sha256 FROM transition_journal WHERE project_commit_no=?",
+        (cut,),
+    ).fetchone()
+    if (commit is None or previous is None or row is None
+            or commit["project_id"] != project_id or previous["project_id"] != project_id
+            or row["project_id"] != project_id or row["project_commit_no"] != cut
+            or row["sequence_no"] != cut or previous["commit_no"] != cut - 1
+            or row["predecessor_digest"] != previous["transition_head_digest"]):
+        raise WorkspaceIntegrityError("schema13 cut has no exact immediate predecessor")
+    changed, changed_payload = _canonical_read_field(connection, row, "changed_heads_json")
+    changed_rows, rows_payload = _canonical_read_field(connection, row, "changed_head_rows_json")
+    authorization, authorization_payload = _canonical_read_field(connection, row, "authorization_json", object_only=True)
+    if (not isinstance(changed, list) or len(set(changed)) != len(changed)
+            or changed_payload.text != row["changed_heads_json"]
+            or rows_payload.text != row["changed_head_rows_json"]
+            or authorization_payload.text != row["authorization_json"]):
+        raise WorkspaceIntegrityError("schema13 source journal fields are not canonical")
+    for reference in changed:
+        if _parse_journal_revision_reference(reference).key != reference:
+            raise WorkspaceIntegrityError("schema13 source has an invalid changed-head reference")
+    _require_changed_head_row_bindings(changed_rows, references=changed)
+    descriptor = validate_descriptor(loads_strict_json_object(row["owner_content_index_json"]))
+    if canonical_payload(descriptor).text != row["owner_content_index_json"]:
+        raise WorkspaceIntegrityError("schema13 source descriptor is not canonical")
+    for key in ("request_digest", "auxiliary_writes_digest", "evidence_head_advances_digest",
+                "result_payload_digest", "current_dependency_root_digest", "capture_coverage_root_digest"):
+        if re.fullmatch(r"[0-9a-f]{64}", str(row[key])) is None:
+            raise WorkspaceIntegrityError("schema13 source journal has an invalid digest")
+    for key in ("current_dependency_entry_count", "capture_coverage_entry_count"):
+        if type(row[key]) is not int or row[key] < 0:
+            raise WorkspaceIntegrityError("schema13 source journal has an invalid count")
+    body = {key: row[key] for key in (
+        "sequence_no", "project_id", "project_commit_no", "command_id", "command_kind",
+        "request_digest", "actor", "writer_epoch", "auxiliary_writes_digest",
+        "evidence_head_advances_digest", "canonical_effect", "predecessor_digest", "created_at",
+        "result_payload_digest", "current_dependency_root_digest", "current_dependency_entry_count",
+        "capture_coverage_root_digest", "capture_coverage_entry_count",
+    )}
+    body.update(changed_heads=changed, changed_head_rows_digest=rows_payload.sha256,
+                authorization_digest=authorization_payload.sha256, owner_content_index=dict(descriptor))
+    journal_digest = _digest(canonical_json_bytes(body))
+    if (journal_digest != row["digest_sha256"] or journal_digest != commit["transition_head_digest"]
+            or any(commit[a] != row[b] for a, b in (
+                ("command_id", "command_id"), ("created_by", "actor"), ("created_at", "created_at")))):
+        raise WorkspaceIntegrityError("schema13 cut journal differs from its committed binding")
+    _validated_exact_writer(connection, project_id=project_id, epoch=row["writer_epoch"],
+                            error="schema13 cut writer is corrupt")
+    root = _root6_commitment(project_id=project_id, schema_contract=schema_contract,
+        project_commit_no=cut, canonical_authority_digest=commit["canonical_authority_digest"],
+        predecessor_project_commit_no=cut - 1, predecessor_root_digest=previous["root_digest"],
+        predecessor_transition_head_digest=previous["transition_head_digest"],
+        transition_head_digest=journal_digest)
+    if root != commit["root_digest"]:
+        raise WorkspaceIntegrityError("schema13 cut differs from its exact root6 contract")
+    return deep_freeze({"root_digest": root, "transition_head_digest": journal_digest,
+        "canonical_authority_digest": commit["canonical_authority_digest"],
+        "current_dependency_root_digest": row["current_dependency_root_digest"],
+        "current_dependency_entry_count": row["current_dependency_entry_count"],
+        "capture_coverage_root_digest": row["capture_coverage_root_digest"],
+        "capture_coverage_entry_count": row["capture_coverage_entry_count"],
+        "owner_content_index": descriptor})
+
+
+def _schema13_witness_bytes(connection: sqlite3.Connection) -> tuple[str, str]:
+    rows = tuple(connection.execute("SELECT witness_json,witness_sha256 FROM rhx_store_profile LIMIT 2"))
+    if len(rows) != 1:
+        raise WorkspaceIntegrityError("schema13 requires one original native introduction")
+    value = loads_strict_json_object(rows[0]["witness_json"])
+    payload = canonical_payload(value)
+    if payload.text != rows[0]["witness_json"] or payload.sha256 != rows[0]["witness_sha256"]:
+        raise WorkspaceIntegrityError("schema13 original native introduction is corrupt")
+    return payload.text, payload.sha256
+
+
+def _validated_stopped_schema13_request(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Closed stopped-source authority, distinct from a verified BackupSet."""
+    from .native_store_profile import declared_physical_contract
+
+    fields = {"schema", "operation_id", "attempt_id", "project_id", "mission_id", "root_identity",
+        "workspace_identity", "database_identity", "source_state", "source_schema_contract",
+        "target_schema_contract", "applied_history_sha256", "mission_continuity"}
+    if not isinstance(value, Mapping) or set(value) != fields or value["schema"] != "research-workspace-stopped-schema13.v1":
+        raise WorkspaceIntegrityError("stopped schema13 request has another closed shape")
+    for key in ("operation_id", "attempt_id", "project_id", "mission_id", "root_identity"):
+        _require_text(value[key], key)
+    for key in ("workspace_identity", "database_identity"):
+        identity = value[key]
+        if (not isinstance(identity, Mapping) or set(identity) != {"device", "inode"}
+                or any(type(identity[k]) is not int or identity[k] < 0 for k in identity)):
+            raise WorkspaceIntegrityError("stopped schema13 physical identity is invalid")
+    state = value["source_state"]
+    if (not isinstance(state, Mapping) or set(state) != {"project_commit", "root_digest",
+            "transition_head_digest", "canonical_authority_digest", "application_version", "lifecycle"}
+            or type(state["project_commit"]) is not int or state["project_commit"] < 1
+            or state["lifecycle"] not in {"offline", "quiesced"}
+            or not is_supported_application_version(state["application_version"])):
+        raise WorkspaceIntegrityError("stopped schema13 source state is invalid")
+    for digest in (value["applied_history_sha256"], state["root_digest"],
+                   state["transition_head_digest"], state["canonical_authority_digest"]):
+        if type(digest) is not str or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise WorkspaceIntegrityError("stopped schema13 source has an invalid digest")
+    if (value["source_schema_contract"] != declared_physical_contract(12)
+            or value["target_schema_contract"] != declared_physical_contract(13)):
+        raise WorkspaceIntegrityError("stopped schema13 request differs from registered physical contracts")
+    continuity = value["mission_continuity"]
+    if (not isinstance(continuity, Mapping)
+            or continuity.get("active_executive_epoch_id") is not None
+            or not isinstance(continuity.get("latest_epoch"), Mapping)
+            or continuity["latest_epoch"].get("event_kind") not in {"checkpointed", "failed_before_checkpoint"}):
+        raise WorkspaceIntegrityError("stopped schema13 requires actual terminal legacy Epoch custody")
+    return deep_freeze(loads_strict_json_object(canonical_payload(value).text))
+
+
+def _schema13_execution_values(execution: _OfflineMigrationExecution | _StoppedSchema13Execution) -> dict[str, Any]:
+    if type(execution) not in {_OfflineMigrationExecution, _StoppedSchema13Execution}:
+        raise WorkspaceIntegrityError("schema13 execution has another authority type")
+    result = {key: getattr(execution, key) for key in ("execution_id", "attempt_id",
+        "source_schema_version", "target_schema_version", "applied_history_sha256",
+        "plan_sha256", "started_at", "completed_at")}
+    stopped = type(execution) is _StoppedSchema13Execution
+    result.update(authority_kind="stopped_schema13" if stopped else "verified_backup",
+        verified_backup_manifest_sha256=None if stopped else execution.verified_backup_manifest_sha256,
+        stopped_source_json=canonical_payload(execution.stopped_source).text if stopped else None)
+    return result
+
+
+def _stopped_schema13_execution_from_record(record: Mapping[str, Any]) -> _StoppedSchema13Execution:
+    if record["authority_kind"] != "stopped_schema13" or record["verified_backup_manifest_sha256"] is not None:
+        raise WorkspaceIntegrityError("schema13 original operation has another authority lane")
+    request = _validated_stopped_schema13_request(loads_strict_json_object(record["stopped_source_json"]))
+    if (canonical_payload(request).text != record["stopped_source_json"]
+            or canonical_payload(request).sha256 != record["plan_sha256"]
+            or request["applied_history_sha256"] != record["applied_history_sha256"]
+            or request["operation_id"] != record["execution_id"]
+            or request["attempt_id"] != record["attempt_id"]
+            or (record["source_schema_version"], record["target_schema_version"]) != (12, 13)):
+        raise WorkspaceIntegrityError("schema13 stopped execution differs from its original request")
+    return _StoppedSchema13Execution(**{key: record[key] for key in (
+        "execution_id", "attempt_id", "source_schema_version", "target_schema_version",
+        "applied_history_sha256", "plan_sha256", "started_at", "completed_at")}, stopped_source=request)
+
+
+def _schema13_file_identity(path: Path, *, directory: bool = False) -> Mapping[str, int]:
+    entry = path.lstat()
+    if ((directory and not stat.S_ISDIR(entry.st_mode))
+            or (not directory and (not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1))):
+        raise WorkspaceIntegrityError("stopped schema13 requires the exact plain directory and unaliased database")
+    return {"device": entry.st_dev, "inode": entry.st_ino}
+
+
+def _schema13_history_digest(connection: sqlite3.Connection) -> str:
+    return canonical_payload(tuple(tuple(row) for row in connection.execute(
+        "SELECT version,name,digest_sha256 FROM schema_migration WHERE version<=12 ORDER BY version"))).sha256
+
+
+def _require_schema13_stopped_source(
+    connection: sqlite3.Connection, *, execution: _StoppedSchema13Execution,
+    metadata: Mapping[str, Any], source_contract: Mapping[str, Any], target_contract: Mapping[str, Any],
+) -> None:
+    """Recheck the captured request inside the exclusive migration transaction.
+
+    The public owner authenticates Mission continuity before issuing execution;
+    the unchanged exact cut and these exact rows keep that proof bound across
+    transaction admission. This does not replay the scientific history.
+    """
+    request = _validated_stopped_schema13_request(execution.stopped_source)
+    database = _connection_database_path(connection)
+    source = request["source_state"]
+    if (request["operation_id"] != execution.execution_id or request["attempt_id"] != execution.attempt_id
+            or canonical_payload(request).sha256 != execution.plan_sha256
+            or request["applied_history_sha256"] != execution.applied_history_sha256
+            or _schema13_history_digest(connection) != execution.applied_history_sha256
+            or request["project_id"] != metadata["project_id"] or request["root_identity"] != metadata["root_identity"]
+            or request["database_identity"] != _schema13_file_identity(database)
+            or request["workspace_identity"] != _schema13_file_identity(database.parent, directory=True)
+            or request["source_schema_contract"] != source_contract
+            or request["target_schema_contract"] != target_contract
+            or any(source[key] != metadata[column] for key, column in (
+                ("project_commit", "current_project_commit"), ("root_digest", "current_root_digest"),
+                ("transition_head_digest", "transition_head_digest"), ("canonical_authority_digest", "canonical_authority_digest"),
+                ("application_version", "application_version"), ("lifecycle", "lifecycle")))):
+        raise WorkspaceIntegrityError("stopped schema13 source changed from its exact issued request")
+    expected = request["mission_continuity"]
+    actual = _mission_epoch_projection_from_connection(connection, mission_id=request["mission_id"])
+    checkpoint = _latest_mission_checkpoint_metadata_from_connection(connection, request["mission_id"])
+    expected_checkpoint = expected.get("latest_checkpoint")
+    if expected_checkpoint is not None:
+        expected_checkpoint = {key: expected_checkpoint[key] for key in (
+            "checkpoint_id", "executive_epoch_id", "payload_digest", "row_digest", "project_commit_no")}
+    if (actual is None or actual[1] is not None or actual[0] != expected["latest_epoch"]
+            or checkpoint != expected_checkpoint):
+        raise WorkspaceIntegrityError("stopped schema13 legacy Mission continuity changed")
+
+
+def _issue_schema_v13_root_transition(
+    connection: sqlite3.Connection, *, execution: _OfflineMigrationExecution | _StoppedSchema13Execution,
+    capability: _MigrationCapability,
+) -> _SchemaV13RootTransition:
+    from .native_store_profile import declared_physical_contract
+
+    if (type(execution) not in {_OfflineMigrationExecution, _StoppedSchema13Execution}
+            or (execution.source_schema_version, execution.target_schema_version) != (12, 13)):
+        raise WorkspaceIntegrityError("schema13 requires the exact12-to13 offline execution")
+    source = _schema13_physical_contract_in_migration(connection, version=12, capability=capability)
+    metadata_row = connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
+    if metadata_row is None:
+        raise WorkspaceIntegrityError("schema13 source metadata is absent")
+    old = dict(metadata_row)
+    if ((old["schema_version"], old["root_digest_version"], old["operating_mode"]) != (12, 6, "mission_runtime")
+            or old["root_identity"] != capability.root_identity or old["current_writer_epoch"] is not None
+            or old["lifecycle"] not in {"offline", "quiesced"}
+            or connection.execute("SELECT 1 FROM writer_epoch WHERE lifecycle IN ('active','draining') LIMIT 1").fetchone() is not None
+            or connection.execute("SELECT 1 FROM workspace_root_contract_transition WHERE target_schema_version=13 LIMIT 1").fetchone() is not None):
+        raise WorkspaceIntegrityError("schema13 source is not one exact stopped native Store")
+    authority = canonical_payload(loads_strict_json_object(old["canonical_authority_json"]))
+    if authority.text != old["canonical_authority_json"] or authority.sha256 != old["canonical_authority_digest"]:
+        raise WorkspaceIntegrityError("schema13 source canonical authority differs")
+    binding = _schema13_exact_cut(connection, project_id=old["project_id"],
+        cut=old["current_project_commit"], schema_contract=source)
+    if any(old[a] != binding[b] for a, b in (("current_root_digest", "root_digest"),
+            ("transition_head_digest", "transition_head_digest"), ("canonical_authority_digest", "canonical_authority_digest"))):
+        raise WorkspaceIntegrityError("schema13 source metadata differs from its cut")
+    if connection.execute("SELECT commit_no FROM project_commit ORDER BY commit_no DESC LIMIT 1").fetchone()[0] != old["current_project_commit"]:
+        raise WorkspaceIntegrityError("schema13 source has an uncommitted later cut")
+    projection = _current_dependency_projection_from_connection(connection, project_id=old["project_id"])
+    if (projection.current_project_commit != old["current_project_commit"]
+            or projection.root_digest != binding["current_dependency_root_digest"]
+            or projection.entry_count != binding["current_dependency_entry_count"]):
+        raise WorkspaceIntegrityError("schema13 source dependency projection differs")
+    writer = _validated_writer_epoch_tail(connection, project_id=old["project_id"])
+    if type(execution) is _StoppedSchema13Execution:
+        _require_schema13_stopped_source(connection, execution=execution, metadata=old,
+            source_contract=source, target_contract=declared_physical_contract(13))
+    return _SchemaV13RootTransition(id(connection), _connection_database_path(connection), capability,
+        execution, deep_freeze(old), source, deep_freeze(declared_physical_contract(13)), binding,
+        _schema13_witness_bytes(connection), (0 if writer is None else writer["epoch"]) + 1,
+        f"workspace-root-contract.{execution.execution_id}", f"workspace-schema-root-transition.{execution.attempt_id}")
+
+
+def _schema13_transition_values(transition: _SchemaV13RootTransition) -> dict[str, Any]:
+    old, execution = transition.metadata, transition.execution
+    return dict(transition_id=transition.transition_id, command_id=transition.command_id,
+        writer_epoch=transition.writer_epoch, migration_execution_id=execution.execution_id,
+        migration_attempt_id=execution.attempt_id, plan_sha256=execution.plan_sha256,
+        verified_backup_manifest_sha256=(execution.verified_backup_manifest_sha256
+            if type(execution) is _OfflineMigrationExecution else None),
+        source_project_commit=old["current_project_commit"], source_root_digest=old["current_root_digest"],
+        source_transition_head_digest=old["transition_head_digest"],
+        canonical_authority_digest=old["canonical_authority_digest"], source_schema_version=12,
+        target_schema_version=13, source_root_digest_version=6, target_root_digest_version=6,
+        target_migration_set_digest=transition.target_contract["migration_set_digest"],
+        target_schema_object_digest=transition.target_contract["schema_object_digest"],
+        canonical_effect="none", created_at=execution.completed_at)
+
+
+def _schema13_authorization(values: Mapping[str, Any], execution: Mapping[str, Any],
+                            source: Mapping[str, Any], witness_sha256: str) -> dict[str, Any]:
+    result = dict(authority_kind="offline_schema_root_transition", migration_execution_id=values["migration_execution_id"],
+        migration_attempt_id=values["migration_attempt_id"], plan_sha256=values["plan_sha256"],
+        migration_started_at=execution["started_at"], applied_history_sha256=execution["applied_history_sha256"],
+        source_migration_set_digest=source["migration_set_digest"], source_schema_object_digest=source["schema_object_digest"],
+        verified_backup_manifest_sha256=values["verified_backup_manifest_sha256"], source_root_digest=values["source_root_digest"],
+        target_migration_set_digest=values["target_migration_set_digest"], target_schema_object_digest=values["target_schema_object_digest"],
+        original_native_witness_sha256=witness_sha256, native_index_effect="empty_delta")
+    if execution["authority_kind"] == "stopped_schema13":
+        request = _validated_stopped_schema13_request(loads_strict_json_object(execution["stopped_source_json"]))
+        result["authority_kind"] = "stopped_schema13_root_transition"
+        result.pop("verified_backup_manifest_sha256")
+        result["stopped_source_sha256"] = canonical_payload(request).sha256
+    elif execution["authority_kind"] != "verified_backup" or execution["stopped_source_json"] is not None:
+        raise WorkspaceIntegrityError("schema13 execution authority lane differs")
+    return result
+
+
+def _apply_schema_v13_root_transition(
+    connection: sqlite3.Connection, *, transition: _SchemaV13RootTransition,
+    fault_hook: Callable[[str, Mapping[str, Any]], None] | None = None,
+) -> Mapping[str, Any]:
+    from .native_store import NativeIndex, bridge_for
+    from .owner_content_access import OwnerContentDelta
+
+    if (type(transition) is not _SchemaV13RootTransition or transition.connection_identity != id(connection)
+            or transition.database != _connection_database_path(connection)):
+        raise WorkspaceIntegrityError("schema13 apply lost its issued source capture")
+    target = _schema13_physical_contract_in_migration(connection, version=13, capability=transition.capability)
+    old = transition.metadata
+    current = connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
+    if (current is None or dict(current) != dict(old) or dict(target) != dict(transition.target_contract)
+            or _schema13_witness_bytes(connection) != transition.native_witness):
+        raise WorkspaceIntegrityError("schema13 DDL changed its source or native introduction")
+    for table in ("mission_organization_revision", "mission_organization_head"):
+        if connection.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None:
+            raise WorkspaceIntegrityError("schema13 target has unissued organization state")
+    execution = connection.execute("SELECT * FROM migration_execution WHERE execution_id=?",
+        (transition.execution.execution_id,)).fetchone()
+    expected_execution = _schema13_execution_values(transition.execution)
+    if (execution is None or any(execution[key] != value for key, value in expected_execution.items())
+            or execution["status"] != "applied" or execution["canonical_effect"] != "none"):
+        raise WorkspaceIntegrityError("schema13 execution differs from its registered operation")
+    # Recheck the exact source after DDL, using its captured historical contract.
+    if dict(_schema13_exact_cut(connection, project_id=old["project_id"], cut=old["current_project_commit"],
+            schema_contract=transition.source_contract)) != dict(transition.source_binding):
+        raise WorkspaceIntegrityError("schema13 DDL changed its source commitment")
+    writer_tail = _validated_writer_epoch_tail(connection, project_id=old["project_id"])
+    if (0 if writer_tail is None else writer_tail["epoch"]) + 1 != transition.writer_epoch:
+        raise WorkspaceIntegrityError("schema13 writer preimage changed")
+    values = _schema13_transition_values(transition)
+    row_digest = _row_digest(AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION.value, values)
+    writer = dict(epoch=transition.writer_epoch, project_id=old["project_id"],
+        owner="workspace_schema.offline_migration", lifecycle="quiesced", creation_basis=transition.transition_id,
+        predecessor_epoch=transition.writer_epoch - 1 or None, takeover_evidence_json=None,
+        created_at=transition.execution.completed_at, closed_at=transition.execution.completed_at)
+    connection.execute("INSERT INTO writer_epoch(" + ",".join((*writer, "row_digest")) + ") VALUES(" +
+        ",".join("?" for _ in range(len(writer) + 1)) + ")", (*writer.values(), _writer_digest(writer)))
+    connection.execute("INSERT INTO workspace_root_contract_transition(" + ",".join((*values, "row_digest")) + ") VALUES(" +
+        ",".join("?" for _ in range(len(values) + 1)) + ")", (*values.values(), row_digest))
+    cut = old["current_project_commit"] + 1
+    connection.execute("INSERT INTO project_commit(commit_no,project_id,root_digest,canonical_authority_digest,transition_head_digest,command_id,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)",
+        (cut, old["project_id"], "0" * 64, old["canonical_authority_digest"], "0" * 64,
+         transition.command_id, writer["owner"], values["created_at"]))
+    # The authenticated descriptor has only scalar fields. Detach its frozen
+    # envelope for native JSON calls without changing the issued source capture.
+    previous_descriptor = dict(transition.source_binding["owner_content_index"])
+    index = NativeIndex(bridge_for(connection), previous_descriptor)
+    # The owner aborts pending native work after rollback; it never independently
+    # commits SQLite or rewrites the original profile witness.
+    with index.operation():
+        try:
+            descriptor = index.apply_delta(OwnerContentDelta(), update_lifetime=False)
+            if fault_hook is not None:
+                fault_hook("after_schema_v13_native_apply", {"transition_id": transition.transition_id,
+                    "command_id": transition.command_id, "migration_execution_id": transition.execution.execution_id,
+                    "migration_attempt_id": transition.execution.attempt_id})
+            empty = canonical_payload([])
+            auxiliary = canonical_payload([{"table": AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION.value,
+                "primary_key": {"transition_id": transition.transition_id}, "row_digest": row_digest}])
+            authorization = canonical_payload(_schema13_authorization(values, execution,
+                transition.source_contract, transition.native_witness[1]))
+            request = canonical_payload({"command_kind": "workspace_schema_root_transition", "transition": values})
+            result_value = "schema13_root6_applied"
+            body = dict(sequence_no=cut, project_id=old["project_id"], project_commit_no=cut,
+                command_id=transition.command_id, command_kind="workspace_schema_root_transition", request_digest=request.sha256,
+                actor=writer["owner"], writer_epoch=transition.writer_epoch, changed_heads=[],
+                auxiliary_writes_digest=auxiliary.sha256, evidence_head_advances_digest=empty.sha256,
+                authorization_digest=authorization.sha256, canonical_effect="none", predecessor_digest=old["transition_head_digest"],
+                created_at=values["created_at"], result_payload_digest=canonical_payload(result_value).sha256,
+                changed_head_rows_digest=empty.sha256, owner_content_index=dict(descriptor),
+                **{key: transition.source_binding[key] for key in ("current_dependency_root_digest",
+                    "current_dependency_entry_count", "capture_coverage_root_digest", "capture_coverage_entry_count")})
+            digest = _digest(canonical_json_bytes(body))
+            root = _root6_commitment(project_id=old["project_id"], schema_contract=target,
+                project_commit_no=cut, canonical_authority_digest=old["canonical_authority_digest"],
+                predecessor_project_commit_no=old["current_project_commit"], predecessor_root_digest=old["current_root_digest"],
+                predecessor_transition_head_digest=old["transition_head_digest"], transition_head_digest=digest)
+            connection.execute("UPDATE project_commit SET root_digest=?,transition_head_digest=? WHERE commit_no=?",
+                (root, digest, cut))
+            journal = {key: body[key] for key in ("sequence_no", "project_id", "project_commit_no", "command_id", "command_kind",
+                "request_digest", "actor", "writer_epoch", "canonical_effect", "predecessor_digest", "created_at",
+                "result_payload_digest", "current_dependency_root_digest", "current_dependency_entry_count",
+                "capture_coverage_root_digest", "capture_coverage_entry_count")}
+            journal.update(changed_heads_json="[]", changed_head_rows_json="[]", auxiliary_writes_json=auxiliary.text,
+                auxiliary_writes_digest=auxiliary.sha256, evidence_head_advances_json="[]", evidence_head_advances_digest=empty.sha256,
+                authorization_json=authorization.text, owner_content_index_json=canonical_payload(descriptor).text, digest_sha256=digest)
+            connection.execute("INSERT INTO transition_journal(" + ",".join(journal) + ") VALUES(" + ",".join("?" for _ in journal) + ")", tuple(journal.values()))
+            result = canonical_payload(dict(result=result_value, project_commit=cut, root_digest=root,
+                transition_digest=digest, changed_heads=[], auxiliary_writes_digest=auxiliary.sha256,
+                evidence_head_advances_digest=empty.sha256, auxiliary_write_count=1, canonical_effect="none"))
+            connection.execute("INSERT INTO command_result(command_id,actor,request_digest,writer_epoch,result_digest,result_json,project_commit_no,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (transition.command_id, writer["owner"], request.sha256, transition.writer_epoch,
+                 result.sha256, result.text, cut, values["created_at"]))
+            connection.execute("UPDATE current_dependency_projection SET current_project_commit=? WHERE singleton=1 AND current_project_commit=?",
+                (cut, old["current_project_commit"]))
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkspaceIntegrityError("schema13 dependency projection preimage changed")
+            connection.execute("UPDATE workspace_metadata SET application_version=?,schema_version=13,current_project_commit=?,current_root_digest=?,transition_head_digest=?,updated_at=? WHERE singleton=1",
+                (APPLICATION_VERSION, cut, root, digest, values["created_at"]))
+            index.retire_previous_root(previous_descriptor)
+            if fault_hook is not None:
+                fault_hook("after_schema_v13_metadata", {"transition_id": transition.transition_id,
+                    "command_id": transition.command_id, "migration_execution_id": transition.execution.execution_id,
+                    "migration_attempt_id": transition.execution.attempt_id})
+            return _validated_schema_v13_root_transition(connection, execution=transition.execution,
+                _migration_transition=transition)
+
+        except BaseException:
+            # Roll back before the native operation scope releases its pending
+            # state; the outer migration owner still restores FK enforcement.
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+
+
+def _validated_schema_v13_root_transition(
+    connection: sqlite3.Connection, *, execution: _OfflineMigrationExecution | _StoppedSchema13Execution | None = None,
+    _verified_schema: SchemaContractVerification | SchemaVerification | None = None,
+    _migration_transition: _SchemaV13RootTransition | None = None,
+) -> Mapping[str, Any]:
+    """Authenticate the one immutable additive boundary, including original outcome.
+
+    The profile owner supplies its actual physical13 proof to break recursion;
+    this function never asks the introduction witness to change to schema13.
+    """
+    from .native_store_profile import declared_physical_contract, physical_contract, contract_value
+
+    source = declared_physical_contract(12)
+    target = declared_physical_contract(13)
+    if _migration_transition is not None:
+        if (type(_migration_transition) is not _SchemaV13RootTransition
+                or _migration_transition.connection_identity != id(connection)
+                or execution is not _migration_transition.execution or _verified_schema is not None):
+            raise WorkspaceIntegrityError("schema13 precommit validation lacks its exact capture")
+        verified = _schema13_physical_contract_in_migration(connection, version=13,
+            capability=_migration_transition.capability)
+    else:
+        schema = physical_contract(connection,
+            allow_sealed_delete=connection_profile(connection).journal_mode == "delete") if _verified_schema is None else _verified_schema
+        if (not isinstance(schema, (SchemaContractVerification, SchemaVerification))
+                or schema.schema_version != 13 or schema.connection_profile != connection_profile(connection)):
+            raise WorkspaceIntegrityError("schema13 validation has another physical proof")
+        verified = contract_value(schema)
+    if dict(verified) != dict(target):
+        raise WorkspaceIntegrityError("schema13 validation differs from exact native physical contract")
+    rows = tuple(connection.execute("SELECT * FROM workspace_root_contract_transition WHERE target_schema_version=13 LIMIT 2"))
+    if len(rows) != 1:
+        raise WorkspaceIntegrityError("schema13 requires one additive transition")
+    row = rows[0]
+    spec = _AUXILIARY_SPECS[AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION]
+    values = {key: row[key] for key in spec.columns}
+    old_cut = values["source_project_commit"]
+    if ((values["source_schema_version"], values["target_schema_version"], values["source_root_digest_version"], values["target_root_digest_version"]) != (12, 13, 6, 6)
+            or values["canonical_effect"] != "none" or type(old_cut) is not int or old_cut < 1
+            or row["row_digest"] != _row_digest(AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION.value, values)
+            or values["target_migration_set_digest"] != target["migration_set_digest"]
+            or values["target_schema_object_digest"] != target["schema_object_digest"]):
+        raise WorkspaceIntegrityError("schema13 additive transition binding differs")
+    record = connection.execute("SELECT * FROM migration_execution WHERE execution_id=?", (values["migration_execution_id"],)).fetchone()
+    if (record is None or record["attempt_id"] != values["migration_attempt_id"]
+            or (record["source_schema_version"], record["target_schema_version"]) != (12, 13)
+            or record["plan_sha256"] != values["plan_sha256"]
+            or record["verified_backup_manifest_sha256"] != values["verified_backup_manifest_sha256"]
+            or record["completed_at"] != values["created_at"] or record["status"] != "applied"
+            or record["canonical_effect"] != "none"):
+        raise WorkspaceIntegrityError("schema13 boundary lacks its exact registered execution")
+    if execution is not None and any(record[key] != value
+            for key, value in _schema13_execution_values(execution).items()):
+        raise WorkspaceIntegrityError("schema13 replay names another migration operation")
+    if record["authority_kind"] == "stopped_schema13":
+        original = _stopped_schema13_execution_from_record(record)
+        request = original.stopped_source
+        if (request["operation_id"] != values["migration_execution_id"]
+                or request["attempt_id"] != values["migration_attempt_id"]
+                or request["source_state"]["project_commit"] != old_cut
+                or request["source_state"]["root_digest"] != values["source_root_digest"]
+                or request["source_state"]["transition_head_digest"] != values["source_transition_head_digest"]
+                or request["source_state"]["canonical_authority_digest"] != values["canonical_authority_digest"]
+                or dict(request["source_schema_contract"]) != dict(source)
+                or dict(request["target_schema_contract"]) != dict(target)):
+            raise WorkspaceIntegrityError("schema13 original stopped source differs from its boundary")
+    metadata = connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
+    if (metadata is None or metadata["schema_version"] != 13 or metadata["root_digest_version"] != 6
+            or metadata["operating_mode"] != "mission_runtime" or metadata["current_project_commit"] < old_cut + 1):
+        raise WorkspaceIntegrityError("schema13 boundary is outside the current Store")
+    project = metadata["project_id"]
+    before = _schema13_exact_cut(connection, project_id=project, cut=old_cut, schema_contract=source)
+    after = _schema13_exact_cut(connection, project_id=project, cut=old_cut + 1, schema_contract=target)
+    if (before["root_digest"] != values["source_root_digest"]
+            or before["transition_head_digest"] != values["source_transition_head_digest"]
+            or before["canonical_authority_digest"] != values["canonical_authority_digest"]
+            or after["canonical_authority_digest"] != values["canonical_authority_digest"]
+            or any(before[key] != after[key] for key in ("current_dependency_root_digest", "current_dependency_entry_count",
+                "capture_coverage_root_digest", "capture_coverage_entry_count"))
+            or after["owner_content_index"]["generation"] != before["owner_content_index"]["generation"] + 1
+            or after["owner_content_index"]["projection_profile_digest"] != before["owner_content_index"]["projection_profile_digest"]):
+        raise WorkspaceIntegrityError("schema13 boundary changed scientific commitments or native succession")
+    witness = _schema13_witness_bytes(connection)
+    journal = _validated_commit_envelope(connection, project_id=project, commit_no=old_cut + 1,
+                                         _validate_root6_generation=False)
+    expected_auxiliary = [{"table": AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION.value,
+        "primary_key": {"transition_id": values["transition_id"]}, "row_digest": row["row_digest"]}]
+    authorization = canonical_payload(_schema13_authorization(values, record, source, witness[1]))
+    request = canonical_payload({"command_kind": "workspace_schema_root_transition", "transition": values})
+    if (journal is None or journal.row["command_kind"] != "workspace_schema_root_transition"
+            or journal.row["command_id"] != values["command_id"] or journal.row["actor"] != "workspace_schema.offline_migration"
+            or journal.row["writer_epoch"] != values["writer_epoch"] or journal.row["created_at"] != values["created_at"]
+            or journal.row["request_digest"] != request.sha256 or journal.row["authorization_json"] != authorization.text
+            or journal.changed_heads or journal.changed_head_rows or journal.evidence_head_advances
+            or canonical_payload(journal.auxiliary_writes).text != canonical_payload(expected_auxiliary).text
+            or journal.result_payload_digest != canonical_payload("schema13_root6_applied").sha256):
+        raise WorkspaceIntegrityError("schema13 boundary differs from its original journal and outcome")
+    writer = _validated_exact_writer(connection, project_id=project, epoch=values["writer_epoch"],
+                                     error="schema13 transition writer differs")
+    # _validated_exact_writer returns the exact validated row in this Store.
+    if (writer["owner"] != "workspace_schema.offline_migration" or writer["lifecycle"] != "quiesced"
+            or writer["creation_basis"] != values["transition_id"] or writer["created_at"] != values["created_at"]
+            or writer["closed_at"] != values["created_at"] or writer["takeover_evidence_json"] is not None):
+        raise WorkspaceIntegrityError("schema13 boundary writer is not its closed offline owner")
+    return deep_freeze({"transition_id": values["transition_id"], "command_id": values["command_id"],
+        "migration_execution_id": values["migration_execution_id"], "migration_attempt_id": values["migration_attempt_id"],
+        "writer_epoch": values["writer_epoch"], "project_commit_no": old_cut + 1,
+        "root_digest": after["root_digest"], "transition_digest": after["transition_head_digest"],
+        "source_project_commit": old_cut, "source_root_digest": before["root_digest"],
+        "source_transition_head_digest": before["transition_head_digest"],
+        "canonical_authority_digest": values["canonical_authority_digest"],
+        "source_schema_contract": source, "target_schema_contract": target})
+
+
 def _issue_schema_v12_root_transition(
     connection: sqlite3.Connection, *, execution: _OfflineMigrationExecution,
     capability: _MigrationCapability,
@@ -21058,7 +22708,7 @@ def _validated_schema_v8_root_refresh(
     )
     current_user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
     historical_under_root5 = (
-        (current_schema_version, current_root_version) in {(9, 5), (10, 6), (12, 6)}
+        (current_schema_version, current_root_version) in {(9, 5), (10, 6), (12, 6), (13, 6)}
         and current_user_version == current_schema_version
     )
     current_legacy_root4 = (
@@ -21758,6 +23408,18 @@ def _validate_root5_cutover_source_binding(
 _ROOT6_AUXILIARY_SPECS: Mapping[AuxiliaryTable, _AuxiliarySpec] = MappingProxyType(
     {
         **_ROOT5_AUXILIARY_SPECS,
+        AuxiliaryTable.MISSION_ORGANIZATION_REVISION: _spec(
+            "mission_id record_kind record_id revision predecessor_revision document_json payload_digest created_actor created_at project_commit_no",
+            "mission_id record_kind record_id revision document_json payload_digest created_actor",
+            "mission_id record_kind record_id revision",
+            json_columns="document_json", auto_created_at=True,
+            auto_project_commit=True, stored_row_digest=True,
+        ),
+        AuxiliaryTable.MISSION_ORGANIZATION_HEAD: _spec(
+            "mission_id record_kind record_id revision payload_digest project_commit_no",
+            "mission_id record_kind record_id revision payload_digest",
+            "mission_id record_kind record_id", auto_project_commit=True,
+        ),
         AuxiliaryTable.EVIDENCE_ITEM_REVISION:
             _AUXILIARY_SPECS[AuxiliaryTable.EVIDENCE_ITEM_REVISION],
         AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION:
@@ -23450,6 +25112,11 @@ def _derive_current_dependency_entries(
     """Rederive exact current dependencies; full audit/migration only."""
 
     entries: list[tuple[str, Mapping[str, Any], Mapping[str, Any]]] = []
+    if int(connection.execute("PRAGMA user_version").fetchone()[0]) >= 13:
+        for row in connection.execute("SELECT * FROM mission_organization_head ORDER BY mission_id,record_kind,record_id"):
+            entries.append(("mission_organization",
+                {key: row[key] for key in ("mission_id", "record_kind", "record_id")},
+                {key: row[key] for key in ("revision", "payload_digest", "project_commit_no")}))
     entries.extend(_inherited_current_head_dependencies(
         connection,
         project_id=project_id,
@@ -23619,6 +25286,11 @@ def _current_dependency_transaction_changes(
     changes: list[
         tuple[str, Mapping[str, Any], Mapping[str, Any] | None]
     ] = []
+    for item in prepared_auxiliary:
+        if item.table is AuxiliaryTable.MISSION_ORGANIZATION_HEAD:
+            changes.append(("mission_organization",
+                {key: item.values[key] for key in ("mission_id", "record_kind", "record_id")},
+                {key: item.values[key] for key in ("revision", "payload_digest", "project_commit_no")}))
 
     if command_kind != "initialize_direct_mission_genesis":
         for write, payload, _revision, _values, _row_digest_value in (
@@ -25353,17 +27025,17 @@ def _verify_capture_coverage_projection_full(
         if (
             capture_mission is None
             or capture_origin_commits[capture_id] >= annotation_origin_commit
-            or epoch_missions.get(str(row["created_epoch_id"]))
-            != capture_mission
+            or (row["created_epoch_id"] is not None
+                and epoch_missions.get(str(row["created_epoch_id"])) != capture_mission)
         ):
             raise WorkspaceIntegrityError(
                 "Capture coverage annotation precedes or crosses its exact Capture"
             )
-        _require_annotation_epoch_before_origin(
+        _require_annotation_author_before_origin(
             connection,
             project_id=project_id,
             mission_id=capture_mission,
-            executive_epoch_id=str(row["created_epoch_id"]),
+            executive_epoch_id=row["created_epoch_id"],
             origin_commit=annotation_origin_commit,
         )
         scope: tuple[str, str, int] | None = None
@@ -26295,6 +27967,10 @@ def _validate_root6_retained_auxiliary_rows(
     }
     annotation_heads_seen: set[str] = set()
     for table, spec in _ROOT6_AUXILIARY_SPECS.items():
+        if table in {AuxiliaryTable.MISSION_ORGANIZATION_REVISION, AuxiliaryTable.MISSION_ORGANIZATION_HEAD} and int(
+            connection.execute("PRAGMA user_version").fetchone()[0]
+        ) < 13:
+            continue
         columns = spec.columns + (("row_digest",) if spec.stored_row_digest else ())
         for row in connection.execute(
             f"SELECT {', '.join(columns)} FROM {table.value} ORDER BY {', '.join(spec.primary_key)}"
@@ -26333,6 +28009,40 @@ def _validate_root6_retained_auxiliary_rows(
                 continue
             key = (table.value, canonical_json_bytes({c: row[c] for c in spec.primary_key}))
             origins = journal_index.auxiliary_origins.get(key, ())
+            if table is AuxiliaryTable.MISSION_ORGANIZATION_HEAD:
+                if not origins:
+                    raise WorkspaceIntegrityError("organization head has no retained journal origin")
+                for expected_revision, (item, reference) in enumerate(origins, start=1):
+                    original = connection.execute(
+                        "SELECT revision,payload_digest,project_commit_no FROM mission_organization_revision "
+                        "WHERE mission_id=? AND record_kind=? AND record_id=? AND revision=?",
+                        (row["mission_id"], row["record_kind"], row["record_id"], expected_revision),
+                    ).fetchone()
+                    projection = None if original is None else {
+                        **{column: row[column] for column in ("mission_id", "record_kind", "record_id")},
+                        **dict(original),
+                    }
+                    if (projection is None or projection["project_commit_no"] != item.row["project_commit_no"]
+                        or reference["row_digest"] != _row_digest(table.value, projection)):
+                        raise WorkspaceIntegrityError("organization historical selection differs from its immutable revision")
+                if dict(row) != projection:
+                    raise WorkspaceIntegrityError("organization current selection differs from its latest committed origin")
+                _organization_record_from_connection(connection, project_id=journal_index.project_id,
+                    mission_id=row["mission_id"], record_kind=row["record_kind"], record_id=row["record_id"])
+                continue
+            if table is AuxiliaryTable.MISSION_ORGANIZATION_REVISION:
+                selected = connection.execute("SELECT revision FROM mission_organization_head "
+                    "WHERE mission_id=? AND record_kind=? AND record_id=?",
+                    (row["mission_id"], row["record_kind"], row["record_id"])).fetchone()
+                if selected is None or selected["revision"] < row["revision"]:
+                    raise WorkspaceIntegrityError("organization history is detached from its current selection")
+                if len(origins) != 1:
+                    raise WorkspaceIntegrityError("organization revision lacks one original publication")
+                original_journal = origins[0][0]
+                if original_journal.row["command_kind"] != "commit_mission_organization_operation":
+                    if (original_journal.row["command_kind"] not in {"commit_context_revision", "commit_scientific_context_publication"}
+                        or not _require_context_entrustment_origin(connection, journal=original_journal)):
+                        raise WorkspaceIntegrityError("organization history has an unbound scientific origin")
             if table is AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD:
                 annotation_id = str(row["annotation_id"])
                 annotation_heads_seen.add(annotation_id)
@@ -27102,7 +28812,7 @@ def _root_retrieval_route_from_connection(
         ):
             raise ValueError("generation metadata fields have invalid types")
         if (
-            metadata["schema_version"] in {10, 12}
+            metadata["schema_version"] in {10, 12, 13}
             and metadata["root_digest_version"] == 6
             and metadata["operating_mode"] == "mission_runtime"
         ):
@@ -28023,7 +29733,7 @@ class WorkspaceStore:
             )):
                 raise WorkspaceIntegrityError("current metadata is not the strict Store envelope")
             if (
-                int(metadata["schema_version"]) not in {10, 12}
+                int(metadata["schema_version"]) not in {10, 12, 13}
                 or int(metadata["root_digest_version"]) != 6
                 or str(metadata["operating_mode"]) != "mission_runtime"
                 or not is_supported_application_version(str(metadata["application_version"]))
@@ -28238,7 +29948,7 @@ class WorkspaceStore:
                 if not isinstance(reference, Mapping) or set(reference) != {"table", "primary_key", "row_digest"}:
                     raise WorkspaceIntegrityError("current auxiliary reference is malformed")
                 table = AuxiliaryTable(reference["table"])
-                spec = _AUXILIARY_SPECS[table]
+                spec = _ROOT6_AUXILIARY_SPECS[table]
                 primary_key = reference["primary_key"]
                 if not isinstance(primary_key, Mapping) or set(primary_key) != set(spec.primary_key):
                     raise WorkspaceIntegrityError("current auxiliary key is malformed")
@@ -28315,7 +30025,9 @@ class WorkspaceStore:
             schema.schema_version,
             root_digest_version,
             operating_mode,
-        ) or (schema.schema_version, root_digest_version, operating_mode) == (10, 6, "mission_runtime"):
+        ) or (schema.schema_version, root_digest_version, operating_mode) in {
+            (10, 6, "mission_runtime"), (12, 6, "mission_runtime"),
+        }:
             self._verify_current_boundary(connection, schema=schema)
             return True
         if (
@@ -28468,7 +30180,7 @@ class WorkspaceStore:
                 raise WorkspaceIntegrityError("workspace project identity mismatch")
             if expected_canonical_authority is not None and row["canonical_authority_digest"] != canonical_payload(expected_canonical_authority).sha256:
                 raise WorkspaceIntegrityError("workspace canonical authority binding mismatch")
-            if (row["schema_version"], row["root_digest_version"], row["operating_mode"]) != (12, 6, "mission_runtime") or (
+            if (row["schema_version"], row["root_digest_version"], row["operating_mode"]) not in {(12, 6, "mission_runtime"), (13, 6, "mission_runtime")} or (
                 row["current_writer_epoch"] is not None or row["lifecycle"] not in {"offline", "quiesced"}
             ):
                 raise WorkspaceIntegrityError("sealed native Store requires an inactive current generation")
@@ -28969,7 +30681,7 @@ class WorkspaceStore:
                     "native root retrieval metadata is not a strict Store envelope"
                 )
             if (
-                schema.schema_version not in {10, 12}
+                schema.schema_version not in {10, 12, 13}
                 or int(metadata["schema_version"]) != schema.schema_version
                 or int(metadata["root_digest_version"]) != 6
                 or str(metadata["operating_mode"]) != "mission_runtime"
@@ -29333,7 +31045,7 @@ class WorkspaceStore:
             raise ValueError("observation cut must be nonnegative")
         metadata = self._metadata(bound)
         schema_version = int(metadata["schema_version"])
-        if schema_version not in {10, 12} or int(metadata["root_digest_version"]) != 6:
+        if schema_version not in {10, 12, 13} or int(metadata["root_digest_version"]) != 6:
             raise OwnerContentIndexUnavailableError("bounded observation authentication requires root6")
         self._verify_native_root6_retrieval_boundary(bound, metadata)
         observed = int(metadata["current_project_commit"])
@@ -29341,7 +31053,7 @@ class WorkspaceStore:
         if selected > observed:
             raise ValueError("observation cut lies beyond the held Store state")
         route = "schema12_owner_content"
-        if schema_version == 12:
+        if schema_version in {12, 13}:
             binding = _owner_content_binding_at_cut(bound, project_id=self.project_id, source_project_commit=selected)
             if binding["prebootstrap_source"]:
                 route = "owner_content_index_not_introduced_at_cut"
@@ -30497,7 +32209,7 @@ class WorkspaceStore:
         cut = int(persisted["project_commit_no"])
         metadata = self._metadata(connection)
         binding = None
-        if (int(metadata["schema_version"]), int(metadata["root_digest_version"])) == (12, 6):
+        if (int(metadata["schema_version"]), int(metadata["root_digest_version"])) in {(12, 6), (13, 6)}:
             binding = _owner_content_binding_at_cut(
                 connection, project_id=self.project_id, source_project_commit=cut,
             )
@@ -30738,7 +32450,7 @@ class WorkspaceStore:
                     _typed_head_from_connection(connection, object_id)
                 for row in rows:
                     selected_revision = int(row["revision"])
-                    if int(metadata["schema_version"]) == 12:
+                    if int(metadata["schema_version"]) in {12, 13}:
                         from .owner_content_access import _mission_id
 
                         # The returned tuple needs exact payload, Mission,
@@ -31489,6 +33201,127 @@ class WorkspaceStore:
             )
             raise CheckpointSourceError(code, str(exc)) from exc
 
+    def _prepare_stopped_schema13_from_connection(
+        self, connection: sqlite3.Connection, *, mission_id: str, operation_id: str, attempt_id: str,
+    ) -> Mapping[str, Any]:
+        from .native_store_profile import contract_value, declared_physical_contract
+
+        if not connection.in_transaction:
+            raise WorkspaceIntegrityError("stopped schema13 preparation requires one held source snapshot")
+        physical = verify_schema_contract(connection, schema_version=12)
+        metadata = self._metadata(connection)
+        if (metadata["schema_version"] != 12 or metadata["root_digest_version"] != 6
+                or metadata["operating_mode"] != "mission_runtime"
+                or metadata["root_identity"] != self.paths.root_identity
+                or metadata["project_id"] != self.project_id
+                or metadata["current_writer_epoch"] is not None
+                or metadata["lifecycle"] not in {"offline", "quiesced"}
+                or connection.execute("SELECT 1 FROM writer_epoch WHERE lifecycle IN ('active','draining') LIMIT 1").fetchone() is not None):
+            raise WorkspaceIntegrityError("schema13 preparation requires the exact quiesced native source")
+        if contract_value(physical) != declared_physical_contract(12):
+            raise WorkspaceIntegrityError("schema13 preparation requires the native physical source")
+        self._verify_native_root6_retrieval_boundary(connection, metadata)
+        continuity = _current_mission_continuity(connection, project_id=self.project_id, mission_id=mission_id)
+        if (continuity is None or continuity["active_executive_epoch_id"] is not None):
+            raise WorkspaceIntegrityError("schema13 preparation requires a closed legacy Executive Epoch")
+        request = dict(schema="research-workspace-stopped-schema13.v1", operation_id=operation_id,
+            attempt_id=attempt_id, project_id=self.project_id, mission_id=mission_id,
+            root_identity=self.paths.root_identity,
+            workspace_identity=_schema13_file_identity(self.paths.root, directory=True),
+            database_identity=_schema13_file_identity(self.paths.database),
+            source_state={key: metadata[column] for key, column in (
+                ("project_commit", "current_project_commit"), ("root_digest", "current_root_digest"),
+                ("transition_head_digest", "transition_head_digest"), ("canonical_authority_digest", "canonical_authority_digest"),
+                ("application_version", "application_version"), ("lifecycle", "lifecycle"))},
+            source_schema_contract=declared_physical_contract(12), target_schema_contract=declared_physical_contract(13),
+            applied_history_sha256=_schema13_history_digest(connection), mission_continuity=continuity)
+        return _validated_stopped_schema13_request(request)
+
+    def prepare_stopped_schema13_transition(
+        self, *, mission_id: str, operation_id: str, attempt_id: str,
+    ) -> Mapping[str, Any]:
+        """Capture a bounded exact request; this neither migrates nor resumes.
+
+        The operator owns actual Host containment and its live runtime lock.
+        This owner proves the stopped Store and closed scientific Epoch and
+        excludes source publication while capturing the same database identity.
+        """
+        for key, value in (("mission_id", mission_id), ("operation_id", operation_id), ("attempt_id", attempt_id)):
+            _require_text(value, key)
+        if self._checkpoint_write_connection.get() is not None or self._direct_recovery_read_connection.get() is not None:
+            raise WorkspaceIntegrityError("stopped schema13 preparation cannot inherit another Store scope")
+        if os.path.lexists(self.paths.root / "manifest.json"):
+            raise WorkspaceIntegrityError("stopped schema13 cannot modify a receipted BackupSet")
+        with self._checkpoint_source_operation():
+            with self._connection(read_only=True) as connection:
+                connection.execute("BEGIN")
+                return self._prepare_stopped_schema13_from_connection(connection,
+                    mission_id=mission_id, operation_id=operation_id, attempt_id=attempt_id)
+
+    def transition_stopped_schema13(
+        self, *, request: Mapping[str, Any], mode: str = "apply_or_verify",
+        fault_hook: Callable[[str, Mapping[str, Any]], None] | None = None,
+    ) -> Mapping[str, Any]:
+        """Apply one stopped source transition or read its exact original result.
+
+        The existing selector supplies its live Host lease, restart fence and
+        original launch preimages outside this Store boundary. Only its apply
+        phase may choose ``apply_or_verify``; convergence afterward uses
+        ``verify``. A committed transition never permits reverting to the old
+        runtime. No BackupSet, scientific checkpoint or corpus copy is created.
+        """
+        from .workspace_schema import _apply_offline_migration_plan, _stopped_schema13_migration_capability
+
+        request = _validated_stopped_schema13_request(request)
+        if mode not in {"apply_or_verify", "verify"}:
+            raise ValueError("stopped schema13 mode must be apply_or_verify or verify")
+        if (self._checkpoint_write_connection.get() is not None
+                or self._direct_recovery_read_connection.get() is not None):
+            raise WorkspaceIntegrityError("stopped schema13 cannot inherit another Store scope")
+        if (request["project_id"] != self.project_id or request["root_identity"] != self.paths.root_identity
+                or os.path.lexists(self.paths.root / "manifest.json")):
+            raise WorkspaceIntegrityError("stopped schema13 request belongs to another mutable Store")
+        with self._checkpoint_source_operation():
+            if (request["database_identity"] != _schema13_file_identity(self.paths.database)
+                    or request["workspace_identity"] != _schema13_file_identity(self.paths.root, directory=True)):
+                raise WorkspaceIntegrityError("stopped schema13 physical target changed")
+            # Reconcile first using a read-only connection. In particular,
+            # verify never switches journal mode or attempts the DDL again.
+            with self._connection(read_only=True) as connection:
+                connection.execute("BEGIN")
+                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                if version == 13:
+                    record = connection.execute("SELECT * FROM migration_execution WHERE execution_id=?",
+                        (request["operation_id"],)).fetchone()
+                    if record is None:
+                        raise WorkspaceIntegrityError("schema13 exists without this original operation")
+                    execution = _stopped_schema13_execution_from_record(record)
+                    if execution.stopped_source != request:
+                        raise CommandConflictError("schema13 original operation request differs")
+                    return _validated_schema_v13_root_transition(connection, execution=execution)
+                if mode == "verify":
+                    raise StaleCommandError("original stopped schema13 operation has not committed")
+                if version != 12:
+                    raise WorkspaceIntegrityError("stopped schema13 operation has another source generation")
+                actual = self._prepare_stopped_schema13_from_connection(connection,
+                    mission_id=request["mission_id"], operation_id=request["operation_id"], attempt_id=request["attempt_id"])
+                if actual != request:
+                    raise StaleCommandError("stopped schema13 source changed since preparation")
+            stamp = self._clock()
+            execution = _StoppedSchema13Execution(execution_id=request["operation_id"],
+                attempt_id=request["attempt_id"], source_schema_version=12, target_schema_version=13,
+                applied_history_sha256=request["applied_history_sha256"], plan_sha256=canonical_payload(request).sha256,
+                started_at=stamp, completed_at=stamp, stopped_source=request)
+            migration = next(item for item in load_migrations() if item.version == 13)
+            capability = _stopped_schema13_migration_capability(self.paths.database, root_identity=self.paths.root_identity)
+            with self._connection() as connection:
+                applied = _apply_offline_migration_plan(connection,
+                    pending_migrations=((migration.version, migration.name, migration.digest_sha256),),
+                    execution=execution, capability=capability, fault_hook=fault_hook)
+                if applied is None:
+                    raise WorkspaceIntegrityError("stopped schema13 omitted its original transition outcome")
+                return applied.validated_transition(connection, execution)
+
     def adopt_native_compact_page_profile(
         self,
         *,
@@ -31623,7 +33456,7 @@ class WorkspaceStore:
                     expected_root_digest=expected_root_digest,
                     expected_canonical_authority_digest=expected_canonical_authority_digest,
                 )
-                if (int(metadata["schema_version"]) != 12
+                if (int(metadata["schema_version"]) not in {12, 13}
                         or int(metadata["root_digest_version"]) != 6
                         or str(metadata["operating_mode"]) != "mission_runtime"
                         or str(metadata["project_id"]) != self.project_id
@@ -32724,6 +34557,279 @@ class WorkspaceStore:
             ),
         )
 
+    def read_mission_participant_operation(
+        self, *, mission_id: str, operation_id: str,
+        binding: Mapping[str, Any] | None = None, host_action: bool = False,
+    ) -> Mapping[str, Any]:
+        from .mission_organization import authorize_participant, authorize_participant_custody, authorize_inspection
+        from .participant_authority import validated_participant_binding
+        from .participant_operations import operation_command_prefix, recover_participant_effects
+        mission_id = _require_text(mission_id, 'mission_id')
+        operation_id = _require_text(operation_id, 'operation_id')
+        if type(host_action) is not bool:
+            raise ValueError("original operation host_action must be a boolean")
+        if not host_action or binding is not None:
+            binding = validated_participant_binding(binding)
+        prefix = operation_command_prefix(mission_id, operation_id)
+        with self.direct_recovery_read_scope():
+            with self._connection(read_only=True) as connection:
+                metadata = self._metadata(connection)
+                self._verify_current_generation_if_required(connection, metadata)
+                if int(metadata['schema_version']) != 13:
+                    raise WorkspaceIntegrityError('participant original recovery requires schema13')
+                state = _organization_state(connection, project_id=self.project_id, mission_id=mission_id)
+                if not host_action:
+                    authorize_participant_custody(state, binding)
+                rows = tuple(connection.execute(
+                    'SELECT * FROM command_result WHERE command_id >= ? AND command_id < ? ORDER BY command_id',
+                    (prefix, prefix + '~'),
+                ))
+                effects = []
+                for row in rows:
+                    original = self._replay_if_present(connection,
+                        command_id=str(row['command_id']), actor=str(row['actor']),
+                        request_digest=str(row['request_digest']))
+                    if original is None:
+                        raise WorkspaceIntegrityError('original participant effect disappeared')
+                    result = deep_thaw(original.result)
+                    receipt = result.get('result', {}).get('participant_operation')
+                    if not isinstance(receipt, Mapping) or receipt.get('mission_id') != mission_id:
+                        raise WorkspaceIntegrityError('original participant effect lacks its exact receipt')
+                    original_binding = validated_participant_binding(receipt.get('binding', {}))
+                    if not host_action and binding != original_binding:
+                        authorize_inspection(state, binding, 'participant', original_binding['participant_id'])
+                    effects.append({
+                        'command_id': original.command_id,
+                        'project_commit': original.project_commit,
+                        'root_digest': original.root_digest,
+                        'transition_digest': original.transition_digest,
+                        'changed_heads': [head.key for head in original.changed_heads],
+                        'participant_operation': deep_thaw(receipt),
+                        'original_command_result': result,
+                    })
+                if effects:
+                    try:
+                        return recover_participant_effects(mission_id=mission_id,
+                            operation_id=operation_id, authenticated_effects=effects)
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise WorkspaceIntegrityError('original operation receipts are inconsistent') from exc
+                # Organization operations retain their original operation ID
+                # directly, and do not share a scientific effect namespace.
+                row = connection.execute('SELECT * FROM command_result WHERE command_id=?',
+                                         (operation_id,)).fetchone()
+                if row is not None:
+                    original = self._replay_if_present(connection,
+                        command_id=str(row['command_id']), actor=str(row['actor']),
+                        request_digest=str(row['request_digest']))
+                    if original is None:
+                        raise WorkspaceIntegrityError('original organization result disappeared')
+                    result = deep_thaw(original.result)
+                    receipt = result.get('result', {}).get('organization')
+                    if not isinstance(receipt, Mapping) or receipt.get('mission_id') != mission_id:
+                        raise CommandConflictError('operation identity belongs to another command')
+                    original_binding = receipt.get('binding')
+                    if original_binding is None and not host_action:
+                        if authorize_participant(state, binding)['role'] != 'role1':
+                            raise PermissionError('Host original operation inspection requires current Role1')
+                    elif original_binding is not None:
+                        original_binding = validated_participant_binding(original_binding)
+                        if not host_action and binding != original_binding:
+                            authorize_inspection(state, binding, 'participant', original_binding['participant_id'])
+                    return deep_freeze({
+                        'schema_version': 'mathematical_research.participant_original_operation.v1',
+                        'mission_id': mission_id, 'operation_id': operation_id,
+                        'state': 'organization_operation_recorded',
+                        'original_binding': original_binding,
+                        'original_command_result': result,
+                        'project_commit': original.project_commit,
+                        'complete_semantic_response': None,
+                        'may_reexecute_original_request': False,
+                    })
+                return recover_participant_effects(mission_id=mission_id,
+                    operation_id=operation_id, authenticated_effects=())
+
+
+    def read_mission_organization_state(self, mission_id: str):
+        """Expose lazy authenticated records only within the caller's live snapshot."""
+        connection = self._checkpoint_write_connection.get() or self._direct_recovery_read_connection.get()
+        if connection is None or not connection.in_transaction:
+            raise WorkspaceIntegrityError("organization state requires an active Store snapshot scope")
+        if int(self._metadata(connection)["schema_version"]) != 13:
+            raise WorkspaceIntegrityError("continuing organization requires schema13")
+        return _organization_state(connection, project_id=self.project_id,
+                                   mission_id=_require_text(mission_id, "mission_id"))
+
+    def read_mission_organization_record(
+        self, mission_id: str, record_kind: str, record_id: str, revision: int | None = None,
+    ) -> Mapping[str, Any] | None:
+        with self._connection(read_only=True) as connection:
+            metadata = self._metadata(connection)
+            self._verify_current_generation_if_required(connection, metadata)
+            if int(metadata["schema_version"]) < 13:
+                return None
+            return _organization_record_from_connection(connection, project_id=self.project_id,
+                mission_id=mission_id, record_kind=record_kind, record_id=record_id, revision=revision)
+
+    def read_mission_organization_records(
+        self, mission_id: str, record_kind: str | None = None,
+    ) -> tuple[Mapping[str, Any], ...]:
+        if record_kind is not None and record_kind not in _ORGANIZATION_RECORD_KINDS:
+            raise ValueError("unknown Mission organization record kind")
+        with self._connection(read_only=True) as connection:
+            metadata = self._metadata(connection)
+            self._verify_current_generation_if_required(connection, metadata)
+            if int(metadata["schema_version"]) < 13:
+                return ()
+            keys = tuple(connection.execute(
+                "SELECT record_kind,record_id FROM mission_organization_head WHERE mission_id=?"
+                + (" AND record_kind=?" if record_kind is not None else "")
+                + " ORDER BY record_kind,record_id",
+                (mission_id, record_kind) if record_kind is not None else (mission_id,),
+            ))
+            return tuple(_organization_record_from_connection(connection, project_id=self.project_id,
+                mission_id=mission_id, record_kind=str(key[0]), record_id=str(key[1])) for key in keys)
+
+    def read_mission_organization_page(
+        self, mission_id: str, record_kind: str | None = None,
+        after: Sequence[str] | None = None, page_size: int = 50,
+        scope_kind: str | None = None, scope_id: str | None = None,
+    ) -> Mapping[str, Any]:
+        """Page actual current organization; callers authorize scope and each result.
+
+        ``after`` is the last selected ``(record_kind, record_id)`` key, not an
+        authority token or a historical snapshot promise. The caller's outer
+        Store snapshot keeps its authority checks and this page coherent.
+        Unrestricted access belongs to the competent Host/Role1 caller; shared
+        scientific reading is governed independently of execution inspection.
+        """
+        mission_id = _require_text(mission_id, "mission_id")
+        if record_kind is not None and record_kind not in _ORGANIZATION_RECORD_KINDS:
+            raise ValueError("unknown Mission organization record kind")
+        if type(page_size) is not int or not 1 <= page_size <= 200:
+            raise ValueError("organization page_size must be an integer from 1 through 200")
+        if scope_kind not in {None, "responsibility", "assignment", "participant"}:
+            raise ValueError("unknown Mission organization inspection scope")
+        if scope_kind is None:
+            if scope_id is not None:
+                raise ValueError("unscoped organization page cannot carry a scope_id")
+        else:
+            scope_id = _require_text(scope_id, "organization scope_id")
+        if scope_kind == "participant" and record_kind != "participant":
+            raise ValueError("exact participant scope requires participant records")
+        key = None
+        if after is not None:
+            if not isinstance(after, (list, tuple)) or len(after) != 2:
+                raise ValueError("organization after must be a record-kind/identity pair")
+            if not isinstance(after[0], str) or after[0] not in _ORGANIZATION_RECORD_KINDS:
+                raise ValueError("organization after has an unknown record kind")
+            key = (after[0], _require_text(after[1], "organization after identity"))
+            if record_kind is not None and key[0] != record_kind:
+                raise ValueError("organization after differs from the selected record kind")
+        with self._connection(read_only=True) as connection:
+            metadata = self._metadata(connection)
+            self._verify_current_generation_if_required(connection, metadata)
+            if int(metadata["schema_version"]) < 13:
+                return {"records": (), "next_after": None}
+            responsibility_id = None
+            if scope_kind is not None:
+                scope = _organization_record_from_connection(connection,
+                    project_id=self.project_id, mission_id=mission_id,
+                    record_kind=scope_kind, record_id=scope_id)
+                if scope is None:
+                    raise WorkspaceIntegrityError("organization inspection scope does not exist")
+                responsibility_id = scope_id if scope_kind == "responsibility" else scope["document"]["responsibility_id"]
+            keys: list[tuple[str, str]] = []
+            kinds = [record_kind] if record_kind is not None else sorted(_ORGANIZATION_RECORD_KINDS)
+            for kind in kinds:
+                if key is not None and kind < key[0]:
+                    continue
+                keys.extend((kind, identity) for identity in _organization_page_keys(
+                    connection, mission_id=mission_id, record_kind=kind,
+                    after_id=key[1] if key is not None and kind == key[0] else "",
+                    limit=page_size + 1 - len(keys), scope_kind=scope_kind,
+                    scope_id=scope_id, responsibility_id=responsibility_id))
+                if len(keys) > page_size:
+                    break
+            records = []
+            for kind, identity in keys[:page_size]:
+                record = _organization_record_from_connection(connection,
+                    project_id=self.project_id, mission_id=mission_id,
+                    record_kind=kind, record_id=identity)
+                if record is None:
+                    raise WorkspaceIntegrityError("selected organization head disappeared from its snapshot")
+                records.append(record)
+            return {"records": tuple(records),
+                    "next_after": list(keys[page_size - 1]) if len(keys) > page_size else None}
+
+    def commit_mission_organization_operation(
+        self, *, mission_id: str, request: Mapping[str, Any], binding: Mapping[str, Any] | None,
+        host_action: bool, lease: WriterLease, actor: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Derive, authorize and commit one control effect under the sole writer.
+
+        An exact replay is resolved before current authority is examined. Losing
+        responsibility therefore does not erase an original outcome or license
+        a new effect. Unrelated investigations do not form a global CAS fence.
+        """
+        from .mission_organization import derive_organization_operation
+        if type(host_action) is not bool:
+            raise ValueError("host_action must be a boolean")
+        mission_id = _require_text(mission_id, "mission_id")
+        if not isinstance(request, Mapping) or set(request) != {"operation_id", "operation", "input"}:
+            raise ValueError("organization request has the wrong closed shape")
+        command_id = _require_text(request["operation_id"], "operation_id")
+        request_binding = canonical_payload({"project_id": self.project_id,
+            "root_identity": self.paths.root_identity, "mission_id": mission_id,
+            "request": request, "binding": binding, "host_action": host_action,
+            "actor": actor, "canonical_authority_digest": expected_canonical_authority_digest}).sha256
+        with self.direct_checkpoint_write_scope():
+            with self._connection() as connection:
+                metadata = self._metadata(connection)
+                self._verify_current_generation_if_required(connection, metadata)
+                if int(metadata["schema_version"]) != 13:
+                    raise WorkspaceIntegrityError("continuing organization requires schema13")
+                prior = connection.execute("SELECT * FROM command_result WHERE command_id=?", (command_id,)).fetchone()
+                if prior is not None:
+                    # The original envelope remains authenticated by the normal
+                    # journal/result owner; this binding compares the caller's
+                    # request without re-deriving it against a later state.
+                    prior_result = loads_strict_json_object(str(prior["result_json"]))
+                    receipt = prior_result.get("result", {}).get("organization", {})
+                    if receipt.get("request_binding") != request_binding:
+                        raise CommandConflictError("organization operation ID belongs to another request")
+                    replay = self._replay_if_present(connection, command_id=command_id,
+                        actor=actor, request_digest=str(prior["request_digest"]))
+                    if replay is None:
+                        raise WorkspaceIntegrityError("organization original result disappeared")
+                    return replay
+                self._assert_writer(connection, lease)
+                if metadata["canonical_authority_digest"] != expected_canonical_authority_digest:
+                    raise StaleCommandError("organization canonical authority changed")
+                mission = _typed_head_from_connection(connection, TypedWorkspaceId(IdentityKind.MISSION, mission_id))
+                if mission is None:
+                    raise StaleCommandError("organization Mission is absent")
+                if _operation_active_executive_epoch_chains(connection, mission_id):
+                    raise StaleCommandError("continuing organization cannot overlap a legacy active Executive Epoch")
+                change = _derive_organization_change(connection, project_id=self.project_id, mission_id=mission_id,
+                    request=request, binding=binding, host_action=host_action)
+                semantic = {"mission_id": mission_id, "request": request, "binding": binding,
+                    "host_action": host_action, "actor": actor, "result": change.result}
+                return self._apply_successor_storage_command(
+                    family=RevisionCommandFamily.HOST, lease=lease, command_id=command_id,
+                    actor=actor, command_kind="commit_mission_organization_operation",
+                    executive_epoch_id=None, request={"request_binding": request_binding},
+                    semantic_payload=semantic,
+                    auxiliary_writes=_organization_auxiliary(change, mission_id=mission_id, actor=actor),
+                    organization_receipt={"request_binding": request_binding, "result": change.result,
+                        "mission_id": mission_id, "binding": binding,
+                        "changes": [{"record_kind": item.record_kind, "record_id": item.record_id,
+                            "revision": 1 if item.expected_revision is None else item.expected_revision + 1,
+                            "payload_digest": canonical_payload(item.document).sha256,
+                            "document": deep_thaw(item.document)} for item in change.writes]},
+                    expected_canonical_authority_digest=expected_canonical_authority_digest,
+                )
+
     def initialize_direct_mission_genesis(
         self,
         seed: Mapping[str, Any],
@@ -32818,6 +34924,8 @@ class WorkspaceStore:
         atomic_writer_claim_owner: str | None = None,
         atomic_writer_claim_creation_basis: str | None = None,
         scientific_publication_receipt: Mapping[str, Any] | None = None,
+        organization_receipt: Mapping[str, Any] | None = None,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         """Use the sole command transaction with direct Mission target-local preconditions."""
 
@@ -32836,7 +34944,31 @@ class WorkspaceStore:
             raise ValueError(
                 "only direct Epoch authorization or stopped scientific Context maintenance may atomically claim a writer"
             )
+        from .participant_operations import bind_participant_effect, participant_effect_owner_references
+        command_id, operation_receipt = bind_participant_effect(
+            command_id=command_id, command_kind=command_kind,
+            participant_authority=participant_authority,
+        )
+        entrustment = None
+        if participant_authority is not None and command_kind in {"commit_context_revision", "commit_scientific_context_publication"}:
+            with self._connection(read_only=True) as connection:
+                previous = connection.execute("SELECT result_json FROM command_result WHERE command_id=?", (command_id,)).fetchone()
+                if previous is not None:
+                    # Reconstruct the original command envelope, never derive a
+                    # replacement grant from a successor's current position.
+                    entrustment = loads_strict_json_object(str(previous["result_json"]))["result"].get("organization_entrustment")
+                    entrusted_auxiliary = _entrustment_auxiliary_from_projection(entrustment, participant_authority["mission_id"])
+                else:
+                    changes = _participant_context_changes(connection, command_kind=command_kind,
+                        semantic_payload=semantic_payload, expected_revision=expected_target_revision,
+                        expected_payload_digest=expected_target_payload_digest)
+                    entrustment, entrusted_auxiliary = _context_entrustment_projection(
+                        _organization_state(connection, project_id=self.project_id, mission_id=participant_authority["mission_id"]),
+                        participant_authority["binding"], changes, actor)
+                auxiliary_writes = (*auxiliary_writes, *entrusted_auxiliary)
         source = _SuccessorStorageCommandSource(
+            participant_authority=participant_authority,
+            organization_entrustment=entrustment,
             family=family,
             command_kind=command_kind,
             request_digest=canonical_payload(request).sha256,
@@ -32859,6 +34991,24 @@ class WorkspaceStore:
             "mathematical_effect": "none",
             "strategy_effect": "none",
         }
+        if organization_receipt is not None:
+            if command_kind != "commit_mission_organization_operation":
+                raise ValueError("organization receipt belongs only to its typed owner operation")
+            result["organization"] = deep_thaw(organization_receipt)
+        if source.participant_authority is not None:
+            result["participant_operation"] = {
+                "mission_id": source.participant_authority["mission_id"],
+                "binding": deep_thaw(source.participant_authority["binding"]),
+                "request_digest": source.request_digest, "command_kind": command_kind,
+            }
+            if operation_receipt is not None:
+                result["participant_operation"].update(deep_thaw(operation_receipt))
+                result["participant_operation"]["owner_references"] = participant_effect_owner_references(
+                    writes=writes, auxiliary_writes=auxiliary_writes,
+                    evidence_head_advances=evidence_head_advances,
+                )
+        if entrustment is not None:
+            result["organization_entrustment"] = deep_thaw(entrustment)
         if command_kind == _SCIENTIFIC_INITIALIZATION_COMMAND_KIND:
             result["scientific_initialization"] = {
                 "origin_root_identity": self.paths.root_identity,
@@ -33411,6 +35561,7 @@ class WorkspaceStore:
         lease: WriterLease,
         command_id: str,
         actor: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         """Persist one immutable assignment/output observation and exact CAS inventory."""
 
@@ -33566,6 +35717,7 @@ class WorkspaceStore:
             "artifacts": list(ordered_artifacts),
         }
         return self._apply_successor_storage_command(
+            participant_authority=participant_authority,
             family=RevisionCommandFamily.CAPTURE,
             lease=lease,
             command_id=command_id,
@@ -33607,6 +35759,31 @@ class WorkspaceStore:
         thawed = deep_thaw(payload)
         thawed["record"]["created_at"] = str(row["created_at"])
         return deep_freeze(thawed)
+
+    def read_raw_capture_artifact_binding(
+        self,
+        *,
+        cas: EvidenceCAS,
+        mission_id: str,
+        capture_id: str,
+        artifact_ordinal: int,
+    ) -> Mapping[str, Any]:
+        """Read committed artifact custody without opening or rehashing its bytes.
+
+        Availability describes the authenticated Blob/security disposition at
+        this read's boundary, not a new physical-content verification.
+        """
+
+        with self._raw_capture_artifact_read_authority(
+            cas=cas, mission_id=mission_id, capture_id=capture_id,
+            artifact_ordinal=artifact_ordinal,
+        ) as (descriptor, record):
+            return deep_freeze({
+                **deep_thaw(descriptor),
+                "byte_length": record.length,
+                "custody": "verified_committed_available",
+                "physical_content": "not_rehashed",
+            })
 
     def read_raw_capture_artifact_bytes(
         self,
@@ -33971,7 +36148,7 @@ class WorkspaceStore:
     def commit_evidence_meaning_revision(
         self,
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         record: EvidenceItemRevision,
         sources: Sequence[Mapping[str, Any]],
         interpreted_inputs: Sequence[Mapping[str, Any]] = (),
@@ -33982,6 +36159,7 @@ class WorkspaceStore:
         command_id: str,
         actor: str,
         expected_canonical_authority_digest: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         """Commit one independently correctable Evidence meaning."""
 
@@ -33991,6 +36169,7 @@ class WorkspaceStore:
             expected_head_payload_digest=expected_head_payload_digest,
         )
         return self._apply_successor_storage_command(
+            participant_authority=participant_authority,
             family=RevisionCommandFamily.EVIDENCE,
             lease=lease,
             command_id=command_id,
@@ -34014,13 +36193,14 @@ class WorkspaceStore:
     def commit_candidate_a1_triage_revision(
         self,
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         record: CandidateA1TriageRecord,
         source: Mapping[str, Any],
         lease: WriterLease,
         command_id: str,
         actor: str,
         expected_canonical_authority_digest: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         """Commit one immutable independent triage finding for one exact A1."""
 
@@ -34131,15 +36311,14 @@ class WorkspaceStore:
             "interpreted_inputs": [],
         }
         return self._apply_successor_storage_command(
+            participant_authority=participant_authority,
             family=RevisionCommandFamily.EVIDENCE,
             lease=lease,
             command_id=_require_text(command_id, "command_id"),
             actor=_require_text(actor, "actor"),
             command_kind=_CANDIDATE_A1_TRIAGE_COMMAND_KIND,
-            executive_epoch_id=_require_text(
-                executive_epoch_id,
-                "executive_epoch_id",
-            ),
+            executive_epoch_id=(None if participant_authority is not None else
+                _require_text(executive_epoch_id, "executive_epoch_id")),
             request={
                 "evidence_id": evidence.evidence_id,
                 "semantic_payload_digest": canonical_payload(semantic_payload).sha256,
@@ -34163,13 +36342,14 @@ class WorkspaceStore:
     def _commit_complete_claim_admission_record(
         self,
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         record: AdmissionCaseRecord | AdmissionReviewRecord | AdmissionDecisionRecord,
         source: Mapping[str, Any] | None,
         lease: WriterLease,
         command_id: str,
         actor: str,
         expected_canonical_authority_digest: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         if type(record) not in {
             AdmissionCaseRecord,
@@ -34286,12 +36466,14 @@ class WorkspaceStore:
             "interpreted_inputs": [],
         }
         return self._apply_successor_storage_command(
+            participant_authority=participant_authority,
             family=RevisionCommandFamily.EVIDENCE,
             lease=lease,
             command_id=_require_text(command_id, "command_id"),
             actor=_require_text(actor, "actor"),
             command_kind=command_kind,
-            executive_epoch_id=_require_text(executive_epoch_id, "executive_epoch_id"),
+            executive_epoch_id=(None if participant_authority is not None else
+                _require_text(executive_epoch_id, "executive_epoch_id")),
             request={
                 "evidence_id": evidence.evidence_id,
                 "semantic_payload_digest": canonical_payload(semantic_payload).sha256,
@@ -34315,14 +36497,16 @@ class WorkspaceStore:
     def commit_complete_claim_admission_case(
         self,
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         record: AdmissionCaseRecord,
         lease: WriterLease,
         command_id: str,
         actor: str,
         expected_canonical_authority_digest: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         return self._commit_complete_claim_admission_record(
+            participant_authority=participant_authority,
             executive_epoch_id=executive_epoch_id,
             record=record,
             source=None,
@@ -34335,15 +36519,17 @@ class WorkspaceStore:
     def commit_complete_claim_admission_review(
         self,
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         record: AdmissionReviewRecord,
         source: Mapping[str, Any],
         lease: WriterLease,
         command_id: str,
         actor: str,
         expected_canonical_authority_digest: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         return self._commit_complete_claim_admission_record(
+            participant_authority=participant_authority,
             executive_epoch_id=executive_epoch_id,
             record=record,
             source=source,
@@ -34356,15 +36542,17 @@ class WorkspaceStore:
     def commit_complete_claim_admission_decision(
         self,
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         record: AdmissionDecisionRecord,
         source: Mapping[str, Any],
         lease: WriterLease,
         command_id: str,
         actor: str,
         expected_canonical_authority_digest: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         return self._commit_complete_claim_admission_record(
+            participant_authority=participant_authority,
             executive_epoch_id=executive_epoch_id,
             record=record,
             source=source,
@@ -34832,7 +37020,7 @@ class WorkspaceStore:
                         transition_body["capture_coverage_entry_count"] = (
                             coverage_commitment.entry_count
                         )
-                    if int(metadata["schema_version"]) == 12:
+                    if int(metadata["schema_version"]) in {12, 13}:
                         transition_body["owner_content_index"] = dict(
                             _owner_content_binding_at_cut(
                                 connection, project_id=self.project_id,
@@ -34914,7 +37102,7 @@ class WorkspaceStore:
                                 command_id,
                             ),
                         )
-                    if int(metadata["schema_version"]) == 12:
+                    if int(metadata["schema_version"]) in {12, 13}:
                         connection.execute(
                             "UPDATE transition_journal SET owner_content_index_json = ? WHERE command_id = ?",
                             (canonical_payload(transition_body["owner_content_index"]).text, command_id),
@@ -35393,12 +37581,12 @@ class WorkspaceStore:
     def commit_capture_scope_annotation_revision(
         self,
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         annotation_id: str,
         capture_id: str,
         exact_scope: Mapping[str, Any],
         lifecycle: str,
-        created_epoch_id: str,
+        created_epoch_id: str | None,
         expected_head_revision: int | None,
         expected_head_payload_digest: str | None,
         dependency_heads: Mapping[str, tuple[int, str]] | None = None,
@@ -35406,13 +37594,16 @@ class WorkspaceStore:
         command_id: str,
         actor: str,
         expected_canonical_authority_digest: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         """Revise the optional exact-scope neutral-material resurfacing annotation."""
 
         annotation_id = _require_text(annotation_id, "annotation_id")
         capture_id = _require_text(capture_id, "capture_id")
-        created_epoch_id = _require_text(created_epoch_id, "created_epoch_id")
-        if _require_text(executive_epoch_id, "executive_epoch_id") != created_epoch_id:
+        if participant_authority is not None:
+            if created_epoch_id is not None or executive_epoch_id is not None:
+                raise ValueError("participant annotation cannot impersonate an Executive Epoch")
+        elif _require_text(executive_epoch_id, "executive_epoch_id") != _require_text(created_epoch_id, "created_epoch_id"):
             raise ValueError(
                 "capture annotation created_epoch_id differs from its active Executive Epoch"
             )
@@ -35459,6 +37650,7 @@ class WorkspaceStore:
             ),
         )
         return self._apply_successor_storage_command(
+            participant_authority=participant_authority,
             family=RevisionCommandFamily.CAPTURE,
             lease=lease,
             command_id=command_id,
@@ -35526,7 +37718,7 @@ class WorkspaceStore:
                 "revision": selected_revision,
                 "annotation_kind": str(row["annotation_kind"]),
                 "created_actor": str(row["created_actor"]),
-                "created_epoch_id": str(row["created_epoch_id"]),
+                "created_epoch_id": row["created_epoch_id"],
                 "created_at": str(row["created_at"]),
                 "payload_digest": str(row["payload_digest"]),
             }
@@ -35556,11 +37748,12 @@ class WorkspaceStore:
         return tuple(result)
 
     def commit_scientific_context_publication(
-        self, *, executive_epoch_id: str, mission_id: str,
+        self, *, executive_epoch_id: str | None, mission_id: str,
         updates: Sequence[Any], exposure_required: Sequence[Mapping[str, Any]],
         evidence: Any = None, request_sha256: str,
         lease: WriterLease, command_id: str, actor: str,
         expected_canonical_authority_digest: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         """Publish explicit scientific meaning using the existing sole writer.
 
@@ -35624,7 +37817,12 @@ class WorkspaceStore:
             if type(evidence) is not EvidenceMeaningRecord:
                 raise TypeError("paired publication requires prepared ordinary Evidence meaning")
             evidence.verify_prepared()
-            if evidence._authority is None or evidence._authority.executive_epoch_id != executive_epoch_id:
+            if evidence._authority is None:
+                raise ValueError("paired Evidence lacks its authoring authority")
+            if participant_authority is not None:
+                if evidence._authority.to_mapping().get("binding") != participant_authority.get("binding"):
+                    raise ValueError("paired Evidence differs from publication participant")
+            elif evidence._authority.executive_epoch_id != executive_epoch_id:
                 raise ValueError("paired Evidence authority differs from publication Epoch")
             meaning, evidence_auxiliary, advance = self._prepare_evidence_meaning_projection(
                 record=evidence.evidence,
@@ -35666,6 +37864,7 @@ class WorkspaceStore:
                     "semantic_noop": not writes and not auxiliary}
         receipt = _scientific_receipt_from_semantic(semantic, request_sha256=request_sha256)
         return self._apply_successor_storage_command(
+            participant_authority=participant_authority,
             family=RevisionCommandFamily.CONTEXT, lease=lease, command_id=command_id,
             actor=actor, command_kind="commit_scientific_context_publication",
             executive_epoch_id=executive_epoch_id, request={"request_sha256": request_sha256, "publication": semantic},
@@ -35705,7 +37904,7 @@ class WorkspaceStore:
     def commit_context_revision(
         self,
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         context_id: str,
         payload: Mapping[str, Any],
         expected_head_revision: int | None,
@@ -35715,6 +37914,7 @@ class WorkspaceStore:
         command_id: str,
         actor: str,
         expected_canonical_authority_digest: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         """Commit one first-class Context revision with only adopted head dependencies."""
 
@@ -35732,6 +37932,7 @@ class WorkspaceStore:
         )
         semantic_payload = deep_thaw(payload)
         return self._apply_successor_storage_command(
+            participant_authority=participant_authority,
             family=RevisionCommandFamily.CONTEXT,
             lease=lease,
             command_id=command_id,
@@ -35831,7 +38032,7 @@ class WorkspaceStore:
     def _commit_successor_direct_owner_revision(
         self,
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         kind: IdentityKind,
         mission_id: str,
         identity: str,
@@ -35846,6 +38047,7 @@ class WorkspaceStore:
         request_extension: Mapping[str, Any] | None = None,
         auxiliary_writes: Sequence[AuxiliaryWrite] = (),
         evidence_head_advances: Sequence[EvidenceHeadAdvance] = (),
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         family, command_kind, identity_field = _SUCCESSOR_DIRECT_OWNER_SPECS[kind]
         mission_id = _require_text(mission_id, "mission_id")
@@ -35880,6 +38082,7 @@ class WorkspaceStore:
         if request_extension is not None:
             request.update(deep_thaw(request_extension))
         return self._apply_successor_storage_command(
+            participant_authority=participant_authority,
             family=family,
             lease=lease,
             command_id=command_id,
@@ -36344,7 +38547,7 @@ class WorkspaceStore:
                 metadata = self._metadata(connection)
                 _require_mission_host_store_cut(metadata, cut)
                 tail = _validated_writer_epoch_tail(connection, project_id=self.project_id)
-                if (int(metadata["schema_version"]) != 12 or int(metadata["root_digest_version"]) != 6
+                if (int(metadata["schema_version"]) not in {12, 13} or int(metadata["root_digest_version"]) != 6
                     or metadata["lifecycle"] != "quiesced" or metadata["current_writer_epoch"] is not None
                     or not _scientific_initialization_same_principal_custody(
                         connection, project_id=self.project_id, writer=tail, owner=owner, cut=cut,
@@ -36768,7 +38971,7 @@ class WorkspaceStore:
     def commit_formal_session_revision(
         self,
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         mission_id: str,
         session_id: str,
         payload: Mapping[str, Any],
@@ -36779,6 +38982,7 @@ class WorkspaceStore:
         command_id: str,
         actor: str,
         expected_canonical_authority_digest: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         """Commit one conditional formal Session without taking Attempt ownership."""
 
@@ -36822,6 +39026,7 @@ class WorkspaceStore:
                     "formal Session Store history is limited to open then terminal"
                 )
         return self._commit_successor_direct_owner_revision(
+            participant_authority=participant_authority,
             executive_epoch_id=executive_epoch_id,
             kind=IdentityKind.SESSION,
             mission_id=mission_id,
@@ -36839,7 +39044,7 @@ class WorkspaceStore:
     def commit_candidate_revision(
         self,
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         mission_id: str,
         candidate_id: str,
         payload: Mapping[str, Any],
@@ -36851,6 +39056,7 @@ class WorkspaceStore:
         command_id: str,
         actor: str,
         expected_canonical_authority_digest: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         """Commit one Candidate revision without a Mission aggregate transition."""
 
@@ -36888,11 +39094,13 @@ class WorkspaceStore:
                                 row=row, allow_legacy_fallback=True,
                             )
                             historical_replay = origin == int(result["project_commit_no"])
-        if material.get("schema_version") != 4 and not historical_replay:
+        if material.get("schema_version") not in {4, 5} and not historical_replay:
             raise WorkspaceIntegrityError(
-                "current Candidate writes require Candidate-v4; Candidate-v2/v3 are "
+                "current Candidate writes require Candidate-v4/v5; Candidate-v2/v3 are "
                 "historical read/recovery material only"
             )
+        if participant_authority is not None and material.get("schema_version") != 5 and not historical_replay:
+            raise WorkspaceIntegrityError("participant Candidate writes require truthful Candidate-v5 provenance")
         required_a1: Mapping[str, Any] | None = None
         validation = validate_candidate_revision(material)
         if not validation.ok:
@@ -36934,6 +39142,7 @@ class WorkspaceStore:
                 ),
             )
         return self._commit_successor_direct_owner_revision(
+            participant_authority=participant_authority,
             executive_epoch_id=executive_epoch_id,
             kind=IdentityKind.CANDIDATE,
             mission_id=mission_id,
@@ -36958,7 +39167,7 @@ class WorkspaceStore:
     def commit_branch_revision(
         self,
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         mission_id: str,
         branch_id: str,
         payload: Mapping[str, Any],
@@ -36969,10 +39178,12 @@ class WorkspaceStore:
         command_id: str,
         actor: str,
         expected_canonical_authority_digest: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         """Commit one Branch revision without changing Candidate or Strategy."""
 
         return self._commit_successor_direct_owner_revision(
+            participant_authority=participant_authority,
             executive_epoch_id=executive_epoch_id,
             kind=IdentityKind.BRANCH,
             mission_id=mission_id,
@@ -36990,7 +39201,7 @@ class WorkspaceStore:
     def commit_strategy_revision(
         self,
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         mission_id: str,
         strategy_id: str,
         payload: Mapping[str, Any],
@@ -37001,10 +39212,12 @@ class WorkspaceStore:
         command_id: str,
         actor: str,
         expected_canonical_authority_digest: str,
+        participant_authority: Mapping[str, Any] | None = None,
     ) -> CommandOutcome:
         """Commit the Mission-wide Strategy owner without changing any Branch."""
 
         return self._commit_successor_direct_owner_revision(
+            participant_authority=participant_authority,
             executive_epoch_id=executive_epoch_id,
             kind=IdentityKind.STRATEGY,
             mission_id=mission_id,
@@ -37482,7 +39695,7 @@ class WorkspaceStore:
             )
         if (
             not writes and not auxiliary_writes and not evidence_head_advances
-            and command_kind != "commit_scientific_context_publication"
+            and command_kind not in {"commit_scientific_context_publication", "commit_mission_organization_operation"}
         ):
             raise ValueError(
                 "a workspace command must contain a revision or auxiliary write"
@@ -37637,6 +39850,8 @@ class WorkspaceStore:
                             and isinstance(semantic_subject, Mapping)
                         ):
                             replay_mission_id = semantic_subject.get("mission_id")
+                        if replay_mission_id is None and successor_source.participant_authority is not None:
+                            replay_mission_id = successor_source.participant_authority["mission_id"]
                         if replay_mission_id is None:
                             replay_epoch_id = successor_source.executive_epoch_id
                             replay_chain = (
@@ -37803,7 +40018,7 @@ class WorkspaceStore:
                     if successor_source.command_kind in _STOPPED_SCIENTIFIC_COMMAND_KINDS:
                         tail = _validated_writer_epoch_tail(connection, project_id=self.project_id)
                         semantic = successor_source.semantic_payload
-                        if (int(claim_metadata["schema_version"]) != 12
+                        if (int(claim_metadata["schema_version"]) not in {12, 13}
                             or int(claim_metadata["root_digest_version"]) != 6
                             or not _scientific_initialization_same_principal_custody(
                                 connection, project_id=self.project_id, writer=tail,
@@ -38058,7 +40273,7 @@ class WorkspaceStore:
                     and not planned and not prepared_auxiliary
                 )
                 _validate_scientific_publication_transaction(self, connection, successor_source)
-                if successor_semantic_noop and command_kind != "commit_scientific_context_publication":
+                if successor_semantic_noop and command_kind not in {"commit_scientific_context_publication", "commit_mission_organization_operation"}:
                     self._validate_current_successor_candidate_a1(
                         connection,
                         source=successor_source,
@@ -38225,7 +40440,7 @@ class WorkspaceStore:
                 )
                 owner_content_delta = None
                 owner_content_descriptor = None
-                if int(metadata["schema_version"]) == 12:
+                if int(metadata["schema_version"]) in {12, 13}:
                     from .owner_content_access import prepare_owner_content_delta
 
                     if not owner_content_current_root_storage(str(metadata["application_version"])):
@@ -38359,7 +40574,11 @@ class WorkspaceStore:
                         continue
                     connection.execute(
                         f"INSERT INTO {auxiliary.table.value}({columns_sql}) "
-                        f"VALUES ({placeholders})",
+                        f"VALUES ({placeholders})"
+                        + (" ON CONFLICT(mission_id,record_kind,record_id) DO UPDATE SET "
+                           "revision=excluded.revision,payload_digest=excluded.payload_digest,"
+                           "project_commit_no=excluded.project_commit_no"
+                           if auxiliary.table is AuxiliaryTable.MISSION_ORGANIZATION_HEAD else ""),
                         values_tuple,
                     )
                 coverage_changes = (
@@ -38524,7 +40743,7 @@ class WorkspaceStore:
                     transition_body["capture_coverage_entry_count"] = (
                         coverage_commitment.entry_count
                     )
-                if int(metadata["schema_version"]) == 12:
+                if int(metadata["schema_version"]) in {12, 13}:
                     from .owner_content_access import _index, apply_owner_content_delta, with_capture_projection_changes
                     from .owner_content_capture import capture_projection_changes
 
@@ -38618,7 +40837,7 @@ class WorkspaceStore:
                     project_commit_no=commit_no,
                     created_at=now,
                 )
-                if int(metadata["schema_version"]) == 12:
+                if int(metadata["schema_version"]) in {12, 13}:
                     connection.execute(
                         "UPDATE transition_journal SET owner_content_index_json = ? WHERE command_id = ?",
                         (canonical_payload(owner_content_descriptor).text, command_id),
@@ -38673,7 +40892,7 @@ class WorkspaceStore:
                 )
                 if successor_source.command_kind in _STOPPED_SCIENTIFIC_COMMAND_KINDS:
                     self._release_writer_in_transaction(connection, effective_lease, lifecycle="quiesced", now=now)
-                if int(metadata["schema_version"]) == 12:
+                if int(metadata["schema_version"]) in {12, 13}:
                     # Prior-journal consumers are finished and the successor
                     # descriptor/head is published inside this transaction.
                     # Retire only now, before the same atomic SQLite COMMIT.
@@ -38818,7 +41037,7 @@ class WorkspaceStore:
         )
 
         required_a1: Mapping[str, Any] | None = None
-        if candidate.get("schema_version") in {2, 3, 4}:
+        if candidate.get("schema_version") in {2, 3, 4, 5}:
             validation = validate_candidate_revision(candidate)
             if not validation.ok:
                 assert validation.failure is not None
@@ -39665,6 +41884,7 @@ class WorkspaceStore:
                 _journal_origin_project_id=self.project_id,
                 _allow_sealed_delete=True,
             )
+            source_kind = "recovery" if schema.schema_version == 13 else "checkpoint"
             if (
                 metadata is None
                 or str(metadata["project_id"]) != self.project_id
@@ -39678,16 +41898,16 @@ class WorkspaceStore:
                 or metadata["current_writer_epoch"] is not None
                 or tail is None
                 or str(tail["lifecycle"]) != "quiesced"
-                or checkpoint is None
+                or (source_kind == "checkpoint" and checkpoint is None)
             ):
                 raise CheckpointSourceError(
                     "checkpoint_source_invalid",
-                    "checkpoint source is not one quiesced direct-Mission checkpoint cut",
+                    "source is not one quiesced direct-Mission recovery cut",
                 )
-            checkpoint_id = checkpoint.get("checkpoint_id")
-            checkpoint_sha256 = checkpoint.get("payload_digest")
-            checkpoint_commit = checkpoint.get("project_commit_no")
-            if (
+            checkpoint_id = checkpoint.get("checkpoint_id") if checkpoint is not None else None
+            checkpoint_sha256 = checkpoint.get("payload_digest") if checkpoint is not None else None
+            checkpoint_commit = checkpoint.get("project_commit_no") if checkpoint is not None else None
+            if checkpoint is not None and (
                 not isinstance(checkpoint_id, str)
                 or not checkpoint_id
                 or not isinstance(checkpoint_sha256, str)
@@ -39731,6 +41951,7 @@ class WorkspaceStore:
             migration_digest=schema.migration_digest,
             schema_object_digest=schema.schema_object_digest,
             byte_length=pin[2],
+            source_kind=source_kind,
         )
         self._checkpoint_source_file_identity(path, expected=file_identity)
         if state == "claimed" and require_claimed_read_only:
@@ -39818,21 +42039,25 @@ class WorkspaceStore:
         *,
         lease: WriterLease,
         mission_id: str,
-        checkpoint_id: str,
-        checkpoint_sha256: str,
+        checkpoint_id: str | None,
+        checkpoint_sha256: str | None,
         expected_project_commit: int,
         expected_root_digest: str,
         expected_canonical_authority_digest: str,
+        source_kind: str = "checkpoint",
         _connection_override: sqlite3.Connection | None = None,
     ) -> None:
         if not isinstance(mission_id, str) or not mission_id:
             raise ValueError("checkpoint source Mission identity is required")
-        if not isinstance(checkpoint_id, str) or not checkpoint_id:
-            raise ValueError("checkpoint source checkpoint identity is required")
-        if not isinstance(checkpoint_sha256, str) or re.fullmatch(
-            r"[0-9a-f]{64}", checkpoint_sha256
-        ) is None:
-            raise ValueError("checkpoint source checkpoint digest must be lowercase SHA-256")
+        if source_kind not in {"checkpoint", "recovery"}:
+            raise ValueError("source handoff kind is unsupported")
+        if source_kind == "checkpoint":
+            if not isinstance(checkpoint_id, str) or not checkpoint_id:
+                raise ValueError("checkpoint source checkpoint identity is required")
+            if not isinstance(checkpoint_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", checkpoint_sha256) is None:
+                raise ValueError("checkpoint source checkpoint digest must be lowercase SHA-256")
+        elif checkpoint_id is not None or checkpoint_sha256 is not None:
+            raise ValueError("operational recovery handoff cannot select a scientific checkpoint")
         connection_scope = (
             self._connection(read_only=True)
             if _connection_override is None
@@ -39847,6 +42072,19 @@ class WorkspaceStore:
                 expected_root_digest=expected_root_digest,
                 expected_canonical_authority_digest=expected_canonical_authority_digest,
             )
+            if source_kind == "recovery":
+                if (int(metadata["schema_version"]) != 13
+                        or not is_direct_mission_generation(int(metadata["schema_version"]),
+                            int(metadata["root_digest_version"]), str(metadata["operating_mode"]))
+                        or str(metadata["root_identity"]) != self.paths.root_identity
+                        or _typed_head_from_connection(connection,
+                            TypedWorkspaceId(IdentityKind.MISSION, mission_id)) is None):
+                    raise CheckpointSourceError("checkpoint_source_invalid",
+                        "operational recovery requires the selected continuing Mission Store")
+                return
+            if int(metadata["schema_version"]) == 13:
+                raise CheckpointSourceError("checkpoint_source_invalid",
+                    "continuing Mission recovery cannot be triggered as a scientific checkpoint")
             checkpoint = _latest_mission_checkpoint_from_connection(
                 connection,
                 mission_id,
@@ -39870,11 +42108,12 @@ class WorkspaceStore:
         *,
         lease: WriterLease,
         mission_id: str,
-        checkpoint_id: str,
-        checkpoint_sha256: str,
+        checkpoint_id: str | None,
+        checkpoint_sha256: str | None,
         expected_project_commit: int,
         expected_root_digest: str,
         expected_canonical_authority_digest: str,
+        source_kind: str = "checkpoint",
     ) -> Iterator[sqlite3.Connection]:
         """Linearize one handoff writer proof against every SQLite transition.
 
@@ -39900,6 +42139,7 @@ class WorkspaceStore:
                     expected_canonical_authority_digest=(
                         expected_canonical_authority_digest
                     ),
+                    source_kind=source_kind,
                     _connection_override=connection,
                 )
                 yield connection
@@ -39918,6 +42158,7 @@ class WorkspaceStore:
                     expected_canonical_authority_digest=(
                         expected_canonical_authority_digest
                     ),
+                    source_kind=source_kind,
                     _connection_override=connection,
                 )
                 connection.execute("COMMIT")
@@ -39933,11 +42174,12 @@ class WorkspaceStore:
         successor_owner: str,
         successor_creation_basis: str,
         mission_id: str,
-        checkpoint_id: str,
-        checkpoint_sha256: str,
+        checkpoint_id: str | None,
+        checkpoint_sha256: str | None,
         expected_project_commit: int,
         expected_root_digest: str,
         expected_canonical_authority_digest: str,
+        source_kind: str = "checkpoint",
     ) -> WriterLease:
         """Reissue only the exact successor from an ambiguously returned claim."""
 
@@ -39951,6 +42193,7 @@ class WorkspaceStore:
             mission_id=mission_id,
             checkpoint_id=checkpoint_id,
             checkpoint_sha256=checkpoint_sha256,
+            source_kind=source_kind,
             expected_project_commit=expected_project_commit,
             expected_root_digest=expected_root_digest,
             expected_canonical_authority_digest=(
@@ -40408,13 +42651,50 @@ class WorkspaceStore:
                 * int(connection.execute("PRAGMA page_size").fetchone()[0])
             )
 
+    def publish_recovery_source_handoff(
+        self, *, lease: WriterLease, mission_id: str,
+        expected_project_commit: int, expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+        successor_owner: str | None = None,
+        successor_creation_basis: str | None = None,
+        recovery_source_acquired: Callable[[], None] | None = None,
+        recovery_source_cancelled: Callable[[], bool] | None = None,
+        recovery_source_progress: Callable[[str, int, int], None] | None = None,
+        recovery_source_publication_ready: Callable[[Mapping[str, Any]], None] | None = None,
+        fault_hook: Callable[[str, Path, Any], None] | None = None,
+    ) -> CheckpointSourceHandoffResult:
+        """Acquire one operational cut without ending or transferring research.
+
+        The Host serializes acquisition with shared Store mutations. The pinned
+        read and short writer release/reclaim are the same qualified source
+        mechanism; bulk publication follows acquisition outside that queue.
+        This does not create a scientific checkpoint or an organization event.
+        """
+        if not sys.platform.startswith("linux"):
+            raise CheckpointSourceError("checkpoint_source_atomic_unavailable",
+                "operational recovery requires the Linux anchored source owner")
+        return self.publish_checkpoint_source_handoff(
+            lease=lease, mission_id=mission_id, checkpoint_id=None, checkpoint_sha256=None,
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            successor_owner=lease.owner if successor_owner is None else successor_owner,
+            successor_creation_basis=(
+                f"recovery-source:{expected_project_commit}:{expected_root_digest}"
+                if successor_creation_basis is None else successor_creation_basis),
+            checkpoint_source_acquired=(recovery_source_acquired or (lambda: None)),
+            checkpoint_source_cancelled=recovery_source_cancelled,
+            checkpoint_source_progress=recovery_source_progress,
+            checkpoint_source_publication_ready=recovery_source_publication_ready,
+            fault_hook=fault_hook, _source_kind="recovery")
+
     def publish_checkpoint_source_handoff(
         self,
         *,
         lease: WriterLease,
         mission_id: str,
-        checkpoint_id: str,
-        checkpoint_sha256: str,
+        checkpoint_id: str | None,
+        checkpoint_sha256: str | None,
         expected_project_commit: int,
         expected_root_digest: str,
         expected_canonical_authority_digest: str,
@@ -40424,6 +42704,8 @@ class WorkspaceStore:
         checkpoint_source_acquired: Callable[[], None] | None = None,
         checkpoint_source_cancelled: Callable[[], bool] | None = None,
         checkpoint_source_progress: Callable[[str, int, int], None] | None = None,
+        checkpoint_source_publication_ready: Callable[[Mapping[str, Any]], None] | None = None,
+        _source_kind: str = "checkpoint",
     ) -> CheckpointSourceHandoffResult:
         """Publish one DB cut or prove a contended pre-release skip is safe.
 
@@ -40444,6 +42726,7 @@ class WorkspaceStore:
             mission_id=mission_id,
             checkpoint_id=checkpoint_id,
             checkpoint_sha256=checkpoint_sha256,
+            source_kind=_source_kind,
             expected_project_commit=expected_project_commit,
             expected_root_digest=expected_root_digest,
             expected_canonical_authority_digest=expected_canonical_authority_digest,
@@ -40461,6 +42744,7 @@ class WorkspaceStore:
             checkpoint_source_acquired()
 
         def writer_proof_scope(**parameters):
+            parameters["source_kind"] = _source_kind
             if acquired_response:
                 from .checkpoint_source_snapshot import successor_writer_scope
                 return successor_writer_scope(self, **parameters)
@@ -40500,7 +42784,8 @@ class WorkspaceStore:
                 )
                 return CheckpointSourceHandoffResult(
                     status="snapshot_skipped_writer_preserved",
-                    checkpoint_completed=True,
+                    checkpoint_completed=(_source_kind == "checkpoint"),
+                    source_kind=_source_kind,
                     source=None,
                     successor_lease=None,
                     preserved_lease=lease,
@@ -40578,7 +42863,9 @@ class WorkspaceStore:
                     acquired=source_acquired,
                     cancelled=checkpoint_source_cancelled,
                     progress=checkpoint_source_progress,
+                    publication_ready=checkpoint_source_publication_ready,
                     fault_hook=fault_hook,
+                    source_kind=_source_kind,
                     mission_id=mission_id, checkpoint_id=checkpoint_id,
                     checkpoint_sha256=checkpoint_sha256,
                     expected_project_commit=expected_project_commit,
@@ -40616,6 +42903,7 @@ class WorkspaceStore:
                     successor = (
                         self._reissue_checkpoint_source_successor_after_ambiguous_claim(
                             predecessor_lease=lease,
+                            source_kind=_source_kind,
                             successor_owner=successor_owner,
                             successor_creation_basis=successor_creation_basis,
                             mission_id=mission_id,
@@ -40669,7 +42957,8 @@ class WorkspaceStore:
                 elapsed_ms = max(0, int((perf_counter() - handoff_started) * 1000))
                 return CheckpointSourceHandoffResult(
                     status="capture_failed_writer_reacquired",
-                    checkpoint_completed=True,
+                    checkpoint_completed=(_source_kind == "checkpoint"),
+                    source_kind=_source_kind,
                     source=None,
                     successor_lease=successor,
                     database_bytes=database_bytes,
@@ -40731,7 +43020,8 @@ class WorkspaceStore:
             elapsed_ms = max(0, int((perf_counter() - handoff_started) * 1000))
             return CheckpointSourceHandoffResult(
                 status="published",
-                checkpoint_completed=True,
+                checkpoint_completed=(_source_kind == "checkpoint"),
+                source_kind=_source_kind,
                 source=captured,
                 successor_lease=successor,
                 database_bytes=captured.byte_length,
@@ -40962,6 +43252,8 @@ class WorkspaceStore:
 
     @staticmethod
     def _checkpoint_source_claim_id(source: WorkspaceCheckpointSourceMetadata) -> str:
+        if source.source_kind == "recovery":
+            return f"asr0a.recovery-{source.project_commit}-{source.root_digest}"
         return (
             f"asr0a.checkpoint-{source.checkpoint_project_commit}-"
             f"{source.checkpoint_sha256}"
@@ -41033,6 +43325,7 @@ class WorkspaceStore:
                     connection,
                     mission_id,
                 )
+                recovery_mode = int(metadata["schema_version"]) == 13
                 current = deep_freeze(
                     {
                         "project_commit": int(metadata["current_project_commit"]),
@@ -41050,6 +43343,14 @@ class WorkspaceStore:
                         ),
                     )
                 )
+
+                if recovery_mode:
+                    current = deep_freeze({
+                        "project_commit": int(metadata["current_project_commit"]),
+                        "root_digest": str(metadata["current_root_digest"]),
+                        "canonical_authority_digest": str(metadata["canonical_authority_digest"]),
+                        "source_root_identity": str(metadata["root_identity"]),
+                    })
 
             latest_path = self._checkpoint_source_path(claimed=False)
             claimed_path = self._checkpoint_source_path(claimed=True)
@@ -41121,6 +43422,25 @@ class WorkspaceStore:
                     checkpoint_sha256=source.checkpoint_sha256,
                     checkpoint_project_commit=source.checkpoint_project_commit,
                 )
+
+            if recovery_mode:
+                def source_cut(source: WorkspaceCheckpointSourceMetadata | None):
+                    if source is None:
+                        return None
+                    return {"source_kind": source.source_kind,
+                        "recovery_cut": source.recovery_cut,
+                        "historical_checkpoint": source.historical_checkpoint}
+
+                return deep_freeze({
+                    "schema_version": "mathematical_research.asr0a_preflight_owner.v2",
+                    "mission_id": mission_id,
+                    "current": current,
+                    "historical_checkpoint": latest_checkpoint,
+                    "unclaimed_source": source_cut(latest_source),
+                    "claimed_source": (None if claimed_source is None else {
+                        "claim_id": claimed_source.claim_id,
+                        "source": source_cut(claimed_source)}),
+                })
 
             return deep_freeze(
                 {
@@ -41749,7 +44069,7 @@ class WorkspaceStore:
                 and audit.project_id == self.project_id
             )
             if (
-                int(metadata["schema_version"]) == 12
+                int(metadata["schema_version"]) in {12, 13}
                 and int(metadata["root_digest_version"]) == 6
                 and not active_audit
             ):
@@ -42147,7 +44467,7 @@ class WorkspaceStore:
                 raise StaleCommandError(
                     "Candidate A1 request belongs to another Mission"
                 )
-            if candidate.get("schema_version") in {2, 3, 4}:
+            if candidate.get("schema_version") in {2, 3, 4, 5}:
                 from .candidate_revision import (
                     candidate_a1_requirement,
                     validate_candidate_revision,
@@ -42218,10 +44538,13 @@ class WorkspaceStore:
             revision=revision,
         )
 
-    def read_candidate_author_root_thread(
+    def read_candidate_author_root_thread(self, candidate_ref: CandidateA1Ref) -> str:
+        return str(self.read_candidate_author_identity(candidate_ref)["native_thread_id"])
+
+    def read_candidate_author_identity(
         self,
         candidate_ref: CandidateA1Ref,
-    ) -> str:
+    ) -> Mapping[str, Any]:
         """Resolve the author root from exact persisted Candidate custody."""
 
         if type(candidate_ref) is not CandidateA1Ref:
@@ -42245,7 +44568,7 @@ class WorkspaceStore:
                 raise StaleCommandError(
                     "Candidate author lookup belongs to another Mission"
                 )
-            author = _candidate_author_root_thread(
+            author = _candidate_author_identity(
                 connection,
                 candidate,
                 candidate_revision=candidate_ref.revision,
@@ -42551,7 +44874,7 @@ class WorkspaceStore:
 
                 for row in rows:
                     candidate = loads_strict_json_object(str(row["payload_json"]))
-                    if candidate.get("schema_version") in {2, 3, 4}:
+                    if candidate.get("schema_version") in {2, 3, 4, 5}:
                         candidate_mission_id = candidate.get("mission_id")
                     else:
                         author = candidate.get("author")
@@ -42570,7 +44893,7 @@ class WorkspaceStore:
                             )
                     if candidate_mission_id != mission_id:
                         continue
-                    if candidate.get("schema_version") in {2, 3, 4}:
+                    if candidate.get("schema_version") in {2, 3, 4, 5}:
                         validation = validate_candidate_revision(candidate)
                         if not validation.ok:
                             assert validation.failure is not None
@@ -44499,7 +46822,7 @@ class WorkspaceStore:
                         root6_start_project_commit=root6_start,
                         journal_index=journal_index,
                     )
-                    if schema.schema_version == 12:
+                    if schema.schema_version in {12, 13}:
                         from .owner_content_access import verify_owner_content_relation
 
                         index_binding = _owner_content_binding_at_cut(

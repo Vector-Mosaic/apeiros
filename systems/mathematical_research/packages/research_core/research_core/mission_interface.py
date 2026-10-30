@@ -20,7 +20,7 @@ from .candidate_revision import (
     candidate_a1_requirement,
     candidate_complete_target_claim,
     commit_candidate_revision,
-    prepare_candidate_revision_v4,
+    prepare_candidate_revision,
     read_candidate_revision,
 )
 from .candidate_a1_triage import (
@@ -56,6 +56,8 @@ from .context_revision import (
     read_context_revision,
 )
 from .evidence_store import EvidenceCAS
+from .participant_authority import ParticipantAuthority, authority_actor, authority_store_kwargs
+from .participant_interface import ParticipantMissionInterfaceMixin
 from .formal_session import discover_formal_requests, read_formal_session_revision
 from .mission_executive import (
     DirectExecutiveEpochAuthority,
@@ -729,7 +731,7 @@ class CheckpointCommittedSourceHandoffError(RuntimeError):
         )
 
 
-class MissionInterface:
+class MissionInterface(ParticipantMissionInterfaceMixin):
     """Thin facade over one existing proof-neutral Mission workspace."""
 
     def __init__(
@@ -3402,7 +3404,7 @@ class MissionInterface:
     def _read_historical_strategy(
         self, identity: str, revision: int | None, *, project_commit_cut: int | None = None,
     ) -> tuple[Mapping[str, Any], int, str]:
-        if project_commit_cut is not None and self._store.read_metadata()["schema_version"] == 12:
+        if project_commit_cut is not None and self._store.read_metadata()["schema_version"] in {12, 13}:
             # Scientific history needs the selected payload and its authenticated
             # source origin, not the generic reader's whole-row provenance proof.
             # The indexed owner boundary also enforces the held cut and digest.
@@ -3742,7 +3744,7 @@ class MissionInterface:
                 identity, revision, project_commit_cut=project_commit_cut,
             )
             projected = self._historical_strategy_scientific_document(identity, document, indexed_content)
-        elif kind == "branch" and project_commit_cut is not None and self._store.read_metadata()["schema_version"] == 12:
+        elif kind == "branch" and project_commit_cut is not None and self._store.read_metadata()["schema_version"] in {12, 13}:
             selected = self._store.read_indexed_observation_owner(
                 mission_id=self._mission_id, kind=kind, identity=identity,
                 revision=revision, source_project_commit=project_commit_cut,
@@ -3862,7 +3864,7 @@ class MissionInterface:
                 ).record.document
             )
         if kind == "branch":
-            if project_commit_cut is not None and self._store.read_metadata()["schema_version"] == 12:
+            if project_commit_cut is not None and self._store.read_metadata()["schema_version"] in {12, 13}:
                 selected = self._store.read_indexed_observation_owner(
                     mission_id=self._mission_id, kind=kind, identity=identity,
                     revision=revision, source_project_commit=project_commit_cut,
@@ -4188,7 +4190,7 @@ class MissionInterface:
         with nullcontext():
             metadata = self._store.read_metadata()
             root6_history = int(metadata["root_digest_version"]) == 6
-            indexed_inventory = int(metadata["schema_version"]) == 12
+            indexed_inventory = int(metadata["schema_version"]) in {12, 13}
 
             if root6_history and not indexed_inventory and query_mode == "history_inventory" and revision_scope == "retained_history" and (
                 position == 0 or isinstance(position, str)
@@ -4900,7 +4902,7 @@ class MissionInterface:
         self,
         request: Mapping[str, Any],
         *,
-        executive_epoch_id: str,
+        executive_epoch_id: str | None,
         root_query_context: Mapping[str, Any] | None = None,
         checkpoint_source_acquired: Callable[[Mapping[str, Any]], None] | None = None,
         checkpoint_source_cancelled: Callable[[], bool] | None = None,
@@ -4908,6 +4910,7 @@ class MissionInterface:
         checkpoint_source_finalized: Callable[
             [str, int, CheckpointSourceHandoffResult], None
         ] | None = None,
+        _participant_authority: ParticipantAuthority | None = None,
     ) -> Mapping[str, Any]:
         """Execute one canonical executive judgment with mechanics owner-derived."""
 
@@ -4928,6 +4931,8 @@ class MissionInterface:
         operation = str(parsed["operation"])
         semantic_input = parsed["input"]
         try:
+            if _participant_authority is not None and operation == CHECKPOINT:
+                raise ValueError("continuing participants do not checkpoint a historical Executive Epoch")
             if operation == CHECKPOINT:
                 replayed_checkpoint = self._store.read_continuation_checkpoint(
                     executive_epoch_id=_require_text(
@@ -5073,6 +5078,7 @@ class MissionInterface:
                     result=root_retrieve(
                         self, semantic_input, executive_epoch_id=executive_epoch_id,
                         root_query_context=root_query_context,
+                        participant_authority=_participant_authority,
                     ),
                 )
             mission = self._require_mission()
@@ -5081,7 +5087,11 @@ class MissionInterface:
                     "mission_interface_mission_fenced",
                     "Mission is fenced or no longer effective.",
                 )
-            authority = self._direct_epoch_authority(executive_epoch_id)
+            authority = (
+                self._participant_authority(_participant_authority.binding)
+                if _participant_authority is not None
+                else self._direct_epoch_authority(executive_epoch_id)
+            )
             if authority is None:
                 raise MissionInterfaceError(
                     "executive_epoch_unavailable",
@@ -5090,7 +5100,8 @@ class MissionInterface:
             if operation == ORIENT:
                 return _semantic_result(
                     operation,
-                    result={"orientation": self.executive_orientation()},
+                    result={"orientation": self.participant_orientation(binding=authority.binding)
+                            if isinstance(authority, ParticipantAuthority) else self.executive_orientation()},
                 )
             if operation == RECORD_CONTEXT:
                 if semantic_input.get("mode") == "scientific":
@@ -5255,7 +5266,7 @@ class MissionInterface:
                     authority=authority,
                     record=context,
                     lease=self._writer_lease(),
-                    actor=_ACTOR,
+                    actor=authority_actor(authority, _ACTOR),
                     expected_head_revision=expected_revision,
                     expected_head_payload_digest=expected_digest,
                     command_id="semantic-context:"
@@ -5540,7 +5551,7 @@ class MissionInterface:
             ]
         if genealogy:
             candidate_kwargs["genealogy"] = genealogy
-        record = prepare_candidate_revision_v4(
+        record = prepare_candidate_revision(
             authority=authority,
             candidate_id=candidate_id,
             proposal_kind=semantic_input["proposal_kind"],
@@ -5557,7 +5568,7 @@ class MissionInterface:
             authority=authority,
             record=record,
             lease=self._writer_lease(),
-            actor=_ACTOR,
+            actor=authority_actor(authority, _ACTOR),
             expected_head_revision=None if current is None else current.revision,
             expected_head_payload_digest=(
                 None if current is None else current.payload_digest
@@ -5700,7 +5711,7 @@ class MissionInterface:
             authority=authority,
             prepared=prepared,
             lease=self._writer_lease(),
-            actor=_ACTOR,
+            actor=authority_actor(authority, _ACTOR),
             expected_dependency_heads=dependencies,
             command_id="semantic-branch:"
             + hashlib.sha256(canonical_json_bytes(parsed)).hexdigest(),
@@ -5720,11 +5731,15 @@ class MissionInterface:
     def _scientific_publication_identity(
         self, authority: DirectExecutiveEpochAuthority, request_binding: Mapping[str, Any],
     ) -> tuple[str, str]:
+        authorship = ({"participant_binding": deep_thaw(authority.binding)}
+                     if isinstance(authority, ParticipantAuthority) else
+                     {"executive_epoch_id": authority.executive_epoch_id})
         digest = hashlib.sha256(canonical_json_bytes({
-            "mission_id": self._mission_id, "executive_epoch_id": authority.executive_epoch_id,
+            "mission_id": self._mission_id, **authorship,
             "request": request_binding,
         })).hexdigest()
-        return f"scientific-publication:{digest}", digest
+        from .participant_operations import participant_command_id
+        return participant_command_id(f"scientific-publication:{digest}"), digest
 
     def _scientific_publication_replay(
         self, authority: DirectExecutiveEpochAuthority, request_binding: Mapping[str, Any],
@@ -5787,8 +5802,9 @@ class MissionInterface:
                 executive_epoch_id=authority.executive_epoch_id, mission_id=self._mission_id,
                 updates=tuple(updates), exposure_required=continuation["exposure_required"],
                 evidence=evidence, request_sha256=digest,
-                lease=self._writer_lease(), command_id=command_id, actor=_ACTOR,
+                lease=self._writer_lease(), command_id=command_id, actor=authority_actor(authority, _ACTOR),
                 expected_canonical_authority_digest=authority.canonical_authority_digest,
+                **authority_store_kwargs(authority),
             )
         except CommittedCommandAcknowledgementError as exc:
             raise MissionInterfaceError(
@@ -5868,6 +5884,8 @@ class MissionInterface:
         for index, consequence in enumerate(
             semantic_input.get("consequences", ())
         ):
+            from .participant_operations import select_participant_operation_unit
+            select_participant_operation_unit(f"consequence/{index}")
             try:
                 if consequence["kind"] == "evidence":
                     from .mission_operation_contract import validate_evidence_consequence_input
@@ -5955,7 +5973,7 @@ class MissionInterface:
                             self._store,
                             record=prepared,
                             lease=self._writer_lease(),
-                            actor=_ACTOR,
+                            actor=authority_actor(authority, _ACTOR),
                             command_id=(
                                 f"semantic-synthesis:{request_digest}:{index}"
                             ),
@@ -6138,7 +6156,7 @@ class MissionInterface:
             authority=authority,
             prepared=prepared,
             lease=self._writer_lease(),
-            actor=_ACTOR,
+            actor=authority_actor(authority, _ACTOR),
             expected_dependency_heads=dependencies,
             command_id="semantic-strategy:"
             + hashlib.sha256(canonical_json_bytes(parsed)).hexdigest(),
@@ -6226,7 +6244,7 @@ class MissionInterface:
             self._store,
             record=record,
             lease=self._writer_lease(),
-            actor=_ACTOR,
+            actor=authority_actor(authority, _ACTOR),
         )
         persisted = read_capture_scope_annotation(
             self._store, annotation_id=annotation_id
@@ -6268,6 +6286,30 @@ class MissionInterface:
             )
         normalized_channel = _require_text(channel, "adopted root material channel")
         exact_content = _require_text(content, "adopted root material content")
+        if isinstance(authority, ParticipantAuthority):
+            if native_lineage is not None:
+                raise ValueError("managed native material must be selected by its retained Capture identity; an authored parent/child claim cannot establish custody")
+            observation_digest = hashlib.sha256(canonical_json_bytes({
+                "domain": "mathematical_research.participant_adopted_material.v1",
+                "mission_id": self._mission_id, "binding": deep_thaw(authority.binding),
+                "channel": normalized_channel, "content": exact_content,
+            })).hexdigest()
+            record = prepare_raw_capture(
+                self._store, mission_id=self._mission_id, executive_epoch_id=None,
+                capture_kind="output", observation_id="participant-adopted:" + observation_digest,
+                assignment_id=authority.assignment_id or authority.native_thread_id,
+                provenance={"bridge": "participant_interpret_material", **deep_thaw(authority.binding),
+                            "responsibility_id": authority.responsibility_id,
+                            "assignment_id": authority.assignment_id,
+                            "declared_channel": normalized_channel},
+                artifacts=(RawCaptureArtifactInput(role="participant_adopted_material",
+                    logical_name="participant-adopted-" + observation_digest + ".txt",
+                    content_bytes=exact_content.encode("utf-8"), media_type="text/plain", encoding="utf-8"),),
+            )
+            commit_raw_capture(self._store, cas=self._cas, record=record,
+                               lease=self._writer_lease(), actor=authority_actor(authority, _ACTOR),
+                               participant_authority=authority)
+            return read_raw_capture(self._store, capture_id=record.capture_id)
         if native_lineage is not None:
             material_kind = _require_text(
                 native_lineage["material_kind"],
@@ -6332,7 +6374,7 @@ class MissionInterface:
                 cas=self._cas,
                 record=record,
                 lease=self._writer_lease(),
-                actor=_ACTOR,
+                actor=authority_actor(authority, _ACTOR),
             )
             return read_raw_capture(self._store, capture_id=record.capture_id)
         observation_digest = hashlib.sha256(
@@ -6375,7 +6417,7 @@ class MissionInterface:
             cas=self._cas,
             record=record,
             lease=self._writer_lease(),
-            actor=_ACTOR,
+            actor=authority_actor(authority, _ACTOR),
         )
         return read_raw_capture(self._store, capture_id=record.capture_id)
 
@@ -6508,7 +6550,7 @@ class MissionInterface:
             persisted = read_evidence_meaning(self._store, evidence_id=evidence_id,
                                               revision=int(reference["revision"]))
         else:
-            commit_evidence_meaning(self._store, record=record, lease=self._writer_lease(), actor=_ACTOR)
+            commit_evidence_meaning(self._store, record=record, lease=self._writer_lease(), actor=authority_actor(authority, _ACTOR))
             persisted = read_evidence_meaning(self._store, evidence_id=evidence_id)
         row = {
             "record_id": self._record_id("evidence", persisted.evidence_id),

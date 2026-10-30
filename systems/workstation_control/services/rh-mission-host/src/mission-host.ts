@@ -1985,7 +1985,7 @@ function requireCheckpointReference(value: unknown, label: string): JsonObject {
   return value
 }
 
-function requireAdmittedResult(
+export function requireAdmittedResult(
   value: unknown,
   expectedMissionId: string,
 ): JsonObject | null {
@@ -2580,7 +2580,7 @@ export function constructHostContinuity(snapshot: MissionHostSnapshot, hostState
   } as unknown as HostContinuity
 }
 
-function uniqueOwnerDelta(reconstruction: JsonObject, kind: 'mission' | 'strategy'): JsonObject {
+export function uniqueOwnerDelta(reconstruction: JsonObject, kind: 'mission' | 'strategy'): JsonObject {
   if (reconstruction.schema_version !== 'mathematical_research.mission_host_current_state.v2') {
     throw new Error('Host current state schema is unsupported')
   }
@@ -2595,7 +2595,7 @@ function uniqueOwnerDelta(reconstruction: JsonObject, kind: 'mission' | 'strateg
   }
 }
 
-function missionIsEffective(reconstruction: JsonObject): boolean {
+export function missionIsEffective(reconstruction: JsonObject): boolean {
   const summary = uniqueOwnerDelta(reconstruction, 'mission').summary
   if (
     !isRecord(summary) ||
@@ -2613,7 +2613,7 @@ function missionIsFenced(reconstruction: JsonObject): boolean {
     summary.effective === false && summary.fence_reason === 'revoked'
 }
 
-function missionLaunchContract(
+export function missionLaunchContract(
   reconstruction: JsonObject,
   config: MissionHostConfig,
 ): MissionLaunchContract {
@@ -2799,7 +2799,7 @@ function missionLaunchContract(
   }
 }
 
-function missionContinuationFromReconstruction(reconstruction: JsonObject): MissionContinuation {
+export function missionContinuationFromReconstruction(reconstruction: JsonObject): MissionContinuation {
   const summary = uniqueOwnerDelta(reconstruction, 'strategy').summary
   const continuation = isRecord(summary) ? summary.mission_continuation : null
   if (!['continue', 'pause', 'closeout'].includes(String(continuation))) {
@@ -2808,7 +2808,7 @@ function missionContinuationFromReconstruction(reconstruction: JsonObject): Miss
   return continuation as MissionContinuation
 }
 
-function currentOwnerReference(reconstruction: JsonObject, kind: 'mission' | 'strategy'): JsonObject {
+export function currentOwnerReference(reconstruction: JsonObject, kind: 'mission' | 'strategy'): JsonObject {
   return requireOwnerReference(
     uniqueOwnerDelta(reconstruction, kind).current_reference,
     `current ${kind} owner reference`,
@@ -2911,7 +2911,7 @@ function requireOpenCandidateA1Attention(
   }
 }
 
-function openCandidateA1References(reconstruction: JsonObject): OpenCandidateA1Attention[] {
+export function openCandidateA1References(reconstruction: JsonObject): OpenCandidateA1Attention[] {
   const openCandidateA1 = reconstruction.open_candidate_a1
   if (!Array.isArray(openCandidateA1)) {
     throw new Error('recovery opening has no OPEN Candidate A1 inventory')
@@ -3114,7 +3114,7 @@ function candidateA1AnchorSet(items: readonly OpenCandidateA1Attention[]): strin
   )
 }
 
-function openCandidateA1FromSemanticResult(result: JsonObject): OpenCandidateA1Attention | null {
+export function openCandidateA1FromSemanticResult(result: JsonObject): OpenCandidateA1Attention | null {
   if (result.operation !== 'record_candidate' || result.status !== 'completed') {
     return null
   }
@@ -3236,7 +3236,7 @@ function authorizationOnlyReconciliation(failureReason: string): DirectFailedEpo
   }
 }
 
-function attentionOperationId(event: string, ...identity: Array<string | number>): string {
+export function attentionOperationId(event: string, ...identity: Array<string | number>): string {
   return [
     'rh-mission',
     event,

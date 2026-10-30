@@ -1,0 +1,227 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+
+import type { JsonObject, OrganizationOperationRequest, ParticipantBinding } from './mission-bridge.js'
+import { ParticipantDirectionCustody } from './participant-directions.js'
+
+const author: ParticipantBinding = { participantId: 'executive-A1', executionId: 'execution-A1', nativeThreadId: 'native-A1' }
+const direction = (id = 'change-one'): OrganizationOperationRequest => ({ operation_id: id, operation: 'revise_assignment',
+  input: { assignment_id: 'researcher-assignment', expected_revision: 3, expected_payload_digest: 'a'.repeat(64),
+    instructions: 'Examine the averaged condition; retain the original uniform argument with its actual scope.', reason: 'The consumer changed.' } })
+const result = (id = 'change-one'): JsonObject => ({ operation_id: id, operation: 'revise_assignment', status: 'completed',
+  result: { assignment_id: 'researcher-assignment', revision: 4 }, changes: [{ record_kind: 'assignment', record_id: 'researcher-assignment', revision: 4 }] })
+const applied = () => ({ dispositions: [{ execution_id: 'researcher-execution', native_thread_id: 'researcher-native',
+  native_fence: 'acknowledged', direction_delivery: 'accepted', disposition: 'continue' }],
+  meaning: 'Native admission and input presentation are established; comprehension is not asserted.' })
+
+async function fixture(t: test.TestContext) {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-directions-'))
+  const directory = path.join(root, 'directions')
+  const open = () => new ParticipantDirectionCustody(directory, 'mission-one', () => new Date('2026-10-29T10:00:00Z'))
+  const custody = open()
+  t.after(async () => { await custody.drain(); await fs.promises.rm(root, { recursive: true, force: true }) })
+  const recordPath = (id: string, kind: string) => path.join(directory, 'records', `${createHash('sha256').update(JSON.stringify(id)).digest('hex')}.${kind}.json`)
+  return { root, directory, custody, open, recordPath }
+}
+
+test('admission survives restart with exact original author and request before any Core result exists', async t => {
+  const h = await fixture(t)
+  const admitted = await h.custody.admit(direction(), author)
+  assert.equal(admitted.state, 'admitted')
+  assert.equal(admitted.original_result, null)
+  assert.deepEqual(admitted.binding, author)
+  const pending = await h.open().pending()
+  assert.equal(pending.length, 1)
+  assert.deepEqual(pending[0], admitted)
+  assert.deepEqual(pending[0]!.request, direction())
+})
+
+test('same operation ID cannot change its request or actual original execution', async t => {
+  const h = await fixture(t)
+  const first = await h.custody.admit(direction(), author)
+  assert.deepEqual(await h.custody.admit(direction(), author), first)
+  await assert.rejects(h.custody.admit({ ...direction(), input: { ...direction().input, instructions: 'A different investigation.' } }, author), /operation_id_reused/)
+  await assert.rejects(h.custody.admit(direction(), { ...author, executionId: 'successor-execution' }), /operation_id_reused/)
+  assert.deepEqual((await h.custody.pending())[0]!.binding, author)
+})
+
+test('the exact original Core result remains distinct from later native application', async t => {
+  const h = await fixture(t)
+  await h.custody.admit(direction(), author)
+  const committed = await h.custody.committed('change-one', result())
+  assert.equal(committed.state, 'committed')
+  assert.deepEqual(committed.original_result, result())
+  assert.equal(committed.application, null)
+  assert.equal((await h.open().pending())[0]!.state, 'committed')
+  const terminal = await h.custody.markApplied('change-one', applied())
+  assert.equal(terminal.state, 'applied')
+  assert.deepEqual(terminal.original_result, result())
+  assert.deepEqual(terminal.application, applied())
+  assert.deepEqual(await h.open().pending(), [])
+  assert.deepEqual(await h.open().read('change-one'), terminal)
+})
+
+test('application cannot substitute for a missing original commitment', async t => {
+  const h = await fixture(t)
+  await h.custody.admit(direction(), author)
+  await assert.rejects(h.custody.markApplied('change-one', applied()), /settlement_without_original_outcome/)
+  assert.equal((await h.custody.pending())[0]!.state, 'admitted')
+})
+
+test('a different or rewritten original result cannot replace the recorded Core outcome', async t => {
+  const h = await fixture(t)
+  await h.custody.admit(direction(), author)
+  await assert.rejects(h.custody.committed('change-one', result('different-operation')), /identity_mismatch/)
+  const first = await h.custody.committed('change-one', result())
+  assert.deepEqual(await h.custody.committed('change-one', result()), first)
+  await assert.rejects(h.custody.committed('change-one', { ...result(), changes: [] }), /original_result_changed/)
+})
+
+test('settlement is immutable and does not retroactively change its earlier delivery evidence', async t => {
+  const h = await fixture(t)
+  await h.custody.admit(direction(), author)
+  await h.custody.committed('change-one', result())
+  const first = await h.custody.markApplied('change-one', applied())
+  assert.deepEqual(await h.custody.markApplied('change-one', applied()), first)
+  await assert.rejects(h.custody.markApplied('change-one', { dispositions: [], meaning: 'Pretend no recipient existed.' }), /settlement_changed/)
+  await assert.rejects(h.custody.markNotCommitted('change-one', { operation_id: 'change-one', noncommit_established: true }), /settlement_changed/)
+})
+
+test('crash after settlement publication but before pending-index removal is reconciled without repeating effects', async t => {
+  const h = await fixture(t)
+  await h.custody.admit(direction(), author)
+  const before = await fs.promises.readFile(path.join(h.directory, 'pending.json'), 'utf8')
+  await h.custody.committed('change-one', result())
+  await h.custody.markApplied('change-one', applied())
+  // Restore the exact older durable index, representing that crash boundary.
+  await fs.promises.writeFile(path.join(h.directory, 'pending.json'), before, { mode: 0o600 })
+  const recovered = h.open()
+  assert.deepEqual(await recovered.pending(), [])
+  assert.equal((await recovered.read('change-one')).state, 'applied')
+  assert.deepEqual(JSON.parse(await fs.promises.readFile(path.join(h.directory, 'pending.json'), 'utf8')).operation_ids, [])
+})
+
+test('an admission published before its pending index can be completed idempotently before dispatch', async t => {
+  const h = await fixture(t)
+  const first = await h.custody.admit(direction(), author)
+  // The Host cannot dispatch until admit returns. This represents the earlier
+  // crash boundary, not deletion of an index after a running operation.
+  await fs.promises.unlink(path.join(h.directory, 'pending.json'))
+  const recovered = h.open()
+  assert.deepEqual(await recovered.admit(direction(), author), first)
+  assert.equal((await recovered.pending()).length, 1)
+})
+
+test('unknown original outcome stays pending unless the original owner establishes noncommit', async t => {
+  const h = await fixture(t)
+  await h.custody.admit(direction(), author)
+  await assert.rejects(h.custody.markNotCommitted('change-one', { reply_missing: true }), /positive_noncommit_required/)
+  const evidence = { owner: 'mission_organization', operation_id: 'change-one', noncommit_established: true, disposition: 'rejected_before_effect' }
+  const settled = await h.custody.markNotCommitted('change-one', evidence)
+  assert.equal(settled.state, 'not_committed')
+  assert.equal(settled.original_result, null)
+  assert.deepEqual(await h.open().pending(), [])
+  await assert.rejects(h.custody.committed('change-one', result()), /noncommit_already_established/)
+})
+
+test('committed original effect cannot be erased by a later noncommit claim', async t => {
+  const h = await fixture(t)
+  await h.custody.admit(direction(), author)
+  await h.custody.committed('change-one', result())
+  await assert.rejects(h.custody.markNotCommitted('change-one', { operation_id: 'change-one', noncommit_established: true }), /settlement_without_original_outcome/)
+  assert.equal((await h.custody.pending())[0]!.state, 'committed')
+})
+
+test('pending discovery does not scan settled history and original records remain separately addressable', async t => {
+  const h = await fixture(t)
+  await h.custody.admit(direction('finished'), author)
+  await h.custody.committed('finished', result('finished'))
+  await h.custody.markApplied('finished', applied())
+  await h.custody.admit(direction('active'), author)
+  // An unreadable unrelated historical record must not turn every ordinary wake
+  // into a historical inventory read. Exact original read still reports its fault.
+  await fs.promises.writeFile(h.recordPath('finished', 'admission'), 'invalid historical bytes', { mode: 0o600 })
+  assert.deepEqual((await h.open().pending()).map(record => record.operation_id), ['active'])
+  await assert.rejects(h.open().read('finished'))
+})
+
+test('returned caller values cannot mutate retained requests, commitments or application evidence', async t => {
+  const h = await fixture(t)
+  const input = direction()
+  const admitted = await h.custody.admit(input, author)
+  input.input.instructions = 'caller mutation'
+  admitted.binding.participantId = 'caller mutation'
+  assert.deepEqual((await h.custody.read('change-one')).request, direction())
+  const original = result()
+  const committed = await h.custody.committed('change-one', original)
+  original.changes = []
+  committed.original_result!.changes = []
+  assert.deepEqual((await h.custody.read('change-one')).original_result, result())
+})
+
+test('concurrent duplicate admissions retain one exact original and reject a conflicting request', async t => {
+  const h = await fixture(t)
+  const values = await Promise.allSettled([
+    h.custody.admit(direction(), author),
+    h.custody.admit(direction(), author),
+    h.custody.admit({ ...direction(), operation: 'withdraw_assignment' }, author),
+  ])
+  assert.deepEqual(values.map(value => value.status), ['fulfilled', 'fulfilled', 'rejected'])
+  assert.equal((await h.custody.pending()).length, 1)
+})
+
+test('the custody owner rejects another Mission and an indexed missing original', async t => {
+  const h = await fixture(t)
+  await h.custody.admit(direction(), author)
+  await assert.rejects(new ParticipantDirectionCustody(h.directory, 'another-mission').pending(), /pending_index_invalid/)
+  await fs.promises.unlink(h.recordPath('change-one', 'admission'))
+  await assert.rejects(h.open().pending(), /original_missing/)
+})
+
+test('the original preflight and affected executions survive interruption before the Core reply', async t => {
+  const h = await fixture(t)
+  await h.custody.admit(direction(), author)
+  const plan = { preflight: { target_revision: 3, target_digest: 'a'.repeat(64), disposition: 'eligible' },
+    execution_ids: ['researcher-original', 'helper-original'] }
+  const planned = await h.custody.planned('change-one', plan)
+  assert.equal(planned.state, 'admitted')
+  assert.equal(planned.original_result, null)
+  assert.deepEqual((await h.open().pending())[0]!.plan, plan)
+  // The recovered Core result does not replace the original affected execution
+  // selection with whoever currently holds the work.
+  await h.open().committed('change-one', result())
+  assert.deepEqual((await h.open().read('change-one')).plan, plan)
+  assert.deepEqual(await h.custody.planned('change-one', plan), await h.open().read('change-one'))
+})
+
+test('a later holder or changed preflight cannot rewrite an already retained direction plan', async t => {
+  const h = await fixture(t)
+  await h.custody.admit(direction(), author)
+  const plan = { preflight: { target_revision: 3 }, execution_ids: ['researcher-original'] }
+  await h.custody.planned('change-one', plan)
+  await assert.rejects(h.custody.planned('change-one', { ...plan, execution_ids: ['researcher-successor'] }), /original_plan_changed/)
+  await assert.rejects(h.custody.planned('change-one', { ...plan, preflight: { target_revision: 4 } }), /original_plan_changed/)
+  plan.execution_ids.push('caller mutation')
+  assert.deepEqual((await h.custody.read('change-one')).plan!.execution_ids, ['researcher-original'])
+})
+
+test('a recorded original outcome is preserved even if its plan is missing, without inventing retrospective preflight', async t => {
+  const h = await fixture(t)
+  await h.custody.admit(direction(), author)
+  await h.custody.committed('change-one', result())
+  assert.equal((await h.custody.read('change-one')).plan, null)
+  await assert.rejects(h.custody.planned('change-one', { preflight: {}, execution_ids: [] }), /plan_cannot_follow_outcome/)
+  assert.deepEqual((await h.custody.read('change-one')).original_result, result())
+})
+
+test('a direction plan requires distinct actual execution identities without a fixed participant count', async t => {
+  const h = await fixture(t)
+  await h.custody.admit(direction(), author)
+  await assert.rejects(h.custody.planned('change-one', { preflight: {}, execution_ids: ['same', 'same'] }), /duplicate_execution/)
+  await h.custody.planned('change-one', { preflight: { no_active_recipient: true }, execution_ids: [] })
+  assert.deepEqual((await h.custody.read('change-one')).plan!.execution_ids, [])
+})

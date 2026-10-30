@@ -15,6 +15,17 @@ from research_core.json_support import loads_strict_json_bytes
 
 
 _SOURCE_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+_SOURCE_BUILD_OUTPUT_ROOTS = frozenset(
+    {
+        "node_modules",
+        "systems/workstation_control/services/rh-mission-host/node_modules",
+        "systems/workstation_control/services/rh-mission-host/dist",
+        "systems/workstation_control/packages/codex-thread-core/node_modules",
+        "systems/workstation_control/packages/codex-thread-core/dist",
+        "systems/workstation_control/packages/codex-remote-core/node_modules",
+        "systems/workstation_control/packages/codex-remote-core/dist",
+    }
+)
 
 ROOT6_BODY_KEYS = frozenset(
     {
@@ -164,11 +175,11 @@ def independent_root6_member_mutations(
 
 
 class TestSourceBindingError(RuntimeError):
-    """Raised when neither Git nor the sealed worker source bundle proves identity."""
+    """Raised when neither Git nor a sealed source bundle proves identity."""
 
 
 def resolve_verified_test_source_commit(repo_root: Path | str) -> tuple[str, bool]:
-    """Return ``(commit, archive_bound)`` for a checkout or sealed worker archive."""
+    """Return source identity, not execution authority, for a checkout or archive."""
 
     root = Path(repo_root).resolve()
     result = subprocess.run(
@@ -206,6 +217,18 @@ def resolve_verified_test_source_commit(repo_root: Path | str) -> tuple[str, boo
     ):
         raise TestSourceBindingError("worker request does not bind an exact source archive")
 
+    build_outputs = request.get("source_build_output_roots", [])
+    if (
+        not isinstance(build_outputs, list)
+        or any(not isinstance(value, str) for value in build_outputs)
+        or len(set(build_outputs)) != len(build_outputs)
+        or not set(build_outputs) <= _SOURCE_BUILD_OUTPUT_ROOTS
+    ):
+        raise TestSourceBindingError("source build output roots are not exact known outputs")
+    # These roots permit additional generated files only. verify_source_tree
+    # still hashes every manifest member, including members under these roots.
+    allowed_outputs = ("artifacts", *build_outputs)
+
     repository_root = Path(__file__).resolve().parents[5]
     remote_compute_packages = repository_root / "systems" / "workstation_control" / "packages"
     verifier_environment = {
@@ -232,12 +255,14 @@ def resolve_verified_test_source_commit(repo_root: Path | str) -> tuple[str, boo
         "import json,sys;"
         "from pathlib import Path;"
         "from remote_compute.source import verify_source_tree;"
-        "print(json.dumps(verify_source_tree(Path(sys.argv[1]),Path(sys.argv[2])),"
+        "print(json.dumps(verify_source_tree(Path(sys.argv[1]),Path(sys.argv[2]),"
+        "allow_new_under=tuple(json.loads(sys.argv[3]))),"
         "sort_keys=True,separators=(',',':')))"
     )
     try:
         verification = subprocess.run(
-            [sys.executable, "-c", verifier_code, str(root), str(manifest_path)],
+            [sys.executable, "-c", verifier_code, str(root), str(manifest_path),
+             json.dumps(allowed_outputs)],
             check=False,
             capture_output=True,
             text=True,
@@ -246,11 +271,23 @@ def resolve_verified_test_source_commit(repo_root: Path | str) -> tuple[str, boo
             env=verifier_environment,
             timeout=120,
         )
-        verified = loads_strict_json_bytes(verification.stdout.encode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise TestSourceBindingError("worker source tree verification failed") from exc
-    if verification.returncode != 0 or not isinstance(verified, Mapping):
-        raise TestSourceBindingError("worker source tree verification failed")
+    # This fixed verifier reports source paths and import/verification failures,
+    # never credentials or request contents. Keep its bounded diagnostic rather
+    # than masking a nonzero exit with an empty-stdout JSON parsing error.
+    diagnostic = (
+        f"exit_code={verification.returncode}; "
+        f"stderr_tail={verification.stderr[-8192:]!r}"
+    )
+    if verification.returncode != 0:
+        raise TestSourceBindingError(f"worker source tree verification failed ({diagnostic})")
+    try:
+        verified = loads_strict_json_bytes(verification.stdout.encode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise TestSourceBindingError(f"worker source verifier returned invalid JSON ({diagnostic})") from exc
+    if not isinstance(verified, Mapping):
+        raise TestSourceBindingError(f"worker source verifier returned a non-object ({diagnostic})")
     if (
         verified.get("clean") is not True
         or verified.get("source_commit") != commit

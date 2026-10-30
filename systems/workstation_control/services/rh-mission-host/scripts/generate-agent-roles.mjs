@@ -9,10 +9,14 @@ const outputRoot = new URL('../dist/agent-roles/', import.meta.url)
 const instructionRoot = 'docs/systems/mathematical_research/Instructions/'
 const commonSource = `${instructionRoot}AGENTS.md`
 
-// Keep these five paths in the built-product generated asset hash inventory.
+// Keep these paths in the built-product generated asset hash inventory.
 // default, worker and explorer share fallback.toml.
 // Role names, descriptions, shared reads and formal submission powers are bound by Host/Core.
 const roles = [
+  ['rh_role1', [commonSource, `${instructionRoot}executive/AGENTS.md`,
+    `${instructionRoot}executive/role1/AGENTS.md`]],
+  ['rh_investigation', [commonSource, `${instructionRoot}executive/AGENTS.md`,
+    `${instructionRoot}executive/investigation/AGENTS.md`]],
   ['rh_researcher', [commonSource, `${instructionRoot}Researcher.md`]],
   ['rh_helper', [commonSource, `${instructionRoot}Helper.md`]],
   ['rh_historical', [

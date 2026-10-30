@@ -25,13 +25,19 @@ import test_workspace_store_successor_writes as successor_fixtures  # noqa: E402
 import test_candidate_a1_triage_store as candidate_fixtures  # noqa: E402
 import test_workspace_store_root6_asymptotics as asymptotic_fixtures  # noqa: E402
 import research_core.workspace_store as store_module  # noqa: E402
+from test_workspace_schema13_native_transition import _initialize_schema12_fixture  # noqa: E402
 
 
 class WorkspaceStoreLocalTrustTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = successor_fixtures.SuccessorWorkspaceWriterTests(methodName="runTest")
         self.addCleanup(self.fixture.doCleanups)
-        self.fixture.setUp()
+        # These historical Epoch/Capture tests retain their actual schema12
+        # authority. Current schema13 participants are exercised separately by
+        # the migrated organization Store cases, never by reviving Epoch writes.
+        with patch.object(WorkspaceStore, "initialize_direct_mission_workspace",
+                          side_effect=_initialize_schema12_fixture):
+            self.fixture.setUp()
         self.store = self.fixture.store
 
     def _tamper(self, sql: str, parameters: tuple[object, ...] = ()) -> None:
@@ -235,6 +241,21 @@ class WorkspaceStoreLocalTrustTests(unittest.TestCase):
             self.assertEqual([int(row[0]) for row in connection.execute(sql, (capture_id,))], [outcome.project_commit])
         self.assertEqual(len(self.store.read_raw_capture(capture_id)["artifacts"]), 3)
         for ordinal in range(3):
+            with patch.object(EvidenceCAS, "_read_verified_record_bytes",
+                              side_effect=AssertionError("binding must not read payload")):
+                binding = self.store.read_raw_capture_artifact_binding(
+                    cas=cas, mission_id=self.fixture.mission_id, capture_id=capture_id,
+                    artifact_ordinal=ordinal,
+                )
+            self.assertEqual(binding["blob_sha256"], records[ordinal].sha256)
+            self.assertEqual(binding["byte_length"], len(f"indexed-capture-{ordinal}".encode()))
+            self.assertEqual(binding["custody"], "verified_committed_available")
+            self.assertEqual(binding["physical_content"], "not_rehashed")
+            self.assertEqual(set(binding), {
+                "capture_id", "mission_id", "artifact_ordinal", "role", "logical_name",
+                "blob_sha256", "media_type", "encoding", "byte_length", "custody",
+                "physical_content",
+            })
             _descriptor, raw = self.store.read_raw_capture_artifact_bytes(
                 cas=cas, mission_id=self.fixture.mission_id, capture_id=capture_id,
                 artifact_ordinal=ordinal,

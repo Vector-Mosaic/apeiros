@@ -166,8 +166,8 @@ class CandidateA1ReviewerProvenance:
 
     reviewer_identity: str
     reviewer_thread_id: str
-    root_thread_id: str
-    parent_thread_id: str
+    root_thread_id: str | None
+    parent_thread_id: str | None
     assignment_id: str
     context_id: str
     context_revision: int
@@ -175,13 +175,12 @@ class CandidateA1ReviewerProvenance:
     grant_id: str
     grant_digest_sha256: str
     reviewer_role: str = CANDIDATE_A1_REVIEWER_ROLE
+    participant_binding: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         for location, value in (
             ("reviewer identity", self.reviewer_identity),
             ("reviewer thread", self.reviewer_thread_id),
-            ("root thread", self.root_thread_id),
-            ("parent thread", self.parent_thread_id),
             ("assignment id", self.assignment_id),
             ("review Context id", self.context_id),
             ("review grant id", self.grant_id),
@@ -194,23 +193,34 @@ class CandidateA1ReviewerProvenance:
             raise ValueError(
                 "Candidate A1 triage requires the independent reviewer role"
             )
-        if self.parent_thread_id != self.root_thread_id:
-            raise ValueError("Candidate A1 reviewer must be a direct child of the root")
-        if self.reviewer_thread_id == self.root_thread_id:
-            raise ValueError(
-                "Candidate A1 reviewer must be role-disjoint from the root"
-            )
+        if self.participant_binding is None:
+            _require_text(self.root_thread_id, "root thread")
+            _require_text(self.parent_thread_id, "parent thread")
+            if self.parent_thread_id != self.root_thread_id:
+                raise ValueError("Candidate A1 reviewer must be a direct child of the root")
+            if self.reviewer_thread_id == self.root_thread_id:
+                raise ValueError("Candidate A1 reviewer must be role-disjoint from the root")
+        else:
+            from .participant_formal import validated_formal_participant_binding
+            bound = validated_formal_participant_binding(self.participant_binding)
+            if self.root_thread_id is not None or self.parent_thread_id is not None:
+                raise ValueError("managed Candidate A1 reviewer must not claim native child ancestry")
+            if bound["native_thread_id"] != self.reviewer_thread_id or bound["assignment_id"] != self.assignment_id:
+                raise ValueError("Candidate A1 reviewer differs from its participant binding")
+            object.__setattr__(self, "participant_binding", bound)
 
     def to_payload(self) -> dict[str, Any]:
         return {
             "reviewer_role": self.reviewer_role,
             "reviewer_identity": self.reviewer_identity,
             "reviewer_thread_id": self.reviewer_thread_id,
-            "child_lineage": {
+            **({"child_lineage": {
                 "root_thread_id": self.root_thread_id,
                 "parent_thread_id": self.parent_thread_id,
                 "assignment_id": self.assignment_id,
-            },
+            }} if self.participant_binding is None else {
+                "participant_binding": deep_thaw(self.participant_binding),
+            }),
             "context_ref": {
                 "context_id": self.context_id,
                 "revision": self.context_revision,
@@ -224,6 +234,7 @@ class CandidateA1ReviewerProvenance:
 
     @classmethod
     def from_payload(cls, value: object) -> CandidateA1ReviewerProvenance:
+        managed = isinstance(value, Mapping) and "participant_binding" in value
         payload = _closed_payload(
             value,
             keys=frozenset(
@@ -231,14 +242,17 @@ class CandidateA1ReviewerProvenance:
                     "reviewer_role",
                     "reviewer_identity",
                     "reviewer_thread_id",
-                    "child_lineage",
+                    "participant_binding" if managed else "child_lineage",
                     "context_ref",
                     "grant_ref",
                 }
             ),
             location="reviewer",
         )
-        lineage = _closed_payload(
+        if managed:
+            from .participant_formal import validated_formal_participant_binding
+            validated_formal_participant_binding(payload["participant_binding"])
+        lineage = None if managed else _closed_payload(
             payload["child_lineage"],
             keys=frozenset({"root_thread_id", "parent_thread_id", "assignment_id"}),
             location="reviewer.child_lineage",
@@ -257,9 +271,10 @@ class CandidateA1ReviewerProvenance:
             reviewer_role=payload["reviewer_role"],
             reviewer_identity=payload["reviewer_identity"],
             reviewer_thread_id=payload["reviewer_thread_id"],
-            root_thread_id=lineage["root_thread_id"],
-            parent_thread_id=lineage["parent_thread_id"],
-            assignment_id=lineage["assignment_id"],
+            root_thread_id=None if managed else lineage["root_thread_id"],
+            parent_thread_id=None if managed else lineage["parent_thread_id"],
+            assignment_id=payload["participant_binding"]["assignment_id"] if managed else lineage["assignment_id"],
+            participant_binding=payload["participant_binding"] if managed else None,
             context_id=context["context_id"],
             context_revision=context["revision"],
             context_digest_sha256=context["digest_sha256"],

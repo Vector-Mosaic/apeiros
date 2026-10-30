@@ -1,0 +1,524 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+
+import type { ManagedParticipantCommand, ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import type { JsonObject } from './mission-bridge.js'
+
+export type ParticipantRole = 'role1' | 'executive' | 'researcher' | 'helper' | 'advisory' | 'candidate_a1_reviewer' | 'admission_reviewer' | 'admitter'
+export type ParticipantExecutionPhase =
+  | 'dispatch_prepared' | 'dispatch_authorized' | 'starting' | 'materialized' | 'running' | 'suspending'
+  | 'suspended' | 'retiring' | 'execution_custody' | 'retired' | 'completed' | 'failed' | 'unknown'
+
+/** Compact collection head; exact original responses have separate operation custody. */
+export interface ParticipantCodeModeCollection {
+  custodyId: string
+  turnId: string
+  callId: string
+  cellId: string | null
+  ordinal: number
+  pendingOperationId: string | null
+  lastRetainedOperationId: string | null
+  collected: boolean
+}
+
+/** Actual commands retained when the Host closes their original native session. */
+export interface ParticipantClosedNativeCustody {
+  custodyId: string
+  executionId: string
+  nativeThreadId: string
+  closedAt: string
+  /** Actual native registration counter; absent legacy knowledge stays null. */
+  finalCommandSequence: number | null
+  commands: ManagedParticipantCommand[]
+}
+
+/** Physical custody, not the scientific authority or current responsibility. */
+export interface ParticipantExecutionRecord {
+  participantId: string
+  executionId: string
+  nativeThreadId: string | null
+  /** Exact native execution-session custody, supplied by materialization only. */
+  nativeCustodyId: string | null
+  nativeCodeModeCollections: Record<string, ParticipantCodeModeCollection>
+  closedNativeCustodies: Record<string, ParticipantClosedNativeCustody>
+  launchId: string
+  dispatchId: string
+  responsibilityId: string
+  assignmentId: string | null
+  role: ParticipantRole
+  workspaceRoot: string
+  phase: ParticipantExecutionPhase
+  request: ManagedParticipantRequest
+  originalOperationId: string
+  dispatchRequest: JsonObject
+  formalGrant: JsonObject | null
+  observationIncarnations: string[]
+  openingPortions: Array<{ handle: string; text: string }>
+  disposition: 'prepare' | 'continue' | 'suspend' | 'stop'
+  failure: JsonObject | null
+  lastNativeState: JsonObject | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface ParticipantHostState {
+  schemaVersion: 'workstation_control.rh_participant_host_state.v1'
+  missionId: string
+  queryCursorKey: string
+  bootstrapOperationId: string
+  executions: Record<string, ParticipantExecutionRecord>
+  materialCustodyFailures: JsonObject[]
+  updatedAt: string
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function required(value: unknown, label: string): asserts value is string {
+  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) throw new Error(`Invalid ${label}`)
+}
+
+type ExecutionPayload = Pick<ParticipantExecutionRecord, 'request' | 'openingPortions' | 'dispatchRequest' | 'formalGrant' | 'closedNativeCustodies'>
+type ExecutionControl = Omit<ParticipantExecutionRecord, keyof ExecutionPayload>
+interface DiskIndex extends Omit<ParticipantHostState, 'schemaVersion' | 'executions'> {
+  schemaVersion: 'workstation_control.rh_participant_host_index.v2'
+  executions: Record<string, { controlSha256: string }>
+}
+interface PayloadReference { payload: ExecutionPayload; sha256: string }
+interface ControlReference { sha256: string; text: string }
+
+const payloadKeys = ['request', 'openingPortions', 'dispatchRequest', 'formalGrant', 'closedNativeCustodies'] as const
+const digest = (value: string): string => createHash('sha256').update(value).digest('hex')
+const json = (value: unknown): string => `${JSON.stringify(value)}\n`
+
+function freeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freeze(child)
+    Object.freeze(value)
+  }
+  return value
+}
+
+function payloadOf(value: ParticipantExecutionRecord): ExecutionPayload {
+  return { request: value.request, openingPortions: value.openingPortions, dispatchRequest: value.dispatchRequest, formalGrant: value.formalGrant,
+    closedNativeCustodies: value.closedNativeCustodies }
+}
+
+function controlOf(value: ParticipantExecutionRecord): ExecutionControl {
+  const { request: _request, openingPortions: _portions, dispatchRequest: _dispatch, formalGrant: _grant, closedNativeCustodies: _closed, ...control } = value
+  return control
+}
+
+function hydrateClosedNativeCustodies(value: unknown): unknown {
+  if (!record(value)) return value
+  let normalized: JsonObject | null = null
+  for (const [key, closed] of Object.entries(value)) {
+    if (record(closed) && !Object.hasOwn(closed, 'finalCommandSequence')) {
+      normalized ??= { ...value }
+      Object.defineProperty(normalized, key, { value: { ...closed, finalCommandSequence: null }, enumerable: true, configurable: true, writable: true })
+    }
+  }
+  return normalized ?? value
+}
+
+function hydrateRetainedCustody(value: unknown): void {
+  if (!record(value) || !record(value.executions)) return
+  for (const execution of Object.values(value.executions)) {
+    // Earlier records did not carry physical Session custody. A retained
+    // thread/execution identity cannot supply that missing fact.
+    if (record(execution)) {
+      if (!Object.hasOwn(execution, 'nativeCustodyId')) execution.nativeCustodyId = null
+      if (!Object.hasOwn(execution, 'nativeCodeModeCollections')) execution.nativeCodeModeCollections = {}
+      if (!Object.hasOwn(execution, 'closedNativeCustodies')) execution.closedNativeCustodies = {}
+      execution.closedNativeCustodies = hydrateClosedNativeCustodies(execution.closedNativeCustodies)
+      // Old control-owned and missing values have not yet acquired an immutable
+      // payload revision. Keep them safe to share without claiming that the old
+      // payload digest already covers them; the first update publishes that fact.
+      freeze(execution.closedNativeCustodies)
+    }
+  }
+}
+
+function validateCodeModeCollections(value: unknown): void {
+  if (!record(value)) throw new Error('Invalid native code-mode collections')
+  const fields = ['custodyId', 'turnId', 'callId', 'cellId', 'ordinal', 'pendingOperationId', 'lastRetainedOperationId', 'collected']
+  for (const [key, head] of Object.entries(value)) {
+    // The Host owns the key derivation and collection transitions. This owner
+    // validates the stored shape without inventing a cell or an acknowledgement.
+    if (!/^[0-9a-f]{64}$/.test(key) || !record(head) || Object.keys(head).length !== fields.length ||
+        fields.some(field => !Object.hasOwn(head, field))) throw new Error('Invalid native code-mode collection head')
+    for (const field of ['custodyId', 'turnId', 'callId']) required(head[field], `native code-mode ${field}`)
+    for (const field of ['cellId', 'pendingOperationId', 'lastRetainedOperationId']) {
+      if (head[field] !== null) required(head[field], `native code-mode ${field}`)
+    }
+    if (!Number.isSafeInteger(head.ordinal) || (head.ordinal as number) < 0 || typeof head.collected !== 'boolean') {
+      throw new Error('Invalid native code-mode collection ordinal or acknowledgement')
+    }
+  }
+}
+
+const closedNativeCommandFields = ['itemId', 'turnId', 'processId', 'status', 'exitCode', 'descendantStatus'] as const
+
+function sameClosedNativeCustody(left: ParticipantClosedNativeCustody, right: ParticipantClosedNativeCustody): boolean {
+  return left.custodyId === right.custodyId && left.executionId === right.executionId && left.nativeThreadId === right.nativeThreadId
+    && left.closedAt === right.closedAt && left.finalCommandSequence === right.finalCommandSequence && left.commands.length === right.commands.length
+    && left.commands.every((command, index) => closedNativeCommandFields.every(field => command[field] === right.commands[index]![field]))
+}
+
+function validateClosedNativeCustodies(value: unknown, executionId: string, nativeThreadId: unknown): void {
+  if (!record(value)) throw new Error('Invalid closed native custodies')
+  const originalCommands = new Map<string, ManagedParticipantCommand>()
+  const fields = ['custodyId', 'executionId', 'nativeThreadId', 'closedAt', 'finalCommandSequence', 'commands']
+  for (const [key, closed] of Object.entries(value)) {
+    if (!record(closed) || Object.keys(closed).length !== fields.length || fields.some(field => !Object.hasOwn(closed, field))) {
+      throw new Error('Invalid closed native custody record')
+    }
+    for (const field of ['custodyId', 'executionId', 'nativeThreadId', 'closedAt']) required(closed[field], `closed native custody ${field}`)
+    if (key !== closed.custodyId || closed.executionId !== executionId || closed.nativeThreadId !== nativeThreadId || !Array.isArray(closed.commands)) {
+      throw new Error('Invalid closed native custody binding')
+    }
+    if (closed.finalCommandSequence !== null && (!Number.isSafeInteger(closed.finalCommandSequence) || (closed.finalCommandSequence as number) < 0)) {
+      throw new Error('Invalid closed native custody command sequence')
+    }
+    const inEntry = new Set<string>()
+    for (const command of closed.commands) {
+      if (!record(command) || Object.keys(command).length !== closedNativeCommandFields.length || closedNativeCommandFields.some(field => !Object.hasOwn(command, field))) {
+        throw new Error('Invalid closed native custody command')
+      }
+      for (const field of ['itemId', 'turnId', 'status']) required(command[field], `closed native custody command ${field}`)
+      if (command.processId !== null) required(command.processId, 'closed native custody command processId')
+      const noLaunchedProcess = command.status === 'declined' && command.processId === null
+      if ((command.exitCode !== null && !Number.isSafeInteger(command.exitCode)) ||
+          !(noLaunchedProcess || (['completed', 'failed'].includes(command.status as string) && command.descendantStatus === 'settled'))) {
+        throw new Error('Invalid closed native custody command settlement')
+      }
+      const identity = JSON.stringify([command.turnId, command.itemId])
+      if (inEntry.has(identity)) throw new Error('Duplicate closed native custody command')
+      inEntry.add(identity)
+      const original = originalCommands.get(identity)
+      if (original && closedNativeCommandFields.some(field => original[field] !== command[field])) {
+        throw new Error('Contradictory closed native custody command originals')
+      }
+      originalCommands.set(identity, command as unknown as ManagedParticipantCommand)
+    }
+  }
+}
+
+function validateState(value: unknown, missionId: string): asserts value is ParticipantHostState {
+  if (!record(value) || value.schemaVersion !== 'workstation_control.rh_participant_host_state.v1' ||
+      value.missionId !== missionId || typeof value.queryCursorKey !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(value.queryCursorKey) || !record(value.executions) ||
+      !Array.isArray(value.materialCustodyFailures)) throw new Error('Participant Host state binding is invalid')
+  required(value.bootstrapOperationId, 'bootstrap operation identity')
+  for (const [id, execution] of Object.entries(value.executions)) {
+    if (!record(execution) || execution.executionId !== id || !record(execution.request) ||
+        execution.request.executionId !== id || !Array.isArray(execution.openingPortions) ||
+        !record(execution.dispatchRequest) || !(execution.formalGrant === null || record(execution.formalGrant))) {
+      throw new Error('Participant execution identity is invalid')
+    }
+    for (const key of ['participantId', 'launchId', 'dispatchId', 'workspaceRoot', 'originalOperationId']) {
+      required(execution[key], `participant ${key}`)
+    }
+    if (execution.nativeThreadId !== null) required(execution.nativeThreadId, 'native thread identity')
+    if (execution.nativeCustodyId !== null) required(execution.nativeCustodyId, 'native execution custody identity')
+    validateCodeModeCollections(execution.nativeCodeModeCollections)
+    // Closure is supplied by the actual Host boundary. Storage checks retained
+    // facts; it does not infer closure from a phase, thread ID or current session.
+    validateClosedNativeCustodies(execution.closedNativeCustodies, id, execution.nativeThreadId)
+  }
+}
+
+/** A single Host holds the runtime lock. Index replacement commits a complete
+ * state change only after all referenced private records are durable. Large
+ * inputs are immutable, content-addressed revisions; a status update never
+ * copies, hashes or rewrites unchanged requests and scientific openings. */
+export class ParticipantStateStore {
+  private state: ParticipantHostState | null = null
+  private tail: Promise<void> = Promise.resolve()
+  private loading: Promise<ParticipantHostState> | null = null
+  private needsReconciliation = false
+  private payloads = new Map<string, PayloadReference>()
+  private controls = new Map<string, ControlReference>()
+
+  constructor(readonly filename: string, readonly missionId: string) {}
+
+  async load(): Promise<ParticipantHostState> {
+    if (this.loading !== null) { await this.loading; return this.snapshot() }
+    if (this.state !== null && !this.needsReconciliation) return this.snapshot()
+    // An uncertain index replacement must be recovered from its actual bytes,
+    // never overwritten by the previous in-memory projection on a later write.
+    this.loading = this.loadState()
+    try { return await this.loading } finally { this.loading = null }
+  }
+
+  private async loadState(): Promise<ParticipantHostState> {
+    let value: unknown
+    let publish = false
+    try {
+      value = JSON.parse(await this.readPrivate(this.filename))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      if (this.state !== null) throw new Error('Participant index disappeared during publication reconciliation')
+      try {
+        await fs.promises.lstat(`${this.filename}.records`)
+        throw new Error('Participant records exist without their index; reconcile original custody before initialization')
+      } catch (recordsError) {
+        if ((recordsError as NodeJS.ErrnoException).code !== 'ENOENT') throw recordsError
+      }
+      publish = true
+      value = {
+        schemaVersion: 'workstation_control.rh_participant_host_state.v1', missionId: this.missionId,
+        queryCursorKey: randomBytes(32).toString('hex'), bootstrapOperationId: randomUUID(),
+        executions: {}, materialCustodyFailures: [], updatedAt: new Date().toISOString(),
+      }
+    }
+    if (record(value) && value.schemaVersion === 'workstation_control.rh_participant_host_index.v2') {
+      if (value.missionId !== this.missionId || !record(value.executions)) throw new Error('Participant index binding is invalid')
+      const executions: Record<string, ParticipantExecutionRecord> = {}
+      const payloads = new Map<string, PayloadReference>()
+      const controls = new Map<string, ControlReference>()
+      for (const [id, reference] of Object.entries(value.executions)) {
+        if (!record(reference) || typeof reference.controlSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(reference.controlSha256)) throw new Error('Participant control reference is invalid')
+        const controlText = await this.readContent(id, 'control', reference.controlSha256)
+        const envelope: unknown = JSON.parse(controlText)
+        if (!record(envelope) || envelope.schemaVersion !== 'workstation_control.rh_participant_control.v1' ||
+            envelope.missionId !== this.missionId || envelope.executionId !== id || !record(envelope.control) ||
+            typeof envelope.immutablePayloadSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(envelope.immutablePayloadSha256)) throw new Error('Participant control binding is invalid')
+        const payloadText = await this.readContent(id, 'payload', envelope.immutablePayloadSha256)
+        const stored: unknown = JSON.parse(payloadText)
+        if (!record(stored) || stored.schemaVersion !== 'workstation_control.rh_participant_payload.v1' ||
+            stored.missionId !== this.missionId || stored.executionId !== id || !record(stored.payload)) throw new Error('Participant payload binding is invalid')
+        if (Object.hasOwn(envelope.control, 'closedNativeCustodies') && Object.hasOwn(stored.payload, 'closedNativeCustodies')) {
+          const controlValue = hydrateClosedNativeCustodies(envelope.control.closedNativeCustodies)
+          const payloadValue = hydrateClosedNativeCustodies(stored.payload.closedNativeCustodies)
+          validateClosedNativeCustodies(controlValue, id, envelope.control.nativeThreadId)
+          validateClosedNativeCustodies(payloadValue, id, envelope.control.nativeThreadId)
+          const controlClosed = controlValue as Record<string, ParticipantClosedNativeCustody>
+          const payloadClosed = payloadValue as Record<string, ParticipantClosedNativeCustody>
+          if (Object.keys(controlClosed).length !== Object.keys(payloadClosed).length || Object.entries(controlClosed).some(([key, closed]) =>
+            !Object.hasOwn(payloadClosed, key) || !sameClosedNativeCustody(closed, payloadClosed[key]!))) {
+            throw new Error('Conflicting closed native custody records in control and payload')
+          }
+        }
+        const payload = freeze(stored.payload as unknown as ExecutionPayload)
+        Object.defineProperty(executions, id, { value: { ...envelope.control, ...payload }, enumerable: true, configurable: true, writable: true })
+        payloads.set(id, { payload, sha256: envelope.immutablePayloadSha256 })
+        controls.set(id, { sha256: reference.controlSha256, text: controlText })
+      }
+      value = { ...value, schemaVersion: 'workstation_control.rh_participant_host_state.v1', executions }
+      hydrateRetainedCustody(value)
+      validateState(value, this.missionId)
+      // The exclusive Host owns these internal paths. Outside readers use the
+      // control socket/projection, never references into this storage layout.
+      // Reconcile leftover compact candidates from an interrupted index write.
+      await this.confirmIndexDurability()
+      for (const [id, current] of controls) {
+        const directory = path.dirname(this.contentPath(id, 'control', current.sha256))
+        const names = await fs.promises.readdir(directory)
+        let removed = false
+        for (const name of names) {
+          const match = /^control-([0-9a-f]{64})\.json$/.exec(name)
+          if (match && match[1] !== current.sha256) {
+            await this.removeControl(id, match[1]!)
+            removed = true
+          }
+        }
+        if (removed) await this.syncDirectory(directory)
+      }
+      this.payloads = payloads
+      this.controls = controls
+    } else {
+      hydrateRetainedCustody(value)
+      validateState(value, this.missionId)
+      // The initial draft's single-file state is migrated once. Its complete
+      // current records survive in the split files; no execution is discarded.
+      publish = true
+    }
+    validateState(value, this.missionId)
+    if (publish) await this.persist(value)
+    this.state = value
+    this.needsReconciliation = false
+    return this.snapshot()
+  }
+
+  snapshot(): ParticipantHostState {
+    if (this.state === null) throw new Error('Participant state has not been recovered')
+    if (this.needsReconciliation) throw new Error('Participant state publication requires reconciliation')
+    return this.copyState(this.state)
+  }
+
+  async update<T>(change: (next: ParticipantHostState) => T): Promise<T> {
+    let result!: T
+    const next = this.tail.then(async () => {
+      if (this.state === null) throw new Error('Participant state has not been recovered')
+      if (this.needsReconciliation) throw new Error('Participant state publication requires reconciliation')
+      const candidate = this.copyState(this.state)
+      result = change(candidate)
+      // Asynchronous mutation could continue after the publication boundary.
+      if (result !== null && typeof result === 'object' && 'then' in result) throw new Error('Participant state change must be synchronous')
+      candidate.updatedAt = new Date().toISOString()
+      validateState(candidate, this.missionId)
+      if (candidate.queryCursorKey !== this.state.queryCursorKey || candidate.bootstrapOperationId !== this.state.bootstrapOperationId) {
+        throw new Error('Participant bootstrap and query identities cannot change')
+      }
+      for (const id of Object.keys(this.state.executions)) {
+        if (!Object.hasOwn(candidate.executions, id)) throw new Error('Participant state cannot discard retained execution custody')
+        for (const [custodyId, closed] of Object.entries(this.state.executions[id]!.closedNativeCustodies)) {
+          const retained = candidate.executions[id]!.closedNativeCustodies[custodyId]
+          if (!Object.hasOwn(candidate.executions[id]!.closedNativeCustodies, custodyId) || !retained || !sameClosedNativeCustody(closed, retained)) {
+            throw new Error('Participant state cannot discard or change closed native custody originals')
+          }
+        }
+      }
+      // A newly supplied execution can be caller-owned. Detach its shell before
+      // persist installs the privately cloned immutable payload. Existing payload
+      // objects remain shared; ordinary phase updates do not recopy closed facts.
+      const executions: Record<string, ParticipantExecutionRecord> = {}
+      for (const [id, execution] of Object.entries(candidate.executions)) {
+        Object.defineProperty(executions, id, { value: { ...execution }, enumerable: true, configurable: true, writable: true })
+      }
+      candidate.executions = executions
+      try { await this.persist(candidate) } catch (error) {
+        this.needsReconciliation = true
+        throw error
+      }
+      this.state = candidate
+    })
+    this.tail = next.catch(() => undefined)
+    await next
+    return result
+  }
+
+  async drain(): Promise<void> { await this.tail }
+
+  private copyState(state: ParticipantHostState): ParticipantHostState {
+    const executions: Record<string, ParticipantExecutionRecord> = {}
+    for (const [id, execution] of Object.entries(state.executions)) {
+      // Mutable control snapshots remain isolated. Immutable payload objects
+      // are shared and frozen; a revised request is supplied by replacement.
+      Object.defineProperty(executions, id, { value: { ...structuredClone(controlOf(execution)), ...payloadOf(execution) }, enumerable: true, configurable: true, writable: true })
+    }
+    return { ...state, executions, materialCustodyFailures: structuredClone(state.materialCustodyFailures) }
+  }
+
+  private async persist(value: ParticipantHostState): Promise<void> {
+    const payloads = new Map<string, PayloadReference>()
+    const controls = new Map<string, ControlReference>()
+    const references: DiskIndex['executions'] = {}
+    for (const [id, execution] of Object.entries(value.executions)) {
+      const prior = this.payloads.get(id)
+      let payload = prior
+      if (!prior || payloadKeys.some(key => execution[key] !== prior.payload[key])) {
+        const immutable = freeze(structuredClone(payloadOf(execution)))
+        const text = json({ schemaVersion: 'workstation_control.rh_participant_payload.v1', missionId: this.missionId, executionId: id, payload: immutable })
+        payload = { payload: immutable, sha256: digest(text) }
+        await this.writeContent(id, 'payload', payload.sha256, text)
+      }
+      const selected = payload!
+      Object.assign(execution, selected.payload)
+      const controlText = json({ schemaVersion: 'workstation_control.rh_participant_control.v1', missionId: this.missionId, executionId: id,
+        immutablePayloadSha256: selected.sha256, control: controlOf(execution) })
+      const priorControl = this.controls.get(id)
+      const control = priorControl?.text === controlText ? priorControl : { sha256: digest(controlText), text: controlText }
+      if (control !== priorControl) await this.writeContent(id, 'control', control.sha256, control.text)
+      payloads.set(id, selected)
+      controls.set(id, control)
+      Object.defineProperty(references, id, { value: { controlSha256: control.sha256 }, enumerable: true })
+    }
+    const index: DiskIndex = { ...value, schemaVersion: 'workstation_control.rh_participant_host_index.v2', executions: references }
+    await this.atomicWrite(this.filename, json(index))
+    // Compact former status projections have no remaining readers after the
+    // committed index changes. Exact request revisions and original results
+    // retain their separate custody and are never removed here.
+    for (const [id, prior] of this.controls) {
+      if (controls.get(id)?.sha256 !== prior.sha256) {
+        await this.removeControl(id, prior.sha256)
+        await this.syncDirectory(path.dirname(this.contentPath(id, 'control', prior.sha256)))
+      }
+    }
+    // Only a confirmed publication advances memory. An uncertain replacement
+    // can leave the old or new index on disk; load reconciles its actual bytes.
+    // Unreferenced candidates retain the original work for crash recovery.
+    this.payloads = payloads
+    this.controls = controls
+  }
+
+  private contentPath(executionId: string, kind: 'control' | 'payload', sha256: string): string {
+    return path.join(`${this.filename}.records`, 'executions', digest(executionId), `${kind}-${sha256}.json`)
+  }
+
+  private async readPrivate(filename: string): Promise<string> {
+    const stat = await fs.promises.lstat(filename)
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 ||
+        (process.platform !== 'win32' && (stat.mode & 0o077) !== 0)) throw new Error('Participant state is not a private regular file')
+    return fs.promises.readFile(filename, 'utf8')
+  }
+
+  private async readContent(id: string, kind: 'control' | 'payload', sha256: string): Promise<string> {
+    const text = await this.readPrivate(this.contentPath(id, kind, sha256))
+    if (digest(text) !== sha256) throw new Error('Participant retained record content changed')
+    return text
+  }
+
+  private async removeControl(id: string, sha256: string): Promise<void> {
+    try {
+      await this.readContent(id, 'control', sha256)
+      await fs.promises.unlink(this.contentPath(id, 'control', sha256))
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+  }
+
+  private async confirmIndexDurability(): Promise<void> {
+    const file = await fs.promises.open(this.filename, 'r')
+    try { await file.sync() } finally { await file.close() }
+    await this.syncDirectory(path.dirname(this.filename))
+  }
+
+  private async writeContent(id: string, kind: 'control' | 'payload', sha256: string, text: string): Promise<void> {
+    const filename = this.contentPath(id, kind, sha256)
+    try {
+      if (await this.readPrivate(filename) !== text) throw new Error('Participant immutable record content changed')
+      // This can be an unreferenced candidate from an interrupted publication.
+      // Confirm its durability before a new index makes it authoritative.
+      const existing = await fs.promises.open(filename, 'r')
+      try { await existing.sync() } finally { await existing.close() }
+      await this.syncDirectory(path.dirname(filename))
+      return
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    await this.atomicWrite(filename, text)
+  }
+
+  private async ensureDirectory(directory: string): Promise<void> {
+    try { await fs.promises.mkdir(directory, { mode: 0o700 }) } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT') {
+        await this.ensureDirectory(path.dirname(directory))
+        await this.ensureDirectory(directory)
+        return
+      }
+      if (code !== 'EEXIST') throw error
+    }
+    const stat = await fs.promises.lstat(directory)
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Participant state directory is not private')
+    // A newly created directory entry must be durable before an index can
+    // publish a path beneath it. Existing ancestors are never chmodded.
+    await this.syncDirectory(path.dirname(directory))
+  }
+
+  private async syncDirectory(directory: string): Promise<void> {
+    if (process.platform === 'win32') return
+    const parent = await fs.promises.open(directory, 'r')
+    try { await parent.sync() } finally { await parent.close() }
+  }
+
+  private async atomicWrite(filename: string, text: string): Promise<void> {
+    const directory = path.dirname(filename)
+    await this.ensureDirectory(directory)
+    const temporary = `${filename}.${randomUUID()}.tmp`
+    const file = await fs.promises.open(temporary, 'wx', 0o600)
+    try { await file.writeFile(text, 'utf8'); await file.sync() } finally { await file.close() }
+    await fs.promises.rename(temporary, filename)
+    await this.syncDirectory(directory)
+  }
+}

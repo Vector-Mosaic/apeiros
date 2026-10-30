@@ -1,0 +1,592 @@
+import assert from 'node:assert/strict'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+
+import type { ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
+import { ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, verifyCalculationPlanSupport,
+  type CalculationOwners, type CalculationPlan, type CalculationOriginal, type CalculationTarget, type CalculationDemonstrationWitness } from './participant-calculations.js'
+import { ParticipantOperationCustody } from './participant-results.js'
+
+const caller = { participantId: 'researcher-one', executionId: 'execution-original', nativeThreadId: 'thread-original' }
+
+async function fixture(t: test.TestContext) {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-calculation-'))
+  const workspace = path.join(root, 'workspace')
+  await fs.promises.mkdir(workspace, { mode: 0o700 })
+  const workspaces = new Map([[caller.executionId, workspace]])
+  const source = path.join(workspace, 'calculation.cjs')
+  const runToken = randomUUID()
+  const plan: CalculationPlan = {
+    calculationId: 'calculation-one', runToken, purpose: 'Preserve partial summation through supported interruption',
+    command: 'node calculation.cjs ' + runToken, cwd: workspace,
+    source: { reference: source, identity: 'source-one' }, parameters: { total: 100 }, inputs: [],
+    progress: { reference: path.join(workspace, 'progress.log'), identity: runToken },
+    stop: { action: 'interrupt' }, qualification: { sourceIdentity: 'source-one',
+      evidence: [{ reference: 'staging-cooperative-fixture', identity: 'same-source-stop-and-resume' }],
+      stoppingMechanism: 'Publish the completed batch, atomically publish terminal receipt and exit',
+      resumptionMechanism: 'Validate source and parameters and continue saved next counter and accumulator',
+      repeatedWorkBound: 'At most the current five-value batch', compatibility: 'Same source and total, immutable saved integer state' },
+    stateReceiptPath: path.join(workspace, 'receipt.json'),
+    resume: { owner: 'current responsible participant', instructions: 'Use the actual saved-state file with this exact source and parameters', needed: [] },
+  }
+  const target: CalculationTarget = { ...caller, turnId: 'turn-original', itemId: 'command-original', processId: 'process-original' }
+  let matches: CalculationOriginal[] = []
+  let complete = true
+  let held = true
+  let exited = false
+  let descendants: 'settled' | 'unestablished' = 'settled'
+  let exitCode: number | null = null
+  let throwAfterControl = false
+  let throwBeforeControl = false
+  let custodyId = 'native-session-one'
+  let registrationAllowed = true
+  let stopCount = 0
+  const effects = new Map<string, ManagedParticipantCommandOutcome>()
+  const calls: string[] = []
+  let onInterrupt: (() => void) | null = null
+  const outcome = (operationId: string, controlApplied = false): ManagedParticipantCommandOutcome => ({
+    executionId: caller.executionId, custodyId, operationId, state: 'completed', reason: null,
+    result: { itemId: target.itemId, processId: target.processId, turnId: target.turnId,
+      output: '', totalOutputBytes: 0, omittedOutputBytes: 0, outputScope: 'retained_head_tail_snapshot',
+      exited, exitCode, controlApplied, descendantStatus: descendants, error: null, snapshotMode: controlApplied ? 'operation' : 'current',
+      sourceCommandMatches: true },
+  })
+  const owners: CalculationOwners = {
+    async authorizeRegistration(actual, action) {
+      assert.ok(workspaces.has(actual.executionId))
+      assert.equal(action, plan.stop.action)
+      if (!registrationAllowed) throw new Error('current_control_not_authorized')
+    },
+    async readPlanSupport(_caller, actualPlan) {
+      return { state: 'supported', planDigest: calculationPlanDigest(actualPlan), evidence: { owner: 'isolated test fixture admission' } }
+    },
+    workspaceRoot: actual => { const root = workspaces.get(actual.executionId); if (!root) throw new Error('unknown execution'); return root },
+    async captureLaunchScope() { return { custodyId, afterCommandSequence: 0 } },
+    async authorizeDelivery(actual, sourceExecutionId) {
+      assert.ok(workspaces.has(actual.executionId) && workspaces.has(sourceExecutionId))
+      if (!registrationAllowed) throw new Error('current_control_not_authorized')
+    },
+    async publishDelivery(actual, sourceExecutionId, publish) { await owners.authorizeDelivery(actual, sourceExecutionId); await publish() },
+    async findOriginal() { return { fresh: true, complete, matches: structuredClone(matches) } },
+    async admissionHeld() { return held },
+    async publishRegistration(actual, action, publish) {
+      await owners.authorizeRegistration(actual, action)
+      assert.equal(held, true)
+      await publish()
+    },
+    async control(actual, operation) {
+      assert.deepEqual(actual, target)
+      calls.push(operation.action)
+      if (operation.action === 'readOperation') return effects.get(operation.operationId) ?? {
+        executionId: caller.executionId, custodyId, operationId: operation.operationId, state: 'absent', reason: null, result: null,
+      }
+      if (operation.action === 'interrupt' || operation.action === 'write') {
+        if (throwBeforeControl) throw new Error('request not dispatched')
+        assert.equal(operation.custodyId, custodyId)
+        stopCount += 1
+        onInterrupt?.()
+        const result = outcome(operation.operationId, true)
+        effects.set(operation.operationId, result)
+        if (throwAfterControl) throw new Error('lost native reply')
+        return result
+      }
+      assert.equal(operation.action, 'poll')
+      return outcome(operation.operationId)
+    },
+  }
+  const options = { directory: path.join(root, 'custody'), missionId: 'rh', owners }
+  const store = new ParticipantCalculations(options)
+  async function receipt(disposition: 'saved' | 'completed' = 'saved', revision = 1) {
+    const filename = path.join(workspace, 'state.json')
+    await fs.promises.writeFile(filename, '{"next":10,"sum":45}', { mode: 0o600 })
+    const stat = await fs.promises.stat(filename)
+    await fs.promises.writeFile(plan.stateReceiptPath, JSON.stringify({
+      schemaVersion: 'workstation_control.rh_calculation_state.v1', calculationId: plan.calculationId,
+      runToken: plan.runToken, sourceIdentity: plan.source.identity, parameters: plan.parameters, inputs: plan.inputs,
+      revision, disposition, exitCode: exitCode ?? 0, progress: { completed: 10, total: 100 },
+      files: [{ path: filename, size: stat.size, identity: 'saved-computation-one' }],
+      continuation: disposition === 'saved' ? 'Continue from next=10 and sum=45' : null,
+      resumedFrom: plan.resumeFrom ?? null,
+      resumedMaterials: plan.resumeMaterials ?? null,
+    }), { mode: 0o600 })
+  }
+  t.after(async () => { await fs.promises.rm(root, { recursive: true, force: true }) })
+  return {
+    root, workspace, source, plan, target, store, options, owners, calls, receipt,
+    async addWorkspace(executionId: string) {
+      const executionRoot = path.join(root, executionId)
+      await fs.promises.mkdir(executionRoot, { mode: 0o700 }); workspaces.set(executionId, executionRoot)
+      return { participantId: executionId, executionId, nativeThreadId: 'thread-' + executionId }
+    },
+    launch() { matches = [{ target, command: plan.command, cwd: plan.cwd, sourceCommandMatches: true }] },
+    duplicate() { matches.push({ target: { ...target, itemId: 'second-command', processId: 'second-process' }, command: plan.command, cwd: plan.cwd,
+      sourceCommandMatches: true }) },
+    coverage(value: boolean) { complete = value }, hold(value: boolean) { held = value },
+    finish(code = 0) { exited = true; exitCode = code }, descendants(value: typeof descendants) { descendants = value },
+    loseReply(value: boolean) { throwAfterControl = value }, authorize(value: boolean) { registrationAllowed = value },
+    loseBeforeDispatch(value: boolean) { throwBeforeControl = value }, nativeSession(value: string) { custodyId = value },
+    interrupt(callback: () => void) { onInterrupt = callback }, stops: () => stopCount,
+  }
+}
+
+test('prelaunch custody is attributed and cannot be registered after launch or silently rebound', async t => {
+  const f = await fixture(t)
+  f.authorize(false)
+  await assert.rejects(f.store.register('register-one', caller, f.plan), /not_authorized/)
+  assert.equal(await f.store.read(caller.executionId, f.plan.calculationId), null)
+  f.authorize(true)
+  const registered = await f.store.register('register-one', caller, f.plan)
+  assert.equal(registered.target, null)
+  f.launch()
+  assert.deepEqual(await f.store.register('register-one', caller, f.plan), registered)
+  await assert.rejects(f.store.register('register-one', caller, { ...f.plan, stop: { action: 'write', chars: 'stop\n' } }), /registration_reused/)
+  f.duplicate()
+  const blocked = await f.store.stop(caller.executionId, f.plan.calculationId, 'maintenance-one')
+  assert.equal(blocked.reason, 'original_launch_ambiguous')
+  assert.equal(f.stops(), 0)
+})
+
+test('unregistered, unheld and incomplete native coverage remain pending without a stop', async t => {
+  const f = await fixture(t)
+  assert.equal((await f.store.stop(caller.executionId, 'missing', 'pause')).reason, 'calculation_not_registered')
+  await f.store.register('register-one', caller, f.plan)
+  f.launch()
+  f.hold(false)
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).reason, 'native_admission_not_held')
+  f.hold(true)
+  f.coverage(false)
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).reason, 'original_command_coverage_incomplete')
+  assert.equal(f.stops(), 0)
+})
+
+test('unverified source/support remains attributed custody and never licenses a supposedly safe stop', async t => {
+  const f = await fixture(t)
+  f.owners.readPlanSupport = async (_actor, plan) => ({ state: 'unverified', planDigest: calculationPlanDigest(plan), evidence: { reason: 'mutable source is not launch-bound' } })
+  const registered = await f.store.register('register-one', caller, f.plan)
+  assert.equal(registered.admission.state, 'unverified')
+  f.launch()
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).reason, 'calculation_source_or_stopping_support_unverified')
+  assert.equal(f.stops(), 0)
+  assert.equal((await f.store.protectedMaterials(caller.executionId)).length, 1)
+})
+
+test('an uncertain stop retains original action and restart reconciles without duplicate input', async t => {
+  const f = await fixture(t)
+  await f.store.register('register-one', caller, f.plan)
+  f.launch()
+  f.loseReply(true)
+  await assert.rejects(f.store.stop(caller.executionId, f.plan.calculationId, 'pause'), /lost native reply/)
+  const persisted = await f.store.read(caller.executionId, f.plan.calculationId)
+  assert.equal(persisted?.stop?.attempted, true)
+  f.loseReply(false)
+  const recovered = new ParticipantCalculations(f.options)
+  assert.equal((await recovered.stop(caller.executionId, f.plan.calculationId, 'pause')).state, 'stopping')
+  assert.equal(f.stops(), 1)
+  assert.ok(f.calls.includes('readOperation'))
+  f.finish(75)
+  await f.receipt()
+  assert.equal((await recovered.stop(caller.executionId, f.plan.calculationId, 'pause')).disposition, 'saved')
+  assert.equal(f.stops(), 1)
+})
+
+test('a crash before dispatch recovers only the original operation in its exact surviving native Session', async t => {
+  const f = await fixture(t)
+  await f.store.register('register-one', caller, f.plan)
+  f.launch()
+  f.loseBeforeDispatch(true)
+  await assert.rejects(f.store.stop(caller.executionId, f.plan.calculationId, 'pause'), /not dispatched/)
+  const original = (await f.store.read(caller.executionId, f.plan.calculationId))!.stop!.operation.operationId
+  f.loseBeforeDispatch(false)
+  const recovered = new ParticipantCalculations(f.options)
+  assert.equal((await recovered.stop(caller.executionId, f.plan.calculationId, 'pause')).state, 'stopping')
+  assert.equal((await recovered.read(caller.executionId, f.plan.calculationId))!.stop!.operation.operationId, original)
+  assert.equal(f.stops(), 1)
+  const lost = await fixture(t)
+  await lost.store.register('register-two', caller, lost.plan)
+  lost.launch(); lost.loseBeforeDispatch(true)
+  await assert.rejects(lost.store.stop(caller.executionId, lost.plan.calculationId, 'pause'), /not dispatched/)
+  lost.loseBeforeDispatch(false); lost.nativeSession('different-native-session')
+  await assert.rejects(lost.store.stop(caller.executionId, lost.plan.calculationId, 'pause'), /binding_changed/)
+  assert.equal(lost.stops(), 0)
+})
+
+test('registration refreshes current authority at final publication after material examination', async t => {
+  const f = await fixture(t)
+  f.owners.readPlanSupport = async (_actor, plan) => {
+    f.authorize(false)
+    return { state: 'supported', planDigest: calculationPlanDigest(plan), evidence: {} }
+  }
+  await assert.rejects(f.store.register('register-one', caller, f.plan), /not_authorized/)
+  assert.equal(await f.store.read(caller.executionId, f.plan.calculationId), null)
+})
+
+test('leader exit alone cannot resolve the pause; final completion is preserved instead of resumed', async t => {
+  const f = await fixture(t)
+  await f.store.register('register-one', caller, f.plan)
+  f.launch()
+  f.finish()
+  await f.receipt('completed')
+  f.descendants('unestablished')
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).reason, 'calculation_tree_unestablished')
+  f.descendants('settled')
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).disposition, 'completed')
+  const continuation = await f.store.continuation(caller.executionId, f.plan.calculationId)
+  assert.equal(continuation.state, 'completed')
+  assert.equal(continuation.resume, null)
+  assert.equal(f.stops(), 0)
+})
+
+test('a stale run receipt and changed saved payload cannot be promoted to usable continuation', async t => {
+  const f = await fixture(t)
+  await f.store.register('register-one', caller, f.plan)
+  f.launch()
+  f.finish(75)
+  await f.receipt()
+  const content = JSON.parse(await fs.promises.readFile(f.plan.stateReceiptPath, 'utf8'))
+  await fs.promises.writeFile(f.plan.stateReceiptPath, JSON.stringify({ ...content, runToken: 'a-previous-execution-token' }))
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).state, 'pending')
+  await fs.promises.writeFile(f.plan.stateReceiptPath, JSON.stringify(content))
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).disposition, 'saved')
+  await fs.promises.appendFile(content.files[0].path, 'changed')
+  await assert.rejects(f.store.continuation(caller.executionId, f.plan.calculationId), /saved_file_unavailable/)
+})
+
+test('later read failure retains terminal files and cannot launder a changed terminal receipt', async t => {
+  const f = await fixture(t)
+  await f.store.register('register-one', caller, f.plan)
+  f.launch()
+  f.finish(75)
+  await f.receipt()
+  const saved = await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')
+  assert.equal(saved.disposition, 'saved')
+  const content = await fs.promises.readFile(f.plan.stateReceiptPath, 'utf8')
+  await fs.promises.writeFile(f.plan.stateReceiptPath, '{broken')
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).state, 'pending')
+  const protectedWork = await f.store.protectedMaterials(caller.executionId)
+  assert.deepEqual(protectedWork[0]!.savedOrFinalFiles, saved.files)
+  const changed = { ...JSON.parse(content), revision: 2, disposition: 'completed', continuation: null }
+  await fs.promises.writeFile(f.plan.stateReceiptPath, JSON.stringify(changed))
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).reason, 'calculation_terminal_receipt_changed')
+  await fs.promises.writeFile(f.plan.stateReceiptPath, content)
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'pause')).disposition, 'saved')
+  assert.equal((await f.store.continuation(caller.executionId, f.plan.calculationId)).state, 'saved')
+})
+
+async function savedDeliveryFixture(t: test.TestContext, bytes: number) {
+  const f = await fixture(t)
+  await f.store.register('saved-registration', caller, f.plan)
+  f.launch(); f.finish(75); await f.receipt()
+  const receipt = JSON.parse(await fs.promises.readFile(f.plan.stateReceiptPath, 'utf8'))
+  const sourcePath = receipt.files[0].path as string
+  const sourceFile = await fs.promises.open(sourcePath, 'r+')
+  try {
+    await sourceFile.truncate(bytes)
+    if (bytes > 0) await sourceFile.write(Buffer.from([91]), 0, 1, bytes - 1)
+    await sourceFile.sync()
+  } finally { await sourceFile.close() }
+  receipt.files[0].size = bytes
+  receipt.files[0].identity = 'workload-owned-saved-identity'
+  await fs.promises.writeFile(f.plan.stateReceiptPath, JSON.stringify(receipt))
+  const stopped = await f.store.stop(caller.executionId, f.plan.calculationId, 'save-boundary')
+  assert.equal(stopped.disposition, 'saved')
+  const recipient = await f.addWorkspace('delivery-recipient')
+  const prepared = await f.store.prepareDelivery('delivery-prepare', recipient, caller.executionId, f.plan.calculationId)
+  return { ...f, recipient, prepared, sourcePath, basis: calculationSavedBasis(stopped.receipt!, caller.executionId) }
+}
+async function fileDigest(filename: string): Promise<string> {
+  const hash = createHash('sha256')
+  for await (const bytes of fs.createReadStream(filename)) hash.update(bytes)
+  return hash.digest('hex')
+}
+
+test('one delivery run crosses advance boundaries and preserves the original saved basis and exact local bytes', { skip: process.platform !== 'linux' }, async t => {
+  const f = await savedDeliveryFixture(t, 72 * 1024 * 1024 + 17)
+  const deliveryId = f.prepared.deliveryId as string
+  let observedProgress = 0
+  const result = await f.store.runDelivery('delivery-run', f.recipient, deliveryId, 0, async () => {
+    // This read must remain available while the run owns its control action.
+    const current = await f.store.readDelivery(f.recipient, deliveryId)
+    observedProgress = Math.max(observedProgress, Number(current.bytesCommitted))
+    return false
+  })
+  assert.equal(result.runState, 'completed')
+  assert.ok(observedProgress >= 64 * 1024 * 1024)
+  assert.deepEqual((result.source as { basis: unknown }).basis, f.basis)
+  const local = (result.resumeMaterials as NonNullable<CalculationPlan['resumeMaterials']>).files[0]!
+  assert.equal(local.sourcePath, f.sourcePath)
+  assert.equal(path.dirname(local.path), f.owners.workspaceRoot(f.recipient))
+  assert.equal(await fileDigest(local.path), await fileDigest(f.sourcePath))
+  assert.deepEqual(await f.store.runDelivery('delivery-run', f.recipient, deliveryId, 0, async () => true), result)
+  assert.equal((await fs.promises.stat(local.path)).nlink, 1)
+})
+
+test('delivery pauses at a durable chunk, remains readable, and a new Host run continues its saved work', { skip: process.platform !== 'linux' }, async t => {
+  const f = await savedDeliveryFixture(t, 20 * 1024 * 1024 + 3)
+  const deliveryId = f.prepared.deliveryId as string
+  const suspended = await f.store.runDelivery('before-maintenance', f.recipient, deliveryId, 0, async () => {
+    return Number((await f.store.readDelivery(f.recipient, deliveryId)).bytesCommitted) >= 8 * 1024 * 1024
+  })
+  assert.equal(suspended.runState, 'suspended')
+  assert.equal(suspended.bytesCommitted, 8 * 1024 * 1024)
+  assert.equal(suspended.pendingOriginalStep, null)
+  assert.equal(suspended.resumeMaterials, null)
+  const recovered = new ParticipantCalculations(f.options)
+  assert.deepEqual(await recovered.runDelivery('before-maintenance', f.recipient, deliveryId, 0, async () => false), suspended)
+  const stale = await recovered.runDelivery('stale-continuation', f.recipient, deliveryId, 0, async () => false)
+  assert.equal(stale.runState, 'not_started')
+  assert.equal(stale.reason, 'delivery_revision_changed')
+  assert.equal(stale.bytesCommitted, suspended.bytesCommitted)
+  const finished = await recovered.runDelivery('after-maintenance', f.recipient, deliveryId, suspended.revision as number, async () => false)
+  assert.equal(finished.runState, 'completed')
+  const local = (finished.resumeMaterials as NonNullable<CalculationPlan['resumeMaterials']>).files[0]!
+  assert.equal(await fileDigest(local.path), await fileDigest(f.sourcePath))
+})
+
+test('a lost publication reply reconciles the same no-clobber file without linking a replacement', { skip: process.platform !== 'linux' }, async t => {
+  const f = await savedDeliveryFixture(t, 8193)
+  const deliveryId = f.prepared.deliveryId as string
+  const link = fs.promises.link.bind(fs.promises)
+  let links = 0
+  const injected = t.mock.method(fs.promises, 'link', async (...args: Parameters<typeof fs.promises.link>) => {
+    await link(...args); links++
+    if (links === 1) throw new Error('injected lost publication reply')
+  })
+  await assert.rejects(f.store.runDelivery('publication-run', f.recipient, deliveryId, 0, async () => false), /lost publication reply/)
+  const pending = await f.store.readDelivery(f.recipient, deliveryId)
+  assert.equal((pending.pendingOriginalStep as { kind: string }).kind, 'publish')
+  assert.equal(pending.resumeMaterials, null)
+  const completed = await new ParticipantCalculations(f.options).runDelivery('publication-run', f.recipient, deliveryId, 0, async () => false)
+  assert.equal(completed.runState, 'completed')
+  assert.equal(links, 1)
+  injected.mock.restore()
+  const local = (completed.resumeMaterials as NonNullable<CalculationPlan['resumeMaterials']>).files[0]!
+  assert.equal((await fs.promises.stat(local.path)).nlink, 1)
+  assert.equal(await fileDigest(local.path), await fileDigest(f.sourcePath))
+})
+
+test('an interrupted durable chunk reconciles its original extent without repeating the copied prefix', { skip: process.platform !== 'linux' }, async t => {
+  const f = await savedDeliveryFixture(t, 20 * 1024 * 1024 + 1)
+  const deliveryId = f.prepared.deliveryId as string
+  const open = fs.promises.open.bind(fs.promises)
+  let interrupt = true
+  const writes: number[] = []
+  const injected = t.mock.method(fs.promises, 'open', async (...args: Parameters<typeof fs.promises.open>) => {
+    const file = await open(...args)
+    if (String(args[0]).endsWith('.partial')) {
+      const write = file.write
+      Object.defineProperty(file, 'write', { value: async (...parameters: unknown[]) => {
+        const result = await Reflect.apply(write, file, parameters)
+        writes.push(Number(parameters[3]))
+        if (interrupt) { interrupt = false; await file.sync(); throw new Error('injected loss after durable chunk write') }
+        return result
+      } })
+    }
+    return file
+  })
+  await assert.rejects(f.store.runDelivery('original-delivery-run', f.recipient, deliveryId, 0, async () => false), /injected loss/)
+  const pending = await f.store.readDelivery(f.recipient, deliveryId)
+  assert.equal(pending.bytesCommitted, 0)
+  assert.equal((pending.pendingOriginalStep as { length: number }).length, 8 * 1024 * 1024)
+  const recovered = new ParticipantCalculations(f.options)
+  const completed = await recovered.runDelivery('original-delivery-run', f.recipient, deliveryId, 0, async () => false)
+  assert.equal(completed.runState, 'completed')
+  assert.equal(writes.filter(offset => offset === 0).length, 1, 'saved full first chunk is verified and reused')
+  injected.mock.restore()
+  const local = (completed.resumeMaterials as NonNullable<CalculationPlan['resumeMaterials']>).files[0]!
+  assert.equal(await fileDigest(local.path), await fileDigest(f.sourcePath))
+})
+
+test('delivery preserves an occupied destination and refuses changed source or completed local material', { skip: process.platform !== 'linux' }, async t => {
+  const f = await savedDeliveryFixture(t, 4096)
+  const deliveryId = f.prepared.deliveryId as string
+  const leaf = '.rh-saved-' + createHash('sha256').update(JSON.stringify(deliveryId)).digest('hex') + '-0'
+  const destination = path.join(f.owners.workspaceRoot(f.recipient), leaf)
+  await fs.promises.writeFile(destination, 'unrelated existing result', { mode: 0o600 })
+  await assert.rejects(f.store.runDelivery('occupied-run', f.recipient, deliveryId, 0, async () => false), /destination_exists/)
+  assert.equal(await fs.promises.readFile(destination, 'utf8'), 'unrelated existing result')
+  assert.equal((await f.store.readDelivery(f.recipient, deliveryId)).resumeMaterials, null)
+  const changed = await savedDeliveryFixture(t, 16 * 1024 * 1024)
+  const suspended = await changed.store.runDelivery('save-partial', changed.recipient, changed.prepared.deliveryId as string, 0, async () =>
+    Number((await changed.store.readDelivery(changed.recipient, changed.prepared.deliveryId as string)).bytesCommitted) >= 8 * 1024 * 1024)
+  await fs.promises.appendFile(changed.sourcePath, 'changed')
+  await assert.rejects(changed.store.runDelivery('changed-source', changed.recipient, changed.prepared.deliveryId as string, suspended.revision as number, async () => false), /saved_file_unavailable|source_changed/)
+  assert.equal((await changed.store.readDelivery(changed.recipient, changed.prepared.deliveryId as string)).bytesCommitted, 8 * 1024 * 1024)
+  const good = await savedDeliveryFixture(t, 123)
+  const done = await good.store.runDelivery('good-run', good.recipient, good.prepared.deliveryId as string, 0, async () => false)
+  const local = (done.resumeMaterials as NonNullable<CalculationPlan['resumeMaterials']>).files[0]!
+  await fs.promises.appendFile(local.path, 'changed')
+  await assert.rejects(good.store.readDelivery(good.recipient, good.prepared.deliveryId as string), /delivered_material_changed/)
+})
+
+// This child really computes, receives SIGINT, saves durable arithmetic and
+// resumes those bytes. The injected transport represents the native owner;
+// its namespace/supervisor receipt is qualified separately, not inferred here.
+const shellQuote = (value: string): string => "'" + value.replaceAll("'", "'\"'\"'") + "'"
+const cooperativeSource = "exec " + shellQuote(process.execPath) + " <<'RH_CALCULATION_FIXTURE'\n" + "const fs = require('node:fs'); const path = require('node:path'); const crypto = require('node:crypto');\nconst p = JSON.parse(process.env.RH_CALCULATION_STATE);\nconst hash = b => 'sha256:' + crypto.createHash('sha256').update(b).digest('hex');\nlet n = 0, sum = 0, stopping = false;\nif (p.resumeFrom) {\n  const file = p.resumeFrom.files[0], local = p.resumeMaterials ? p.resumeMaterials.files.find(m => m.sourcePath === file.path && m.size === file.size && m.identity === file.identity) : null; if (p.resumeMaterials && !local) throw Error('missing local saved binding'); const bytes = fs.readFileSync(local ? local.path : file.path), saved = JSON.parse(bytes);\n  if (bytes.length !== file.size || hash(bytes) !== file.identity || saved.source !== p.sourceIdentity ||\n      saved.total !== p.parameters.total || saved.n !== p.resumeFrom.progress.completed) throw Error('incompatible saved work');\n  n = saved.n; sum = saved.sum;\n  fs.appendFileSync(p.progress.reference, 'resumed-through:' + n + '\\n');\n}\nprocess.on('SIGINT', () => { stopping = true; });\nfunction durable(file, bytes) { const tmp = file + '.tmp'; const fd = fs.openSync(tmp, 'w', 0o600); fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); fs.closeSync(fd); fs.renameSync(tmp, file); const directory = fs.openSync(path.dirname(file), 'r'); fs.fsyncSync(directory); fs.closeSync(directory); }\nfunction finish(disposition, code) {\n  const file = path.join(path.dirname(p.stateReceiptPath), p.runToken + '.state.json');\n  const bytes = Buffer.from(JSON.stringify({source:p.sourceIdentity,total:p.parameters.total,n,sum})); durable(file,bytes);\n  durable(p.stateReceiptPath, JSON.stringify({schemaVersion:'workstation_control.rh_calculation_state.v1',\n    calculationId:p.calculationId,runToken:p.runToken,sourceIdentity:p.sourceIdentity,parameters:p.parameters,inputs:p.inputs,\n    revision:1,disposition,exitCode:code,progress:{completed:n,total:p.parameters.total},\n    files:[{path:file,size:bytes.length,identity:hash(bytes)}],continuation:disposition==='saved'?'Continue the saved next counter and accumulator':null,\n    resumedFrom:p.resumeFrom,resumedMaterials:p.resumeMaterials}));\n  process.exit(code);\n}\nfunction step() { if(stopping) return finish('saved',75); for(let count=0;count<5 && n<p.parameters.total;count++,n++) sum+=n; fs.appendFileSync(p.progress.reference,String(n)+'\\n'); if(n===p.parameters.total) return finish('completed',0); setTimeout(step,2); }\nstep();" + "\nRH_CALCULATION_FIXTURE\n"
+
+function canonicalFixture(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(canonicalFixture).join(',') + ']'
+  if (value !== null && typeof value === 'object') {
+    const item = value as Record<string, unknown>
+    return '{' + Object.keys(item).sort().map(key => JSON.stringify(key) + ':' + canonicalFixture(item[key])).join(',') + '}'
+  }
+  const encoded = JSON.stringify(value)
+  if (encoded === undefined) throw new Error('fixture JSON value required')
+  return encoded
+}
+
+test('actual inline calculation binds qualified saved-work resumption and keeps its arithmetic through Host stopping', { skip: process.platform !== 'linux' }, async t => {
+  const f = await fixture(t)
+  await fs.promises.writeFile(f.source, cooperativeSource, { mode: 0o400 })
+  const sourceText = await fs.promises.readFile(f.source, 'utf8')
+  const source = { reference: 'capture-artifact:fixture-program#0', identity: 'sha256:' + createHash('sha256').update(sourceText).digest('hex') }
+  const materialReadback = { mission_id: 'rh', materials: [{ reference: source.reference, requested_identity: source.identity,
+    actual_identity: source.identity, state: 'bound', text: sourceText, content_rehashed: true }] }
+  const operations = new ParticipantOperationCustody(path.join(f.root, 'operations'))
+  const witnesses: CalculationDemonstrationWitness[] = []
+  const runs = new Map<string, {
+    original: CalculationOriginal; child: ChildProcess; done: Promise<number | null>;
+    exited: boolean; exitCode: number | null; errors: string;
+  }>()
+  const effects = new Map<string, ManagedParticipantCommandOutcome>()
+  let interrupts = 0
+  const groupExists = (pid: number): boolean => { try { process.kill(-pid, 0); return true } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false; throw error } }
+  t.after(() => { for (const run of runs.values()) if (run.child.pid && groupExists(run.child.pid)) process.kill(-run.child.pid, 'SIGKILL') })
+  function makePlan(name: string, total = 600, resumeFrom: CalculationPlan['resumeFrom'] = null,
+    actor = caller, resumeMaterials: CalculationPlan['resumeMaterials'] = null): CalculationPlan {
+    const runToken = randomUUID()
+    const workspace = f.owners.workspaceRoot(actor)
+    const plan: CalculationPlan = { ...f.plan, calculationId: name, runToken, source, parameters: { total }, resumeFrom, resumeMaterials, cwd: workspace,
+      progress: { reference: path.join(workspace, name + '.progress'), identity: runToken },
+      stateReceiptPath: path.join(workspace, name + '.receipt.json'),
+      qualification: { ...f.plan.qualification, sourceIdentity: source.identity, evidence: witnesses.map(witness => witness.reference) } }
+    plan.command = calculationInlineCommand(sourceText, plan)
+    return plan
+  }
+  function launch(plan: CalculationPlan, actor = caller) {
+    const metadata = { calculationId: plan.calculationId, runToken: plan.runToken, sourceIdentity: plan.source.identity,
+      parameters: plan.parameters, inputs: plan.inputs, progress: plan.progress, stateReceiptPath: plan.stateReceiptPath,
+      resumeFrom: plan.resumeFrom ?? null, resumeMaterials: plan.resumeMaterials ?? null }
+    const encoded = canonicalFixture(metadata)
+    assert.equal(plan.command, 'exec env RH_CALCULATION_STATE=' + shellQuote(encoded) + ' /bin/sh -c ' + shellQuote(sourceText))
+    // Use the native tool's real outer-shell shape, not a direct env launch
+    // that bypasses the command wrapper. Both exec boundaries preserve the
+    // cooperative workload's actual exit status after group SIGINT.
+    const child = spawn('/bin/sh', ['-c', plan.command], { cwd: plan.cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    const original: CalculationOriginal = { command: plan.command, cwd: plan.cwd, sourceCommandMatches: true,
+      target: { ...actor, turnId: 'turn-' + plan.runToken, itemId: 'item-' + plan.runToken, processId: String(child.pid) } }
+    const run = { original, child, done: Promise.resolve<number | null>(null), exited: false, exitCode: null as number | null, errors: '' }
+    child.stderr!.on('data', chunk => { run.errors += chunk.toString() })
+    run.done = new Promise<number | null>((resolve, reject) => { child.once('error', reject); child.once('exit', (code, signal) => { run.exited = true; run.exitCode = code; if (signal) run.errors += 'signal=' + signal; resolve(code) }) })
+    runs.set(original.target.itemId, run)
+    return run
+  }
+  f.owners.findOriginal = async (_binding, plan) => ({ fresh: true, complete: true,
+    matches: [...runs.values()].map(run => run.original).filter(original => original.command === plan.command && original.cwd === plan.cwd) })
+  f.owners.readPlanSupport = async (_binding, plan) => verifyCalculationPlanSupport('rh', plan, materialReadback, witnesses)
+  f.owners.control = async (target, operation) => {
+    const run = runs.get(target.itemId)!
+    assert.deepEqual(target, run.original.target)
+    if (operation.action === 'readOperation') return effects.get(operation.operationId) ?? {
+      executionId: target.executionId, custodyId: 'fixture-native-session', operationId: operation.operationId, state: 'absent', reason: null, result: null }
+    const previous = effects.get(operation.operationId)
+    if (previous) return previous
+    let controlApplied = false
+    if (operation.action === 'interrupt') {
+      assert.equal(operation.custodyId, 'fixture-native-session')
+      process.kill(-run.child.pid!, 'SIGINT'); interrupts++; controlApplied = true
+    } else assert.equal(operation.action, 'poll')
+    const outcome: ManagedParticipantCommandOutcome = { executionId: target.executionId, custodyId: 'fixture-native-session',
+      operationId: operation.operationId, state: 'completed', reason: null,
+      result: { itemId: target.itemId, processId: target.processId, turnId: target.turnId, exited: run.exited, exitCode: run.exitCode,
+        descendantStatus: run.exited && !groupExists(run.child.pid!) ? 'settled' : 'unestablished',
+        controlApplied, output: '', totalOutputBytes: 0, omittedOutputBytes: 0, outputScope: 'retained_head_tail_snapshot',
+        error: null, snapshotMode: controlApplied ? 'operation' : 'current',
+        sourceCommandMatches: operation.expectedSourceCommand === undefined ? null : operation.expectedSourceCommand === run.original.command } }
+    effects.set(operation.operationId, outcome)
+    return outcome
+  }
+  async function progress(plan: CalculationPlan) {
+    for (let attempt = 0; attempt < 1000; attempt++) {
+      try { if ((await fs.promises.stat(plan.progress.reference)).size > 0) return } catch { /* actual child has not published yet */ }
+      await new Promise(resolve => setTimeout(resolve, 5))
+    }
+    assert.fail('actual cooperative fixture did not publish progress')
+  }
+  async function witness(run: ReturnType<typeof launch>, action: 'poll' | 'interrupt', operationId: string) {
+    const target = run.original.target
+    const request = { tool: 'rh_mission_calculation', arguments: { action, operation_id: operationId,
+      execution_id: target.executionId, turn_id: target.turnId, item_id: target.itemId, process_id: target.processId, source_command: run.original.command } }
+    await operations.begin(operationId, caller, request)
+    const response = await f.owners.control(target, { action, operationId, custodyId: 'fixture-native-session',
+      itemId: target.itemId, processId: target.processId, expectedSourceCommand: run.original.command })
+    await operations.complete(operationId, caller, request, JSON.parse(JSON.stringify(response)))
+    const original = await operations.read(operationId, caller)
+    return { reference: { reference: 'participant-operation:' + encodeURIComponent(caller.executionId) + '#' + encodeURIComponent(operationId), identity: 'sha256:' + original.requestDigest },
+      original, command: run.original, terminal: await f.store.readDemonstrationReceipt(sourceText, run.original, response) } satisfies CalculationDemonstrationWitness
+  }
+  const demoPlan = makePlan('demonstration-stopped')
+  const demo = launch(demoPlan)
+  await progress(demoPlan)
+  witnesses.push(await witness(demo, 'interrupt', 'demonstrated-interrupt'))
+  assert.equal(await demo.done, 75, demo.errors)
+  const savedWitness = await witness(demo, 'poll', 'demonstrated-saved')
+  witnesses.push(savedWitness)
+  assert.equal(savedWitness.terminal?.receipt.disposition, 'saved')
+  const savedBasis = calculationSavedBasis(savedWitness.terminal!.receipt, caller.executionId)
+  const demoResumePlan = makePlan('demonstration-resumed', 600, savedBasis)
+  const resumedDemo = launch(demoResumePlan)
+  assert.equal(await resumedDemo.done, 0, resumedDemo.errors)
+  witnesses.push(await witness(resumedDemo, 'poll', 'demonstrated-resumption'))
+  assert.match(await fs.promises.readFile(demoResumePlan.progress.reference, 'utf8'), new RegExp('^resumed-through:' + savedBasis.progress.completed + '\\n'))
+  const plan = makePlan('actual-registered', 900)
+  assert.equal(verifyCalculationPlanSupport('rh', plan, materialReadback, witnesses).state, 'supported')
+  assert.equal(verifyCalculationPlanSupport('rh', { ...plan, command: 'python mutable.py ' + plan.runToken }, materialReadback, witnesses).state, 'unverified')
+  const changedInput = { ...plan, inputs: [{ reference: 'capture-artifact:missing-input#0', identity: 'sha256:' + '0'.repeat(64) }] }
+  changedInput.command = calculationInlineCommand(sourceText, changedInput)
+  assert.equal(verifyCalculationPlanSupport('rh', changedInput, materialReadback, witnesses).state, 'unverified')
+  // A fresh success of the same program does not demonstrate saved-work resume.
+  const fresh = launch(makePlan('unrelated-fresh', 30))
+  assert.equal(await fresh.done, 0, fresh.errors)
+  const freshWitness = await witness(fresh, 'poll', 'unrelated-fresh-terminal')
+  const unrelatedPlan = { ...plan, qualification: { ...plan.qualification, evidence: [witnesses[0]!.reference, witnesses[1]!.reference, freshWitness.reference] } }
+  assert.equal(verifyCalculationPlanSupport('rh', unrelatedPlan, materialReadback, [witnesses[0]!, witnesses[1]!, freshWitness]).state, 'unverified')
+  assert.equal((await f.store.register('actual-registration', caller, plan)).admission.state, 'supported')
+  const actual = launch(plan)
+  await progress(plan)
+  await f.store.stop(caller.executionId, plan.calculationId, 'quota-stop')
+  assert.equal(await actual.done, 75, actual.errors)
+  const saved = await f.store.stop(caller.executionId, plan.calculationId, 'quota-stop')
+  assert.equal(saved.disposition, 'saved')
+  assert.ok(Number(saved.receipt!.progress.completed) > 0 && Number(saved.receipt!.progress.completed) < 900)
+  assert.equal((await f.store.continuation(caller.executionId, plan.calculationId)).state, 'saved')
+  const successor = await f.addWorkspace('execution-successor')
+  const basis = calculationSavedBasis(saved.receipt!, caller.executionId)
+  const inaccessible = makePlan('predecessor-path-is-not-access', 900, basis, successor)
+  await assert.rejects(f.store.register('inaccessible-resumption', successor, inaccessible), /resume_materials_required/)
+  const prepared = await f.store.prepareDelivery('saved-delivery', successor, caller.executionId, plan.calculationId)
+  assert.equal(prepared.resumeMaterials, null)
+  const delivered = await f.store.runDelivery('deliver-saved-run', successor, prepared.deliveryId as string, prepared.revision as number, async () => false)
+  assert.equal(delivered.state, 'completed')
+  const localMaterials = delivered.resumeMaterials as NonNullable<CalculationPlan['resumeMaterials']>
+  assert.deepEqual((delivered.source as {basis:unknown}).basis, basis)
+  assert.equal(path.dirname(localMaterials.files[0]!.path), f.owners.workspaceRoot(successor))
+  assert.notEqual(localMaterials.files[0]!.path, basis.files[0]!.path)
+  const actualResume = makePlan('actual-resumed', 900, basis, successor, localMaterials)
+  assert.equal((await f.store.register('actual-resumption-registration', successor, actualResume)).admission.state, 'supported')
+  const final = launch(actualResume, successor)
+  assert.equal(await final.done, 0, final.errors)
+  const completed = await f.store.stop(successor.executionId, actualResume.calculationId, 'observe-natural-completion')
+  assert.equal(completed.disposition, 'completed')
+  const result = JSON.parse(await fs.promises.readFile(completed.files[0]!.path, 'utf8'))
+  assert.equal(result.n, 900)
+  assert.equal(result.sum, 900 * 899 / 2)
+  assert.deepEqual(completed.receipt!.resumedFrom, basis)
+  assert.deepEqual(completed.receipt!.resumedMaterials, localMaterials)
+  assert.equal((await f.store.continuation(successor.executionId, actualResume.calculationId)).resume, null)
+  assert.equal(interrupts, 2, 'demonstration stop and registered stop only; completed work is not restarted')
+})

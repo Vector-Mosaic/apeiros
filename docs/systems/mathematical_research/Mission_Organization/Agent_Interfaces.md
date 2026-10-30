@@ -802,10 +802,12 @@ grants remain actual implementation. They do not prove the independently
 managed target is live. Exact schemas, native realization and qualification
 must implement the selected meanings, including bounded expansion, exact
 originals, truthful source coverage and continuing authorized inspection.
-This design adds no runtime action, schema field, role installation or current
-caller permission. Participant
-counts, models, accounts, resources, budgets and scheduling remain separate
-decisions.
+This design alone adds no runtime action, schema field, role installation or
+current caller permission. The authorized implementation retains the existing
+model, production account and budget arrangements, with no automatic account
+switching, additional accounts or new arbitrary worker limits. Actual capacity,
+existing constraints and covered resource authority remain applicable; no fixed
+staffing number or scheduling ratio follows from the role structure.
 
 Reliable execution should make authority and effects intelligible enough for
 the agents to reason from them. It cannot certify the mathematics. A saved

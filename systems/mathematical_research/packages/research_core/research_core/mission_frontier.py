@@ -14,6 +14,7 @@ from typing import Any, Mapping, Sequence
 
 from .json_support import canonical_json_bytes
 from .mission_executive import DirectExecutiveEpochAuthority
+from .participant_authority import ParticipantAuthority, authority_store_kwargs
 from .research_model import deep_freeze
 
 
@@ -686,7 +687,7 @@ def prepare_branch_revision(
 def commit_branch_revision(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     prepared: PreparedBranchRevision,
     lease: Any,
     actor: str,
@@ -697,8 +698,8 @@ def commit_branch_revision(
 
     if type(prepared) is not PreparedBranchRevision:
         raise TypeError("commit_branch_revision requires PreparedBranchRevision")
-    if type(authority) is not DirectExecutiveEpochAuthority:
-        raise TypeError("Branch commit requires direct Executive Epoch authority")
+    if type(authority) not in (DirectExecutiveEpochAuthority, ParticipantAuthority):
+        raise TypeError("Branch commit requires an authenticated Mission scientific authority")
     authority.verify_integrity()
     document = prepared.record.document
     if (
@@ -723,6 +724,7 @@ def commit_branch_revision(
         or f"branch:{document['branch_id']}:{prepared.record.payload_sha256}",
         actor=_text(actor, "Branch actor"),
         expected_canonical_authority_digest=authority.canonical_authority_digest,
+        **authority_store_kwargs(authority),
     )
 
 
@@ -920,7 +922,7 @@ def _prepare_strategy_revision(
 def commit_strategy_revision(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     prepared: PreparedStrategyRevision,
     lease: Any,
     actor: str,
@@ -931,8 +933,8 @@ def commit_strategy_revision(
 
     if type(prepared) is not PreparedStrategyRevision:
         raise TypeError("commit_strategy_revision requires PreparedStrategyRevision")
-    if type(authority) is not DirectExecutiveEpochAuthority:
-        raise TypeError("Strategy commit requires direct Executive Epoch authority")
+    if type(authority) not in (DirectExecutiveEpochAuthority, ParticipantAuthority):
+        raise TypeError("Strategy commit requires an authenticated Mission scientific authority")
     authority.verify_integrity()
     document = prepared.record.document
     if (
@@ -957,6 +959,7 @@ def commit_strategy_revision(
         or f"strategy:{document['strategy_id']}:{prepared.record.payload_sha256}",
         actor=_text(actor, "Strategy actor"),
         expected_canonical_authority_digest=authority.canonical_authority_digest,
+        **authority_store_kwargs(authority),
     )
 
 

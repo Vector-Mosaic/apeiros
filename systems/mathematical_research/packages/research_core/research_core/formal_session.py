@@ -25,6 +25,8 @@ from .mission_frontier import (
     read_mission_strategy_head,
     read_strategy_revision,
 )
+from .participant_authority import ParticipantAuthority, authority_store_kwargs
+from .mission_organization import authorize_scientific_effect
 from .research_model import deep_freeze, deep_thaw
 from .workspace_store import (
     IdentityKind,
@@ -737,11 +739,45 @@ def read_formal_session_revision(
 
 def _assert_active_authority(
     store: Any,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
 ) -> Mapping[str, Any]:
-    if type(authority) is not DirectExecutiveEpochAuthority:
-        raise TypeError("formal Session requires direct Executive Epoch authority")
+    if type(authority) not in (DirectExecutiveEpochAuthority, ParticipantAuthority):
+        raise TypeError("formal Session requires authenticated Mission authority")
     authority.verify_integrity()
+    if type(authority) is ParticipantAuthority:
+        with store.direct_recovery_read_scope():
+            metadata = store.read_metadata()
+            if (
+                metadata["project_id"] != authority.project_id
+                or metadata["root_identity"] != authority.root_identity
+                or metadata["canonical_authority_digest"] != authority.canonical_authority_digest
+            ):
+                raise StaleCommandError("formal Session participant names another Store authority")
+            state = store.read_mission_organization_state(authority.mission_id)
+            current = authorize_scientific_effect(
+                state, authority.binding, "commit_formal_session_revision", {}
+            )
+            if (
+                not current["current_holder"]
+                or current["preparing"]
+                or current["work_disposition"] != "continue"
+            ):
+                raise StaleCommandError("formal execution requires an effective active participant")
+            mission_head = store.get_head(
+                TypedWorkspaceId(IdentityKind.MISSION, authority.mission_id)
+            )
+            if mission_head is None:
+                raise StaleCommandError("formal Session Mission root is absent")
+            return _owner_ref(
+                {
+                    "kind": "mission",
+                    "identity": authority.mission_id,
+                    "revision": mission_head.reference.revision,
+                    "payload_sha256": mission_head.payload_digest,
+                },
+                "participant Mission root",
+                required_kind="mission",
+            )
     metadata = store.read_metadata()
     event_readbacks = store.read_active_executive_epoch(authority.mission_id)
     if event_readbacks is None:
@@ -788,7 +824,7 @@ def _context_ref(context: PersistedContextRevision) -> Mapping[str, Any]:
 def _current_formal_request(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     selected_bet_sha256: str,
 ) -> tuple[
     Mapping[str, Any],
@@ -856,7 +892,7 @@ def _existing_session_or_none(
 def prepare_formal_session_creation(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     formal_request: FormalRequestSelection,
 ) -> PreparedFormalSessionRevision:
     """Prepare one actual Strategy formal request as a first-class Session."""
@@ -990,7 +1026,7 @@ def _verify_historical_request(
 def _terminal_dependency_heads(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     document: Mapping[str, Any],
 ) -> Mapping[str, tuple[int, str]]:
     current_mission_ref = _assert_active_authority(store, authority)
@@ -1008,7 +1044,7 @@ def _terminal_dependency_heads(
 def _revalidate_request(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     document: Mapping[str, Any],
 ) -> Mapping[str, tuple[int, str]]:
     if (
@@ -1070,7 +1106,7 @@ def _assert_prepared_target_current(
 def _commit_formal_session(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     prepared: PreparedFormalSessionRevision,
     lease: Any,
     actor: str,
@@ -1108,13 +1144,14 @@ def _commit_formal_session(
         ),
         actor=_text(actor, "Session actor"),
         expected_canonical_authority_digest=authority.canonical_authority_digest,
+        **authority_store_kwargs(authority),
     )
 
 
 def commit_formal_session_creation(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     prepared: PreparedFormalSessionRevision,
     lease: Any,
     actor: str,
@@ -1165,7 +1202,7 @@ def _verify_raw_capture_binding(
 def prepare_formal_session_terminal_revision(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     verified_result: VerifiedFormalSessionResult,
 ) -> PreparedFormalSessionRevision:
     """Prepare the sole open-to-terminal Session transition."""
@@ -1225,7 +1262,7 @@ def prepare_formal_session_terminal_revision(
 def commit_formal_session_terminal_revision(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     prepared: PreparedFormalSessionRevision,
     lease: Any,
     actor: str,
@@ -1262,7 +1299,7 @@ def commit_formal_session_terminal_revision(
 def terminate_formal_session(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     verified_result: VerifiedFormalSessionResult,
     lease: Any,
     actor: str,

@@ -1,0 +1,366 @@
+import type { BoundedGoalEpochRequest, GoalEpochState, GoalEpochStopResult } from './boundary.js'
+
+/** Native roots are execution containers; the Host/Core owns their scientific roles. */
+export type ManagedParticipantMode = 'goal' | 'turn'
+export type ManagedParticipantInput = Readonly<{ deliveryId: string; text: string }>
+/** Original canonical-history boundary retained by the Host before native append. */
+export type ManagedParticipantInputLocator = Readonly<{
+  version: 1
+  threadId: string
+  executionId: string
+  custodyId: string
+  deliveryId: string
+  nativeItemId: string
+  sourceName: string
+  byteOffset: number
+  nextOrdinal: number
+}>
+export type ManagedParticipantPreparedInput = Readonly<{ text: string; locator: ManagedParticipantInputLocator }>
+export type ManagedParticipantInputOptions = Readonly<{
+  prepared?: ManagedParticipantInputLocator
+  /** Must return only after the actual delivery owner durably retains this locator. */
+  onPrepared?: (locator: ManagedParticipantInputLocator) => Promise<void>
+}>
+export type ManagedParticipantRequest = BoundedGoalEpochRequest & Readonly<{
+  executionId: string
+  mode: ManagedParticipantMode
+  /** Required for turn mode. Goal mode starts from its objective and initial context. */
+  initialInput?: ManagedParticipantInput
+}>
+export type ManagedParticipantIdentity = Readonly<{
+  threadId: string
+  executionId: string
+  mode: ManagedParticipantMode
+}>
+/** Scientific launch content may be refreshed after the Host binds the exact root. */
+export type ManagedParticipantActivationContent = Readonly<{
+  objective?: string
+  initialContextText?: string | null
+  initialInput?: ManagedParticipantInput
+}>
+export type ManagedParticipantMaterializedIdentity = ManagedParticipantIdentity & Readonly<{
+  workspaceRoot: string
+  activation: 'initial' | 'resume' | 'recover'
+  objective: string
+  custodyId: string
+}>
+export type ManagedParticipantItemPageRequest = Readonly<{
+  cursor?: string | null
+  limit?: number
+  turnId?: string
+  sortDirection?: 'asc' | 'desc'
+}>
+/** Trusted Host-only wire data. Project expressed content before exposing it to agents. */
+export type ManagedParticipantItemPage = Readonly<{
+  data: readonly Readonly<{ turnId: string; item: Record<string, unknown> }>[]
+  nextCursor: string | null
+  backwardsCursor: string | null
+}>
+export type ManagedParticipantInputResult = Readonly<{
+  state: 'accepted' | 'unavailable' | 'uncertain'
+  deliveryId: string
+  nativeTurnId: string | null
+  nativeInputId: string | null
+  reason: string | null
+}>
+export type ManagedParticipantInputReconciliation = Readonly<{
+  result: ManagedParticipantInputResult
+  /** Absence on a page, including the final page, never licenses uncertain replay. */
+  nextCursor: string | null
+}>
+export type ManagedParticipantCommand = Readonly<{
+  itemId: string
+  turnId: string
+  processId: string | null
+  status: string
+  exitCode: number | null
+  descendantStatus: 'settled' | 'unestablished'
+}>
+/** Original Session registration frontier, independent of projected conversation history. */
+export type ManagedParticipantCommandScope = Readonly<{
+  executionId: string
+  custodyId: string
+  commandSequence: number
+}>
+export type ManagedParticipantCommandPageRequest = Readonly<{
+  custodyId: string
+  afterCommandSequence: number
+  /** The first page fixes this upper bound; continuations must retain it. */
+  throughCommandSequence?: number
+  limit?: number
+  expectedSourceCommand?: string
+}>
+export type ManagedParticipantRegisteredCommand = ManagedParticipantCommand & Readonly<{
+  commandSequence: number
+  processId: string
+  cwd: string
+  sourceCommandMatches: boolean | null
+}>
+export type ManagedParticipantCommandPage = Readonly<{
+  executionId: string
+  custodyId: string
+  afterCommandSequence: number
+  throughCommandSequence: number
+  nextAfterCommandSequence: number
+  hasMore: boolean
+  commands: readonly ManagedParticipantRegisteredCommand[]
+}>
+/** Trusted Host custody published only after its actual successful native stop. */
+export type ManagedParticipantClosedCustody = Readonly<{
+  custodyId: string
+  executionId: string
+  nativeThreadId: string
+  closedAt: string
+  /** Null preserves a legacy proof whose actual final registration cut is unknown. */
+  finalCommandSequence: number | null
+  commands: readonly ManagedParticipantCommand[]
+}>
+export type ManagedParticipantControl = Readonly<{
+  executionId: string
+  custodyId: string
+  /** Actual original-command registration counter; fresh Sessions start at zero. */
+  commandSequence: number
+  held: boolean
+  admittedTools: number
+  admittedToolCalls: readonly ManagedParticipantAdmittedToolCall[]
+  /** Includes live cells, uncollected results, and starts with an unknown outcome. */
+  unresolvedCodeModeExecutions: readonly ManagedParticipantCodeModeExecution[]
+  activeInference: number
+  activeOwnerOperations: number
+  blockedTools: number
+  waitingInference: number
+  /** Configured unsupported side effects latch the native hold and forbid release. */
+  unsupportedReason?: string | null
+}>
+export type ManagedParticipantCodeModeExecution = Readonly<{
+  turnId: string
+  callId: string
+  /** Null retains an execute whose actual start response did not establish its cell. */
+  cellId: string | null
+}>
+export type ManagedParticipantCodeModeOperation = Readonly<{
+  operationId: string
+  action: 'poll' | 'readOperation' | 'acknowledge'
+  custodyId: string
+  turnId: string
+  callId: string
+  cellId: string
+}>
+/** Trusted owner data. Preserve the receipt before acknowledging; project content for agents. */
+export type ManagedParticipantCodeModeOutcome = Readonly<{
+  executionId: string
+  custodyId: string
+  operationId: string
+  state: 'absent' | 'pending' | 'completed' | 'uncertain'
+  reason: string | null
+  result: Readonly<{
+    turnId: string
+    callId: string
+    cellId: string
+    source: 'live' | 'missing'
+    terminal: boolean
+    /** Actual pinned RuntimeResponse serde body, including the original content items. */
+    runtimeResponse: Record<string, unknown>
+    acknowledged: boolean
+  }> | null
+}>
+export type ManagedParticipantAdmittedToolCall = Readonly<{
+  turnId: string
+  callId: string
+  toolName: string
+  handler: 'other' | 'dynamic' | 'code_mode_execute' | 'code_mode_wait'
+  sourceCellId?: string
+  sourceRuntimeToolCallId?: string
+  cellId?: string
+  terminatesCell?: boolean
+}>
+
+/** Registration-only launch fence; this is not a general parked/idle test. */
+export function managedRegistrationAdmissionReady(control: ManagedParticipantControl,
+  current: Readonly<{ turnId: string; callId: string }>): boolean {
+  if (!control.held || control.unsupportedReason || control.admittedToolCalls.length !== control.admittedTools) return false
+  const matching = control.admittedToolCalls.filter(call => call.turnId === current.turnId && call.callId === current.callId)
+  if (matching.length !== 1 || matching[0]!.handler !== 'dynamic') return false
+  const allowed = new Set<ManagedParticipantAdmittedToolCall>(matching)
+  const cells = matching[0]!.sourceCellId ? [matching[0]!.sourceCellId!] : []
+  const visited = new Set<string>()
+  while (cells.length) {
+    const cellId = cells.pop()!
+    if (visited.has(cellId)) continue
+    visited.add(cellId)
+    for (const call of control.admittedToolCalls) {
+      if (call.cellId !== cellId || !(call.handler === 'code_mode_execute' ||
+          (call.handler === 'code_mode_wait' && call.terminatesCell === false))) continue
+      allowed.add(call)
+      if (call.sourceCellId) cells.push(call.sourceCellId)
+    }
+  }
+  return control.admittedToolCalls.every(call => allowed.has(call))
+}
+export type ManagedParticipantCommandOperation = Readonly<{
+  operationId: string
+  itemId: string
+  processId: string
+  chars?: string
+  /** Exact expected source; native compares its privately retained effective command. */
+  expectedSourceCommand?: string
+}> & (Readonly<{ action: 'poll' | 'readOperation'; custodyId?: string }> |
+  Readonly<{ action: 'write' | 'interrupt' | 'terminate'; custodyId: string }>)
+export type ManagedParticipantCommandOutcome = Readonly<{
+  executionId: string
+  custodyId: string
+  operationId: string
+  state: 'completed' | 'pending' | 'absent' | 'uncertain'
+  reason: string | null
+  result: Readonly<{
+    itemId: string
+    turnId: string
+    processId: string
+    output: string
+    totalOutputBytes: number
+    omittedOutputBytes: number
+    outputScope: 'retained_head_tail_snapshot'
+    snapshotMode: 'current' | 'operation'
+    descendantStatus: 'settled' | 'unestablished'
+    exited: boolean
+    exitCode: number | null
+    controlApplied: boolean
+    /** Null means no expectation was supplied or the original source is unavailable. */
+    sourceCommandMatches: boolean | null
+    error: string | null
+  }> | null
+}>
+export type ManagedParticipantState = GoalEpochState & ManagedParticipantIdentity & Readonly<{
+  freshness: 'fresh' | 'partial' | 'cached'
+  observedAt: string
+  readErrors: readonly Readonly<{ source: 'thread' | 'goal' | 'control' | 'commands'; reason: string }>[]
+  lifecycle: 'active' | 'parking' | 'retiring' | 'suspended' | 'retired'
+  pendingOwnerOperations: number
+  uncertainInputs: readonly string[]
+  commands: readonly ManagedParticipantCommand[]
+  /** Current original owner plus acknowledged closed custody; never a general OS census. */
+  commandCoverage: 'connection_lifetime' | 'closed_custody' | 'recovered_partial'
+  /** Fresh bounded native turn metadata; null after a failed read, never inferred completion. */
+  latestTurn: Readonly<{ id: string; status: string }> | null
+  /** Fresh native action admission state; null means it could not be established. */
+  control: ManagedParticipantControl | null
+}>
+export type ManagedParticipantRetirement = Readonly<{
+  state: 'retired' | 'retained_execution'
+  participant: ManagedParticipantState
+  stopResult: GoalEpochStopResult | null
+}>
+export type ManagedParticipantParking = Readonly<{
+  state: 'parked' | 'retained_execution'
+  participant: ManagedParticipantState
+}>
+export type ManagedCapacityWindow = Readonly<{
+  usedPercent: number
+  windowDurationMins: number | null
+  resetsAt: number | null
+}>
+export type ManagedCapacityBucket = Readonly<{
+  limitId: string | null
+  limitName: string | null
+  primary: ManagedCapacityWindow | null
+  secondary: ManagedCapacityWindow | null
+  rateLimitReachedType: string | null
+  spendControlReached: boolean | null
+  credits: Readonly<{ hasCredits: boolean; unlimited: boolean }> | null
+  individualLimit: Readonly<{ remainingPercent: number; resetsAt: number }> | null
+}>
+export type ManagedCapacityObservation = Readonly<{
+  observedAt: string
+  accountId: string | null
+  buckets: readonly ManagedCapacityBucket[]
+  /** Capacity readback is not a successful model invocation or an account change. */
+  modelAcceptance: 'unverified'
+}>
+
+export interface CodexManagedParticipantBoundary {
+  startManagedParticipant(request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantIdentity>
+  resumeManagedParticipant(threadId: string, request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantIdentity>
+  recoverManagedParticipant(threadId: string, request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantState>
+  findMaterializedManagedParticipant(request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantIdentity | null>
+  readManagedParticipantState(threadId: string, signal?: AbortSignal): Promise<ManagedParticipantState>
+  restoreClosedManagedCustody(threadId: string, records: readonly ManagedParticipantClosedCustody[], priorCustodyId?: string | null): void
+  listManagedParticipantItems(threadId: string, request?: ManagedParticipantItemPageRequest, signal?: AbortSignal): Promise<ManagedParticipantItemPage>
+  listRetainedParticipantItems(threadId: string, request: ManagedParticipantRequest, page?: ManagedParticipantItemPageRequest, signal?: AbortSignal): Promise<ManagedParticipantItemPage>
+  presentParticipantInput(threadId: string, input: ManagedParticipantInput, options?: ManagedParticipantInputOptions): Promise<ManagedParticipantInputResult>
+  reconcileParticipantInput(threadId: string, deliveryId: string, cursor?: string | null, prepared?: ManagedParticipantPreparedInput): Promise<ManagedParticipantInputReconciliation>
+  readCapacity(signal?: AbortSignal): Promise<ManagedCapacityObservation>
+  holdManagedParticipant(threadId: string): Promise<ManagedParticipantControl>
+  releaseManagedParticipant(threadId: string): Promise<ManagedParticipantControl>
+  captureManagedCommandScope(threadId: string): Promise<ManagedParticipantCommandScope>
+  listManagedCommands(threadId: string, request: ManagedParticipantCommandPageRequest, signal?: AbortSignal): Promise<ManagedParticipantCommandPage>
+  controlManagedCommand(threadId: string, operation: ManagedParticipantCommandOperation): Promise<ManagedParticipantCommandOutcome>
+  controlManagedCodeMode(threadId: string, operation: ManagedParticipantCodeModeOperation): Promise<ManagedParticipantCodeModeOutcome>
+  parkManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited'): Promise<ManagedParticipantParking>
+  suspendManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited'): Promise<GoalEpochStopResult>
+  retireManagedParticipant(threadId: string, options?: Readonly<{ interrupt?: boolean }>): Promise<ManagedParticipantRetirement>
+}
+
+function window(value: unknown): ManagedCapacityWindow | null {
+  if (value == null) return null
+  const row = value as Record<string, unknown>
+  if (typeof row.usedPercent !== 'number' || !Number.isSafeInteger(row.usedPercent) || row.usedPercent < -(2 ** 31) || row.usedPercent >= 2 ** 31) {
+    throw new Error('native capacity window has no valid integer usedPercent')
+  }
+  const optionalNumber = (field: string): number | null => {
+    const item = row[field]
+    if (item == null) return null
+    if (typeof item !== 'number' || !Number.isSafeInteger(item)) throw new Error('invalid capacity ' + field)
+    return item
+  }
+  return { usedPercent: row.usedPercent, windowDurationMins: optionalNumber('windowDurationMins'), resetsAt: optionalNumber('resetsAt') }
+}
+
+/** Same public capacity fields as rh_accounts; no auth/session material is returned. */
+export function projectManagedCapacity(value: unknown, observedAt: string): ManagedCapacityObservation {
+  if (!value || typeof value !== 'object') throw new Error('invalid native capacity response')
+  const result = value as Record<string, unknown>
+  const explicit = result.rateLimitsByLimitId
+  let rows: [string | null, unknown][]
+  if (explicit != null) {
+    if (typeof explicit !== 'object' || Array.isArray(explicit)) throw new Error('invalid capacity bucket map')
+    rows = Object.entries(explicit)
+  } else if (result.rateLimits != null) {
+    rows = [[null, result.rateLimits]]
+  } else {
+    throw new Error('native capacity response has no limits')
+  }
+  const buckets = rows.map(([key, value]): ManagedCapacityBucket => {
+    if (!value || typeof value !== 'object') throw new Error('invalid capacity bucket')
+    const row = value as Record<string, unknown>
+    const text = (name: string): string | null => {
+      if (row[name] == null) return null
+      if (typeof row[name] !== 'string' || row[name] === '') throw new Error('invalid capacity ' + name)
+      return row[name] as string
+    }
+    const limitId = text('limitId')
+    if (key !== null && limitId !== null && key !== limitId) throw new Error('capacity bucket identity differs from its map key')
+    let credits: ManagedCapacityBucket['credits'] = null
+    if (row.credits != null) {
+      const value = row.credits as Record<string, unknown>
+      if (typeof value.hasCredits !== 'boolean' || typeof value.unlimited !== 'boolean') throw new Error('invalid capacity credits')
+      credits = { hasCredits: value.hasCredits, unlimited: value.unlimited }
+    }
+    if (row.spendControlReached != null && typeof row.spendControlReached !== 'boolean') throw new Error('invalid capacity spend-control status')
+    let individualLimit: ManagedCapacityBucket['individualLimit'] = null
+    if (row.individualLimit != null) {
+      const value = row.individualLimit as Record<string, unknown>
+      if (typeof value.remainingPercent !== 'number' || !Number.isSafeInteger(value.remainingPercent) ||
+          typeof value.resetsAt !== 'number' || !Number.isSafeInteger(value.resetsAt)) throw new Error('invalid individual capacity limit')
+      individualLimit = { remainingPercent: value.remainingPercent, resetsAt: value.resetsAt }
+    }
+    return {
+      limitId: limitId ?? key, limitName: text('limitName'),
+      primary: window(row.primary), secondary: window(row.secondary),
+      rateLimitReachedType: text('rateLimitReachedType'),
+      spendControlReached: row.spendControlReached as boolean | null | undefined ?? null,
+      credits, individualLimit,
+    }
+  })
+  if (result.accountId != null && (typeof result.accountId !== 'string' || result.accountId === '')) throw new Error('invalid native capacity account identity')
+  return { observedAt, accountId: result.accountId as string | null | undefined ?? null, buckets, modelAcceptance: 'unverified' }
+}

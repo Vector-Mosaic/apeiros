@@ -1,0 +1,454 @@
+"""Participant-facing composition of the shared Mission scientific owners.
+
+The Host supplies the actual execution binding.  Model requests supply meaning,
+never their own identity or role.  Current effect authority is checked again by
+the Store inside the committing transaction.
+"""
+from __future__ import annotations
+
+import hashlib
+from typing import Any, Mapping
+
+from .json_support import canonical_json_bytes
+from .participant_authority import (
+    ParticipantAuthority, authority_actor, issue_participant_authority,
+    validated_participant_binding,
+)
+from .research_model import deep_thaw
+
+
+class ParticipantMissionInterfaceMixin:
+    def issue_participant_formal_grant(self, request: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
+        from .participant_formal import issue_participant_formal_grant
+        return issue_participant_formal_grant(self, request, binding=binding)
+
+    def execute_participant_formal(self, request: Mapping[str, Any], *, grant: Mapping[str, Any],
+                                   binding: Mapping[str, Any], operation_id: str | None = None) -> Mapping[str, Any]:
+        from .participant_formal import execute_participant_formal
+        execute = lambda: execute_participant_formal(self, request, grant=grant, binding=binding)
+        if request.get("mode") in {"usage", "retrieve"}:
+            return execute()
+        return self._execute_participant_effect("participant_formal", {
+            "request": deep_thaw(request), "grant_id": grant.get("grant_id"),
+        }, binding=binding, operation_id=operation_id, execute=execute)
+
+    def open_participant_admission_case(self, request: Mapping[str, Any], *, binding: Mapping[str, Any],
+                                        operation_id: str | None = None) -> Mapping[str, Any]:
+        from .participant_formal import open_participant_admission_case
+        return self._execute_participant_effect("open_participant_admission_case", request,
+            binding=binding, operation_id=operation_id,
+            execute=lambda: open_participant_admission_case(self, request, binding=binding))
+
+    def _execute_participant_effect(self, operation: str, request: Mapping[str, Any], *,
+                                    binding: Mapping[str, Any], operation_id: str | None, execute):
+        from .participant_operations import execute_original_participant_operation, OriginalParticipantOperationAlreadyEffective
+        from .mission_interface import MissionInterfaceError
+        if not isinstance(operation_id, str) or not operation_id:
+            raise ValueError("a participant effect requires its original Host operation identity")
+        try:
+            return execute_original_participant_operation(store=self._store, mission_id=self._mission_id,
+                operation_id=operation_id, binding=binding,
+                request={"operation": operation, "input": deep_thaw(request)}, execute=execute)
+        except OriginalParticipantOperationAlreadyEffective as exc:
+            raise MissionInterfaceError("mission_operation_unavailable",
+                "This original operation already has committed effects. Recover its retained Host response or inspect original_participant_operation with the same operation ID; do not repeat its effects.") from exc
+
+    def prepare_recovery_source(self, request: Mapping[str, Any], *, recovery_source_acquired=None,
+                                recovery_source_cancelled=None, recovery_source_progress=None,
+                                recovery_source_finalized=None) -> Mapping[str, Any]:
+        from .operational_recovery_source import prepare_recovery_source
+        return prepare_recovery_source(self, request,
+            recovery_source_acquired=recovery_source_acquired,
+            recovery_source_cancelled=recovery_source_cancelled,
+            recovery_source_progress=recovery_source_progress,
+            recovery_source_finalized=recovery_source_finalized)
+
+    def read_recovery_source(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        from .operational_recovery_source import read_recovery_source
+        return read_recovery_source(self, request)
+
+    def reconcile_recovery_source(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        from .operational_recovery_source import reconcile_recovery_source
+        return reconcile_recovery_source(self, request)
+
+    def _organization_state(self):
+        return self._store.read_mission_organization_state(mission_id=self._mission_id)
+
+    def _participant_authority(self, binding: Mapping[str, Any], *, custody: bool = False) -> ParticipantAuthority:
+        with self._store.direct_recovery_read_scope():
+            return self._participant_authority_in_snapshot(binding, custody=custody)
+
+    def _participant_authority_in_snapshot(self, binding: Mapping[str, Any], *, custody: bool = False) -> ParticipantAuthority:
+        """Resolve current authority within the caller's held read snapshot."""
+        from .mission_organization import authorize_participant, authorize_participant_custody
+        trusted = validated_participant_binding(binding)
+        mission = self._require_mission()
+        if not custody and (mission["lifecycle"] != "active" or mission["effective"] is not True):
+            raise ValueError("Mission is fenced or no longer effective")
+        resolver = authorize_participant_custody if custody else authorize_participant
+        authorization = resolver(self._organization_state(), trusted)
+        metadata = self._store.read_metadata()
+        return issue_participant_authority(
+            project_id=self.project_id, root_identity=str(metadata["root_identity"]),
+            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            mission_id=self._mission_id, binding=trusted, authorization=authorization,
+        )
+
+    def read_organization(self, request: Mapping[str, Any], *, binding: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+        from .mission_organization import organization_operation_inputs
+        if not isinstance(request, Mapping) or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials"}:
+            raise ValueError("organization read has an unsupported field")
+        mode = request.get("mode")
+        if mode == "calculation_materials":
+            if set(request) != {"mode", "materials"} or binding is None:
+                raise ValueError("material binding read requires exact selections and an authenticated caller")
+            return self._read_participant_material_bindings(request["materials"], binding=binding)
+        if "materials" in request:
+            raise ValueError("material selections belong only to calculation_materials")
+        if mode == "original_operation":
+            if set(request) != {"mode", "id"} or binding is not None:
+                raise ValueError("Host original operation recovery requires its exact ID and no participant impersonation")
+            return self._store.read_mission_participant_operation(mission_id=self._mission_id,
+                operation_id=request["id"], binding=None, host_action=True)
+        if mode == "prepare_operation":
+            if set(request) != {"mode", "request"} or binding is None:
+                raise ValueError("operation preflight requires the original request and actual participant binding")
+            from .mission_organization import derive_organization_operation
+            with self._store.direct_recovery_read_scope():
+                self._participant_authority_in_snapshot(binding)
+                proposed = derive_organization_operation(self._organization_state(), request["request"], binding=binding)
+                return {"mission_id": self._mission_id, "state": "proposed_only",
+                        "operation_id": request["request"]["operation_id"],
+                        "operation": request["request"]["operation"],
+                        "source_project_commit": self._store.read_metadata()["current_project_commit"],
+                        "proposed_result": deep_thaw(proposed.result),
+                        "proposed_changes": [{"record_kind": item.record_kind, "record_id": item.record_id,
+                            "expected_revision": item.expected_revision, "expected_payload_digest": item.expected_payload_digest,
+                            "document": deep_thaw(item.document)} for item in proposed.writes],
+                        "permission_effect": "none", "commit_requires_fresh_authority": True}
+        if mode == "mission_execution":
+            if set(request) != {"mode"} or binding is not None:
+                raise ValueError("Mission execution read is an exact Host-only read")
+            from .executive_orientation import current_strategy_in_snapshot
+            with self._store.direct_recovery_read_scope():
+                metadata = self._store.read_metadata()
+                mission_ref, _ = self._resolve_owner_selector({"id": f"mission:{self._mission_id}"})
+                mission = self._read_recovery_owner_revision(kind="mission", identity=self._mission_id,
+                                                            revision=int(mission_ref["revision"]))
+                strategy = current_strategy_in_snapshot(self, mission)
+                return {"mission_id": self._mission_id, "project_commit": metadata["current_project_commit"],
+                        "effective": mission["document"]["effective"], "lifecycle": mission["document"]["lifecycle"],
+                        "mission_ref": deep_thaw(mission_ref), "strategy_ref": deep_thaw(strategy.to_reference()),
+                        "mission_continuation": strategy.record.document["mission_continuation"],
+                        "admitted_result": deep_thaw(self._store.read_admitted_result(self._mission_id))}
+        if "request" in request:
+            raise ValueError("nested operation request belongs only to operation preflight")
+        if mode == "authorize_execution_control":
+            if set(request) != {"mode", "id", "action"} or binding is None:
+                raise ValueError("execution control requires an exact target, action and authenticated caller")
+            from .mission_organization import authorize_execution_control
+            with self._store.direct_recovery_read_scope():
+                self._participant_authority_in_snapshot(binding)
+                facts = authorize_execution_control(self._organization_state(), binding, request["id"], request["action"])
+                return {"mission_id": self._mission_id, "authorization": deep_thaw(facts)}
+        if "action" in request:
+            raise ValueError("action belongs only to execution control authorization")
+        if mode == "workspace_binding":
+            if set(request) != {"mode"} or binding is not None:
+                raise ValueError("workspace binding is an exact Host-only read")
+            metadata = self._store.read_metadata()
+            return {"mission_id": self._mission_id,
+                    "workspace_root_identity": str(metadata["root_identity"]),
+                    "canonical_authority_digest": str(metadata["canonical_authority_digest"])}
+        if mode == "authorize_communication":
+            if set(request) != {"mode", "kind", "id", "effect"} or binding is None:
+                raise ValueError("communication authorization requires exact target, effect and authenticated caller")
+            from .mission_organization import authorize_communication
+            with self._store.direct_recovery_read_scope():
+                self._participant_authority_in_snapshot(binding)
+                facts = authorize_communication(self._organization_state(), binding,
+                    request["kind"], request["id"], effect=request["effect"])
+                return {"mission_id": self._mission_id, "authorization": deep_thaw(facts)}
+        if "effect" in request:
+            raise ValueError("effect belongs only to communication authorization")
+        if mode == "usage":
+            if set(request) != {"mode"}:
+                raise ValueError("organization usage accepts only mode")
+            if binding is not None:
+                self._participant_authority(binding)
+            return {"operations": deep_thaw(organization_operation_inputs()),
+                    "binding": "authenticated by Host; never supplied by the model",
+                    "authority": "current affected responsibility is checked at commit; original operation recovery does not reissue an effect"}
+        with self._store.direct_recovery_read_scope():
+            return self._read_organization_records_in_snapshot(request, binding=binding)
+
+    def _read_organization_records_in_snapshot(self, request: Mapping[str, Any], *, binding: Mapping[str, Any] | None) -> Mapping[str, Any]:
+        """Compose exact/list/inspection reads inside one current authority cut."""
+        from .mission_organization import ORGANIZATION_KINDS, authorize_inspection
+        mode = request.get("mode")
+        if mode not in {"read", "list", "inspect"}:
+            raise ValueError("organization read mode must be usage, read, list or inspect")
+        kind = request.get("kind")
+        if kind is not None and kind not in ORGANIZATION_KINDS:
+            raise ValueError("organization read kind is invalid")
+        if mode == "inspect" and kind not in {"responsibility", "assignment", "participant"}:
+            raise ValueError("inspection targets a continuing responsibility, assignment or actual participant")
+        selected_participant = request.get("participant_id")
+        if "participant_id" in request and (mode != "inspect" or not isinstance(selected_participant, str) or not selected_participant):
+            raise ValueError("participant_id selects an exact participant within an inspection target")
+        page_size = request.get("page_size", 50)
+        if type(page_size) is not int or not 1 <= page_size <= 200:
+            raise ValueError("organization page_size must be between 1 and 200")
+        after = request.get("after")
+        if after is not None and (not isinstance(after, list) or len(after) != 2 or not all(isinstance(v, str) for v in after)):
+            raise ValueError("organization after must be the prior page's kind/id continuation")
+        state = self._organization_state()
+        facts = None
+        if binding is not None:
+            facts = self._participant_authority_in_snapshot(binding).material["authorization"]
+        if mode in {"read", "inspect"}:
+            if kind is None or not isinstance(request.get("id"), str) or not request["id"]:
+                raise ValueError("exact organization read requires kind and id")
+            authorization = None
+            if binding is not None:
+                authorization = authorize_inspection(state, binding, kind, request["id"])
+            row = self._store.read_mission_organization_record(
+                mission_id=self._mission_id, record_kind=kind, record_id=request["id"],
+                revision=request.get("revision"),
+            )
+            rows = [] if row is None else [deep_thaw(row)]
+            if mode == "inspect":
+                if request.get("revision") is not None:
+                    raise ValueError("inspection selects current membership, not a historical revision")
+                if row is None:
+                    return {"mission_id": self._mission_id, "state": "absent", "target": None,
+                            "authorization": authorization, "records": [], "next_after": None}
+                if selected_participant is not None:
+                    if after is not None or "page_size" in request:
+                        raise ValueError("exact participant inspection is not a membership page")
+                    from .mission_organization import _assignment_chain
+                    candidate = state.read("participant", selected_participant)
+                    participant = candidate["document"]
+                    belongs = (kind == "participant" and selected_participant == request["id"]
+                        or kind == "responsibility" and participant["responsibility_id"] == request["id"]
+                        or kind == "assignment" and participant["assignment_id"] is not None
+                        and participant["responsibility_id"] == row["document"]["responsibility_id"]
+                        and request["id"] in {entry["document"]["record_id"] for entry in _assignment_chain(state, participant["assignment_id"])})
+                    if not belongs:
+                        raise PermissionError("selected participant is outside the actual inspection target")
+                    page = {"records": [candidate], "next_after": None}
+                elif kind == "participant":
+                    page = {"records": rows if after is None or (kind, request["id"]) > tuple(after) else [], "next_after": None}
+                else:
+                    page = self._store.read_mission_organization_page(mission_id=self._mission_id,
+                        record_kind="participant", scope_kind=kind, scope_id=request["id"],
+                        after=after, page_size=page_size)
+                executions = []
+                for candidate in page["records"]:
+                    if binding is not None:
+                        authorize_inspection(state, binding, "participant", candidate["record_id"])
+                    executions.append(deep_thaw(candidate))
+                return {"mission_id": self._mission_id, "state": "present", "target": deep_thaw(row),
+                        "authorization": deep_thaw(authorization), "records": executions,
+                        "next_after": deep_thaw(page["next_after"]),
+                        "coverage": "current_membership_with_retained_participant_identity"}
+            if after is not None or "page_size" in request:
+                raise ValueError("exact organization read is not a page")
+            return {"mission_id": self._mission_id, "records": rows, "next_after": None,
+                    "state": "absent" if row is None else "present"}
+        if request.get("revision") is not None or request.get("id") is not None:
+            raise ValueError("organization list cannot select an exact revision or id")
+        scope_kind = scope_id = None
+        if facts is not None and facts["role"] != "role1":
+            scope_kind = "responsibility" if facts["assignment_id"] is None else "assignment"
+            scope_id = facts["responsibility_id"] if facts["assignment_id"] is None else facts["assignment_id"]
+        page = self._store.read_mission_organization_page(mission_id=self._mission_id,
+            record_kind=kind, after=after, page_size=page_size, scope_kind=scope_kind, scope_id=scope_id)
+        rows = []
+        for row in page["records"]:
+            if binding is not None:
+                authorize_inspection(state, binding, row["record_kind"], row["record_id"])
+            rows.append(deep_thaw(row))
+        return {"mission_id": self._mission_id, "records": rows,
+                "next_after": deep_thaw(page["next_after"]),
+                "state": "present" if rows else "none",
+                "coverage": "current_snapshot", "project_commit_cut": self._store.read_metadata()["current_project_commit"]}
+
+    def _read_participant_material_bindings(self, materials: Any, *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Read retained source facts, never certify an arbitrary calculation."""
+        from .workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError
+        if not isinstance(materials, (list, tuple)):
+            raise ValueError("materials must be exact reference/identity selections")
+        selections = []
+        for item in materials:
+            if (not isinstance(item, Mapping) or not {"reference", "identity"}.issubset(item)
+                    or set(item) - {"reference", "identity", "include_text"}
+                    or not isinstance(item["reference"], str) or not item["reference"]
+                    or not isinstance(item["identity"], str) or not item["identity"]
+                    or type(item.get("include_text", False)) is not bool):
+                raise ValueError("material selection has the wrong closed shape")
+            selections.append(item)
+        with self._store.direct_recovery_read_scope():
+            self._participant_authority_in_snapshot(binding)
+            results = []
+            inline_bytes_remaining = 65536
+            for item in selections:
+                selected = {"reference": item["reference"], "requested_identity": item["identity"]}
+                if not item["reference"].startswith("capture-artifact:"):
+                    results.append({**selected, "state": "unsupported_reference"})
+                    continue
+                try:
+                    capture_id, ordinal = self._parse_raw_capture_artifact_identity(item["reference"][len("capture-artifact:"):])
+                except ValueError:
+                    results.append({**selected, "state": "unsupported_reference"})
+                    continue
+                try:
+                    descriptor = self._store.read_raw_capture_artifact_binding(cas=self._cas,
+                        mission_id=self._mission_id, capture_id=capture_id, artifact_ordinal=ordinal)
+                    actual_identity = "sha256:" + descriptor["blob_sha256"]
+                    result = {**selected, "state": "bound" if item["identity"] == actual_identity else "identity_mismatch",
+                              "actual_identity": actual_identity, "binding": deep_thaw(descriptor)}
+                    if item.get("include_text", False) and result["state"] == "bound":
+                        if descriptor["byte_length"] > inline_bytes_remaining:
+                            result["text_unavailable_reason"] = "exceeds_inline_byte_budget"
+                        else:
+                            actual, content = self._store.read_raw_capture_artifact_bytes(cas=self._cas,
+                                mission_id=self._mission_id, capture_id=capture_id, artifact_ordinal=ordinal)
+                            if actual["blob_sha256"] != descriptor["blob_sha256"] or len(content) != descriptor["byte_length"]:
+                                raise ValueError("immutable artifact content differs from its retained identity")
+                            result["content_rehashed"] = True
+                            inline_bytes_remaining -= len(content)
+                            try:
+                                result["text"] = content.decode("utf-8", errors="strict")
+                            except UnicodeDecodeError:
+                                result["text_unavailable_reason"] = "not_utf8"
+                    results.append(result)
+                except RawCaptureArtifactUnavailableError as exc:
+                    results.append({**selected, "state": "unavailable", "reason": str(exc.disposition)})
+                except (StaleCommandError, LookupError):
+                    results.append({**selected, "state": "unavailable", "reason": "not_found"})
+            return {"mission_id": self._mission_id, "project_commit_cut": self._store.read_metadata()["current_project_commit"],
+                    "materials": results, "claim_scope": "exact retained artifact identity and custody; not execution use, stop/resume correctness or scientific suitability"}
+
+    def execute_organization_operation(self, request: Mapping[str, Any], *, binding: Mapping[str, Any] | None = None,
+                                       host_action: bool = False) -> Mapping[str, Any]:
+        if type(host_action) is not bool:
+            raise ValueError("host_action must be an authenticated bridge route")
+        if not host_action and binding is None:
+            raise PermissionError("agent organization actions require their actual participant binding")
+        if binding is not None:
+            validated_participant_binding(binding)
+        metadata = self._store.read_metadata()
+        outcome = self._store.commit_mission_organization_operation(
+            mission_id=self._mission_id, request=request, binding=binding, host_action=host_action,
+            lease=self._writer_lease(), actor="rh-mission-host" if host_action else "mission-participant:" + binding["participant_id"],
+            expected_canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+        )
+        result = deep_thaw(outcome.result)
+        receipt = result["result"]["organization"]
+        return {"status": "completed", "operation_id": request["operation_id"],
+                "operation": request["operation"], "result": receipt["result"],
+                "changes": receipt["changes"],
+                "replayed": outcome.replayed}
+
+    def original_participant_operation(self, operation_id: str, *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
+        validated_participant_binding(binding)
+        return self._store.read_mission_participant_operation(
+            mission_id=self._mission_id, operation_id=operation_id, binding=binding,
+        )
+
+    def participant_orientation(self, *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
+        from .executive_orientation import executive_orientation_in_snapshot
+        with self._store.direct_recovery_read_scope():
+            authority = self._participant_authority_in_snapshot(binding)
+            inheritance = deep_thaw(executive_orientation_in_snapshot(self))
+            # The old checkpoint remains truthful historical material. It does
+            # not appoint this holder or demand a new global terminal cycle.
+            return {"schema_version": "mathematical_research.participant_orientation.v1",
+                    "mission_id": self._mission_id, "participant": authority.to_mapping(),
+                    "scientific_inheritance": inheritance,
+                    "organization": self._read_organization_records_in_snapshot({"mode": "read", "kind": "responsibility",
+                                                           "id": authority.responsibility_id}, binding=binding),
+                    "continuity": "continuing_responsibility",
+                    "historical_checkpoint_is_current_authority": False}
+
+    def execute_participant_semantic_operation(self, request: Mapping[str, Any], *, binding: Mapping[str, Any],
+                                             participant_query_context: Mapping[str, Any] | None = None,
+                                             operation_id: str | None = None) -> Mapping[str, Any]:
+        if request.get("operation") == "checkpoint":
+            raise ValueError("participant continuity uses scoped responsibility and execution operations, not a global Executive Epoch checkpoint")
+        from .mission_operation_contract import validate_semantic_request, MissionOperationContractError
+        from .participant_operations import execute_original_participant_operation, OriginalParticipantOperationAlreadyEffective
+
+        def execute():
+            authority = self._participant_authority(binding)
+            return self.execute_semantic_operation(
+                request, executive_epoch_id=None, root_query_context=participant_query_context,
+                _participant_authority=authority,
+            )
+
+        try:
+            validate_semantic_request(request)
+        except MissionOperationContractError:
+            return execute()
+        if request["operation"] in {"orient", "retrieve"}:
+            return execute()
+        if not isinstance(operation_id, str) or not operation_id:
+            raise ValueError("a participant scientific effect requires its original Host operation identity")
+        try:
+            return execute_original_participant_operation(store=self._store, mission_id=self._mission_id,
+                operation_id=operation_id, binding=binding, request=request, execute=execute)
+        except OriginalParticipantOperationAlreadyEffective:
+            from .mission_interface import _semantic_result
+            return _semantic_result(str(request["operation"]), error_code="mission_operation_unavailable",
+                error_message="This original operation already has committed effects. Recover its retained Host response or inspect original_participant_operation with the same operation ID; do not re-author or replay the whole request.",
+                unavailable=True)
+
+    def execute_participant_research_read(self, request: Mapping[str, Any], *, binding: Mapping[str, Any],
+                                        participant_query_context: Mapping[str, Any]) -> Mapping[str, Any]:
+        from .mission_operation_contract import validate_research_read_request, RESEARCH_SOURCE_FAMILIES, research_read_selection_schema
+        from .mission_retrieval import research_retrieve
+        parsed = validate_research_read_request(request)
+        with self._store.direct_recovery_read_scope():
+            authority = self._participant_authority_in_snapshot(binding)
+            if parsed["mode"] == "usage":
+                result = {"selection_schema": deep_thaw(research_read_selection_schema()),
+                          "source_families": list(RESEARCH_SOURCE_FAMILIES),
+                          "authority": "Shared scientific reading does not grant maintenance, direction, formal review, Admission or execution control."}
+                cut = int(self._store.read_root_retrieval_cut()["project_commit"])
+            else:
+                result, cut = research_retrieve(
+                    self, parsed["selection"], caller={"mission_id": self._mission_id, **deep_thaw(authority.binding)},
+                    research_query_context=participant_query_context,
+                )
+            return {"schema_version": "mathematical_research.participant_research_read_result.v1",
+                    "mission_id": self._mission_id, "participant_id": authority.participant_id,
+                    "execution_id": authority.execution_id, "native_thread_id": authority.native_thread_id,
+                    "mode": parsed["mode"], "project_commit_cut": cut, "result": result}
+
+    def capture_participant_material_observation(self, observation: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
+        from .mission_evidence import RawCaptureArtifactInput, prepare_raw_capture, commit_raw_capture
+        authority = self._participant_authority(binding, custody=True)
+        if not isinstance(observation, Mapping) or set(observation) != {"observation_id", "material_kind", "content"}:
+            raise ValueError("participant material observation has the wrong closed shape")
+        material_kind, content = observation["material_kind"], observation["content"]
+        if material_kind not in {"assignment", "output"} or not isinstance(content, str):
+            raise ValueError("participant observation requires exact assignment or output text")
+        identity = observation["observation_id"]
+        if not isinstance(identity, str) or not identity:
+            raise ValueError("participant observation identity is absent")
+        record = prepare_raw_capture(
+            self._store, mission_id=self._mission_id, executive_epoch_id=None,
+            capture_kind=material_kind, observation_id=identity,
+            assignment_id=authority.assignment_id or authority.native_thread_id,
+            provenance={"bridge": "managed_participant_observation", **deep_thaw(authority.binding),
+                        "responsibility_id": authority.responsibility_id, "assignment_id": authority.assignment_id,
+                        "observation_id": identity, "material_kind": material_kind},
+            artifacts=(RawCaptureArtifactInput(role="native_" + material_kind,
+                       logical_name=hashlib.sha256(identity.encode()).hexdigest() + ".txt",
+                       content_bytes=content.encode("utf-8"), media_type="text/plain", encoding="utf-8"),),
+        )
+        commit_raw_capture(self._store, cas=self._cas, record=record, lease=self._writer_lease(),
+                           actor=authority_actor(authority), participant_authority=authority)
+        return {"material_id": "capture:" + record.capture_id, "revision": 1,
+                "custody_status": "store_cas_verified", "canonical_effect": "none"}

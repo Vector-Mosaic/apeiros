@@ -169,14 +169,15 @@ class AdmissionActorProvenance:
     role: str
     identity: str
     thread_id: str
-    root_thread_id: str
-    parent_thread_id: str
+    root_thread_id: str | None
+    parent_thread_id: str | None
     assignment_id: str
     context_id: str
     context_revision: int
     context_digest_sha256: str
     grant_id: str
     grant_digest_sha256: str
+    participant_binding: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.role not in {ADMISSION_REVIEWER_ROLE, ADMISSION_ADMITTER_ROLE}:
@@ -184,8 +185,6 @@ class AdmissionActorProvenance:
         for location, value in (
             ("Admission actor identity", self.identity),
             ("Admission actor thread", self.thread_id),
-            ("Admission root thread", self.root_thread_id),
-            ("Admission parent thread", self.parent_thread_id),
             ("Admission assignment", self.assignment_id),
             ("Admission Context", self.context_id),
             ("Admission grant", self.grant_id),
@@ -194,21 +193,34 @@ class AdmissionActorProvenance:
         _positive(self.context_revision, "Admission Context revision")
         _digest(self.context_digest_sha256, "Admission Context digest")
         _digest(self.grant_digest_sha256, "Admission grant digest")
-        if self.parent_thread_id != self.root_thread_id:
-            raise ValueError("Admission actor must be a direct child of the root")
-        if self.thread_id == self.root_thread_id:
-            raise ValueError("Admission actor must be role-disjoint from the root")
+        if self.participant_binding is None:
+            _text(self.root_thread_id, "Admission root thread")
+            _text(self.parent_thread_id, "Admission parent thread")
+            if self.parent_thread_id != self.root_thread_id:
+                raise ValueError("Admission actor must be a direct child of the root")
+            if self.thread_id == self.root_thread_id:
+                raise ValueError("Admission actor must be role-disjoint from the root")
+        else:
+            from .participant_formal import validated_formal_participant_binding
+            bound = validated_formal_participant_binding(self.participant_binding)
+            if self.root_thread_id is not None or self.parent_thread_id is not None:
+                raise ValueError("managed Admission actor must not claim native child ancestry")
+            if bound["native_thread_id"] != self.thread_id or bound["assignment_id"] != self.assignment_id:
+                raise ValueError("Admission actor differs from its participant binding")
+            object.__setattr__(self, "participant_binding", bound)
 
     def to_payload(self) -> dict[str, Any]:
         return {
             "role": self.role,
             "identity": self.identity,
             "thread_id": self.thread_id,
-            "child_lineage": {
+            **({"child_lineage": {
                 "root_thread_id": self.root_thread_id,
                 "parent_thread_id": self.parent_thread_id,
                 "assignment_id": self.assignment_id,
-            },
+            }} if self.participant_binding is None else {
+                "participant_binding": deep_thaw(self.participant_binding),
+            }),
             "context_ref": {
                 "context_id": self.context_id,
                 "revision": self.context_revision,
@@ -222,6 +234,7 @@ class AdmissionActorProvenance:
 
     @classmethod
     def from_payload(cls, value: object) -> "AdmissionActorProvenance":
+        managed = isinstance(value, Mapping) and "participant_binding" in value
         payload = _closed(
             value,
             frozenset(
@@ -229,14 +242,17 @@ class AdmissionActorProvenance:
                     "role",
                     "identity",
                     "thread_id",
-                    "child_lineage",
+                    "participant_binding" if managed else "child_lineage",
                     "context_ref",
                     "grant_ref",
                 }
             ),
             "Admission actor",
         )
-        lineage = _closed(
+        if managed:
+            from .participant_formal import validated_formal_participant_binding
+            validated_formal_participant_binding(payload["participant_binding"])
+        lineage = None if managed else _closed(
             payload["child_lineage"],
             frozenset({"root_thread_id", "parent_thread_id", "assignment_id"}),
             "Admission actor lineage",
@@ -255,9 +271,10 @@ class AdmissionActorProvenance:
             role=payload["role"],
             identity=payload["identity"],
             thread_id=payload["thread_id"],
-            root_thread_id=lineage["root_thread_id"],
-            parent_thread_id=lineage["parent_thread_id"],
-            assignment_id=lineage["assignment_id"],
+            root_thread_id=None if managed else lineage["root_thread_id"],
+            parent_thread_id=None if managed else lineage["parent_thread_id"],
+            assignment_id=payload["participant_binding"]["assignment_id"] if managed else lineage["assignment_id"],
+            participant_binding=payload["participant_binding"] if managed else None,
             context_id=context["context_id"],
             context_revision=context["revision"],
             context_digest_sha256=context["digest_sha256"],

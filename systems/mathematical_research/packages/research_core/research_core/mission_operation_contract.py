@@ -1809,10 +1809,25 @@ _SCIENTIFIC_PUBLICATION_RESULT = _closed({
     })),
     "exposure_required": _array(_SCIENTIFIC_EXPOSURE),
 })
+_PARTICIPANT_ORIENTATION = _closed({
+    "schema_version": {"const": "mathematical_research.participant_orientation.v1"},
+    "mission_id": _TEXT,
+    "participant": _closed({"schema_version": {"const": 1}, "project_id": _TEXT,
+        "root_identity": _TEXT, "canonical_authority_digest": _LOWER_SHA256,
+        "mission_id": _TEXT, "binding": _closed({"participant_id": _TEXT,
+            "execution_id": _TEXT, "native_thread_id": _TEXT}),
+        "authorization": {"type": "object"}}),
+    "scientific_inheritance": _EXECUTIVE_ORIENTATION,
+    "organization": {"type": "object"},
+    "continuity": {"const": "continuing_responsibility"},
+    "historical_checkpoint_is_current_authority": {"const": False},
+})
+
 _READ_RESULTS: Mapping[str, Mapping[str, Any]] = {
     ORIENT: {
         "oneOf": [
             _closed({"orientation": _EXECUTIVE_ORIENTATION}),
+            _closed({"orientation": _PARTICIPANT_ORIENTATION}),
             _HISTORICAL_READ_RESULT,
         ]
     },
@@ -2378,6 +2393,23 @@ def research_read_result_schema() -> Mapping[str, Any]:
 def validate_research_read_result(value: Mapping[str, Any]) -> Mapping[str, Any]:
     return _validate_research_read_value(value, research_read_result_schema(),
                                          code="research_read_result_invalid")
+
+
+def validate_participant_research_read_result(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    envelope = {"schema_version": {"const": "mathematical_research.participant_research_read_result.v1"},
+                "mission_id": _TEXT, "participant_id": _TEXT,
+                "execution_id": _TEXT, "native_thread_id": _TEXT,
+                "project_commit_cut": {"type": "integer", "minimum": 0}}
+    retained_result = deep_thaw(research_read_result_schema())["oneOf"][1]["properties"]["result"]
+    schema = {"oneOf": [
+        _closed({**envelope, "mode": {"const": "usage"}, "result": _closed({
+            "selection_schema": {"type": "object"},
+            "source_families": _array(_enum(*RESEARCH_SOURCE_FAMILIES), nonempty=True),
+            "authority": _TEXT,
+        })}),
+        _closed({**envelope, "mode": {"const": "retrieve"}, "result": retained_result}),
+    ]}
+    return _validate_research_read_value(value, schema, code="research_read_result_invalid")
 
 
 
@@ -3573,7 +3605,10 @@ def validate_semantic_result(operation: str, value: Mapping[str, Any]) -> Mappin
         # authored mathematical JSON as model-authored authority. Request/write
         # validation and the separate delegated history lane remain unchanged.
         if operation == ORIENT:
-            validate_executive_orientation(value["result"]["orientation"])
+            orientation = value["result"]["orientation"]
+            validate_executive_orientation(orientation["scientific_inheritance"]
+                if orientation.get("schema_version") == "mathematical_research.participant_orientation.v1"
+                else orientation)
         return deep_freeze(deep_thaw(value))
     owner_fact_view = deep_thaw(value)
     if owner_fact_view.get("status") == "completed":

@@ -1,0 +1,1346 @@
+/**
+ * Opt-in staging qualification of the real pinned App Server and code-mode host.
+ * The private loopback provider scripts choices, not native lifecycle/history.
+ * Select dist/managed-participant.native.test.js and supply all three inputs:
+ * RH_MANAGED_NATIVE_CODEX, RH_MANAGED_NATIVE_MODEL_CATALOG and
+ * RH_MANAGED_NATIVE_FIXTURE_ROOT (an existing empty disposable parent).
+ * The staging runner owns the credentialless, loopback-only network namespace.
+ * This establishes neither model understanding nor actual context compaction.
+ * The separate verify_managed_participant_control.py native verifier covers
+ * abrupt supervisor loss and independently verifies its process-tree cleanup.
+ */
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { pathToFileURL } from 'node:url'
+import http from 'node:http'
+import path from 'node:path'
+import test from 'node:test'
+
+import {
+  CodexAppServerBoundary,
+  type CodexAppServerBoundaryOptions,
+  type GoalEpochOperationContext,
+} from './boundary.js'
+import type {
+  ManagedParticipantMaterializedIdentity,
+  ManagedParticipantCommandOutcome,
+  ManagedParticipantCommandScope,
+  ManagedParticipantCodeModeOutcome,
+  ManagedParticipantItemPage,
+  ManagedParticipantInputLocator,
+  ManagedParticipantRequest,
+  ManagedParticipantState,
+} from './managed-participant.js'
+import { managedRegistrationAdmissionReady } from './managed-participant.js'
+
+const MODEL = 'gpt-6-astra'
+const CLI_VERSION = '0.153.4'
+const CATALOG = 'systems/workstation_control/services/rh-mission-host/assets/codex-model-catalog.0.153.4.json'
+const PROBE_TOOL = 'managed_fixture_probe'
+const COMMAND_SOURCE = '/bin/sh ./command-probe.sh'
+const CELL_CALL = 'helper-background-runtime'
+const CELL_STARTED = 'MANAGED_NATIVE_CELL_STARTED'
+const CELL_FINISHED = 'MANAGED_NATIVE_CELL_FINISHED:'
+const STEER = {
+  deliveryId: 'managed-native-attributed-input',
+  text: 'Attributed fixture arrival: preserve the running command and its original result.',
+}
+const HELD_INPUT = {
+  deliveryId: 'managed-native-held-owner-input',
+  text: 'Attributed owner correction recorded while held: use the revised investigation premise on continuation.',
+}
+type Label = 'role1' | 'investigation' | 'helper' | 'calculation' | 'successor'
+const boundedParticipant = (label: Label): boolean => !['role1', 'investigation'].includes(label)
+type WireObject = Record<string, any>
+type Gate = { promise: Promise<void>; release: () => void }
+
+function gate(): Gate {
+  let release!: () => void
+  const promise = new Promise<void>(resolve => { release = resolve })
+  return { promise, release }
+}
+
+function object(value: unknown): WireObject {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as WireObject : {}
+}
+
+function closedFailure(phase: string, error: unknown): Error {
+  // Assertion diffs, provider payloads and native error strings can contain
+  // complete instruction/history bodies. Follow only the bounded Error.cause
+  // chain; do not attach raw causes, messages, assertion values or RPC data.
+  const categories = new Set(['Error', 'AssertionError', 'TypeError', 'RangeError', 'SyntaxError',
+    'AggregateError', 'JsonRpcResponseError', 'GoalEpochInitialContextAppendError',
+    'GoalEpochStartEffectUnknownError', 'GoalEpochCancelledError', 'ManagedNativeFixtureFailure'])
+  const methods = new Set(['initialize', 'thread/start', 'thread/resume', 'thread/read',
+    'thread/inject_items', 'thread/items/list', 'thread/goal/get', 'thread/goal/set',
+    'thread/managed/control', 'thread/managed/input', 'thread/managed/commands',
+    'thread/managed/command', 'thread/managed/codeMode', 'turn/start', 'turn/steer', 'turn/interrupt'])
+  const seen = new Set<Error>()
+  const causes: Array<{ name: string; method: string | null; code: number | string | null;
+    messageBytes: number; messageSha256: string; frames: string[] }> = []
+  let current: unknown = error
+  while (current instanceof Error && !seen.has(current) && causes.length < 4) {
+    seen.add(current)
+    const details = current as Error & { jsonRpcMethod?: unknown; jsonRpcCode?: unknown }
+    const method = typeof details.jsonRpcMethod === 'string' && methods.has(details.jsonRpcMethod)
+      ? details.jsonRpcMethod : null
+    const code = typeof details.jsonRpcCode === 'number' && Number.isSafeInteger(details.jsonRpcCode)
+      ? details.jsonRpcCode
+      : typeof details.jsonRpcCode === 'string' && /^-?\d{1,8}$/.test(details.jsonRpcCode)
+        ? details.jsonRpcCode : null
+    // Closed basenames and numeric locations only, never function names or paths.
+    const frames = (current.stack ?? '').split('\n').flatMap(line => {
+      const match = /[/\\]((?:managed-participant\.native\.test|boundary)\.[jt]s):(\d{1,8}):(\d{1,8})\)?$/.exec(line)
+      return match ? [`${match[1]}:${match[2]}:${match[3]}`] : []
+    }).slice(0, 8)
+    causes.push({ name: categories.has(current.name) ? current.name : 'Error', method, code,
+      messageBytes: Buffer.byteLength(current.message, 'utf8'),
+      messageSha256: createHash('sha256').update(current.message, 'utf8').digest('hex'), frames })
+    current = current.cause
+  }
+  const causeRemainder = current === undefined || current === null ? null
+    : current instanceof Error ? seen.has(current) ? 'cycle' : 'depth_limit' : 'non_error'
+  const result = new Error(`Credentialless managed-native fixture failed in ${phase}. `
+    + JSON.stringify({ causes, causeRemainder }))
+  result.name = 'ManagedNativeFixtureFailure'
+  return result
+}
+
+function requiredPath(name: string): string {
+  const value = process.env[name]
+  assert.ok(value && path.isAbsolute(value), 'fixture input must be an explicit absolute path')
+  const resolved = fs.realpathSync(value)
+  assert.equal(fs.lstatSync(value).isSymbolicLink(), false)
+  return resolved
+}
+
+function outputFor(body: WireObject, callId: string, outputType: string): string {
+  const output = body.input?.find((item: WireObject) => item.type === outputType && item.call_id === callId)?.output
+  if (typeof output === 'string') return output
+  assert.ok(Array.isArray(output) && output.every(item => item.type === 'input_text' && typeof item.text === 'string'))
+  return output.map(item => item.text).join('\n')
+}
+
+function message(id: string): WireObject {
+  return { type: 'message', id, role: 'assistant',
+    content: [{ type: 'output_text', text: `Fixture step ${id} completed; retain the continuing assignment.` }] }
+}
+
+function custom(callId: string, input: string): WireObject {
+  return { type: 'custom_tool_call', call_id: callId, name: 'exec', input }
+}
+
+function commandCall(participant: Participant): WireObject {
+  const code = '// @exec: {"yield_time_ms": 120000}\n'
+    + `text(await tools.exec_command(${JSON.stringify({ cmd: COMMAND_SOURCE,
+      workdir: participant.workspace, shell: '/bin/sh', login: false, yield_time_ms: 10000, max_output_tokens: 1000 })}));\n`
+    + `text(await tools.${PROBE_TOOL}({participant:${JSON.stringify(participant.label)}}));`
+  return custom(`${participant.label}-command`, code)
+}
+
+function writeResponse(response: http.ServerResponse, item: WireObject, id: string): void {
+  const events = [
+    { type: 'response.created', response: { id } },
+    { type: 'response.output_item.done', item },
+    { type: 'response.completed', response: { id, usage: {
+      input_tokens: 0, input_tokens_details: null, output_tokens: 0, output_tokens_details: null, total_tokens: 0,
+    } } },
+  ]
+  const payload = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')
+  response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Content-Length': Buffer.byteLength(payload) })
+  response.end(payload)
+}
+
+/** Observe the real dispatch; every request goes unchanged to the native child. */
+class ObservedNativeBoundary extends CodexAppServerBoundary {
+  readonly methods: string[] = []
+  readonly controlActions: string[] = []
+  bindingFinished = false
+
+  protected override request(method: string, params: unknown, signal?: AbortSignal, phase?: string): Promise<any> {
+    this.methods.push(method)
+    const input = object(params)
+    if (method === 'thread/managed/control') this.controlActions.push(String(input.action))
+    if (method === 'thread/start') {
+      assert.equal(object(input.config)['features.multi_agent'], false)
+      assert.equal(object(input.config)['features.multi_agent_v2.enabled'], false)
+      assert.equal(input.historyMode, 'paginated')
+      assert.equal(input.ephemeral, false)
+      assert.ok(input.dynamicTools.some((tool: WireObject) => tool.name === PROBE_TOOL))
+    }
+    if (method === 'turn/start' || method === 'thread/inject_items' ||
+        (method === 'thread/managed/control' && input.action === 'release') ||
+        (method === 'thread/goal/set' && input.status === 'active')) {
+      assert.equal(this.bindingFinished, true, 'native activation preceded durable identity binding')
+    }
+    return super.request(method, params, signal, phase)
+  }
+}
+
+type Participant = {
+  label: Label
+  marker: string
+  workspace: string
+  boundary: ObservedNativeBoundary
+  request: ManagedParticipantRequest
+  identity: ManagedParticipantMaterializedIdentity | null
+  commandScope: ManagedParticipantCommandScope | null
+  bindingRelease: Gate
+  providerGate: Gate
+  finalReplyGate: Gate
+  commandProbeRelease: Gate
+  requests: number
+  probeCalls: number
+  registrationAdmissionVerified: boolean
+  commandSourceVerified: boolean
+  codeModeCellId: string | null
+  codeModeInitialOutput: string
+  activeTurns: Set<string>
+  completedTurns: Set<string>
+  terminalTurns: Array<{ turnId: string; status: string }>
+  nativeVersion: string | null
+  nativeClosedBeforeCleanup: boolean
+}
+
+test('native managed roots retain commands while another Goal continues and persist attributed input', {
+  skip: process.env.RH_MANAGED_NATIVE_CODEX ? false : 'requires the closed staging managed-native runtime selector',
+  timeout: 180_000,
+}, async t => {
+  let phase = 'setup'
+  let startupStep: string | null = null
+  let lastStateDiagnostic: WireObject | null = null
+  let lastCalculationStopDiagnostic: WireObject | null = null
+  let root: string | null = null
+  let providerFailure: Error | null = null
+  let passed = false
+  let cleaning = false
+  let server: http.Server | null = null
+  let priorHome: string | undefined
+  let homeChanged = false
+  const participants: Participant[] = []
+  const calculationPlans = new Map<Label, WireObject>()
+  const checkProvider = (): void => { if (providerFailure) throw providerFailure }
+  const until = async (predicate: () => boolean | Promise<boolean>, timeout = 20_000): Promise<void> => {
+    const deadline = Date.now() + timeout
+    while (!(await predicate())) {
+      checkProvider()
+      t.signal.throwIfAborted()
+      assert.ok(Date.now() < deadline, 'native fixture observation timed out')
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    checkProvider()
+  }
+  const state = async (participant: Participant): Promise<ManagedParticipantState> => {
+    assert.ok(participant.identity)
+    const result = await participant.boundary.readManagedParticipantState(participant.identity.threadId, t.signal)
+    lastStateDiagnostic = {
+      participant: participant.label, freshness: result.freshness,
+      readErrors: result.readErrors.map(item => ({ source: item.source,
+        reasonBytes: Buffer.byteLength(item.reason, 'utf8'),
+        reasonSha256: createHash('sha256').update(item.reason).digest('hex') })),
+      activeTurnPresent: result.activeTurnId !== null, goalPresent: result.goal !== null,
+      controlPresent: result.control !== null, commandCount: result.commands.length,
+      held: result.control?.held ?? null, admittedTools: result.control?.admittedTools ?? null,
+      activeInference: result.control?.activeInference ?? null,
+      activeOwnerOperations: result.control?.activeOwnerOperations ?? null,
+      unresolvedCodeModeCount: result.control?.unresolvedCodeModeExecutions.length ?? null,
+      pendingOwnerOperations: result.pendingOwnerOperations,
+    }
+    assert.equal(result.freshness, 'fresh')
+    assert.ok(result.control)
+    assert.equal(result.control.custodyId, participant.identity.custodyId)
+    assert.equal(result.control.admittedToolCalls.length, result.control.admittedTools)
+    return result
+  }
+  const safelyHeld = (value: ManagedParticipantState): boolean => value.control?.held === true &&
+    value.control.admittedTools === 0 && value.control.activeInference === 0 &&
+    value.control.unresolvedCodeModeExecutions.length === 0 &&
+    value.control.activeOwnerOperations === 0 && value.pendingOwnerOperations === 0
+  const heartbeat = (participant: Participant): number | null => {
+    try {
+      const value = fs.readFileSync(path.join(participant.workspace, 'command-heartbeat'), 'utf8').trim()
+      // A concurrent shell write may briefly expose an empty file. Await the
+      // next whole sample rather than inferring absence or another process ID.
+      return /^\d+$/.test(value) ? Number(value) : null
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw error
+    }
+  }
+  const heartbeatAdvances = async (participant: Participant): Promise<void> => {
+    let before = heartbeat(participant)
+    await until(() => { before = heartbeat(participant); return before !== null }, 5000)
+    await until(() => { const current = heartbeat(participant); return current !== null && current > before! }, 5000)
+    assert.equal(fs.existsSync(path.join(participant.workspace, 'command-terminated')), false)
+  }
+  const pages = async (participant: Participant): Promise<ManagedParticipantItemPage['data']> => {
+    assert.ok(participant.identity)
+    const rows: ManagedParticipantItemPage['data'][number][] = []
+    const cursors = new Set<string>()
+    let cursor: string | null = null
+    let count = 0
+    do {
+      const page: ManagedParticipantItemPage = await participant.boundary.listManagedParticipantItems(
+        participant.identity.threadId, { cursor, limit: 1, sortDirection: 'asc' }, t.signal)
+      rows.push(...page.data)
+      cursor = page.nextCursor
+      count++
+      assert.ok(count <= 256, 'unexpected native fixture history size')
+      if (cursor !== null) {
+        assert.equal(cursors.has(cursor), false, 'native history pagination did not advance')
+        cursors.add(cursor)
+      }
+    } while (cursor !== null)
+    assert.ok(count > 1, 'fixture did not exercise real native pagination')
+    return rows
+  }
+  try {
+    assert.equal(process.platform, 'linux', 'real native qualification belongs to Linux staging')
+    for (const name of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_ACCESS_TOKEN']) {
+      assert.equal(Boolean(process.env[name]), false, 'fixture must not inherit provider credentials')
+    }
+    const native = requiredPath('RH_MANAGED_NATIVE_CODEX')
+    const catalog = requiredPath('RH_MANAGED_NATIVE_MODEL_CATALOG')
+    const parent = requiredPath('RH_MANAGED_NATIVE_FIXTURE_ROOT')
+    assert.ok(fs.statSync(native).isFile() && fs.statSync(path.join(path.dirname(native), 'codex-code-mode-host')).isFile())
+    assert.ok(fs.statSync(catalog).isFile() && fs.statSync(parent).isDirectory())
+    assert.equal(fs.readdirSync(parent).length, 0, 'fixture parent must be freshly allocated')
+    const repo = fs.realpathSync(path.resolve(path.dirname(catalog), '../../../../..'))
+    assert.equal(catalog, path.join(repo, CATALOG))
+    const authorityRoot = path.join(repo, 'docs/systems/mathematical_research/Instructions')
+    root = fs.mkdtempSync(path.join(parent, 'managed-native-'))
+    const codexHome = path.join(root, 'codex-home')
+    fs.mkdirSync(codexHome, { mode: 0o700 })
+    assert.equal(fs.existsSync(path.join(codexHome, 'auth.json')), false)
+
+    phase = 'loopback_provider'
+    server = http.createServer(async (request, response) => {
+      try {
+        assert.equal(request.method, 'POST')
+        assert.equal(request.url, '/v1/responses')
+        assert.equal(Boolean(request.headers.authorization), false, 'credential reached fixture provider')
+        assert.ok(!request.headers['content-encoding'] || request.headers['content-encoding'] === 'identity')
+        const chunks: Buffer[] = []
+        let bytes = 0
+        for await (const chunk of request) {
+          bytes += chunk.length
+          assert.ok(bytes < 8 * 1024 * 1024, 'fixture provider request exceeded its bound')
+          chunks.push(Buffer.from(chunk))
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as WireObject
+        assert.equal(body.model, MODEL)
+        assert.ok(Array.isArray(body.input))
+        const serialized = JSON.stringify(body.input)
+        const matches = participants.filter(participant => serialized.includes(participant.marker))
+        assert.equal(matches.length, 1, 'provider request did not identify one isolated participant')
+        const participant = matches[0]!
+        assert.equal(participant.boundary.bindingFinished, true)
+        const sequence = ++participant.requests
+        assert.ok(sequence <= 32, 'unexpected native continuation count')
+        if (participant.label === 'calculation' || participant.label === 'successor') {
+          const plan = calculationPlans.get(participant.label)
+          assert.ok(plan, 'calculation source was not registered before native launch')
+          if (sequence === 1) {
+            writeResponse(response, custom(`${participant.label}-saved-work`,
+              `text(await tools.exec_command(${JSON.stringify({ cmd: plan.command, workdir: participant.workspace,
+                shell: '/bin/sh', login: false, yield_time_ms: 1000, max_output_tokens: 1000 })}));`), `${participant.label}-${sequence}`)
+            return
+          }
+          assert.equal(sequence, 2, 'bounded saved-work participant unexpectedly requested more inference')
+          assert.ok(outputFor(body, `${participant.label}-saved-work`, 'custom_tool_call_output').length > 0)
+          writeResponse(response, message(`${participant.label}-saved-work-final`), `${participant.label}-${sequence}`)
+          return
+        }
+        if (sequence === 1) {
+          // Astra's pinned Responses Lite catalog is input additional_tools.
+          const catalogTools: WireObject[] = body.input.filter((item: WireObject) => item.type === 'additional_tools')
+            .flatMap((item: WireObject) => item.tools ?? [])
+          const functions = catalogTools.find(tool => tool.type === 'namespace' && tool.name === 'functions')
+          assert.equal(functions?.tools?.find((tool: WireObject) => tool.name === 'exec')?.type, 'custom')
+          const names = catalogTools.flatMap(tool => [tool.name, ...(tool.tools ?? []).map((item: WireObject) => item.name)])
+          assert.equal(names.some(name => ['collaboration', 'spawn_agent', 'spawnAgent'].includes(name)), false)
+          writeResponse(response, custom(`${participant.label}-owner-probe`,
+            (participant.label === 'role1' ? '// @exec: {"yield_time_ms": 120000}\n' : '') +
+            `text(await tools.${PROBE_TOOL}({participant:${JSON.stringify(participant.label)}}));`), `${participant.label}-${sequence}`)
+          return
+        }
+        if (sequence === 2) {
+          assert.ok(outputFor(body, `${participant.label}-owner-probe`, 'custom_tool_call_output')
+            .includes(`HOST_PROBE:${participant.label}`))
+          assert.equal(participant.probeCalls, 1)
+          if (participant.label === 'role1') assert.equal(participant.registrationAdmissionVerified, true)
+          if (participant.label === 'helper') {
+            // Pure JavaScript keeps working after the native execute wrapper
+            // yields. No nested native tool guard can mask this cell's custody.
+            // Pinned code-mode-protocol/description.rs and runtime/globals.rs
+            // provide explicit yield_control and awaited setTimeout helpers.
+            writeResponse(response, custom(CELL_CALL, '// @exec: {"yield_time_ms": 10000, "max_output_tokens": 200}\n' +
+              `text(${JSON.stringify(CELL_STARTED)});\n` +
+              'yield_control(); await new Promise(resolve => setTimeout(resolve, 5000));\n' +
+              'let checksum = 0; for (let value = 1; value <= 1000; value++) checksum += value;\n' +
+              `text(${JSON.stringify(CELL_FINISHED)} + JSON.stringify({checksum}));`), `${participant.label}-${sequence}`)
+            return
+          }
+          writeResponse(response, message(`${participant.label}-first-final`), `${participant.label}-${sequence}`)
+          return
+        }
+        if (participant.label === 'helper') {
+          assert.equal(sequence, 3, 'bounded helper unexpectedly continued after its final')
+          const output = outputFor(body, CELL_CALL, 'custom_tool_call_output')
+          const cellId = /^Script running with cell ID ([^\r\n]+)\r?\n/m.exec(output)?.[1]
+          assert.ok(cellId, 'pure runtime work did not actually yield')
+          participant.codeModeCellId = cellId
+          participant.codeModeInitialOutput = output
+          await participant.finalReplyGate.promise
+          writeResponse(response, message('helper-background-uncollected-final'), `${participant.label}-${sequence}`)
+          return
+        }
+        if (sequence === 3) {
+          if (participant.label === 'investigation') {
+            await participant.providerGate.promise
+            writeResponse(response, message('investigation-independent-final'), `${participant.label}-${sequence}`)
+            return
+          }
+          // Both independent roots must be running before this actual command
+          // starts. Its first wait leaves time to steer/hold before another
+          // model request could be admitted, without a provider-side fake turn.
+          await participant.providerGate.promise
+          writeResponse(response, commandCall(participant), `${participant.label}-${sequence}`)
+          return
+        }
+        if (participant.label === 'investigation') {
+          if (sequence === 4) {
+            // The next independent turn is held until its own Goal is parked.
+            await participant.finalReplyGate.promise
+            writeResponse(response, message('investigation-parked-final'), `${participant.label}-${sequence}`)
+            return
+          }
+          assert.equal(sequence, 5)
+          assert.ok(serialized.includes(HELD_INPUT.text), 'released inference used a stale prompt without the held owner input')
+          // Fence the next continuation before returning this bounded response.
+          assert.equal((await participant.boundary.holdManagedParticipant(participant.identity!.threadId)).held, true)
+          writeResponse(response, message('investigation-held-input-consumed-final'), `${participant.label}-${sequence}`)
+          return
+        }
+        assert.fail('held role1 cognition admitted another provider request')
+      } catch (error) {
+        providerFailure = closedFailure('provider_protocol', error)
+        for (const participant of participants) {
+          participant.providerGate.release()
+          participant.bindingRelease.release()
+          participant.finalReplyGate.release()
+          participant.commandProbeRelease.release()
+        }
+        if (!response.headersSent) response.writeHead(500, { 'Content-Length': 0 })
+        response.end()
+      }
+    })
+    // Built-in openai's supported 426 fallback uses SSE without invented auth.
+    server.on('upgrade', (request, socket) => {
+      if (request.url !== '/v1/responses' || request.headers.authorization) {
+        providerFailure = closedFailure('provider_websocket', new Error())
+      }
+      socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+    })
+    await new Promise<void>((resolve, reject) => {
+      server!.once('error', reject)
+      server!.listen(0, '127.0.0.1', resolve)
+    })
+    const address = server.address()
+    assert.ok(address && typeof address !== 'string')
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), [
+      `model = "${MODEL}"`, 'model_provider = "openai"', 'cli_auth_credentials_store = "file"',
+      'project_root_markers = []', `openai_base_url = "http://127.0.0.1:${address.port}/v1"`, '',
+    ].join('\n'), { flag: 'wx', mode: 0o600 })
+    priorHome = process.env.CODEX_HOME
+    process.env.CODEX_HOME = codexHome
+    homeChanged = true
+
+    const create = (label: Label): Participant => {
+      const workspace = path.join(root!, label + '-workspace')
+      const appServerCwd = path.join(root!, label + '-app-server')
+      fs.mkdirSync(workspace)
+      fs.mkdirSync(appServerCwd)
+      const marker = `MANAGED_NATIVE_PARTICIPANT_${label.toUpperCase()}`
+      const participant = { label, marker, workspace, identity: null, commandScope: null, bindingRelease: gate(),
+        providerGate: gate(), finalReplyGate: gate(), commandProbeRelease: gate(), requests: 0, probeCalls: 0,
+        registrationAdmissionVerified: false, commandSourceVerified: false,
+        codeModeCellId: null, codeModeInitialOutput: '',
+        activeTurns: new Set<string>(), completedTurns: new Set<string>(), terminalTurns: [], nativeVersion: null,
+        nativeClosedBeforeCleanup: false } as unknown as Participant
+      const options: CodexAppServerBoundaryOptions = {
+        restartOnUnexpectedExit: false,
+        goalPolicy: { permissionProfileId: 'managed-native-fixture', expectedCliVersion: CLI_VERSION,
+          expectedModelProvider: 'openai', expectedModel: MODEL, reasoningEffort: 'ultra', modelCatalogPath: catalog,
+          // Production keeps the runtime inside its read-only release. This fixture
+          // uses a separate immutable donor, which the command sandbox must also read.
+          appServerCwd, protectedRoot: codexHome, readOnlyRoots: [repo, path.dirname(native)], networkAccess: false },
+        trustedMcpServerIds: [], trustedAppIds: [],
+        onGoalTermination: async () => undefined,
+        onMissionFence: async () => undefined,
+        async onManagedParticipantIdentityMaterialized(identity) {
+          assert.equal(identity.executionId, `native-fixture-${label}`)
+          assert.equal(identity.workspaceRoot, workspace)
+          assert.equal(typeof identity.custodyId, 'string')
+          assert.ok(identity.custodyId.length > 0)
+          participant.identity = identity
+          await participant.bindingRelease.promise
+          participant.boundary.bindingFinished = true
+        },
+        async dynamicToolHandler(call, context: GoalEpochOperationContext) {
+          assert.equal(call.tool, PROBE_TOOL)
+          assert.equal(object(call.arguments).participant, label)
+          assert.equal(context.executionId, `native-fixture-${label}`)
+          assert.equal(context.callerThreadId, participant.identity?.threadId)
+          assert.equal(context.rootThreadId, participant.identity?.threadId)
+          assert.equal(call.threadId, participant.identity?.threadId)
+          assert.equal(call.turnId, context.turnId)
+          assert.ok(call.callId.length > 0)
+          assert.equal(context.parentThreadId, null)
+          assert.equal(context.depth, 0)
+          assert.equal(context.mode, boundedParticipant(label) ? 'turn' : 'goal')
+          participant.probeCalls++
+          if (label === 'role1') {
+            assert.ok(participant.probeCalls <= 2)
+            const commandProbe = participant.probeCalls === 2
+            // The real native callback authenticates this exact registered Host
+            // call. Its enclosing code-mode cell remains admitted while we hold
+            // new admission; waiting for a zero tool count here would deadlock.
+            try {
+              const held = await participant.boundary.holdManagedParticipant(call.threadId)
+              try {
+                assert.equal(held.executionId, participant.identity!.executionId)
+                assert.equal(held.custodyId, participant.identity!.custodyId)
+                assert.equal(managedRegistrationAdmissionReady(held, {
+                  turnId: call.turnId, callId: call.callId,
+                }), true)
+                const nested = held.admittedToolCalls.find(item => item.turnId === call.turnId && item.callId === call.callId)
+                assert.ok(nested && nested.handler === 'dynamic' && nested.sourceCellId)
+                const wrapper = held.admittedToolCalls.find(item => item.handler === 'code_mode_execute' &&
+                  item.turnId === call.turnId && item.cellId === nested.sourceCellId)
+                assert.ok(wrapper)
+                assert.equal(wrapper.callId, commandProbe ? `${label}-command` : `${label}-owner-probe`)
+                if (commandProbe) {
+                  assert.ok(participant.commandScope)
+                  const scope = await participant.boundary.captureManagedCommandScope(call.threadId)
+                  assert.equal(scope.executionId, participant.identity!.executionId)
+                  assert.equal(scope.custodyId, held.custodyId)
+                  assert.equal(scope.commandSequence, participant.commandScope.commandSequence + 1)
+                  assert.equal(scope.commandSequence, held.commandSequence)
+                  // Select the original command from its owner census, without
+                  // inferring identity or source from projected command display.
+                  const census = await participant.boundary.listManagedCommands(call.threadId, {
+                    custodyId: scope.custodyId, afterCommandSequence: participant.commandScope.commandSequence,
+                    limit: 1, expectedSourceCommand: COMMAND_SOURCE,
+                  }, t.signal)
+                  assert.equal(census.executionId, scope.executionId)
+                  assert.equal(census.custodyId, scope.custodyId)
+                  assert.equal(census.afterCommandSequence, 0)
+                  assert.equal(census.throughCommandSequence, scope.commandSequence)
+                  assert.equal(census.nextAfterCommandSequence, scope.commandSequence)
+                  assert.equal(census.hasMore, false)
+                  assert.equal(census.commands.length, 1)
+                  const command = census.commands[0]!
+                  assert.equal(command.commandSequence, scope.commandSequence)
+                  assert.equal(command.turnId, call.turnId)
+                  assert.equal(command.cwd, participant.workspace)
+                  assert.equal(command.status, 'running')
+                  assert.equal(command.exitCode, null)
+                  assert.equal(command.descendantStatus, 'unestablished')
+                  assert.equal(command.sourceCommandMatches, true)
+                  const endOfInterval = await participant.boundary.listManagedCommands(call.threadId, {
+                    custodyId: scope.custodyId, afterCommandSequence: census.nextAfterCommandSequence,
+                    throughCommandSequence: census.throughCommandSequence, limit: 1, expectedSourceCommand: COMMAND_SOURCE,
+                  }, t.signal)
+                  assert.deepEqual(endOfInterval.commands, [])
+                  assert.equal(endOfInterval.throughCommandSequence, census.throughCommandSequence)
+                  assert.equal(endOfInterval.nextAfterCommandSequence, census.throughCommandSequence)
+                  assert.equal(endOfInterval.hasMore, false)
+                  const operation = { operationId: 'managed-native-registration-source',
+                    itemId: command.itemId, processId: command.processId,
+                    custodyId: held.custodyId, expectedSourceCommand: COMMAND_SOURCE }
+                  let source = await participant.boundary.controlManagedCommand(call.threadId, { ...operation, action: 'poll' })
+                  await until(async () => {
+                    if (source.state !== 'pending') return true
+                    source = await participant.boundary.controlManagedCommand(call.threadId, { ...operation, action: 'readOperation' })
+                    return source.state !== 'pending'
+                  })
+                  assert.equal(source.state, 'completed')
+                  assert.equal(source.reason, null)
+                  assert.equal(source.custodyId, held.custodyId)
+                  assert.equal(source.result?.itemId, command.itemId)
+                  assert.equal(source.result?.processId, command.processId)
+                  assert.equal(source.result?.turnId, call.turnId)
+                  assert.equal(source.result?.sourceCommandMatches, true)
+                  assert.equal(source.result?.controlApplied, false)
+                  assert.equal(source.result?.exited, false)
+                  assert.equal(source.result?.snapshotMode, 'current')
+                }
+              } finally {
+                const released = await participant.boundary.releaseManagedParticipant(call.threadId)
+                assert.equal(released.held, false)
+                assert.equal(released.custodyId, participant.identity!.custodyId)
+              }
+              participant.registrationAdmissionVerified = true
+              if (commandProbe) {
+                participant.commandSourceVerified = true
+                // Keep this already admitted callback open until the owner has
+                // steered and parked. Native admission was released above; this
+                // gate prevents a new inference racing the parking assertion.
+                await participant.commandProbeRelease.promise
+              }
+            } catch (error) {
+              providerFailure ??= closedFailure('registration_admission', error)
+              throw providerFailure
+            }
+          }
+          return { success: true, contentItems: [{ type: 'inputText', text: `HOST_PROBE:${label}` }] }
+        },
+        onExecutionObservation(event) {
+          if (event.source_facts) participant.nativeVersion = event.source_facts.codex_version
+          // Generic receipt observations share the native method and identity,
+          // but only semantic lifecycle projections carry a turn state.
+          if (event.phase === 'received' && event.kind === 'lifecycle' && event.details.stage === 'turn_started' &&
+              event.source_method === 'turn/started' && event.identity.turn_id) {
+            participant.activeTurns.add(event.identity.turn_id)
+          }
+          if (event.phase === 'received' && event.kind === 'lifecycle' && event.details.stage === 'turn_completed' &&
+              event.source_method === 'turn/completed' && event.identity.turn_id) {
+            participant.completedTurns.add(event.identity.turn_id)
+            participant.terminalTurns.push({ turnId: event.identity.turn_id, status: String(event.details.state) })
+          }
+          if (event.source_method === 'core/native_process/close' && !cleaning) participant.nativeClosedBeforeCleanup = true
+        },
+      }
+      participant.boundary = new ObservedNativeBoundary(native, workspace, options)
+      participant.request = {
+        executionId: `native-fixture-${label}`, mode: boundedParticipant(label) ? 'turn' : 'goal',
+        objective: `${marker}: exercise the exact fixture assignment until it is explicitly parked.`,
+        developerInstructions: `${marker}. Credentialless native transport qualification only; no mathematical or production effect is requested.`,
+        // These are the current exact hierarchy carriers, not old native role TOMLs.
+        instructionHierarchy: { authorityRoot,
+          targetPath: boundedParticipant(label) ? authorityRoot : path.join(authorityRoot, 'executive', label) },
+        initialContextText: `${marker}: retained fixture context remains separate from instructions.`,
+        dynamicTools: [{ type: 'function', name: PROBE_TOOL, description: 'Read this fixture participant binding.',
+          inputSchema: { type: 'object', properties: { participant: { type: 'string', enum: [label] } },
+            required: ['participant'], additionalProperties: false } }],
+        ...(boundedParticipant(label) ? { initialInput: { deliveryId: `managed-native-${label}-input`,
+          text: `${marker}: perform the bounded fixture probe and return its result.` } } : {}),
+      }
+      participants.push(participant)
+      return participant
+    }
+    const role1 = create('role1')
+    const investigation = create('investigation')
+    fs.writeFileSync(path.join(role1.workspace, 'command-probe.sh'), [
+      '#!/bin/sh', 'set -eu',
+      "trap 'printf terminated > command-terminated; exit 99' TERM INT",
+      'printf started > command-started',
+      'printf "MANAGED_NATIVE_COMMAND_STARTED\\n"',
+      'iterations=0', 'while [ ! -f command-release ]; do',
+      '  iterations=$((iterations + 1))',
+      '  printf "%s\\n" "$iterations" > command-heartbeat',
+      '  if [ "$iterations" -ge 1800 ]; then printf timeout > command-timeout; exit 98; fi',
+      '  sleep 0.05', 'done',
+      'printf completed > command-completed', 'printf "MANAGED_NATIVE_COMMAND_FINISHED\\n"', '',
+    ].join('\n'), { flag: 'wx', mode: 0o700 })
+
+    const start = async (participant: Participant): Promise<void> => {
+      startupStep = `${participant.label}:request_start`
+      const started = participant.boundary.startManagedParticipant(participant.request, t.signal)
+      // Consume a startup rejection while waiting for the real identity callback.
+      let startError: unknown
+      void started.catch(error => { startError = error })
+      startupStep = `${participant.label}:waiting_materialized_identity`
+      await until(() => { if (startError) throw startError; return participant.identity !== null })
+      startupStep = `${participant.label}:identity_bound_before_activation`
+      assert.equal(participant.requests, 0)
+      assert.equal(participant.boundary.methods.includes('turn/start'), false)
+      assert.equal(participant.boundary.methods.includes('thread/goal/set'), false)
+      startupStep = `${participant.label}:read_preactivation_state`
+      const beforeActivation = await state(participant)
+      startupStep = `${participant.label}:check_preactivation_state`
+      assert.equal(beforeActivation.activeTurnId, null)
+      assert.equal(beforeActivation.goal, null)
+      assert.equal(safelyHeld(beforeActivation), true)
+      startupStep = `${participant.label}:initial_command_scope`
+      participant.commandScope = await participant.boundary.captureManagedCommandScope(participant.identity!.threadId)
+      assert.equal(participant.commandScope.executionId, participant.identity!.executionId)
+      assert.equal(participant.commandScope.custodyId, participant.identity!.custodyId)
+      assert.equal(participant.commandScope.commandSequence, 0)
+      assert.equal(beforeActivation.control!.commandSequence, 0)
+      startupStep = `${participant.label}:release_binding_and_activate`
+      participant.bindingRelease.release()
+      const identity = await started
+      startupStep = `${participant.label}:check_activated_identity`
+      assert.equal(identity.threadId, participant.identity!.threadId)
+      assert.equal(participant.nativeVersion, CLI_VERSION)
+      startupStep = `${participant.label}:activation_complete`
+    }
+    phase = 'independent_roots'
+    await start(role1)
+    await start(investigation)
+    assert.notEqual(role1.identity!.threadId, investigation.identity!.threadId)
+    await until(() => role1.requests === 3 && investigation.requests === 3)
+    role1.providerGate.release()
+    await until(() => fs.existsSync(path.join(role1.workspace, 'command-started')))
+    assert.equal(fs.readFileSync(path.join(role1.workspace, 'command-started'), 'utf8'), 'started')
+    await heartbeatAdvances(role1)
+    await until(() => role1.commandSourceVerified)
+    await until(async () => (await state(role1)).commands.some(command => command.status === 'inProgress'))
+    const before = await state(role1)
+    assert.ok(before.activeTurnId)
+    assert.equal(before.goal?.status, 'active')
+    assert.equal((await state(investigation)).goal?.status, 'active')
+    assert.ok(role1.activeTurns.size >= 2 && investigation.activeTurns.size >= 2)
+
+    phase = 'active_tool_wait_input'
+    const delivery = await role1.boundary.presentParticipantInput(role1.identity!.threadId, STEER)
+    assert.equal(delivery.state, 'accepted')
+    assert.equal(delivery.nativeTurnId, before.activeTurnId)
+    assert.equal((await state(role1)).activeTurnId, before.activeTurnId)
+    assert.equal(role1.boundary.methods.includes('turn/interrupt'), false)
+    await heartbeatAdvances(role1)
+
+    phase = 'noninterrupting_retirement'
+    const parked = await role1.boundary.parkManagedParticipant(role1.identity!.threadId, 'operator_stop')
+    assert.equal(parked.state, 'retained_execution')
+    assert.equal(parked.participant.goal?.status, 'paused')
+    assert.equal(parked.participant.lifecycle, 'parking')
+    const retirement = await role1.boundary.retireManagedParticipant(role1.identity!.threadId)
+    assert.equal(retirement.state, 'retained_execution')
+    assert.equal(retirement.stopResult, null)
+    assert.equal(retirement.participant.lifecycle, 'retiring')
+    assert.equal(retirement.participant.activeTurnId, before.activeTurnId)
+    assert.ok(retirement.participant.commands.some(command => command.status === 'inProgress'))
+    await heartbeatAdvances(role1)
+    assert.equal(fs.existsSync(path.join(role1.workspace, 'command-terminated')), false)
+    assert.equal(role1.boundary.methods.includes('turn/interrupt'), false)
+    assert.equal(role1.boundary.methods.includes('thread/archive'), false)
+    assert.equal(role1.nativeClosedBeforeCleanup, false)
+    assert.equal((await role1.boundary.presentParticipantInput(role1.identity!.threadId, {
+      deliveryId: 'managed-native-after-retirement', text: 'This later arrival must remain outside retiring execution.',
+    })).state, 'unavailable')
+
+    role1.commandProbeRelease.release()
+    // The current code-mode call drains naturally; its running shell remains
+    // owned. Subsequent inference must wait at the actual native held gate.
+    await until(async () => {
+      const current = await state(role1)
+      return safelyHeld(current) && current.control!.waitingInference > 0
+    })
+    const held = await state(role1)
+    assert.ok(held.control!.waitingInference > 0)
+    assert.equal(role1.requests, 3)
+    await heartbeatAdvances(role1)
+    const command = held.commands.find(item => item.status === 'inProgress' && typeof item.processId === 'string')
+    assert.ok(command && command.processId)
+    let operationSequence = 0
+    const pollCommand = async (): Promise<ManagedParticipantCommandOutcome> => {
+      const operation = { operationId: `managed-native-command-poll-${++operationSequence}`,
+        itemId: command.itemId, processId: command.processId!, action: 'poll' as const }
+      let outcome = await role1.boundary.controlManagedCommand(role1.identity!.threadId, operation)
+      await until(async () => {
+        if (outcome.state !== 'pending') return true
+        outcome = await role1.boundary.controlManagedCommand(role1.identity!.threadId, { ...operation, action: 'readOperation' })
+        return outcome.state !== 'pending'
+      })
+      assert.equal(outcome.state, 'completed')
+      assert.equal(outcome.reason, null)
+      assert.equal(outcome.executionId, role1.request.executionId)
+      assert.equal(outcome.custodyId, role1.identity!.custodyId)
+      assert.ok(outcome.result)
+      assert.equal(outcome.result.itemId, command.itemId)
+      assert.equal(outcome.result.processId, command.processId)
+      assert.equal(outcome.result.turnId, before.activeTurnId)
+      assert.equal(outcome.result.outputScope, 'retained_head_tail_snapshot')
+      assert.equal(outcome.result.snapshotMode, 'current')
+      assert.equal(outcome.result.controlApplied, false)
+      assert.equal(outcome.result.sourceCommandMatches, null)
+      assert.equal(outcome.result.error, null)
+      return outcome
+    }
+    const liveCommand = await pollCommand()
+    assert.equal(liveCommand.result!.exited, false)
+    assert.equal(liveCommand.result!.descendantStatus, 'unestablished')
+    assert.equal(liveCommand.result!.exitCode, null)
+    assert.ok(liveCommand.result!.output.includes('MANAGED_NATIVE_COMMAND_STARTED'))
+
+    phase = 'unaffected_goal_continuation'
+    investigation.providerGate.release()
+    await until(() => investigation.requests === 4)
+    assert.ok(investigation.activeTurns.size >= 3)
+    assert.equal((await state(investigation)).goal?.status, 'active')
+    assert.equal((await state(role1)).goal?.status, 'paused')
+    assert.equal((await state(role1)).activeTurnId, before.activeTurnId)
+    await heartbeatAdvances(role1)
+    assert.equal((await investigation.boundary.parkManagedParticipant(investigation.identity!.threadId, 'operator_stop')).state,
+      'retained_execution')
+    investigation.finalReplyGate.release()
+
+    phase = 'original_command_collection'
+    fs.writeFileSync(path.join(role1.workspace, 'command-release'), 'release the original fixture command\n', { flag: 'wx' })
+    let terminalCommand = await pollCommand()
+    await until(async () => {
+      if (terminalCommand.result!.exited && terminalCommand.result!.descendantStatus === 'settled') return true
+      terminalCommand = await pollCommand()
+      return terminalCommand.result!.exited && terminalCommand.result!.descendantStatus === 'settled'
+    })
+    assert.equal(terminalCommand.result!.exitCode, 0)
+    assert.equal(terminalCommand.result!.descendantStatus, 'settled')
+    assert.ok(terminalCommand.result!.output.includes('MANAGED_NATIVE_COMMAND_STARTED'))
+    assert.ok(terminalCommand.result!.output.includes('MANAGED_NATIVE_COMMAND_FINISHED'))
+    assert.equal(terminalCommand.result!.omittedOutputBytes, 0)
+    assert.equal(terminalCommand.result!.totalOutputBytes, Buffer.byteLength(terminalCommand.result!.output))
+    const originalOutcome = await role1.boundary.controlManagedCommand(role1.identity!.threadId, {
+      operationId: terminalCommand.operationId, itemId: command.itemId, processId: command.processId,
+      action: 'readOperation',
+    })
+    assert.deepEqual(originalOutcome, terminalCommand)
+    const refreshedPoll = await role1.boundary.controlManagedCommand(role1.identity!.threadId, {
+      operationId: liveCommand.operationId, itemId: command.itemId, processId: command.processId,
+      action: 'readOperation',
+    })
+    assert.equal(refreshedPoll.state, 'completed')
+    assert.equal(refreshedPoll.operationId, liveCommand.operationId)
+    assert.equal(refreshedPoll.custodyId, role1.identity!.custodyId)
+    assert.equal(refreshedPoll.result!.snapshotMode, 'current')
+    assert.deepEqual(refreshedPoll.result, terminalCommand.result)
+    assert.equal((await state(role1)).commands.find(item => item.itemId === command.itemId)?.status, 'completed',
+      'an earlier poll identity must read current terminal command custody')
+    assert.equal((await state(role1)).commands.find(item => item.itemId === command.itemId)?.descendantStatus, 'settled')
+    const terminalCensus = await role1.boundary.listManagedCommands(role1.identity!.threadId, {
+      custodyId: role1.identity!.custodyId, afterCommandSequence: role1.commandScope!.commandSequence,
+      throughCommandSequence: role1.commandScope!.commandSequence + 1, limit: 1, expectedSourceCommand: COMMAND_SOURCE,
+    }, t.signal)
+    assert.equal(terminalCensus.commands.length, 1)
+    assert.equal(terminalCensus.commands[0]!.itemId, command.itemId)
+    assert.equal(terminalCensus.commands[0]!.processId, command.processId)
+    assert.equal(terminalCensus.commands[0]!.turnId, command.turnId)
+    assert.equal(terminalCensus.commands[0]!.status, 'completed')
+    assert.equal(terminalCensus.commands[0]!.exitCode, 0)
+    assert.equal(terminalCensus.commands[0]!.descendantStatus, 'settled')
+    assert.equal(terminalCensus.commands[0]!.sourceCommandMatches, true)
+    await until(async () => safelyHeld(await state(role1)) && safelyHeld(await state(investigation)))
+    assert.equal(fs.readFileSync(path.join(role1.workspace, 'command-completed'), 'utf8'), 'completed')
+    assert.equal(fs.existsSync(path.join(role1.workspace, 'command-terminated')), false)
+    assert.equal(fs.existsSync(path.join(role1.workspace, 'command-timeout')), false)
+    assert.equal(role1.requests, 3, 'command collection must not resume held cognition')
+    const nativeRows = await pages(role1)
+    const inputs = nativeRows.filter(({ item }) => item.type === 'userMessage' && item.clientId === STEER.deliveryId)
+    assert.equal(inputs.length, 1)
+    assert.equal(inputs[0]!.turnId, before.activeTurnId)
+    assert.equal(object((inputs[0]!.item.content as unknown[])[0]).text, STEER.text)
+    assert.equal(typeof inputs[0]!.item.id, 'string')
+    const commandRows = nativeRows.filter(({ item }) => item.type === 'commandExecution')
+    assert.ok(commandRows.some(({ item, turnId }) => item.status === 'completed' && item.exitCode === 0 && turnId === before.activeTurnId))
+    let reconciled = await role1.boundary.reconcileParticipantInput(role1.identity!.threadId, STEER.deliveryId)
+    const reconciliationCursors = new Set<string>()
+    while (reconciled.result.nativeInputId === null && reconciled.nextCursor !== null) {
+      t.signal.throwIfAborted()
+      assert.ok(reconciliationCursors.size < 256 && !reconciliationCursors.has(reconciled.nextCursor))
+      reconciliationCursors.add(reconciled.nextCursor)
+      reconciled = await role1.boundary.reconcileParticipantInput(role1.identity!.threadId, STEER.deliveryId, reconciled.nextCursor)
+    }
+    assert.equal(reconciled.result.state, 'accepted')
+    assert.equal(reconciled.result.nativeInputId, inputs[0]!.item.id)
+    // The original turn remains unfinished, but actual inference/tools/cells,
+    // owner calls and descendants are drained under the native hold. Retirement
+    // can preserve its history without manufacturing turn completion or sending
+    // an interrupt solely to clear the active-turn identifier.
+    phase = 'drained_held_retirement_after_collection'
+    const closed = await role1.boundary.retireManagedParticipant(role1.identity!.threadId)
+    assert.equal(closed.state, 'retired')
+    assert.equal(closed.stopResult, null)
+    assert.equal(closed.participant.activeTurnId, before.activeTurnId)
+    assert.equal(role1.boundary.methods.includes('turn/interrupt'), false)
+    assert.equal(closed.participant.commands.find(item => item.itemId === command.itemId)?.descendantStatus, 'settled')
+    assert.equal(fs.existsSync(path.join(role1.workspace, 'command-terminated')), false)
+    const afterCloseOutcome = await role1.boundary.controlManagedCommand(role1.identity!.threadId, {
+      operationId: terminalCommand.operationId, itemId: command.itemId, processId: command.processId,
+      action: 'readOperation',
+    })
+    assert.deepEqual(afterCloseOutcome, terminalCommand)
+    assert.equal((await investigation.boundary.parkManagedParticipant(investigation.identity!.threadId, 'operator_stop')).state, 'parked')
+    phase = 'canonical_held_owner_input'
+    const inputMethods = investigation.boundary.methods.length
+    const inputReleases = investigation.boundary.controlActions.filter(action => action === 'release').length
+    const inputRequests = investigation.requests
+    const heldBeforeInput = await state(investigation)
+    const preparedInputs: ManagedParticipantInputLocator[] = []
+    const preparedPath = path.join(root, 'held-input-prepared.json')
+    const acceptedInput = await investigation.boundary.presentParticipantInput(investigation.identity!.threadId, HELD_INPUT, {
+      onPrepared: async locator => {
+        assert.equal(locator.custodyId, investigation.identity!.custodyId)
+        const descriptor = fs.openSync(preparedPath, 'wx', 0o600)
+        try { fs.writeFileSync(descriptor, JSON.stringify({ text: HELD_INPUT.text, locator })); fs.fsyncSync(descriptor) }
+        finally { fs.closeSync(descriptor) }
+        const directory = fs.openSync(path.dirname(preparedPath), 'r')
+        try { fs.fsyncSync(directory) } finally { fs.closeSync(directory) }
+        preparedInputs.push(locator)
+      },
+    })
+    assert.equal(preparedInputs.length, 1)
+    const durableInput = JSON.parse(fs.readFileSync(preparedPath, 'utf8')) as { text: string; locator: ManagedParticipantInputLocator }
+    assert.deepEqual(durableInput, { text: HELD_INPUT.text, locator: preparedInputs[0]! })
+    assert.equal(acceptedInput.state, 'accepted')
+    assert.equal(acceptedInput.nativeTurnId, null)
+    assert.equal(acceptedInput.nativeInputId, durableInput.locator.nativeItemId)
+    assert.equal(investigation.requests, inputRequests)
+    const heldAfterInput = await state(investigation)
+    assert.equal(safelyHeld(heldAfterInput), true)
+    assert.equal(heldAfterInput.activeTurnId, heldBeforeInput.activeTurnId)
+    assert.equal(investigation.boundary.methods.slice(inputMethods).some(method =>
+      ['turn/start', 'turn/steer', 'turn/interrupt', 'thread/inject_items'].includes(method)), false)
+    let heldInputRead = await investigation.boundary.reconcileParticipantInput(investigation.identity!.threadId,
+      HELD_INPUT.deliveryId, null, durableInput)
+    const heldInputCursors = new Set<string>()
+    while (heldInputRead.nextCursor !== null) {
+      t.signal.throwIfAborted()
+      assert.equal(heldInputCursors.has(heldInputRead.nextCursor), false)
+      heldInputCursors.add(heldInputRead.nextCursor)
+      heldInputRead = await investigation.boundary.reconcileParticipantInput(investigation.identity!.threadId,
+        HELD_INPUT.deliveryId, heldInputRead.nextCursor, durableInput)
+    }
+    assert.equal(heldInputRead.result.state, 'accepted')
+    assert.equal(heldInputRead.result.nativeInputId, acceptedInput.nativeInputId)
+    assert.equal(investigation.requests, inputRequests, 'canonical reconciliation admitted cognition')
+    assert.equal(investigation.boundary.controlActions.filter(action => action === 'release').length, inputReleases,
+      'canonical owner input temporarily released cognition admission')
+    await investigation.boundary.resumeManagedParticipant(investigation.identity!.threadId, investigation.request, t.signal)
+    await until(async () => investigation.requests === 5 && safelyHeld(await state(investigation)))
+    assert.equal((await investigation.boundary.parkManagedParticipant(investigation.identity!.threadId, 'operator_stop')).state, 'parked')
+    assert.equal((await investigation.boundary.retireManagedParticipant(investigation.identity!.threadId)).state, 'retired')
+
+    phase = 'bounded_helper'
+    const helper = create('helper')
+    await start(helper)
+    await until(() => helper.codeModeCellId !== null)
+    const yielded = await state(helper)
+    const originalCell = yielded.control!.unresolvedCodeModeExecutions.find(cell =>
+      cell.callId === CELL_CALL && cell.cellId === helper.codeModeCellId)
+    assert.ok(originalCell && originalCell.cellId)
+    assert.equal(originalCell.turnId, yielded.activeTurnId)
+    assert.equal(yielded.control!.admittedTools, 0, 'the execute wrapper must have ended before the custody check')
+    assert.deepEqual(yielded.control!.admittedToolCalls, [])
+    assert.deepEqual(yielded.commands, [], 'native command custody must not mask a pure runtime cell')
+    await helper.boundary.holdManagedParticipant(helper.identity!.threadId)
+    helper.finalReplyGate.release()
+    await until(async () => {
+      const current = await state(helper)
+      return current.activeTurnId === null && current.control!.activeInference === 0 && current.control!.admittedTools === 0
+    })
+    const assertCellCustody = (current: ManagedParticipantState): void => {
+      assert.equal(current.control!.held, true)
+      assert.equal(current.activeTurnId, null)
+      assert.equal(current.control!.admittedTools, 0)
+      assert.deepEqual(current.control!.admittedToolCalls, [])
+      assert.equal(current.control!.activeInference, 0)
+      assert.equal(current.control!.activeOwnerOperations, 0)
+      assert.equal(current.pendingOwnerOperations, 0)
+      assert.deepEqual(current.uncertainInputs, [])
+      assert.deepEqual(current.commands, [])
+      assert.deepEqual(current.control!.unresolvedCodeModeExecutions, [originalCell])
+    }
+    phase = 'yielded_cell_custody_after_turn_completion'
+    const parkedCell = await helper.boundary.parkManagedParticipant(helper.identity!.threadId, 'operator_stop')
+    assert.equal(parkedCell.state, 'retained_execution')
+    assertCellCustody(parkedCell.participant)
+    const retiringCell = await helper.boundary.retireManagedParticipant(helper.identity!.threadId)
+    assert.equal(retiringCell.state, 'retained_execution')
+    assertCellCustody(retiringCell.participant)
+    assert.equal(helper.boundary.methods.includes('turn/interrupt'), false)
+    assert.equal(helper.nativeClosedBeforeCleanup, false)
+
+    phase = 'original_yielded_cell_collection_while_retiring'
+    const cellSelector = { custodyId: helper.identity!.custodyId, turnId: originalCell.turnId,
+      callId: originalCell.callId, cellId: originalCell.cellId }
+    let cellOperationSequence = 0
+    let cellOutput = helper.codeModeInitialOutput
+    // Each native wait consumes a chunk. Retain every actual receipt before
+    // acknowledging it; a partial acknowledgement does not settle the cell.
+    // No model history, instructions, auth material or custody token is saved.
+    const receiptPath = path.join(root!, 'helper-original-code-mode-results.jsonl')
+    const receiptHeader = { executionId: helper.identity!.executionId, turnId: originalCell.turnId,
+      callId: originalCell.callId, cellId: originalCell.cellId, initialOutput: helper.codeModeInitialOutput }
+    const retainedCellReceipts: unknown[] = [receiptHeader]
+    const initialReceiptFd = fs.openSync(receiptPath, 'wx', 0o600)
+    try { fs.writeFileSync(initialReceiptFd, JSON.stringify(receiptHeader) + '\n'); fs.fsyncSync(initialReceiptFd) }
+    finally { fs.closeSync(initialReceiptFd) }
+    const directoryFd = fs.openSync(root!, 'r')
+    try { fs.fsyncSync(directoryFd) } finally { fs.closeSync(directoryFd) }
+    const retainAndAcknowledgeCell = async (outcome: ManagedParticipantCodeModeOutcome): Promise<void> => {
+      assert.ok(outcome.result)
+      const receipt = { operationId: outcome.operationId, result: outcome.result }
+      const receiptFd = fs.openSync(receiptPath, 'a')
+      try { fs.writeFileSync(receiptFd, JSON.stringify(receipt) + '\n'); fs.fsyncSync(receiptFd) }
+      finally { fs.closeSync(receiptFd) }
+      retainedCellReceipts.push(receipt)
+      const acknowledged = await helper.boundary.controlManagedCodeMode(helper.identity!.threadId, {
+        ...cellSelector, operationId: outcome.operationId, action: 'acknowledge',
+      })
+      assert.equal(acknowledged.state, 'completed')
+      assert.equal(acknowledged.reason, null)
+      assert.equal(acknowledged.custodyId, cellSelector.custodyId)
+      assert.equal(acknowledged.operationId, outcome.operationId)
+      assert.deepEqual(acknowledged.result, { ...outcome.result, acknowledged: true })
+    }
+    const pollCell = async () => {
+      const operation = { ...cellSelector, operationId: `managed-native-cell-poll-${++cellOperationSequence}` }
+      let outcome = await helper.boundary.controlManagedCodeMode(helper.identity!.threadId, { ...operation, action: 'poll' })
+      await until(async () => {
+        if (outcome.state !== 'pending') return true
+        outcome = await helper.boundary.controlManagedCodeMode(helper.identity!.threadId, { ...operation, action: 'readOperation' })
+        return outcome.state !== 'pending'
+      })
+      assert.equal(outcome.state, 'completed')
+      assert.equal(outcome.reason, null)
+      assert.equal(outcome.executionId, helper.identity!.executionId)
+      assert.equal(outcome.custodyId, cellSelector.custodyId)
+      assert.equal(outcome.operationId, operation.operationId)
+      assert.ok(outcome.result)
+      assert.equal(outcome.result.turnId, cellSelector.turnId)
+      assert.equal(outcome.result.callId, cellSelector.callId)
+      assert.equal(outcome.result.cellId, cellSelector.cellId)
+      assert.equal(outcome.result.source, 'live')
+      assert.equal(outcome.result.acknowledged, false)
+      const response = outcome.result.runtimeResponse
+      const kinds = Object.keys(response)
+      assert.equal(kinds.length, 1)
+      const kind = kinds[0]!
+      assert.ok(kind === 'Yielded' || kind === 'Result')
+      assert.equal(outcome.result.terminal, kind === 'Result')
+      const payload = object(response[kind])
+      assert.equal(payload.cell_id, cellSelector.cellId)
+      assert.ok(Array.isArray(payload.content_items))
+      for (const item of payload.content_items) {
+        assert.equal(item.type, 'input_text')
+        assert.equal(typeof item.text, 'string')
+        cellOutput += '\n' + item.text
+      }
+      if (kind === 'Result') assert.equal(payload.error_text, null)
+      return outcome
+    }
+    let collectedCell = await pollCell()
+    await until(async () => {
+      if (collectedCell.result!.terminal) return true
+      await retainAndAcknowledgeCell(collectedCell)
+      assertCellCustody(await state(helper))
+      collectedCell = await pollCell()
+      return collectedCell.result!.terminal
+    })
+    assert.ok(cellOutput.includes(CELL_STARTED))
+    const completion = cellOutput.split('\n').find(line => line.startsWith(CELL_FINISHED))
+    assert.ok(completion)
+    assert.deepEqual(JSON.parse(completion.slice(CELL_FINISHED.length)), { checksum: 500500 })
+    const replayedCell = await helper.boundary.controlManagedCodeMode(helper.identity!.threadId, {
+      ...cellSelector, operationId: collectedCell.operationId, action: 'readOperation',
+    })
+    assert.deepEqual(replayedCell, collectedCell, 'terminal polling must retain the original result without another destructive wait')
+    const unacknowledgedCell = await helper.boundary.retireManagedParticipant(helper.identity!.threadId)
+    assert.equal(unacknowledgedCell.state, 'retained_execution')
+    assertCellCustody(unacknowledgedCell.participant)
+
+    await retainAndAcknowledgeCell(collectedCell)
+    assert.deepEqual(fs.readFileSync(receiptPath, 'utf8').trim().split('\n').map(line => JSON.parse(line)), retainedCellReceipts)
+    assert.equal(safelyHeld(await state(helper)), true)
+    assert.equal(helper.requests, 3, 'original cell collection must not resume cognition or start another script')
+    assert.equal((await state(helper)).goal, null)
+    assert.equal(helper.boundary.methods.includes('thread/goal/set'), false)
+    const helperRows = await pages(helper)
+    assert.equal(helperRows.filter(({ item }) => item.type === 'userMessage' && item.clientId === 'managed-native-helper-input').length, 1)
+    assert.equal((await helper.boundary.retireManagedParticipant(helper.identity!.threadId)).state, 'retired')
+    // Fixture identities and projected states only; no model, instruction or
+    // tool payloads. Preserve the exact turn attribution before an assertion.
+    t.diagnostic(JSON.stringify({ phase, participants: participants.map(participant => ({
+      participant: participant.label, startedTurnIds: [...participant.activeTurns], terminalTurns: participant.terminalTurns,
+    })) }))
+    for (const participant of participants) {
+      assert.equal(participant.nativeClosedBeforeCleanup, false)
+      assert.equal(participant.boundary.methods.filter(method => method === 'turn/interrupt').length, 0)
+      assert.equal(participant.boundary.methods.includes('thread/archive'), false)
+      assert.equal(participant.probeCalls, participant.label === 'role1' ? 2 : 1)
+      assert.ok(participant.completedTurns.size >= 1)
+      assert.ok(participant.terminalTurns.every(({ status }) => status === 'completed' ||
+        (participant.label === 'role1' && status === 'interrupted')))
+    }
+    assert.equal(fs.existsSync(path.join(codexHome, 'auth.json')), false)
+    // A readback after the independent helper finishes bounds the absence of
+    // further retired-Goal continuation; merely receiving pause is insufficient.
+    assert.equal(safelyHeld(await state(role1)), true)
+    assert.equal(safelyHeld(await state(investigation)), true)
+    assert.equal(role1.requests, 3)
+    assert.equal(investigation.requests, 5)
+    phase = 'native_saved_calculation_delivery'
+    // Exercise the real Host calculation owner at its native process/file boundary.
+    // These callbacks are explicit Core permission/support fixtures, not a claim
+    // that this test repeats scientific admission or the full Host process test.
+    // Dynamic import keeps the production Core-thread package independent of Host.
+    const calculationModule = await import(pathToFileURL(path.join(repo,
+      'systems/workstation_control/services/rh-mission-host/dist/participant-calculations.js')).href)
+    const program = `exec /usr/bin/python3 - <<'RH_NATIVE_SAVED_WORK'
+import hashlib,json,os,pathlib,signal,time
+p=json.loads(os.environ['RH_CALCULATION_STATE'])
+n=0
+accumulator=0
+stopping=False
+def hash_bytes(data): return 'sha256:'+hashlib.sha256(data).hexdigest()
+def durable(filename,data):
+    target=pathlib.Path(filename)
+    temporary=target.with_name(target.name+'.partial')
+    with temporary.open('xb') as stream:
+        stream.write(data);stream.flush();os.fsync(stream.fileno())
+    os.replace(temporary,target)
+    directory=os.open(target.parent,os.O_RDONLY)
+    try: os.fsync(directory)
+    finally: os.close(directory)
+def stop(_signal,_frame):
+    global stopping
+    stopping=True
+signal.signal(signal.SIGINT,stop)
+if p['resumeFrom'] is not None:
+    original=p['resumeFrom']['files'][0]
+    local=next(item for item in p['resumeMaterials']['files'] if item['sourcePath']==original['path'])
+    assert local['path']!=original['path']
+    assert pathlib.Path(local['path']).parent==pathlib.Path.cwd()
+    data=pathlib.Path(local['path']).read_bytes()
+    assert len(data)==original['size'] and hash_bytes(data)==original['identity']
+    saved=json.loads(data)
+    assert saved['source']==p['sourceIdentity'] and saved['total']==p['parameters']['total']
+    assert saved['n']==p['resumeFrom']['progress']['completed']
+    n=saved['n'];accumulator=saved['sum']
+    with open(p['progress']['reference'],'a') as stream: stream.write('resumed-through:'+str(n)+'\\n')
+while n<p['parameters']['total'] and not stopping:
+    accumulator+=n;n+=1
+    with open(p['progress']['reference'],'a') as stream: stream.write(str(n)+'\\n');stream.flush()
+    time.sleep(0.01)
+disposition='saved' if stopping and n<p['parameters']['total'] else 'completed'
+exit_code=75 if disposition=='saved' else 0
+filename=str(pathlib.Path(p['stateReceiptPath']).parent/(p['runToken']+'.state.json'))
+data=json.dumps({'source':p['sourceIdentity'],'total':p['parameters']['total'],'n':n,'sum':accumulator},sort_keys=True).encode()
+durable(filename,data)
+receipt={'schemaVersion':'workstation_control.rh_calculation_state.v1','calculationId':p['calculationId'],
+ 'runToken':p['runToken'],'sourceIdentity':p['sourceIdentity'],'parameters':p['parameters'],'inputs':p['inputs'],
+ 'revision':1,'disposition':disposition,'exitCode':exit_code,'progress':{'completed':n,'total':p['parameters']['total']},
+ 'files':[{'path':filename,'size':len(data),'identity':hash_bytes(data)}],
+ 'continuation':'Continue the next counter and accumulator' if disposition=='saved' else None,
+ 'resumedFrom':p['resumeFrom'],'resumedMaterials':p['resumeMaterials']}
+durable(p['stateReceiptPath'],json.dumps(receipt,sort_keys=True).encode())
+print('NATIVE_SAVED_WORK:'+json.dumps({'n':n,'sum':accumulator,'disposition':disposition}),flush=True)
+raise SystemExit(exit_code)
+RH_NATIVE_SAVED_WORK
+`
+    const programIdentity = 'sha256:' + createHash('sha256').update(program).digest('hex')
+    const originalCalculation = create('calculation')
+    const successor = create('successor')
+    const binding = (participant: Participant): WireObject => {
+      assert.ok(participant.identity)
+      return { participantId: `participant-${participant.label}`, executionId: participant.identity.executionId,
+        nativeThreadId: participant.identity.threadId }
+    }
+    const participantFor = (caller: WireObject): Participant => {
+      const participant = participants.find(value => value.identity?.executionId === caller.executionId)
+      assert.ok(participant)
+      for (const [key, value] of Object.entries(binding(participant))) assert.equal(caller[key], value)
+      return participant
+    }
+    const calculationStore = new calculationModule.ParticipantCalculations({
+      directory: path.join(root!, 'calculation-custody'), missionId: 'native-saved-work-fixture', owners: {
+        async authorizeRegistration(caller: WireObject) { participantFor(caller) },
+        async readPlanSupport(_caller: WireObject, plan: WireObject) {
+          assert.equal(plan.source.identity, programIdentity)
+          assert.equal(plan.command, calculationModule.calculationInlineCommand(program, plan))
+          return { state: 'supported', planDigest: calculationModule.calculationPlanDigest(plan),
+            evidence: { source: 'bounded-native-fixture-program', scope: 'Fixture authority/support callback; actual stopping, receipt, delivery and resumption are exercised below.' } }
+        },
+        workspaceRoot(caller: WireObject) { return participantFor(caller).workspace },
+        async captureLaunchScope(caller: WireObject) {
+          const participant = participantFor(caller)
+          const scope = await participant.boundary.captureManagedCommandScope(caller.nativeThreadId)
+          return { custodyId: scope.custodyId, afterCommandSequence: scope.commandSequence }
+        },
+        async findOriginal(caller: WireObject, plan: WireObject, scope: WireObject) {
+          const participant = participantFor(caller)
+          const census = await participant.boundary.listManagedCommands(caller.nativeThreadId, {
+            custodyId: scope.custodyId, afterCommandSequence: scope.afterCommandSequence,
+            limit: 100, expectedSourceCommand: plan.command,
+          }, t.signal)
+          assert.equal(census.hasMore, false, 'fixture has more commands than its exact bounded census')
+          return { fresh: true, complete: true, matches: census.commands.filter(command => command.sourceCommandMatches === true)
+            .map(command => ({ command: plan.command, cwd: command.cwd, sourceCommandMatches: command.sourceCommandMatches,
+              target: { ...binding(participant), turnId: command.turnId, itemId: command.itemId, processId: command.processId } })) }
+        },
+        async admissionHeld(caller: WireObject) { return (await state(participantFor(caller))).control!.held },
+        async publishRegistration(caller: WireObject, _action: string, publish: () => Promise<void>) {
+          assert.equal((await state(participantFor(caller))).control!.held, true)
+          await publish()
+        },
+        async authorizeDelivery(caller: WireObject, sourceExecutionId: string) {
+          assert.equal(participantFor(caller), successor)
+          assert.equal(sourceExecutionId, originalCalculation.identity!.executionId)
+        },
+        async publishDelivery(caller: WireObject, sourceExecutionId: string, publish: () => Promise<void>) {
+          assert.equal(participantFor(caller), successor)
+          assert.equal(sourceExecutionId, originalCalculation.identity!.executionId)
+          await publish()
+        },
+        async control(target: WireObject, operation: any) {
+          const participant = participantFor(target)
+          let outcome = await participant.boundary.controlManagedCommand(target.nativeThreadId, operation)
+          await until(async () => {
+            if (outcome.state !== 'pending') return true
+            outcome = await participant.boundary.controlManagedCommand(target.nativeThreadId, { ...operation, action: 'readOperation' })
+            return outcome.state !== 'pending'
+          })
+          return outcome
+        },
+      },
+    })
+    const observeCalculationStop = async (executionId: string, calculationId: string, pauseOperationId: string): Promise<WireObject> => {
+      const outcome = await calculationStore.stop(executionId, calculationId, pauseOperationId)
+      const reason = typeof outcome.reason === 'string' ? outcome.reason : ''
+      const native = outcome.nativeOutcome?.result
+      // Closed state/identity facts only. Error text may contain paths or payloads;
+      // retain its digest and expose a reason only when it is a bounded code.
+      lastCalculationStopDiagnostic = {
+        executionId, calculationId, state: outcome.state, disposition: outcome.disposition,
+        reason: /^[a-z][a-z_]{0,95}$/.test(reason) ? reason : null,
+        reasonBytes: Buffer.byteLength(reason, 'utf8'), reasonSha256: createHash('sha256').update(reason).digest('hex'),
+        native: outcome.nativeOutcome ? { state: outcome.nativeOutcome.state,
+          operationId: outcome.nativeOutcome.operationId, exited: native?.exited ?? null, exitCode: native?.exitCode ?? null,
+          descendantStatus: native?.descendantStatus ?? null, snapshotMode: native?.snapshotMode ?? null,
+          sourceCommandMatches: native?.sourceCommandMatches ?? null, errorPresent: native ? native.error !== null : null } : null,
+        receipt: outcome.receipt ? { disposition: outcome.receipt.disposition, exitCode: outcome.receipt.exitCode } : null,
+      }
+      return outcome
+    }
+    const calculationPlan = (participant: Participant, resumeFrom: WireObject | null = null,
+      resumeMaterials: WireObject | null = null): WireObject => {
+      const plan: WireObject = {
+        calculationId: 'native-sum-' + participant.label, runToken: randomUUID(), purpose: 'Preserve and resume the exact arithmetic accumulator',
+        command: '', cwd: participant.workspace, source: { reference: 'fixture:inline-native-sum', identity: programIdentity },
+        parameters: { total: 500 }, inputs: [], resumeFrom, resumeMaterials,
+        progress: { reference: path.join(participant.workspace, 'sum.progress'), identity: 'fixture-sum-progress' },
+        stop: { action: 'interrupt' }, qualification: { sourceIdentity: programIdentity,
+          evidence: [{ reference: 'fixture:cooperative-sum-program', identity: programIdentity }],
+          stoppingMechanism: 'SIGINT saves the counter and accumulator then exits 75',
+          resumptionMechanism: 'Read and authenticate the delivered original arithmetic state',
+          repeatedWorkBound: 'At most one arithmetic step while handling the signal',
+          compatibility: 'Same exact program and total, original saved basis and separately delivered local mapping' },
+        stateReceiptPath: path.join(participant.workspace, 'sum.receipt.json'),
+        resume: { owner: 'native-fixture-sum', instructions: 'Use the delivered original state with the exact same total', needed: [] },
+      }
+      plan.command = calculationModule.calculationInlineCommand(program, plan)
+      return plan
+    }
+    const startCalculation = async (participant: Participant, prepare: () => Promise<WireObject>): Promise<WireObject> => {
+      const started = participant.boundary.startManagedParticipant(participant.request, t.signal)
+      let startError: unknown
+      void started.catch(error => { startError = error })
+      await until(() => { if (startError) throw startError; return participant.identity !== null })
+      assert.equal(participant.requests, 0)
+      assert.equal((await state(participant)).control!.held, true)
+      const plan = await prepare()
+      const registered = await calculationStore.register(`register-${participant.label}`, binding(participant), plan)
+      assert.equal(registered.admission.state, 'supported')
+      calculationPlans.set(participant.label, plan)
+      participant.bindingRelease.release()
+      await started
+      await until(async () => {
+        const current = await state(participant)
+        return participant.requests === 2 && current.control!.admittedTools === 0 &&
+          current.control!.unresolvedCodeModeExecutions.length === 0 && current.control!.activeInference === 0 &&
+          current.control!.activeOwnerOperations === 0 && current.pendingOwnerOperations === 0
+      })
+      await participant.boundary.holdManagedParticipant(participant.identity!.threadId)
+      await until(async () => safelyHeld(await state(participant)))
+      return plan
+    }
+    const originalPlan = await startCalculation(originalCalculation, async () => calculationPlan(originalCalculation))
+    await until(() => fs.existsSync(originalPlan.progress.reference) && fs.statSync(originalPlan.progress.reference).size > 0)
+    let stoppedCalculation = await observeCalculationStop(originalCalculation.identity!.executionId, originalPlan.calculationId, 'native-fixture-pause')
+    await until(async () => {
+      if (stoppedCalculation.state === 'stopped') return true
+      stoppedCalculation = await observeCalculationStop(originalCalculation.identity!.executionId, originalPlan.calculationId, 'native-fixture-pause')
+      return stoppedCalculation.state === 'stopped'
+    })
+    assert.equal(stoppedCalculation.disposition, 'saved')
+    assert.equal(stoppedCalculation.receipt.exitCode, 75)
+    assert.equal(stoppedCalculation.settlement.descendantStatus, 'settled')
+    const savedCount = stoppedCalculation.receipt.progress.completed
+    assert.ok(savedCount > 0 && savedCount < 500)
+    const originalSavedBytes = fs.readFileSync(stoppedCalculation.files[0].path)
+    const savedBasis = calculationModule.calculationSavedBasis(stoppedCalculation.receipt, originalCalculation.identity!.executionId)
+    assert.equal((await originalCalculation.boundary.retireManagedParticipant(originalCalculation.identity!.threadId)).state, 'retired')
+    await originalCalculation.boundary.stop()
+    let delivered: WireObject | null = null
+    const resumedPlan = await startCalculation(successor, async () => {
+      const prepared = await calculationStore.prepareDelivery('native-fixture-delivery', binding(successor),
+        originalCalculation.identity!.executionId, originalPlan.calculationId)
+      assert.equal(prepared.resumeMaterials, null)
+      delivered = await calculationStore.runDelivery('native-fixture-delivery-run', binding(successor),
+        prepared.deliveryId, prepared.revision, async () => false)
+      assert.equal(delivered!.state, 'completed')
+      assert.deepEqual(delivered!.source.basis, savedBasis)
+      assert.notEqual(delivered!.resumeMaterials.files[0].path, savedBasis.files[0].path)
+      assert.equal(path.dirname(delivered!.resumeMaterials.files[0].path), successor.workspace)
+      return calculationPlan(successor, savedBasis, delivered!.resumeMaterials)
+    })
+    await until(() => fs.existsSync(resumedPlan.stateReceiptPath))
+    const resumedProgress = fs.readFileSync(resumedPlan.progress.reference, 'utf8')
+    assert.ok(resumedProgress.startsWith('resumed-through:' + savedCount + '\n'))
+    let finishedCalculation = await observeCalculationStop(successor.identity!.executionId, resumedPlan.calculationId, 'observe-completed-native-sum')
+    await until(async () => {
+      if (finishedCalculation.state === 'stopped') return true
+      finishedCalculation = await observeCalculationStop(successor.identity!.executionId, resumedPlan.calculationId, 'observe-completed-native-sum')
+      return finishedCalculation.state === 'stopped'
+    })
+    assert.equal(finishedCalculation.disposition, 'completed')
+    assert.equal(finishedCalculation.receipt.exitCode, 0)
+    assert.equal(finishedCalculation.settlement.descendantStatus, 'settled')
+    assert.deepEqual(finishedCalculation.receipt.resumedFrom, savedBasis)
+    assert.deepEqual(finishedCalculation.receipt.resumedMaterials, delivered!.resumeMaterials)
+    const arithmetic = JSON.parse(fs.readFileSync(finishedCalculation.files[0].path, 'utf8'))
+    assert.equal(arithmetic.n, 500)
+    assert.equal(arithmetic.sum, 500 * 499 / 2)
+    assert.deepEqual(fs.readFileSync(savedBasis.files[0].path), originalSavedBytes)
+    assert.equal((await calculationStore.continuation(successor.identity!.executionId, resumedPlan.calculationId)).resume, null)
+    assert.equal((await successor.boundary.retireManagedParticipant(successor.identity!.threadId)).state, 'retired')
+    t.diagnostic('Real native sandbox calculation: supported SIGINT produced durable arithmetic with settled descendants; the original Session closed; actual Host calculation delivery placed retained bytes in a distinct successor workspace; actual native execution resumed the original counter and accumulator and completed the exact sum. Core authorization/support are explicit fixture callbacks.')
+    checkProvider()
+    passed = true
+    t.diagnostic('Real native 0.153.4: code-mode/Host registration lineage and original command source comparison during the admitted callback, independent continuing Goals, held cognition with live command heartbeat/custody, current owner polls, natural descendant settlement before retirement, paginated attributed input, bounded helper retaining a yielded pure-runtime cell through turn completion and durable receipt acknowledgement. Abrupt supervisor loss belongs to the separate native verifier; compaction and model understanding were not evaluated.')
+  } catch (error) {
+    // The selected run retains this closed diagnostic in its original TAP log.
+    // Native error bodies remain private; counts and hashes identify read failure
+    // without exporting provider payloads or scientific instructions/history.
+    t.diagnostic(JSON.stringify({ phase, startupStep, lastStateDiagnostic, lastCalculationStopDiagnostic }))
+    throw providerFailure ?? closedFailure(phase, error)
+  } finally {
+    cleaning = true
+    // Release only this fixture's gates before closing its exact owned children.
+    // Passing-path retirement/command/history assertions precede any stop call.
+    for (const participant of participants) {
+      participant.bindingRelease.release()
+      participant.providerGate.release()
+      participant.finalReplyGate.release()
+      participant.commandProbeRelease.release()
+      const release = path.join(participant.workspace, 'command-release')
+      if (participant.label === 'role1' && !fs.existsSync(release)) fs.writeFileSync(release, 'fixture cleanup\n', { flag: 'wx' })
+    }
+    const stopped = await Promise.allSettled(participants.map(participant => participant.boundary.stop()))
+    if (homeChanged) {
+      if (priorHome === undefined) delete process.env.CODEX_HOME
+      else process.env.CODEX_HOME = priorHome
+    }
+    if (server) {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server!.close(() => resolve()))
+    }
+    // Failed fixture state remains in its selected run owner for diagnosis.
+    // Never remove the supplied parent, donor, candidate tree or unrelated state.
+    if (passed && stopped.every(result => result.status === 'fulfilled') && root) fs.rmSync(root, { recursive: true })
+    if (stopped.some(result => result.status === 'rejected')) throw closedFailure('cleanup', new Error())
+  }
+})

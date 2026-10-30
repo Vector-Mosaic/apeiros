@@ -1500,7 +1500,7 @@ def research_retrieve(
         except (ValueError, TypeError, KeyError, UnicodeError) as exc:
             _error("research_read_cursor_invalid", "Research continuation no longer matches this exact caller/Epoch/query/cut.")
     if mode == "read":
-        indexed_cut = cut if service._store.read_metadata()["schema_version"] == 12 else None
+        indexed_cut = cut if service._store.read_metadata()["schema_version"] in {12, 13} else None
         result = {"mode": mode, "purpose": query["purpose"],
                   "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": query},
                   "completeness": "exhausted", "state": "present",
@@ -1536,7 +1536,9 @@ def research_retrieve(
     return result, cut
 
 
-def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch_id: str, root_query_context: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch_id: str | None,
+                  root_query_context: Mapping[str, Any] | None = None,
+                  participant_authority: Any = None) -> dict[str, Any]:
     """Execute a validated model query under one read snapshot, with live authority."""
     mode = str(selection["mode"])
     if root_query_context is not None and (not isinstance(root_query_context, Mapping) or set(root_query_context) != {"cursor_mac_key"} or not isinstance(root_query_context["cursor_mac_key"], str) or re.fullmatch(r"[0-9a-f]{64}", root_query_context["cursor_mac_key"]) is None):
@@ -1550,10 +1552,9 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 "mission_interface_mission_fenced",
                 "Mission is fenced or no longer effective.",
             )
-        authority = service._direct_epoch_authority(
-            executive_epoch_id,
-            root_retrieval_cut=cut_profile,
-        )
+        authority = (service._participant_authority_in_snapshot(participant_authority.binding)
+                     if participant_authority is not None else service._direct_epoch_authority(
+                         executive_epoch_id, root_retrieval_cut=cut_profile))
         if authority is None:
             _error("executive_epoch_unavailable", "No current Executive Epoch authorizes retrieval.")
         if mode == "publication_result":
@@ -1571,7 +1572,7 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
         if mode == "read":
             indexed_cut = (
                 int(cut_profile["project_commit"])
-                if service._store.read_metadata()["schema_version"] == 12
+                if service._store.read_metadata()["schema_version"] in {12, 13}
                 else None
             )
             return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value, source_project_commit=indexed_cut) for value in selection["ids"]], "next_cursor": None}
@@ -1615,13 +1616,13 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             basis = "live_proof_attention"
         store_route = str(cut_profile["route"])
         indexed_changes = (mode == "changes_since_checkpoint"
-                           and service._store.read_metadata()["schema_version"] == 12)
+                           and service._store.read_metadata()["schema_version"] in {12, 13})
         indexed_captures = (mode == "captures"
                             and store_route == "migrated_root5_exhaustive_compatibility"
-                            and service._store.read_metadata()["schema_version"] == 12)
+                            and service._store.read_metadata()["schema_version"] in {12, 13})
         indexed_inventory = (mode == "inventory"
                              and store_route == "migrated_root5_exhaustive_compatibility"
-                             and service._store.read_metadata()["schema_version"] == 12)
+                             and service._store.read_metadata()["schema_version"] in {12, 13})
         if indexed_inventory:
             cursor_route = "authenticated_owner_then_capture_inventory"
         elif indexed_captures:
@@ -1644,8 +1645,11 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             cursor_route = "live_proof_projection"
         else:
             cursor_route = store_route
-        scope = {"mission_id": service._mission_id, "epoch_id": authority.executive_epoch_id, "root_thread_id": authority.goal_thread_id,
-                 "bound_event_digest": authority.bound_event_digest, "mission_root": deep_thaw(authority.mission_root),
+        caller = ({"participant_binding": deep_thaw(authority.binding)}
+                  if participant_authority is not None else
+                  {"epoch_id": authority.executive_epoch_id, "root_thread_id": authority.goal_thread_id,
+                   "bound_event_digest": authority.bound_event_digest, "mission_root": deep_thaw(authority.mission_root)})
+        scope = {"mission_id": service._mission_id, **caller,
                  "cursor_version": 3, "query": _cursor_query(query), "cut": cut, "cut_binding": {
                      "root_digest": cut_profile["root_digest"],
                      "transition_head_digest": cut_profile["transition_head_digest"],

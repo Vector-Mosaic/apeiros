@@ -1,0 +1,150 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { ParticipantInspection, type ParticipantInspectionExecution, type ParticipantInspectionOwners,
+  type ParticipantObservationReader, participantInspectionUsage } from './participant-inspection.js'
+import type { ParticipantCaller } from './participant-communications.js'
+
+const caller: ParticipantCaller = { participantId: 'role1', executionId: 'role1-execution', nativeThreadId: 'role1-thread' }
+const target = { kind: 'responsibility', id: 'investigation-A' }
+const execution: ParticipantInspectionExecution = { participantId: 'researcher', executionId: 'researcher-execution',
+  nativeThreadId: 'researcher-thread', responsibilityId: 'investigation-A', assignmentId: 'assignment-A',
+  observation: { selection: { mission_id: 'mission', epoch_id: null, root_thread_id: 'researcher-thread', incarnation: 'incarnation' },
+    authorizedThreadIds: ['researcher-thread'] } }
+
+async function fixture(t: { after(fn: () => Promise<void>): void }) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'rh-participant-inspect-'))
+  t.after(() => fs.rm(directory, { recursive: true, force: true }))
+  let authorized = [execution]
+  let items: Array<{ turnId: string; item: unknown }> = []
+  let next: string | null = null
+  const reads: Array<{ source: unknown; request: unknown }> = []
+  const nativeReads: unknown[] = []
+  const authorizations: unknown[] = []
+  const owners: ParticipantInspectionOwners = {
+    authorize: async (_caller, selectedTarget, selection) => {
+      authorizations.push({ target: selectedTarget, selection })
+      return { organization: { current_holder_participant_id: 'successor', original_creator: 'predecessor' }, executions: authorized }
+    },
+    listNativeItems: async (selected, options) => { nativeReads.push({ selected, options }); return { data: items, nextCursor: next } },
+  }
+  const reader: ParticipantObservationReader = { read: async (source, request) => { reads.push({ source, request }); return { ok: true, page: { coverage: 'explicit' } } } }
+  return { directory, instance: new ParticipantInspection(directory, owners, reader), owners, reader, reads, nativeReads, authorizations,
+    setItems: (value: typeof items, nextCursor: string | null = null) => { items = value; next = nextCursor },
+    setAuthorized: (value: ParticipantInspectionExecution[]) => { authorized = value } }
+}
+
+test('diagnostic reader receives only freshly authorized execution scope, never model paths', async (t) => {
+  const f = await fixture(t)
+  await f.instance.execute({ operation: 'activity', target, execution_id: execution.executionId, limit: 20 }, caller)
+  assert.deepEqual(f.reads[0].source, execution.observation)
+  await assert.rejects(f.instance.execute({ operation: 'activity', target, execution_id: execution.executionId, runtime_dir: '/other' }, caller), /request_invalid/)
+  await assert.rejects(f.instance.execute({ operation: 'activity', target, execution_id: 'another-execution' }, caller), /not_authorized/)
+  assert.equal(f.reads.length, 1)
+})
+
+test('retained history projects expressed originals and excludes hidden reasoning', async (t) => {
+  const f = await fixture(t)
+  f.setItems([{ turnId: 'turn', item: { type: 'reasoning', id: 'secret', summary: ['PRIVATE_REASONING'] } },
+    { turnId: 'turn', item: { type: 'agentMessage', id: 'answer', text: 'The lemma is conditional on G.' } }])
+  const page = await f.instance.execute({ operation: 'history', target, execution_id: execution.executionId }, caller)
+  assert.equal(page.excluded_reasoning_items, 1)
+  assert.ok(!JSON.stringify(page).includes('PRIVATE_REASONING'))
+  const rows = page.rows as Array<{ content: Array<{ handle: string }> }>
+  const handle = rows.find((row) => row.content?.length)?.content[0].handle
+  assert.ok(handle)
+  const body = await f.instance.execute({ operation: 'history_content', target, handle }, caller)
+  assert.equal(body.text, 'The lemma is conditional on G.')
+  assert.equal(body.item_id, 'answer')
+  assert.match(String(body.meaning), /not current scientific status/)
+})
+
+test('successor obtains a fresh authorized view of retained original, and revoked source access fails', async (t) => {
+  const f = await fixture(t)
+  f.setItems([{ turnId: 'turn', item: { type: 'agentMessage', id: 'original', text: 'Original claim, later corrected.' } }])
+  const page = await f.instance.execute({ operation: 'history', target, execution_id: execution.executionId }, caller)
+  const handle = (page.rows as Array<{ content: Array<{ handle: string }> }>)[0].content[0].handle
+  const restarted = new ParticipantInspection(f.directory, f.owners, f.reader)
+  const successor = { participantId: 'new-role1', executionId: 'new-execution', nativeThreadId: 'new-thread' }
+  assert.equal((await restarted.execute({ operation: 'history_content', target, handle }, successor)).text, 'Original claim, later corrected.')
+  f.setAuthorized([])
+  await assert.rejects(restarted.execute({ operation: 'history_content', target, handle }, successor), /not_authorized/)
+})
+
+test('native history cursor binds exact source, direction and turn selection', async (t) => {
+  const f = await fixture(t)
+  f.setItems([], 'native-next')
+  const page = await f.instance.execute({ operation: 'history', target, execution_id: execution.executionId, turn_id: 'turn' }, caller)
+  await assert.rejects(f.instance.execute({ operation: 'history', target, execution_id: execution.executionId,
+    turn_id: 'other-turn', cursor: page.next_cursor }, caller), /scope_mismatch/)
+  await assert.rejects(f.instance.execute({ operation: 'history', target, execution_id: execution.executionId,
+    turn_id: 'turn', direction: 'desc', cursor: page.next_cursor }, caller), /scope_mismatch/)
+  await f.instance.execute({ operation: 'history', target, execution_id: execution.executionId, turn_id: 'turn', cursor: page.next_cursor }, caller)
+  assert.equal(f.nativeReads.length, 2)
+})
+
+test('content paging preserves UTF-8 boundaries and the original sanitized version', async (t) => {
+  const f = await fixture(t)
+  f.setItems([{ turnId: 'turn', item: { type: 'agentMessage', id: 'unicode', text: 'a😀bαc' } }])
+  const page = await f.instance.execute({ operation: 'history', target, execution_id: execution.executionId }, caller)
+  const handle = (page.rows as Array<{ content: Array<{ handle: string }> }>)[0].content[0].handle
+  const first = await f.instance.execute({ operation: 'history_content', target, handle, max_bytes: 4 }, caller)
+  assert.equal(first.text, 'a')
+  assert.equal(first.next_offset_bytes, 1)
+  const second = await f.instance.execute({ operation: 'history_content', target, handle, offset_bytes: 1, max_bytes: 4 }, caller)
+  assert.equal(second.text, '😀')
+  await assert.rejects(f.instance.execute({ operation: 'history_content', target, handle, offset_bytes: 2 }, caller), /utf8_boundary/)
+})
+
+test('missing diagnostic custody exposes a history route without pretending no activity occurred', async (t) => {
+  const f = await fixture(t)
+  const { observation: _observation, ...withoutDiagnostic } = execution
+  f.setAuthorized([withoutDiagnostic])
+  const result = await f.instance.execute({ operation: 'activity', target, execution_id: execution.executionId }, caller)
+  assert.equal(result.available, false)
+  assert.match(String(result.alternative), /absence here is not evidence/)
+  assert.equal(f.reads.length, 0)
+})
+
+test('diagnostic continuation and exact content can select a retained earlier incarnation', async (t) => {
+  const f = await fixture(t)
+  const old = execution.observation!
+  const latest = { ...old, selection: { ...old.selection, incarnation: 'new-incarnation' } }
+  f.setAuthorized([{ ...execution, observation: latest, observations: [old, latest] }])
+  const cursor = Buffer.from(JSON.stringify({ v: 2, selection: old.selection, sequence: 12, watermark: {}, thread_scope_digest: 'reader-validates-this' }), 'utf8').toString('base64url')
+  await f.instance.execute({ operation: 'activity', target, execution_id: execution.executionId, cursor }, caller)
+  assert.deepEqual(f.reads[0].source, old)
+  await f.instance.execute({ operation: 'content', target, execution_id: execution.executionId, incarnation: old.selection.incarnation,
+    content_id: 'exact-original', revision: 1 }, caller)
+  assert.deepEqual(f.reads[1].source, old)
+  await assert.rejects(f.instance.execute({ operation: 'content', target, execution_id: execution.executionId, content_id: 'exact-original', revision: 1 }, caller), /source_required/)
+  await assert.rejects(f.instance.execute({ operation: 'activity', target, execution_id: execution.executionId, cursor,
+    incarnation: latest.selection.incarnation }, caller), /scope_mismatch/)
+  await assert.rejects(f.instance.execute({ operation: 'snapshot', target, execution_id: execution.executionId,
+    incarnation: 'not-authorized' }, caller), /source_not_authorized/)
+})
+
+test('new diagnostic sources do not invalidate native history cursors or retained original identity', async (t) => {
+  const f = await fixture(t)
+  f.setAuthorized([{ ...execution, observations: [execution.observation!] }])
+  f.setItems([{ turnId: 'turn', item: { type: 'agentMessage', id: 'unchanged-original', text: 'Original retained mathematics.' } }], 'native-next')
+  const first = await f.instance.execute({ operation: 'history', target, execution_id: execution.executionId }, caller)
+  const handle = (first.rows as Array<{ content: Array<{ handle: string }> }>)[0].content[0].handle
+  const latest = { ...execution.observation!, selection: { ...execution.observation!.selection, incarnation: 'later-incarnation' } }
+  f.setAuthorized([{ ...execution, observation: latest, observations: [execution.observation!, latest] }])
+  await f.instance.execute({ operation: 'history', target, execution_id: execution.executionId, cursor: first.next_cursor }, caller)
+  assert.equal((await f.instance.execute({ operation: 'history_content', target, handle }, caller)).text, 'Original retained mathematics.')
+  assert.deepEqual(f.authorizations.at(-1), { target, selection: { executionId: execution.executionId } })
+})
+
+test('organization forwards one bounded owner page and exact reads request only their source', async (t) => {
+  const f = await fixture(t)
+  await f.instance.execute({ operation: 'organization', target, after: ['participant', 'earlier-id'], limit: 7 }, caller)
+  assert.deepEqual(f.authorizations, [{ target, selection: { after: ['participant', 'earlier-id'], limit: 7 } }])
+  await f.instance.execute({ operation: 'snapshot', target, execution_id: execution.executionId }, caller)
+  assert.deepEqual(f.authorizations.at(-1), { target, selection: { executionId: execution.executionId } })
+  const usage = participantInspectionUsage()
+  assert.deepEqual(Object.keys(usage.operations as object).sort(), ['activity', 'content', 'history', 'history_content', 'organization', 'snapshot'])
+})

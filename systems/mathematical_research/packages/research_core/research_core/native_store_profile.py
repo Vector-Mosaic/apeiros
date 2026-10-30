@@ -73,6 +73,7 @@ class _DirectReadProofs:
     introduction: Mapping | None = None
     adoption_checked: bool = False
     adoption: Mapping | None = None
+    schema_transition: Mapping | None = None
 
 
 _DIRECT_READ_PROOFS: ContextVar[_DirectReadProofs | None] = ContextVar(
@@ -196,11 +197,13 @@ def declared_schema():
     return {key: tuple(value.get(key, ())) for key in ("main", "temp", "store")}
 
 
-@lru_cache(maxsize=1)
-def _scientific_objects():
+@lru_cache(maxsize=2)
+def _scientific_objects(schema_version=12):
+    if type(schema_version) is not int or schema_version not in {12, 13}:
+        _fail("unsupported declared scientific schema")
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
         connection.execute("PRAGMA foreign_keys=OFF")
-        for migration in (item for item in schema.load_migrations() if item.version <= 12):
+        for migration in (item for item in schema.load_migrations() if item.version <= schema_version):
             for statement in schema._iter_statements(migration.sql):
                 connection.execute(statement)
         for table in OMITTED_TABLES:
@@ -208,26 +211,40 @@ def _scientific_objects():
         return tuple(tuple(item.items()) for item in _objects(connection))
 
 
-def scientific_schema_objects():
+def scientific_schema_objects(schema_version=12):
     """Exact scientific DDL for side-by-side copying, never source row proof.
 
     Create tables before secondary objects. SQLite creates its own internal
     indexes from each table declaration; those are not separately emitted.
     Return fresh dictionaries so a caller cannot mutate the cached declaration.
     """
-    return tuple(dict(item) for item in _scientific_objects())
+    return tuple(dict(item) for item in _scientific_objects(schema_version))
 
 
-@lru_cache(maxsize=1)
-def expected_schema_objects():
+@lru_cache(maxsize=2)
+def expected_schema_objects(schema_version=12):
     """Derive one exact schema from registered immutable migration bytes."""
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
         connection.execute("PRAGMA foreign_keys=OFF")
-        for item in sorted(scientific_schema_objects(), key=lambda item: (item["type"] != "table", item["type"], item["name"])):
+        for item in sorted(scientific_schema_objects(schema_version), key=lambda item: (item["type"] != "table", item["type"], item["name"])):
             connection.execute(item["sql"])
         for statement in (*declared_schema()["main"], *declared_schema()["store"], WITNESS_DDL, *declared_schema()["temp"]):
             connection.execute(statement)
         return _objects(connection), _objects(connection, temporary=True)
+
+
+def declared_physical_contract(schema_version):
+    """Return the immutable native DDL contract, not evidence about a database.
+
+    Historical source roots retain this exact contract after an additive schema
+    transition.  Their authentication still belongs to the original root and
+    the registered transition; constructing expected DDL does not certify rows.
+    """
+    main, _temporary = expected_schema_objects(schema_version)
+    migrations = tuple(item for item in schema.load_migrations() if item.version <= schema_version)
+    return {"schema_version": schema_version,
+            "migration_set_digest": schema.migration_set_digest(migrations),
+            "schema_object_digest": hashlib.sha256(canonical_json_bytes(main)).hexdigest()}
 
 
 def physical_contract(connection, *, allow_sealed_delete=False):
@@ -241,7 +258,10 @@ def physical_contract(connection, *, allow_sealed_delete=False):
 
 
 def _verify_physical_contract(connection, *, allow_sealed_delete=False):
-    main, temporary = expected_schema_objects()
+    version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if version not in {12, 13}:
+        _fail("native physical profile requires scientific schema12 or schema13")
+    main, temporary = expected_schema_objects(version)
     if _objects(connection) != main or _objects(connection, temporary=True) not in ([], temporary):
         _fail("physical schema differs from its complete declaration")
     if any(str(row[1]) not in {"main", "temp"} for row in connection.execute("PRAGMA database_list")):
@@ -254,11 +274,11 @@ def _verify_physical_contract(connection, *, allow_sealed_delete=False):
             _fail("sealed connection profile differs")
     else:
         profile = schema.verify_connection_profile(connection)
-    migrations = tuple(item for item in schema.load_migrations() if item.version <= 12)
+    migrations = tuple(item for item in schema.load_migrations() if item.version <= version)
     if (schema._applied_migrations(connection) != {item.version: (item.name, item.digest_sha256) for item in migrations}
-            or int(connection.execute("PRAGMA user_version").fetchone()[0]) != 12):
+            or int(connection.execute("PRAGMA user_version").fetchone()[0]) != version):
         _fail("registered scientific migrations or version differ")
-    return schema.SchemaContractVerification(schema_version=12,
+    return schema.SchemaContractVerification(schema_version=version,
         migration_digest=schema.migration_set_digest(migrations),
         schema_object_digest=schema.schema_object_digest(connection), connection_profile=profile)
 
@@ -300,7 +320,7 @@ def _validate_source_tail(value):
             or type(value["project_id"]) is not str or not value["project_id"]
             or any(type(value[key]) is not int or value[key] < 0 for key in (
                 "project_commit", "current_dependency_entry_count", "capture_coverage_entry_count"))
-            or type(value["schema_version"]) is not int or value["schema_version"] != 12
+            or type(value["schema_version"]) is not int or value["schema_version"] not in {12, 13}
             or type(value["root_digest_version"]) is not int or value["root_digest_version"] != 6
             or any(not _is_digest(value[key]) for key in (
                 "root_digest", "canonical_authority_digest", "current_dependency_root_digest", "capture_coverage_root_digest"))
@@ -474,8 +494,7 @@ def _witness_boundary(connection, value, payload, source_tail):
         _fail("introduction lacks its exact closed publication writer epoch")
     physical = physical_contract(connection,
         allow_sealed_delete=schema.connection_profile(connection).journal_mode == "delete")
-    if contract_value(physical) != value["target_schema_contract"]:
-        _fail("current physical schema differs from the introduction")
+    _verify_introduction_schema_lineage(connection, value, physical)
     if any(journal.row[key] != source_tail[key] for key in (
         "current_dependency_root_digest", "current_dependency_entry_count",
         "capture_coverage_root_digest", "capture_coverage_entry_count")):
@@ -606,12 +625,51 @@ def _migrated_witness(connection, value, row, payload, bridge):
     return _witness_boundary(connection, value, payload, source_tail)
 
 
-def verify_schema_contract(connection, *, allow_sealed_delete=False, schema_version=12):
-    if schema_version != 12:
-        _fail("native physical profile requires scientific schema12")
+def _schema13_transition(connection, physical):
+    """Authenticate the later bounded schema transition without rewriting origin.
+
+    The Store helper uses the supplied, already checked physical contract to
+    authenticate its exact transition envelope without recursively dispatching
+    through profile verification.  Absence is not accepted for a schema13 Store
+    carrying the original schema12 native introduction.
+    """
+    proofs = _direct_read_proofs(connection)
+    if proofs is not None and proofs.schema_transition is not None:
+        if proofs.schema_transition["target_schema_contract"] != contract_value(physical):
+            _fail("cached schema transition belongs to another physical contract")
+        return proofs.schema_transition
+    from .workspace_store import _validated_schema_v13_root_transition
+    transition = _validated_schema_v13_root_transition(connection, _verified_schema=physical)
+    if (not isinstance(transition, Mapping)
+            or transition.get("source_schema_contract") != declared_physical_contract(12)
+            or transition.get("target_schema_contract") != contract_value(physical)
+            or type(transition.get("source_project_commit")) is not int
+            or transition["source_project_commit"] < 1):
+        _fail("schema13 lacks its exact authenticated native schema transition")
+    if proofs is not None:
+        proofs.schema_transition = transition
+    return transition
+
+
+def _verify_introduction_schema_lineage(connection, introduction, physical):
+    original = introduction["target_schema_contract"]
+    if physical.schema_version == 12:
+        if contract_value(physical) != original:
+            _fail("current physical schema differs from the introduction")
+        return
+    transition = _schema13_transition(connection, physical)
+    if (original != transition["source_schema_contract"]
+            or transition["source_project_commit"] <= introduction["source_project_commit"]):
+        _fail("schema13 transition changed or preceded the original native introduction")
+
+
+def verify_schema_contract(connection, *, allow_sealed_delete=False, schema_version=None):
+    if schema_version is not None and (type(schema_version) is not int or schema_version not in {12, 13}):
+        _fail("native physical profile requires scientific schema12 or schema13")
     verified = physical_contract(connection, allow_sealed_delete=allow_sealed_delete)
-    if _authenticated_witness(connection)["target_schema_contract"] != contract_value(verified):
-        _fail("current physical schema differs from the introduction")
+    if schema_version is not None and verified.schema_version != schema_version:
+        _fail("requested schema differs from current physical schema")
+    _verify_introduction_schema_lineage(connection, _authenticated_witness(connection), verified)
     _authenticated_adoption(connection)
     return verified
 
@@ -620,8 +678,16 @@ def schema_at_cut(connection, project_commit_no, physical_schema):
     value = _authenticated_witness(connection)
     if project_commit_no <= value["source_project_commit"]:
         original = value["source_schema_contract"]
-        return replace(physical_schema, migration_digest=original["migration_set_digest"],
+        return replace(physical_schema, schema_version=original["schema_version"],
+                       migration_digest=original["migration_set_digest"],
                        schema_object_digest=original["schema_object_digest"])
+    if physical_schema.schema_version == 13:
+        transition = _schema13_transition(connection, physical_schema)
+        if project_commit_no <= transition["source_project_commit"]:
+            original = transition["source_schema_contract"]
+            return replace(physical_schema, schema_version=original["schema_version"],
+                           migration_digest=original["migration_set_digest"],
+                           schema_object_digest=original["schema_object_digest"])
     return physical_schema
 
 
@@ -661,12 +727,13 @@ def _authenticated_native_cut(connection, *, project_id, cut, expected_tail=None
         _fail("profile transition lacks its exact native source cut")
     physical = physical_contract(connection,
         allow_sealed_delete=schema.connection_profile(connection).journal_mode == "delete")
+    selected_schema = schema_at_cut(connection, cut, physical)
     bindings = store._root6_transition_bindings_at_cut(connection,
-        project_id=project_id, project_commit_no=cut, schema_contract=contract_value(physical),
-        _profile_anchor_schema=physical)
+        project_id=project_id, project_commit_no=cut, schema_contract=contract_value(selected_schema),
+        _profile_anchor_schema=selected_schema)
     tail = _validate_source_tail(dict(project_id=project_id, project_commit=cut,
         root_digest=current["root_digest"], transition_head_digest=current["transition_head_digest"],
-        canonical_authority_digest=current["canonical_authority_digest"], schema_version=12,
+        canonical_authority_digest=current["canonical_authority_digest"], schema_version=selected_schema.schema_version,
         root_digest_version=6, current_dependency_root_digest=bindings.current_dependency_root_digest,
         current_dependency_entry_count=bindings.current_dependency_entry_count,
         capture_coverage_root_digest=bindings.capture_coverage.root_digest,

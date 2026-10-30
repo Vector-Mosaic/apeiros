@@ -1,0 +1,445 @@
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+
+export interface ParticipantCaller {
+  participantId: string
+  executionId: string
+  nativeThreadId: string
+}
+
+export type ParticipantTarget = { kind: 'participant' | 'responsibility'; id: string }
+export interface ParticipantDeliveryTarget {
+  participantId: string
+  executionId: string
+  nativeThreadId: string
+  /** Current Host restrictions, not the model's assertion that it is ready. */
+  acceptsInput: boolean
+}
+
+export type ParticipantInputOutcome = {
+  state: 'accepted' | 'unavailable' | 'uncertain'
+  nativeInputId?: string | null
+  turnId?: string | null
+  nativeTurnId?: string | null
+  deliveryId?: string
+  reason?: string | null
+}
+
+/** Exact native preparation retained before presentation, not another inbox. */
+export type ParticipantPreparedInput = { text: string; locator: Record<string, unknown> }
+
+export interface ParticipantCommunicationOwners {
+  /** Authenticate on every request; past authorship does not restore governing powers. */
+  authorize(caller: ParticipantCaller, target: ParticipantTarget, effect: 'communicate' | 'inspect' | 'attention'): Promise<void>
+  /** Resolves continuing responsibility afresh; exact participants are never aliased to successors. */
+  resolve(target: ParticipantTarget): Promise<ParticipantDeliveryTarget | null>
+  present(target: ParticipantDeliveryTarget, input: { deliveryId: string; text: string },
+    retainPrepared: (locator: Record<string, unknown>) => Promise<void>): Promise<ParticipantInputOutcome>
+  /** Only positive original-input evidence establishes delivery. Absence is not permission to replay. */
+  reconcile(target: ParticipantDeliveryTarget, deliveryId: string, prepared?: ParticipantPreparedInput): Promise<ParticipantInputOutcome>
+}
+
+export function participantCanonical(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(participantCanonical).join(',') + ']'
+  if (value !== null && typeof value === 'object') return '{' + Object.entries(value)
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, entry]) => JSON.stringify(key) + ':' + participantCanonical(entry)).join(',') + '}'
+  const serialized = JSON.stringify(value)
+  if (serialized === undefined || (typeof value === 'number' && !Number.isFinite(value))) throw new Error('participant_non_json_value')
+  return serialized
+}
+
+export function participantDigest(value: unknown): string {
+  return createHash('sha256').update(participantCanonical(value)).digest('hex')
+}
+
+function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('participant_request_invalid')
+  return value as Record<string, unknown>
+}
+
+function text(value: unknown): string {
+  if (typeof value !== 'string' || value.trim().length === 0 || value.includes('\0')) throw new Error('participant_request_invalid')
+  return value
+}
+
+function exactKeys(value: Record<string, unknown>, allowed: readonly string[], required: readonly string[]): void {
+  if (Object.keys(value).some((key) => !allowed.includes(key)) || required.some((key) => !(key in value))) throw new Error('participant_request_invalid')
+}
+
+function target(value: unknown): ParticipantTarget {
+  const v = record(value)
+  exactKeys(v, ['kind', 'id'], ['kind', 'id'])
+  if (v.kind !== 'participant' && v.kind !== 'responsibility') throw new Error('participant_target_invalid')
+  return { kind: v.kind, id: text(v.id) }
+}
+
+/** Private Host custody, not a second scientific or responsibility registry. */
+export class ParticipantRecordDirectory<T> {
+  constructor(readonly directory: string, private readonly prefix: string) {
+    if (!path.isAbsolute(directory) || !/^[a-z][a-z-]*$/.test(prefix)) throw new Error('participant_custody_path_invalid')
+  }
+
+  private filename(id: string): string {
+    if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('participant_custody_id_invalid')
+    return path.join(this.directory, `${this.prefix}.${id}.json`)
+  }
+
+  private async prepare(): Promise<void> {
+    await fs.promises.mkdir(this.directory, { recursive: true, mode: 0o700 })
+    let current = this.directory
+    while (true) {
+      const stat = await fs.promises.lstat(current)
+      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('participant_custody_path_invalid')
+      if (current === this.directory && process.platform !== 'win32' && (stat.mode & 0o077) !== 0) throw new Error('participant_custody_path_not_private')
+      const parent = path.dirname(current)
+      if (parent === current) break
+      current = parent
+    }
+  }
+
+  async load(id: string): Promise<T | null> {
+    await this.prepare()
+    let file: fs.promises.FileHandle
+    try { file = await fs.promises.open(this.filename(id), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error }
+    try {
+      const before = await file.stat()
+      if (!before.isFile() || before.nlink !== 1) throw new Error('participant_custody_file_invalid')
+      const raw = await file.readFile('utf8')
+      const after = await file.stat()
+      if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || Buffer.byteLength(raw) !== before.size) throw new Error('participant_custody_file_changed')
+      return JSON.parse(raw) as T
+    } finally { await file.close() }
+  }
+
+  async save(id: string, value: T): Promise<void> {
+    await this.prepare()
+    const filename = this.filename(id)
+    const temporary = `${filename}.${randomUUID()}.tmp`
+    const file = await fs.promises.open(temporary, 'wx', 0o600)
+    try { await file.writeFile(JSON.stringify(value) + '\n', 'utf8'); await file.sync() }
+    finally { await file.close() }
+    await fs.promises.rename(temporary, filename)
+    if (process.platform !== 'win32') {
+      const directory = await fs.promises.open(this.directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY)
+      try { await directory.sync() } finally { await directory.close() }
+    }
+  }
+
+  async ids(): Promise<string[]> {
+    await this.prepare()
+    const matcher = new RegExp(`^${this.prefix}\\.([a-f0-9]{64})\\.json$`)
+    return (await fs.promises.readdir(this.directory)).flatMap((name) => {
+      const found = matcher.exec(name)
+      return found ? [found[1]] : []
+    }).sort()
+  }
+}
+
+export interface ParticipantCommunication {
+  schema_version: 1
+  message_id: string
+  operation_id: string
+  body_digest: string
+  author: ParticipantCaller | { owner: string; operation_id: string }
+  target: ParticipantTarget
+  body: string
+  attention: 'normal' | 'next_input'
+  references: unknown[]
+  created_at: string
+  /** Delivery to the current holder is still due, even if a predecessor accepted it. */
+  awaiting_current_recipient?: boolean
+  deliveries: Array<{
+    delivery_id: string
+    target: ParticipantDeliveryTarget
+    attempted_at: string
+    /** Preserve the actual rendering even if later attention notes change. */
+    presentation?: string
+    native_prepared?: Record<string, unknown>
+    outcome: ParticipantInputOutcome
+  }>
+  /** Participant-authored handling, never a Host assessment of scientific resolution. */
+  attention_notes: Array<{ author: ParticipantCaller; text: string; carry_forward: boolean; recorded_at: string }>
+}
+
+function assertMessage(value: ParticipantCommunication, id: string): void {
+  if (value.schema_version !== 1 || value.message_id !== id || !Array.isArray(value.deliveries) || !Array.isArray(value.attention_notes)
+    || typeof value.body !== 'string' || typeof value.operation_id !== 'string' || !Array.isArray(value.references)
+    || !['normal', 'next_input'].includes(value.attention)
+    || participantDigest('owner' in value.author ? value.author : { author: value.author, operation_id: value.operation_id }) !== id
+    || participantDigest({ author: value.author, target: value.target, body: value.body, attention: value.attention, references: value.references }) !== value.body_digest) {
+    throw new Error('participant_communication_custody_invalid')
+  }
+  for (const delivery of value.deliveries) {
+    if (delivery.native_prepared !== undefined && (typeof delivery.presentation !== 'string'
+      || delivery.native_prepared === null || typeof delivery.native_prepared !== 'object' || Array.isArray(delivery.native_prepared))) {
+      throw new Error('participant_communication_prepared_input_invalid')
+    }
+  }
+}
+
+/** The runtime publishes this owner contract rather than guessing operation names. */
+export function participantCommunicationUsage(): Record<string, unknown> {
+  return {
+    target: { kind: ['participant', 'responsibility'], id: 'Exact retained owner identifier; responsibility resolves its current holder.' },
+    operations: {
+      send: { required: ['operation', 'operation_id', 'target', 'body'], optional: ['attention', 'references'],
+        fields: { operation_id: 'Caller-selected original operation identifier; exact replay is safe, changed content conflicts.',
+          body: 'Nonempty expressive text.', attention: { values: ['normal', 'next_input'], default: 'normal' }, references: 'Optional JSON array of source references.' },
+        example: { operation: 'send', operation_id: 'correction-message-1', target: { kind: 'responsibility', id: '<responsibility-id>' },
+          body: 'The argument remains conditional on the stated uniformity premise.', attention: 'next_input' } },
+      read: { required: ['operation', 'message_id'], optional: [], example: { operation: 'read', message_id: '<returned-message-id>' } },
+      list: { required: ['operation', 'target'], optional: ['after', 'limit'],
+        fields: { after: 'Previous returned next_cursor; message-id inventory order, not chronological coverage.', limit: { default: 50, minimum: 1, maximum: 200 } },
+        example: { operation: 'list', target: { kind: 'responsibility', id: '<responsibility-id>' }, limit: 20 } },
+      attention_note: { required: ['operation', 'message_id', 'text', 'carry_forward'], optional: [],
+        fields: { text: 'Attributed account of handling; not a required acknowledgement or scientific resolution.', carry_forward: 'Boolean controlling this matter’s continuing attention.' },
+        example: { operation: 'attention_note', message_id: '<returned-message-id>', text: 'The affected consumer is being examined; preserve this unfinished matter.', carry_forward: true } },
+    },
+    meaning: ['Authenticated caller binding is supplied by the Host, never the request.',
+      'Queued or accepted input does not establish reading, resolution or incorporation.',
+      'Communication and attention do not revise scientific records, assignments or execution controls.',
+      'Exact-participant addressing does not redirect to a successor. Timely or explicitly carried responsibility matters do.'],
+  }
+}
+
+/** Admission and delivery are serialized, but no model/tool execution is cancelled or awaited here. */
+export class ParticipantCommunications {
+  private queue: Promise<void> = Promise.resolve()
+  private readonly records: ParticipantRecordDirectory<ParticipantCommunication>
+  private initialized = false
+  private readonly pending = new Set<string>()
+  private readonly continuing = new Map<string, Set<string>>()
+  constructor(
+    directory: string,
+    private readonly owners: ParticipantCommunicationOwners,
+    private readonly now: () => string = () => new Date().toISOString(),
+  ) { this.records = new ParticipantRecordDirectory(directory, 'communication') }
+
+  private serial<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(async () => {
+      if (!this.initialized) {
+        // Reconstruct once from the owner records after restart. Ordinary input
+        // opportunities never rescan every historical correspondence file.
+        for (const id of await this.records.ids()) this.remember(await this.load(id))
+        this.initialized = true
+      }
+      return work()
+    })
+    this.queue = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  private remember(message: ParticipantCommunication): void {
+    const handling = message.attention_notes.at(-1)
+    const carry = handling?.carry_forward !== false && (handling?.carry_forward === true || message.attention === 'next_input')
+    const pending = message.deliveries.some(delivery => delivery.outcome.state === 'uncertain')
+      || (handling?.carry_forward !== false && (message.awaiting_current_recipient === true || message.deliveries.at(-1)?.outcome.state !== 'accepted'))
+    if (pending) this.pending.add(message.message_id)
+    else this.pending.delete(message.message_id)
+    if (message.target.kind === 'responsibility') {
+      let ids = this.continuing.get(message.target.id)
+      if (carry || pending) {
+        if (!ids) { ids = new Set(); this.continuing.set(message.target.id, ids) }
+        ids.add(message.message_id)
+      } else {
+        ids?.delete(message.message_id)
+        if (ids?.size === 0) this.continuing.delete(message.target.id)
+      }
+    }
+  }
+
+  private async save(message: ParticipantCommunication): Promise<void> {
+    await this.records.save(message.message_id, message)
+    this.remember(message)
+  }
+
+  private async load(id: string): Promise<ParticipantCommunication> {
+    const value = await this.records.load(id)
+    if (!value) throw new Error('participant_communication_unavailable')
+    assertMessage(value, id)
+    return value
+  }
+
+  async execute(input: unknown, caller: ParticipantCaller): Promise<Record<string, unknown>> {
+    caller = { participantId: text(caller.participantId), executionId: text(caller.executionId), nativeThreadId: text(caller.nativeThreadId) }
+    const request = record(input)
+    const operation = text(request.operation)
+    if (operation === 'send') {
+      exactKeys(request, ['operation', 'operation_id', 'target', 'body', 'attention', 'references'], ['operation', 'operation_id', 'target', 'body'])
+      const destination = target(request.target)
+      const attention = request.attention ?? 'normal'
+      if (!['normal', 'next_input'].includes(String(attention)) || (request.references !== undefined && !Array.isArray(request.references))) throw new Error('participant_request_invalid')
+      return this.serial(async () => {
+        await this.owners.authorize(caller, destination, 'communicate')
+        const operationId = text(request.operation_id)
+        const id = participantDigest({ author: caller, operation_id: operationId })
+        const immutable = { author: caller, target: destination, body: text(request.body), attention: attention as 'normal' | 'next_input', references: request.references as unknown[] ?? [] }
+        const existing = await this.records.load(id)
+        if (existing) {
+          assertMessage(existing, id)
+          if (existing.body_digest !== participantDigest(immutable)) throw new Error('participant_communication_operation_conflict')
+          return { operation, communication: existing, replay: true }
+        }
+        const message: ParticipantCommunication = { schema_version: 1, message_id: id, operation_id: operationId,
+          body_digest: participantDigest(immutable), ...immutable, created_at: this.now(), deliveries: [], attention_notes: [] }
+        await this.save(message)
+        await this.deliver(message)
+        return { operation, communication: message, replay: false }
+      })
+    }
+    if (operation === 'read') {
+      exactKeys(request, ['operation', 'message_id'], ['operation', 'message_id'])
+      const message = await this.load(text(request.message_id))
+      await this.owners.authorize(caller, message.target, 'inspect')
+      return { operation, communication: message }
+    }
+    if (operation === 'list') {
+      exactKeys(request, ['operation', 'target', 'after', 'limit'], ['operation', 'target'])
+      const destination = target(request.target)
+      await this.owners.authorize(caller, destination, 'inspect')
+      const limit = request.limit ?? 50
+      if (!Number.isSafeInteger(limit) || Number(limit) < 1 || Number(limit) > 200) throw new Error('participant_page_limit_invalid')
+      const after = request.after === undefined || request.after === null ? null : text(request.after)
+      const messages: ParticipantCommunication[] = []
+      let consumed = after
+      let hasMore = false
+      for (const id of await this.records.ids()) {
+        if (after !== null && id <= after) continue
+        const message = await this.load(id)
+        if (message.target.kind !== destination.kind || message.target.id !== destination.id) continue
+        if (messages.length >= Number(limit)) { hasMore = true; break }
+        messages.push(message); consumed = id
+      }
+      return { operation, communications: messages, next_cursor: hasMore ? consumed : null, has_more: hasMore,
+        coverage: 'Retained communication inventory in message-id order; this is not a chronological activity cursor.' }
+    }
+    if (operation === 'attention_note') {
+      exactKeys(request, ['operation', 'message_id', 'text', 'carry_forward'], ['operation', 'message_id', 'text', 'carry_forward'])
+      if (typeof request.carry_forward !== 'boolean') throw new Error('participant_request_invalid')
+      return this.serial(async () => {
+        const message = await this.load(text(request.message_id))
+        await this.owners.authorize(caller, message.target, 'attention')
+        message.attention_notes.push({ author: { ...caller }, text: text(request.text), carry_forward: request.carry_forward as boolean, recorded_at: this.now() })
+        await this.save(message)
+        if (request.carry_forward) await this.deliver(message)
+        return { operation, communication: message, meaning: 'Attributed handling only; no scientific record, assignment or execution changed.' }
+      })
+    }
+    throw new Error('participant_communication_operation_invalid')
+  }
+
+  /** Only actual owner events chosen by the Host call this, not every tool completion. */
+  async reportOwnerEvent(input: { owner: string; operation_id: string; target: ParticipantTarget; body: string; references?: unknown[] }): Promise<ParticipantCommunication> {
+    return this.serial(async () => {
+      const author = { owner: text(input.owner), operation_id: text(input.operation_id) }
+      const id = participantDigest(author)
+      const immutable = { author, target: target(input.target), body: text(input.body), attention: 'next_input' as const, references: input.references ?? [] }
+      const existing = await this.records.load(id)
+      if (existing) {
+        assertMessage(existing, id)
+        if (existing.body_digest !== participantDigest(immutable)) throw new Error('participant_communication_operation_conflict')
+        await this.deliver(existing)
+        return existing
+      }
+      const message: ParticipantCommunication = { schema_version: 1, message_id: id, operation_id: input.operation_id,
+        body_digest: participantDigest(immutable), ...immutable, created_at: this.now(), deliveries: [], attention_notes: [] }
+      await this.save(message)
+      await this.deliver(message)
+      return message
+    })
+  }
+
+  private async deliver(message: ParticipantCommunication, reconcileOriginal = true): Promise<void> {
+    const recipient = await this.owners.resolve(message.target)
+    if (message.attention_notes.at(-1)?.carry_forward === false) return
+    const prior = recipient ? message.deliveries.filter((item) => item.target.executionId === recipient.executionId).at(-1) : undefined
+    if (prior?.outcome.state === 'accepted') {
+      if (message.awaiting_current_recipient) { delete message.awaiting_current_recipient; await this.save(message) }
+      return
+    }
+    // Ordinary correspondence remains inspectable, but is not a perpetual succession
+    // interruption. Explicit timely matters or a participant's carry-forward note
+    // stay eligible until their handling changes; no mandatory acknowledgement.
+    if (!prior && message.attention === 'normal' && message.attention_notes.at(-1)?.carry_forward !== true
+      && message.deliveries.some((item) => item.outcome.state === 'accepted')) return
+    if (!recipient || !recipient.acceptsInput) {
+      if (!message.awaiting_current_recipient) { message.awaiting_current_recipient = true; await this.save(message) }
+      return
+    }
+    if (prior?.outcome.state === 'uncertain') {
+      if (!reconcileOriginal) return
+      const outcome = await this.owners.reconcile(prior.target, prior.delivery_id,
+        prior.native_prepared === undefined ? undefined : { text: prior.presentation!, locator: prior.native_prepared })
+      // Missing retained evidence is never proof that the original input was not submitted.
+      if (outcome.state === 'accepted') { prior.outcome = outcome; delete message.awaiting_current_recipient; await this.save(message) }
+      return
+    }
+    const deliveryId = participantDigest({ message_id: message.message_id, execution_id: recipient.executionId })
+    const presentation = JSON.stringify({ kind: 'participant_communication', message_id: message.message_id,
+      author: message.author, target: message.target, body: message.body, references: message.references,
+      requested_attention: message.attention, prior_attention: message.attention_notes,
+      meaning: 'Attributed communication, not mathematical certification or a change of governing assignment.' })
+    const attempt: ParticipantCommunication['deliveries'][number] = { delivery_id: deliveryId, target: recipient, attempted_at: this.now(), presentation,
+      outcome: { state: 'uncertain' as const, reason: 'presentation_outcome_not_yet_reconciled' } as ParticipantInputOutcome }
+    // Intent is durable before the native mutation. A crash after submission must not duplicate input.
+    message.deliveries.push(attempt)
+    await this.save(message)
+    try { attempt.outcome = await this.owners.present(recipient, { deliveryId, text: presentation }, async locator => {
+      record(locator)
+      if (attempt.native_prepared !== undefined && participantCanonical(attempt.native_prepared) !== participantCanonical(locator)) {
+        throw new Error('participant_communication_prepared_input_changed')
+      }
+      attempt.native_prepared = structuredClone(locator)
+      await this.save(message)
+    }) }
+    catch { attempt.outcome = { state: 'uncertain', reason: 'presentation_reply_unavailable' } }
+    if (attempt.outcome.state === 'accepted') delete message.awaiting_current_recipient
+    await this.save(message)
+  }
+
+  /** Settles only previously attempted original input, including an old holder's
+   * attempt after responsibility moved. Pause and attention disposition cannot
+   * erase that outcome or require fresh cognitive presentation to recover it. */
+  async reconcileExecutionDeliveries(executionId: string): Promise<void> {
+    await this.serial(async () => {
+      for (const id of [...this.pending]) {
+        const message = await this.load(id)
+        let changed = false
+        for (const attempt of message.deliveries) {
+          if (attempt.target.executionId !== executionId || attempt.outcome.state !== 'uncertain') continue
+          const result = await this.owners.reconcile(attempt.target, attempt.delivery_id,
+            attempt.native_prepared === undefined ? undefined : { text: attempt.presentation!, locator: attempt.native_prepared })
+          if (result.state === 'accepted') { attempt.outcome = result; changed = true }
+        }
+        if (changed) await this.save(message)
+      }
+    })
+  }
+
+  async onParticipantInputOpportunity(executionId: string): Promise<void> {
+    await this.reconcileExecutionDeliveries(executionId)
+    await this.serial(async () => {
+      for (const id of [...this.pending]) {
+        const message = await this.load(id)
+        const recipient = await this.owners.resolve(message.target)
+        if (recipient?.executionId === executionId) await this.deliver(message, false)
+      }
+    })
+  }
+
+  async onResponsibilityChanged(responsibilityId: string): Promise<void> {
+    await this.serial(async () => {
+      for (const id of [...(this.continuing.get(responsibilityId) ?? [])]) {
+        const message = await this.load(id)
+        if (message.target.kind === 'responsibility' && message.target.id === responsibilityId) {
+          // Preserve the pending transition before resolution. A temporarily
+          // absent/restricted successor or failed owner read must not lose it.
+          if (!message.awaiting_current_recipient) { message.awaiting_current_recipient = true; await this.save(message) }
+          await this.deliver(message)
+        }
+      }
+    })
+  }
+}

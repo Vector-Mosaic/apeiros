@@ -1,0 +1,1399 @@
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { managedRegistrationAdmissionReady } from '../../../packages/codex-thread-core/dist/index.js'
+
+import type {
+  CodexExecutionObservation, DynamicToolCall, DynamicToolCallResult, DynamicToolSpec,
+  GoalEpochDiagnosticEvent, GoalEpochMaterializedIdentity, GoalEpochNativeMaterialObservation,
+  GoalEpochNativeMaterialCustodyOutcome, GoalEpochOperationContext, GoalEpochStopContext,
+  ManagedParticipantRequest, ManagedParticipantState, ManagedParticipantIdentity, ManagedParticipantMaterializedIdentity, ManagedParticipantActivationContent, CodexManagedParticipantBoundary,
+} from '../../../packages/codex-thread-core/dist/index.js'
+import type { RhObservationPosition } from '../../../packages/codex-remote-core/dist/rh-observation.js'
+import type { MissionHostConfig } from './config.js'
+import type { MissionExecutionObserver } from './execution-observer.js'
+import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
+import { missionLaunchContract, requireMissionHostSnapshot } from './mission-host.js'
+import { planOpeningDelivery } from './opening-delivery.js'
+import type { ParticipantNotifications } from './participant-notifications.js'
+import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './participant-directions.js'
+import { ParticipantOperationCustody, ParticipantResultCustody, type ParticipantOperationState } from './participant-results.js'
+import { ParticipantNativeOutputCustody } from './participant-native-output.js'
+import {
+  ParticipantStateStore, type ParticipantExecutionRecord, type ParticipantRole, type ParticipantClosedNativeCustody,
+} from './participant-state.js'
+
+type RecordRead = { record_kind: string; record_id: string; revision: number; payload_digest: string; document: JsonObject }
+
+/** One actual App Server and original native root per independent participant. */
+export interface ParticipantNativeExecution extends CodexManagedParticipantBoundary {
+  start(signal?: AbortSignal): Promise<void>
+  stop(): Promise<void>
+  waitForFatalBoundaryFence(): Promise<void>
+}
+
+export interface ParticipantBoundaryCallbacks {
+  onGoalEpochDiagnostic(event: GoalEpochDiagnosticEvent): void
+  onExecutionObservation(event: CodexExecutionObservation): RhObservationPosition | void
+  isIndependentDynamicToolRead(call: DynamicToolCall, context: GoalEpochOperationContext): boolean
+  onDynamicToolCall(call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult>
+  onNativeMaterialObserved(observation: GoalEpochNativeMaterialObservation, context: GoalEpochOperationContext): Promise<GoalEpochNativeMaterialCustodyOutcome | void>
+  onGoalTermination(context: GoalEpochStopContext): Promise<void>
+  onMissionFence(context: GoalEpochStopContext): Promise<void>
+  onManagedParticipantIdentityMaterialized(identity: ManagedParticipantMaterializedIdentity): Promise<ManagedParticipantActivationContent | void>
+  onParticipantInputOpportunity(identity: ManagedParticipantIdentity): void
+}
+
+export interface ParticipantBoundaryFactory {
+  create(workspaceRoot: string, callbacks: ParticipantBoundaryCallbacks): ParticipantNativeExecution
+}
+
+/** Operational restrictions are independent of scientific authority and proof state. */
+export interface ParticipantOperationalControl {
+  admit<T>(admission: () => Promise<T>): Promise<T>
+  settle<T>(settlement: () => Promise<T>): Promise<T>
+  blocked(): boolean
+  quotaSuspended(evidence: JsonObject): Promise<void>
+  refreshCapacity?(): Promise<void>
+  pauseOperationIdentity(): Promise<string | null>
+  changed(): void
+}
+
+export interface ParticipantToolOwners {
+  inspect(request: unknown, caller: ParticipantBinding): Promise<JsonObject>
+  communicate(request: unknown, caller: ParticipantBinding): Promise<JsonObject>
+  inputOpportunity(executionId: string): Promise<void>
+  reconcileInput(executionId: string): Promise<void>
+  responsibilityChanged(responsibilityId: string): Promise<void>
+  organizationChanged(event: { operationId: string; operation: string; changes: unknown[] }): Promise<JsonObject[]>
+  calculation(request: unknown, caller: ParticipantBinding, operationId: string): Promise<JsonObject>
+  stopCalculations(executionId: string, pauseOperationId: string): Promise<JsonObject>
+  calculationMaterials(executionId: string): Promise<JsonObject[]>
+  /** Existing exact independent-review and formal owners, with participant authority. */
+  formal(tool: string, request: unknown, caller: ParticipantBinding, signal: AbortSignal, operationId: string): Promise<JsonObject>
+  formalTools(): readonly DynamicToolSpec[]
+}
+
+function object(value: unknown, label: string): JsonObject {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Invalid ${label}`)
+  return value as JsonObject
+}
+function text(value: unknown, label: string): string {
+  if (typeof value !== 'string' || value.trim() !== value || value.length === 0) throw new Error(`Invalid ${label}`)
+  return value
+}
+function records(value: JsonObject): RecordRead[] {
+  if (!Array.isArray(value.records)) throw new Error('Organization owner omitted its records')
+  return value.records.map(item => {
+    const row = object(item, 'organization record')
+    if (!Number.isSafeInteger(row.revision) || Number(row.revision) < 1) throw new Error('Invalid organization revision')
+    return {
+      record_kind: text(row.record_kind, 'organization kind'), record_id: text(row.record_id, 'organization identity'),
+      revision: Number(row.revision), payload_digest: text(row.payload_digest, 'organization digest'),
+      document: object(row.document, 'organization document'),
+    }
+  })
+}
+function result(value: JsonObject): JsonObject { return object(value.result, 'original owner result') }
+function operationId(executionId: string, callId: string): string {
+  return createHash('sha256').update(`${executionId}\0${callId}`).digest('hex')
+}
+function wireError(error: unknown): JsonObject {
+  // Error messages may contain provider response or private paths. Retain the
+  // exception class in ordinary diagnostic state; the competent owner retains detail.
+  return { error_class: error instanceof Error ? error.name : 'UnknownError', outcome: 'unresolved' }
+}
+
+function operationalNativeReadback(value: ManagedParticipantState): JsonObject {
+  return { threadId: value.threadId, executionId: value.executionId, mode: value.mode,
+    freshness: value.freshness, observedAt: value.observedAt, readErrors: value.readErrors,
+    lifecycle: value.lifecycle, threadStatus: value.threadStatus, activeTurnId: value.activeTurnId,
+    latestTurn: value.latestTurn, goalStatus: value.goal?.status ?? null,
+    pendingOwnerOperations: value.pendingOwnerOperations, uncertainInputs: value.uncertainInputs,
+    commands: value.commands, commandCoverage: value.commandCoverage, control: value.control }
+}
+
+const ORGANIZATION_TOOL: DynamicToolSpec = {
+  type: 'function', name: 'rh_mission_organization',
+  description: 'Shared Mission organization owner. Begin with operation=usage and input={}. Read current responsibilities, assignments and actual participants; establish or revise work and transfer responsibility through exact revision-bound operations. Native parentage does not confer authority. Operations return their original operation_id; recover that exact outcome rather than repeating an uncertain effect. Creating an assignment requests bounded Host launch; dispatch and actual materialization are separately observable.',
+  inputSchema: { type: 'object', properties: { operation: { type: 'string' }, input: { type: 'object', additionalProperties: true } }, required: ['operation', 'input'], additionalProperties: false },
+}
+const PAGE_TOOL: DynamicToolSpec = {
+  type: 'function', name: 'rh_mission_page', description: 'Exact private continuation of this participant execution\'s large result or selected opening account. Copy handle and next_offset. A successor obtains its own authorized view; it does not inherit the predecessor\'s handles.',
+  inputSchema: { type: 'object', properties: { handle: { type: 'string' }, offset: { type: 'integer', minimum: 0 } }, required: ['handle', 'offset'], additionalProperties: false },
+}
+
+/**
+ * The single physical Host owns independently lived participants. Core alone owns
+ * current responsibility and admission. No Mission-wide epoch or terminal
+ * scientific checkpoint is used to schedule these lifetimes.
+ */
+export class ParticipantMissionHost {
+  private readonly state: ParticipantStateStore
+  private readonly pages: ParticipantResultCustody
+  private readonly operations: ParticipantOperationCustody
+  private readonly directions: ParticipantDirectionCustody
+  private readonly nativeOutputs: ParticipantNativeOutputCustody
+  private readonly pendingDirections = new Map<string, ParticipantDirectionRecord>()
+  private readonly activeDirections = new Set<string>()
+  private readonly directionsNotDispatchedHere = new Set<string>()
+  private missionTerminal: JsonObject | null = null
+  private readonly boundaries = new Map<string, ParticipantNativeExecution>()
+  private readonly work = new Map<string, Promise<void>>()
+  private readonly organization = new Map<string, RecordRead>()
+  private readonly inertRecoveries = new Set<string>()
+  private readonly starts = new Map<string, Promise<void>>()
+  private readonly nativeChanged = new Set<string>()
+  private readonly nativeCloseProofs = new Map<string, { basis: Omit<ParticipantClosedNativeCustody, 'closedAt'>; completed: ParticipantClosedNativeCustody | null }>()
+  private readonly calculationRegistrationHolds = new Map<string, Set<string>>()
+  private readonly activeToolCalls = new Map<string, { executionId: string; turnId: string; callId: string }>()
+  private wakeResolve: (() => void) | null = null
+  private stopping = false
+  private closing = false
+  private initialized = false
+  private failure: unknown = null
+  private toolOwners: ParticipantToolOwners | null = null
+  private control: ParticipantOperationalControl | null = null
+
+  constructor(
+    readonly config: MissionHostConfig,
+    readonly bridge: ParticipantMissionOwnerBridge,
+    private readonly boundaryFactory: ParticipantBoundaryFactory,
+    private readonly observer: MissionExecutionObserver | null = null,
+    stateStore?: ParticipantStateStore,
+    private readonly notifications: ParticipantNotifications | null = null,
+  ) {
+    this.state = stateStore ?? new ParticipantStateStore(path.join(config.runtimeDir, 'participants.json'), config.missionId)
+    this.pages = new ParticipantResultCustody(path.join(config.runtimeDir, 'participant-results'))
+    this.operations = new ParticipantOperationCustody(path.join(config.runtimeDir, 'participant-operations'), this.pages)
+    this.nativeOutputs = new ParticipantNativeOutputCustody(this.state, this.operations, id => this.boundaries.get(id))
+    this.directions = new ParticipantDirectionCustody(path.join(config.runtimeDir, 'participant-directions'), config.missionId)
+  }
+
+  installOwners(owners: ParticipantToolOwners, control: ParticipantOperationalControl): void {
+    if (this.initialized || this.toolOwners !== null) throw new Error('Participant owners are already installed')
+    this.toolOwners = owners
+    this.control = control
+  }
+
+  wake(): void { this.wakeResolve?.(); this.wakeResolve = null }
+
+  lookupExecution(executionId: string): ParticipantExecutionRecord | null {
+    return this.state.snapshot().executions[executionId] ?? null
+  }
+
+  executions(): ParticipantExecutionRecord[] { return Object.values(this.state.snapshot().executions) }
+  boundaryForExecution(executionId: string): ParticipantNativeExecution | null { return this.boundaries.get(executionId) ?? null }
+
+  collectNativeCodeMode(executionId: string): Promise<JsonObject> { return this.nativeOutputs.collect(executionId) }
+
+  nativeCodeModeCollections(executionId: string, after: string | null = null, pageSize = 64): JsonObject {
+    const execution = this.lookupExecution(executionId)
+    if (!execution || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 200) throw new Error('Invalid native output collection selection')
+    const keys = Object.keys(execution.nativeCodeModeCollections).sort().filter(key => after === null || key > after)
+    const selected = keys.slice(0, pageSize)
+    return { execution_id: executionId, collections: selected.map(key => ({ collection_key: key, ...execution.nativeCodeModeCollections[key] })),
+      next_after: keys.length > selected.length ? selected.at(-1) : null, coverage: 'current retained collection heads',
+      original_receipt_identity: 'sha256(execution_id + NUL + host-code-mode:collection_key:ordinal)',
+      read_original: { tool: 'rh_mission_organization', operation: 'original_operation', source_execution_id: executionId } }
+  }
+
+  async readNativeCodeModeReceipt(executionId: string, collectionKey: string, ordinal: number, caller: ParticipantBinding): Promise<JsonObject> {
+    const collection = this.lookupExecution(executionId)?.nativeCodeModeCollections[collectionKey]
+    if (!collection || !Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal > collection.ordinal) throw new Error('Unknown original native output selection')
+    const id = operationId(executionId, `host-code-mode:${collectionKey}:${ordinal}`)
+    const original = await this.readCalculationDemonstration(executionId, id, caller)
+    return { operation_id: id, source_execution_id: executionId, collection_key: collectionKey, ordinal,
+      original, custody_reference: { reference: `participant-operation:${executionId}#${id}`, identity: `sha256:${original.requestDigest}` } }
+  }
+
+  async readCalculationDemonstration(executionId: string, originalId: string, caller: ParticipantBinding): Promise<ParticipantOperationState> {
+    const original = this.lookupExecution(executionId)
+    if (!original?.nativeThreadId) throw new Error('Calculation demonstration has no retained original execution')
+    await this.bridge.readOrganization({ mode: 'inspect', kind: 'participant', id: original.participantId }, caller)
+    return this.operations.readAuthorized(originalId, this.binding(original), caller)
+  }
+
+  async withCalculationRegistration(caller: ParticipantBinding, originalId: string, register: () => Promise<JsonObject>): Promise<JsonObject> {
+    const execution = this.lookupExecution(caller.executionId)
+    const call = this.activeToolCalls.get(originalId)
+    if (!execution || execution.participantId !== caller.participantId || execution.nativeThreadId !== caller.nativeThreadId
+        || !call || call.executionId !== caller.executionId) throw new Error('Calculation registration has no actual current native call')
+    const boundary = this.boundaries.get(execution.executionId)
+    if (!boundary) throw new Error('Calculation registration native owner is unavailable')
+    const holds = this.calculationRegistrationHolds.get(execution.executionId) ?? new Set<string>()
+    let acquired = false
+    let previouslyHeld = true
+    try {
+      const ready = await this.requireControl().admit(async () => {
+        holds.add(originalId)
+        this.calculationRegistrationHolds.set(execution.executionId, holds)
+        const before = await boundary.readManagedParticipantState(caller.nativeThreadId)
+        if (before.freshness !== 'fresh' || before.control === null) throw new Error('Calculation admission state is unavailable')
+        previouslyHeld = before.control.held
+        const held = await boundary.holdManagedParticipant(caller.nativeThreadId)
+        acquired = true
+        return managedRegistrationAdmissionReady(held, call)
+      })
+      if (!ready) return { state: 'pending', operation_id: originalId,
+        reason: 'another_admitted_native_action_prevents_registration', registration_effect: 'none' }
+      // Source and retained-history examination keeps only this execution held.
+      // The calculation owner rechecks admission at its short final publication.
+      return await register()
+    } finally {
+      holds.delete(originalId)
+      if (holds.size === 0) this.calculationRegistrationHolds.delete(execution.executionId)
+      if (acquired && !previouslyHeld) {
+        await this.refreshExecutionAuthority(execution)
+        const native = await boundary.readManagedParticipantState(caller.nativeThreadId)
+        if (native.freshness === 'fresh' && native.lifecycle === 'active'
+            && !this.requireControl().blocked() && !this.stopping && ['continue', 'prepare'].includes(this.disposition(execution))
+            && !this.directionBlocks(execution) && !this.calculationRegistrationHolds.has(execution.executionId)) {
+          await boundary.releaseManagedParticipant(caller.nativeThreadId)
+        }
+      }
+    }
+  }
+
+  calculationRegistrationCurrent(caller: ParticipantBinding): boolean {
+    const execution = this.lookupExecution(caller.executionId)
+    return execution !== null && execution.participantId === caller.participantId
+      && execution.nativeThreadId === caller.nativeThreadId
+      && this.calculationRegistrationHolds.has(caller.executionId)
+      && !this.stopping && !this.closing && !this.requireControl().blocked()
+      && !this.directionBlocks(execution) && ['continue', 'prepare'].includes(this.disposition(execution))
+  }
+
+  /** A delivery is ordinary bounded I/O inside its already admitted tool call.
+   * It must observe restriction intent without waiting for that call to drain. */
+  calculationDeliveryMayProceed(caller: ParticipantBinding): boolean {
+    const execution = this.lookupExecution(caller.executionId)
+    return execution !== null && execution.participantId === caller.participantId
+      && execution.nativeThreadId === caller.nativeThreadId
+      && !this.stopping && !this.closing && !this.requireControl().blocked()
+      && !this.directionBlocks(execution) && ['continue', 'prepare'].includes(this.disposition(execution))
+  }
+
+  async retainFormalGrant(executionId: string, grant: JsonObject): Promise<void> {
+    const execution = this.lookupExecution(executionId)
+    if (!execution) throw new Error('Formal grant has no actual execution custody')
+    if (execution.formalGrant !== null && JSON.stringify(execution.formalGrant) !== JSON.stringify(grant)) throw new Error('Cannot replace an issued personal formal grant')
+    await this.updateExecution(executionId, { formalGrant: grant })
+  }
+
+  async freshOrganization(request: Parameters<ParticipantMissionOwnerBridge['readOrganization']>[0], binding?: ParticipantBinding): Promise<JsonObject> {
+    const output = await this.bridge.readOrganization(request, binding)
+    if (Array.isArray(output.records)) this.applyChanges({ changes: output.records })
+    return output
+  }
+
+  async initialize(): Promise<void> {
+    if (this.initialized) return
+    if (this.toolOwners === null || this.control === null) throw new Error('Participant owners must be installed before execution')
+    await this.state.load()
+    await this.reloadOrganization()
+    for (const record of await this.directions.pending()) this.pendingDirections.set(record.operation_id, record)
+    if (!this.organization.has(`responsibility:${this.config.missionId}.role1`)) {
+      if (this.executions().length > 0) throw new Error('Retained executions have lost their shared Mission organization')
+      await this.retainLegacyCustody()
+      const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
+      this.notifications?.observeScientificState(snapshot.current_state as unknown as JsonObject)
+      const contract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
+      const bootstrap = this.state.snapshot().bootstrapOperationId
+      const value = await this.bridge.executeOrganizationOperation({
+        operation_id: bootstrap, operation: 'bootstrap', input: {
+          participant_id: `participant-${bootstrap}`, launch_id: `launch-${bootstrap}`,
+          mandate: `${contract.objective}\nCurrent Mission purpose and inherited scientific position remain owned by the shared Mission; apply the release-bound Role1 instructions.`,
+          maintenance_scopes: [],
+        },
+      }, undefined, true)
+      this.applyChanges(value)
+    }
+    this.initialized = true
+  }
+
+  private async retainLegacyCustody(): Promise<void> {
+    let legacy: JsonObject
+    try {
+      const stat = await fs.promises.lstat(this.config.statePath)
+      if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Legacy Host custody is not a regular owner file')
+      legacy = object(JSON.parse(await fs.promises.readFile(this.config.statePath, 'utf8')), 'legacy Host custody')
+    } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error }
+    if (legacy.missionId !== this.config.missionId) throw new Error('Legacy Host custody belongs to another Mission')
+    const active = legacy.activeGoal === null ? null : object(legacy.activeGoal, 'legacy active Goal')
+    if (active && !['suspended', 'checkpointed'].includes(String(active.phase))) {
+      throw new Error('Legacy singleton execution requires its actual stopped-state reconciliation before organization activation')
+    }
+    const notices = Array.isArray(legacy.captureRecoveryRequired) ? legacy.captureRecoveryRequired : []
+    await this.state.update(state => {
+      for (const value of notices) {
+        const notice = object(value, 'legacy material custody notice')
+        const retained = { source: 'retained_legacy_host_custody', original: notice }
+        if (!state.materialCustodyFailures.some(item => JSON.stringify(item) === JSON.stringify(retained))) state.materialCustodyFailures.push(retained)
+      }
+    })
+  }
+
+  private replaceOrganization(value: JsonObject): void {
+    if (value.mission_id !== this.config.missionId) throw new Error('Organization belongs to another Mission')
+    this.organization.clear()
+    for (const row of records(value)) this.organization.set(`${row.record_kind}:${row.record_id}`, row)
+  }
+
+  private async reloadOrganization(): Promise<void> {
+    const collected: RecordRead[] = []
+    let after: [string, string] | undefined
+    const seen = new Set<string>()
+    do {
+      const page = await this.bridge.readOrganization({ mode: 'list', ...(after ? { after } : {}) })
+      if (page.mission_id !== this.config.missionId) throw new Error('Organization page belongs to another Mission')
+      collected.push(...records(page))
+      if (page.next_after === null || page.next_after === undefined) break
+      if (!Array.isArray(page.next_after) || page.next_after.length !== 2 || page.next_after.some(v => typeof v !== 'string')) throw new Error('Organization page cursor is invalid')
+      const key = JSON.stringify(page.next_after)
+      if (seen.has(key)) throw new Error('Organization page cursor did not advance')
+      seen.add(key)
+      after = page.next_after as [string, string]
+    } while (true)
+    this.replaceOrganization({ mission_id: this.config.missionId, records: collected })
+  }
+
+  private applyChanges(value: JsonObject): void {
+    if (!Array.isArray(value.changes)) return
+    for (const row of records({ records: value.changes })) {
+      const key = `${row.record_kind}:${row.record_id}`
+      const prior = this.organization.get(key)
+      if (prior && prior.revision > row.revision) continue
+      if (prior && prior.revision === row.revision && prior.payload_digest !== row.payload_digest) throw new Error('Organization revision changed content')
+      this.organization.set(key, row)
+      if (row.record_kind === 'responsibility') void this.toolOwners?.responsibilityChanged(row.record_id).catch(error => this.fail(error))
+    }
+    this.wake()
+  }
+
+  private row(kind: string, id: string): RecordRead {
+    const row = this.organization.get(`${kind}:${id}`)
+    if (!row) throw new Error(`Organization omitted required ${kind}`)
+    return row
+  }
+
+  private binding(execution: ParticipantExecutionRecord): ParticipantBinding {
+    return { participantId: execution.participantId, executionId: execution.executionId, nativeThreadId: text(execution.nativeThreadId, 'native participant identity') }
+  }
+
+  private async updateExecution(id: string, update: Partial<ParticipantExecutionRecord>): Promise<void> {
+    await this.state.update(state => {
+      const existing = state.executions[id]
+      if (!existing) throw new Error('Unknown execution identity')
+      state.executions[id] = { ...existing, ...update, updatedAt: new Date().toISOString() }
+    })
+  }
+
+  private fail(error: unknown): void { this.failure ??= error; this.wake() }
+
+  private queue(key: string, action: () => Promise<void>): void {
+    if (this.work.has(key)) return
+    const promise = action().catch(error => {
+      if (error instanceof Error && error.message === 'participant_execution_paused') return
+      this.fail(error)
+    }).finally(() => { this.work.delete(key) })
+    this.work.set(key, promise)
+  }
+
+  private async constructRequest(launch: RecordRead, executionId: string, workspaceRoot: string): Promise<{
+    request: ManagedParticipantRequest; role: ParticipantRole; responsibilityId: string; assignmentId: string | null; portions: Array<{ handle: string; text: string }>
+  }> {
+    const participant = this.row('participant', text(launch.document.participant_id, 'launch participant')).document
+    const role = text(participant.role, 'participant role') as ParticipantRole
+    if (!['role1', 'executive', 'researcher', 'helper', 'advisory', 'candidate_a1_reviewer', 'admission_reviewer', 'admitter'].includes(role)) throw new Error('Unrecognized participant role')
+    const responsibilityId = text(participant.responsibility_id, 'participant responsibility')
+    const assignmentId = participant.assignment_id === null ? null : text(participant.assignment_id, 'participant assignment')
+    const target = this.row(text(launch.document.target_kind, 'launch target kind'), text(launch.document.target_id, 'launch target')).document
+    const instruction = text(assignmentId === null ? target.mandate : target.instructions, 'assigned scientific purpose')
+    const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
+    const contract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
+    const continuity = {
+      schema_version: 'workstation_control.rh_participant_continuity.v1',
+      participant_id: participant.record_id, execution_id: executionId, role,
+      responsibility_id: responsibilityId, assignment_id: assignmentId, launch_id: launch.record_id,
+      launch_purpose: launch.document.purpose, authority_state: launch.document.purpose === 'succession' ? 'preparing' : 'pending_materialization',
+      operational_effect_on_mathematics: 'none',
+      authority_meaning: 'Actual authority is checked by the shared owner on every operation. Preparation does not appoint a successor; native root status does not confer Mission-wide permission.',
+      material_custody_failures: this.state.snapshot().materialCustodyFailures,
+    }
+    // Executive inheritance is the selected scientific account. A subordinate
+    // receives its actual assignment and exact source handles, not an automatic
+    // copy of its supervisor's entire conversation or a reviewer's conclusion.
+    const executive = role === 'role1' || role === 'executive'
+    const opening = executive
+      ? planOpeningDelivery(snapshot.executive_orientation as unknown as JsonObject, continuity, workspaceRoot)
+      : { initialContextText: JSON.stringify({ participant_continuity: continuity, assignment: target,
+          scientific_read: { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } },
+          meaning: 'The assignment is an attributed request, not mathematical authority. Shared scientific records remain available through deliberate exact reads.' }), portions: [] }
+    const instructionRoot = path.join(this.config.repoRoot, 'docs', 'systems', 'mathematical_research', 'Instructions')
+    const specialist = ['candidate_a1_reviewer', 'admission_reviewer', 'admitter'].includes(role)
+    const rolePath = executive ? ['executive', role === 'executive' ? 'investigation' : role] : []
+    const targetPath = path.join(instructionRoot, ...rolePath)
+    const stat = await fs.promises.lstat(path.join(targetPath, 'AGENTS.md'))
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Participant scientific instruction owner is missing')
+    const roleSources = executive ? [] : specialist ? ['Restricted_Review.md'] : role === 'helper' ? ['Helper.md']
+      : role === 'advisory' ? ['Researcher.md', 'Grounding_Discovery_And_Capabilities.md'] : ['Researcher.md']
+    const roleInstructions: string[] = []
+    for (const source of roleSources) {
+      const file = path.join(instructionRoot, source)
+      const fileStat = await fs.promises.lstat(file)
+      if (!fileStat.isFile() || fileStat.isSymbolicLink()) throw new Error('Participant role source is not a regular release file')
+      roleInstructions.push(`Complete canonical role source: ${file}\n${await fs.promises.readFile(file, 'utf8')}`)
+    }
+    const mode = role === 'helper' || role === 'advisory' || specialist ? 'turn' : 'goal'
+    const tools: DynamicToolSpec[] = [
+      ORGANIZATION_TOOL,
+      { type: 'function', name: 'rh_mission', description: 'Role-authorized scientific Mission owner. Begin with operation=usage,input={}. Direct contribution is distinct from revision of maintained shared understanding. The shared owner resolves your current responsibility; original native lineage is not permission. Scientific checkpoint is not a terminal or suspension mechanism.', inputSchema: this.config.missionModelProjection.inputSchema },
+      { type: 'function', name: 'rh_mission_research_read', description: 'Shared scientific discovery and exact-source reading. Begin with mode=usage. Reads do not confer scientific writing or directing authority.', inputSchema: this.config.researchReadRequestSchema },
+      PAGE_TOOL, { ...PAGE_TOOL, name: 'rh_mission_research_read_page' },
+      { type: 'function', name: 'rh_mission_inspect', description: 'Inspect authorized responsibilities, participants, expressed activity and exact retained content. Begin with mode=usage. Projections and messages are evidence with stated coverage; absence is not a conclusion about hidden reasoning or unseen work.', inputSchema: { type: 'object', additionalProperties: true } },
+      { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or the current holder of a continuing responsibility. Begin with mode=usage. A queued or accepted delivery is not proof of comprehension or resolution; direction is a separate owner operation.', inputSchema: { type: 'object', additionalProperties: true } },
+      ...(this.toolOwners?.formalTools() ?? []),
+    ]
+    return {
+      role, responsibilityId, assignmentId, portions: [...opening.portions],
+      request: {
+        executionId, mode, objective: instruction,
+        developerInstructions: [
+          ...roleInstructions,
+          'Apply the release-bound RH scientific hierarchy to your authenticated continuing responsibility. Do not substitute repository engineering procedures for mathematical research.',
+          'The initial scientific account and assignment arrive as owner data, not developer instructions. Their availability is not evidence that you have read or understood them.',
+          'Use rh_mission_organization for independently hosted delegation and exact responsibility transitions. Native root parentage is preserved and gives no additional authority; unmanaged native spawning is unavailable.',
+          'Your current account, model and actual available resources are unchanged. There is no newly imposed arbitrary worker count. Work within current authority, actual capacity and the accepted scientific compute rule.',
+          'A retiring or preparing participant cannot direct work merely because its context still exists. Contributions, maintained understanding and current commitments have their distinct owner permissions. Preserve exact original operation identities after uncertain replies.',
+          'Use exact private pages for selected opening portions and large results. A descriptor, unread portion or partial page is not examined mathematics. Shared scientific reads can deliberately expand beyond inherited selection.',
+        ].join('\n'),
+        instructionHierarchy: { authorityRoot: instructionRoot, targetPath },
+        initialContextText: `${opening.initialContextText}\nActual assigned purpose:\n${JSON.stringify({ instructions: instruction })}`,
+        ...(mode === 'turn' ? { initialInput: { deliveryId: `initial-${executionId}`, text: instruction } } : {}),
+        dynamicTools: tools, environments: [{ environmentId: 'local', cwd: workspaceRoot }], selectedCapabilities: contract.selectedCapabilities,
+      },
+    }
+  }
+
+  private async launch(launch: RecordRead): Promise<void> {
+    if (!this.control) throw new Error('Operational owner unavailable')
+    const existing = this.executions().find(execution => execution.launchId === launch.record_id)
+    if (existing) return
+    const executionId = randomUUID()
+    const dispatchId = randomUUID()
+    const workspaceRoot = path.join(this.config.goalsRoot, `participant-${executionId}`)
+    const built = await this.constructRequest(launch, executionId, workspaceRoot)
+    const dispatchOperationId = operationId(executionId, 'authorize-dispatch')
+    const dispatchRequest = { operation_id: dispatchOperationId, operation: 'authorize_dispatch', input: {
+      launch_id: launch.record_id, expected_revision: launch.revision, expected_payload_digest: launch.payload_digest, dispatch_id: dispatchId,
+    } }
+    let execution: ParticipantExecutionRecord | null = null
+    await this.control.admit(async () => {
+      if (this.executions().some(item => item.launchId === launch.record_id)) return
+      const now = new Date().toISOString()
+      execution = {
+        participantId: text(launch.document.participant_id, 'launch participant'), executionId, nativeThreadId: null, nativeCustodyId: null, nativeCodeModeCollections: {}, closedNativeCustodies: {},
+        launchId: launch.record_id, dispatchId, responsibilityId: built.responsibilityId, assignmentId: built.assignmentId,
+        role: built.role, workspaceRoot, phase: 'dispatch_prepared', request: built.request,
+        originalOperationId: dispatchOperationId, dispatchRequest, formalGrant: null, observationIncarnations: [], openingPortions: built.portions, disposition: 'prepare',
+        failure: null, lastNativeState: null, createdAt: now, updatedAt: now,
+      }
+      // Save the exact owner request before dispatch admission. A crash after
+      // Core commit but before its reply recovers that same original operation.
+      await this.state.update(state => { state.executions[executionId] = execution! })
+      await this.reconcileDispatch(execution)
+    })
+    const admitted = this.lookupExecution(executionId)
+    if (admitted?.phase !== 'dispatch_authorized') return
+    await this.startExecution(admitted, false)
+  }
+
+  private async reconcileDispatch(execution: ParticipantExecutionRecord): Promise<void> {
+    // Launch and recovery can queue this action from the same prepared snapshot.
+    // Admission is serialized, but native materialization proceeds after that
+    // admission releases. Re-read custody inside admission before replaying the
+    // original request so an older queued action cannot regress a later phase.
+    const current = this.lookupExecution(execution.executionId)
+    if (current?.phase !== 'dispatch_prepared') return
+    execution = current
+    const request = execution.dispatchRequest as unknown as Parameters<ParticipantMissionOwnerBridge['executeOrganizationOperation']>[0]
+    const admitted = await this.retainedOrganizationOperation(request)
+    this.applyChanges(admitted)
+    if (result(admitted).disposition !== 'dispatch') {
+      await this.updateExecution(execution.executionId, { phase: 'retired' })
+      return
+    }
+    await this.refreshExecutionAuthority(execution)
+    const built = await this.constructRequest(this.row('launch', execution.launchId), execution.executionId, execution.workspaceRoot)
+    await this.updateExecution(execution.executionId, { phase: 'dispatch_authorized', request: built.request, openingPortions: built.portions })
+  }
+
+  private async retainedOrganizationOperation(request: Parameters<ParticipantMissionOwnerBridge['executeOrganizationOperation']>[0]): Promise<JsonObject> {
+    const original = await this.bridge.readOrganization({ mode: 'original_operation', id: request.operation_id })
+    if (original.state === 'organization_operation_recorded') {
+      const command = object(original.original_command_result, 'original organization command')
+      const envelope = object(command.result, 'original organization result')
+      const receipt = object(envelope.organization, 'original organization receipt')
+      return { status: 'completed', operation_id: request.operation_id, operation: request.operation,
+        result: receipt.result, changes: receipt.changes ?? envelope.changes ?? [], replayed: true }
+    }
+    return this.bridge.executeOrganizationOperation(request, undefined, true)
+  }
+
+  private async materialized(executionId: string, identity: ManagedParticipantMaterializedIdentity | { threadId: string }): Promise<ManagedParticipantActivationContent | void> {
+    const execution = this.lookupExecution(executionId)
+    if (!execution) throw new Error('Materialized participant has no durable dispatch')
+    const threadId = text(identity.threadId, 'materialized native identity')
+    if (execution.nativeThreadId !== null && execution.nativeThreadId !== threadId) throw new Error('One dispatch materialized twice')
+    if ('custodyId' in identity) this.boundaries.get(executionId)?.restoreClosedManagedCustody(threadId,
+      Object.values(execution.closedNativeCustodies), execution.nativeCustodyId === identity.custodyId ? null : execution.nativeCustodyId)
+    await this.updateExecution(executionId, { nativeThreadId: threadId, phase: 'materialized',
+      nativeCustodyId: 'custodyId' in identity ? text(identity.custodyId, 'physical native custody') : execution.nativeCustodyId })
+    await this.requireControl().settle(async () => {
+      const committed = await this.retainedOrganizationOperation({ operation_id: operationId(executionId, 'bind-materialization'), operation: 'bind_materialization', input: {
+        launch_id: execution.launchId, dispatch_id: execution.dispatchId, execution_id: executionId, native_thread_id: threadId,
+      } })
+      this.applyChanges(committed)
+    })
+    // An idempotent bind returns the ORIGINAL outcome. Refresh current target
+    // authority before activation; a later withdrawal must still reach it.
+    await this.refreshExecutionAuthority(execution)
+    const disposition = this.disposition({ ...execution, nativeThreadId: threadId })
+    if (!['prepare', 'continue', 'suspend', 'stop'].includes(String(disposition))) throw new Error('Unknown actual materialization disposition')
+    await this.updateExecution(executionId, { disposition: disposition as ParticipantExecutionRecord['disposition'] })
+    let activation: ManagedParticipantActivationContent | undefined
+    if ('activation' in identity && identity.activation === 'initial') {
+      const target = this.row(execution.assignmentId === null ? 'responsibility' : 'assignment', execution.assignmentId ?? execution.responsibilityId).document
+      const currentObjective = text(execution.assignmentId === null ? target.mandate : target.instructions, 'current activation purpose')
+      if (currentObjective !== execution.request.objective) {
+        const built = await this.constructRequest(this.row('launch', execution.launchId), executionId, execution.workspaceRoot)
+        await this.updateExecution(executionId, { request: built.request, openingPortions: built.portions })
+        activation = { objective: built.request.objective, initialContextText: built.request.initialContextText, initialInput: built.request.initialInput }
+      }
+    }
+    const refreshed = this.lookupExecution(executionId)!
+    await this.pages.registerOpening(refreshed.openingPortions, { participantId: execution.participantId, executionId, nativeThreadId: threadId }, operationId(executionId, 'opening'))
+    if (!this.inertRecoveries.has(executionId) && !('activation' in identity && identity.activation === 'recover')
+        && (disposition === 'stop' || disposition === 'suspend' || this.control?.blocked() || this.stopping)) {
+      // Throwing here prevents first model activation. Physical creation is
+      // already bound and remains recoverable; this is not noncreation.
+      throw new Error('Participant materialized under a later execution restriction')
+    }
+    return activation
+  }
+
+  private callbacks(executionId: string): ParticipantBoundaryCallbacks {
+    return {
+      onGoalEpochDiagnostic: event => { void this.diagnostic(executionId, event).catch(error => this.fail(error)) },
+      onExecutionObservation: event => this.observer?.observe(event, executionId),
+      isIndependentDynamicToolRead: call => ['rh_mission_research_read', 'rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_inspect'].includes(call.tool),
+      onDynamicToolCall: (call, context) => this.tool(executionId, call, context),
+      onNativeMaterialObserved: (observation, context) => this.capture(executionId, observation, context),
+      onGoalTermination: context => this.terminated(executionId, context),
+      onMissionFence: async context => { await this.updateExecution(executionId, { phase: 'unknown', failure: { reason: context.reason } }); this.fail(new Error('Participant boundary reported a shared Mission fence')) },
+      onManagedParticipantIdentityMaterialized: identity => this.materialized(executionId, identity),
+      onParticipantInputOpportunity: () => { this.nativeChanged.add(executionId); void this.toolOwners?.inputOpportunity(executionId).catch(error => this.fail(error)); this.wake() },
+    }
+  }
+
+  private startExecution(execution: ParticipantExecutionRecord, recovery: boolean, inert = false): Promise<void> {
+    const existing = this.starts.get(execution.executionId)
+    if (existing) return existing
+    // Reserve synchronously before the first filesystem/native await. Launch and
+    // recovery are separate triggers for the same one materialization operation.
+    const starting = Promise.resolve().then(() => this.startExecutionOnce(execution, recovery, inert))
+    this.starts.set(execution.executionId, starting)
+    void starting.finally(() => { if (this.starts.get(execution.executionId) === starting) this.starts.delete(execution.executionId) }).catch(() => undefined)
+    return starting
+  }
+
+  private async startExecutionOnce(execution: ParticipantExecutionRecord, recovery: boolean, inert = false): Promise<void> {
+    if (this.boundaries.has(execution.executionId)) return
+    if (!inert && (this.directionBlocks(execution) || this.stopping || this.requireControl().blocked())) return
+    if (execution.phase === 'dispatch_authorized') {
+      await fs.promises.mkdir(execution.workspaceRoot, { recursive: true, mode: 0o700 })
+      const stat = await fs.promises.lstat(execution.workspaceRoot)
+      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Participant workspace custody changed')
+    }
+    if (this.observer && !execution.observationIncarnations.includes(this.observer.incarnation)) {
+      await this.updateExecution(execution.executionId, { observationIncarnations: [...execution.observationIncarnations, this.observer.incarnation] })
+    }
+    const boundary = this.boundaryFactory.create(execution.workspaceRoot, this.callbacks(execution.executionId))
+    this.boundaries.set(execution.executionId, boundary)
+    await boundary.start()
+    try {
+      if (inert) this.inertRecoveries.add(execution.executionId)
+      if (recovery) {
+        // An uncertain thread/start is reconciled by its dedicated workspace and
+        // exact request before any further start. Absence is reported by the native owner.
+        if (execution.nativeThreadId === null) {
+          const actual = await boundary.findMaterializedManagedParticipant(execution.request)
+          if (actual !== null) await this.materialized(execution.executionId, actual)
+        }
+        const current = this.lookupExecution(execution.executionId)!
+        if (current.nativeThreadId !== null) {
+          const recovered = await boundary.recoverManagedParticipant(current.nativeThreadId, current.request)
+          if (await this.recordNativeCompletion(this.lookupExecution(execution.executionId)!, recovered)) return
+          if (inert || this.control?.blocked() || this.stopping || ['stop', 'suspend'].includes(this.disposition(this.lookupExecution(execution.executionId)!))) {
+            await this.updateExecution(execution.executionId, { phase: 'suspending', lastNativeState: operationalNativeReadback(recovered) })
+            return
+          }
+          await boundary.resumeManagedParticipant(current.nativeThreadId, current.request)
+        } else {
+          if (inert) {
+            await boundary.stop()
+            this.boundaries.delete(execution.executionId)
+            await this.updateExecution(execution.executionId, { phase: 'dispatch_authorized' })
+            return
+          }
+          await this.updateExecution(execution.executionId, { phase: 'starting' })
+          await boundary.startManagedParticipant(current.request)
+        }
+      } else {
+        await this.updateExecution(execution.executionId, { phase: 'starting' })
+        await boundary.startManagedParticipant(execution.request)
+      }
+      const current = this.lookupExecution(execution.executionId)!
+      const actual = await boundary.readManagedParticipantState(text(current.nativeThreadId, 'started execution'))
+      if (await this.recordNativeCompletion(current, actual)) return
+      if (actual.freshness !== 'fresh') {
+        await this.updateExecution(execution.executionId, { phase: 'unknown', lastNativeState: operationalNativeReadback(actual) })
+        return
+      }
+      if (actual.lifecycle === 'parking' || actual.lifecycle === 'suspended' || this.requireControl().blocked()) {
+        await this.parkExecution(current, boundary, 'operator_stop', await this.executionStopIdentity(current))
+        return
+      }
+      if (current.request.mode === 'goal' && actual.goal?.status !== 'active' && actual.goal?.status !== 'blocked') {
+        await this.updateExecution(execution.executionId, { phase: 'unknown', lastNativeState: operationalNativeReadback(actual),
+          failure: { reason: 'native_goal_not_active_after_materialization', actual_goal_status: actual.goal?.status ?? null } })
+        return
+      }
+      await this.updateExecution(execution.executionId, { phase: 'running', failure: null })
+      await this.reportExecution(current, 'running')
+    } catch (error) {
+      const current = this.lookupExecution(execution.executionId)!
+      await this.updateExecution(execution.executionId, { phase: 'unknown', failure: wireError(error) })
+      // Do not cancel or retry an unknown launch. Existing exact materialization
+      // and a current suspend/stop disposition are reconciled by the next cycle.
+      if (current.nativeThreadId !== null && (current.disposition === 'stop' || current.disposition === 'suspend' || this.control?.blocked() || this.stopping)) return
+      throw error
+    } finally { this.inertRecoveries.delete(execution.executionId) }
+  }
+
+  private resumeExistingExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void> {
+    const existing = this.starts.get(execution.executionId)
+    if (existing) return existing
+    const resuming = Promise.resolve().then(async () => {
+      if (this.directionBlocks(execution) || this.stopping || this.requireControl().blocked()) return
+      const before = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'resume identity'))
+      if (await this.recordNativeCompletion(execution, before)) return
+      await boundary.resumeManagedParticipant(text(execution.nativeThreadId, 'resume identity'), execution.request)
+      const actual = await boundary.readManagedParticipantState(execution.nativeThreadId!)
+      if (await this.recordNativeCompletion(execution, actual)) return
+      if (actual.freshness === 'fresh' && actual.lifecycle === 'active' && (actual.mode === 'turn' || ['active', 'blocked'].includes(actual.goal?.status ?? ''))) {
+        await this.updateExecution(execution.executionId, { phase: 'running', lastNativeState: operationalNativeReadback(actual) })
+        await this.reportExecution(execution, 'running')
+      } else await this.updateExecution(execution.executionId, { phase: 'unknown', lastNativeState: operationalNativeReadback(actual) })
+    })
+    this.starts.set(execution.executionId, resuming)
+    void resuming.finally(() => { if (this.starts.get(execution.executionId) === resuming) this.starts.delete(execution.executionId) }).catch(() => undefined)
+    return resuming
+  }
+
+  private authenticated(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): ParticipantExecutionRecord {
+    const execution = this.lookupExecution(executionId)
+    if (!execution || execution.nativeThreadId === null || call.threadId !== execution.nativeThreadId ||
+        context.rootThreadId !== execution.nativeThreadId || context.callerThreadId !== call.threadId ||
+        context.turnId !== call.turnId || context.parentThreadId !== null || context.depth !== 0 ||
+        (context as GoalEpochOperationContext & { executionId?: string }).executionId !== executionId) {
+      throw new Error('Dynamic caller is not the exact Host-authenticated participant execution')
+    }
+    return execution
+  }
+
+  private async tool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> {
+    const execution = this.authenticated(executionId, call, context)
+    const binding = this.binding(execution)
+    const originalId = operationId(executionId, call.callId)
+    const originalRequest = { tool: call.tool, arguments: call.arguments }
+    const argumentsObject = call.arguments !== null && typeof call.arguments === 'object' && !Array.isArray(call.arguments)
+      ? call.arguments as JsonObject : {}
+    const readOnly = ['rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_research_read', 'rh_mission_inspect'].includes(call.tool)
+      || (call.tool === 'rh_mission' && ['usage', 'orient', 'retrieve'].includes(String(argumentsObject.operation)))
+      || (call.tool === 'rh_mission_organization' && ['usage', 'read', 'list', 'original_operation'].includes(String(argumentsObject.operation)))
+      || (call.tool === 'rh_mission_message' && ['usage', 'read', 'list'].includes(String(argumentsObject.operation)))
+      || (['rh_mission_a1_review', 'rh_mission_admission'].includes(call.tool) && ['usage', 'retrieve'].includes(String(argumentsObject.mode)))
+    let output: JsonObject
+    let admittedRequestDigest: string | null = null
+    let responseRecorded = false
+    try {
+      if (!readOnly) {
+        const original = await this.operations.begin(originalId, binding, originalRequest)
+        if (original.state === 'completed') {
+          return { success: original.success ?? true, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(object(original.response, 'original participant response'), binding, originalId)) }] }
+        }
+        if (original.state === 'pending') {
+          return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'outcome_unresolved', operation_id: originalId,
+            owner_read: { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: originalId } } },
+            meaning: 'The exact call was already admitted. No repeat effect was issued; recover its original owner outcome.' }) }] }
+        }
+        admittedRequestDigest = original.requestDigest
+      }
+      if (call.tool === 'rh_mission_page' || call.tool === 'rh_mission_research_read_page') {
+        output = await this.pages.read(call.arguments as { handle: string; offset: number }, binding)
+      } else if (call.tool === 'rh_mission_research_read') {
+        output = await this.bridge.executeParticipantResearchRead(call.arguments, binding, context.signal, { cursor_mac_key: this.state.snapshot().queryCursorKey })
+      } else if (call.tool === 'rh_mission_inspect') {
+        output = await this.requireTools().inspect(call.arguments, binding)
+      } else if (call.tool === 'rh_mission_message') {
+        output = await this.requireTools().communicate(call.arguments, binding)
+      } else if (call.tool === 'rh_mission_calculation') {
+        const action = object(call.arguments, 'calculation request').action
+        const dispatch = () => this.requireTools().calculation(call.arguments, binding, originalId)
+        this.activeToolCalls.set(originalId, { executionId, turnId: text(call.turnId, 'native registration turn'), callId: call.callId })
+        try {
+          output = ['write', 'interrupt', 'terminate'].includes(String(action))
+            ? await this.requireControl().admit(dispatch) : await dispatch()
+        } finally { this.activeToolCalls.delete(originalId) }
+      } else if (call.tool === 'rh_mission_organization') {
+        const request = object(call.arguments, 'organization request')
+        const operation = text(request.operation, 'organization operation')
+        const input = object(request.input, 'organization operation input')
+        if (operation === 'read' || operation === 'list' || operation === 'usage') {
+          output = await this.bridge.readOrganization({ ...input, mode: operation } as Parameters<ParticipantMissionOwnerBridge['readOrganization']>[0], binding, context.signal)
+        } else if (operation === 'original_operation') {
+          const requestedId = text(input.operation_id, 'original operation identity')
+          let own: Awaited<ReturnType<ParticipantOperationCustody['read']>> | null = null
+          try {
+            if (input.source_execution_id !== undefined) {
+              own = await this.readCalculationDemonstration(text(input.source_execution_id, 'original source execution'), requestedId, binding)
+            } else own = await this.operations.read(requestedId, binding)
+          }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+          if (own?.state === 'completed' && own.success !== false) output = { operation_id: requestedId, status: 'completed', original_response: own.response, original_success: own.success,
+            custody_reference: { reference: `participant-operation:${own.binding.executionId}#${requestedId}`, identity: `sha256:${own.requestDigest}` } }
+          else {
+            const original = await this.bridge.originalParticipantOperation(requestedId, binding, context.signal)
+            // Core authenticates current inspection of the original author before
+            // returning this binding. Preserve that author and issue fresh pages
+            // for this recipient; never reuse the predecessor's private handle.
+            if (original.original_binding !== null && original.original_binding !== undefined) {
+              const origin = object(original.original_binding, 'original participant binding')
+              const originalBinding = { participantId: text(origin.participant_id, 'original participant'), executionId: text(origin.execution_id, 'original execution'), nativeThreadId: text(origin.native_thread_id, 'original native thread') }
+              try { own = await this.operations.readAuthorized(requestedId, originalBinding, binding) }
+              catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+            }
+            output = own?.state === 'completed'
+              ? { ...original, status: 'completed', original_response: own.response, original_success: own.success, response_custody: 'exact_host_retained_response',
+                custody_reference: { reference: `participant-operation:${own.binding.executionId}#${requestedId}`, identity: `sha256:${own.requestDigest}` } }
+              : original
+          }
+        } else {
+          output = await this.changeOrganization({ operation_id: originalId, operation, input }, binding, context.signal)
+        }
+      } else if (call.tool === 'rh_mission') {
+        const raw = object(call.arguments, 'scientific request')
+        if (raw.operation === 'checkpoint') throw new Error('Scientific checkpoint is not a participant lifecycle operation')
+        const request = { schema_version: 'mathematical_research.mission_semantic_request.v1', ...raw }
+        const read = raw.operation === 'orient' || raw.operation === 'retrieve' || raw.operation === 'usage'
+        const action = () => this.bridge.executeParticipantSemanticOperation(request, binding, context.signal, { cursor_mac_key: this.state.snapshot().queryCursorKey }, undefined, undefined, originalId)
+        output = read ? await action() : await this.requireControl().admit(action)
+      } else {
+        output = await this.requireControl().admit(() => this.requireTools().formal(call.tool, call.arguments, binding, context.signal, originalId))
+      }
+      if (call.tool === 'rh_mission_calculation' && admittedRequestDigest !== null) output = { ...output,
+        custody_reference: { reference: `participant-operation:${executionId}#${originalId}`, identity: `sha256:${admittedRequestDigest}` } }
+      const success = output.error === null || output.error === undefined
+      if (!readOnly) { await this.operations.complete(originalId, binding, originalRequest, output, success); responseRecorded = true }
+      if (call.tool === 'rh_mission') this.notifications?.observeSemanticResult(output)
+      return { success, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(output, binding, originalId)) }] }
+    } catch (error) {
+      // An error result does not imply a previously admitted write failed to
+      // commit. The original identity is always returned for owner reconciliation.
+      const response: JsonObject = { status: 'not_confirmed', operation_id: originalId, error: wireError(error),
+        meaning: 'Recover the exact original owner operation before repeating an effect. This response is not proof of noncommit.' }
+      if (admittedRequestDigest !== null && !responseRecorded) {
+        try { await this.operations.complete(originalId, binding, originalRequest, response, false) }
+        catch { response.response_custody = 'unconfirmed' }
+      }
+      return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify(response) }] }
+    }
+  }
+
+  private scopeIncludes(execution: ParticipantExecutionRecord, kind: string, id: string): boolean {
+    if (kind === 'participant') return execution.participantId === id
+    let next: string | null = kind === 'assignment' ? execution.assignmentId : execution.responsibilityId
+    const seen = new Set<string>()
+    while (next !== null) {
+      if (next === id) return true
+      if (seen.has(next)) throw new Error('Continuing work ancestry is cyclic')
+      seen.add(next)
+      const record = this.organization.get(`${kind}:${next}`)
+      if (!record) return false
+      const parent = record.document[kind === 'assignment' ? 'parent_assignment_id' : 'parent_responsibility_id']
+      next = parent === null ? null : text(parent, 'continuing work parent')
+    }
+    return false
+  }
+
+  private directionBlocks(execution: ParticipantExecutionRecord, exceptOperation?: string): boolean {
+    for (const pending of this.pendingDirections.values()) {
+      if (pending.operation_id === exceptOperation) continue
+      const plan = pending.plan
+      if (!plan) continue
+      if (plan.execution_ids.includes(execution.executionId)) return true
+      const targets = object(plan.preflight, 'direction plan').affected_targets
+      if (Array.isArray(targets) && targets.some(value => {
+        const target = object(value, 'direction affected target')
+        return this.scopeIncludes(execution, String(target.kind), String(target.id))
+      })) return true
+    }
+    return false
+  }
+
+  private directionExecutions(record: ParticipantDirectionRecord): string[] {
+    const ids = new Set(record.plan?.execution_ids ?? [])
+    const targets = record.plan?.preflight.affected_targets
+    if (Array.isArray(targets)) for (const execution of this.executions()) {
+      if (targets.some(value => {
+        const target = object(value, 'direction affected target')
+        return this.scopeIncludes(execution, String(target.kind), String(target.id))
+      })) ids.add(execution.executionId)
+    }
+    return [...ids]
+  }
+
+  private async changeOrganization(request: Parameters<ParticipantMissionOwnerBridge['executeOrganizationOperation']>[0], binding: ParticipantBinding, signal: AbortSignal): Promise<JsonObject> {
+    // This is a no-effect owner derivation with current authority and exact
+    // revisions. Inspection permission alone never licenses a native hold.
+    const proposed = await this.bridge.readOrganization({ mode: 'prepare_operation', request }, binding, signal)
+    const targets: JsonObject[] = []
+    for (const value of (Array.isArray(proposed.proposed_changes) ? proposed.proposed_changes : [])) {
+      const change = object(value, 'proposed organization change')
+      const kind = text(change.record_kind, 'proposed kind'), id = text(change.record_id, 'proposed identity')
+      const before = this.organization.get(`${kind}:${id}`)?.document
+      const after = object(change.document, 'proposed document')
+      if (!before) continue
+      const fields = kind === 'participant' ? ['status'] : kind === 'assignment' ? ['instructions', 'lifecycle'] : kind === 'responsibility' ? ['mandate', 'lifecycle'] : []
+      if (fields.some(field => JSON.stringify(before[field]) !== JSON.stringify(after[field]))) targets.push({ kind, id })
+    }
+    const affected = this.executions().filter(execution => targets.some(target => this.scopeIncludes(execution, String(target.kind), String(target.id))))
+    await this.directions.admit(request, binding)
+    const planned = await this.directions.planned(request.operation_id, { preflight: { owner_result: proposed, affected_targets: targets }, execution_ids: affected.map(execution => execution.executionId) })
+    // A startup already admitted under the unchanged Core authority finishes
+    // before this direction acquires its native hold. Otherwise its final
+    // activation could release the hold being established for this direction.
+    // New starts see pendingDirections synchronously after this loop ends.
+    while (true) {
+      const starting = this.directionExecutions(planned).flatMap(id => this.starts.get(id) ?? [])
+      if (starting.length === 0) break
+      await Promise.allSettled(starting)
+    }
+    this.pendingDirections.set(request.operation_id, planned)
+    this.activeDirections.add(request.operation_id)
+    this.directionsNotDispatchedHere.add(request.operation_id)
+    try {
+      await this.holdDirection(planned)
+      const committed = await this.requireControl().admit(() => {
+        this.directionsNotDispatchedHere.delete(request.operation_id)
+        return this.bridge.executeOrganizationOperation(request, binding, false, signal)
+      })
+      const original = await this.directions.committed(request.operation_id, committed)
+      this.pendingDirections.set(request.operation_id, original)
+      this.applyChanges(committed)
+      await this.applyDirection(original)
+      return committed
+    } catch (error) {
+      // The durable pending record keeps all holds and the original ID. Recovery
+      // reads that owner outcome; it never resubmits the scientific direction.
+      this.wake()
+      throw error
+    } finally { this.activeDirections.delete(request.operation_id) }
+  }
+
+  private async holdDirection(record: ParticipantDirectionRecord): Promise<void> {
+    if (!record.plan) throw new Error('Direction has no retained authorized preflight')
+    for (const id of this.directionExecutions(record)) {
+      let execution = this.lookupExecution(id)
+      if (!execution || ['retired', 'failed', 'completed', 'dispatch_prepared', 'dispatch_authorized'].includes(execution.phase)) continue
+      if (this.starts.has(id)) await this.starts.get(id)
+      execution = this.lookupExecution(id)!
+      if (!this.boundaries.has(id) && execution.nativeThreadId !== null) await this.startExecution(execution, true, true)
+      const boundary = this.boundaries.get(id)
+      if (!boundary || execution.nativeThreadId === null) throw new Error('Affected native execution admission is unresolved')
+      const control = await boundary.holdManagedParticipant(execution.nativeThreadId)
+      if (!control.held || control.executionId !== id) throw new Error('Affected native admission hold was not established')
+    }
+  }
+
+  private async applyDirection(record: ParticipantDirectionRecord): Promise<void> {
+    const original = record.original_result
+    if (!original || !Array.isArray(original.changes)) return
+    this.applyChanges(original)
+    const deliveries = await this.requireTools().organizationChanged({ operationId: record.operation_id, operation: record.request.operation, changes: original.changes })
+    const dispositions: JsonObject[] = []
+    for (const id of this.directionExecutions(record)) {
+      const execution = this.lookupExecution(id)
+      if (!execution) continue
+      await this.refreshExecutionAuthority(execution)
+      const disposition = this.disposition(execution)
+      const boundary = this.boundaries.get(id)
+      if (disposition === 'stop' || disposition === 'suspend' || this.requireControl().blocked() || this.stopping) {
+        await this.updateExecution(id, { disposition })
+        dispositions.push({ execution_id: id, disposition, admission: 'held_until_owner_disposition' })
+        continue
+      }
+      const delivery = deliveries.find(value => value.execution_id === id)
+      if (boundary && execution.nativeThreadId !== null) {
+        if (!delivery || delivery.state !== 'accepted') return
+        // Presentation is established, not comprehension. The arriving owner
+        // direction is in the native input before any new affected action.
+        const native = await boundary.readManagedParticipantState(execution.nativeThreadId)
+        if (native.freshness !== 'fresh') return
+        if (!this.requireControl().blocked() && !this.stopping
+            && !this.directionBlocks(execution, record.operation_id) && !this.calculationRegistrationHolds.has(id)
+            && native.lifecycle === 'active') await boundary.releaseManagedParticipant(execution.nativeThreadId)
+        // A scope-suspended participant receives the noncognitive owner notice
+        // while held. Its ordinary resume follows after this direction settles;
+        // a direction-only release must not pretend that it activated the Goal.
+      }
+      dispositions.push({ execution_id: id, disposition, arrival: delivery ?? null })
+    }
+    await this.directions.markApplied(record.operation_id, { dispositions, deliveries, atomic_core_native_effect: false })
+    this.pendingDirections.delete(record.operation_id)
+    this.wake()
+  }
+
+  private async reconcileDirection(record: ParticipantDirectionRecord): Promise<void> {
+    if (record.original_result !== null) { await this.applyDirection(record); return }
+    const invocation = this.directionsNotDispatchedHere.has(record.operation_id)
+      ? { state: 'never_dispatched' as const, evidence: { source: 'this_host_has_not_called_the_original_owner', operation_id: record.operation_id } }
+      : await this.bridge.originalOrganizationInvocation(record.operation_id)
+    // Read after positive invocation settlement. An earlier empty snapshot could
+    // precede a late commit by a child that was still running at that earlier cut.
+    const recovered = await this.bridge.readOrganization({ mode: 'original_operation', id: record.operation_id })
+    if (recovered.state === 'organization_operation_recorded') {
+      const command = object(recovered.original_command_result, 'original organization command')
+      const envelope = object(command.result, 'original organization result')
+      const organization = object(envelope.organization, 'original organization receipt')
+      const original: JsonObject = { status: 'completed', operation_id: record.operation_id, operation: record.request.operation,
+        result: organization.result, changes: organization.changes ?? envelope.changes ?? [] }
+      const committed = await this.directions.committed(record.operation_id, original)
+      this.pendingDirections.set(record.operation_id, committed)
+      await this.applyDirection(committed)
+    } else if (recovered.state === 'no_committed_effects' && ['never_dispatched', 'reaped'].includes(invocation.state)) {
+      for (const id of this.directionExecutions(record)) {
+        const execution = this.lookupExecution(id)
+        if (!execution) continue
+        await this.refreshExecutionAuthority(execution)
+        const boundary = this.boundaries.get(id)
+        if (boundary && execution.nativeThreadId !== null && !this.requireControl().blocked() && !this.stopping
+            && ['continue', 'prepare'].includes(this.disposition(execution))
+            && !this.directionBlocks(execution, record.operation_id) && !this.calculationRegistrationHolds.has(id)) {
+          const native = await boundary.readManagedParticipantState(execution.nativeThreadId)
+          if (native.freshness !== 'fresh') return
+          if (native.lifecycle === 'active' && !this.requireControl().blocked() && !this.stopping
+              && !this.directionBlocks(execution, record.operation_id) && !this.calculationRegistrationHolds.has(id)) {
+            await boundary.releaseManagedParticipant(execution.nativeThreadId)
+          }
+        }
+      }
+      await this.directions.markNotCommitted(record.operation_id, { operation_id: record.operation_id,
+        noncommit_established: true, invocation, owner_readback: recovered, request_replayed: false })
+      this.pendingDirections.delete(record.operation_id)
+      this.directionsNotDispatchedHere.delete(record.operation_id)
+      this.wake()
+    }
+    // An absent record while an original owner could still be completing is not
+    // promoted into noncommit and never licenses an automatic repeat.
+  }
+
+  private requireTools(): ParticipantToolOwners {
+    if (!this.toolOwners) throw new Error('Participant tool owners unavailable')
+    return this.toolOwners
+  }
+  private requireControl(): ParticipantOperationalControl {
+    if (!this.control) throw new Error('Participant operational owner unavailable')
+    return this.control
+  }
+
+  private async capture(executionId: string, observation: GoalEpochNativeMaterialObservation, context: GoalEpochOperationContext): Promise<GoalEpochNativeMaterialCustodyOutcome | void> {
+    const execution = this.lookupExecution(executionId)
+    if (!execution || execution.nativeThreadId !== context.rootThreadId) throw new Error('Material observation has no exact execution custody')
+    try {
+      const output = await this.requireControl().settle(() => this.bridge.captureParticipantMaterialObservation(observation, this.binding(execution)))
+      return output as unknown as GoalEpochNativeMaterialCustodyOutcome
+    } catch (error) {
+      await this.state.update(state => { state.materialCustodyFailures.push({ execution_id: executionId, participant_id: execution.participantId, observation_id: observation.observationId, material_kind: observation.materialKind, error: wireError(error) }) })
+      throw error
+    }
+  }
+
+  private async diagnostic(executionId: string, event: GoalEpochDiagnosticEvent): Promise<void> {
+    this.nativeChanged.add(executionId)
+    this.observer?.observeGoalDiagnostic(event, executionId)
+    if (event.newGoalStatus === 'usageLimited' || event.errorSubtype === 'usageLimitExceeded') {
+      await this.requireControl().quotaSuspended({ execution_id: executionId, native_thread_id: event.rootThreadId, observed_at: new Date().toISOString(), diagnostic: event as unknown as JsonObject })
+    }
+    this.wake()
+  }
+
+  private async terminated(executionId: string, context: GoalEpochStopContext): Promise<void> {
+    const execution = this.lookupExecution(executionId)
+    if (!execution) throw new Error('Unknown terminated participant')
+    this.nativeChanged.add(executionId)
+    if (context.reason === 'usage_limited') {
+      await this.requireControl().quotaSuspended({ execution_id: executionId, native_thread_id: execution.nativeThreadId, reason: context.reason, observed_at: new Date().toISOString() })
+    }
+    this.wake()
+  }
+
+  private async reportExecution(execution: ParticipantExecutionRecord, state: 'running' | 'suspended' | 'stopped' | 'failed'): Promise<void> {
+    await this.requireControl().settle(async () => {
+      const current = this.lookupExecution(execution.executionId)
+      if (!current || current.participantId !== execution.participantId || current.nativeThreadId !== execution.nativeThreadId
+          || current.nativeCustodyId !== execution.nativeCustodyId) return
+      const phases: ParticipantExecutionRecord['phase'][] = state === 'stopped' ? ['completed', 'retiring', 'execution_custody', 'retired'] : [state]
+      if (!phases.includes(current.phase)) return
+      const participant = this.row('participant', current.participantId)
+      if (participant.document.execution_state === state) return
+      // Parallel stop callers recheck the current custody and state inside the
+      // same lane as admitted scientific writes. An uncertain reply retains
+      // this exact report identity; it does not become a fresh random effect.
+      const id = operationId(current.executionId, JSON.stringify({ kind: 'report_execution', state,
+        native_custody_id: current.nativeCustodyId, participant_revision: participant.revision, participant_digest: participant.payload_digest }))
+      const value = await this.retainedOrganizationOperation({ operation_id: id, operation: 'report_execution', input: {
+        participant_id: current.participantId, execution_id: current.executionId, native_thread_id: text(current.nativeThreadId, 'reported execution'), execution_state: state,
+      } })
+      this.applyChanges(value)
+    })
+  }
+
+  private async recordNativeCompletion(execution: ParticipantExecutionRecord, actual: ManagedParticipantState): Promise<boolean> {
+    const terminal = actual.mode === 'turn' ? actual.latestTurn?.status === 'completed' : actual.goal?.status === 'complete'
+    if (!terminal || actual.freshness !== 'fresh' || actual.activeTurnId !== null || actual.pendingOwnerOperations !== 0
+        || actual.uncertainInputs.length !== 0
+        || actual.control === null || actual.control.admittedTools !== 0 || actual.control.activeInference !== 0
+        || actual.control.activeOwnerOperations !== 0 || actual.control.unresolvedCodeModeExecutions.length !== 0
+        || Object.values(execution.nativeCodeModeCollections).some(collection => !collection.collected)
+        || actual.commands.some(command => command.status === 'inProgress' || command.descendantStatus !== 'settled')) return false
+    if (execution.phase !== 'completed') {
+      await this.updateExecution(execution.executionId, { phase: 'completed', lastNativeState: operationalNativeReadback(actual) })
+      await this.reportExecution(execution, 'stopped')
+    }
+    // Native completion closes this execution's cognitive work. It neither
+    // completes an assignment nor establishes an RH claim in the shared owner.
+    return true
+  }
+
+  private async closeNativeExecution(executionId: string, boundary: ParticipantNativeExecution): Promise<void> {
+    const execution = this.lookupExecution(executionId)
+    if (!execution) throw new Error('Native close has no retained execution')
+    if (execution.nativeThreadId === null) { await boundary.stop(); return }
+    if (execution.nativeCustodyId !== null && execution.closedNativeCustodies[execution.nativeCustodyId]) {
+      await boundary.stop()
+      return
+    }
+    let retained = this.nativeCloseProofs.get(executionId)
+    if (!retained) {
+      await boundary.holdManagedParticipant(execution.nativeThreadId)
+      const actual = await boundary.readManagedParticipantState(execution.nativeThreadId)
+      const control = actual.control
+      if (actual.freshness !== 'fresh' || actual.threadId !== execution.nativeThreadId || actual.executionId !== executionId
+          || control === null || control.custodyId !== execution.nativeCustodyId || !control.held
+          || actual.commandCoverage === 'recovered_partial' || control.unsupportedReason
+          || actual.pendingOwnerOperations !== 0 || actual.uncertainInputs.length !== 0
+          || control.admittedTools !== 0 || control.activeInference !== 0 || control.activeOwnerOperations !== 0
+          || control.unresolvedCodeModeExecutions.length !== 0
+          || actual.commands.some(command => !(command.status === 'declined' && command.processId === null)
+            && (!['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled'))
+          || Object.values(execution.nativeCodeModeCollections).some(collection => !collection.collected)) {
+        throw new Error('Native close has no current quiescent custody readback')
+      }
+      // A held RegularTask can retain its unfinished turn while waiting at the
+      // admission boundary. Drained actual work permits physical closure; this
+      // does not assert that the turn finished or discard its retained history.
+      const prior = new Set(Object.values(execution.closedNativeCustodies).flatMap(custody => custody.commands.map(command => JSON.stringify([command.turnId, command.itemId]))))
+      retained = { basis: { custodyId: control.custodyId, executionId, nativeThreadId: execution.nativeThreadId, finalCommandSequence: control.commandSequence,
+        commands: actual.commands.filter(command => !prior.has(JSON.stringify([command.turnId, command.itemId]))).map(command => structuredClone(command)) }, completed: null }
+      this.nativeCloseProofs.set(executionId, retained)
+    }
+    // The held readback is retained before close. Only successful physical close
+    // publishes closed custody; a lost/rejected close never becomes that proof.
+    await boundary.stop()
+    retained.completed ??= { ...retained.basis, closedAt: new Date().toISOString() }
+    const completed = retained.completed
+    await this.state.update(state => {
+      const current = state.executions[executionId]
+      if (!current || current.nativeThreadId !== completed.nativeThreadId || current.nativeCustodyId !== completed.custodyId) {
+        throw new Error('Native close binding changed before publication')
+      }
+      const previous = current.closedNativeCustodies[completed.custodyId]
+      if (previous && JSON.stringify(previous) !== JSON.stringify(completed)) throw new Error('Original native close proof changed')
+      current.closedNativeCustodies = { ...current.closedNativeCustodies, [completed.custodyId]: completed }
+    })
+    this.nativeCloseProofs.delete(executionId)
+  }
+
+  private async executionStopIdentity(execution: ParticipantExecutionRecord): Promise<string> {
+    const pause = await this.requireControl().pauseOperationIdentity()
+    if (pause !== null) return pause
+    const target = this.row(execution.assignmentId === null ? 'responsibility' : 'assignment', execution.assignmentId ?? execution.responsibilityId)
+    const participant = this.row('participant', execution.participantId)
+    // This identifies the Host's response to exact current owner revisions. It
+    // is not represented as the original scientific command that created them.
+    return operationId(execution.executionId, JSON.stringify({ kind: 'operational_stop_for_current_disposition',
+      target: [target.record_kind, target.record_id, target.revision, target.payload_digest],
+      participant: [participant.record_id, participant.revision, participant.payload_digest] }))
+  }
+
+  private async parkExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
+    reason: 'usage_limited' | 'operator_stop', pauseId: string): Promise<JsonObject> {
+    const threadId = text(execution.nativeThreadId, 'park identity')
+    await this.updateExecution(execution.executionId, { phase: 'suspending' })
+    await boundary.holdManagedParticipant(threadId)
+    await this.requireTools().reconcileInput(execution.executionId)
+    const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId)
+    const nativeOutputs = await this.nativeOutputs.collect(execution.executionId)
+    const parked = await boundary.parkManagedParticipant(threadId, reason)
+    const outcome: JsonObject = { state: parked.state, participant: operationalNativeReadback(parked.participant), calculations, nativeOutputs, pause_operation_id: pauseId }
+    const settled = parked.state === 'parked' && calculations.status === 'ready' && nativeOutputs.status === 'ready'
+    await this.updateExecution(execution.executionId, { phase: settled ? 'suspended' : 'suspending', lastNativeState: outcome })
+    if (settled) await this.reportExecution(execution, 'suspended')
+    return outcome
+  }
+
+  /** Requested pause is distinct from the achieved, read-back stopping point. */
+  async pause(reason: 'usage_limited' | 'operator_stop', originalPauseId?: string): Promise<JsonObject> {
+    const pauseId = originalPauseId ?? await this.requireControl().pauseOperationIdentity()
+      ?? (this.missionTerminal === null ? null : operationId(this.config.missionId, JSON.stringify({
+        kind: 'operational_stop_for_observed_mission_disposition', mission_ref: this.missionTerminal.mission_ref,
+        strategy_ref: this.missionTerminal.strategy_ref, lifecycle: this.missionTerminal.lifecycle,
+        mission_continuation: this.missionTerminal.mission_continuation,
+      })))
+    if (pauseId === null) return { status: 'pending', reason: 'original_pause_identity_unavailable' }
+    const outcomes = await Promise.all(this.executions().filter(e => !['retired', 'failed'].includes(e.phase)).map(async execution => {
+      let boundary = this.boundaries.get(execution.executionId)
+      if (!boundary && this.closing && execution.phase === 'suspended') {
+        return { execution_id: execution.executionId, status: 'already_closed_native_owner' }
+      }
+      if (!boundary && ['dispatch_prepared', 'dispatch_authorized', 'completed'].includes(execution.phase)) {
+        return { execution_id: execution.executionId, status: 'no_active_execution' }
+      }
+      if (!boundary && !['retired', 'failed'].includes(execution.phase)) {
+        await this.startExecution(execution, true, true)
+        boundary = this.boundaries.get(execution.executionId)
+      }
+      execution = this.lookupExecution(execution.executionId)!
+      if (!boundary || execution.nativeThreadId === null) return { execution_id: execution.executionId, status: 'unresolved_materialization' }
+      if (['retiring', 'execution_custody'].includes(execution.phase)) {
+        await this.reconcileExecution(execution)
+        return { execution_id: execution.executionId, status: this.lookupExecution(execution.executionId)?.phase }
+      }
+      const outcome = await this.parkExecution(execution, boundary, reason, pauseId)
+      return { execution_id: execution.executionId, ...outcome }
+    }))
+    await this.state.drain()
+    return { status: outcomes.every(item => ['suspended', 'retired', 'failed', 'completed', 'dispatch_prepared', 'dispatch_authorized'].includes(this.lookupExecution(String(item.execution_id))?.phase ?? 'unknown')) ? 'stopped' : 'pending', participants: outcomes }
+  }
+
+  async prepareResume(): Promise<JsonObject> {
+    // Refresh relevant current authority after pauses; a retained request is not
+    // authority to resurrect a withdrawn assignment or former holder.
+    await this.reloadOrganization()
+    const unresolved = this.executions().filter(e => ['starting', 'unknown', 'suspending'].includes(e.phase))
+    return { status: unresolved.length === 0 ? 'ready' : 'pending', unresolved_execution_ids: unresolved.map(e => e.executionId) }
+  }
+
+  private async refreshExecutionAuthority(execution: ParticipantExecutionRecord): Promise<void> {
+    const read = async (kind: 'participant' | 'assignment' | 'responsibility', id: string): Promise<JsonObject> => {
+      const value = await this.bridge.readOrganization({ mode: 'read', kind, id })
+      this.applyChanges({ changes: value.records })
+      return this.row(kind, id).document
+    }
+    await read('participant', execution.participantId)
+    const seen = new Set<string>()
+    let assignment = execution.assignmentId
+    while (assignment !== null) {
+      if (seen.has(assignment)) throw new Error('Assignment ancestry is cyclic')
+      seen.add(assignment)
+      const value = await read('assignment', assignment)
+      assignment = value.parent_assignment_id === null ? null : text(value.parent_assignment_id, 'parent assignment')
+    }
+    let responsibility: string | null = execution.responsibilityId
+    while (responsibility !== null) {
+      const key = `responsibility:${responsibility}`
+      if (seen.has(key)) throw new Error('Responsibility ancestry is cyclic')
+      seen.add(key)
+      const value = await read('responsibility', responsibility)
+      responsibility = value.parent_responsibility_id === null ? null : text(value.parent_responsibility_id, 'parent responsibility')
+    }
+  }
+
+  private disposition(execution: ParticipantExecutionRecord): 'prepare' | 'continue' | 'suspend' | 'stop' {
+    const participant = this.row('participant', execution.participantId).document
+    if (participant.status === 'retired') return 'stop'
+    let suspended = false
+    let assignmentId = execution.assignmentId
+    const seen = new Set<string>()
+    while (assignmentId !== null) {
+      if (seen.has(assignmentId)) throw new Error('Assignment ancestry is cyclic')
+      seen.add(assignmentId)
+      const assignment = this.row('assignment', assignmentId).document
+      if (['withdrawn', 'completed'].includes(String(assignment.lifecycle))) return 'stop'
+      if (assignment.lifecycle === 'suspended') suspended = true
+      assignmentId = assignment.parent_assignment_id === null ? null : text(assignment.parent_assignment_id, 'parent assignment')
+    }
+    let responsibilityId: string | null = execution.responsibilityId
+    while (responsibilityId !== null) {
+      const key = `responsibility:${responsibilityId}`
+      if (seen.has(key)) throw new Error('Responsibility ancestry is cyclic')
+      seen.add(key)
+      const responsibility: JsonObject = this.row('responsibility', responsibilityId).document
+      if (responsibility.lifecycle === 'closed') return 'stop'
+      if (responsibility.lifecycle === 'suspended') suspended = true
+      responsibilityId = responsibility.parent_responsibility_id === null ? null : text(responsibility.parent_responsibility_id, 'parent responsibility')
+    }
+    if (suspended) return 'suspend'
+    return participant.status === 'preparing' ? 'prepare' : 'continue'
+  }
+
+  private async reconcileExecution(execution: ParticipantExecutionRecord): Promise<void> {
+    if (execution.phase === 'dispatch_prepared') {
+      if (this.requireControl().blocked()) return
+      await this.requireControl().admit(() => this.reconcileDispatch(execution))
+      return
+    }
+    const disposition = this.disposition(execution)
+    if (disposition !== execution.disposition) await this.updateExecution(execution.executionId, { disposition })
+    const boundary = this.boundaries.get(execution.executionId)
+    if (!boundary && execution.nativeThreadId !== null && (disposition === 'stop' || disposition === 'suspend' || this.requireControl().blocked() || this.stopping)) {
+      await this.startExecution(execution, true, true)
+      return
+    }
+    if (disposition === 'stop') {
+      if (!boundary || execution.nativeThreadId === null) return
+      await this.updateExecution(execution.executionId, { phase: 'retiring' })
+      await boundary.holdManagedParticipant(execution.nativeThreadId)
+      await this.requireTools().reconcileInput(execution.executionId)
+      const calculations = await this.requireTools().stopCalculations(execution.executionId, await this.executionStopIdentity(execution))
+      const materials = await this.requireTools().calculationMaterials(execution.executionId)
+      const nativeOutputs = await this.nativeOutputs.collect(execution.executionId)
+      const retirement = await boundary.retireManagedParticipant(execution.nativeThreadId, { interrupt: false })
+      const outcome: JsonObject = { state: retirement.state, participant: operationalNativeReadback(retirement.participant), calculations, nativeOutputs, retained_calculation_materials: materials }
+      if (retirement.state === 'retired' && calculations.status === 'ready' && nativeOutputs.status === 'ready') {
+        await this.reportExecution(execution, 'stopped')
+        await this.updateExecution(execution.executionId, { phase: 'retired', lastNativeState: outcome })
+        await this.closeNativeExecution(execution.executionId, boundary)
+        this.boundaries.delete(execution.executionId)
+      } else {
+        const state = retirement.participant
+        await this.updateExecution(execution.executionId, { phase: state.activeTurnId === null ? 'execution_custody' : 'retiring', lastNativeState: outcome })
+      }
+      return
+    }
+    if (disposition === 'suspend' || this.requireControl().blocked() || this.stopping) {
+      if (boundary && execution.nativeThreadId !== null && execution.phase !== 'suspended') {
+        await this.parkExecution(execution, boundary, 'operator_stop', await this.executionStopIdentity(execution))
+      }
+      return
+    }
+    if (this.directionBlocks(execution) || this.calculationRegistrationHolds.has(execution.executionId)) return
+    if (!boundary) {
+      if (execution.phase === 'completed') return
+      await this.startExecution(execution, true)
+    } else if (execution.phase === 'suspended' || execution.phase === 'suspending') {
+      await this.resumeExistingExecution(execution, boundary)
+    } else if (this.nativeChanged.delete(execution.executionId)) {
+      const actual = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'native state identity'))
+      if (await this.recordNativeCompletion(execution, actual)) return
+      if (actual.freshness === 'fresh' && actual.activeTurnId !== null && execution.phase === 'completed') {
+        await this.updateExecution(execution.executionId, { phase: 'running', lastNativeState: operationalNativeReadback(actual) })
+        await this.reportExecution(execution, 'running')
+      }
+    }
+  }
+
+  async readStatus(): Promise<JsonObject> {
+    return { schema_version: 'workstation_control.rh_participant_host_status.v1', mission_id: this.config.missionId,
+      restriction_active: this.control?.blocked() ?? true, stopping: this.stopping,
+      executions: this.executions().map(({ request: _request, openingPortions: _portions,
+        closedNativeCustodies, nativeCodeModeCollections, ...record }) => ({ ...record,
+        closed_native_sessions: Object.keys(closedNativeCustodies).length,
+        historical_closed_commands: Object.values(closedNativeCustodies).reduce((count, custody) => count + custody.commands.length, 0),
+        retained_native_output_collections: Object.keys(nativeCodeModeCollections).length,
+        pending_native_output_collections: Object.entries(nativeCodeModeCollections).filter(([, collection]) => !collection.collected).map(([key]) => key),
+      })),
+      unresolved_material_custody: this.state.snapshot().materialCustodyFailures,
+      pending_direction_operations: [...this.pendingDirections.keys()],
+      source: 'host_custody_state', observed_at: new Date().toISOString(),
+      meaning: 'Physical custody and retained readbacks; current responsibility and mathematical status remain owned by Core.' }
+  }
+
+  async run(signal?: AbortSignal): Promise<{ status: 'operator_stopped' | 'mission_stopped'; owner?: JsonObject }> {
+    await this.initialize()
+    const abort = () => { this.stopping = true; this.wake() }
+    signal?.addEventListener('abort', abort, { once: true })
+    if (signal?.aborted) abort()
+    try {
+      while (true) {
+        if (this.failure !== null) throw this.failure
+        if (this.stopping) {
+          const stopping = await this.pause('operator_stop')
+          if (stopping.status === 'stopped') {
+            if (this.missionTerminal !== null) {
+              this.notifications?.semanticStop(await this.bridge.reconstruct())
+              return { status: 'mission_stopped', owner: this.missionTerminal }
+            }
+            return { status: 'operator_stopped' }
+          }
+        }
+        if (!this.stopping) {
+          const mission = await this.bridge.readOrganization({ mode: 'mission_execution' })
+          if (mission.mission_id !== this.config.missionId) throw new Error('Mission execution read belongs to another Mission')
+          if (mission.effective !== true || mission.lifecycle !== 'active' || mission.mission_continuation === 'closeout') {
+            if (mission.mission_continuation === 'closeout' && mission.admitted_result === null) throw new Error('Mission closeout has no canonical admitted result')
+            this.missionTerminal = mission
+            this.stopping = true
+            continue
+          }
+        }
+        await this.control?.refreshCapacity?.()
+        for (const direction of this.pendingDirections.values()) if (!this.activeDirections.has(direction.operation_id)) this.queue(`direction:${direction.operation_id}`, () => this.reconcileDirection(direction))
+        if (!this.stopping && !this.requireControl().blocked()) {
+          for (const launch of this.organization.values()) {
+            if (launch.record_kind === 'launch' && launch.document.state === 'authorized') this.queue(`launch:${launch.record_id}`, () => this.launch(launch))
+          }
+        }
+        for (const execution of this.executions()) {
+          if (!['retired', 'failed'].includes(execution.phase)) this.queue(`execution:${execution.executionId}`, () => this.reconcileExecution(execution))
+        }
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(() => { this.wakeResolve = null; resolve() }, this.config.pollIntervalMs)
+          this.wakeResolve = () => { clearTimeout(timer); resolve() }
+        })
+      }
+    } finally { signal?.removeEventListener('abort', abort) }
+  }
+
+  async close(): Promise<void> {
+    this.closing = true
+    this.stopping = true
+    this.wake()
+    await Promise.all([...this.work.values()])
+    await this.state.drain()
+    await this.directions.drain()
+    // close is not authority to kill retained calculations. Such custody makes
+    // the stop incomplete and must be surfaced to the operator/recovery owner.
+    const retained = this.executions().filter(e => !['suspended', 'retired', 'failed', 'completed', 'dispatch_prepared', 'dispatch_authorized'].includes(e.phase))
+    if (retained.length > 0) throw new Error('Host still owns unresolved or retained participant execution')
+    await Promise.all([...this.boundaries.entries()].map(async ([id, boundary]) => {
+      await boundary.waitForFatalBoundaryFence()
+      await this.closeNativeExecution(id, boundary)
+      if (this.boundaries.get(id) === boundary) this.boundaries.delete(id)
+    }))
+    await this.bridge.close?.()
+  }
+}

@@ -69,11 +69,13 @@ from .mission_evidence import (
     RawCaptureArtifactFileInput,
     RawCaptureRecord,
     commit_raw_capture,
+    canonical_raw_capture_id,
     prepare_raw_capture,
     read_evidence_meaning,
     read_raw_capture,
 )
 from .mission_executive import DirectExecutiveEpochAuthority
+from .participant_authority import ParticipantAuthority, validated_participant_binding
 from .mission_frontier import read_branch_revision, read_strategy_revision
 from .mission_owner import successor_mission_contract
 from .workspace_schema import IdentityKind, RevisionRef, TypedWorkspaceId
@@ -129,6 +131,7 @@ _FORMAL_MODEL_CATALOG_RELEASE_RELATIVE_PATH = Path(
     "codex-model-catalog.0.153.4.json"
 )
 _FORMAL_ACTOR = "rh-mission-formal-operation"
+_PARTICIPANT_AUTHORIZATION_PREFIX = "participant-authority.v1."
 _LEGACY_PROVIDER_OPERATIONAL_OUTPUT_PATHS = frozenset(
     {
         "app-server-events.jsonl",
@@ -590,7 +593,7 @@ def _stage_formal_context_package(
     store: Any,
     *,
     cas: EvidenceCAS,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     selection: FormalRequestSelection,
     context: PersistedContextRevision,
     session: PersistedFormalSessionRevision,
@@ -725,10 +728,13 @@ def _stage_formal_context_package(
 def _mission_policy_and_capabilities(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     runtime: FormalAttemptRuntimeFacts,
 ) -> tuple[str, str, tuple[str, ...], SelectedCapabilities]:
-    mission_ref = authority.mission_root
+    mission_ref = (
+        _assert_active_authority(store, authority)
+        if type(authority) is ParticipantAuthority else authority.mission_root
+    )
     stored = store.get_revision(
         RevisionRef(
             TypedWorkspaceId(IdentityKind.MISSION, authority.mission_id),
@@ -924,10 +930,44 @@ def _selected_attempt_lineage(
     )
 
 
+def formal_attempt_original_participant_binding(
+    intent: AttemptIntent,
+) -> dict[str, str] | None:
+    """Recover the exact original actor retained by the immutable WC intent.
+
+    The authorization identity carries canonical binding bytes, rather than
+    concatenated IDs that could be split ambiguously. It records authorship,
+    not a permission for a later actor to settle or dispatch the Attempt.
+    """
+
+    if type(intent) is not AttemptIntent:
+        raise TypeError("formal Attempt origin requires its exact immutable intent")
+    authorization_id = intent.authorization_id
+    if not authorization_id.startswith(_PARTICIPANT_AUTHORIZATION_PREFIX):
+        if authorization_id.startswith("participant-authority."):
+            raise FormalAttemptBridgeError(
+                "formal_attempt_origin_invalid",
+                "Managed Attempt authorization lacks an exact original participant binding.",
+            )
+        return None
+    encoded = authorization_id[len(_PARTICIPANT_AUTHORIZATION_PREFIX):]
+    try:
+        decoded = loads_strict_json_object(bytes.fromhex(encoded))
+        binding = dict(validated_participant_binding(decoded))
+        if canonical_json_bytes(binding).hex() != encoded:
+            raise ValueError("participant origin encoding is not canonical")
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise FormalAttemptBridgeError(
+            "formal_attempt_origin_invalid",
+            "Managed Attempt authorization has an invalid original participant binding.",
+        ) from exc
+    return binding
+
+
 def _attempt_intent(
     *,
     binding: FormalSessionBinding,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     runtime: FormalAttemptRuntimeFacts,
     source_digest: str,
     attachments: tuple[SourceAttachment, ...],
@@ -964,9 +1004,14 @@ def _attempt_intent(
         previous_attempt_id=previous_attempt_id,
         correction_basis=correction_basis,
         readiness_state_digest=readiness_digest,
-        coordination_id=authority.executive_epoch_id,
-        coordination_digest=authority.bound_event_digest,
-        authorization_id=f"authority.{authority.executive_epoch_id}",
+        coordination_id=(authority.responsibility_id if type(authority) is ParticipantAuthority
+                         else authority.executive_epoch_id),
+        coordination_digest=(authority.authority_sha256 if type(authority) is ParticipantAuthority
+                             else authority.bound_event_digest),
+        authorization_id=(_PARTICIPANT_AUTHORIZATION_PREFIX
+                          + canonical_json_bytes(authority.binding).hex()
+                          if type(authority) is ParticipantAuthority
+                          else f"authority.{authority.executive_epoch_id}"),
         authorization_digest=authority.authority_sha256,
         source_commit=runtime.release_commit,
         source_digest=source_digest,
@@ -1028,7 +1073,7 @@ def execute_formal_attempt_operation(
     store: Any,
     *,
     cas: EvidenceCAS,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     adapter: ResearchAttemptAdapter,
     runtime: FormalAttemptRuntimeFacts,
     selected_bet_sha256: str,
@@ -1109,26 +1154,6 @@ def execute_formal_attempt_operation(
             actor=actor,
         )
 
-    package_root = runtime.state_root / "context-packages" / binding.session_digest
-    attachments = _stage_formal_context_package(
-        store,
-        cas=cas,
-        authority=authority,
-        selection=selection,
-        context=context,
-        session=genesis,
-        package_root=package_root,
-    )
-    model_profile, reasoning_effort, baseline, selected_capabilities = (
-        _mission_policy_and_capabilities(
-            store,
-            authority=authority,
-            runtime=runtime,
-        )
-    )
-    source_digest = installed_release_source_digest(
-        runtime.release_root, runtime.release_commit
-    )
     attempt_id, previous_attempt_id, exact_correction_basis = (
         _selected_attempt_lineage(
             adapter,
@@ -1136,30 +1161,63 @@ def execute_formal_attempt_operation(
             correction_basis=correction_basis,
         )
     )
-    intent = _attempt_intent(
-        binding=binding,
-        authority=authority,
-        runtime=runtime,
-        source_digest=source_digest,
-        attachments=attachments,
-        model_profile=model_profile,
-        reasoning_effort=reasoning_effort,
-        baseline_capabilities=baseline,
-        selected_capabilities=selected_capabilities,
-        attempt_id=attempt_id,
-        previous_attempt_id=previous_attempt_id,
-        correction_basis=exact_correction_basis,
-    )
-    fence = _execution_fence(intent)
-    adapter.install_fence(fence)
-    record = prepare_formal_attempt(
-        store,
-        authority=authority,
-        adapter=adapter,
-        session_id=session_id,
-        intent=intent,
-        fence_id=fence.fence_id,
-    )
+    # Recovery keeps the original effect identity, actor, release and fence.
+    # A successor may reconcile it, but must not recreate its intent under a
+    # different authority and thereby impersonate the original request.
+    existing = tuple(record for record in _attempts_for_session(adapter, binding)
+                     if record.attempt_id == attempt_id)
+    if len(existing) > 1:
+        raise FormalAttemptBridgeError("formal_attempt_identity_ambiguous", "An exact Attempt identity appears more than once.")
+    if existing:
+        record = existing[0]
+        if (record.intent.previous_attempt_id != previous_attempt_id
+                or record.intent.correction_basis != exact_correction_basis):
+            raise FormalAttemptBridgeError("formal_attempt_lineage_mismatch", "Existing Attempt differs from the requested original lineage.")
+    else:
+        package_root = runtime.state_root / "context-packages" / binding.session_digest
+        attachments = _stage_formal_context_package(
+            store,
+            cas=cas,
+            authority=authority,
+            selection=selection,
+            context=context,
+            session=genesis,
+            package_root=package_root,
+        )
+        model_profile, reasoning_effort, baseline, selected_capabilities = (
+            _mission_policy_and_capabilities(
+                store,
+                authority=authority,
+                runtime=runtime,
+            )
+        )
+        source_digest = installed_release_source_digest(
+            runtime.release_root, runtime.release_commit
+        )
+        intent = _attempt_intent(
+            binding=binding,
+            authority=authority,
+            runtime=runtime,
+            source_digest=source_digest,
+            attachments=attachments,
+            model_profile=model_profile,
+            reasoning_effort=reasoning_effort,
+            baseline_capabilities=baseline,
+            selected_capabilities=selected_capabilities,
+            attempt_id=attempt_id,
+            previous_attempt_id=previous_attempt_id,
+            correction_basis=exact_correction_basis,
+        )
+        fence = _execution_fence(intent)
+        adapter.install_fence(fence)
+        record = prepare_formal_attempt(
+            store,
+            authority=authority,
+            adapter=adapter,
+            session_id=session_id,
+            intent=intent,
+            fence_id=fence.fence_id,
+        )
     record = _apply_requested_control(adapter, record, control)
     if record.state is AttemptState.PREPARED:
         record = dispatch_formal_attempt(
@@ -1192,15 +1250,15 @@ def execute_formal_attempt_operation(
 def _session_state(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     session_id: str,
 ) -> tuple[
     FormalSessionBinding,
     PersistedFormalSessionRevision,
     PersistedFormalSessionRevision,
 ]:
-    if type(authority) is not DirectExecutiveEpochAuthority:
-        raise TypeError("formal Attempt execution requires direct Epoch authority")
+    if type(authority) not in (DirectExecutiveEpochAuthority, ParticipantAuthority):
+        raise TypeError("formal Attempt execution requires authenticated Mission authority")
     authority.verify_integrity()
     current = read_formal_session_revision(
         store,
@@ -1248,7 +1306,7 @@ def _require_adapter(adapter: ResearchAttemptAdapter) -> None:
 def _require_active_session_authority(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     genesis: PersistedFormalSessionRevision,
 ) -> None:
     current_mission_ref = _assert_active_authority(store, authority)
@@ -1273,7 +1331,7 @@ def _require_record_binding(
 def prepare_formal_attempt(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     adapter: ResearchAttemptAdapter,
     session_id: str,
     intent: AttemptIntent,
@@ -1320,7 +1378,7 @@ def prepare_formal_attempt(
 def dispatch_formal_attempt(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     adapter: ResearchAttemptAdapter,
     session_id: str,
     attempt_id: str,
@@ -1351,16 +1409,21 @@ def _require_exact_result(
     result: AttemptResult,
     binding: FormalSessionBinding,
     attempt_id: str,
+    intent: AttemptIntent,
     sealed_artifacts: tuple[OutputArtifact, ...],
 ) -> None:
     if (
         result.attempt_id != attempt_id
         or result.session_id != binding.session_id
         or result.session_digest != binding.session_digest
+        or intent.attempt_id != attempt_id
+        or intent.session_id != binding.session_id
+        or intent.session_digest != binding.session_digest
+        or result.attempt_intent_digest != intent.digest
     ):
         raise FormalAttemptBridgeError(
             "workstation_result_binding_mismatch",
-            "The verified Workstation result differs from the original Session binding.",
+            "The verified Workstation result differs from the original Session or Attempt intent.",
         )
     declared = tuple(item.artifact for item in result.artifacts)
     if declared != sealed_artifacts:
@@ -1447,13 +1510,15 @@ def _capture_verified_outputs(
     store: Any,
     *,
     cas: EvidenceCAS,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     binding: FormalSessionBinding,
+    intent: AttemptIntent,
     result: AttemptResult,
     accept_trusted: bool,
     lease: WriterLease,
     actor: str,
 ) -> tuple[RawCaptureRecord | None, bool]:
+    original_participant_binding = formal_attempt_original_participant_binding(intent)
     unique = _unique_result_artifacts(
         result.artifacts,
         accept_trusted=accept_trusted,
@@ -1518,6 +1583,8 @@ def _capture_verified_outputs(
             "result_digest_sha256": result.result_digest,
             "session_id": result.session_id,
             "session_digest_sha256": result.session_digest,
+            **({"original_participant_binding": original_participant_binding}
+               if original_participant_binding is not None else {}),
         },
         completion={
             "attempt_state": result.attempt_state.value,
@@ -1526,12 +1593,30 @@ def _capture_verified_outputs(
         artifacts=file_inputs,
         cas=cas,
     )
+    if type(authority) is ParticipantAuthority:
+        try:
+            original_capture = read_raw_capture(store, capture_id=canonical_raw_capture_id(
+                project_id=authority.project_id, capture_kind="output", observation_id=observation_id,
+            ))
+        except StaleCommandError:
+            original_capture = None
+        if original_capture is not None:
+            # Settlement by a successor must not rewrite the original custody
+            # lineage. Every other byte/result fact must still agree exactly.
+            restored = {**capture.to_payload(), "executive_epoch_id": original_capture.executive_epoch_id}
+            if canonical_json_bytes(restored) != canonical_json_bytes(original_capture.to_payload()):
+                raise WorkspaceIntegrityError("formal output capture differs from its original custody")
+            # Exact authenticated existing custody needs no new effect. A
+            # successor cannot impersonate the original historical Epoch to
+            # re-author its Capture, even as an otherwise idempotent write.
+            return original_capture, any(accepted for _artifact, accepted in unique)
     commit_raw_capture(
         store,
         cas=cas,
         record=capture,
         lease=lease,
         actor=actor,
+        participant_authority=(authority if type(authority) is ParticipantAuthority else None),
     )
     return capture, any(accepted for _artifact, accepted in unique)
 
@@ -1540,7 +1625,7 @@ def reconcile_and_settle_formal_attempt(
     store: Any,
     *,
     cas: EvidenceCAS,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     adapter: ResearchAttemptAdapter,
     session_id: str,
     attempt_id: str,
@@ -1565,6 +1650,7 @@ def reconcile_and_settle_formal_attempt(
         result=result,
         binding=binding,
         attempt_id=attempt_id,
+        intent=record.intent,
         sealed_artifacts=sealed,
     )
 
@@ -1591,6 +1677,7 @@ def reconcile_and_settle_formal_attempt(
         cas=cas,
         authority=authority,
         binding=binding,
+        intent=record.intent,
         result=result,
         accept_trusted=accept_trusted,
         lease=lease,
@@ -1660,6 +1747,7 @@ __all__ = [
     "dispatch_formal_attempt",
     "execute_formal_attempt_operation",
     "formal_session_binding",
+    "formal_attempt_original_participant_binding",
     "installed_release_source_digest",
     "prepare_formal_attempt",
     "reconcile_and_settle_formal_attempt",

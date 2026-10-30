@@ -1,0 +1,487 @@
+"""Exact A1 and Admission authority for independently hosted participants.
+
+The organization owns the current formal assignment. This adapter freezes its
+exact target and binds its personal grant to the actual participant execution;
+it does not invent native ancestry or transfer a predecessor's reviewer identity.
+Scientific values, source closure, immutable Evidence and canonical boundaries
+remain with their existing owners.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from typing import Any, Mapping
+
+from .candidate_a1_triage import (
+    CandidateA1ConcreteDefect, CandidateA1Ref, CandidateA1ReviewerProvenance,
+    CANDIDATE_A1_TRIAGE_ADMISSION_READY, prepare_candidate_a1_triage,
+)
+from .complete_claim_admission import (
+    ADMISSION_ADMITTER_ROLE, ADMISSION_REVIEWER_ROLE,
+    ADMISSION_DECISION_AUTHORIZE, ADMISSION_DECISION_REJECT,
+    ADMISSION_REVIEW_NO_MATERIAL_OBJECTION, AdmissionActorProvenance,
+    AdmissionEvidenceRef, AdmissionMaterialObjection, AdmissionOwnerRevisionRef,
+    admission_review_evidence_id, prepare_admission_case,
+    prepare_admission_review, prepare_admission_decision,
+)
+from .context_revision import read_context_revision
+from .json_support import canonical_json_bytes
+from .mission_operation_contract import (
+    validate_admission_case_request, validate_admission_review_request,
+    validate_admission_decision_request, validate_candidate_a1_review_request,
+)
+from .participant_authority import authority_actor, validated_participant_binding
+from .research_model import deep_freeze, deep_thaw
+
+
+FORMAL_ROLES = frozenset({"candidate_a1_reviewer", "admission_reviewer", "admitter"})
+_GRANT_SCHEMA = "mathematical_research.participant_formal_grant.v1"
+_GRANT_KEYS = frozenset({
+    "schema_version", "project_id", "mission_id", "role", "participant_binding",
+    "assignment_digest", "assignment", "context", "candidate_ref", "case_ref",
+    "review_ref", "source_closure", "allowed_modes", "project_commit_cut",
+    "grant_id", "grant_digest_sha256",
+})
+_PARTICIPANT_KEYS = frozenset({"participant_id", "execution_id", "native_thread_id",
+                              "responsibility_id", "assignment_id", "assignment_revision"})
+
+
+def _fail(code: str, message: str) -> None:
+    # MissionInterface owns the public error protocol; import only when needed.
+    from .mission_interface import MissionInterfaceError
+    raise MissionInterfaceError(code, message)
+
+
+def _closed(value: Any, keys: set[str] | frozenset[str], name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping) or set(value) != keys:
+        raise ValueError(f"{name} has the wrong closed shape")
+    return value
+
+
+def _text(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be nonempty text")
+    return value
+
+
+def _revision(value: Any) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError("formal revision must be a positive integer")
+    return value
+
+
+def _digest(value: Any) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise ValueError("formal digest must be lowercase SHA256")
+    return value
+
+
+def validated_formal_participant_binding(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    value = _closed(value, _PARTICIPANT_KEYS, "formal participant binding")
+    for key in _PARTICIPANT_KEYS - {"assignment_revision"}:
+        _text(value[key], key)
+    _revision(value["assignment_revision"])
+    return deep_freeze(deep_thaw(value))
+
+
+def validate_formal_scope(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Validate an exact formal assignment; this function grants no authority."""
+    value = _closed(value, {"role", "target", "context"}, "formal scope")
+    if value["role"] not in FORMAL_ROLES:
+        raise ValueError("formal scope role is unsupported")
+    target = _closed(value["target"], {"kind", "identity", "revision", "payload_sha256"}, "formal target")
+    if target["kind"] != ("candidate" if value["role"] == "candidate_a1_reviewer" else "evidence"):
+        raise ValueError("formal target kind differs from its role")
+    _text(target["identity"], "formal target identity")
+    _revision(target["revision"])
+    _digest(target["payload_sha256"])
+    context = _closed(value["context"], {"id", "revision", "payload_sha256"}, "formal Context")
+    if not _text(context["id"], "formal Context id").startswith("context:"):
+        raise ValueError("formal Context must be an exact Context selector")
+    _revision(context["revision"])
+    _digest(context["payload_sha256"])
+    return deep_freeze(deep_thaw(value))
+
+
+def _current_assignment(service: Any, binding: Mapping[str, Any]) -> tuple[Any, Mapping[str, Any], Mapping[str, Any]]:
+    with service._store.direct_recovery_read_scope():
+        return _current_assignment_in_snapshot(service, binding)
+
+
+def _current_assignment_in_snapshot(service: Any, binding: Mapping[str, Any]) -> tuple[Any, Mapping[str, Any], Mapping[str, Any]]:
+    authority = service._participant_authority_in_snapshot(binding)
+    facts = authority.material["authorization"]
+    if not facts["current_holder"] or facts["preparing"] or facts["work_disposition"] != "continue":
+        _fail("participant_formal_inactive", "Formal submission needs its effective active assignment holder.")
+    if authority.assignment_id is None or authority.role not in FORMAL_ROLES:
+        _fail("participant_formal_permission_denied", "The participant has no formal assignment.")
+    assignment = service._organization_state().read("assignment", authority.assignment_id)
+    scope = validate_formal_scope(assignment["document"].get("formal_scope"))
+    if scope["role"] != authority.role:
+        _fail("participant_formal_permission_denied", "The formal role differs from its current assignment.")
+    return authority, assignment, scope
+
+
+def _formal_identity(authority: Any, assignment: Mapping[str, Any]) -> Mapping[str, Any]:
+    return validated_formal_participant_binding({
+        **deep_thaw(authority.binding), "responsibility_id": authority.responsibility_id,
+        "assignment_id": authority.assignment_id, "assignment_revision": assignment["revision"],
+    })
+
+
+def validate_formal_actor_source(actor: Any, authority: Mapping[str, Any]) -> None:
+    """Check immutable authorship without reviving current authority on replay."""
+    bound = validated_formal_participant_binding(actor.participant_binding)
+    source_binding = validated_participant_binding(authority["binding"])
+    if any(bound[key] != source_binding[key] for key in source_binding):
+        raise ValueError("formal actor differs from original participant execution")
+    expected_actor = "mission-participant:" + bound["participant_id"] + ":" + bound["execution_id"]
+    actual_actor = getattr(actor, "reviewer_identity", getattr(actor, "identity", None))
+    if actual_actor != expected_actor:
+        raise ValueError("formal actor identity differs from original participant")
+
+
+def participant_formal_capture_matches(capture: Mapping[str, Any] | None, actor: Any, mission_id: str) -> bool:
+    """Match managed formal custody; historical child custody keeps its old owner."""
+    if capture is None or actor.participant_binding is None:
+        return False
+    bound = validated_formal_participant_binding(actor.participant_binding)
+    provenance = capture.get("provenance")
+    return (isinstance(provenance, Mapping) and capture.get("mission_id") == mission_id
+        and capture.get("capture_kind") == "output" and capture.get("executive_epoch_id") is None
+        and capture.get("assignment_id") == bound["assignment_id"]
+        and provenance.get("bridge") == "managed_participant_observation"
+        and provenance.get("material_kind") == "output"
+        and provenance.get("observation_id") == "participant-formal-" + actor.grant_id
+        and all(provenance.get(key) == bound[key] for key in _PARTICIPANT_KEYS - {"assignment_revision"}))
+
+
+def validate_formal_commit(state: Any, authority: Mapping[str, Any], command: str, record: Any) -> None:
+    """Revalidate personal authority inside the Store's committing transaction.
+
+    This is called only for a new effect. Original-operation replay verifies its
+    authenticated original envelope and actor, without asking a successor to
+    reacquire the predecessor's expired scientific permission.
+    """
+    from .mission_organization import authorize_participant
+    facts = authorize_participant(state, authority["binding"])
+    if not facts["current_holder"] or facts["preparing"] or facts["work_disposition"] != "continue":
+        raise ValueError("formal effect requires its current active holder")
+    if command == "commit_complete_claim_admission_case":
+        if facts["role"] != "role1":
+            raise ValueError("only Role1 may open a formal Admission Case")
+        return
+    roles = {"commit_candidate_a1_triage_revision": "candidate_a1_reviewer",
+             "commit_complete_claim_admission_review": "admission_reviewer",
+             "commit_complete_claim_admission_decision": "admitter"}
+    if command not in roles or facts["role"] != roles[command] or facts["assignment_id"] is None:
+        raise ValueError("formal effect differs from its exact assigned role")
+    actor = record.admitter if command == "commit_complete_claim_admission_decision" else record.reviewer
+    validate_formal_actor_source(actor, authority)
+    assignment = state.read("assignment", facts["assignment_id"])
+    scope = validate_formal_scope(assignment["document"].get("formal_scope"))
+    if scope["role"] != roles[command]:
+        raise ValueError("formal assignment scope differs from its role")
+    expected_binding = {**deep_thaw(authority["binding"]),
+        "responsibility_id": facts["responsibility_id"], "assignment_id": facts["assignment_id"],
+        "assignment_revision": assignment["revision"]}
+    if actor.participant_binding != expected_binding:
+        raise ValueError("formal actor is stale after an assignment or holder change")
+    if command == "commit_candidate_a1_triage_revision":
+        ref = record.candidate_ref
+        target = {"kind": "candidate", "identity": ref.candidate_id,
+                  "revision": ref.revision, "payload_sha256": ref.digest_sha256}
+    else:
+        ref = record.case_ref
+        target = {"kind": "evidence", "identity": ref.evidence_id,
+                  "revision": ref.revision, "payload_sha256": ref.payload_sha256}
+    if target != scope["target"] or scope["context"] != {
+        "id": actor.context_id, "revision": actor.context_revision,
+        "payload_sha256": actor.context_digest_sha256,
+    }:
+        raise ValueError("formal effect changes the exact assigned target or Context")
+
+
+def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: bool) -> Mapping[str, Any]:
+    target = scope["target"]
+    context = scope["context"]
+    kind, context_id = service._parse_record_id(context["id"])
+    persisted = read_context_revision(service._store, context_id=context_id, revision=context["revision"])
+    if kind != "context" or persisted.payload_digest != context["payload_sha256"] or persisted.record.document["mission_id"] != service._mission_id:
+        _fail("participant_formal_context_mismatch", "Formal Context differs from the exact assigned revision.")
+    if scope["role"] == "candidate_a1_reviewer":
+        candidate_ref = {"candidate_id": target["identity"], "revision": target["revision"], "payload_sha256": target["payload_sha256"]}
+        triage, candidate = service._candidate_a1_selection_for_ref(**candidate_ref, permit_committed_triage=permit_triaged)
+        ref = CandidateA1Ref(service._mission_id, target["identity"], target["revision"], target["payload_sha256"])
+        author_identity = service._store.read_candidate_author_identity(ref)
+        author = author_identity["native_thread_id"]
+        if not isinstance(author, str) or not author:
+            _fail("participant_formal_author_unknown", "Exact Candidate authorship is required for independent review.")
+        return {"candidate_ref": candidate_ref, "case_ref": None, "review_ref": None,
+                "source_closure": tuple(service._candidate_a1_review_source_closure(candidate)),
+                "prohibited_threads": {item["native_thread_id"] for item in author_identity["contributors"]},
+                "prohibited_participants": {item["participant_id"] for item in author_identity["contributors"] if item["participant_id"] is not None},
+                "triage": triage, "candidate": candidate}
+    case_ref = AdmissionEvidenceRef(target["identity"], target["revision"], target["payload_sha256"])
+    case = service._store.read_complete_claim_admission_case(case_ref)
+    if case.candidate_ref.mission_id != service._mission_id or case.project_id != service.project_id:
+        _fail("participant_formal_case_mismatch", "Formal Case belongs to another Mission.")
+    prohibited = {case.candidate_author_thread_id, case.triage_reviewer_thread_id}
+    candidate_ref = {"candidate_id": case.candidate_ref.candidate_id,
+                     "revision": case.candidate_ref.revision,
+                     "payload_sha256": case.candidate_ref.digest_sha256}
+    triage, candidate = service._candidate_a1_selection_for_ref(**candidate_ref, permit_committed_triage=True)
+    author_identity = service._store.read_candidate_author_identity(case.candidate_ref)
+    prohibited.update(item["native_thread_id"] for item in author_identity["contributors"])
+    prohibited_participants: set[str] = {item["participant_id"] for item in author_identity["contributors"] if item["participant_id"] is not None}
+    if triage.triage_record is not None:
+        identity = triage.triage_record.get("subject", {}).get("reviewer", {}).get("participant_binding", {})
+        if isinstance(identity.get("participant_id"), str):
+            prohibited_participants.add(identity["participant_id"])
+    review_ref = None
+    if scope["role"] == "admitter":
+        review_id = admission_review_evidence_id(case_ref)
+        value = service._store.read_evidence_meaning_revision(review_id, 1)
+        review_ref = AdmissionEvidenceRef(review_id, 1, str(value["payload_digest"]))
+        review = service._store.read_complete_claim_admission_review(review_ref)
+        if review.case_ref != case_ref or review.candidate_ref != case.candidate_ref:
+            _fail("participant_formal_review_mismatch", "The relied Review differs from the exact Case.")
+        prohibited.add(review.reviewer.thread_id)
+        if review.reviewer.participant_binding is not None:
+            prohibited_participants.add(review.reviewer.participant_binding["participant_id"])
+    return {"candidate_ref": candidate_ref,
+            "case_ref": case_ref.to_payload(), "review_ref": None if review_ref is None else review_ref.to_payload(),
+            "source_closure": tuple(item.to_payload() for item in case.source_closure),
+            "prohibited_threads": prohibited, "prohibited_participants": prohibited_participants,
+            "case": case, "candidate": candidate}
+
+
+def _check_independence(service: Any, authority: Any, content: Mapping[str, Any]) -> None:
+    if authority.native_thread_id in content["prohibited_threads"] or authority.participant_id in content.get("prohibited_participants", ()):
+        _fail("participant_formal_role_conflict", "The actual actor has a conflicting author or reviewer identity.")
+    candidate = content.get("candidate", {}).get("document", {})
+    provenance = candidate.get("provenance", {})
+    if provenance.get("kind") == "mission_participant" and provenance.get("participant_id") == authority.participant_id:
+        _fail("participant_formal_role_conflict", "An author's execution renewal does not create an independent reviewer.")
+
+
+def issue_participant_formal_grant(service: Any, request: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Resolve a Role1-issued exact assignment into one personal execution grant."""
+    parsed = _closed(request, {"participant_id", "assignment_revision"}, "formal grant request")
+    _text(parsed["participant_id"], "formal participant")
+    _revision(parsed["assignment_revision"])
+    with service._store.direct_recovery_read_scope():
+        issuer = service._participant_authority_in_snapshot(binding)
+        issuer_facts = issuer.material["authorization"]
+        if not issuer_facts["current_holder"] or issuer_facts["preparing"] or issuer_facts["work_disposition"] != "continue":
+            _fail("participant_formal_permission_denied", "Formal grant issuance needs current effective authority.")
+        if issuer.role != "role1" and issuer.participant_id != parsed["participant_id"]:
+            _fail("participant_formal_permission_denied", "Only Role1 or the exact assigned participant may resolve its formal grant.")
+        participant = service._organization_state().read("participant", parsed["participant_id"])["document"]
+        target_binding = {"participant_id": parsed["participant_id"], "execution_id": participant["execution_id"], "native_thread_id": participant["native_thread_id"]}
+        authority, assignment, scope = _current_assignment_in_snapshot(service, target_binding)
+        if assignment["revision"] != parsed["assignment_revision"]:
+            _fail("participant_formal_assignment_stale", "The formal assignment has changed.")
+        # This is the control/assignment snapshot cut; exact scientific owners
+        # below may read their sources in later scopes.
+        project_commit_cut = int(service._store.read_metadata()["current_project_commit"])
+    content = _target_content(service, scope, permit_triaged=False)
+    _check_independence(service, authority, content)
+    material = {"schema_version": _GRANT_SCHEMA, "project_id": service.project_id,
+                "mission_id": service._mission_id, "role": authority.role,
+                "participant_binding": deep_thaw(_formal_identity(authority, assignment)),
+                "assignment_digest": assignment["payload_digest"], "assignment": assignment["document"]["instructions"],
+                "context": deep_thaw(scope["context"]),
+                **{key: deep_thaw(content[key]) for key in ("candidate_ref", "case_ref", "review_ref", "source_closure")},
+                "allowed_modes": ["usage", "retrieve", "submit"],
+                "project_commit_cut": project_commit_cut}
+    digest = hashlib.sha256(canonical_json_bytes(material)).hexdigest()
+    return deep_freeze({**material, "grant_id": digest, "grant_digest_sha256": digest})
+
+
+def validate_grant(service: Any, grant: Mapping[str, Any], *, binding: Mapping[str, Any]) -> tuple[Mapping[str, Any], Any]:
+    grant = _closed(grant, _GRANT_KEYS, "participant formal grant")
+    material = {key: deep_thaw(value) for key, value in grant.items() if key not in {"grant_id", "grant_digest_sha256"}}
+    digest = hashlib.sha256(canonical_json_bytes(material)).hexdigest()
+    if grant["schema_version"] != _GRANT_SCHEMA or grant["grant_id"] != digest or grant["grant_digest_sha256"] != digest:
+        _fail("participant_formal_grant_invalid", "The formal grant content differs from its exact identity.")
+    authority, assignment, scope = _current_assignment(service, validated_participant_binding(binding))
+    if (grant["project_id"] != service.project_id or grant["mission_id"] != service._mission_id
+        or grant["participant_binding"] != _formal_identity(authority, assignment)
+        or grant["assignment_digest"] != assignment["payload_digest"]
+        or grant["assignment"] != assignment["document"]["instructions"]
+        or grant["role"] != authority.role or grant["context"] != scope["context"]
+        or tuple(grant["allowed_modes"]) != ("usage", "retrieve", "submit")):
+        _fail("participant_formal_grant_inactive", "The grant no longer belongs to this exact participant and assignment.")
+    cut = grant["project_commit_cut"]
+    if type(cut) is not int or cut < 0 or cut > int(service._store.read_metadata()["current_project_commit"]):
+        _fail("participant_formal_grant_invalid", "The grant project cut is invalid.")
+    content = _target_content(service, scope, permit_triaged=True)
+    _check_independence(service, authority, content)
+    for key in ("candidate_ref", "case_ref", "review_ref", "source_closure"):
+        if deep_thaw(grant[key]) != deep_thaw(content[key]):
+            _fail("participant_formal_grant_invalid", f"The grant {key} differs from its exact assigned source.")
+    triage = content.get("triage")
+    if triage is not None and triage.triage_record is not None:
+        stored = triage.triage_record.get("subject", {}).get("reviewer", {}).get("grant_ref", {})
+        if stored.get("grant_id") != grant["grant_id"] or stored.get("digest_sha256") != grant["grant_digest_sha256"]:
+            _fail("candidate_a1_review_already_completed", "The exact A1 was triaged under another personal grant.")
+    return deep_freeze(deep_thaw(grant)), authority
+
+
+def _capture(service: Any, request: Mapping[str, Any], grant: Mapping[str, Any], authority: Any) -> str:
+    result = service.capture_participant_material_observation({
+        "observation_id": "participant-formal-" + grant["grant_id"],
+        "material_kind": "output", "content": canonical_json_bytes(request).decode("utf-8"),
+    }, binding=authority.binding)
+    kind, capture_id = service._parse_record_id(result["material_id"])
+    if kind != "capture":
+        raise ValueError("formal custody returned a non-Capture identity")
+    return capture_id
+
+
+def _actor_values(grant: Mapping[str, Any]) -> dict[str, Any]:
+    identity = grant["participant_binding"]
+    return {"root_thread_id": None, "parent_thread_id": None,
+            "assignment_id": identity["assignment_id"], "participant_binding": deep_thaw(identity),
+            "context_id": grant["context"]["id"], "context_revision": grant["context"]["revision"],
+            "context_digest_sha256": grant["context"]["payload_sha256"],
+            "grant_id": grant["grant_id"], "grant_digest_sha256": grant["grant_digest_sha256"]}
+
+
+def execute_participant_formal(service: Any, request: Mapping[str, Any], *, grant: Mapping[str, Any], binding: Mapping[str, Any]) -> Mapping[str, Any]:
+    grant, authority = validate_grant(service, grant, binding=binding)
+    role = grant["role"]
+    validator = {"candidate_a1_reviewer": validate_candidate_a1_review_request,
+                 "admission_reviewer": validate_admission_review_request,
+                 "admitter": validate_admission_decision_request}[role]
+    parsed = validator(request)
+    if parsed["mode"] == "usage":
+        return deep_freeze({"schema_version": "mathematical_research.participant_formal_usage.v1", "mode": "usage",
+                            "role": role, "allowed_modes": ["usage", "retrieve", "submit"],
+                            "purpose": "Independently examine the exact assigned claim. Shared scientific sources remain available; exact sources actually used may be cited beyond the target's source closure.",
+                            "target": deep_thaw(grant["candidate_ref"] if role == "candidate_a1_reviewer" else grant["case_ref"]),
+                            "canonical_effect": "none", "public_effect": "none"})
+    if parsed["mode"] == "retrieve":
+        return (service._candidate_a1_review_retrieve(parsed, grant) if role == "candidate_a1_reviewer"
+                else service._admission_retrieve(parsed, grant))
+    return (_submit_triage(service, parsed, grant, authority) if role == "candidate_a1_reviewer"
+            else _submit_admission(service, parsed, grant, authority))
+
+
+def _submit_triage(service: Any, parsed: Mapping[str, Any], grant: Mapping[str, Any], authority: Any) -> Mapping[str, Any]:
+    ref = grant["candidate_ref"]
+    candidate_ref = CandidateA1Ref(service._mission_id, ref["candidate_id"], ref["revision"], ref["payload_sha256"])
+    reviewer = CandidateA1ReviewerProvenance(reviewer_identity=authority_actor(authority),
+        reviewer_thread_id=authority.native_thread_id, **_actor_values(grant))
+    record = prepare_candidate_a1_triage(candidate_ref=candidate_ref, reviewer=reviewer,
+        disposition=parsed["disposition"], review_finding=parsed["review_finding"],
+        cited_basis=tuple(service._candidate_a1_review_evidence_ref(item, mission_id=service._mission_id) for item in parsed.get("cited_basis", ())),
+        concrete_defects=tuple(CandidateA1ConcreteDefect(**deep_thaw(item)) for item in parsed.get("concrete_defects", ())),
+        no_remaining_material_objection=parsed["no_remaining_material_objection"],
+        limitations=tuple(parsed.get("limitations", ())), non_inferences=tuple(parsed.get("non_inferences", ())))
+    capture_id = _capture(service, parsed, grant, authority)
+    outcome = service._store.commit_candidate_a1_triage_revision(
+        executive_epoch_id=None, participant_authority=authority.to_mapping(), record=record,
+        source={"capture_id": capture_id, "artifact_ordinal": 0, "exact_scope": {
+            "kind": "candidate_a1_triage_submission", "candidate_id": candidate_ref.candidate_id,
+            "candidate_revision": candidate_ref.revision, "candidate_digest": candidate_ref.digest_sha256, "grant_id": reviewer.grant_id}},
+        lease=service._writer_lease(), command_id="candidate-a1-triage:" + reviewer.grant_id,
+        actor=reviewer.reviewer_identity, expected_canonical_authority_digest=authority.canonical_authority_digest)
+    return deep_freeze({"schema_version": "mathematical_research.candidate_a1_review_submission.v1",
+        "mode": "submit", "status": "completed", "disposition": record.disposition,
+        "candidate_ref": candidate_ref.to_payload(), "triage_evidence_ref": {
+            "evidence_id": record.evidence.evidence_id, "revision": 1, "payload_sha256": record.payload_digest},
+        "replayed": outcome.replayed, "canonical_effect": "none", "public_effect": "none"})
+
+
+def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[str, Any], authority: Any) -> Mapping[str, Any]:
+    reviewing = grant["role"] == "admission_reviewer"
+    case_ref = AdmissionEvidenceRef.from_payload(grant["case_ref"])
+    case = service._store.read_complete_claim_admission_case(case_ref)
+    actor = AdmissionActorProvenance(role=ADMISSION_REVIEWER_ROLE if reviewing else ADMISSION_ADMITTER_ROLE,
+        identity=authority_actor(authority), thread_id=authority.native_thread_id, **_actor_values(grant))
+    cited = tuple(service._review_cited_owner_ref(item, mission_id=service._mission_id) for item in parsed.get("cited_basis", ()))
+    common = {"candidate_ref": case.candidate_ref, "case_ref": case_ref,
+              "disposition": parsed["disposition"], "objections": tuple(AdmissionMaterialObjection(**deep_thaw(item)) for item in parsed.get("objections", ())),
+              "cited_basis": cited, "limitations": tuple(parsed.get("limitations", ())), "non_inferences": tuple(parsed.get("non_inferences", ()))}
+    scope = {"kind": "complete_claim_admission_review_submission" if reviewing else "complete_claim_admission_decision_submission",
+             "candidate_id": case.candidate_ref.candidate_id, "candidate_revision": case.candidate_ref.revision,
+             "candidate_digest": case.candidate_ref.digest_sha256, "case_id": case_ref.evidence_id,
+             "case_digest": case_ref.payload_sha256, "grant_id": actor.grant_id}
+    if reviewing:
+        record = prepare_admission_review(**common, reviewer=actor, review_finding=parsed["review_finding"])
+        commit = service._store.commit_complete_claim_admission_review
+        command = "complete-claim-admission-review:"
+    else:
+        review_ref = AdmissionEvidenceRef.from_payload(grant["review_ref"])
+        review = service._store.read_complete_claim_admission_review(review_ref)
+        if parsed["disposition"] == ADMISSION_DECISION_AUTHORIZE and review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION:
+            _fail("admission_authorization_denied", "authorize_exact_delta requires the exact no_material_objection Review.")
+        record = prepare_admission_decision(**common, review_ref=review_ref, admitter=actor,
+            decision_basis=parsed["decision_basis"], candidate_disposition=case.candidate_disposition, exact_claim=case.exact_claim)
+        scope.update(review_id=review_ref.evidence_id, review_digest=review_ref.payload_sha256)
+        commit = service._store.commit_complete_claim_admission_decision
+        command = "complete-claim-admission-decision:"
+    capture_id = _capture(service, parsed, grant, authority)
+    outcome = commit(executive_epoch_id=None, participant_authority=authority.to_mapping(), record=record,
+        source={"capture_id": capture_id, "artifact_ordinal": 0, "exact_scope": scope}, lease=service._writer_lease(),
+        command_id=command + actor.grant_id, actor=actor.identity,
+        expected_canonical_authority_digest=authority.canonical_authority_digest)
+    return deep_freeze({"schema_version": "mathematical_research.complete_claim_admission_submission.v1",
+        "mode": "submit", "status": "completed", "role": actor.role, "disposition": record.disposition,
+        "record_ref": service._admission_outward_ref(AdmissionEvidenceRef(record.evidence.evidence_id, 1, record.payload_digest)),
+        "canonical_result_binding": deep_thaw(getattr(record, "canonical_result_binding", None)),
+        "candidate_a1_effect": "resolve_exact_a1_as_independently_invalidated" if not reviewing and record.disposition == ADMISSION_DECISION_REJECT else "none",
+        "replayed": outcome.replayed, "canonical_effect": "none", "mathematical_effect": "none",
+        "mission_effect": "none", "strategy_effect": "none", "public_effect": "none"})
+
+
+def open_participant_admission_case(service: Any, request: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
+    from .workspace_store import StaleCommandError
+    parsed = validate_admission_case_request(request)
+    authority = service._participant_authority(binding)
+    facts = authority.material["authorization"]
+    if authority.role != "role1" or not facts["current_holder"] or facts["preparing"] or facts["work_disposition"] != "continue":
+        _fail("participant_formal_permission_denied", "Opening a formal Case requires the current Role1 holder.")
+    selector = parsed["candidate_ref"]
+    kind, candidate_id = service._parse_record_id(selector["id"])
+    if kind != "candidate":
+        _fail("admission_candidate_invalid", "Admission requires one exact Candidate revision.")
+    ref = CandidateA1Ref(service._mission_id, candidate_id, selector["revision"], selector["payload_sha256"])
+    triage, candidate = service._candidate_a1_selection_for_ref(candidate_id=candidate_id, revision=ref.revision,
+        payload_sha256=ref.digest_sha256, permit_committed_triage=True)
+    if triage.hold_lifecycle != "open" or triage.triage_disposition != CANDIDATE_A1_TRIAGE_ADMISSION_READY or triage.triage_record is None:
+        _fail("admission_candidate_ineligible", "Admission requires an OPEN exact A1 with admission_ready triage.")
+    claim = candidate["document"].get("complete_target_claim")
+    if not isinstance(claim, Mapping) or claim.get("target") != "riemann_hypothesis":
+        _fail("admission_candidate_ineligible", "Admission requires the exact complete RH claim.")
+    author = service._store.read_candidate_author_root_thread(ref)
+    reviewer = triage.triage_record.get("subject", {}).get("reviewer", {}).get("reviewer_thread_id")
+    if not isinstance(author, str) or not isinstance(reviewer, str):
+        _fail("admission_candidate_author_unknown", "Admission needs the exact Candidate author and triage reviewer.")
+    record = prepare_admission_case(project_id=service.project_id, candidate_ref=ref,
+        triage_ref=AdmissionEvidenceRef(triage.triage_evidence_id, triage.triage_evidence_revision, triage.triage_evidence_payload_digest),
+        candidate_disposition=claim["disposition"], exact_claim=candidate["document"]["exact_statement"],
+        candidate_author_thread_id=author, triage_reviewer_thread_id=reviewer,
+        source_closure=tuple(AdmissionOwnerRevisionRef.from_payload(item) for item in service._candidate_a1_review_source_closure(candidate)),
+        limitations=("canonical result creation remains a separate authorized effect",))
+    case_ref = AdmissionEvidenceRef(record.evidence.evidence_id, 1, record.payload_digest)
+    try:
+        existing = service._store.read_complete_claim_admission_case(case_ref)
+    except StaleCommandError:
+        existing = None
+    if existing is not None:
+        if existing != record:
+            raise ValueError("Admission Case identity resolves to different exact content")
+        replayed = True
+    else:
+        outcome = service._store.commit_complete_claim_admission_case(executive_epoch_id=None,
+            participant_authority=authority.to_mapping(), record=record, lease=service._writer_lease(),
+            command_id="complete-claim-admission-case:" + record.evidence.evidence_id,
+            actor=authority_actor(authority), expected_canonical_authority_digest=authority.canonical_authority_digest)
+        replayed = outcome.replayed
+    return deep_freeze({"schema_version": "mathematical_research.complete_claim_admission_case_result.v1",
+        "status": "opened", "case_ref": service._admission_outward_ref(AdmissionEvidenceRef(record.evidence.evidence_id, 1, record.payload_digest)),
+        "candidate_ref": ref.to_payload(), "replayed": replayed, "canonical_effect": "none",
+        "mathematical_effect": "none", "mission_effect": "none", "strategy_effect": "none", "public_effect": "none"})

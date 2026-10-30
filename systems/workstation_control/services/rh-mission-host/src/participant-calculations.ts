@@ -1,0 +1,1239 @@
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { TextDecoder } from 'node:util'
+
+import type { ManagedParticipantCommandOperation, ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
+import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
+import { ParticipantOperationCustody, type ParticipantOperationState } from './participant-results.js'
+
+/** References preserve the actual owner and identity; registration does not
+ * certify their scientific content or create copies of the referenced work. */
+export interface CalculationMaterial { reference: string; identity: string }
+export interface CalculationSavedBasis {
+  executionId: string
+  calculationId: string
+  runToken: string
+  sourceIdentity: string
+  receiptDigest: string
+  files: Array<{ path: string; size: number; identity: string }>
+  progress: JsonObject
+}
+export interface CalculationTarget extends ParticipantBinding { turnId: string; itemId: string; processId: string }
+export interface CalculationLaunchScope {
+  custodyId: string
+  afterCommandSequence: number
+}
+export interface CalculationResumeMaterials {
+  deliveryId: string
+  recipientExecutionId: string
+  files: Array<{ sourcePath: string; size: number; identity: string; path: string }>
+}
+export interface CalculationPlan {
+  calculationId: string
+  runToken: string
+  purpose: string
+  command: string
+  cwd: string
+  source: CalculationMaterial
+  parameters: JsonObject
+  inputs: CalculationMaterial[]
+  resumeFrom?: CalculationSavedBasis | null
+  resumeMaterials?: CalculationResumeMaterials | null
+  progress: CalculationMaterial
+  stop: { action: 'write' | 'interrupt'; chars?: string }
+  qualification: {
+    sourceIdentity: string
+    evidence: CalculationMaterial[]
+    stoppingMechanism: string
+    resumptionMechanism: string
+    repeatedWorkBound: string
+    compatibility: string
+  }
+  stateReceiptPath: string
+  resume: { owner: string; instructions: string; needed: CalculationMaterial[] }
+}
+export interface CalculationOriginal {
+  target: CalculationTarget
+  /** Exact supplied source, authenticated by the native original-command comparison.
+   * Rendered/redacted ThreadItem.command is not this source. */
+  command: string
+  sourceCommandMatches: boolean | null
+  cwd: string
+}
+export interface CalculationOwners {
+  /** Core checks current attributed control authority; Host closes admission
+   * around registration. Supplied authority is never copied to a successor. */
+  authorizeRegistration(caller: ParticipantBinding, action: CalculationPlan['stop']['action']): Promise<void>
+  /** Actual existing source/qualification owner, not a projection of the
+   * descriptor's assertions. It binds the admitted immutable launch material
+   * and demonstrated stop/resume evidence to this complete exact plan. */
+  readPlanSupport(caller: ParticipantBinding, plan: CalculationPlan): Promise<{
+    state: 'supported' | 'unverified'; planDigest: string; evidence: JsonObject
+  }>
+  workspaceRoot(caller: ParticipantBinding): string
+  captureLaunchScope(caller: ParticipantBinding): Promise<CalculationLaunchScope>
+  /** Complete means complete for this exact retained execution/run token,
+   * not merely that an arbitrary page ended. Never use stdout as identity. */
+  findOriginal(caller: ParticipantBinding, plan: CalculationPlan, scope: CalculationLaunchScope): Promise<{
+    fresh: boolean; complete: boolean; matches: CalculationOriginal[]
+    scopeUpdate?: { scope: CalculationLaunchScope; evidence: JsonObject }
+  }>
+  admissionHeld(caller: ParticipantBinding): Promise<boolean>
+  /** Brief Host admission turn: refresh current control authority and the
+   * original native hold, then publish this exact already-examined record. */
+  publishRegistration(caller: ParticipantBinding, action: 'write' | 'interrupt', publish: () => Promise<void>): Promise<void>
+  authorizeDelivery(caller: ParticipantBinding, sourceExecutionId: string): Promise<void>
+  publishDelivery(caller: ParticipantBinding, sourceExecutionId: string, publish: () => Promise<void>): Promise<void>
+  control(target: CalculationTarget, operation: ManagedParticipantCommandOperation): Promise<ManagedParticipantCommandOutcome>
+}
+export interface CalculationStateReceipt {
+  schemaVersion: 'workstation_control.rh_calculation_state.v1'
+  calculationId: string
+  runToken: string
+  sourceIdentity: string
+  parameters: JsonObject
+  inputs: CalculationMaterial[]
+  revision: number
+  disposition: 'saved' | 'completed'
+  exitCode: number
+  progress: JsonObject
+  /** The workload publishes these bytes durably before the terminal receipt.
+   * Host verifies availability/identity metadata, not mathematical meaning. */
+  files: Array<{ path: string; size: number; identity: string }>
+  continuation: string | null
+  /** Workload-authored actual resumption readback, not merely a new run of
+   * the same program. Its mathematical suitability remains a judgment. */
+  resumedFrom: CalculationSavedBasis | null
+  resumedMaterials: CalculationResumeMaterials | null
+}
+export type CalculationNativeObservation = Omit<ManagedParticipantCommandOutcome, 'result'> & {
+  result: (Omit<NonNullable<ManagedParticipantCommandOutcome['result']>, 'output'> & { outputOwner: 'original_native_operation' }) | null
+}
+function compactOutcome(outcome: ManagedParticipantCommandOutcome): CalculationNativeObservation {
+  if (!outcome.result) return { ...outcome, result: null }
+  const { output: _output, ...facts } = outcome.result
+  return { ...outcome, result: { ...facts, outputOwner: 'original_native_operation' } }
+}
+export interface CalculationDisposition {
+  state: 'pending' | 'stopping' | 'stopped' | 'not_launched'
+  reason: string
+  disposition: 'unresolved' | 'saved' | 'completed'
+  target: CalculationTarget | null
+  receipt: CalculationStateReceipt | null
+  files: CalculationFilePin[]
+  settlement: JsonObject | null
+  nativeOutcome: CalculationNativeObservation | null
+}
+export interface CalculationFilePin { path: string; size: number; dev: number; ino: number; mtimeMs: number; ctimeMs: number; identity: string }
+interface CalculationDelivery {
+  schemaVersion: 'workstation_control.rh_calculation_delivery.v1'
+  deliveryId: string
+  originalOperationId: string
+  recipient: ParticipantBinding
+  workspaceRoot: string
+  workspaceIdentity: { dev: number; ino: number }
+  source: { executionId: string; calculationId: string; basis: CalculationSavedBasis }
+  files: Array<{ source: CalculationFilePin; leaf: string; committedBytes: number; createOperationId: string | null;
+    partial: CalculationFilePin | null; published: CalculationFilePin | null; partialReleased: boolean }>
+  revision: number
+  state: 'prepared' | 'receiving' | 'publishing' | 'completed'
+  lastOperationId: string | null
+  pending: null | { operationId: string; fileIndex: number; kind: 'copy'; offset: number; length: number; sha256: string }
+    | { operationId: string; fileIndex: number; kind: 'publish' | 'release' }
+  lastError: string | null
+  activeMilliseconds: number
+}
+const DELIVERY_CHUNK_BYTES = 8 * 1024 * 1024
+const DELIVERY_ADVANCE_BYTES = 64 * 1024 * 1024
+export interface CalculationRecord {
+  schemaVersion: 'workstation_control.rh_calculation_custody.v1'
+  missionId: string
+  registrationOperationId: string
+  registeredBy: ParticipantBinding
+  workspaceRoot: string
+  plan: CalculationPlan
+  launchScope: CalculationLaunchScope
+  scopeTransitions: Array<{ previous: CalculationLaunchScope; current: CalculationLaunchScope; evidence: JsonObject }>
+  target: CalculationTarget | null
+  createdAt: string
+  admission: { state: 'supported' | 'unverified'; planDigest: string; evidence: JsonObject }
+  stop: null | {
+    operation: ManagedParticipantCommandOperation
+    pauseOperationIds: string[]
+    attempted: boolean
+    outcome: CalculationNativeObservation | null
+  }
+  observation: CalculationDisposition | null
+  /** Latest readback can fail without destroying established material custody. */
+  retainedTerminal: { receipt: CalculationStateReceipt; files: CalculationDisposition['files'] } | null
+}
+const RECORD_LIMIT = 1024 * 1024
+const RECEIPT_LIMIT = 64 * 1024
+const SCHEMA = 'workstation_control.rh_calculation_custody.v1' as const
+function object(value: unknown): JsonObject {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('calculation_object_required')
+  return value as JsonObject
+}
+function string(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) throw new Error('calculation_string_required')
+  return value
+}
+function keys(value: JsonObject, allowed: string[], required = allowed): void {
+  if (Object.keys(value).some(key => !allowed.includes(key)) || required.some(key => !Object.hasOwn(value, key))) throw new Error('calculation_fields_invalid')
+}
+function canonical(value: unknown): string {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value)
+  if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value)
+  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']'
+  const item = object(value)
+  return '{' + Object.keys(item).sort().map(key => JSON.stringify(key) + ':' + canonical(item[key])).join(',') + '}'
+}
+function digest(value: unknown): string { return createHash('sha256').update(canonical(value)).digest('hex') }
+export function calculationPlanDigest(plan: CalculationPlan): string { return digest(plan) }
+/** One supported launch binding, not a required shell convention for ordinary
+ * commands. The existing native tool executes this string in its own sandbox;
+ * the Host neither runs it as root nor guesses a restart invocation. Binding
+ * inline bytes does not prove undeclared/transitive files immutable or certify
+ * the investigator's interpretation of their stop/resume demonstration. */
+export function calculationInlineCommand(programText: string, plan: Omit<CalculationPlan, 'command'>): string {
+  if (typeof programText !== 'string' || programText.length === 0 || programText.includes('\u0000')) throw new Error('calculation_inline_source_invalid')
+  const quote = (value: string): string => "'" + value.replaceAll("'", "'\"'\"'") + "'"
+  const metadata = {
+    calculationId: plan.calculationId, runToken: plan.runToken, sourceIdentity: plan.source.identity,
+    parameters: plan.parameters, inputs: plan.inputs, progress: plan.progress,
+    stateReceiptPath: plan.stateReceiptPath, resumeFrom: plan.resumeFrom ?? null, resumeMaterials: plan.resumeMaterials ?? null,
+  }
+  // Replace the caller's shell so its SIGINT disposition cannot mask the
+  // workload's saved-state exit status. The retained program owns its children.
+  return 'exec env RH_CALCULATION_STATE=' + quote(canonical(metadata)) + ' /bin/sh -c ' + quote(programText)
+}
+export interface CalculationDemonstrationReference {
+  executionId: string
+  operationId: string
+  requestDigest: string
+}
+export interface CalculationDemonstrationWitness {
+  reference: CalculationMaterial
+  original: ParticipantOperationState
+  command: CalculationOriginal | null
+  terminal: { receipt: CalculationStateReceipt; files: CalculationDisposition['files'] } | null
+}
+export function parseCalculationDemonstrationReference(value: CalculationMaterial): CalculationDemonstrationReference {
+  const match = /^participant-operation:([^#]+)#([^#]+)$/.exec(value.reference)
+  const hash = /^sha256:([0-9a-f]{64})$/.exec(value.identity)
+  if (!match || !hash) throw new Error('calculation_demonstration_reference_invalid')
+  return { executionId: string(decodeURIComponent(match[1]!)), operationId: string(decodeURIComponent(match[2]!)), requestDigest: hash[1]! }
+}
+function inlineMetadata(program: string, command: string): JsonObject | null {
+  const quote = (value: string): string => "'" + value.replaceAll("'", "'\"'\"'") + "'"
+  const prefix = 'exec env RH_CALCULATION_STATE='
+  const suffix = ' /bin/sh -c ' + quote(program)
+  if (!command.startsWith(prefix) || !command.endsWith(suffix)) return null
+  const quoted = command.slice(prefix.length, command.length - suffix.length)
+  if (!quoted.startsWith("'") || !quoted.endsWith("'")) return null
+  const decoded = quoted.slice(1, -1).replaceAll("'\"'\"'", "'")
+  if (quote(decoded) !== quoted) return null
+  try {
+    const metadata = object(JSON.parse(decoded))
+    keys(metadata, ['calculationId', 'runToken', 'sourceIdentity', 'parameters', 'inputs', 'progress', 'stateReceiptPath', 'resumeFrom', 'resumeMaterials'])
+    string(metadata.calculationId); string(metadata.runToken); string(metadata.sourceIdentity); string(metadata.stateReceiptPath)
+    object(metadata.parameters); materials(metadata.inputs); material(metadata.progress)
+    savedBasis(metadata.resumeFrom); resumeMaterials(metadata.resumeMaterials)
+    return canonical(metadata) === decoded ? metadata : null
+  } catch { return null }
+}
+/** Pure join of actual Core artifact readback and exact Host original-operation
+ * custody. It establishes those facts, never a general proof of checkpoint
+ * semantics or completeness of a workload's declared dependencies. */
+export function verifyCalculationPlanSupport(
+  missionId: string, plan: CalculationPlan, materialReadback: JsonObject, witnesses: CalculationDemonstrationWitness[],
+): Awaited<ReturnType<CalculationOwners['readPlanSupport']>> {
+  const evidence: JsonObject = { materialReadback, investigatorAssessment: plan.qualification,
+    claimScope: 'Exact retained inline bytes and declared immutable material availability, actual requested control and native terminal outcomes. Applicability, dependency completeness and semantic resumption remain investigator judgments.' }
+  const unverified = (reason: string) => ({ state: 'unverified' as const, planDigest: digest(plan), evidence: { ...evidence, reason } })
+  if (materialReadback.mission_id !== missionId || !Array.isArray(materialReadback.materials)) return unverified('material_owner_binding_unavailable')
+  const rows = materialReadback.materials.map(object)
+  const matchMaterial = (reference: CalculationMaterial): JsonObject | undefined => rows.find(row =>
+    row.reference === reference.reference && row.requested_identity === reference.identity && row.state === 'bound' && row.actual_identity === reference.identity)
+  const source = matchMaterial(plan.source)
+  if (!source || typeof source.text !== 'string' || source.content_rehashed !== true) return unverified('inline_source_bytes_not_bound')
+  if (plan.inputs.some(input => !matchMaterial(input)) || plan.resume.needed.some(input => !matchMaterial(input))) return unverified('needed_material_unavailable_or_unbound')
+  if (calculationInlineCommand(source.text, plan) !== plan.command) return unverified('launch_does_not_bind_inline_program')
+  const outcomes: Array<{ target: CalculationTarget; action: string; chars?: string; result: NonNullable<ManagedParticipantCommandOutcome['result']>; runToken: string;
+    resumedFrom: CalculationSavedBasis | null; terminal: CalculationDemonstrationWitness['terminal'] }> = []
+  for (const declared of plan.qualification.evidence) {
+    let selected: CalculationDemonstrationReference
+    try { selected = parseCalculationDemonstrationReference(declared) } catch { return unverified('demonstration_reference_unresolved') }
+    const witness = witnesses.find(item => canonical(item.reference) === canonical(declared))
+    if (!witness || !witness.command) return unverified('demonstration_original_unavailable')
+    const original = witness.original
+    if (original.state !== 'completed' || original.success === false || original.operationId !== selected.operationId ||
+        original.binding.executionId !== selected.executionId || original.requestDigest !== selected.requestDigest) return unverified('demonstration_original_binding_changed')
+    const request = object(original.request)
+    const arguments_ = object(request.arguments)
+    if (request.tool !== 'rh_mission_calculation' || !['poll', 'write', 'interrupt'].includes(String(arguments_.action))) return unverified('demonstration_not_actual_command_control')
+    const response = object(original.response)
+    const actual = response as unknown as ManagedParticipantCommandOutcome
+    const command = witness.command
+    if (actual.state !== 'completed' || actual.operationId !== selected.operationId || !actual.result || actual.reason !== null ||
+        ('error' in actual.result && actual.result.error !== null) ||
+        actual.executionId !== arguments_.execution_id || actual.executionId !== command.target.executionId ||
+        actual.result.itemId !== arguments_.item_id || actual.result.processId !== arguments_.process_id ||
+        actual.result.itemId !== command.target.itemId || actual.result.processId !== command.target.processId ||
+        actual.result.turnId !== command.target.turnId || arguments_.source_command !== command.command || command.sourceCommandMatches !== true ||
+        actual.result.sourceCommandMatches !== true) return unverified('demonstration_command_binding_changed')
+    const metadata = inlineMetadata(source.text, command.command)
+    if (!metadata || metadata.sourceIdentity !== plan.source.identity) return unverified('demonstration_program_not_same_retained_source')
+    outcomes.push({ target: command.target, action: String(arguments_.action), chars: typeof arguments_.chars === 'string' ? arguments_.chars : undefined,
+      result: actual.result, runToken: string(metadata.runToken), resumedFrom: savedBasis(metadata.resumeFrom), terminal: witness.terminal })
+  }
+  const stopped = outcomes.find(item => item.action === plan.stop.action && item.result.controlApplied &&
+    (item.action !== 'write' || item.chars === plan.stop.chars) && outcomes.some(terminal =>
+      canonical(terminal.target) === canonical(item.target) && terminal.result.exited && terminal.result.descendantStatus === 'settled' &&
+      terminal.terminal?.receipt.disposition === 'saved'))
+  const saved = stopped && outcomes.find(item => canonical(item.target) === canonical(stopped.target) && item.terminal?.receipt.disposition === 'saved')?.terminal
+  const savedBasisValue = saved && stopped && calculationSavedBasis(saved.receipt, stopped.target.executionId)
+  const resumed = stopped && outcomes.find(item => canonical(item.target) !== canonical(stopped.target) && item.runToken !== stopped.runToken &&
+    item.result.exited && item.result.exitCode === 0 && item.result.descendantStatus === 'settled' && item.terminal?.receipt.disposition === 'completed' &&
+    canonical(item.resumedFrom) === canonical(savedBasisValue) && canonical(item.terminal.receipt.resumedFrom) === canonical(savedBasisValue))
+  if (!stopped || !resumed) return unverified('actual_stop_and_resumed_terminal_outcomes_not_available')
+  evidence.demonstrations = witnesses.map(witness => ({ reference: witness.reference, originalOperationId: witness.original.operationId,
+    originalBinding: witness.original.binding, requestDigest: witness.original.requestDigest,
+    actualCommand: witness.command?.target ?? null, response: compactOutcome(witness.original.response as unknown as ManagedParticipantCommandOutcome),
+    terminal: witness.terminal }))
+  return { state: 'supported', planDigest: digest(plan), evidence }
+}
+function material(value: unknown): CalculationMaterial {
+  const item = object(value)
+  keys(item, ['reference', 'identity'])
+  return { reference: string(item.reference), identity: string(item.identity) }
+}
+function materials(value: unknown): CalculationMaterial[] {
+  if (!Array.isArray(value)) throw new Error('calculation_materials_required')
+  return value.map(material)
+}
+function savedBasis(value: unknown): CalculationSavedBasis | null {
+  if (value === null || value === undefined) return null
+  const item = object(value)
+  keys(item, ['executionId', 'calculationId', 'runToken', 'sourceIdentity', 'receiptDigest', 'files', 'progress'])
+  if (!/^sha256:[0-9a-f]{64}$/.test(string(item.receiptDigest)) || !Array.isArray(item.files) || item.files.length === 0) throw new Error('calculation_saved_basis_invalid')
+  const files = item.files.map(raw => {
+    const file = object(raw); keys(file, ['path', 'size', 'identity'])
+    if (!path.isAbsolute(string(file.path)) || !Number.isSafeInteger(file.size) || Number(file.size) < 0) throw new Error('calculation_saved_basis_file_invalid')
+    return { path: file.path as string, size: file.size as number, identity: string(file.identity) }
+  })
+  return { executionId: string(item.executionId), calculationId: string(item.calculationId), runToken: string(item.runToken), sourceIdentity: string(item.sourceIdentity), receiptDigest: item.receiptDigest as string,
+    files, progress: structuredClone(object(item.progress)) }
+}
+function resumeMaterials(value: unknown): CalculationResumeMaterials | null {
+  if (value === null || value === undefined) return null
+  const item = object(value)
+  keys(item, ['deliveryId', 'recipientExecutionId', 'files'])
+  if (!Array.isArray(item.files) || !item.files.length) throw new Error('calculation_resume_materials_invalid')
+  const files = item.files.map(raw => {
+    const file = object(raw); keys(file, ['sourcePath', 'size', 'identity', 'path'])
+    if (!path.isAbsolute(string(file.sourcePath)) || !path.isAbsolute(string(file.path)) || !Number.isSafeInteger(file.size) || Number(file.size) < 0) throw new Error('calculation_resume_materials_invalid')
+    return { sourcePath: file.sourcePath as string, size: file.size as number, identity: string(file.identity), path: file.path as string }
+  })
+  return { deliveryId: string(item.deliveryId), recipientExecutionId: string(item.recipientExecutionId), files }
+}
+function launchScope(value: unknown): CalculationLaunchScope {
+  const item = object(value); keys(item, ['custodyId', 'afterCommandSequence'])
+  if (!Number.isSafeInteger(item.afterCommandSequence) || Number(item.afterCommandSequence) < 0) throw new Error('calculation_launch_scope_invalid')
+  return { custodyId: string(item.custodyId), afterCommandSequence: item.afterCommandSequence as number }
+}
+export function calculationSavedBasis(receipt: CalculationStateReceipt, executionId: string): CalculationSavedBasis {
+  if (receipt.disposition !== 'saved') throw new Error('completed_calculation_has_no_resume_basis')
+  return { executionId: string(executionId), calculationId: receipt.calculationId, runToken: receipt.runToken, sourceIdentity: receipt.sourceIdentity, receiptDigest: 'sha256:' + digest(receipt),
+    files: structuredClone(receipt.files), progress: structuredClone(receipt.progress) }
+}
+function binding(value: unknown): ParticipantBinding {
+  const item = object(value)
+  keys(item, ['participantId', 'executionId', 'nativeThreadId'])
+  return { participantId: string(item.participantId), executionId: string(item.executionId), nativeThreadId: string(item.nativeThreadId) }
+}
+function target(value: unknown): CalculationTarget {
+  const item = object(value)
+  keys(item, ['participantId', 'executionId', 'nativeThreadId', 'turnId', 'itemId', 'processId'])
+  return {
+    participantId: string(item.participantId), executionId: string(item.executionId), nativeThreadId: string(item.nativeThreadId),
+    turnId: string(item.turnId), itemId: string(item.itemId), processId: string(item.processId),
+  }
+}
+function sameBinding(left: ParticipantBinding, right: ParticipantBinding): boolean {
+  return left.participantId === right.participantId && left.executionId === right.executionId && left.nativeThreadId === right.nativeThreadId
+}
+function inside(root: string, filename: string): boolean {
+  const relative = path.relative(root, filename)
+  return relative !== '' && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)
+}
+export function parseCalculationPlan(value: unknown): CalculationPlan {
+  const item = object(value)
+  const planFields = ['calculationId', 'runToken', 'purpose', 'command', 'cwd', 'source', 'parameters', 'inputs', 'progress', 'stop', 'qualification', 'stateReceiptPath', 'resume']
+  keys(item, [...planFields, 'resumeFrom', 'resumeMaterials'], planFields)
+  const stop = object(item.stop)
+  if (!['write', 'interrupt'].includes(String(stop.action))) throw new Error('calculation_stop_action_invalid')
+  keys(stop, stop.action === 'write' ? ['action', 'chars'] : ['action'])
+  if (stop.action === 'write' && (typeof stop.chars !== 'string' || stop.chars.length === 0)) throw new Error('calculation_stop_input_required')
+  const qualification = object(item.qualification)
+  keys(qualification, ['sourceIdentity', 'evidence', 'stoppingMechanism', 'resumptionMechanism', 'repeatedWorkBound', 'compatibility'])
+  const resume = object(item.resume)
+  keys(resume, ['owner', 'instructions', 'needed'])
+  const source = material(item.source)
+  const evidence = materials(qualification.evidence)
+  if (!evidence.length || qualification.sourceIdentity !== source.identity) throw new Error('calculation_qualification_source_mismatch')
+  const command = string(item.command)
+  const runToken = string(item.runToken)
+  if (runToken.length < 16 || /\s/.test(runToken) || !command.includes(runToken)) throw new Error('calculation_launch_token_required')
+  const cwd = string(item.cwd)
+  const stateReceiptPath = string(item.stateReceiptPath)
+  if (!path.isAbsolute(cwd) || !path.isAbsolute(stateReceiptPath)) throw new Error('calculation_absolute_path_required')
+  const plan: CalculationPlan = {
+    calculationId: string(item.calculationId), runToken, purpose: string(item.purpose), command, cwd, source,
+    parameters: structuredClone(object(item.parameters)), inputs: materials(item.inputs), resumeFrom: savedBasis(item.resumeFrom), resumeMaterials: resumeMaterials(item.resumeMaterials), progress: material(item.progress),
+    stop: stop.action === 'write' ? { action: 'write', chars: stop.chars as string } : { action: 'interrupt' },
+    qualification: {
+      sourceIdentity: source.identity, evidence, stoppingMechanism: string(qualification.stoppingMechanism),
+      resumptionMechanism: string(qualification.resumptionMechanism), repeatedWorkBound: string(qualification.repeatedWorkBound),
+      compatibility: string(qualification.compatibility),
+    },
+    stateReceiptPath, resume: { owner: string(resume.owner), instructions: string(resume.instructions), needed: materials(resume.needed) },
+  }
+  if (plan.resumeMaterials && !plan.resumeFrom) throw new Error('calculation_resume_materials_without_basis')
+  if (Buffer.byteLength(canonical(plan)) > RECEIPT_LIMIT) throw new Error('calculation_descriptor_too_large_use_material_references')
+  return plan
+}
+function pending(reason: string, actual: CalculationTarget | null = null): CalculationDisposition {
+  return { state: 'pending', reason, disposition: 'unresolved', target: actual, receipt: null, files: [], settlement: null, nativeOutcome: null }
+}
+
+/** Compact per-calculation custody under the existing exclusive Host lock.
+ * No scientific Store copies, background service, arbitrary scripts or hidden
+ * cancellation fallback. A plan is single-use and never mutates into a retry. */
+export class ParticipantCalculations {
+  private readonly tails = new Map<string, Promise<void>>()
+  private readonly deliveryOperations: ParticipantOperationCustody
+  constructor(readonly options: { directory: string; missionId: string; owners: CalculationOwners }) {
+    if (!path.isAbsolute(options.directory)) throw new Error('calculation_directory_invalid')
+    string(options.missionId)
+    this.deliveryOperations = new ParticipantOperationCustody(path.join(options.directory, 'delivery-operations'))
+  }
+  private locked<T>(id: string, action: () => Promise<T>): Promise<T> {
+    const result = (this.tails.get(id) ?? Promise.resolve()).then(action)
+    const tail = result.then(() => undefined, () => undefined)
+    this.tails.set(id, tail)
+    void tail.then(() => { if (this.tails.get(id) === tail) this.tails.delete(id) })
+    return result
+  }
+  private filename(executionId: string, id: string): string {
+    return path.join(this.options.directory, digest(executionId), digest(id) + '.json')
+  }
+  private async directory(): Promise<void> {
+    await fs.promises.mkdir(this.options.directory, { recursive: true, mode: 0o700 })
+    let current = this.options.directory
+    while (true) {
+      const stat = await fs.promises.lstat(current)
+      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('calculation_custody_directory_invalid')
+      if (current === this.options.directory && process.platform !== 'win32' &&
+          ((stat.mode & 0o077) !== 0 || (process.geteuid && stat.uid !== process.geteuid()))) throw new Error('calculation_custody_not_private')
+      const parent = path.dirname(current)
+      if (parent === current) break
+      current = parent
+    }
+  }
+  private async syncDirectory(directory: string): Promise<void> {
+    if (process.platform === 'win32') return
+    const file = await fs.promises.open(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY)
+    try { await file.sync() } finally { await file.close() }
+  }
+  private async writePrivate(executionId: string, filename: string, value: unknown): Promise<void> {
+    await this.directory()
+    const executionDirectory = path.dirname(filename)
+    if (executionDirectory !== path.join(this.options.directory, digest(executionId))) throw new Error('calculation_private_path_invalid')
+    let created = true
+    await fs.promises.mkdir(executionDirectory, { mode: 0o700 }).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; created = false })
+    const directoryStat = await fs.promises.lstat(executionDirectory)
+    if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink() ||
+        (process.platform !== 'win32' && ((directoryStat.mode & 0o077) !== 0 || (process.geteuid && directoryStat.uid !== process.geteuid())))) throw new Error('calculation_execution_directory_invalid')
+    if (created) await this.syncDirectory(this.options.directory)
+    const temporary = filename + '.' + randomUUID() + '.tmp'
+    const bytes = canonical(value) + '\n'
+    if (Buffer.byteLength(bytes) > RECORD_LIMIT) throw new Error('calculation_custody_metadata_too_large')
+    const file = await fs.promises.open(temporary, 'wx', 0o600)
+    try { await file.writeFile(bytes, 'utf8'); await file.sync() } finally { await file.close() }
+    await fs.promises.rename(temporary, filename)
+    await this.syncDirectory(executionDirectory)
+    // No in-memory publication cache: an uncertain rename is reconciled by
+    // reading the actual original record before another action.
+  }
+  private async write(record: CalculationRecord): Promise<void> {
+    await this.writePrivate(record.registeredBy.executionId, this.filename(record.registeredBy.executionId, record.plan.calculationId), record)
+  }
+  private async readJson(filename: string, limit: number, privateFile: boolean, confinementRoot?: string): Promise<unknown> {
+    const file = await fs.promises.open(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+    try {
+      if (confinementRoot) {
+        // Linux is the execution platform. Resolve the opened descriptor, not
+        // an earlier pathname lookup vulnerable to changed parent components.
+        if (process.platform !== 'linux') throw new Error('calculation_confined_read_requires_linux_owner')
+        const openedPath = await fs.promises.realpath('/proc/self/fd/' + file.fd)
+        if (!inside(confinementRoot, openedPath) || openedPath !== filename) throw new Error('calculation_opened_file_outside_workspace')
+      }
+      const before = await file.stat()
+      if (!before.isFile() || before.nlink !== 1 || before.size > limit ||
+          (privateFile && process.platform !== 'win32' && (before.mode & 0o077) !== 0)) throw new Error('calculation_metadata_file_invalid')
+      const buffer = Buffer.alloc(Math.min(limit + 1, before.size + 1))
+      let received = 0
+      while (received < buffer.length) {
+        const part = await file.read(buffer, received, buffer.length - received, received)
+        if (part.bytesRead === 0) break
+        received += part.bytesRead
+      }
+      if (received > limit) throw new Error('calculation_metadata_too_large')
+      const bytes = new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, received))
+      const after = await file.stat()
+      if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs ||
+          before.size !== Buffer.byteLength(bytes)) throw new Error('calculation_metadata_changed_during_read')
+      return JSON.parse(bytes)
+    } finally { await file.close() }
+  }
+  async read(executionId: string, calculationId: string): Promise<CalculationRecord | null> {
+    await this.directory()
+    let raw: unknown
+    try { raw = await this.readJson(this.filename(executionId, calculationId), RECORD_LIMIT, true) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error }
+    const record = object(raw) as unknown as CalculationRecord
+    if (record.schemaVersion !== SCHEMA || record.missionId !== this.options.missionId ||
+        record.plan.calculationId !== calculationId || record.registeredBy.executionId !== executionId) throw new Error('calculation_custody_binding_changed')
+    parseCalculationPlan(record.plan)
+    launchScope(record.launchScope)
+    binding(record.registeredBy)
+    if (!path.isAbsolute(record.workspaceRoot)) throw new Error('calculation_workspace_invalid')
+    if (record.target !== null && !sameBinding(target(record.target), record.registeredBy)) throw new Error('calculation_original_execution_changed')
+    if (record.admission.planDigest !== digest(record.plan)) throw new Error('calculation_admitted_plan_changed')
+    return record
+  }
+  async register(operationId: string, caller: ParticipantBinding, value: unknown): Promise<CalculationRecord> {
+    string(operationId)
+    binding(caller)
+    const plan = parseCalculationPlan(value)
+    return this.locked(caller.executionId, async () => {
+      const previous = await this.read(caller.executionId, plan.calculationId)
+      if (previous) {
+        if (previous.registrationOperationId !== operationId || !sameBinding(previous.registeredBy, caller) ||
+            canonical(previous.plan) !== canonical(plan)) throw new Error('calculation_registration_reused')
+        return previous
+      }
+      const workspaceRoot = this.options.owners.workspaceRoot(caller)
+      if (!path.isAbsolute(workspaceRoot) || !inside(workspaceRoot, plan.stateReceiptPath)) throw new Error('calculation_receipt_outside_workspace')
+      await this.options.owners.authorizeRegistration(caller, plan.stop.action)
+      if (!(await this.options.owners.admissionHeld(caller))) throw new Error('calculation_registration_requires_native_hold')
+      const admission = await this.options.owners.readPlanSupport(caller, plan)
+      if (!['supported', 'unverified'].includes(admission.state) || admission.planDigest !== digest(plan)) throw new Error('calculation_source_support_binding_changed')
+      if (plan.resumeFrom) {
+        const prior = await this.read(plan.resumeFrom.executionId, plan.resumeFrom.calculationId)
+        if (!prior?.retainedTerminal || prior.retainedTerminal.receipt.disposition !== 'saved' ||
+            canonical(calculationSavedBasis(prior.retainedTerminal.receipt, prior.registeredBy.executionId)) !== canonical(plan.resumeFrom)) {
+          admission.state = 'unverified'
+          admission.evidence = { ...admission.evidence, continuationLimit: 'saved_basis_not_owned_or_changed' }
+        } else if (plan.resumeMaterials) {
+          const delivery = await this.deliveryRecord(caller, plan.resumeMaterials.deliveryId)
+          await this.options.owners.authorizeDelivery(caller, delivery.source.executionId)
+          if (canonical(delivery.source.basis) !== canonical(plan.resumeFrom) || canonical(this.deliveryMap(delivery)) !== canonical(plan.resumeMaterials)) throw new Error('calculation_resume_materials_binding_changed')
+          await this.validateDelivered(delivery)
+        } else {
+          if (prior.workspaceRoot !== workspaceRoot) throw new Error('calculation_resume_materials_required_for_current_workspace')
+          await this.receipt(prior)
+        }
+      }
+      const scope = launchScope(await this.options.owners.captureLaunchScope(caller))
+      const launched = await this.options.owners.findOriginal(caller, plan, scope)
+      if (!launched.fresh || !launched.complete) throw new Error('calculation_prelaunch_coverage_incomplete')
+      if (launched.matches.length !== 0) throw new Error('calculation_registration_must_precede_launch')
+      // A token cannot acquire a second meaning in the same execution.
+      for (const existing of await this.listForExecution(caller.executionId)) {
+        if (existing.plan.runToken === plan.runToken || existing.plan.stateReceiptPath === plan.stateReceiptPath) throw new Error('calculation_launch_binding_reused')
+      }
+      const record: CalculationRecord = { schemaVersion: SCHEMA, missionId: this.options.missionId,
+        registrationOperationId: operationId, registeredBy: structuredClone(caller), workspaceRoot, plan, launchScope: scope, scopeTransitions: [],
+        target: null, createdAt: new Date().toISOString(), admission: structuredClone(admission),
+        stop: null, observation: null, retainedTerminal: null }
+      await this.options.owners.publishRegistration(caller, plan.stop.action, async () => this.write(record))
+      return record
+    })
+  }
+  async listForExecution(executionId: string): Promise<CalculationRecord[]> {
+    await this.directory()
+    const directory = path.join(this.options.directory, digest(string(executionId)))
+    const records: CalculationRecord[] = []
+    let names: string[]
+    try { names = await fs.promises.readdir(directory) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error }
+    for (const filename of names) {
+      if (!/^[0-9a-f]{64}\.json$/.test(filename)) continue
+      const raw = object(await this.readJson(path.join(directory, filename), RECORD_LIMIT, true)) as unknown as CalculationRecord
+      const record = await this.read(executionId, string(raw.plan?.calculationId))
+      if (!record || this.filename(executionId, record.plan.calculationId) !== path.join(directory, filename)) throw new Error('calculation_index_binding_invalid')
+      records.push(record)
+    }
+    return records
+  }
+  private async bind(record: CalculationRecord): Promise<string | null> {
+    const found = await this.options.owners.findOriginal(record.registeredBy, record.plan, record.launchScope)
+    if (!found.fresh || !found.complete) return 'original_command_coverage_incomplete'
+    if (found.scopeUpdate) {
+      if (record.target !== null) return 'bound_calculation_scope_cannot_change'
+      const next = launchScope(found.scopeUpdate.scope)
+      if (canonical(next) !== canonical(record.launchScope)) {
+        record.scopeTransitions.push({ previous: record.launchScope, current: next, evidence: structuredClone(object(found.scopeUpdate.evidence)) })
+        record.launchScope = next
+        await this.write(record)
+      }
+    }
+    if (found.matches.length !== 1) return found.matches.length === 0 ? 'original_launch_not_observed' : 'original_launch_ambiguous'
+    const original = found.matches[0]!
+    const exact = target(original.target)
+    if (!sameBinding(exact, record.registeredBy) || original.command !== record.plan.command || original.cwd !== record.plan.cwd ||
+        original.sourceCommandMatches !== true) return 'original_command_binding_mismatch'
+    if (record.target && canonical(record.target) !== canonical(exact)) return 'single_use_calculation_execution_changed'
+    if (!record.target) { record.target = exact; await this.write(record) }
+    return null
+  }
+  private operation(record: CalculationRecord, action: 'poll' | 'readOperation', operationId: string): ManagedParticipantCommandOperation {
+    if (!record.target) throw new Error('calculation_not_bound')
+    return { action, operationId, itemId: record.target.itemId, processId: record.target.processId, expectedSourceCommand: record.plan.command,
+      ...(record.stop?.operation.custodyId ? { custodyId: record.stop.operation.custodyId } : {}) }
+  }
+  private exactOutcome(record: CalculationRecord, operationId: string, outcome: ManagedParticipantCommandOutcome): void {
+    if (outcome.executionId !== record.registeredBy.executionId || outcome.operationId !== operationId ||
+        (record.stop?.operation.custodyId && outcome.custodyId !== record.stop.operation.custodyId) ||
+        (outcome.result && (outcome.result.itemId !== record.target?.itemId || outcome.result.processId !== record.target?.processId ||
+          outcome.result.turnId !== record.target?.turnId || outcome.result.sourceCommandMatches !== true))) throw new Error('calculation_native_outcome_binding_changed')
+  }
+  private async receipt(record: Pick<CalculationRecord, 'workspaceRoot' | 'retainedTerminal'> & {
+    plan: Pick<CalculationPlan, 'calculationId' | 'runToken' | 'source' | 'parameters' | 'inputs' | 'resumeFrom' | 'resumeMaterials' | 'stateReceiptPath'>
+  }): Promise<{ receipt: CalculationStateReceipt; files: CalculationDisposition['files'] }> {
+    // Resolve both roots; neither symlink components nor an external leaf can
+    // make a model-selected path an arbitrary privileged Host read.
+    const root = await fs.promises.realpath(record.workspaceRoot)
+    const actual = await fs.promises.realpath(record.plan.stateReceiptPath)
+    if (!inside(root, actual) || actual !== path.resolve(record.plan.stateReceiptPath)) throw new Error('calculation_receipt_path_changed')
+    const value = object(await this.readJson(actual, RECEIPT_LIMIT, false, root))
+    keys(value, ['schemaVersion', 'calculationId', 'runToken', 'sourceIdentity', 'parameters', 'inputs', 'revision',
+      'disposition', 'exitCode', 'progress', 'files', 'continuation', 'resumedFrom', 'resumedMaterials'])
+    if (value.schemaVersion !== 'workstation_control.rh_calculation_state.v1' ||
+        value.calculationId !== record.plan.calculationId || value.runToken !== record.plan.runToken ||
+        value.sourceIdentity !== record.plan.source.identity || canonical(value.parameters) !== canonical(record.plan.parameters) ||
+        canonical(materials(value.inputs)) !== canonical(record.plan.inputs) ||
+        canonical(savedBasis(value.resumedFrom)) !== canonical(record.plan.resumeFrom ?? null) || !Number.isSafeInteger(value.revision) ||
+        canonical(resumeMaterials(value.resumedMaterials)) !== canonical(record.plan.resumeMaterials ?? null) ||
+        Number(value.revision) < 1 || !['saved', 'completed'].includes(String(value.disposition)) ||
+        !Number.isSafeInteger(value.exitCode) || !Array.isArray(value.files) || value.files.length === 0) throw new Error('calculation_state_receipt_binding_invalid')
+    object(value.progress)
+    if (value.disposition === 'saved') string(value.continuation)
+    else if (value.continuation !== null) throw new Error('completed_calculation_cannot_request_resume')
+    const previous = record.retainedTerminal?.receipt
+    if (previous && canonical(value) !== canonical(previous)) throw new Error('calculation_terminal_receipt_changed')
+    const files: CalculationDisposition['files'] = []
+    for (const raw of value.files) {
+      const entry = object(raw)
+      keys(entry, ['path', 'size', 'identity'])
+      const filename = string(entry.path)
+      if (!path.isAbsolute(filename) || !Number.isSafeInteger(entry.size) || Number(entry.size) < 0) throw new Error('calculation_saved_file_invalid')
+      const resolved = await fs.promises.realpath(filename)
+      if (!inside(root, resolved) || resolved !== path.resolve(filename)) throw new Error('calculation_saved_file_outside_workspace')
+      const file = await fs.promises.open(resolved, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+      let stat: fs.Stats
+      try {
+        const openedPath = await fs.promises.realpath('/proc/self/fd/' + file.fd)
+        if (!inside(root, openedPath) || openedPath !== resolved) throw new Error('calculation_saved_file_outside_workspace')
+        stat = await file.stat()
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size !== entry.size) throw new Error('calculation_saved_file_unavailable')
+      } finally { await file.close() }
+      const identity = string(entry.identity)
+      const prior = record.retainedTerminal?.files.find(file => file.path === filename)
+      if (previous && value.revision === previous.revision && prior &&
+          (prior.dev !== stat.dev || prior.ino !== stat.ino || prior.size !== stat.size || prior.mtimeMs !== stat.mtimeMs || prior.ctimeMs !== stat.ctimeMs || prior.identity !== identity)) throw new Error('calculation_saved_material_changed')
+      files.push({ path: filename, size: stat.size, dev: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, identity })
+    }
+    return { receipt: value as unknown as CalculationStateReceipt, files }
+  }
+  /** A bounded demonstration may precede registration. Read its actual receipt
+   * through exact retained execution custody; no qualification-registration
+   * circle and no model-selected privileged filesystem root. */
+  async readDemonstrationReceipt(programText: string, original: CalculationOriginal, outcome: ManagedParticipantCommandOutcome): Promise<CalculationDemonstrationWitness['terminal']> {
+    const metadata = inlineMetadata(programText, original.command)
+    if (!metadata || original.sourceCommandMatches !== true || outcome.state !== 'completed' || outcome.executionId !== original.target.executionId ||
+        outcome.result?.itemId !== original.target.itemId || outcome.result.processId !== original.target.processId ||
+        outcome.result.sourceCommandMatches !== true ||
+        outcome.result.turnId !== original.target.turnId || outcome.result.error !== null || outcome.result.snapshotMode !== 'current' ||
+        !outcome.result.exited || outcome.result.descendantStatus !== 'settled') return null
+    const retained = await this.receipt({ workspaceRoot: this.options.owners.workspaceRoot(original.target), retainedTerminal: null,
+      plan: { calculationId: string(metadata.calculationId), runToken: string(metadata.runToken), source: { reference: 'bound-original-inline-source', identity: string(metadata.sourceIdentity) },
+        parameters: object(metadata.parameters), inputs: materials(metadata.inputs), resumeFrom: savedBasis(metadata.resumeFrom), resumeMaterials: resumeMaterials(metadata.resumeMaterials), stateReceiptPath: string(metadata.stateReceiptPath) } })
+    if (retained.receipt.exitCode !== outcome.result.exitCode) throw new Error('calculation_demonstration_receipt_exit_mismatch')
+    return retained
+  }
+  /** Called only for an effective Host operational pause after native admission
+   * is held. It cannot create a scientific withdrawal or resume a calculation. */
+  async stop(executionId: string, calculationId: string, pauseOperationId: string): Promise<CalculationDisposition> {
+    string(pauseOperationId)
+    return this.locked(executionId, async () => {
+      const record = await this.read(executionId, calculationId)
+      if (!record) return pending('calculation_not_registered')
+      if (!(await this.options.owners.admissionHeld(record.registeredBy))) return pending('native_admission_not_held', record.target)
+      if (record.retainedTerminal && record.observation?.settlement?.descendantStatus === 'settled') {
+        const prior = record.observation
+        try {
+          const actual = await this.receipt(record)
+          if (prior.state === 'stopped') return prior
+          record.observation = { ...prior, state: 'stopped', reason: 'terminal_workload_state_retained',
+            disposition: actual.receipt.disposition, receipt: actual.receipt, files: actual.files }
+        } catch (error) {
+          record.observation = { ...pending(error instanceof Error ? error.message : 'calculation_state_readback_failed', record.target),
+            nativeOutcome: prior.nativeOutcome, settlement: prior.settlement }
+        }
+        await this.write(record); return record.observation
+      }
+      const problem = await this.bind(record)
+      if (problem === 'original_launch_not_observed') {
+        const observation = { ...pending('complete_held_interval_without_launch'), state: 'not_launched' as const }
+        record.observation = observation; await this.write(record); return observation
+      }
+      if (problem) return pending(problem, record.target)
+      if (record.admission.state !== 'supported') return pending('calculation_source_or_stopping_support_unverified', record.target)
+      const pollId = randomUUID()
+      const before = await this.options.owners.control(record.target!, this.operation(record, 'poll', pollId))
+      this.exactOutcome(record, pollId, before)
+      let current = before
+      if (before.state !== 'completed' || before.result === null || before.result.error !== null || before.result.snapshotMode !== 'current') return pending('current_command_state_unknown', record.target)
+      if (!before.result.exited) {
+        if (!record.stop) {
+          const operation: ManagedParticipantCommandOperation = {
+            ...this.operation(record, 'poll', 'calculation-stop-' + digest([this.options.missionId, record.registrationOperationId])),
+            action: record.plan.stop.action,
+            custodyId: string(before.custodyId),
+            ...(record.plan.stop.action === 'write' ? { chars: record.plan.stop.chars } : {}),
+          }
+          record.stop = { operation, pauseOperationIds: [pauseOperationId], attempted: false, outcome: null }
+          await this.write(record)
+        } else if (!record.stop.pauseOperationIds.includes(pauseOperationId)) {
+          record.stop.pauseOperationIds.push(pauseOperationId)
+          await this.write(record)
+        }
+        let outcome: ManagedParticipantCommandOutcome
+        if (record.stop.attempted) {
+          outcome = await this.options.owners.control(record.target!, this.operation(record, 'readOperation', record.stop.operation.operationId))
+          this.exactOutcome(record, record.stop.operation.operationId, outcome)
+          // The native owner compares this persisted Session token before
+          // admission and effects. Exact same-Session absence is positive
+          // not-admitted evidence, closing a crash before the original RPC.
+          // A lost/different Session never licenses this dispatch.
+          if (outcome.state === 'absent' && outcome.custodyId === record.stop.operation.custodyId) {
+            outcome = await this.options.owners.control(record.target!, record.stop.operation)
+            this.exactOutcome(record, record.stop.operation.operationId, outcome)
+          }
+        } else {
+          record.stop.attempted = true
+          await this.write(record) // Intent precedes any potentially effectful RPC.
+          outcome = await this.options.owners.control(record.target!, record.stop.operation)
+          this.exactOutcome(record, record.stop.operation.operationId, outcome)
+        }
+        record.stop.outcome = compactOutcome(outcome)
+        await this.write(record)
+        // Original effect readback is not a fresh process observation. Never
+        // issue another write or interrupt because the response was lost.
+        const afterId = randomUUID()
+        current = await this.options.owners.control(record.target!, this.operation(record, 'poll', afterId))
+        this.exactOutcome(record, afterId, current)
+      }
+      let observation = pending('calculation_still_running', record.target)
+      observation.nativeOutcome = compactOutcome(current)
+      if (current.state === 'completed' && current.result?.error === null && current.result.snapshotMode === 'current' && current.result.exited) {
+        observation.settlement = { source: 'original_native_command_owner', descendantStatus: current.result.descendantStatus }
+        if (current.result.descendantStatus !== 'settled') observation.reason = 'calculation_tree_unestablished'
+        else {
+          try {
+            const retained = await this.receipt(record)
+            if (retained.receipt.exitCode !== current.result.exitCode) throw new Error('calculation_receipt_exit_mismatch')
+            observation = { ...observation, state: 'stopped', reason: 'terminal_workload_state_retained',
+              disposition: retained.receipt.disposition, receipt: retained.receipt, files: retained.files }
+            record.retainedTerminal = retained
+          } catch (error) {
+            observation.reason = error instanceof Error ? error.message : 'calculation_state_readback_failed'
+          }
+        }
+      } else if (current.state === 'completed' && current.result?.error === null && current.result.snapshotMode === 'current') observation.state = 'stopping'
+      else observation.reason = 'current_command_state_unknown'
+      record.observation = observation
+      await this.write(record)
+      return observation
+    })
+  }
+  /** The current holder obtains actual retained work. This is never a launch,
+   * authorization to override withdrawal, or mathematical interpretation. */
+  async continuation(executionId: string, calculationId: string): Promise<JsonObject> {
+    const record = await this.read(executionId, calculationId)
+    if (!record) return { state: 'unavailable', reason: 'calculation_not_registered' }
+    if (record.observation?.state !== 'stopped') return { state: 'pending', reason: record.observation?.reason ?? 'stopping_not_reconciled' }
+    // Re-read stable metadata, without hashing/copying bulk checkpoint payloads.
+    const actual = await this.receipt(record)
+    return { state: actual.receipt.disposition, executionId, calculationId, originalTarget: record.target,
+      source: record.plan.source, parameters: record.plan.parameters, inputs: record.plan.inputs,
+      files: actual.files, progress: actual.receipt.progress, originalStop: record.stop,
+      resume: actual.receipt.disposition === 'saved' ? {
+        resumeFrom: calculationSavedBasis(actual.receipt, record.registeredBy.executionId),
+        owner: record.plan.resume.owner, instructions: record.plan.resume.instructions,
+        continuation: actual.receipt.continuation, needed: record.plan.resume.needed,
+        qualification: record.plan.qualification,
+        authorization: 'current responsibility and assignment must be checked before any new launch',
+      } : null, interpretation: 'workload-owned operational state; scientific validity is not certified' }
+  }
+  private deliveryFilename(executionId: string, deliveryId: string): string {
+    return path.join(this.options.directory, digest(executionId), digest(deliveryId) + '.delivery.json')
+  }
+  private deliveryPartial(record: CalculationDelivery, index: number): string {
+    return path.join(this.options.directory, digest(record.recipient.executionId), digest(record.deliveryId) + '-' + index + '.partial')
+  }
+  private writeDelivery(record: CalculationDelivery): Promise<void> {
+    return this.writePrivate(record.recipient.executionId, this.deliveryFilename(record.recipient.executionId, record.deliveryId), record)
+  }
+  private async deliveryRecord(caller: ParticipantBinding, deliveryId: string): Promise<CalculationDelivery> {
+    const raw = object(await this.readJson(this.deliveryFilename(caller.executionId, string(deliveryId)), RECORD_LIMIT, true)) as unknown as CalculationDelivery
+    if (raw.schemaVersion !== 'workstation_control.rh_calculation_delivery.v1' || raw.deliveryId !== deliveryId ||
+        !sameBinding(raw.recipient, caller) || raw.workspaceRoot !== this.options.owners.workspaceRoot(caller) ||
+        !Number.isSafeInteger(raw.revision) || raw.revision < 0 || !Array.isArray(raw.files) || !raw.files.length) throw new Error('calculation_delivery_binding_changed')
+    savedBasis(raw.source.basis)
+    if (raw.files.some((file, index) => file.leaf !== '.rh-saved-' + digest(deliveryId) + '-' + index ||
+        !Number.isSafeInteger(file.committedBytes) || file.committedBytes < 0 || file.committedBytes > file.source.size)) throw new Error('calculation_delivery_file_binding_changed')
+    return raw
+  }
+  private pin(stat: fs.Stats, filename: string, identity: string): CalculationFilePin {
+    if (!stat.isFile()) throw new Error('calculation_delivery_regular_file_required')
+    return { path: filename, identity, dev: stat.dev, ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs }
+  }
+  private matchesPin(stat: fs.Stats, expected: CalculationFilePin): boolean {
+    return stat.isFile() && stat.dev === expected.dev && stat.ino === expected.ino && stat.size === expected.size &&
+      stat.mtimeMs === expected.mtimeMs && stat.ctimeMs === expected.ctimeMs
+  }
+  private async deliveryWorkspace(record: CalculationDelivery): Promise<fs.promises.FileHandle> {
+    const directory = await fs.promises.open(record.workspaceRoot, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
+    try {
+      const stat = await directory.stat()
+      const actual = await fs.promises.realpath('/proc/self/fd/' + directory.fd)
+      if (actual !== record.workspaceRoot || !stat.isDirectory() || stat.dev !== record.workspaceIdentity.dev ||
+          stat.ino !== record.workspaceIdentity.ino) throw new Error('calculation_delivery_workspace_changed')
+      return directory
+    } catch (error) { await directory.close(); throw error }
+  }
+  private async sourceForDelivery(record: CalculationDelivery): Promise<CalculationRecord> {
+    const source = await this.read(record.source.executionId, record.source.calculationId)
+    if (!source?.retainedTerminal || source.retainedTerminal.receipt.disposition !== 'saved' ||
+        canonical(calculationSavedBasis(source.retainedTerminal.receipt, record.source.executionId)) !== canonical(record.source.basis)) throw new Error('calculation_delivery_source_changed')
+    const actual = await this.receipt(source)
+    if (canonical(actual.files) !== canonical(record.files.map(file => file.source))) throw new Error('calculation_delivery_source_changed')
+    return source
+  }
+  private deliveryMap(record: CalculationDelivery): CalculationResumeMaterials {
+    if (record.state !== 'completed' || record.files.some(file => !file.published || !file.partialReleased)) throw new Error('calculation_delivery_incomplete')
+    return { deliveryId: record.deliveryId, recipientExecutionId: record.recipient.executionId,
+      files: record.files.map(file => ({ sourcePath: file.source.path, size: file.source.size, identity: file.source.identity,
+        path: path.join(record.workspaceRoot, file.leaf) })) }
+  }
+  private async validateDelivered(record: CalculationDelivery): Promise<void> {
+    const root = await this.deliveryWorkspace(record)
+    try {
+      for (const entry of record.files) {
+        if (!entry.published || !entry.partialReleased) throw new Error('calculation_delivery_incomplete')
+        const file = await fs.promises.open('/proc/self/fd/' + root.fd + '/' + entry.leaf, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+        try {
+          const actual = await fs.promises.realpath('/proc/self/fd/' + file.fd)
+          if (actual !== path.join(record.workspaceRoot, entry.leaf) || !this.matchesPin(await file.stat(), entry.published)) throw new Error('calculation_delivered_material_changed')
+        } finally { await file.close() }
+      }
+    } finally { await root.close() }
+  }
+  private deliveryView(record: CalculationDelivery): JsonObject {
+    const total = record.files.reduce((sum, file) => sum + file.source.size, 0)
+    const committed = record.files.reduce((sum, file) => sum + file.committedBytes, 0)
+    const rate = record.activeMilliseconds > 0 ? committed * 1000 / record.activeMilliseconds : null
+    return { deliveryId: record.deliveryId, originalOperationId: record.originalOperationId, recipient: record.recipient,
+      source: record.source, state: record.state, revision: record.revision, bytesCommitted: committed, totalBytes: total,
+      remainingBytes: total - committed, activeMilliseconds: record.activeMilliseconds, measuredBytesPerSecond: rate,
+      estimatedRemainingSeconds: rate ? (total - committed) / rate : null,
+      estimateScope: 'Observed active copy/readback rate; publication remains separate and future throughput is uncertain.',
+      maximumRepeatedChunkBytes: DELIVERY_CHUNK_BYTES, advanceByteBudget: DELIVERY_ADVANCE_BYTES,
+      pendingOriginalStep: record.pending, lastError: record.lastError,
+      resumeMaterials: record.state === 'completed' ? this.deliveryMap(record) : null,
+      verificationScope: 'Copied ranges were read back byte-for-byte. Original workload identities and scientific interpretation are preserved, not newly certified.' }
+  }
+  /** Preparation exposes the exact selected size before any bulk copy. */
+  async prepareDelivery(operationId: string, caller: ParticipantBinding, sourceExecutionId: string, calculationId: string): Promise<JsonObject> {
+    string(operationId); binding(caller)
+    await this.options.owners.authorizeDelivery(caller, sourceExecutionId)
+    const source = await this.read(sourceExecutionId, calculationId)
+    if (!source?.retainedTerminal || source.retainedTerminal.receipt.disposition !== 'saved') throw new Error('calculation_saved_delivery_source_unavailable')
+    const retained = await this.receipt(source)
+    const basis = calculationSavedBasis(retained.receipt, sourceExecutionId)
+    const deliveryId = 'saved-' + digest([this.options.missionId, caller, sourceExecutionId, calculationId, basis.receiptDigest])
+    return this.locked('delivery:' + caller.executionId + ':' + deliveryId, async () => {
+      let existing: CalculationDelivery | null = null
+      try { existing = await this.deliveryRecord(caller, deliveryId) }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+      if (existing) {
+        if (canonical(existing.source.basis) !== canonical(basis)) throw new Error('calculation_delivery_source_changed')
+        if (existing.state === 'completed') await this.validateDelivered(existing)
+        return this.deliveryView(existing)
+      }
+      const workspaceRoot = this.options.owners.workspaceRoot(caller)
+      if (process.platform !== 'linux' || await fs.promises.realpath(workspaceRoot) !== workspaceRoot) throw new Error('calculation_delivery_workspace_invalid')
+      const directory = await fs.promises.open(workspaceRoot, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW)
+      let workspaceIdentity: { dev: number; ino: number }
+      try {
+        const stat = await directory.stat()
+        if (!stat.isDirectory() || await fs.promises.realpath('/proc/self/fd/' + directory.fd) !== workspaceRoot) throw new Error('calculation_delivery_workspace_invalid')
+        workspaceIdentity = { dev: stat.dev, ino: stat.ino }
+      } finally { await directory.close() }
+      await this.directory()
+      const privateStat = await fs.promises.stat(this.options.directory)
+      if (privateStat.dev !== workspaceIdentity.dev) throw new Error('calculation_delivery_atomic_publication_requires_same_filesystem')
+      const total = retained.files.reduce((sum, file) => sum + file.size, 0)
+      const space = await fs.promises.statfs(this.options.directory)
+      if (!Number.isSafeInteger(total) || total > space.bavail * space.bsize) throw new Error('calculation_delivery_insufficient_space')
+      const record: CalculationDelivery = {
+        schemaVersion: 'workstation_control.rh_calculation_delivery.v1', deliveryId, originalOperationId: operationId,
+        recipient: structuredClone(caller), workspaceRoot, workspaceIdentity, source: { executionId: sourceExecutionId, calculationId, basis },
+        files: retained.files.map((file, index) => ({ source: file, leaf: '.rh-saved-' + digest(deliveryId) + '-' + index,
+          committedBytes: 0, createOperationId: null, partial: null, published: null, partialReleased: false })),
+        revision: 0, state: 'prepared', lastOperationId: null, pending: null, lastError: null, activeMilliseconds: 0,
+      }
+      await this.options.owners.publishDelivery(caller, sourceExecutionId, async () => {
+        const root = await this.deliveryWorkspace(record); await root.close(); await this.writeDelivery(record)
+      })
+      return this.deliveryView(record)
+    })
+  }
+  async readDelivery(caller: ParticipantBinding, deliveryId: string): Promise<JsonObject> {
+    const record = await this.deliveryRecord(caller, deliveryId)
+    await this.options.owners.authorizeDelivery(caller, record.source.executionId)
+    if (record.state === 'completed') await this.validateDelivered(record)
+    return this.deliveryView(record)
+  }
+  private async readExactly(file: fs.promises.FileHandle, buffer: Buffer, offset: number): Promise<void> {
+    let read = 0
+    while (read < buffer.length) {
+      const chunk = await file.read(buffer, read, buffer.length - read, offset + read)
+      if (!chunk.bytesRead) throw new Error('calculation_delivery_unexpected_eof')
+      read += chunk.bytesRead
+    }
+  }
+  private async ensureDeliveryPartial(record: CalculationDelivery, index: number, operationId: string): Promise<void> {
+    const entry = record.files[index]!
+    if (entry.partial) return
+    if (!entry.createOperationId) { entry.createOperationId = operationId; await this.writeDelivery(record) }
+    const filename = this.deliveryPartial(record, index)
+    let file: fs.promises.FileHandle
+    try { file = await fs.promises.open(filename, 'wx+', 0o600) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      file = await fs.promises.open(filename, fs.constants.O_RDWR | fs.constants.O_NOFOLLOW)
+    }
+    try {
+      const stat = await file.stat()
+      if (!stat.isFile() || stat.size !== 0 || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) throw new Error('calculation_delivery_partial_creation_unresolved')
+      await file.sync()
+      entry.partial = this.pin(await file.stat(), filename, entry.source.identity)
+      await this.syncDirectory(path.dirname(filename))
+      await this.writeDelivery(record)
+    } finally { await file.close() }
+  }
+  private async copyDeliveryChunk(record: CalculationDelivery, index: number, operationId: string, sourceRoot: string): Promise<number> {
+    const entry = record.files[index]!
+    await this.ensureDeliveryPartial(record, index, operationId)
+    const source = await fs.promises.open(entry.source.path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+    let partial: fs.promises.FileHandle
+    try { partial = await fs.promises.open(this.deliveryPartial(record, index), fs.constants.O_RDWR | fs.constants.O_NOFOLLOW) }
+    catch (error) { await source.close(); throw error }
+    const started = Date.now()
+    try {
+      if (await fs.promises.realpath('/proc/self/fd/' + source.fd) !== entry.source.path || !inside(sourceRoot, entry.source.path) ||
+          !this.matchesPin(await source.stat(), entry.source)) throw new Error('calculation_delivery_source_changed')
+      const pending = record.pending
+      if (pending && (pending.kind !== 'copy' || pending.fileIndex !== index)) throw new Error('calculation_delivery_pending_step_mismatch')
+      const step = pending?.kind === 'copy' ? pending : { kind: 'copy' as const, fileIndex: index, operationId,
+        offset: entry.committedBytes, length: Math.min(DELIVERY_CHUNK_BYTES, entry.source.size - entry.committedBytes), sha256: '' }
+      if (step.length <= 0) return 0
+      if (!Number.isSafeInteger(step.offset) || step.offset !== entry.committedBytes || !Number.isSafeInteger(step.length) ||
+          step.length > DELIVERY_CHUNK_BYTES || step.offset + step.length > entry.source.size) throw new Error('calculation_delivery_pending_range_invalid')
+      const stat = await partial.stat()
+      if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== entry.partial!.dev || stat.ino !== entry.partial!.ino ||
+          stat.size < step.offset || stat.size > step.offset + step.length || (!pending && !this.matchesPin(stat, entry.partial!))) throw new Error('calculation_delivery_partial_changed')
+      const buffer = Buffer.alloc(step.length)
+      await this.readExactly(source, buffer, step.offset)
+      const expected = createHash('sha256').update(buffer).digest('hex')
+      if (pending && step.sha256 !== expected) throw new Error('calculation_delivery_pending_source_changed')
+      if (!pending) { step.sha256 = expected; record.pending = step; await this.writeDelivery(record) }
+      let alreadyWritten = false
+      if (pending && stat.size === step.offset + step.length) {
+        await this.readExactly(partial, buffer, step.offset)
+        alreadyWritten = createHash('sha256').update(buffer).digest('hex') === expected
+        if (!alreadyWritten) await this.readExactly(source, buffer, step.offset)
+      }
+      if (!alreadyWritten) {
+        let written = 0
+        while (written < buffer.length) {
+          const result = await partial.write(buffer, written, buffer.length - written, step.offset + written)
+          if (!result.bytesWritten) throw new Error('calculation_delivery_zero_write')
+          written += result.bytesWritten
+        }
+      }
+      await partial.sync()
+      await this.readExactly(partial, buffer, step.offset)
+      if (createHash('sha256').update(buffer).digest('hex') !== expected || !this.matchesPin(await source.stat(), entry.source)) throw new Error('calculation_delivery_chunk_verification_failed')
+      entry.committedBytes = step.offset + step.length
+      entry.partial = this.pin(await partial.stat(), this.deliveryPartial(record, index), entry.source.identity)
+      record.activeMilliseconds += Math.max(0, Date.now() - started)
+      record.pending = null; record.revision++; record.lastError = null
+      await this.writeDelivery(record)
+      return step.length
+    } finally { await source.close(); await partial.close() }
+  }
+  private async publishDeliveryFiles(record: CalculationDelivery, operationId: string): Promise<void> {
+    await this.sourceForDelivery(record)
+    const root = await this.deliveryWorkspace(record)
+    try {
+      for (let index = 0; index < record.files.length; index++) {
+        const entry = record.files[index]!
+        if (entry.partialReleased) continue
+        await this.ensureDeliveryPartial(record, index, operationId)
+        const destination = '/proc/self/fd/' + root.fd + '/' + entry.leaf
+        const localPath = path.join(record.workspaceRoot, entry.leaf)
+        const temporary = this.deliveryPartial(record, index)
+        if (!entry.published) {
+          record.pending ??= { kind: 'publish', operationId, fileIndex: index }
+          if (record.pending.kind !== 'publish' || record.pending.fileIndex !== index) throw new Error('calculation_delivery_pending_publication_mismatch')
+          await this.writeDelivery(record)
+          await this.options.owners.publishDelivery(record.recipient, record.source.executionId, async () => {
+            const currentRoot = await this.deliveryWorkspace(record); await currentRoot.close()
+            const stat = await fs.promises.lstat(temporary)
+            if (!stat.isFile() || stat.dev !== entry.partial!.dev || stat.ino !== entry.partial!.ino ||
+                stat.size !== entry.source.size || stat.mtimeMs !== entry.partial!.mtimeMs) throw new Error('calculation_delivery_partial_changed')
+            try {
+              const existing = await fs.promises.lstat(destination)
+              if (!existing.isFile() || existing.dev !== stat.dev || existing.ino !== stat.ino) throw new Error('calculation_delivery_destination_exists')
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+              if (!this.matchesPin(stat, entry.partial!)) throw new Error('calculation_delivery_partial_changed')
+              await fs.promises.link(temporary, destination)
+            }
+            await root.sync()
+            entry.published = this.pin(await fs.promises.lstat(destination), localPath, entry.source.identity)
+            record.pending = { kind: 'release', operationId: record.pending!.operationId, fileIndex: index }
+            await this.writeDelivery(record)
+          })
+        }
+        if (record.pending?.kind !== 'release' || record.pending.fileIndex !== index) throw new Error('calculation_delivery_pending_release_mismatch')
+        const destinationFile = await fs.promises.open(destination, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
+        try {
+          const current = await destinationFile.stat()
+          if (!current.isFile() || current.dev !== entry.published!.dev || current.ino !== entry.published!.ino ||
+              current.size !== entry.published!.size || current.mtimeMs !== entry.published!.mtimeMs) throw new Error('calculation_delivered_material_changed')
+          try {
+            const original = await fs.promises.lstat(temporary)
+            if (!original.isFile() || original.dev !== current.dev || original.ino !== current.ino) throw new Error('calculation_delivery_partial_changed')
+            await fs.promises.unlink(temporary)
+            await this.syncDirectory(path.dirname(temporary))
+          } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+          entry.published = this.pin(await destinationFile.stat(), localPath, entry.source.identity)
+          entry.partialReleased = true; record.pending = null; record.revision++
+          await this.writeDelivery(record)
+        } finally { await destinationFile.close() }
+      }
+      await this.sourceForDelivery(record)
+      record.state = 'completed'
+      await this.validateDelivered(record)
+      await this.writeDelivery(record)
+    } finally { await root.close() }
+  }
+  private async settleDeliveryStep(record: CalculationDelivery, operationId: string): Promise<JsonObject> {
+    if (record.pending) throw new Error('calculation_delivery_original_step_unresolved')
+    const admitted = await this.deliveryOperations.read(operationId, record.recipient)
+    const request = object(admitted.request)
+    if (request.deliveryId !== record.deliveryId || request.action !== 'advance_saved_calculation_delivery') throw new Error('calculation_delivery_operation_binding_changed')
+    if (admitted.state === 'completed') return object(admitted.response)
+    const result = { ...this.deliveryView(record), originalStepOperationId: operationId }
+    await this.deliveryOperations.complete(operationId, record.recipient, admitted.request, result)
+    return result
+  }
+  /** Each admitted advance is bounded and retains its original outcome. The
+   * run driver uses the same path, with Host restriction checks between chunks. */
+  async advanceDelivery(operationId: string, caller: ParticipantBinding, deliveryId: string, expectedRevision: number,
+    shouldPause: () => Promise<boolean> = async () => false): Promise<JsonObject> {
+    string(operationId)
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) throw new Error('calculation_delivery_revision_required')
+    return this.locked('delivery:' + caller.executionId + ':' + deliveryId, async () => {
+      const record = await this.deliveryRecord(caller, deliveryId)
+      await this.options.owners.authorizeDelivery(caller, record.source.executionId)
+      const admitted = await this.deliveryOperations.begin(operationId, caller, { action: 'advance_saved_calculation_delivery', deliveryId, expectedRevision })
+      if (admitted.state === 'completed') return object(admitted.response)
+      try {
+        const recipientRoot = await this.deliveryWorkspace(record); await recipientRoot.close()
+        if (record.lastOperationId && record.lastOperationId !== operationId) {
+          const original = await this.deliveryOperations.read(record.lastOperationId, caller)
+          if (original.state !== 'completed') {
+            const source = await this.sourceForDelivery(record)
+            if (record.pending?.kind === 'copy') await this.copyDeliveryChunk(record, record.pending.fileIndex, record.pending.operationId, source.workspaceRoot)
+            else if (record.pending || record.state === 'publishing') await this.publishDeliveryFiles(record, record.lastOperationId)
+            await this.settleDeliveryStep(record, record.lastOperationId)
+          }
+        }
+        if (record.state === 'completed') { await this.validateDelivered(record); return this.settleDeliveryStep(record, operationId) }
+        if (record.lastOperationId === operationId && record.pending) {
+          const source = await this.sourceForDelivery(record)
+          if (record.pending.kind === 'copy') await this.copyDeliveryChunk(record, record.pending.fileIndex, record.pending.operationId, source.workspaceRoot)
+          else await this.publishDeliveryFiles(record, operationId)
+          return this.settleDeliveryStep(record, operationId)
+        }
+        if (record.revision !== expectedRevision || (record.lastOperationId === operationId && !record.pending)) return this.settleDeliveryStep(record, operationId)
+        if (await shouldPause()) return this.settleDeliveryStep(record, operationId)
+        const originalPending = record.pending
+        record.lastOperationId = operationId
+        const source = await this.sourceForDelivery(record)
+        const root = await this.deliveryWorkspace(record); await root.close()
+        record.state = record.state === 'prepared' ? 'receiving' : record.state
+        await this.writeDelivery(record)
+        if (originalPending?.kind === 'copy') {
+          await this.copyDeliveryChunk(record, originalPending.fileIndex, originalPending.operationId, source.workspaceRoot)
+          return this.settleDeliveryStep(record, operationId)
+        }
+        if (originalPending || record.state === 'publishing') {
+          await this.publishDeliveryFiles(record, operationId)
+          return this.settleDeliveryStep(record, operationId)
+        }
+        let bytes = 0
+        for (let index = 0; index < record.files.length && bytes < DELIVERY_ADVANCE_BYTES; index++) {
+          const entry = record.files[index]!
+          await this.ensureDeliveryPartial(record, index, operationId)
+          while (entry.committedBytes < entry.source.size && bytes < DELIVERY_ADVANCE_BYTES) {
+            if (await shouldPause()) return this.settleDeliveryStep(record, operationId)
+            bytes += await this.copyDeliveryChunk(record, index, operationId, source.workspaceRoot)
+          }
+        }
+        if (record.files.every(file => file.committedBytes === file.source.size) && !(await shouldPause())) {
+          record.state = 'publishing'; await this.writeDelivery(record)
+          await this.publishDeliveryFiles(record, operationId)
+        }
+        return this.settleDeliveryStep(record, operationId)
+      } catch (error) {
+        record.lastError = error instanceof Error ? error.message : 'calculation_delivery_unresolved'
+        await this.writeDelivery(record)
+        throw error
+      }
+    })
+  }
+  /** One normal I/O request drives the useful transfer; it never needs a model
+   * turn per chunk. The Host supplies a restriction predicate independent of
+   * draining this admitted operation. A stopped run has an exact final response;
+   * later authorized continuation uses a new run, preserving the original one. */
+  async runDelivery(operationId: string, caller: ParticipantBinding, deliveryId: string, expectedRevision: number,
+    shouldPause: () => Promise<boolean>): Promise<JsonObject> {
+    string(operationId); binding(caller); string(deliveryId)
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) throw new Error('calculation_delivery_revision_required')
+    return this.locked('delivery-run:' + caller.executionId + ':' + deliveryId, async () => {
+      const request = { action: 'run_saved_calculation_delivery', deliveryId, expectedRevision }
+      const admitted = await this.deliveryOperations.begin(operationId, caller, request)
+      if (admitted.state === 'completed') return object(admitted.response)
+      let view = await this.readDelivery(caller, deliveryId)
+      if (admitted.state === 'new' && Number(view.revision) !== expectedRevision) {
+        const result = { ...view, runOperationId: operationId, runState: 'not_started', reason: 'delivery_revision_changed' }
+        await this.deliveryOperations.complete(operationId, caller, request, result)
+        return result
+      }
+      while (view.state !== 'completed' && !(await shouldPause())) {
+        const revision = Number(view.revision)
+        const stepOperationId = 'delivery-step-' + digest([operationId, deliveryId, revision])
+        view = await this.advanceDelivery(stepOperationId, caller, deliveryId, revision, shouldPause)
+        if (view.state !== 'completed' && Number(view.revision) === revision) {
+          if (await shouldPause()) break
+          // A different caller may have settled this original no-progress step.
+          // Read the durable position once; never spin or invent another effect.
+          const current = await this.readDelivery(caller, deliveryId)
+          if (Number(current.revision) === revision && current.state !== 'completed') throw new Error('calculation_delivery_no_progress')
+          view = current
+        }
+      }
+      const result = { ...view, runOperationId: operationId,
+        runState: view.state === 'completed' ? 'completed' : 'suspended',
+        reason: view.state === 'completed' ? null : 'host_execution_restricted' }
+      await this.deliveryOperations.complete(operationId, caller, request, result)
+      return result
+    })
+  }
+  async protectedMaterials(executionId: string): Promise<JsonObject[]> {
+    const materials: JsonObject[] = (await this.listForExecution(executionId)).map(record => ({
+      calculationId: record.plan.calculationId, originalExecution: record.registeredBy, source: record.plan.source,
+      inputs: record.plan.inputs, progress: record.plan.progress, qualification: record.plan.qualification.evidence, resumeInputs: record.plan.resume.needed,
+      resumptionBasis: record.plan.resumeFrom ?? null,
+      localResumeMaterials: record.plan.resumeMaterials ?? null,
+      stateReceiptPath: record.plan.stateReceiptPath, savedOrFinalFiles: record.retainedTerminal?.files ?? [],
+      disposition: record.observation?.disposition ?? 'unresolved',
+    }))
+    const directory = path.join(this.options.directory, digest(executionId))
+    let names: string[]
+    try { names = await fs.promises.readdir(directory) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return materials; throw error }
+    for (const name of names.filter(name => /^[a-f0-9]{64}\.delivery\.json$/.test(name))) {
+      const raw = object(await this.readJson(path.join(directory, name), RECORD_LIMIT, true)) as unknown as CalculationDelivery
+      if (raw.recipient.executionId !== executionId) throw new Error('calculation_delivery_binding_changed')
+      const delivery = await this.deliveryRecord(raw.recipient, raw.deliveryId)
+      materials.push({ deliveryId: delivery.deliveryId, recipient: delivery.recipient, source: delivery.source,
+        state: delivery.state, originalOperationId: delivery.originalOperationId, lastAdvanceOperationId: delivery.lastOperationId,
+        pendingOriginalStep: delivery.pending,
+        deliveredFiles: delivery.files.map(file => file.published).filter(file => file !== null),
+        neededPrivateLeaves: delivery.files.flatMap((file, index) => file.partialReleased || !file.createOperationId ? [] : [{
+          path: this.deliveryPartial(delivery, index), originalCreationOperationId: file.createOperationId,
+          observedIdentity: file.partial, committedBytes: file.committedBytes }]) })
+    }
+    return materials
+  }
+}
+export function participantCalculationCustodyUsage(): JsonObject {
+  return {
+    actions: ['register', 'read', 'list', 'continuation', 'delivery_prepare', 'delivery_read', 'delivery_advance', 'delivery_run'],
+    register: { required: ['action', 'plan'], plan_fields: ['calculationId', 'runToken', 'purpose', 'command', 'cwd',
+      'source', 'parameters', 'inputs', 'progress', 'stop', 'qualification', 'stateReceiptPath', 'resume'],
+      optional_plan_fields: ['resumeFrom', 'resumeMaterials'],
+      source_and_input: { reference: 'exact source/owner reference', identity: 'immutable source/input identity' },
+      stop: { action: 'write with explicit chars, or interrupt; no automatic terminate fallback' },
+      qualification: { required: ['sourceIdentity', 'evidence', 'stoppingMechanism', 'resumptionMechanism', 'repeatedWorkBound', 'compatibility'],
+        evidence: 'Actual custody_reference returned by rh_mission_calculation: participant-operation:<original execution>#<original operation>, identity sha256:<original request digest>. Include the exact known source_command in those original controls/polls; native sourceCommandMatches must be true. Join supported control, settled saved terminal and actual resumption using that saved basis.',
+        meaning: 'retained actual demonstrated stopping/resumption evidence, not certification created by registration' },
+      resume: { owner: 'actual continuation owner', instructions: 'exact supported use of saved computation', needed: 'retained material references' },
+      meaning: 'Prepare one single-use plan before native launch. Exact command includes a unique runToken. Native history binds actual item/process separately; ambiguous or unavailable binding remains unresolved.' },
+    inline_source_route: {
+      source: 'capture-artifact:<capture id>#<artifact ordinal>, identity sha256:<actual blob digest>; reusable inline program, distinct from its invocation',
+      command: 'The Host may derive command from exact retained program bytes via calculationInlineCommand; it does not execute the command.',
+      metadata: 'The inline program receives RH_CALCULATION_STATE JSON with calculationId, runToken, sourceIdentity, parameters, inputs, progress, stateReceiptPath, resumeFrom and resumeMaterials (both null for fresh work). Source bytes, including whitespace, are preserved exactly.',
+      scope: 'Exact inline bytes and invocation metadata are bound. Transitive mutable dependencies and semantic safety are not certified. Other calculation owners require their actual supported bindings.',
+    },
+    read: { required: ['action', 'execution_id', 'calculation_id'] },
+    list: { required: ['action', 'execution_id'] },
+    continuation: { required: ['action', 'execution_id', 'calculation_id'], meaning: 'Returns actual saved or completed material, never executes resume instructions.' },
+    delivery_prepare: { required: ['action', 'source_execution_id', 'calculation_id'], meaning: 'Selects the exact retained saved outcome and reports size before copying all its needed files into the authorized current execution workspace. Same-filesystem publication only.' },
+    delivery_read: { required: ['action', 'delivery_id'], meaning: 'Fresh progress and completed local mapping; unfinished mappings are never offered as resume inputs.' },
+    delivery_advance: { required: ['action', 'delivery_id', 'expected_revision'], meaning: 'Original tool operation owns a bounded advance. At most 64 MiB per call with durable 8 MiB copy/readback chunks. Code-mode may continue from returned revisions; uncertain steps reconcile original IDs before new work.' },
+    delivery_run: { required: ['action', 'delivery_id', 'expected_revision'], meaning: 'One normal request drives the bounded advances until completion or the Host restriction boundary. Progress remains readable concurrently. A suspended run preserves its original outcome; a later authorized run continues the same delivery without repeated model turns for I/O.' },
+    resumeMaterials: 'Use the exact completed {deliveryId,recipientExecutionId,files:[{sourcePath,size,identity,path}]} separately from unchanged resumeFrom. The program must consume these actual local paths and report resumedMaterials. Copied bytes do not certify an opaque scientific identity.',
+    state_receipt: { schemaVersion: 'workstation_control.rh_calculation_state.v1',
+      required: ['schemaVersion', 'calculationId', 'runToken', 'sourceIdentity', 'parameters', 'inputs', 'revision', 'disposition',
+        'exitCode', 'progress', 'files', 'continuation', 'resumedFrom', 'resumedMaterials'],
+      resumedFrom: 'null for fresh work, otherwise actual consumed saved basis {executionId,calculationId,runToken,sourceIdentity,receiptDigest,files,progress}; must match invocation resumeFrom and the exact retained saved outcome. A separate fresh run is not resumption.',
+      resumedMaterials: 'null when no delivery is used; otherwise exactly the consumed invocation resumeMaterials mapping. Original saved basis paths and receiptDigest remain unchanged.',
+      disposition: 'saved or completed, written atomically after referenced bytes are durable; completed continuation is null',
+      files: 'nonempty array of {path,size,identity}; actual required state/result, within original workspace',
+      limits: 'bounded metadata; no bulk payload in the receipt; mathematical meaning and resume compatibility belong to the qualified workload' },
+    stopping: 'Host pause holds admission, binds exact original execution, invokes only the registered qualified action, reconciles original IDs, and joins fresh command exit, actual process-tree settlement and matching state receipt. Unknown/unregistered remains pending.',
+  }
+}
+

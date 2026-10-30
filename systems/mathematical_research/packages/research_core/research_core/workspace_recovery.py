@@ -1615,7 +1615,7 @@ class StoreBinding:
             (self.root_digest_version == 3 and self.schema_version > 6)
             or (self.root_digest_version == 4 and self.schema_version not in {7, 8})
             or (self.root_digest_version == 5 and self.schema_version != 9)
-            or (self.root_digest_version == 6 and self.schema_version not in {10, 12})
+            or (self.root_digest_version == 6 and self.schema_version not in {10, 12, 13})
         ):
             raise ValueError(
                 "Mission Store schema and root-digest generations disagree"
@@ -1697,13 +1697,18 @@ class RestoreTestRecord:
 
 @dataclass(frozen=True, slots=True)
 class CheckpointSourceBinding:
-    """Path-free binding from one claimed checkpoint source into a BackupSet."""
+    """Exact protected source binding; legacy checkpoints remain byte-compatible.
+
+    ``checkpoint_source`` is the retained BackupSet field name. Its versioned
+    value distinguishes historical checkpoint custody from an operational
+    recovery cut, which has no scientific-checkpoint prerequisite.
+    """
 
     source_incarnation: str
     mission_id: str
-    checkpoint_id: str
-    checkpoint_sha256: str
-    checkpoint_project_commit: int
+    checkpoint_id: str | None
+    checkpoint_sha256: str | None
+    checkpoint_project_commit: int | None
     project_id: str
     source_root_identity: str
     canonical_authority_digest: str
@@ -1714,89 +1719,92 @@ class CheckpointSourceBinding:
     transition_head_digest: str | None
     database_sha256: str
     database_length: int
+    source_kind: str = field(default="checkpoint", kw_only=True)
 
     def __post_init__(self) -> None:
+        if self.source_kind not in {"checkpoint", "recovery"}:
+            raise ValueError("protected source kind is unsupported")
         for value, label in (
             (self.source_incarnation, "source incarnation"),
-            (self.checkpoint_sha256, "checkpoint digest"),
             (self.source_root_identity, "source root identity"),
             (self.canonical_authority_digest, "canonical authority digest"),
             (self.root_digest, "root digest"),
             (self.database_sha256, "database digest"),
         ):
-            _require_digest(value, f"checkpoint source {label}")
+            _require_digest(value, f"protected source {label}")
         if self.transition_head_digest is not None:
-            _require_digest(
-                self.transition_head_digest,
-                "checkpoint source transition head",
-            )
-        if any(
-            not isinstance(value, str) or not value
-            for value in (
-                self.mission_id,
-                self.checkpoint_id,
-                self.project_id,
-                self.prior_writer_owner,
-            )
-        ):
-            raise ValueError("checkpoint source text bindings must be non-empty")
-        if any(
-            isinstance(value, bool) or not isinstance(value, int) or value < minimum
-            for value, minimum in (
-                (self.checkpoint_project_commit, 0),
-                (self.prior_writer_epoch, 1),
-                (self.project_commit, 0),
-                (self.database_length, 1),
-            )
-        ):
-            raise ValueError("checkpoint source numeric bindings are invalid")
+            _require_digest(self.transition_head_digest, "protected source transition head")
+        if any(not isinstance(value, str) or not value for value in (
+            self.mission_id, self.project_id, self.prior_writer_owner,
+        )):
+            raise ValueError("protected source text bindings must be non-empty")
+        if any(type(value) is not int or value < minimum for value, minimum in (
+            (self.prior_writer_epoch, 1), (self.project_commit, 0), (self.database_length, 1),
+        )):
+            raise ValueError("protected source numeric bindings are invalid")
+        historical = (self.checkpoint_id, self.checkpoint_sha256, self.checkpoint_project_commit)
+        if self.source_kind == "checkpoint" or any(value is not None for value in historical):
+            if (not isinstance(self.checkpoint_id, str) or not self.checkpoint_id
+                    or type(self.checkpoint_project_commit) is not int
+                    or not 0 <= self.checkpoint_project_commit <= self.project_commit):
+                raise ValueError("protected source historical checkpoint binding is incomplete")
+            _require_digest(self.checkpoint_sha256, "protected source checkpoint digest")
+
+    @property
+    def recovery_cut(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in (
+            "project_commit", "root_digest", "canonical_authority_digest", "source_root_identity")}
+
+    @property
+    def historical_checkpoint(self) -> dict[str, Any] | None:
+        if self.checkpoint_id is None:
+            return None
+        return {name: getattr(self, name) for name in (
+            "checkpoint_id", "checkpoint_sha256", "checkpoint_project_commit")}
 
     @classmethod
     def from_source(cls, source: WorkspaceCheckpointSource) -> "CheckpointSourceBinding":
         if type(source) is not WorkspaceCheckpointSource or source.state != "claimed":
-            raise ValueError("BackupSet checkpoint source must be exactly claimed")
-        payload = source.source_binding_payload()
-        return cls(
-            **{
-                "source_incarnation": payload["source_incarnation"],
-                "mission_id": payload["mission_id"],
-                "checkpoint_id": payload["checkpoint_id"],
-                "checkpoint_sha256": payload["checkpoint_sha256"],
-                "checkpoint_project_commit": payload["checkpoint_project_commit"],
-                "project_id": payload["project_id"],
-                "source_root_identity": payload["source_root_identity"],
-                "canonical_authority_digest": payload[
-                    "canonical_authority_digest"
-                ],
-                "prior_writer_epoch": payload["prior_writer_epoch"],
-                "prior_writer_owner": payload["prior_writer_owner"],
-                "project_commit": payload["project_commit"],
-                "root_digest": payload["root_digest"],
-                "transition_head_digest": payload["transition_head_digest"],
-                "database_sha256": payload["database_sha256"],
-                "database_length": payload["database_length"],
-            }
-        )
+            raise ValueError("BackupSet protected source must be exactly claimed")
+        return cls.from_payload(source.source_binding_payload())
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, Any]) -> "CheckpointSourceBinding":
+        if not isinstance(payload, Mapping):
+            raise ValueError("protected source binding must be an object")
+        schema = payload.get("schema_version")
+        common = {"schema_version", "source_incarnation", "mission_id", "project_id",
+                  "source_root_identity", "canonical_authority_digest", "prior_writer_epoch",
+                  "prior_writer_owner", "project_commit", "root_digest", "transition_head_digest",
+                  "database_sha256", "database_length"}
+        legacy = {"checkpoint_id", "checkpoint_sha256", "checkpoint_project_commit"}
+        if schema == "mathematical_research.checkpoint_source.v1":
+            if set(payload) != common | legacy:
+                raise ValueError("legacy checkpoint source binding has an invalid closed shape")
+            return cls(**{key: value for key, value in payload.items() if key != "schema_version"})
+        if schema != "mathematical_research.recovery_source.v1" or set(payload) != common | {"historical_checkpoint"}:
+            raise ValueError("recovery source binding has an invalid closed shape")
+        historical = payload["historical_checkpoint"]
+        if historical is not None and (not isinstance(historical, Mapping) or set(historical) != legacy):
+            raise ValueError("recovery source historical checkpoint has an invalid closed shape")
+        return cls(**{key: value for key, value in payload.items()
+                      if key not in {"schema_version", "historical_checkpoint"}},
+                   **(dict(historical) if historical is not None else {key: None for key in legacy}),
+                   source_kind="recovery")
 
     def to_payload(self) -> dict[str, Any]:
-        return {
-            "schema_version": "mathematical_research.checkpoint_source.v1",
-            "source_incarnation": self.source_incarnation,
-            "mission_id": self.mission_id,
-            "checkpoint_id": self.checkpoint_id,
-            "checkpoint_sha256": self.checkpoint_sha256,
-            "checkpoint_project_commit": self.checkpoint_project_commit,
-            "project_id": self.project_id,
-            "source_root_identity": self.source_root_identity,
-            "canonical_authority_digest": self.canonical_authority_digest,
-            "prior_writer_epoch": self.prior_writer_epoch,
-            "prior_writer_owner": self.prior_writer_owner,
-            "project_commit": self.project_commit,
-            "root_digest": self.root_digest,
-            "transition_head_digest": self.transition_head_digest,
-            "database_sha256": self.database_sha256,
-            "database_length": self.database_length,
-        }
+        value = {"schema_version": "mathematical_research.checkpoint_source.v1",
+                 **{name: getattr(self, name) for name in (
+                    "source_incarnation", "mission_id", "project_id", "source_root_identity",
+                    "canonical_authority_digest", "prior_writer_epoch", "prior_writer_owner",
+                    "project_commit", "root_digest", "transition_head_digest", "database_sha256",
+                    "database_length")}}
+        if self.source_kind == "checkpoint":
+            value.update(self.historical_checkpoint)
+        else:
+            value["schema_version"] = "mathematical_research.recovery_source.v1"
+            value["historical_checkpoint"] = self.historical_checkpoint
+        return value
 
 
 @dataclass(frozen=True)
@@ -1880,6 +1888,8 @@ class BackupManifest:
                 self.sqlite_length,
             ) or self.store.current_writer_epoch is not None or (
                 self.store.writer_lifecycle != RecoveryLifecycle.QUIESCED.value
+            ) or (
+                (source.source_kind == "recovery") != (self.store.schema_version == 13)
             ):
                 raise ValueError(
                     "checkpoint source does not match its quiesced BackupSet binding"
@@ -2415,9 +2425,9 @@ class InstalledCurrentBackupReport:
     database_project_commit: int
     database_root_digest: str
     database_transition_head: str | None
-    checkpoint_id: str
-    checkpoint_sha256: str
-    checkpoint_project_commit: int
+    checkpoint_id: str | None
+    checkpoint_sha256: str | None
+    checkpoint_project_commit: int | None
     closure_id: str
     closure_sha256: str
     cas_inventory_contract: str
@@ -5083,7 +5093,7 @@ def _derive_external_reconciliation(
                 "external_reconciliation_invalid",
                 "workspace metadata is absent",
             )
-        if int(metadata["schema_version"]) in {7, 8, 9, 10, 12}:
+        if int(metadata["schema_version"]) in {7, 8, 9, 10, 12, 13}:
             return _derive_external_reconciliation_v7(connection)
         attempts = tuple(
             connection.execute("SELECT * FROM attempt_reference ORDER BY attempt_id")
@@ -5534,10 +5544,10 @@ def _publish_bound_backup_stage(
     closure = persisted.closure
     inventory = persisted.inventory
     if checkpoint_copy_only and (
-        checkpoint_source is None or store_binding.schema_version != 12
+        checkpoint_source is None or store_binding.schema_version not in {12, 13}
         or store_binding.root_digest_version != 6
     ):
-        raise RecoveryError("checkpoint_source_binding_invalid", "checkpoint-copy custody requires schema12/root6 owner source")
+        raise RecoveryError("checkpoint_source_binding_invalid", "protected-copy custody requires a supported native root6 owner source")
     restore_verification = _execute_restore_copy(
         source_root=stage,
         target_root=restore_test_root,
@@ -5907,7 +5917,7 @@ def _installed_current_snapshot_facts(
     project_id: str,
     require_quiesced_source: bool = False,
     immutable: bool = False,
-) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+) -> tuple[Mapping[str, Any], Mapping[str, Any] | None]:
     connection = (open_immutable_snapshot_connection if immutable else open_snapshot_connection)(database)
     try:
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
@@ -5975,10 +5985,10 @@ def _installed_current_snapshot_facts(
             connection,
             mission_id,
         )
-        if checkpoint is None:
+        if checkpoint is None and version < 13:
             raise RecoveryError(
                 "checkpoint_absent",
-                "active Mission snapshot has no completed continuation checkpoint",
+                "legacy Mission snapshot has no completed continuation checkpoint",
             )
         return dict(metadata), checkpoint
     except WorkspaceIntegrityError as exc:
@@ -5991,8 +6001,13 @@ def _require_checkpoint_source_snapshot_binding(
     source: CheckpointSourceBinding,
     *,
     metadata: Mapping[str, Any],
-    checkpoint: Mapping[str, Any],
+    checkpoint: Mapping[str, Any] | None,
 ) -> None:
+    historical = (None if checkpoint is None else {
+        "checkpoint_id": str(checkpoint["checkpoint_id"]),
+        "checkpoint_sha256": str(checkpoint["payload_digest"]),
+        "checkpoint_project_commit": int(checkpoint["project_commit_no"]),
+    })
     if (
         source.mission_id == ""
         or source.project_id != str(metadata["project_id"])
@@ -6007,9 +6022,9 @@ def _require_checkpoint_source_snapshot_binding(
             if metadata["transition_head_digest"] is not None
             else None
         )
-        or source.checkpoint_id != str(checkpoint["checkpoint_id"])
-        or source.checkpoint_sha256 != str(checkpoint["payload_digest"])
-        or source.checkpoint_project_commit != int(checkpoint["project_commit_no"])
+        or source.historical_checkpoint != historical
+        or (source.source_kind == "checkpoint" and historical is None)
+        or ((source.source_kind == "recovery") != (int(metadata["schema_version"]) == 13))
     ):
         raise RecoveryError(
             "checkpoint_source_binding_invalid",
@@ -6284,7 +6299,7 @@ def create_installed_current_backup(
             )
         checkpoint_copy_only = (
             checkpoint_source_binding is not None
-            and int(metadata["schema_version"]) == 12
+            and int(metadata["schema_version"]) in {12, 13}
             and int(metadata["root_digest_version"]) == 6
         )
         store_binding = (
@@ -6346,7 +6361,9 @@ def create_installed_current_backup(
             exact_source_commit=canonical.source_commit,
         )
         return backup, InstalledCurrentBackupReport(
-            schema_version="mathematical_research.installed_current_backup.v1",
+            schema_version=("mathematical_research.installed_current_backup.v2"
+                            if int(metadata["schema_version"]) == 13
+                            else "mathematical_research.installed_current_backup.v1"),
             backup_id=backup.manifest.backup_id,
             manifest_sha256=backup.manifest.manifest_sha256,
             mission_id=mission_id,
@@ -6362,9 +6379,9 @@ def create_installed_current_backup(
                 if metadata["transition_head_digest"] is not None
                 else None
             ),
-            checkpoint_id=str(checkpoint["checkpoint_id"]),
-            checkpoint_sha256=str(checkpoint["payload_digest"]),
-            checkpoint_project_commit=int(checkpoint["project_commit_no"]),
+            checkpoint_id=str(checkpoint["checkpoint_id"]) if checkpoint is not None else None,
+            checkpoint_sha256=str(checkpoint["payload_digest"]) if checkpoint is not None else None,
+            checkpoint_project_commit=int(checkpoint["project_commit_no"]) if checkpoint is not None else None,
             closure_id=selected.closure.closure_id,
             closure_sha256=selected.closure.manifest_sha256,
             cas_inventory_contract=persisted.cas_inventory_contract,
@@ -6449,7 +6466,9 @@ def inspect_installed_current_backup(
             or _sha256_file(record) != record_before):
         raise RecoveryError("installed_release_changed", "installed release changed")
     return backup, InstalledCurrentBackupReport(
-        schema_version="mathematical_research.installed_current_backup.v1",
+        schema_version=("mathematical_research.installed_current_backup.v2"
+                        if int(metadata["schema_version"]) == 13
+                        else "mathematical_research.installed_current_backup.v1"),
         backup_id=backup_id, manifest_sha256=manifest.manifest_sha256,
         mission_id=mission_id, project_id=project_id,
         executing_release_sha=executing_release_sha,
@@ -6459,9 +6478,9 @@ def inspect_installed_current_backup(
         database_project_commit=int(metadata["current_project_commit"]),
         database_root_digest=str(metadata["current_root_digest"]),
         database_transition_head=metadata["transition_head_digest"],
-        checkpoint_id=str(checkpoint["checkpoint_id"]),
-        checkpoint_sha256=str(checkpoint["payload_digest"]),
-        checkpoint_project_commit=int(checkpoint["project_commit_no"]),
+        checkpoint_id=str(checkpoint["checkpoint_id"]) if checkpoint is not None else None,
+        checkpoint_sha256=str(checkpoint["payload_digest"]) if checkpoint is not None else None,
+        checkpoint_project_commit=int(checkpoint["project_commit_no"]) if checkpoint is not None else None,
         closure_id=manifest.closure.closure_id,
         closure_sha256=manifest.closure.manifest_sha256,
         cas_inventory_contract=manifest.cas_inventory_contract,
@@ -7260,47 +7279,11 @@ def _manifest_from_payload(payload: Mapping[str, Any]) -> BackupManifest:
     checkpoint_source_payload = payload.get("checkpoint_source")
     checkpoint_source: CheckpointSourceBinding | None = None
     if checkpoint_source_payload is not None:
-        if not isinstance(checkpoint_source_payload, Mapping):
-            raise RecoveryError(
-                "backup_manifest_invalid",
-                "checkpoint source binding must be an object",
-            )
-        _expect_keys(
-            checkpoint_source_payload,
-            {
-                "schema_version",
-                "source_incarnation",
-                "mission_id",
-                "checkpoint_id",
-                "checkpoint_sha256",
-                "checkpoint_project_commit",
-                "project_id",
-                "source_root_identity",
-                "canonical_authority_digest",
-                "prior_writer_epoch",
-                "prior_writer_owner",
-                "project_commit",
-                "root_digest",
-                "transition_head_digest",
-                "database_sha256",
-                "database_length",
-            },
-            "checkpoint source binding",
-        )
-        if checkpoint_source_payload["schema_version"] != (
-            "mathematical_research.checkpoint_source.v1"
-        ):
-            raise RecoveryError(
-                "backup_manifest_invalid",
-                "checkpoint source binding schema is unsupported",
-            )
-        checkpoint_source = CheckpointSourceBinding(
-            **{
-                key: value
-                for key, value in checkpoint_source_payload.items()
-                if key != "schema_version"
-            }
-        )
+        try:
+            checkpoint_source = CheckpointSourceBinding.from_payload(checkpoint_source_payload)
+        except (TypeError, ValueError) as exc:
+            raise RecoveryError("backup_manifest_invalid", str(exc)) from exc
+
     return BackupManifest(
         backup_id=payload["backup_id"],
         created_at=payload["created_at"],
@@ -7451,7 +7434,7 @@ def _require_pinned_completed_backup_manifest(
     checkpoint_copy = manifest.integrity_result == "checkpoint_copy_verified"
     stopped_copy = manifest.integrity_result == "stopped_copy_verified"
     if checkpoint_copy and (
-        manifest.checkpoint_source is None or manifest.store.schema_version != 12
+        manifest.checkpoint_source is None or manifest.store.schema_version not in {12, 13}
         or manifest.store.root_digest_version != 6
     ):
         raise RecoveryError("backup_manifest_invalid", "checkpoint-copy receipt lacks its exact owner source")

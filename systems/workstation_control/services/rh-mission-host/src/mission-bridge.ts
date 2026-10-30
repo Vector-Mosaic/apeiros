@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -199,6 +199,32 @@ export interface CheckpointSourceObserver {
   finalizer?(value: CheckpointSourceFinalizerObservation): unknown
 }
 
+export interface RecoverySourceCut extends JsonObject {
+  project_commit: number
+  root_digest: string
+  canonical_authority_digest: string
+  source_root_identity: string
+}
+export interface RecoverySourceRequest {
+  operation_id: string
+  mission_id: string
+  expected_release_sha: string
+  expected_workspace_root_identity: string
+  protected_cut: RecoverySourceCut | null
+  protected_position: Pick<RecoverySourceCut, 'project_commit' | 'root_digest' | 'source_root_identity'> | null
+}
+export interface RecoverySourceFinalizerObservation {
+  result: JsonObject | null
+  process: BridgeCommandResult
+  continuationSafety: 'safe' | 'unsafe' | 'unverified'
+  error: Error | null
+  ownerStageTimings?: OwnerOperationStageTimings
+}
+export interface RecoverySourceObserver {
+  progress?(value: CheckpointSourceProgress): unknown
+  finalizer?(value: RecoverySourceFinalizerObservation): unknown
+}
+
 export interface CandidateA1ReviewGrantBinding extends ExecutiveEpochBinding {
   childThreadId: string
   parentThreadId: string
@@ -305,6 +331,76 @@ export class MissionBridgeCancelledError extends Error {
   }
 }
 
+/** Host-authenticated execution identity, never supplied by a model tool argument. */
+export interface ParticipantBinding {
+  participantId: string
+  executionId: string
+  nativeThreadId: string
+}
+
+export interface OrganizationOperationRequest {
+  operation_id: string
+  operation: string
+  input: JsonObject
+}
+
+export interface OrganizationReadRequest {
+  mode: 'read' | 'list' | 'usage' | 'inspect' | 'authorize_communication' | 'workspace_binding'
+    | 'original_operation' | 'prepare_operation' | 'mission_execution' | 'authorize_execution_control' | 'calculation_materials'
+  kind?: string
+  id?: string
+  revision?: number
+  after?: readonly [string, string]
+  page_size?: number
+  effect?: 'communicate' | 'attention' | 'inspect'
+  participant_id?: string
+  request?: OrganizationOperationRequest
+  action?: 'poll' | 'write' | 'interrupt' | 'terminate' | 'readOperation'
+  materials?: ReadonlyArray<Readonly<{ reference: string; identity: string; include_text?: boolean }>>
+}
+
+export interface OriginalOrganizationInvocation {
+  state: 'never_dispatched' | 'reaped' | 'unknown'
+  evidence: JsonObject
+}
+
+interface OrganizationInvocationRecord {
+  requestSha256: string
+  settled: boolean
+  dispatch: JsonObject | null
+  terminal: JsonObject | null
+}
+
+export interface ParticipantMissionOwnerBridge extends MissionOwnerBridge {
+  readRecoverySource(request: RecoverySourceRequest, signal?: AbortSignal): Promise<JsonObject>
+  reconcileRecoverySource(request: RecoverySourceRequest, signal?: AbortSignal): Promise<JsonObject>
+  prepareRecoverySource(request: RecoverySourceRequest, signal?: AbortSignal, observer?: RecoverySourceObserver,
+    timingObserver?: OwnerOperationTimingObserver, failureObserver?: OwnerFailureDiagnosticObserver): Promise<JsonObject>
+  issueParticipantFormalGrant(request: unknown, binding: ParticipantBinding, signal?: AbortSignal): Promise<JsonObject>
+  executeParticipantFormal(request: unknown, grant: JsonObject, binding: ParticipantBinding, signal?: AbortSignal, operationId?: string): Promise<JsonObject>
+  openParticipantAdmissionCase(request: unknown, binding: ParticipantBinding, signal?: AbortSignal, operationId?: string): Promise<JsonObject>
+  executeParticipantFormalAttempt(request: FormalAttemptRequest, binding: ParticipantBinding, signal?: AbortSignal, operationId?: string): Promise<JsonObject>
+  readOrganization(request: OrganizationReadRequest, binding?: ParticipantBinding, signal?: AbortSignal): Promise<JsonObject>
+  executeOrganizationOperation(request: OrganizationOperationRequest, binding?: ParticipantBinding, hostAction?: boolean, signal?: AbortSignal): Promise<JsonObject>
+  originalOrganizationInvocation(operationId: string): Promise<OriginalOrganizationInvocation>
+  participantOrientation(binding: ParticipantBinding, signal?: AbortSignal): Promise<JsonObject>
+  originalParticipantOperation(operationId: string, binding: ParticipantBinding, signal?: AbortSignal): Promise<JsonObject>
+  executeParticipantSemanticOperation(
+    request: unknown, binding: ParticipantBinding, signal?: AbortSignal,
+    participantQueryContext?: Readonly<{ cursor_mac_key: string }>,
+    timingObserver?: OwnerOperationTimingObserver, failureObserver?: OwnerFailureDiagnosticObserver,
+    operationId?: string,
+  ): Promise<JsonObject>
+  executeParticipantResearchRead(
+    request: unknown, binding: ParticipantBinding, signal: AbortSignal | undefined,
+    participantQueryContext: Readonly<{ cursor_mac_key: string }>, failureObserver?: OwnerFailureDiagnosticObserver,
+  ): Promise<JsonObject>
+  captureParticipantMaterialObservation(
+    observation: unknown, binding: ParticipantBinding, signal?: AbortSignal,
+    timingObserver?: OwnerOperationTimingObserver, failureObserver?: OwnerFailureDiagnosticObserver,
+  ): Promise<JsonObject>
+}
+
 export interface MissionOwnerBridge {
   cancelOutstanding(reason?: unknown): Promise<void>
   /** Dispose this Host's transport after its final owner operation has settled. */
@@ -392,6 +488,60 @@ export interface MissionOwnerBridge {
 
 function isRecord(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function participantWireBinding(binding: ParticipantBinding): JsonObject {
+  if (!isRecord(binding) || Object.keys(binding).sort().join(',') !== 'executionId,nativeThreadId,participantId' ||
+      [binding.participantId, binding.executionId, binding.nativeThreadId].some(
+        value => typeof value !== 'string' || value.length === 0 || value !== value.trim(),
+      )) {
+    throw new Error('Authenticated participant binding has an invalid closed shape')
+  }
+  return { participant_id: binding.participantId, execution_id: binding.executionId, native_thread_id: binding.nativeThreadId }
+}
+
+function participantQueryPayload(context: Readonly<{ cursor_mac_key: string }>): JsonObject {
+  if (!isRecord(context) || Object.keys(context).join(',') !== 'cursor_mac_key' ||
+      typeof context.cursor_mac_key !== 'string' || !/^[0-9a-f]{64}$/.test(context.cursor_mac_key)) {
+    throw new Error('Private participant query signing context is invalid')
+  }
+  return { cursor_mac_key: context.cursor_mac_key }
+}
+
+function recoverySourceCut(value: unknown): RecoverySourceCut {
+  if (!isRecord(value) || Object.keys(value).sort().join(',') !== 'canonical_authority_digest,project_commit,root_digest,source_root_identity' ||
+      !Number.isSafeInteger(value.project_commit) || (value.project_commit as number) < 0 ||
+      ['root_digest', 'canonical_authority_digest', 'source_root_identity'].some(
+        key => typeof value[key] !== 'string' || !/^[0-9a-f]{64}$/.test(value[key] as string),
+      )) throw new Error('Recovery source cut is invalid')
+  return value as RecoverySourceCut
+}
+
+function recoverySourceResult(value: unknown, request: JsonObject, acquired: boolean): JsonObject {
+  if (!acquired && isRecord(value) && value.status === 'outcome_unresolved') {
+    if (Object.keys(value).sort().join(',') !== 'operation_id,phase,recovery_cut,status' ||
+        value.operation_id !== request.operation_id || !['admitted', 'acquired'].includes(String(value.phase)) ||
+        recoverySourceCut(value.recovery_cut).source_root_identity !== request.expected_workspace_root_identity) {
+      throw new Error('Recovery source readback differs from its original operation')
+    }
+    return value
+  }
+  if (!isRecord(value) || value.operation_id !== request.operation_id ||
+      !['acquired', 'published', 'source_available', 'no_newer_cut', 'safe_skip', 'unsafe_failure'].includes(String(value.status)) ||
+      (acquired ? value.status !== 'acquired' : value.status === 'acquired') ||
+      Object.keys(value).some(key => !['operation_id', 'status', 'recovery_cut', 'source_binding', 'failure'].includes(key)) ||
+      !Object.hasOwn(value, 'recovery_cut')) throw new Error('Recovery source result differs from its exact operation')
+  const cut = recoverySourceCut(value.recovery_cut)
+  if (cut.source_root_identity !== request.expected_workspace_root_identity) throw new Error('Recovery source result changed workspace identity')
+  if (acquired && Object.keys(value).length !== 3) throw new Error('Recovery source acquisition has an invalid closed shape')
+  if (value.status === 'published' && !isRecord(value.source_binding)) throw new Error('Published recovery source has no binding')
+  return value
+}
+
+function recoveryReadAction(action: string): boolean {
+  return ['reconstruct', 'host_snapshot', 'fence_mission', 'record_direct_failed_executive_epoch',
+    'read_organization', 'participant_orientation', 'original_participant_operation', 'read_recovery_source',
+    'reconcile_recovery_source'].includes(action)
 }
 
 function exactCheckpointInvocation(
@@ -774,6 +924,7 @@ export class ForkedMissionBridgeWorker {
     allowEarlyResponse = false,
     progress?: (value: CheckpointSourceProgress) => void,
     admit?: () => void,
+    dispatch?: (identity: Readonly<{ id: string; ordinal: number; supervisorPid: number | null }>) => void,
   ): Promise<Readonly<{ response: Promise<WorkerResponse>; terminal: Promise<BridgeCommandResult> }>> {
     if (this.closing) throw new Error('RH Mission worker is closing')
     await this.ready
@@ -810,6 +961,10 @@ export class ForkedMissionBridgeWorker {
       options.signal.removeEventListener('abort', stop)
       options.forceSignal.removeEventListener('abort', force)
     }
+    // The caller may retain this exact dispatch identity. This is deliberately
+    // before send: failed or uncertain control delivery cannot become proof
+    // that no child was admitted by the supervisor.
+    dispatch?.({ id, ordinal, supervisorPid: this.child.pid ?? null })
     this.pending.set(id, {
       ordinal, responseSeen: false, allowEarlyResponse, response: resolveResponse, resolve: resolveTerminal,
       reject: (error) => { rejectResponse(error); rejectTerminal(error) }, detach, terminal,
@@ -1112,13 +1267,19 @@ function checkpointCommittedSourceHandoffFailure(
   }
 }
 
-export class PythonMissionBridge implements MissionOwnerBridge {
+export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
   private readonly config: MissionBridgeConfig
   private worker: ForkedMissionBridgeWorker | null = null
   private closing = false
   private closeOperation: Promise<void> | null = null
   private staleFileReconciliation: Promise<void> | null = null
-  private backgroundFailure: Error | null = null
+  private nonSourceBackgroundFailure: Error | null = null
+  private readonly recoverySourceFailures = new Map<string, Error>()
+  private readonly bridgeInstanceId = randomUUID()
+  private readonly organizationInvocations = new Map<string, OrganizationInvocationRecord>()
+  private get backgroundFailure(): Error | null {
+    return this.nonSourceBackgroundFailure ?? this.recoverySourceFailures.values().next().value ?? null
+  }
   private readonly finalizerNotifications = new Set<Promise<void>>()
   private readonly activeInvocations = new Set<Readonly<{
     cancelController: AbortController
@@ -1237,10 +1398,9 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     timingObserver?: OwnerOperationTimingObserver,
     failureObserver?: OwnerFailureDiagnosticObserver,
     sourceObserver?: CheckpointSourceObserver,
+    recoveryObserver?: RecoverySourceObserver,
   ): Promise<JsonObject> {
-    const recoveryAction = [
-      'reconstruct', 'host_snapshot', 'fence_mission', 'record_direct_failed_executive_epoch',
-    ].includes(action)
+    const recoveryAction = recoveryReadAction(action)
     if (this.closing && !recoveryAction) return Promise.reject(new Error('RH Mission bridge is closed'))
     if (this.backgroundFailure !== null && !recoveryAction) return Promise.reject(this.backgroundFailure)
     if (callerSignal?.aborted) {
@@ -1286,6 +1446,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       (lifetime) => { retained = lifetime },
       () => { acquired = true },
       (notify) => { notification = notify },
+      recoveryObserver,
     )
     const pending = semantic.then(() => undefined, () => undefined).then(() => retained).finally(() => {
       callerSignal?.removeEventListener('abort', relayAbort)
@@ -1295,7 +1456,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     // containment's cancellation must never await the callback that called it.
     const notify = pending.then(async () => { if (notification !== null) await notification() })
       .catch((error: unknown) => {
-        this.backgroundFailure ??= error instanceof Error ? error : new Error('checkpoint finalizer observation failed')
+        this.nonSourceBackgroundFailure ??= error instanceof Error ? error : new Error('checkpoint finalizer observation failed')
       })
     this.finalizerNotifications.add(notify)
     void notify.finally(() => this.finalizerNotifications.delete(notify))
@@ -1317,13 +1478,18 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     retainUntil: (lifetime: Promise<unknown>) => void = () => undefined,
     markAcquired: () => void = () => undefined,
     notifyAfterLifetime: (notify: () => Promise<void>) => void = () => undefined,
+    recoveryObserver?: RecoverySourceObserver,
   ): Promise<JsonObject> {
     let preserveCheckpointOutcome = false
     let durableResponseBeforeExit = false
     let childTerminal: Promise<BridgeCommandResult> | null = null
     let earlyCheckpoint: JsonObject | null = null
-    const recoveryAction = ['reconstruct', 'host_snapshot', 'fence_mission', 'record_direct_failed_executive_epoch'].includes(action)
+    let earlyRecovery: JsonObject | null = null
+    const recoveryAction = recoveryReadAction(action)
+    const sourceRequest = action === 'prepare_recovery_source' && isRecord(payload.request) ? payload.request : null
     const checkpointInvocation = exactCheckpointInvocation(action, payload)
+    const organizationInvocation = action === 'execute_organization_operation' && isRecord(payload.request)
+      ? this.organizationInvocations.get(String(payload.request.operation_id)) : undefined
     const request = {
       schema_version: BRIDGE_REQUEST_SCHEMA_VERSION,
       action,
@@ -1385,7 +1551,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       // wait for its exact owner disposition. SIGTERM could otherwise land
       // after the durable checkpoint (or writer release) but before successor
       // ownership and the closed result are emitted. Explicit force-stop remains wired.
-      const commandSignal = checkpointInvocation === null
+      const commandSignal = checkpointInvocation === null && sourceRequest === null
         ? signal
         : new AbortController().signal
       let result: BridgeCommandResult
@@ -1406,19 +1572,30 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         if (this.run !== undefined) {
           // Keep the existing injected one-shot seam; production always uses the
           // pristine fork supervisor rather than a mutable interpreter pool.
+          if (organizationInvocation !== undefined) {
+            organizationInvocation.dispatch = { transport: 'command_runner', invocation_id: invocationId }
+          }
           result = await this.run(this.config.pythonPath, args, commandOptions)
         } else {
           this.worker ??= new ForkedMissionBridgeWorker(this.config)
           const child = await this.worker.start(requestPath, responsePath, commandOptions,
-            checkpointInvocation !== null,
+            checkpointInvocation !== null || sourceRequest !== null,
             (progress) => {
-              const observation = sourceObserver?.progress?.(progress)
+              const observation = sourceRequest === null ? sourceObserver?.progress?.(progress) : recoveryObserver?.progress?.(progress)
               if (observation && typeof (observation as Promise<unknown>).then === 'function') {
                 void Promise.resolve(observation).catch(() => undefined)
               }
             }, () => {
               if (!recoveryAction && this.closing) throw new Error('RH Mission bridge closed before owner dispatch')
               if (!recoveryAction && this.backgroundFailure !== null) throw this.backgroundFailure
+            }, (identity) => {
+              if (organizationInvocation !== undefined) {
+                organizationInvocation.dispatch = {
+                  transport: 'forked_worker', invocation_id: invocationId,
+                  worker_invocation_id: identity.id, ordinal: identity.ordinal,
+                  supervisor_pid: identity.supervisorPid,
+                }
+              }
             })
           childTerminal = child.terminal
           retainUntil(child.terminal.then(() => undefined, () => undefined))
@@ -1465,6 +1642,16 @@ export class PythonMissionBridge implements MissionOwnerBridge {
           throw new MissionBridgeCancelledError(signal.reason)
         }
         throw error
+      }
+      // The production result is accepted only from the supervisor's exact
+      // collected child terminal. A runner rejection, closed supervisor or
+      // absent active entry does not establish this disposition.
+      if (organizationInvocation !== undefined &&
+          ((Number.isInteger(result.exitCode) && Number(result.exitCode) >= 0 && Number(result.exitCode) <= 255 && result.terminationSignal === null) ||
+           (result.exitCode === null && typeof result.terminationSignal === 'string' && Object.hasOwn(os.constants.signals, result.terminationSignal)))) {
+        organizationInvocation.terminal = {
+          exit_code: result.exitCode, termination_signal: result.terminationSignal,
+        }
       }
       const unverifiedCheckpointDisposition = (
         message: string,
@@ -1522,8 +1709,13 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         )
         completedCheckpoint = completedCheckpointResult(parsed, result, action, payload, durableResponseBeforeExit)
         if (durableResponseBeforeExit) {
-          if (completedCheckpoint === null) throw new Error('early response did not prove the exact completed checkpoint')
-          earlyCheckpoint = completedCheckpoint
+          if (sourceRequest !== null) {
+            if (parsed.status !== 'ok') throw new Error('Recovery source acquisition was rejected')
+            earlyRecovery = recoverySourceResult(parsed.data, sourceRequest, true)
+          } else {
+            if (completedCheckpoint === null) throw new Error('early response did not prove the exact completed checkpoint')
+            earlyCheckpoint = completedCheckpoint
+          }
         }
         rejectedCheckpoint = rejectedCheckpointResult(parsed, result, action, payload)
       } catch (error) {
@@ -1577,7 +1769,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
           committedCheckpoint.sourceHandoffFailureCode,
         )
       }
-      if (completedCheckpoint !== null) {
+      if (completedCheckpoint !== null || earlyRecovery !== null) {
         preserveCheckpointOutcome = true
       } else if (forceSignal.aborted) {
         if (checkpointInvocation !== null) preserveCheckpointOutcome = true
@@ -1606,6 +1798,14 @@ export class PythonMissionBridge implements MissionOwnerBridge {
           result.terminationSignal,
           processDiagnostic(result),
         )
+      }
+      if (sourceRequest !== null && !durableResponseBeforeExit) {
+        const sourceResult = recoverySourceResult(parsed.data, sourceRequest, false)
+        if (sourceResult.status === 'unsafe_failure') {
+          this.recoverySourceFailures.set(String(sourceRequest.operation_id), new Error('Recovery source owner could not verify safe continuation'))
+        } else if (sourceResult.status === 'outcome_unresolved') {
+          this.recoverySourceFailures.set(String(sourceRequest.operation_id), new Error('Recovery source requires original-outcome reconciliation'))
+        }
       }
       if (warning !== null && warningObserver !== undefined) {
         try {
@@ -1643,7 +1843,24 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         }
       }
       }
-      if (durableResponseBeforeExit && childTerminal !== null) {
+      if (durableResponseBeforeExit && childTerminal !== null && sourceRequest !== null) {
+        let observation: RecoverySourceFinalizerObservation | null = null
+        const lifetime = childTerminal.then(async terminal => {
+          observation = await this.readRecoverySourceFinalizer(`${responsePath}.finalizer`, terminal, sourceRequest, earlyRecovery)
+        }, (error: unknown) => {
+          observation = { result: null, continuationSafety: 'unverified',
+            process: { exitCode: null, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false },
+            error: error instanceof Error ? error : new Error('Recovery source child lifetime was not collected') }
+        }).then(() => {
+          if (observation?.continuationSafety !== 'safe' && observation?.error) {
+            this.recoverySourceFailures.set(String(sourceRequest.operation_id), observation.error)
+          }
+        }).finally(cleanupFiles).catch((error: unknown) => {
+          this.nonSourceBackgroundFailure ??= error instanceof Error ? error : new Error('Recovery source finalizer cleanup failed')
+        })
+        retainUntil(lifetime)
+        notifyAfterLifetime(async () => { if (observation !== null) await recoveryObserver?.finalizer?.(observation) })
+      } else if (durableResponseBeforeExit && childTerminal !== null) {
         let observation: CheckpointSourceFinalizerObservation | null = null
         const lifetime = childTerminal.then(async (terminal) => {
           observation = await this.readCheckpointFinalizer(
@@ -1657,11 +1874,11 @@ export class PythonMissionBridge implements MissionOwnerBridge {
           }
         }).then(() => {
           if (observation?.continuationSafety !== 'safe' && observation?.error !== null && observation?.error !== undefined) {
-            this.backgroundFailure ??= observation.error
+            this.nonSourceBackgroundFailure ??= observation.error
           }
         }).finally(cleanupFiles).catch((error: unknown) => {
           const failure = error instanceof Error ? error : new Error('checkpoint finalizer cleanup failed')
-          this.backgroundFailure ??= failure
+          this.nonSourceBackgroundFailure ??= failure
           observation = {
             receipt: observation?.receipt ?? null, continuationSafety: 'unverified', error: failure,
             ...(observation?.ownerStageTimings === undefined ? {} : { ownerStageTimings: observation.ownerStageTimings }),
@@ -1678,6 +1895,37 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         if (childTerminal !== null) await childTerminal.catch(() => undefined)
         await cleanupFiles()
       }
+    }
+  }
+
+  private async readRecoverySourceFinalizer(
+    finalizerPath: string, terminal: BridgeCommandResult, request: JsonObject, acquired: JsonObject | null,
+  ): Promise<RecoverySourceFinalizerObservation> {
+    let result: JsonObject | null = null
+    let ownerStageTimings: OwnerOperationStageTimings | null = null
+    try {
+      const envelope: unknown = JSON.parse(await fs.promises.readFile(finalizerPath, 'utf8'))
+      assertClosedToolResult(envelope, terminal)
+      if (envelope.status !== 'ok' || terminal.exitCode !== 0) throw new Error('Recovery source finalizer did not complete normally')
+      result = recoverySourceResult(envelope.data, request, false)
+      if (result.status === 'outcome_unresolved') throw new Error('Recovery source finalizer has no terminal original outcome')
+      ownerStageTimings = validatedOwnerStageTimings(envelope.owner_stage_timings)
+      const acquiredCut = acquired?.recovery_cut
+      const finalCut = result.recovery_cut
+      if (!isRecord(acquiredCut) || !isRecord(finalCut) ||
+          Object.keys(acquiredCut).some(key => acquiredCut[key] !== finalCut[key])) {
+        throw new Error('Recovery source finalizer changed its acquired cut')
+      }
+      if (result.status === 'unsafe_failure') {
+        return { result, process: terminal, continuationSafety: 'unsafe', error: new Error('Recovery source owner could not verify safe continuation'),
+          ...(ownerStageTimings === null ? {} : { ownerStageTimings }) }
+      }
+      return { result, process: terminal, continuationSafety: 'safe', error: null,
+        ...(ownerStageTimings === null ? {} : { ownerStageTimings }) }
+    } catch (error) {
+      return { result, process: terminal, continuationSafety: 'unverified',
+        error: error instanceof Error ? error : new Error('Recovery source finalizer is unverified'),
+        ...(ownerStageTimings === null ? {} : { ownerStageTimings }) }
     }
   }
 
@@ -1739,6 +1987,185 @@ export class PythonMissionBridge implements MissionOwnerBridge {
 
   reconstruct(signal?: AbortSignal): Promise<JsonObject> {
     return this.invoke('reconstruct', {}, signal)
+  }
+
+  prepareRecoverySource(
+    request: RecoverySourceRequest, signal?: AbortSignal, observer?: RecoverySourceObserver,
+    timingObserver?: OwnerOperationTimingObserver, failureObserver?: OwnerFailureDiagnosticObserver,
+  ): Promise<JsonObject> {
+    if (request.mission_id !== this.config.missionId || request.expected_release_sha !== this.config.releaseSha) {
+      throw new Error('Recovery source request differs from the selected Host binding')
+    }
+    return this.invoke('prepare_recovery_source', { request }, signal, undefined, timingObserver, failureObserver, undefined, observer)
+  }
+
+  readRecoverySource(request: RecoverySourceRequest, signal?: AbortSignal): Promise<JsonObject> {
+    if (request.mission_id !== this.config.missionId || request.expected_release_sha !== this.config.releaseSha) {
+      throw new Error('Recovery source request differs from the selected Host binding')
+    }
+    return this.invoke('read_recovery_source', { request }, signal).then(result => {
+      return recoverySourceResult(result, { ...request }, false)
+    })
+  }
+
+  async reconcileRecoverySource(request: RecoverySourceRequest, signal?: AbortSignal): Promise<JsonObject> {
+    if (request.mission_id !== this.config.missionId || request.expected_release_sha !== this.config.releaseSha) {
+      throw new Error('Recovery source request differs from the selected Host binding')
+    }
+    // This owner reconciles the recorded source and original writer lineage.
+    // It never invokes preparation again or supplies general resume permission.
+    const result = recoverySourceResult(await this.invoke('reconcile_recovery_source', { request }, signal), { ...request }, false)
+    if (['published', 'source_available', 'no_newer_cut', 'safe_skip'].includes(String(result.status))) {
+      this.recoverySourceFailures.delete(request.operation_id)
+    }
+    return result
+  }
+
+  issueParticipantFormalGrant(request: unknown, binding: ParticipantBinding, signal?: AbortSignal): Promise<JsonObject> {
+    return this.invoke('issue_participant_formal_grant', { request, binding: participantWireBinding(binding) }, signal)
+  }
+
+  executeParticipantFormal(request: unknown, grant: JsonObject, binding: ParticipantBinding, signal?: AbortSignal, operationId?: string): Promise<JsonObject> {
+    if (operationId !== undefined && (typeof operationId !== 'string' || !operationId || operationId !== operationId.trim())) {
+      throw new Error('Participant operation identity must be one exact nonempty string')
+    }
+    return this.invoke('execute_participant_formal', { request, grant, binding: participantWireBinding(binding),
+      ...(operationId === undefined ? {} : { operation_id: operationId }) }, signal)
+  }
+
+  openParticipantAdmissionCase(request: unknown, binding: ParticipantBinding, signal?: AbortSignal, operationId?: string): Promise<JsonObject> {
+    if (operationId !== undefined && (typeof operationId !== 'string' || !operationId || operationId !== operationId.trim())) {
+      throw new Error('Participant operation identity must be one exact nonempty string')
+    }
+    return this.invoke('open_participant_admission_case', { request, binding: participantWireBinding(binding),
+      ...(operationId === undefined ? {} : { operation_id: operationId }) }, signal)
+  }
+
+  executeParticipantFormalAttempt(request: FormalAttemptRequest, binding: ParticipantBinding, signal?: AbortSignal, operationId?: string): Promise<JsonObject> {
+    if (operationId !== undefined && (typeof operationId !== 'string' || !operationId || operationId !== operationId.trim())) {
+      throw new Error('Participant operation identity must be one exact nonempty string')
+    }
+    return this.invoke('execute_participant_formal_attempt', {
+      request, binding: participantWireBinding(binding), runtime: this.formalAttemptRuntime(),
+      ...(operationId === undefined ? {} : { operation_id: operationId }),
+    }, signal)
+  }
+
+  private formalAttemptRuntime(): JsonObject {
+    return {
+      release_root: this.config.repoRoot,
+      release_commit: this.config.releaseSha,
+      state_root: path.join(this.config.runtimeDir, 'formal-attempt'),
+      codex_executable: this.config.codexCliPath,
+      codex_home: this.config.codexHome,
+      outer_containment_id: this.config.permissionProfileId,
+      trusted_mcp_server_ids: [...this.config.trustedMcpServerIds],
+      trusted_app_ids: [...this.config.trustedAppIds],
+      polling_cadence_seconds: this.config.pollIntervalMs / 1000,
+    }
+  }
+
+  readOrganization(request: OrganizationReadRequest, binding?: ParticipantBinding, signal?: AbortSignal): Promise<JsonObject> {
+    return this.invoke('read_organization', {
+      request, ...(binding === undefined ? {} : { binding: participantWireBinding(binding) }),
+    }, signal)
+  }
+
+  executeOrganizationOperation(
+    request: OrganizationOperationRequest, binding?: ParticipantBinding, hostAction = false, signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    if (typeof hostAction !== 'boolean' || hostAction === (binding !== undefined)) {
+      throw new Error('Organization execution requires either participant authority or the private Host route')
+    }
+    if (typeof request.operation_id !== 'string' || !request.operation_id || request.operation_id !== request.operation_id.trim()) {
+      throw new Error('Organization operation identity must be one exact nonempty string')
+    }
+    if (this.organizationInvocations.has(request.operation_id)) {
+      throw new Error('Original organization operation has already been invoked; recover its original outcome without dispatching it again')
+    }
+    const payload = structuredClone({
+      request, host_action: hostAction,
+      ...(binding === undefined ? {} : { binding: participantWireBinding(binding) }),
+    })
+    const invocation: OrganizationInvocationRecord = {
+      requestSha256: createHash('sha256').update(JSON.stringify(payload)).digest('hex'),
+      settled: false, dispatch: null, terminal: null,
+    }
+    this.organizationInvocations.set(request.operation_id, invocation)
+    try {
+      return this.invoke('execute_organization_operation', payload, signal)
+        .finally(() => { invocation.settled = true })
+    } catch (error) {
+      invocation.settled = true
+      throw error
+    }
+  }
+
+  async originalOrganizationInvocation(operationId: string): Promise<OriginalOrganizationInvocation> {
+    if (typeof operationId !== 'string' || !operationId || operationId !== operationId.trim()) {
+      throw new Error('Organization operation identity must be one exact nonempty string')
+    }
+    const original = this.organizationInvocations.get(operationId)
+    const evidence: JsonObject = {
+      operation_id: operationId, bridge_instance_id: this.bridgeInstanceId,
+      host_pid: process.pid, mission_id: this.config.missionId,
+      release_sha: this.config.releaseSha,
+    }
+    if (original === undefined) {
+      return { state: 'unknown', evidence: { ...evidence, reason: 'original_invocation_not_retained_in_this_bridge' } }
+    }
+    evidence.request_sha256 = original.requestSha256
+    evidence.invocation_settled = original.settled
+    evidence.dispatch = original.dispatch === null ? null : structuredClone(original.dispatch)
+    evidence.terminal = original.terminal === null ? null : structuredClone(original.terminal)
+    // The retained ID also excludes all future dispatch of this same original
+    // operation by this instance. It proves nothing about an earlier instance.
+    evidence.same_instance_redispatch_excluded = true
+    const state = !original.settled ? 'unknown' : original.terminal !== null ? 'reaped'
+      : original.dispatch === null ? 'never_dispatched' : 'unknown'
+    return { state, evidence }
+  }
+
+  participantOrientation(binding: ParticipantBinding, signal?: AbortSignal): Promise<JsonObject> {
+    return this.invoke('participant_orientation', { binding: participantWireBinding(binding) }, signal)
+  }
+
+  originalParticipantOperation(operationId: string, binding: ParticipantBinding, signal?: AbortSignal): Promise<JsonObject> {
+    return this.invoke('original_participant_operation', { operation_id: operationId, binding: participantWireBinding(binding) }, signal)
+  }
+
+  executeParticipantSemanticOperation(
+    request: unknown, binding: ParticipantBinding, signal?: AbortSignal,
+    participantQueryContext?: Readonly<{ cursor_mac_key: string }>,
+    timingObserver?: OwnerOperationTimingObserver, failureObserver?: OwnerFailureDiagnosticObserver,
+    operationId?: string,
+  ): Promise<JsonObject> {
+    if (operationId !== undefined && (typeof operationId !== 'string' || !operationId || operationId !== operationId.trim())) {
+      throw new Error('Participant operation identity must be one exact nonempty string')
+    }
+    return this.invoke('execute_participant_semantic_operation', {
+      request, binding: participantWireBinding(binding),
+      ...(operationId === undefined ? {} : { operation_id: operationId }),
+      ...(participantQueryContext === undefined ? {} : { participant_query_context: participantQueryPayload(participantQueryContext) }),
+    }, signal, undefined, timingObserver, failureObserver)
+  }
+
+  executeParticipantResearchRead(
+    request: unknown, binding: ParticipantBinding, signal: AbortSignal | undefined,
+    participantQueryContext: Readonly<{ cursor_mac_key: string }>, failureObserver?: OwnerFailureDiagnosticObserver,
+  ): Promise<JsonObject> {
+    return this.invoke('execute_participant_research_read', {
+      request, binding: participantWireBinding(binding), participant_query_context: participantQueryPayload(participantQueryContext),
+    }, signal, undefined, undefined, failureObserver)
+  }
+
+  captureParticipantMaterialObservation(
+    observation: unknown, binding: ParticipantBinding, signal?: AbortSignal,
+    timingObserver?: OwnerOperationTimingObserver, failureObserver?: OwnerFailureDiagnosticObserver,
+  ): Promise<JsonObject> {
+    return this.invoke('capture_participant_material_observation', {
+      observation, binding: participantWireBinding(binding),
+    }, signal, undefined, timingObserver, failureObserver)
   }
 
   hostSnapshot(signal?: AbortSignal): Promise<JsonObject> {
@@ -1952,17 +2379,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         rootThreadId: binding.rootThreadId,
         executiveEpochId: binding.executiveEpochId,
       },
-      runtime: {
-        release_root: this.config.repoRoot,
-        release_commit: this.config.releaseSha,
-        state_root: path.join(this.config.runtimeDir, 'formal-attempt'),
-        codex_executable: this.config.codexCliPath,
-        codex_home: this.config.codexHome,
-        outer_containment_id: this.config.permissionProfileId,
-        trusted_mcp_server_ids: [...this.config.trustedMcpServerIds],
-        trusted_app_ids: [...this.config.trustedAppIds],
-        polling_cadence_seconds: this.config.pollIntervalMs / 1000,
-      },
+      runtime: this.formalAttemptRuntime(),
     }, signal)
   }
 

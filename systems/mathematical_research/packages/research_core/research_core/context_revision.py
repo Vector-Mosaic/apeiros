@@ -1,8 +1,9 @@
 """Direct first-class Context revision owner.
 
 Context meaning is an exact closed semantic document. Live publication belongs
-to the current direct Executive Epoch; explicitly authorized stopped maintenance
-belongs to its same-principal Store owner. Pure preparation grants neither role.
+to the current authorized participant or legacy Executive Epoch; explicitly
+authorized stopped maintenance belongs to its same-principal Store owner. Pure
+preparation grants neither role.
 Immutable content, digest and owner-scoped guards make the value self-validating
 without a private issuer seal. Scientific reference roles remain distinct from
 publication-time guards.
@@ -17,6 +18,7 @@ from typing import Any, Mapping, Sequence
 
 from .json_support import canonical_json_bytes
 from .mission_executive import DirectExecutiveEpochAuthority
+from .participant_authority import ParticipantAuthority, authority_store_kwargs
 from .operation_timing import operation_timing_stage
 from .research_model import deep_freeze, deep_thaw
 
@@ -622,19 +624,19 @@ def _record_from_document(document: Mapping[str, Any]) -> ContextRevisionRecord:
 
 
 def _require_direct_authority(
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     *,
     action: str,
-) -> DirectExecutiveEpochAuthority:
-    if type(authority) is not DirectExecutiveEpochAuthority:
-        raise TypeError(f"{action} requires direct Executive Epoch authority")
+) -> DirectExecutiveEpochAuthority | ParticipantAuthority:
+    if type(authority) not in (DirectExecutiveEpochAuthority, ParticipantAuthority):
+        raise TypeError(f"{action} requires an authenticated Mission scientific authority")
     authority.verify_integrity()
     return authority
 
 
 def issue_context_revision(
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     context_id: str,
     purpose: str,
     question: str,
@@ -646,7 +648,7 @@ def issue_context_revision(
     restrictions: Sequence[str],
     invalidation_conditions: Sequence[Mapping[str, Any]],
 ) -> ContextRevisionRecord:
-    """Issue one first-class Context meaning under the current direct Epoch."""
+    """Issue one first-class Context meaning under authenticated scientific authority."""
 
     authority = _require_direct_authority(
         authority,
@@ -709,7 +711,7 @@ def issue_context_revision(
 
 def issue_context_revision_v2(
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     context_id: str,
     purpose: str,
     question: str,
@@ -851,7 +853,7 @@ def _normalized_scientific_treatments(
 
 def issue_context_revision_v3(
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     context_id: str,
     purpose: str,
     question: str,
@@ -955,12 +957,12 @@ def _scientific_context_dependency_heads(
 
 def prepare_scientific_context_update(
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     update: Mapping[str, Any],
     previous: PersistedContextRevision | None,
     this_evidence_reference: Mapping[str, Any] | None = None,
 ) -> PreparedScientificContextUpdate:
-    """Prepare scientific meaning under the current direct Executive Epoch."""
+    """Prepare scientific meaning under authenticated Mission scientific authority."""
 
     authority = _require_direct_authority(authority, action="scientific Context update")
     return prepare_scientific_context_update_for_scope(
@@ -1119,7 +1121,7 @@ def _context_store_dependency_heads(
 def commit_context_revision(
     store: Any,
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     record: ContextRevisionRecord,
     lease: Any,
     actor: str,
@@ -1172,6 +1174,7 @@ def commit_context_revision(
         ),
         actor=_require_text(actor, "Context actor"),
         expected_canonical_authority_digest=authority.canonical_authority_digest,
+        **authority_store_kwargs(authority),
     )
 
 

@@ -14,6 +14,36 @@ import type {
 
 import { createLogger } from './logger.js'
 import {
+  projectManagedCapacity,
+  type CodexManagedParticipantBoundary,
+  type ManagedCapacityObservation,
+  type ManagedParticipantCommand,
+  type ManagedParticipantClosedCustody,
+  type ManagedParticipantCommandScope,
+  type ManagedParticipantCommandPage,
+  type ManagedParticipantCommandPageRequest,
+  type ManagedParticipantControl,
+  type ManagedParticipantCommandOperation,
+  type ManagedParticipantCommandOutcome,
+  type ManagedParticipantCodeModeOperation,
+  type ManagedParticipantCodeModeOutcome,
+  type ManagedParticipantActivationContent,
+  type ManagedParticipantMaterializedIdentity,
+  type ManagedParticipantIdentity,
+  type ManagedParticipantInput,
+  type ManagedParticipantInputLocator,
+  type ManagedParticipantInputOptions,
+  type ManagedParticipantPreparedInput,
+  type ManagedParticipantInputReconciliation,
+  type ManagedParticipantInputResult,
+  type ManagedParticipantItemPage,
+  type ManagedParticipantItemPageRequest,
+  type ManagedParticipantParking,
+  type ManagedParticipantRequest,
+  type ManagedParticipantRetirement,
+  type ManagedParticipantState,
+} from './managed-participant.js'
+import {
   classifyCollaborationPrompt,
   decodeNativeAgentMessage,
   nativeObservationThreadId,
@@ -259,6 +289,9 @@ export type GoalEpochOperationContext = Readonly<{
   status: GoalEpochCallerStatus
   grantId: string | null
   assignmentId: string | null
+  /** Host-owned execution identity; native parentage remains unchanged. */
+  executionId?: string
+  mode?: 'goal' | 'turn'
 }>
 
 export class GoalEpochCancelledError extends Error {
@@ -525,6 +558,12 @@ export type CodexAppServerBoundaryOptions = {
     context: GoalEpochOperationContext,
   ) => Promise<GoalEpochNativeMaterialCustodyOutcome | void>
   onGoalEpochIdentityMaterialized?: (identity: GoalEpochMaterializedIdentity) => Promise<void>
+  /** Persist the Core binding before any managed model turn can run. */
+  onManagedParticipantIdentityMaterialized?: (
+    identity: ManagedParticipantMaterializedIdentity,
+  ) => Promise<void | ManagedParticipantActivationContent>
+  /** An opportunity, not an assertion that queued input has been read. */
+  onParticipantInputOpportunity?: (identity: ManagedParticipantIdentity) => void | Promise<void>
   onGoalEpochDiagnostic?: (event: GoalEpochDiagnosticEvent) => void
   /** Observer admission is synchronous and best effort; it never owns research effects. */
   onExecutionObservation?: (event: CodexExecutionObservation) => RhObservationPosition | void
@@ -540,6 +579,7 @@ export type CodexAppServerBoundaryOptions = {
 type ResolvedInstructionSource = Readonly<{ path: string; content: string }>
 
 type ValidatedBoundedGoalEpochRequest = {
+  managed?: ManagedParticipantRequest
   objective: string
   developerInstructions: string
   nativeAgentRoles: readonly GoalEpochNativeAgentRole[]
@@ -594,6 +634,7 @@ type PendingNativeAgentMessage = Readonly<{
 type RuntimeMessageWork = { completions: Promise<unknown>[] }
 
 type GoalRuntime = {
+  managed?: ManagedParticipantRecord
   threadId: string
   workspaceRoot: string
   expectedObjective: string
@@ -629,6 +670,24 @@ type GoalRuntime = {
       newStatus: ThreadGoalStatus
     } | null
   }
+}
+
+type ManagedParticipantRecord = {
+  policyDigest: string
+  custodyId: string | null
+  initialBindingPending: boolean
+  identity: ManagedParticipantIdentity
+  objective: string
+  lifecycle: ManagedParticipantState['lifecycle']
+  commandCoverage: ManagedParticipantState['commandCoverage']
+  commands: Map<string, ManagedParticipantCommand>
+  commandSequence: number
+  closedCommands: Map<string, { custodyId: string; command: ManagedParticipantCommand }>
+  pendingOwnerCalls: Set<string>
+  inputQueue: Promise<void>
+  inactive: Promise<void>
+  signalInactive: () => void
+  inputs: Map<string, { text: string | null; result: ManagedParticipantInputResult }>
 }
 
 type GoalEpochDiagnosticEventInput = Readonly<
@@ -1991,12 +2050,13 @@ function rootNotificationIdentity(message: any): Readonly<{
 
 export class CodexAppServerBoundary
   extends EventEmitter
-  implements CodexBoundary, CodexGoalEpochBoundary
+  implements CodexBoundary, CodexGoalEpochBoundary, CodexManagedParticipantBoundary
 {
   private readonly logger = createLogger('codex_boundary')
   private readonly pending = new Map<string, PendingRequest>()
   private readonly resumedThreadIds = new Set<string>()
   private readonly activeGoals = new Map<string, GoalRuntime>()
+  private readonly managedParticipants = new Map<string, ManagedParticipantRecord>()
   private readonly suspendedStates = new Map<string, GoalEpochState>()
   private readonly suspendedObjectives = new Map<string, string>()
   private readonly suspensionErrors = new Map<string, unknown>()
@@ -2053,6 +2113,9 @@ export class CodexAppServerBoundary
 
   private async doStart(signal?: AbortSignal): Promise<void> {
     this.observationNativeProcessSequence += 1
+    if (this.observationNativeProcessSequence > 1) {
+      for (const record of this.managedParticipants.values()) record.commandCoverage = 'recovered_partial'
+    }
     this.observationStderrSeen = false
     this.observeBoundaryLifecycle('native_startup', 'starting')
     this.stopped = false
@@ -2689,6 +2752,9 @@ export class CodexAppServerBoundary
     if (!parent) {
       return null
     }
+    if (parent.runtime.managed) {
+      throw new GoalEpochMissionConsistencyError('managed participant spawned an unmanaged native child')
+    }
     const depth = (parent.descendant?.depth ?? 0) + 1
     if (depth > GOAL_DELEGATION_MAX_DEPTH) {
       throw new GoalDelegationDepthError({ code: 'child_registration_depth', actual: depth,
@@ -2921,6 +2987,10 @@ export class CodexAppServerBoundary
       status: descendant?.status ?? 'root',
       grantId: grant?.grantId ?? null,
       assignmentId: grant?.assignmentId ?? null,
+      ...(binding.runtime.managed ? {
+        executionId: binding.runtime.managed.identity.executionId,
+        mode: binding.runtime.managed.identity.mode,
+      } : {}),
     }
   }
 
@@ -3606,6 +3676,10 @@ export class CodexAppServerBoundary
       return
     }
     this.observeRootDiagnosticNotification(message)
+    if (method === 'thread/compacted') {
+      const runtime = this.activeGoals.get(message?.params?.threadId)
+      if (runtime) this.notifyManagedInputOpportunity(runtime)
+    }
     if (method === 'model/rerouted' || method === 'thread/settings/updated') {
       const threadId = message?.params?.threadId
       const binding = typeof threadId === 'string' ? this.findBinding(threadId) : null
@@ -3653,10 +3727,14 @@ export class CodexAppServerBoundary
         binding.descendant.status = 'active'
       } else {
         binding.runtime.activeTurnId = turnId
-        if (!binding.runtime.stopping) {
+        if (!binding.runtime.stopping && (!binding.runtime.managed ||
+            (binding.runtime.managed.lifecycle === 'active' &&
+              (binding.runtime.managed.identity.mode === 'turn' ||
+                !['paused', 'usageLimited', 'complete'].includes(binding.runtime.goal?.status ?? ''))))) {
           binding.runtime.acceptingTools = true
         }
         binding.runtime.resolveFirstTurn(turnId)
+        this.notifyManagedInputOpportunity(binding.runtime)
       }
       this.observeWorkerState(binding, 'status', 'active')
       return
@@ -3693,6 +3771,7 @@ export class CodexAppServerBoundary
       } else {
         binding.runtime.activeTurnId = null
         binding.runtime.acceptingTools = false
+        this.notifyManagedInputOpportunity(binding.runtime)
       }
       this.observeWorkerState(binding, 'status', status === 'failed' ? 'failed' : status === 'interrupted' ? 'interrupted' : 'complete')
       return
@@ -3704,6 +3783,9 @@ export class CodexAppServerBoundary
         return
       }
       const goal = coerceThreadGoal(message?.params?.goal)
+      if (runtime.managed?.identity.mode === 'turn') {
+        throw new GoalEpochMissionConsistencyError('bounded managed turn unexpectedly acquired a native Goal')
+      }
       if (goal.threadId !== runtime.threadId || goal.objective !== runtime.expectedObjective) {
         throw new GoalEpochMissionConsistencyError('Goal update changed the bounded objective', undefined, {
           code: goal.threadId !== runtime.threadId ? 'goal_update_thread_binding' : 'goal_update_objective_binding',
@@ -3721,10 +3803,17 @@ export class CodexAppServerBoundary
       )
       runtime.acceptingTools =
         !runtime.stopping &&
+        (!runtime.managed || runtime.managed.lifecycle === 'active') &&
         runtime.activeTurnId !== null &&
         (goal.status === 'active' || goal.status === 'blocked')
       if (goal.status === 'usageLimited') {
-        this.scheduleSuspension(runtime.threadId)
+        if (runtime.managed) {
+          // Quota is evidence for the shared Host recovery owner, not permission
+          // to kill command children or retire the scientific responsibility.
+          work.completions.push(this.invokeScopedStopCallback(
+            this.stopContext(runtime.threadId, runtime.activeTurnId, 'usage_limited'),
+          ))
+        } else this.scheduleSuspension(runtime.threadId)
       }
       return
     }
@@ -3735,6 +3824,10 @@ export class CodexAppServerBoundary
         return
       }
       const item = message?.params?.item
+      if (binding.runtime.managed && !binding.descendant) {
+        this.observeManagedCommand(binding.runtime.managed, message?.params?.turnId, item)
+        if (method === 'item/completed' && item?.type === 'contextCompaction') this.notifyManagedInputOpportunity(binding.runtime)
+      }
       if (method === 'item/completed' && item?.type === 'agentMessage' &&
           item.phase === 'final_answer' && typeof item.text === 'string' && item.text.length > 0 &&
           binding.descendant?.admittedForMaterial) {
@@ -3842,13 +3935,15 @@ export class CodexAppServerBoundary
       !descendant &&
       binding.runtime.acceptingTools &&
       binding.runtime.activeTurnId === call.turnId &&
-      !DESCENDANT_TOOL_NAME_SET.has(call.tool) &&
+      (binding.runtime.managed?.lifecycle === 'active' ||
+        (!binding.runtime.managed && !DESCENDANT_TOOL_NAME_SET.has(call.tool))) &&
       binding.runtime.toolNames.has(call.tool) &&
       dynamicToolHandler,
     )
     const descendantAuthorized = Boolean(
       binding &&
       descendant &&
+      !binding.runtime.managed &&
       !binding.runtime.stopping &&
       descendant.depth >= 1 &&
       descendant.depth <= GOAL_DELEGATION_MAX_DEPTH &&
@@ -4011,6 +4106,11 @@ export class CodexAppServerBoundary
     // simultaneous duplicate reads must never invoke the owner twice.
     const result = deferred<DynamicToolCallResult>()
     this.dynamicToolCalls.set(key, { fingerprint, result: result.promise, timings })
+    if (admittedBinding.runtime.managed) {
+      const managed = admittedBinding.runtime.managed
+      managed.pendingOwnerCalls.add(key)
+      void result.promise.then(() => managed.pendingOwnerCalls.delete(key), () => managed.pendingOwnerCalls.delete(key))
+    }
     void result.promise.catch(() => undefined)
     const execute = async (): Promise<void> => {
       try {
@@ -4245,7 +4345,29 @@ export class CodexAppServerBoundary
   ): GoalRuntime {
     const firstTurn = deferred<string>()
     void firstTurn.promise.catch(() => undefined)
+    let managed: ManagedParticipantRecord | undefined
+    if (request.managed) {
+      const inactive = deferred<void>()
+      const retained = this.managedParticipants.get(threadId)
+      if (retained && (retained.policyDigest !== this.managedPolicyDigest(request) || retained.identity.executionId !== request.managed.executionId ||
+          retained.identity.mode !== request.managed.mode || retained.objective !== request.objective)) {
+        throw new Error('managed execution identity changed while resuming its native thread')
+      }
+      managed = retained ?? {
+        policyDigest: this.managedPolicyDigest(request),
+        custodyId: null, initialBindingPending: false,
+        identity: { threadId, executionId: request.managed.executionId, mode: request.managed.mode },
+        objective: request.objective, lifecycle: 'active', commandCoverage: 'connection_lifetime',
+        commands: new Map(), commandSequence: 0, closedCommands: new Map(), pendingOwnerCalls: new Set(), inputQueue: Promise.resolve(), inputs: new Map(),
+        inactive: inactive.promise, signalInactive: () => inactive.resolve(undefined),
+      }
+      managed.lifecycle = 'active'
+      managed.inactive = inactive.promise
+      managed.signalInactive = () => inactive.resolve(undefined)
+      this.managedParticipants.set(threadId, managed)
+    }
     return {
+      ...(managed ? { managed } : {}),
       threadId,
       workspaceRoot: request.workspaceRoot,
       expectedObjective: request.objective,
@@ -4306,10 +4428,15 @@ export class CodexAppServerBoundary
     throw cancellation
   }
 
-  private containCancelledGoal(
+  private async containCancelledGoal(
     threadId: string,
     signal: AbortSignal,
   ): Promise<GoalEpochStopResult> {
+    if (!isExplicitForceStop(signal) && this.activeGoals.get(threadId)?.managed) {
+      const held = await this.parkManagedParticipant(threadId, 'operator_stop')
+      return { threadId, goal: held.participant.goal, interruptedTurnId: null, goalCleared: false,
+        descendantsContained: 0, appServerTerminated: false }
+    }
     return isExplicitForceStop(signal)
       ? this.stopBoundedGoalEpoch(threadId, 'explicit_force_stop')
       : this.suspendBoundedGoalEpoch(threadId, undefined, 'operator_stop')
@@ -4322,11 +4449,18 @@ export class CodexAppServerBoundary
   ): Promise<void> {
     if (text === null) return
     throwIfCancelled(signal, 'before initial Goal context')
+    const managed = this.activeGoals.get(threadId)?.managed
+    if (managed && managed.custodyId === null) {
+      throw new Error('initial managed context requires bound native custody')
+    }
     // Native 0.153.4 records and flushes these history items without starting a
     // turn. Drain the mutation reply; do not retry an uncertain append.
     try {
       await this.request('thread/inject_items', {
         threadId,
+        ...(managed ? { managedContext: {
+          executionId: managed.identity.executionId, custodyId: managed.custodyId,
+        } } : {}),
         items: [{
           type: 'message',
           role: 'assistant',
@@ -4341,12 +4475,971 @@ export class CodexAppServerBoundary
     throwIfCancelled(signal, 'initial Goal context reconciliation')
   }
 
+  private validateManagedRequest(request: ManagedParticipantRequest): void {
+    requireNonEmpty(request.executionId, 'executionId')
+    if (request.mode !== 'goal' && request.mode !== 'turn') throw new Error('invalid managed participant mode')
+    if (!this.options.onManagedParticipantIdentityMaterialized && !this.options.onGoalEpochIdentityMaterialized) {
+      throw new Error('managed participant requires a Host identity-binding callback before activation')
+    }
+    if (request.nativeAgentRoles?.length) throw new Error('managed participants delegate through the Host, not native agent roles')
+    if (request.mode === 'turn') {
+      if (!request.initialInput) throw new Error('bounded managed turn requires an explicit initial input')
+      requireNonEmpty(request.initialInput.deliveryId, 'initialInput.deliveryId')
+      requireNonEmpty(request.initialInput.text, 'initialInput.text')
+    } else if (request.initialInput) {
+      throw new Error('managed Goal uses objective and initialContextText, not an extra initial turn')
+    }
+  }
+
+  private managedParticipant(threadId: string): ManagedParticipantRecord {
+    const record = this.managedParticipants.get(threadId)
+    if (!record) throw new Error('native thread is not a managed participant owned by this boundary')
+    return record
+  }
+
+  private managedPolicyDigest(request: ValidatedBoundedGoalEpochRequest): string {
+    const { managed: _managed, objective: _objective, initialContextText: _initialContextText, ...policy } = request
+    return createHash('sha256').update(JSON.stringify(policy)).digest('hex')
+  }
+
+  async startManagedParticipant(request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantIdentity> {
+    this.validateManagedRequest(request)
+    const { threadId } = await this.startParticipant(request, signal, request)
+    return { threadId, executionId: request.executionId, mode: request.mode }
+  }
+
+  async resumeManagedParticipant(threadId: string, request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantIdentity> {
+    this.validateManagedRequest(request)
+    if (await this.resumeRetainedManagedRuntime(threadId, request, true, signal)) return { threadId, executionId: request.executionId, mode: request.mode }
+    const { threadId: resumed } = await this.resumeParticipant(threadId, request, signal, request)
+    return { threadId: resumed, executionId: request.executionId, mode: request.mode }
+  }
+
+  async recoverManagedParticipant(threadId: string, request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantState> {
+    this.validateManagedRequest(request)
+    if (await this.resumeRetainedManagedRuntime(threadId, request, false, signal)) return this.readManagedParticipantState(threadId, signal)
+    await this.resumeParticipant(threadId, request, signal, request, false)
+    return this.readManagedParticipantState(threadId, signal)
+  }
+
+  private async resumeRetainedManagedRuntime(threadId: string, input: ManagedParticipantRequest, activate: boolean, signal?: AbortSignal): Promise<boolean> {
+    const runtime = this.activeGoals.get(threadId)
+    if (!runtime) return false
+    const managed = runtime.managed
+    const request = this.validateBoundedGoalEpochRequest(input)
+    request.managed = input
+    if (!managed || managed.policyDigest !== this.managedPolicyDigest(request) || managed.identity.executionId !== input.executionId || managed.identity.mode !== input.mode ||
+        managed.objective !== request.objective || runtime.workspaceRoot !== request.workspaceRoot ||
+        runtime.expectedModel !== request.expectedModel || runtime.expectedModelProvider !== request.expectedModelProvider ||
+        runtime.reasoningEffort !== request.reasoningEffort ||
+        runtime.toolNames.size !== request.dynamicTools.length || request.dynamicTools.some(tool => !runtime.toolNames.has(tool.name))) {
+      throw new Error('retained managed execution differs from its original binding')
+    }
+    if (managed.lifecycle !== 'parking' && managed.lifecycle !== 'suspended') throw new Error('only a retained parked execution can resume in place')
+    throwIfCancelled(signal, 'retained managed continuation')
+    const current = await this.getThreadGoal(threadId)
+    if (current && (input.mode !== 'goal' || current.objective !== managed.objective)) throw new Error('retained managed Goal identity changed')
+    if (activate && current?.status === 'complete') throw new Error('completed managed Goal cannot be implicitly reactivated')
+    const inactive = deferred<void>()
+    managed.inactive = inactive.promise
+    managed.signalInactive = () => inactive.resolve(undefined)
+    managed.lifecycle = activate ? 'active' : 'parking'
+    try {
+      const refreshed = await this.bindManagedParticipant(runtime, request, activate ? 'resume' : 'recover')
+      throwIfCancelled(signal, 'retained managed binding')
+      if (!activate) return true
+      runtime.acceptingTools = true
+      if (input.mode === 'goal') await this.activateManagedParticipant(runtime, refreshed, current === null)
+      else await this.serializeManagedControl(managed, async () => {
+        if (managed.lifecycle === 'active') await this.nativeManagedControl(managed, 'release')
+      })
+      throwIfCancelled(signal, 'retained managed activation reconciliation')
+    } catch (error) { return this.retainFailedManagedActivation(runtime, error) }
+    // The original native turn and command manager were never replaced. New
+    // scientific instructions use separately attributed input, not initial replay.
+    return true
+  }
+
+  async findMaterializedManagedParticipant(request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantIdentity | null> {
+    this.validateManagedRequest(request)
+    this.validateBoundedGoalEpochRequest(request)
+    // The Host reserves a unique execution workspace before dispatch. Native
+    // thread/start has no atomic arbitrary execution-metadata field. Do not
+    // pretend a subsequently written name can resolve an uncertain creation.
+    const found = await this.findMaterializedGoalEpoch(signal)
+    if (!found) return null
+    const raw = extractThreadResult(await this.request('thread/goal/get', { threadId: found.threadId }, signal))
+    if (raw.goal != null) {
+      const goal = coerceThreadGoal(raw.goal)
+      if (request.mode !== 'goal' || goal.objective !== request.objective || goal.threadId !== found.threadId) {
+        throw new Error('materialized native root differs from the dispatched managed execution')
+      }
+    }
+    return { ...found, executionId: request.executionId, mode: request.mode }
+  }
+
+  private async activateManagedTurn(runtime: GoalRuntime, input: ManagedParticipantInput): Promise<void> {
+    const record = runtime.managed!
+    if (record.inputs.has(input.deliveryId)) throw new Error('initial managed input already has a retained outcome; reconcile rather than replay')
+    const pending: ManagedParticipantInputResult = {
+      state: 'uncertain', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: null,
+      reason: 'native turn/start acknowledgement pending',
+    }
+    record.inputs.set(input.deliveryId, { text: input.text, result: pending })
+    const reply = extractThreadResult(await this.request('turn/start', {
+      threadId: runtime.threadId, clientUserMessageId: input.deliveryId,
+      input: [{ type: 'text', text: input.text, text_elements: [] }],
+    }))
+    const turnId = extractTurnId(reply)
+    if (!turnId) throw new Error('managed turn/start returned no turn identity')
+    record.inputs.set(input.deliveryId, { text: input.text, result: {
+      ...pending, state: 'accepted', nativeTurnId: turnId, reason: null,
+    } })
+  }
+
+  private serializeManagedControl<T>(record: ManagedParticipantRecord, operation: () => Promise<T>): Promise<T> {
+    const result = record.inputQueue.then(operation, operation)
+    record.inputQueue = result.then(() => undefined, () => undefined)
+    return result
+  }
+
+  private async bindManagedParticipant(runtime: GoalRuntime, request: ValidatedBoundedGoalEpochRequest, activation: 'initial' | 'resume' | 'recover'): Promise<ManagedParticipantRequest> {
+    const original = request.managed!
+    await this.serializeManagedControl(runtime.managed!, async () => {
+      await this.nativeManagedControl(runtime.managed!, 'bind')
+      await this.nativeManagedControl(runtime.managed!, 'hold')
+    })
+    // Only this freshly created, held Session has never admitted initial input.
+    // Resume/recovery cannot infer an empty history from an unavailable page.
+    let content: void | ManagedParticipantActivationContent
+    runtime.managed!.initialBindingPending = activation === 'initial'
+    try {
+      content = await this.options.onManagedParticipantIdentityMaterialized?.({
+        ...runtime.managed!.identity, workspaceRoot: request.workspaceRoot, activation, objective: request.objective,
+        custodyId: runtime.managed!.custodyId!,
+      })
+    } finally {
+      // Clear before context injection or activation, including a failed callback.
+      runtime.managed!.initialBindingPending = false
+    }
+    if (!content) return original
+    const objective = content.objective ?? request.objective
+    requireNonEmpty(objective, 'managed activation objective')
+    if (activation !== 'initial' && objective !== request.objective) throw new Error('existing native execution objective cannot be replaced during resume')
+    if (content.initialContextText !== undefined && content.initialContextText !== null && typeof content.initialContextText !== 'string') {
+      throw new Error('managed activation context must be text or null')
+    }
+    const refreshed = { ...original, objective,
+      ...(content.initialContextText === undefined ? {} : { initialContextText: content.initialContextText ?? undefined }),
+      ...(content.initialInput === undefined ? {} : { initialInput: content.initialInput }),
+    }
+    this.validateManagedRequest(refreshed)
+    request.objective = objective
+    if (content.initialContextText !== undefined) request.initialContextText = content.initialContextText
+    request.managed = refreshed
+    runtime.expectedObjective = objective
+    runtime.managed!.objective = objective
+    return refreshed
+  }
+
+  private activateManagedParticipant(runtime: GoalRuntime, request: ManagedParticipantRequest, newGoal: boolean): Promise<boolean> {
+    return this.serializeManagedControl(runtime.managed!, async () => {
+      // Parking may win after identity binding or context injection. A materialized
+      // execution is still returned to its owner, without starting cognition.
+      if (runtime.managed!.lifecycle !== 'active') return false
+      await this.nativeManagedControl(runtime.managed!, 'release')
+      if (request.mode === 'turn') {
+        await this.activateManagedTurn(runtime, request.initialInput!)
+      } else {
+        const goal = coerceThreadGoal(extractThreadResult(await this.request('thread/goal/set', {
+          threadId: runtime.threadId, status: 'active', ...(newGoal ? { objective: request.objective } : {}),
+        })).goal)
+        if (goal.threadId !== runtime.threadId || goal.objective !== request.objective || goal.status !== 'active') {
+          throw new Error('managed activation did not preserve its exact Goal')
+        }
+        this.observeGoalStatus(runtime, goal, 'host_issued_mutation', 'thread/goal/set', null)
+      }
+      return true
+    })
+  }
+
+  private notifyManagedInputOpportunity(runtime: GoalRuntime): void {
+    if (!runtime.managed || runtime.managed.lifecycle !== 'active') return
+    const identity = { ...runtime.managed.identity }
+    // Never await Host reconciliation on the native notification admission lane.
+    void Promise.resolve().then(() => this.options.onParticipantInputOpportunity?.(identity))
+      .catch((error) => this.logger.warn('managed input opportunity callback failed', { error: String(error) }))
+  }
+
+  private observeManagedCommand(record: ManagedParticipantRecord, turnId: unknown, item: any): void {
+    if (item?.type !== 'commandExecution' || typeof item.id !== 'string' || typeof turnId !== 'string') return
+    const prior = record.commands.get(item.id)
+    if (prior && (prior.turnId !== turnId || (typeof item.processId === 'string' && prior.processId !== null && prior.processId !== item.processId))) {
+      record.commandCoverage = 'recovered_partial'
+      throw new Error('native command observation contradicts its original identity')
+    }
+    if (record.closedCommands.has(item.id)) {
+      if (typeof item.exitCode === 'number' && prior?.exitCode !== null && item.exitCode !== prior?.exitCode) {
+        record.commandCoverage = 'recovered_partial'
+        throw new Error('native command history contradicts its closed custody')
+      }
+      return // Historical observations cannot recreate a closed Session process.
+    }
+    if (prior && ['completed', 'failed', 'declined'].includes(prior.status) &&
+        !['completed', 'failed', 'declined'].includes(item.status)) return
+    record.commands.set(item.id, {
+      itemId: item.id, turnId, processId: typeof item.processId === 'string' ? item.processId : prior?.processId ?? null,
+      status: typeof item.status === 'string' ? item.status : 'unknown',
+      exitCode: typeof item.exitCode === 'number' ? item.exitCode : null,
+      descendantStatus: prior?.descendantStatus ?? 'unestablished',
+    })
+  }
+
+  restoreClosedManagedCustody(threadId: string, proofs: readonly ManagedParticipantClosedCustody[], priorCustodyId?: string | null): void {
+    const managed = this.managedParticipant(threadId)
+    if (managed.custodyId === null) throw new Error('closed command custody restoration requires the new bound Session')
+    if (priorCustodyId != null && (typeof priorCustodyId !== 'string' || !priorCustodyId || priorCustodyId === managed.custodyId ||
+        !proofs.some(proof => proof.custodyId === priorCustodyId && proof.finalCommandSequence !== null))) {
+      throw new Error('complete historical custody requires the immediately preceding closed Session and its actual final cut')
+    }
+    const additions = new Map<string, { custodyId: string; command: ManagedParticipantCommand }>()
+    for (const proof of proofs) {
+      if (proof.executionId !== managed.identity.executionId || proof.nativeThreadId !== threadId ||
+          typeof proof.custodyId !== 'string' || !proof.custodyId || proof.custodyId === managed.custodyId ||
+          typeof proof.closedAt !== 'string' || !Number.isFinite(Date.parse(proof.closedAt)) || !Array.isArray(proof.commands) ||
+          !(proof.finalCommandSequence === null || (Number.isSafeInteger(proof.finalCommandSequence) && proof.finalCommandSequence >= 0))) {
+        throw new Error('closed command custody has an invalid original execution or Session binding')
+      }
+      for (const command of proof.commands) {
+        if (!command || typeof command.itemId !== 'string' || !command.itemId || typeof command.turnId !== 'string' || !command.turnId ||
+            !(command.processId === null || (typeof command.processId === 'string' && command.processId !== '')) ||
+            !(command.exitCode === null || Number.isSafeInteger(command.exitCode)) ||
+            !['settled', 'unestablished'].includes(command.descendantStatus) ||
+            !((command.status === 'declined' && command.processId === null) || (['completed', 'failed'].includes(command.status) && command.descendantStatus === 'settled'))) {
+          throw new Error('closed custody cannot restore live or unestablished command execution')
+        }
+        const previous = additions.get(command.itemId) ?? managed.closedCommands.get(command.itemId)
+        if (previous && (previous.custodyId !== proof.custodyId ||
+            (['itemId', 'turnId', 'processId', 'status', 'exitCode', 'descendantStatus'] as const).some(field => previous.command[field] !== command[field]))) {
+          throw new Error('closed command custody has conflicting original source facts')
+        }
+        const observed = managed.commands.get(command.itemId)
+        if (observed && (observed.turnId !== command.turnId ||
+            (observed.processId !== null && observed.processId !== command.processId) ||
+            !['completed', 'failed', 'declined'].includes(observed.status) ||
+            (observed.exitCode !== null && command.exitCode !== null && observed.exitCode !== command.exitCode))) {
+          throw new Error('closed custody contradicts a retained command observation')
+        }
+        additions.set(command.itemId, { custodyId: proof.custodyId, command: structuredClone(command) })
+      }
+    }
+    for (const [id, value] of additions) {
+      managed.closedCommands.set(id, value)
+      managed.commands.set(id, value.command)
+    }
+    if (priorCustodyId != null) managed.commandCoverage = 'closed_custody'
+  }
+
+  async listManagedParticipantItems(threadId: string, input: ManagedParticipantItemPageRequest = {}, signal?: AbortSignal): Promise<ManagedParticipantItemPage> {
+    const record = this.managedParticipant(threadId)
+    return this.readManagedItemPage(threadId, input, signal, record)
+  }
+
+  async listRetainedParticipantItems(threadId: string, request: ManagedParticipantRequest, input: ManagedParticipantItemPageRequest = {}, signal?: AbortSignal): Promise<ManagedParticipantItemPage> {
+    requireNonEmpty(threadId, 'threadId')
+    requireNonEmpty(request.executionId, 'executionId')
+    if (request.mode !== 'goal' && request.mode !== 'turn') throw new Error('invalid retained participant mode')
+    await this.ensureReady(signal)
+    const thread = extractThreadResult(await this.request('thread/read', { threadId, includeTurns: false }, signal, 'retained participant identity')).thread
+    if (thread?.id !== threadId || thread.parentThreadId !== null || thread.ephemeral !== false ||
+        typeof thread.cwd !== 'string' || path.resolve(thread.cwd) !== path.resolve(this.workspaceRoot)) {
+      throw new Error('retained participant differs from its exact execution workspace or original native root')
+    }
+    const rawGoal = extractThreadResult(await this.request('thread/goal/get', { threadId }, signal, 'retained participant identity')).goal
+    if (rawGoal != null) {
+      const goal = coerceThreadGoal(rawGoal)
+      if (request.mode !== 'goal' || goal.threadId !== threadId || goal.objective !== request.objective) {
+        throw new Error('retained participant Goal differs from its execution binding')
+      }
+    }
+    return this.readManagedItemPage(threadId, input, signal)
+  }
+
+  private async readManagedItemPage(threadId: string, input: ManagedParticipantItemPageRequest, signal?: AbortSignal, record?: ManagedParticipantRecord): Promise<ManagedParticipantItemPage> {
+    if (input.limit !== undefined && (!Number.isInteger(input.limit) || input.limit <= 0)) throw new Error('history limit must be a positive integer')
+    if (input.sortDirection !== undefined && !['asc', 'desc'].includes(input.sortDirection)) throw new Error('invalid history sort direction')
+    await this.ensureReady(signal)
+    const result = extractResult(await this.request('thread/items/list', {
+      threadId,
+      ...(input.cursor == null ? {} : { cursor: input.cursor }),
+      ...(input.turnId === undefined ? {} : { turnId: input.turnId }),
+      ...(input.limit === undefined ? {} : { limit: input.limit }),
+      ...(input.sortDirection === undefined ? {} : { sortDirection: input.sortDirection }),
+    }, signal, 'managed participant history'))
+    if (!Array.isArray(result?.data) || result.data.some((entry: any) =>
+      typeof entry?.turnId !== 'string' || !entry.item || typeof entry.item !== 'object') ||
+      !(result.nextCursor == null || typeof result.nextCursor === 'string') ||
+      !(result.backwardsCursor == null || typeof result.backwardsCursor === 'string')) {
+      throw new Error('native managed history response has an invalid page')
+    }
+    if (record) for (const entry of result.data) this.observeManagedCommand(record, entry.turnId, entry.item)
+    // Projected history can omit or delay original command registrations. Its
+    // final page cannot establish Session execution coverage or a safe stop.
+    return { data: result.data, nextCursor: result.nextCursor ?? null, backwardsCursor: result.backwardsCursor ?? null }
+  }
+
+  async readCapacity(signal?: AbortSignal): Promise<ManagedCapacityObservation> {
+    await this.ensureReady(signal)
+    const reply = await this.request('account/rateLimits/read', {}, signal, 'managed account capacity')
+    return projectManagedCapacity(extractResult(reply), new Date().toISOString())
+  }
+
+  private async nativeManagedControl(managed: ManagedParticipantRecord, action: 'bind' | 'hold' | 'release' | 'read', signal?: AbortSignal): Promise<ManagedParticipantControl> {
+    const result = extractResult(await this.request('thread/managed/control', {
+      threadId: managed.identity.threadId, executionId: managed.identity.executionId, action,
+    }, signal, 'managed participant control'))
+    if (result?.executionId !== managed.identity.executionId || typeof result.custodyId !== 'string' || result.custodyId === '' || typeof result.held !== 'boolean' ||
+        !(result.unsupportedReason == null || typeof result.unsupportedReason === 'string') ||
+        ['commandSequence', 'admittedTools', 'activeInference', 'activeOwnerOperations', 'blockedTools', 'waitingInference'].some(field =>
+          !Number.isSafeInteger(result[field]) || result[field] < 0)) {
+      throw new Error('native managed control returned an invalid execution or admission state')
+    }
+    if (!Array.isArray(result.admittedToolCalls) || result.admittedToolCalls.length !== result.admittedTools ||
+        result.admittedToolCalls.some((call: any) => typeof call?.turnId !== 'string' || !call.turnId ||
+          typeof call.callId !== 'string' || !call.callId || typeof call.toolName !== 'string' || !call.toolName ||
+          !['other', 'dynamic', 'code_mode_execute', 'code_mode_wait'].includes(call.handler) ||
+          ['sourceCellId', 'sourceRuntimeToolCallId', 'cellId'].some(field => !(call[field] == null || (typeof call[field] === 'string' && call[field] !== ''))) ||
+          !(call.terminatesCell == null || typeof call.terminatesCell === 'boolean'))) {
+      throw new Error('native managed control returned invalid admitted call identities')
+    }
+    if (!Array.isArray(result.unresolvedCodeModeExecutions) ||
+        result.unresolvedCodeModeExecutions.some((cell: any) => typeof cell?.turnId !== 'string' || !cell.turnId ||
+          typeof cell.callId !== 'string' || !cell.callId ||
+          !(cell.cellId === null || (typeof cell.cellId === 'string' && cell.cellId !== ''))) ||
+        new Set(result.unresolvedCodeModeExecutions.map((cell: any) => JSON.stringify([cell.turnId, cell.callId]))).size !== result.unresolvedCodeModeExecutions.length) {
+      throw new Error('native managed control returned invalid code-mode execution custody')
+    }
+    if (managed.custodyId !== null && result.custodyId !== managed.custodyId) throw new Error('native managed Session custody changed')
+    if (action === 'bind') managed.custodyId = result.custodyId
+    else if (managed.custodyId === null) throw new Error('native managed Session has not been bound')
+    if ((action === 'hold' && !result.held) || (action === 'release' && result.held)) throw new Error('native managed control did not apply its requested state')
+    return result as ManagedParticipantControl
+  }
+
+  holdManagedParticipant(threadId: string): Promise<ManagedParticipantControl> {
+    const managed = this.managedParticipant(threadId)
+    return this.serializeManagedControl(managed, () => this.nativeManagedControl(managed, 'hold'))
+  }
+
+  releaseManagedParticipant(threadId: string): Promise<ManagedParticipantControl> {
+    const managed = this.managedParticipant(threadId)
+    return this.serializeManagedControl(managed, () => {
+      if (managed.lifecycle !== 'active') throw new Error('inactive managed participant cannot be released by a direction-only control')
+      return this.nativeManagedControl(managed, 'release')
+    })
+  }
+
+  async captureManagedCommandScope(threadId: string): Promise<ManagedParticipantCommandScope> {
+    const managed = this.managedParticipant(threadId)
+    const control = await this.nativeManagedControl(managed, 'read')
+    if (!control.held) throw new Error('managed command registration cut requires held native admission')
+    return { executionId: control.executionId, custodyId: control.custodyId, commandSequence: control.commandSequence }
+  }
+
+  async listManagedCommands(threadId: string, input: ManagedParticipantCommandPageRequest, signal?: AbortSignal): Promise<ManagedParticipantCommandPage> {
+    const managed = this.managedParticipant(threadId)
+    requireNonEmpty(input.custodyId, 'custodyId')
+    if (input.custodyId !== managed.custodyId) throw new Error('managed command census requires the original live Session')
+    if (!Number.isSafeInteger(input.afterCommandSequence) || input.afterCommandSequence < 0 ||
+        (input.throughCommandSequence !== undefined && (!Number.isSafeInteger(input.throughCommandSequence) || input.throughCommandSequence < input.afterCommandSequence)) ||
+        (input.limit !== undefined && (!Number.isSafeInteger(input.limit) || input.limit <= 0))) {
+      throw new Error('invalid managed command census interval or page size')
+    }
+    if (input.expectedSourceCommand !== undefined) requireNonEmpty(input.expectedSourceCommand, 'expectedSourceCommand')
+    const result = extractResult(await this.request('thread/managed/commands', {
+      threadId, executionId: managed.identity.executionId, ...input,
+    }, signal, 'managed original command census'))
+    if (result?.executionId !== managed.identity.executionId || result.custodyId !== input.custodyId ||
+        result.afterCommandSequence !== input.afterCommandSequence ||
+        !Number.isSafeInteger(result.throughCommandSequence) || result.throughCommandSequence < input.afterCommandSequence ||
+        (input.throughCommandSequence !== undefined && result.throughCommandSequence !== input.throughCommandSequence) ||
+        !Number.isSafeInteger(result.nextAfterCommandSequence) || result.nextAfterCommandSequence < input.afterCommandSequence ||
+        result.nextAfterCommandSequence > result.throughCommandSequence || typeof result.hasMore !== 'boolean' ||
+        result.hasMore !== (result.nextAfterCommandSequence < result.throughCommandSequence) || !Array.isArray(result.commands) ||
+        (input.limit !== undefined && result.commands.length > input.limit) ||
+        result.commands.length !== result.nextAfterCommandSequence - input.afterCommandSequence) {
+      throw new Error('native managed command census returned an invalid interval')
+    }
+    for (let index = 0; index < result.commands.length; index += 1) {
+      const command = result.commands[index]
+      if (command?.commandSequence !== input.afterCommandSequence + index + 1 ||
+          typeof command.itemId !== 'string' || !command.itemId || typeof command.turnId !== 'string' || !command.turnId ||
+          typeof command.processId !== 'string' || !command.processId || typeof command.cwd !== 'string' || !command.cwd ||
+          !['running', 'completed', 'failed', 'declined'].includes(command.status) ||
+          !(command.exitCode === null || Number.isSafeInteger(command.exitCode)) ||
+          !['settled', 'unestablished'].includes(command.descendantStatus) ||
+          !(command.sourceCommandMatches === null || typeof command.sourceCommandMatches === 'boolean') ||
+          managed.closedCommands.has(command.itemId)) {
+        throw new Error('native managed command census returned an invalid original command')
+      }
+    }
+    for (const command of result.commands) {
+      this.observeManagedCommand(managed, command.turnId, { type: 'commandExecution', id: command.itemId,
+        processId: command.processId, status: command.status, exitCode: command.exitCode })
+      if (command.descendantStatus === 'settled') {
+        managed.commands.set(command.itemId, { ...managed.commands.get(command.itemId)!, descendantStatus: 'settled' })
+      }
+    }
+    // Only a contiguous original-owner interval advances discovery; arbitrary
+    // selected pages must never conceal an earlier unseen registration.
+    if (input.afterCommandSequence <= managed.commandSequence && result.nextAfterCommandSequence > managed.commandSequence) {
+      managed.commandSequence = result.nextAfterCommandSequence
+    }
+    return {
+      executionId: result.executionId, custodyId: result.custodyId,
+      afterCommandSequence: result.afterCommandSequence, throughCommandSequence: result.throughCommandSequence,
+      nextAfterCommandSequence: result.nextAfterCommandSequence, hasMore: result.hasMore,
+      commands: result.commands.map((command: any) => ({
+        commandSequence: command.commandSequence, itemId: command.itemId, turnId: command.turnId,
+        processId: command.processId, cwd: command.cwd, status: command.status, exitCode: command.exitCode,
+        descendantStatus: command.descendantStatus, sourceCommandMatches: command.sourceCommandMatches,
+      })),
+    }
+  }
+
+  async controlManagedCommand(threadId: string, operation: ManagedParticipantCommandOperation): Promise<ManagedParticipantCommandOutcome> {
+    const managed = this.managedParticipant(threadId)
+    for (const [name, value] of Object.entries({ operationId: operation.operationId, itemId: operation.itemId, processId: operation.processId })) requireNonEmpty(value, name)
+    if (managed.closedCommands.has(operation.itemId)) throw new Error('closed historical command custody does not grant native Session control or source lookup')
+    if (!['poll', 'write', 'interrupt', 'terminate', 'readOperation'].includes(operation.action)) throw new Error('invalid managed command action')
+    if (operation.action === 'write' && (typeof operation.chars !== 'string' || operation.chars === '')) throw new Error('managed command write requires explicit nonempty chars')
+    if (operation.action !== 'write' && operation.chars !== undefined) throw new Error('chars are only valid for managed command write')
+    if (operation.expectedSourceCommand !== undefined) requireNonEmpty(operation.expectedSourceCommand, 'expectedSourceCommand')
+    if (['write', 'interrupt', 'terminate'].includes(operation.action)) requireNonEmpty(operation.custodyId, 'custodyId')
+    const custodyId = operation.custodyId ?? managed.custodyId
+    if (!custodyId) throw new Error('managed command requires a bound native Session')
+    const identity = { executionId: managed.identity.executionId, custodyId, operationId: operation.operationId }
+    return this.serializeManagedControl(managed, async () => {
+      const pendingKey = 'managed-command:' + operation.operationId
+      managed.pendingOwnerCalls.add(pendingKey)
+      try {
+        const wire = operation.action === 'readOperation'
+          ? { operationId: operation.operationId, action: operation.action,
+            ...(operation.expectedSourceCommand === undefined ? {} : { expectedSourceCommand: operation.expectedSourceCommand }) }
+          : operation
+        const result = extractResult(await this.request('thread/managed/command', {
+          threadId, executionId: managed.identity.executionId, ...wire, custodyId,
+        }, undefined, 'managed original command control'))
+        if (result?.executionId !== identity.executionId || result.custodyId !== custodyId || result.operationId !== identity.operationId ||
+            !['completed', 'pending', 'absent'].includes(result.state)) throw new Error('managed command returned an invalid operation identity or state')
+        const output = result.result ?? null
+        if (output !== null) {
+          if (output.itemId !== operation.itemId || output.processId !== operation.processId || typeof output.turnId !== 'string' ||
+              typeof output.output !== 'string' || output.outputScope !== 'retained_head_tail_snapshot' ||
+              !['current', 'operation'].includes(output.snapshotMode) || !['settled', 'unestablished'].includes(output.descendantStatus) ||
+              !(output.error == null || typeof output.error === 'string') ||
+              typeof output.exited !== 'boolean' || typeof output.controlApplied !== 'boolean' ||
+              !(output.sourceCommandMatches === null || typeof output.sourceCommandMatches === 'boolean') ||
+              !(output.exitCode === null || Number.isSafeInteger(output.exitCode)) ||
+              !Number.isSafeInteger(output.totalOutputBytes) || output.totalOutputBytes < 0 ||
+              !Number.isSafeInteger(output.omittedOutputBytes) || output.omittedOutputBytes < 0 || output.omittedOutputBytes > output.totalOutputBytes) {
+            throw new Error('managed command returned invalid original-session output')
+          }
+          const prior = managed.commands.get(output.itemId)
+          if (prior && (prior.turnId !== output.turnId || (prior.processId !== null && prior.processId !== output.processId))) {
+            throw new Error('managed command result changed its original source identity')
+          }
+          // Operation receipts can be historical. They cannot revive a command
+          // whose later terminal state or namespace settlement is already known.
+          this.observeManagedCommand(managed, output.turnId, { type: 'commandExecution', id: output.itemId,
+            processId: output.processId, status: output.exited ? (output.exitCode === 0 ? 'completed' : 'failed') : 'inProgress', exitCode: output.exitCode })
+          if (output.descendantStatus === 'settled') {
+            const current = managed.commands.get(output.itemId)!
+            managed.commands.set(output.itemId, { ...current, descendantStatus: 'settled' })
+          }
+        }
+        if (result.state === 'completed' && output === null) throw new Error('completed managed command operation has no actual result')
+        const uncertain = result.state === 'pending' && result.reason != null
+        return { ...identity, state: uncertain ? 'uncertain' : result.state,
+          reason: uncertain ? 'native_command_outcome_unknown' : output?.error != null ? 'native_command_control_failed' : null,
+          result: output === null ? null : {
+            itemId: output.itemId, turnId: output.turnId, processId: output.processId,
+            output: output.output, totalOutputBytes: output.totalOutputBytes, omittedOutputBytes: output.omittedOutputBytes,
+            outputScope: output.outputScope, snapshotMode: output.snapshotMode, descendantStatus: output.descendantStatus,
+            exited: output.exited, exitCode: output.exitCode, controlApplied: output.controlApplied,
+            sourceCommandMatches: output.sourceCommandMatches,
+            error: output.error == null ? null : 'native_command_control_failed',
+          } }
+      } catch {
+        // The original native Session owns operation replay/reconciliation.
+        // A lost reply or lost process must never become another stdin write.
+        return { ...identity, state: 'uncertain', result: null, reason: 'native_command_outcome_unknown' }
+      } finally {
+        managed.pendingOwnerCalls.delete(pendingKey)
+      }
+    })
+  }
+
+  async controlManagedCodeMode(threadId: string, operation: ManagedParticipantCodeModeOperation): Promise<ManagedParticipantCodeModeOutcome> {
+    const managed = this.managedParticipant(threadId)
+    for (const [name, value] of Object.entries({ operationId: operation.operationId, custodyId: operation.custodyId,
+      turnId: operation.turnId, callId: operation.callId, cellId: operation.cellId })) requireNonEmpty(value, name)
+    if (!['poll', 'readOperation', 'acknowledge'].includes(operation.action)) throw new Error('invalid managed code-mode action')
+    const identity = { executionId: managed.identity.executionId, custodyId: operation.custodyId, operationId: operation.operationId }
+    return this.serializeManagedControl(managed, async () => {
+      const pendingKey = 'managed-code-mode:' + operation.operationId
+      managed.pendingOwnerCalls.add(pendingKey)
+      try {
+        const wire = operation.action === 'readOperation'
+          ? { operationId: operation.operationId, action: operation.action, custodyId: operation.custodyId }
+          : operation
+        const reply = extractResult(await this.request('thread/managed/codeMode', {
+          threadId, executionId: managed.identity.executionId, ...wire,
+        }, undefined, 'managed original code-mode collection'))
+        if (reply?.executionId !== identity.executionId || reply.custodyId !== identity.custodyId ||
+            reply.operationId !== identity.operationId || !['absent', 'pending', 'completed'].includes(reply.state)) {
+          throw new Error('managed code-mode collection returned an invalid operation identity or state')
+        }
+        const output = reply.result ?? null
+        if (output !== null) {
+          if (output.turnId !== operation.turnId || output.callId !== operation.callId || output.cellId !== operation.cellId ||
+              !['live', 'missing'].includes(output.source) || typeof output.terminal !== 'boolean' ||
+              typeof output.acknowledged !== 'boolean' || !output.runtimeResponse ||
+              typeof output.runtimeResponse !== 'object' || Array.isArray(output.runtimeResponse)) {
+            throw new Error('managed code-mode collection changed its original identity or result')
+          }
+          const variants = ['Yielded', 'Result', 'Terminated'].filter(name => Object.hasOwn(output.runtimeResponse, name))
+          const body = variants.length === 1 ? output.runtimeResponse[variants[0]!] : null
+          if (!body || typeof body !== 'object' || Array.isArray(body) || body.cell_id !== operation.cellId ||
+              output.terminal !== (output.source === 'live' && variants[0] !== 'Yielded')) {
+            throw new Error('managed code-mode result does not establish its stated runtime outcome')
+          }
+        }
+        if (reply.state === 'completed' && output === null) throw new Error('completed code-mode collection has no actual response')
+        const uncertain = reply.state === 'pending' && reply.reason != null
+        return { ...identity, state: uncertain ? 'uncertain' : reply.state,
+          reason: uncertain ? 'native_code_mode_outcome_unknown' : output?.source === 'missing' ? 'native_code_mode_cell_missing' : null,
+          result: output === null ? null : {
+            turnId: output.turnId, callId: output.callId, cellId: output.cellId, source: output.source,
+            terminal: output.terminal, runtimeResponse: output.runtimeResponse, acknowledged: output.acknowledged,
+          } }
+      } catch {
+        // Poll can collect output before its reply is lost. Reconcile the exact
+        // original operation; never substitute another poll or discard custody.
+        return { ...identity, state: 'uncertain', reason: 'native_code_mode_outcome_unknown', result: null }
+      } finally {
+        managed.pendingOwnerCalls.delete(pendingKey)
+      }
+    })
+  }
+
+  private async readManagedCommandMetadata(managed: ManagedParticipantRecord, signal?: AbortSignal): Promise<boolean> {
+    if (managed.custodyId === null) throw new Error('managed command metadata requires original Session custody')
+    let through: number | undefined
+    let after = managed.commandSequence
+    for (;;) {
+      const page = await this.listManagedCommands(managed.identity.threadId, {
+        custodyId: managed.custodyId, afterCommandSequence: after,
+        ...(through === undefined ? {} : { throughCommandSequence: through }),
+      }, signal)
+      through = page.throughCommandSequence
+      if (!page.hasMore) break
+      if (page.nextAfterCommandSequence === page.afterCommandSequence) throw new Error('native command census did not advance')
+      after = page.nextAfterCommandSequence
+    }
+    const commands = [...managed.commands.values()].filter(command => command.processId !== null &&
+      command.status !== 'declined' && command.descendantStatus !== 'settled')
+      .map(command => ({ itemId: command.itemId, processId: command.processId! }))
+    if (commands.length === 0) return true
+    const reply = extractResult(await this.request('thread/managed/commandStates/read', {
+      threadId: managed.identity.threadId, executionId: managed.identity.executionId, custodyId: managed.custodyId, commands,
+    }, signal, 'managed command metadata'))
+    if (reply?.executionId !== managed.identity.executionId || reply.custodyId !== managed.custodyId ||
+        !Array.isArray(reply.commands) || reply.commands.length !== commands.length) throw new Error('invalid managed command metadata envelope')
+    const requested = new Map(commands.map(command => [command.itemId, command.processId]))
+    for (const row of reply.commands) {
+      if (requested.get(row?.itemId) !== row?.processId || typeof row.found !== 'boolean') throw new Error('managed command metadata changed an original selector')
+      requested.delete(row.itemId)
+      if (!row.found) continue // A new/lost Session does not prove an old process ended.
+      if (typeof row.turnId !== 'string' || typeof row.exited !== 'boolean' ||
+          !(row.exitCode === null || Number.isSafeInteger(row.exitCode)) ||
+          !['settled', 'unestablished'].includes(row.descendantStatus)) throw new Error('invalid managed command metadata state')
+      const prior = managed.commands.get(row.itemId)!
+      if (prior.turnId !== row.turnId) throw new Error('managed command metadata changed its original turn')
+      this.observeManagedCommand(managed, row.turnId, { type: 'commandExecution', id: row.itemId,
+        processId: row.processId, status: row.exited ? (row.exitCode === 0 ? 'completed' : 'failed') : 'inProgress', exitCode: row.exitCode })
+      if (row.descendantStatus === 'settled') managed.commands.set(row.itemId, { ...managed.commands.get(row.itemId)!, descendantStatus: 'settled' })
+    }
+    return true
+  }
+
+  async readManagedParticipantState(threadId: string, signal?: AbortSignal): Promise<ManagedParticipantState> {
+    const managed = this.managedParticipant(threadId)
+    const runtime = this.activeGoals.get(threadId)
+    const retained = this.suspendedStates.get(threadId) ?? this.terminalStates.get(threadId)
+    if (!runtime && !retained) throw new Error('managed participant has no retained execution state')
+    const state = structuredClone(runtime ? this.stateFromRuntime(runtime) : retained!)
+    const readErrors: { source: 'thread' | 'goal' | 'control' | 'commands'; reason: string }[] = []
+    let successes = 0
+    let latestTurn: ManagedParticipantState['latestTurn'] = null
+    let control: ManagedParticipantControl | null = null
+    const initialBindingAtRead = managed.initialBindingPending
+    const unmaterializedInitialHistory: { value: { status: unknown; error: JsonRpcResponseError } | null } = { value: null }
+    const read = async (source: 'thread' | 'goal' | 'control' | 'commands', work: () => Promise<void | boolean>): Promise<void> => {
+      try { if (await work() !== false) successes += 1 } catch (error) {
+        if (error instanceof GoalEpochCancelledError) throw error
+        readErrors.push({ source, reason: error instanceof Error ? error.message : String(error) })
+      }
+    }
+    await Promise.all([
+      read('thread', async () => {
+        await this.ensureReady(signal)
+        const [reply, page] = await Promise.allSettled([
+          this.request('thread/read', { threadId, includeTurns: false }, signal, 'managed state'),
+          this.request('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc' }, signal, 'managed state'),
+        ])
+        if (reply.status === 'rejected') throw reply.reason
+        const thread = extractThreadResult(reply.value)?.thread
+        if (thread?.id !== threadId) throw new Error('managed thread read returned an invalid identity or turn page')
+        if (page.status === 'rejected') {
+          const error: unknown = page.reason
+          if (initialBindingAtRead && managed.initialBindingPending && runtime &&
+              error instanceof JsonRpcResponseError && error.jsonRpcMethod === 'thread/turns/list' && error.jsonRpcCode === -32600 &&
+              error.message === `thread ${threadId} is not materialized yet; thread/turns/list is unavailable before first user message` &&
+              thread.parentThreadId === null && thread.ephemeral === false && thread.historyMode === 'paginated' &&
+              typeof thread.cwd === 'string' && path.resolve(thread.cwd) === runtime.workspaceRoot &&
+              (thread.status === 'idle' || thread.status?.type === 'idle')) {
+            // The pinned native owner explicitly reports no materialized history
+            // before initial input. Decide only after the other fresh reads have
+            // established the same held, empty Session; this is not a fallback
+            // for an absent historical source or for a failed metadata read.
+            unmaterializedInitialHistory.value = { status: thread.status, error }
+            return false
+          }
+          throw error
+        }
+        const turns = extractResult(page.value)?.data
+        if (!Array.isArray(turns)) throw new Error('managed thread read returned an invalid identity or turn page')
+        const activeTurnId = latestActiveTurnId({ turns })
+        if ((thread.status === 'active' || thread.status?.type === 'active') && activeTurnId === null) {
+          throw new Error('active managed thread and latest turn read do not establish one current turn')
+        }
+        state.threadStatus = thread.status
+        state.activeTurnId = activeTurnId
+        if (turns[0]) {
+          if (typeof turns[0].id !== 'string' || typeof turns[0].status !== 'string') throw new Error('invalid latest managed turn metadata')
+          latestTurn = { id: turns[0].id, status: turns[0].status }
+        }
+      }),
+      read('goal', async () => {
+        await this.ensureReady(signal)
+        const response = extractThreadResult(await this.request('thread/goal/get', { threadId }, signal, 'managed state'))
+        const goal = response.goal == null ? null : coerceThreadGoal(response.goal)
+        if ((goal && (goal.threadId !== threadId || goal.objective !== managed.objective)) ||
+          (managed.identity.mode === 'turn' && goal !== null)) throw new Error('managed Goal identity changed')
+        state.goal = goal
+      }),
+      read('control', async () => { control = await this.nativeManagedControl(managed, 'read', signal) }),
+      read('commands', () => this.readManagedCommandMetadata(managed, signal)),
+    ])
+    const initialHistory = unmaterializedInitialHistory.value
+    if (initialHistory !== null) {
+      const freshControl = control as ManagedParticipantControl | null
+      if (managed.initialBindingPending && this.activeGoals.get(threadId) === runtime &&
+          readErrors.length === 0 && state.goal === null && runtime?.activeTurnId === null &&
+          freshControl?.held === true && freshControl.commandSequence === 0 &&
+          freshControl.admittedTools === 0 && freshControl.activeInference === 0 &&
+          freshControl.activeOwnerOperations === 0 && freshControl.blockedTools === 0 && freshControl.waitingInference === 0 &&
+          freshControl.unresolvedCodeModeExecutions.length === 0 &&
+          managed.commandCoverage === 'connection_lifetime' && managed.commandSequence === 0 &&
+          managed.commands.size === 0 && managed.closedCommands.size === 0 &&
+          managed.pendingOwnerCalls.size === 0 && managed.inputs.size === 0) {
+        state.threadStatus = initialHistory.status
+        state.activeTurnId = null
+        successes += 1
+      } else {
+        readErrors.push({ source: 'thread', reason: initialHistory.error.message })
+      }
+    }
+    return {
+      ...state, ...managed.identity,
+      freshness: readErrors.length === 0 ? 'fresh' : successes === 0 ? 'cached' : 'partial',
+      observedAt: new Date().toISOString(), readErrors, lifecycle: managed.lifecycle,
+      commands: [...managed.commands.values()], commandCoverage: managed.commandCoverage,
+      latestTurn, control,
+      pendingOwnerOperations: managed.pendingOwnerCalls.size,
+      uncertainInputs: [...managed.inputs.entries()].filter(([, input]) => input.result.state === 'uncertain').map(([id]) => id),
+    }
+  }
+
+  private managedInputLocator(managed: ManagedParticipantRecord, deliveryId: string, value: unknown): ManagedParticipantInputLocator {
+    const locator = value as ManagedParticipantInputLocator
+    if (!locator || Object.keys(locator).sort().join(',') !== 'byteOffset,custodyId,deliveryId,executionId,nativeItemId,nextOrdinal,sourceName,threadId,version' ||
+        locator.version !== 1 || locator.threadId !== managed.identity.threadId || locator.executionId !== managed.identity.executionId ||
+        locator.deliveryId !== deliveryId || typeof locator.custodyId !== 'string' || !locator.custodyId ||
+        typeof locator.nativeItemId !== 'string' || !locator.nativeItemId || typeof locator.sourceName !== 'string' || !locator.sourceName ||
+        locator.sourceName.includes('/') || locator.sourceName.includes('\\') ||
+        !Number.isSafeInteger(locator.byteOffset) || locator.byteOffset < 0 || !Number.isSafeInteger(locator.nextOrdinal) || locator.nextOrdinal < 0) {
+      throw new Error('managed input original locator is invalid')
+    }
+    return structuredClone(locator)
+  }
+
+  private async managedCanonicalInput(managed: ManagedParticipantRecord, input: ManagedParticipantInput,
+    locator: ManagedParticipantInputLocator, action: 'append' | 'reconcile', cursor?: string | null): Promise<ManagedParticipantInputReconciliation> {
+    const unknown = (reason: string): ManagedParticipantInputResult => ({ state: 'uncertain', deliveryId: input.deliveryId,
+      nativeTurnId: null, nativeInputId: null, reason })
+    if (!managed.custodyId || (action === 'append' && locator.custodyId !== managed.custodyId)) {
+      return { result: unknown('original input append custody is unavailable'), nextCursor: null }
+    }
+    const output = extractResult(await this.request('thread/managed/input', {
+      threadId: managed.identity.threadId, executionId: managed.identity.executionId, custodyId: managed.custodyId,
+      deliveryId: input.deliveryId, text: input.text, locator, action,
+      ...(action === 'reconcile' ? { limit: 64, ...(cursor ? { cursor: JSON.parse(cursor) } : {}) } : {}),
+    }, undefined, 'managed canonical owner input'))
+    if (!output || output.threadId !== locator.threadId || output.executionId !== locator.executionId ||
+        output.custodyId !== locator.custodyId || output.deliveryId !== locator.deliveryId || output.nativeItemId !== locator.nativeItemId ||
+        output.clientId !== locator.deliveryId || output.turnId !== null || output.source !== 'canonical_history' ||
+        !['accepted', 'absent', 'more', 'unknown'].includes(output.state)) throw new Error('managed canonical input returned a different original identity')
+    let result = unknown(typeof output.reason === 'string' ? output.reason : 'original canonical input is not established')
+    let nextCursor: string | null = null
+    if (output.state === 'accepted') {
+      const evidence = output.record
+      if (!evidence || !Number.isSafeInteger(evidence.byteOffset) || evidence.byteOffset < locator.byteOffset ||
+          !Number.isSafeInteger(evidence.endByteOffset) || evidence.endByteOffset <= evidence.byteOffset ||
+          !Number.isSafeInteger(evidence.ordinal) || evidence.ordinal < locator.nextOrdinal) throw new Error('managed input canonical record is invalid')
+      result = output.contextApplied === true
+        ? { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: locator.nativeItemId, reason: null }
+        : unknown('canonical receipt is retained but current context application is not established')
+    } else if (output.state === 'more') {
+      if (!output.cursor || typeof output.cursor !== 'object' || Array.isArray(output.cursor)) throw new Error('managed input continuation is missing')
+      nextCursor = JSON.stringify(output.cursor)
+    } else if (action === 'reconcile' && output.state === 'absent' && output.originalAppendAbsent === true &&
+        locator.custodyId === managed.custodyId) {
+      // Native has serialized every admitted original append and examined the
+      // current canonical suffix. Complete this SAME prepared operation only;
+      // a reconstructed Session's absence never authorizes another append.
+      return this.managedCanonicalInput(managed, input, locator, 'append')
+    }
+    managed.inputs.set(input.deliveryId, { text: input.text, result })
+    return { result, nextCursor }
+  }
+
+  async presentParticipantInput(threadId: string, input: ManagedParticipantInput, options: ManagedParticipantInputOptions = {}): Promise<ManagedParticipantInputResult> {
+    const managed = this.managedParticipant(threadId)
+    requireNonEmpty(input.deliveryId, 'deliveryId')
+    requireNonEmpty(input.text, 'text')
+    const execute = async (): Promise<ManagedParticipantInputResult> => {
+      const retained = managed.inputs.get(input.deliveryId)
+      if (retained) {
+        if (retained.text !== null && retained.text !== input.text) throw new Error('managed delivery ID changed its text')
+        if (retained.result.state !== 'unavailable') return retained.result
+      }
+      const result: ManagedParticipantInputResult = {
+        state: 'unavailable', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: null,
+        reason: 'managed execution is not accepting new input',
+      }
+      const runtime = this.activeGoals.get(threadId)
+      if (!runtime || runtime.stopping || ['retired', 'retiring'].includes(managed.lifecycle)) return result
+      const control = await this.nativeManagedControl(managed, 'read')
+      if (control.held || options.prepared) {
+        // Held owner input is durable history, never a temporary admission release
+        // or a fresh cognitive turn. Its original locator belongs to Host custody.
+        if (!control.held || (!options.prepared && !options.onPrepared)) return { ...result,
+          reason: 'held input needs its durable original locator owner' }
+        let locator: ManagedParticipantInputLocator
+        if (options.prepared) locator = this.managedInputLocator(managed, input.deliveryId, options.prepared)
+        else {
+          const prepared = extractResult(await this.request('thread/managed/input', {
+            threadId, executionId: managed.identity.executionId, custodyId: control.custodyId,
+            deliveryId: input.deliveryId, text: input.text, action: 'prepare',
+          }, undefined, 'prepare managed canonical owner input'))
+          if (prepared?.state !== 'prepared') throw new Error('native input preparation did not return an original locator')
+          locator = this.managedInputLocator(managed, input.deliveryId, prepared.locator)
+          if (locator.custodyId !== control.custodyId) throw new Error('native input prepared a different Session custody')
+          await options.onPrepared!(locator)
+        }
+        managed.inputs.set(input.deliveryId, { text: input.text, result: { ...result, state: 'uncertain', reason: 'original canonical append acknowledgement pending' } })
+        try { return (await this.managedCanonicalInput(managed, input, locator, 'append')).result }
+        catch (error) {
+          const uncertain = { ...result, state: 'uncertain' as const, reason: error instanceof Error ? error.message : String(error) }
+          managed.inputs.set(input.deliveryId, { text: input.text, result: uncertain })
+          return uncertain
+        }
+      }
+      if (managed.lifecycle !== 'active' || (managed.identity.mode === 'goal' && !['active', 'blocked'].includes(runtime.goal?.status ?? ''))) return result
+      // Identity is recorded before dispatch. clientUserMessageId is a correlation
+      // identity, not a native deduplication guarantee.
+      const pending = { ...result, state: 'uncertain' as const, reason: 'native input acknowledgement pending' }
+      managed.inputs.set(input.deliveryId, { text: input.text, result: pending })
+      const turnId = runtime.activeTurnId
+      const method = turnId ? 'turn/steer' : 'turn/start'
+      try {
+        const response = extractThreadResult(await this.request(method, {
+          threadId, clientUserMessageId: input.deliveryId,
+          input: [{ type: 'text', text: input.text, text_elements: [] }],
+          ...(turnId ? { expectedTurnId: turnId } : {}),
+        }))
+        const nativeTurnId = extractTurnId(response)
+        if (!nativeTurnId) throw new Error('native input acknowledgement has no turn ID')
+        const accepted: ManagedParticipantInputResult = { ...pending, state: 'accepted', nativeTurnId, reason: null }
+        managed.inputs.set(input.deliveryId, { text: input.text, result: accepted })
+        return accepted
+      } catch (error) {
+        // Pinned turn/steer returns -32600 for NotSubmitted, including turn
+        // mismatch and non-steerable compaction. Other errors can follow effect.
+        const rejected = method === 'turn/steer' && error instanceof JsonRpcResponseError && error.jsonRpcCode === -32600
+        const outcome: ManagedParticipantInputResult = {
+          ...pending, state: rejected ? 'unavailable' : 'uncertain',
+          reason: error instanceof Error ? error.message : String(error),
+        }
+        managed.inputs.set(input.deliveryId, { text: input.text, result: outcome })
+        return outcome
+      }
+    }
+    return this.serializeManagedControl(managed, execute)
+  }
+
+  async reconcileParticipantInput(threadId: string, deliveryId: string, cursor?: string | null, prepared?: ManagedParticipantPreparedInput): Promise<ManagedParticipantInputReconciliation> {
+    requireNonEmpty(deliveryId, 'deliveryId')
+    const managed = this.managedParticipant(threadId)
+    const retained = managed.inputs.get(deliveryId)
+    if (prepared) {
+      requireNonEmpty(prepared.text, 'prepared text')
+      if (retained?.text != null && retained.text !== prepared.text) throw new Error('managed input changed its retained original text')
+      const locator = this.managedInputLocator(managed, deliveryId, prepared.locator)
+      return this.serializeManagedControl(managed, async () => {
+        try { return await this.managedCanonicalInput(managed, { deliveryId, text: prepared.text }, locator, 'reconcile', cursor) }
+        catch (error) { return { result: { state: 'uncertain', deliveryId, nativeTurnId: null, nativeInputId: null,
+          reason: error instanceof Error ? error.message : String(error) }, nextCursor: cursor ?? null } }
+      })
+    }
+    const page = await this.listManagedParticipantItems(threadId, { cursor, sortDirection: 'asc' })
+    // Native 0.153.4 ThreadItem::UserMessage exposes clientId independently of id.
+    const matches = page.data.filter(({ item }) => item.type === 'userMessage' && item.clientId === deliveryId)
+    if (matches.length > 1) throw new Error('more than one native user message has the same managed delivery identity')
+    let result = retained?.result ?? {
+      state: 'uncertain' as const, deliveryId, nativeTurnId: null, nativeInputId: null,
+      reason: 'delivery is not established by this history page',
+    }
+    if (matches[0]) {
+      const { turnId, item } = matches[0]
+      const content = Array.isArray(item.content) ? item.content as { type?: string; text?: string }[] : []
+      if (retained?.text != null && (content.length !== 1 || content[0]?.type !== 'text' || content[0]?.text !== retained.text)) {
+        throw new Error('native managed delivery content differs from its exact request')
+      }
+      result = { state: 'accepted', deliveryId, nativeTurnId: turnId,
+        nativeInputId: typeof item.id === 'string' ? item.id : null, reason: null }
+      managed.inputs.set(deliveryId, { text: retained?.text ?? null, result })
+    }
+    if (!managed.inputs.has(deliveryId)) managed.inputs.set(deliveryId, { text: null, result })
+    return { result, nextCursor: page.nextCursor }
+  }
+
+  async suspendManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited'): Promise<GoalEpochStopResult> {
+    const managed = this.managedParticipant(threadId)
+    // This is the Host's explicit interrupt decision. Merely retiring or observing
+    // quota does not call it: interruption can terminate native command children.
+    const result = await this.suspendBoundedGoalEpoch(threadId, undefined, reason)
+    managed.lifecycle = 'suspended'
+    return result
+  }
+
+  private async holdManagedContinuation(threadId: string, target: 'paused' | 'usageLimited'): Promise<void> {
+    const managed = this.managedParticipant(threadId)
+    await this.serializeManagedControl(managed, async () => {
+      const runtime = this.activeGoals.get(threadId)
+      const current = runtime && managed.identity.mode === 'goal' ? await this.getThreadGoal(threadId) : null
+      if (runtime && current && !['paused', 'usageLimited', 'complete'].includes(current.status)) {
+        const held = coerceThreadGoal(extractThreadResult(await this.request('thread/goal/set', { threadId, status: target })).goal)
+        if (held.threadId !== threadId || held.objective !== managed.objective || held.status !== target) throw new Error('managed hold did not stop exact Goal continuation')
+        runtime.goal = held
+      }
+      await this.nativeManagedControl(managed, 'bind')
+      await this.nativeManagedControl(managed, 'hold')
+    })
+  }
+
+  private managedExecutionRemains(state: ManagedParticipantState): boolean {
+    // A held RegularTask can retain its unfinished turn while waiting at native
+    // admission. Actual admitted work and original output/process custody decide
+    // whether it is safe to park; the turn identifier is not a completion claim.
+    return state.freshness !== 'fresh' || !state.control?.held || state.control.admittedTools !== 0 || state.control.unresolvedCodeModeExecutions.length !== 0 || state.control.activeInference !== 0 || state.control.activeOwnerOperations !== 0 ||
+      state.commands.some((command) => !(command.status === 'declined' && command.processId === null) &&
+        (!['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled')) ||
+      state.commandCoverage === 'recovered_partial' || state.pendingOwnerOperations > 0 || state.uncertainInputs.length > 0
+  }
+
+  private async retainFailedManagedActivation(runtime: GoalRuntime, cause: unknown): Promise<never> {
+    runtime.acceptingTools = false
+    runtime.managed!.lifecycle = 'parking'
+    runtime.managed!.signalInactive()
+    try { await this.holdManagedContinuation(runtime.threadId, 'paused') }
+    catch (error) { throw new AggregateError([cause, error], 'managed activation failed; original execution custody retained with uncertain hold') }
+    throw cause
+  }
+
+  async parkManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited'): Promise<ManagedParticipantParking> {
+    const managed = this.managedParticipant(threadId)
+    if (managed.lifecycle === 'retired' || managed.lifecycle === 'retiring') throw new Error('retiring execution cannot be silently converted to a resumable park')
+    const runtime = this.activeGoals.get(threadId)
+    managed.lifecycle = 'parking'
+    managed.signalInactive()
+    if (runtime) runtime.acceptingTools = false
+    await this.holdManagedContinuation(threadId, reason === 'usage_limited' ? 'usageLimited' : 'paused')
+    const participant = await this.readManagedParticipantState(threadId)
+    if (this.managedExecutionRemains(participant)) return { state: 'retained_execution', participant }
+    // This held execution retains its original live runtime, Session, turn and
+    // observation/custody binding. Detached suspended snapshots must not shadow
+    // that current owner after an in-place resume or during failed activation.
+    // The legacy suspended maps remain for runtimes that were actually removed.
+    managed.lifecycle = 'suspended'
+    return { state: 'parked', participant: { ...participant, lifecycle: 'suspended' } }
+  }
+
+  async retireManagedParticipant(threadId: string, options: Readonly<{ interrupt?: boolean }> = {}): Promise<ManagedParticipantRetirement> {
+    const managed = this.managedParticipant(threadId)
+    if (managed.lifecycle === 'retired') return { state: 'retired', participant: await this.readManagedParticipantState(threadId), stopResult: null }
+    const runtime = this.activeGoals.get(threadId)
+    managed.lifecycle = 'retiring'
+    managed.signalInactive()
+    if (runtime) runtime.acceptingTools = false
+    // Paused Goal removes native automatic continuation under its goal-state
+    // lock. Unlike turn/interrupt it leaves the active turn and commands alive.
+    await this.holdManagedContinuation(threadId, 'paused')
+    let stopResult: GoalEpochStopResult | null = null
+    if (options.interrupt) stopResult = await this.suspendManagedParticipant(threadId, 'operator_stop')
+    const participant = await this.readManagedParticipantState(threadId)
+    if (this.managedExecutionRemains(participant)) {
+      managed.lifecycle = 'retiring'
+      return { state: 'retained_execution', participant: { ...participant, lifecycle: 'retiring' }, stopResult }
+    }
+    if (runtime && this.activeGoals.get(threadId) === runtime) {
+      await this.drainRuntimeMessagesAndMaterials(runtime)
+      this.terminalStates.set(threadId, structuredClone(this.stateFromRuntime(runtime)))
+      await this.removeRuntime(threadId)
+    }
+    // No native archive or process termination. Host closes the container only
+    // after command/result custody and its scientific retirement obligations end.
+    managed.lifecycle = 'retired'
+    return { state: 'retired', participant: { ...participant, lifecycle: 'retired' }, stopResult }
+  }
+
   async startBoundedGoalEpoch(
     requestInput: BoundedGoalEpochRequest,
     signal?: AbortSignal,
   ): Promise<BoundedGoalEpochIdentity> {
+    return this.startParticipant(requestInput, signal)
+  }
+
+  private async startParticipant(
+    requestInput: BoundedGoalEpochRequest,
+    signal?: AbortSignal,
+    managed?: ManagedParticipantRequest,
+  ): Promise<BoundedGoalEpochIdentity> {
     throwIfCancelled(signal, 'before thread/start')
     const request = this.validateBoundedGoalEpochRequest(requestInput)
+    request.managed = managed
     if (this.activeGoals.size !== 0 || this.suspendedStates.size !== 0) {
       throw new Error('this dedicated boundary already owns an active or suspended bounded Goal')
     }
@@ -4374,8 +5467,8 @@ export class CodexAppServerBoundary
               enabled,
             ]),
           ),
-          ...goalDelegationThreadConfig(),
-          ...nativeAgentRoleThreadConfig(request.nativeAgentRoles),
+          ...(managed ? { 'features.multi_agent': false, 'features.multi_agent_v2.enabled': false, 'features.goals': managed.mode === 'goal' }
+            : { ...goalDelegationThreadConfig(), ...nativeAgentRoleThreadConfig(request.nativeAgentRoles) }),
           ...goalCapabilityThreadConfig(
             request.selectedCapabilities,
             request.trustedMcpServerIds,
@@ -4391,6 +5484,7 @@ export class CodexAppServerBoundary
         permissions: request.permissionProfileId,
         experimentalRawEvents: true,
         ephemeral: false,
+        ...(managed ? { historyMode: 'paginated' } : {}),
       })
     } catch (error) {
       if (signal?.aborted) {
@@ -4407,6 +5501,7 @@ export class CodexAppServerBoundary
       throw new Error('thread/start returned no root thread id')
     }
     if (
+      (managed && (result.thread?.parentThreadId !== null || result.thread?.ephemeral !== false)) ||
       path.resolve(String(result.cwd)) !== request.workspaceRoot ||
       result.activePermissionProfile?.id !== request.permissionProfileId ||
       result.sandbox?.networkAccess !== request.networkAccess ||
@@ -4444,10 +5539,16 @@ export class CodexAppServerBoundary
           workspaceRoot: request.workspaceRoot,
         })
       }
+      if (runtime.managed) {
+        managed = await this.bindManagedParticipant(runtime, request, 'initial')
+      }
       throwIfCancelled(signal, 'materialized Goal identity')
       await this.injectInitialGoalContext(threadId, request.initialContextText, signal)
       // thread/goal/set is also a mutation. Drain its exact reply before acting on
       // cancellation so a late activation cannot race after local containment.
+      if (managed) {
+        if (!await this.activateManagedParticipant(runtime, managed, true)) return { threadId }
+      } else {
       const goalResponse = await this.request('thread/goal/set', {
         threadId,
         objective: request.objective,
@@ -4468,6 +5569,7 @@ export class CodexAppServerBoundary
         'thread/goal/set',
         null,
       )
+      }
       if (signal?.aborted) {
         await this.containCancelledGoal(threadId, signal)
         throw cancellationError(signal, 'Goal activation reconciliation')
@@ -4481,7 +5583,7 @@ export class CodexAppServerBoundary
         requestSignalStop()
       }
       try {
-        await runtime.firstTurn
+        await (runtime.managed ? Promise.race([runtime.firstTurn, runtime.managed.inactive]) : runtime.firstTurn)
         if (signal?.aborted) {
           requestSignalStop()
           await signalStopPromise
@@ -4492,6 +5594,7 @@ export class CodexAppServerBoundary
       }
       return { threadId }
     } catch (error) {
+      if (runtime.managed && !(signal?.aborted && isExplicitForceStop(signal))) return this.retainFailedManagedActivation(runtime, error)
       let containmentError: unknown = null
       try {
         await (
@@ -4526,12 +5629,23 @@ export class CodexAppServerBoundary
     requestInput: BoundedGoalEpochRequest,
     signal?: AbortSignal,
   ): Promise<BoundedGoalEpochIdentity> {
+    return this.resumeParticipant(threadIdInput, requestInput, signal)
+  }
+
+  private async resumeParticipant(
+    threadIdInput: string,
+    requestInput: BoundedGoalEpochRequest,
+    signal?: AbortSignal,
+    managed?: ManagedParticipantRequest,
+    activate = true,
+  ): Promise<BoundedGoalEpochIdentity> {
     throwIfCancelled(signal, 'before thread/resume')
     const threadId = threadIdInput.trim()
     if (!threadId) {
       throw new Error('suspended Goal threadId must be non-empty')
     }
     const request = this.validateBoundedGoalEpochRequest(requestInput)
+    request.managed = managed
     if (this.activeGoals.size !== 0) {
       throw new Error('this dedicated boundary already owns an active bounded Goal')
     }
@@ -4546,6 +5660,31 @@ export class CodexAppServerBoundary
     }
     await this.ensureReady(signal)
     throwIfCancelled(signal, 'before thread/resume')
+    if (managed) {
+      const retained = this.managedParticipants.get(threadId)
+      if (retained && (retained.policyDigest !== this.managedPolicyDigest(request) || retained.identity.executionId !== managed.executionId ||
+          retained.identity.mode !== managed.mode || retained.objective !== request.objective)) {
+        throw new Error('managed resume differs from the retained execution binding')
+      }
+      const original = extractThreadResult(await this.request('thread/read', { threadId, includeTurns: false }, signal, 'managed resume identity')).thread
+      if (original?.id !== threadId || original.parentThreadId !== null || original.ephemeral !== false ||
+          typeof original.cwd !== 'string' || path.resolve(original.cwd) !== request.workspaceRoot) {
+        throw new Error('managed resume differs from the original native root or execution workspace')
+      }
+      // Native resume restores Goal scheduling. Hold the exact persisted Goal
+      // before loading its context so the Host callback always precedes cognition.
+      const before = extractThreadResult(await this.request('thread/goal/get', { threadId }, signal, 'managed resume preflight'))
+      const previous = before.goal == null ? null : coerceThreadGoal(before.goal)
+      if (previous && (managed.mode !== 'goal' || previous.threadId !== threadId || previous.objective !== request.objective)) {
+        throw new Error('managed resume preflight found a different Goal')
+      }
+      if (activate && previous?.status === 'complete') throw new Error('completed managed Goal needs a new execution, not implicit reactivation')
+      if (previous && ['active', 'blocked'].includes(previous.status)) {
+        const held = coerceThreadGoal(extractThreadResult(await this.request('thread/goal/set', { threadId, status: 'paused' })).goal)
+        if (held.threadId !== threadId || held.objective !== request.objective || held.status !== 'paused') throw new Error('managed resume could not hold exact Goal scheduling')
+      }
+      throwIfCancelled(signal, 'managed resume preflight reconciliation')
+    }
     // thread/resume is a durable mutation. Drain its exact reply before acting
     // on cancellation so a late resume cannot escape local reconciliation.
     const resumed = await this.request(
@@ -4566,8 +5705,8 @@ export class CodexAppServerBoundary
               enabled,
             ]),
           ),
-          ...goalDelegationThreadConfig(),
-          ...nativeAgentRoleThreadConfig(request.nativeAgentRoles),
+          ...(managed ? { 'features.multi_agent': false, 'features.multi_agent_v2.enabled': false, 'features.goals': managed.mode === 'goal' }
+            : { ...goalDelegationThreadConfig(), ...nativeAgentRoleThreadConfig(request.nativeAgentRoles) }),
           ...goalCapabilityThreadConfig(
             request.selectedCapabilities,
             request.trustedMcpServerIds,
@@ -4580,7 +5719,7 @@ export class CodexAppServerBoundary
         excludeTurns: true,
       },
     )
-    if (signal?.aborted) {
+    if (signal?.aborted && (activate || !managed)) {
       await this.containCancelledResume(
         threadId,
         request,
@@ -4622,15 +5761,15 @@ export class CodexAppServerBoundary
     )
     const rawGoal = extractThreadResult(goalResponse).goal
     const goal = rawGoal == null ? null : coerceThreadGoal(rawGoal)
-    if (
+    if (managed?.mode === 'turn' ? goal !== null : (managed && goal === null ? false : (
       !goal ||
       goal.threadId !== threadId ||
       goal.objective !== request.objective ||
-      !['usageLimited', 'paused'].includes(goal.status)
-    ) {
+      !(managed && !activate ? ['usageLimited', 'paused', 'complete'] : ['usageLimited', 'paused']).includes(goal.status)
+    ))) {
       throw new Error('thread/resume did not recover the exact suspended Goal')
     }
-    if (signal?.aborted) {
+    if (signal?.aborted && (activate || !managed)) {
       await this.containCancelledResume(
         threadId,
         request,
@@ -4639,12 +5778,17 @@ export class CodexAppServerBoundary
         signal,
       )
     }
+    const priorManagedCoverage = this.managedParticipants.get(threadId)?.commandCoverage
     const runtime = this.createGoalRuntime(
       threadId,
       request,
       result.thread?.status ?? null,
       goal,
     )
+    if (runtime.managed) {
+      runtime.managed.commandCoverage = priorManagedCoverage ?? 'recovered_partial'
+      if (!activate) runtime.managed.lifecycle = 'parking'
+    }
     this.suspendedStates.delete(threadId)
     this.suspendedObjectives.delete(threadId)
     this.suspensionErrors.delete(threadId)
@@ -4652,8 +5796,36 @@ export class CodexAppServerBoundary
     this.observeWorkerState({ rootThreadId: threadId, runtime, descendant: null }, 'registered')
     let signalStopPromise: Promise<GoalEpochStopResult> | null = null
     try {
+      if (runtime.managed) {
+        await this.options.onGoalEpochIdentityMaterialized?.({ threadId, workspaceRoot: request.workspaceRoot })
+        managed = await this.bindManagedParticipant(runtime, request, activate ? 'resume' : 'recover')
+      }
+      if (managed && !activate) {
+        runtime.managed!.lifecycle = 'parking'
+        runtime.acceptingTools = false
+        throwIfCancelled(signal, 'managed recovery binding')
+        return { threadId }
+      }
       await this.injectInitialGoalContext(threadId, request.initialContextText, signal)
-      const activatedResponse = await this.request('thread/goal/set', { threadId, status: 'active' })
+      // Resuming a bounded turn restores custody, not another copy of its initial
+      // assignment. The Host reconciles its actual last turn and, when warranted,
+      // submits a separately identified continuation through presentParticipantInput.
+      if (managed?.mode === 'turn') {
+        await this.serializeManagedControl(runtime.managed!, async () => {
+          if (runtime.managed!.lifecycle === 'active') {
+            await this.nativeManagedControl(runtime.managed!, 'release')
+            runtime.acceptingTools = true
+          }
+        })
+        throwIfCancelled(signal, 'resumed managed turn release reconciliation')
+        return { threadId }
+      }
+      if (managed) {
+        if (!await this.activateManagedParticipant(runtime, managed, goal === null)) return { threadId }
+      } else {
+      const activatedResponse = await this.request('thread/goal/set', {
+        threadId, status: 'active', ...(goal === null && managed ? { objective: request.objective } : {}),
+      })
       const activated = coerceThreadGoal(extractThreadResult(activatedResponse).goal)
       if (
         activated.threadId !== threadId ||
@@ -4669,6 +5841,7 @@ export class CodexAppServerBoundary
         'thread/goal/set',
         null,
       )
+      }
       const requestSignalStop = (): void => {
         signalStopPromise ??= this.containCancelledGoal(threadId, signal!)
         void signalStopPromise.catch(() => undefined)
@@ -4678,7 +5851,7 @@ export class CodexAppServerBoundary
         requestSignalStop()
       }
       try {
-        await runtime.firstTurn
+        await (runtime.managed ? Promise.race([runtime.firstTurn, runtime.managed.inactive]) : runtime.firstTurn)
         if (runtime.stopPromise) {
           await runtime.stopPromise
           throw new Error('resumed Goal returned to suspension before admission opened')
@@ -4693,6 +5866,9 @@ export class CodexAppServerBoundary
       }
       return { threadId }
     } catch (error) {
+      // Inert recovery has not admitted new cognition. Preserve its exact
+      // connection/command custody for reconciliation, including callback loss.
+      if (managed && !(signal?.aborted && isExplicitForceStop(signal))) return this.retainFailedManagedActivation(runtime, error)
       const uncertainInitialAppend = error instanceof GoalEpochInitialContextAppendError
       let containmentError: unknown = null
       if (uncertainInitialAppend || this.activeGoals.get(threadId) === runtime) {
@@ -5200,7 +6376,7 @@ export class CodexAppServerBoundary
       }
       if (goal && goal.objective !== runtime!.expectedObjective) {
         goalError = new Error('suspended Goal differs from its bounded objective')
-      } else if (goal?.status !== targetStatus) {
+      } else if (runtime!.managed?.identity.mode !== 'turn' && goal?.status !== targetStatus) {
         try {
           const suspendedGoal = await this.request('thread/goal/set', {
             threadId,
@@ -5243,6 +6419,7 @@ export class CodexAppServerBoundary
         structuredClone(this.stateFromRuntime(runtime!)),
       )
       this.suspendedObjectives.set(threadId, runtime!.expectedObjective)
+      if (runtime!.managed) runtime!.managed.lifecycle = 'suspended'
       await this.removeRuntime(threadId)
       const result: GoalEpochStopResult = {
         threadId,

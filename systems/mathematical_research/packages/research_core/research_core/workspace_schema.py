@@ -31,8 +31,9 @@ LEGACY_MISSION_RUNTIME_APPLICATION_VERSION = (
 # conversion; opening them does not delete anything or change their marker.
 PREVIOUS_MISSION_RUNTIME_APPLICATION_VERSION = "research-workspace-mission-runtime-v2"
 APPLICATION_VERSION = "research-workspace-mission-runtime-v3"
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 ROOT_DIGEST_VERSION = 6
+OWNER_CONTENT_SCHEMA_VERSIONS = frozenset({12, 13})
 ACTIVE_BUSY_RETRY_POLICY = "surface_immediately_for_owner_operation_replay"
 LEGACY_BOUNDED_BUSY_RETRY_POLICY = "legacy_bounded_sqlite_busy_timeout"
 UNMANAGED_BUSY_RETRY_POLICY = "unmanaged"
@@ -88,7 +89,7 @@ def is_direct_mission_generation(
 
     return operating_mode == "mission_runtime" and (
         schema_version, root_digest_version
-    ) in {(9, 5), (10, 6), (SCHEMA_VERSION, ROOT_DIGEST_VERSION)}
+    ) in {(9, 5), (10, 6), (12, 6), (SCHEMA_VERSION, ROOT_DIGEST_VERSION)}
 
 
 class IdentityKind(str, Enum):
@@ -218,18 +219,62 @@ class _OfflineMigrationExecution:
 
 
 @dataclass(frozen=True, slots=True)
+class _StoppedSchema13Execution:
+    """One stopped native Store transition, without claiming BackupSet custody.
+
+    The Store owns the complete closed ``stopped_source`` request and compares
+    it with the actual stopped database before and inside the transaction.
+    This carrier preserves that exact request; it does not turn a caller's
+    assertion into scientific, runtime, or backup authority.
+    """
+
+    execution_id: str
+    attempt_id: str
+    source_schema_version: int
+    target_schema_version: int
+    applied_history_sha256: str
+    plan_sha256: str
+    started_at: str
+    completed_at: str
+    stopped_source: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        from .research_model import deep_freeze
+
+        if (type(self.source_schema_version) is not int
+                or type(self.target_schema_version) is not int
+                or (self.source_schema_version, self.target_schema_version) != (12, 13)):
+            raise WorkspaceSchemaError("stopped source authority belongs only to schema12-to13")
+        for key in ("execution_id", "attempt_id", "started_at", "completed_at"):
+            value = getattr(self, key)
+            if type(value) is not str or not value.strip():
+                raise WorkspaceSchemaError(f"stopped schema13 {key} must be nonempty text")
+        for key in ("applied_history_sha256", "plan_sha256"):
+            value = getattr(self, key)
+            if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise WorkspaceSchemaError(f"stopped schema13 {key} must be lowercase SHA-256")
+        if not isinstance(self.stopped_source, Mapping) or not self.stopped_source:
+            raise WorkspaceSchemaError("stopped schema13 requires its exact source request")
+        # Parse the canonical finite JSON value before freezing so retained
+        # caller aliases or non-JSON objects cannot change this execution.
+        source = loads_strict_json_object(canonical_json_bytes(self.stopped_source))
+        object.__setattr__(self, "stopped_source", deep_freeze(source))
+
+
+@dataclass(frozen=True, slots=True)
 class _AppliedOfflineMigration:
     """One precommit transition result, usable only on its unchanged connection."""
 
     connection: sqlite3.Connection
-    execution: _OfflineMigrationExecution
+    execution: _OfflineMigrationExecution | _StoppedSchema13Execution
     transition: Any
     total_changes: int
     data_version: int
     schema_versions: tuple[int, int, int]
 
     def validated_transition(
-        self, connection: sqlite3.Connection, execution: _OfflineMigrationExecution
+        self, connection: sqlite3.Connection,
+        execution: _OfflineMigrationExecution | _StoppedSchema13Execution,
     ) -> Any:
         if (
             connection is not self.connection
@@ -272,6 +317,29 @@ def _offline_migration_capability(
         database=resolved,
         root_identity=root_identity,
         purpose="offline_upgrade",
+        offline_proof=True,
+    )
+
+
+def _stopped_schema13_migration_capability(
+    database: Path,
+    *,
+    root_identity: str,
+) -> _MigrationCapability:
+    """Bind the Store-owned stopped-source lane to its existing database.
+
+    Admission and the absence of an active writer or legacy Epoch belong to
+    the Store operation; this package-private path binding grants no bypass.
+    """
+    resolved = database.resolve(strict=True)
+    if not resolved.is_file():
+        raise WorkspaceSchemaError("stopped schema13 requires an existing database")
+    if type(root_identity) is not str or not root_identity:
+        raise WorkspaceSchemaError("stopped schema13 requires its root identity")
+    return _MigrationCapability(
+        database=resolved,
+        root_identity=root_identity,
+        purpose="stopped_schema13",
         offline_proof=True,
     )
 
@@ -341,6 +409,9 @@ _SCHEMA10_REQUIRED_TABLES = frozenset(
 )
 
 _SCHEMA11_REQUIRED_TABLES = frozenset({"owner_content_index_node"})
+_SCHEMA13_REQUIRED_TABLES = frozenset({
+    "mission_organization_revision", "mission_organization_head",
+})
 
 
 @lru_cache(maxsize=1)
@@ -719,26 +790,28 @@ def _apply_offline_migration_plan(
     connection: sqlite3.Connection,
     *,
     pending_migrations: tuple[tuple[int, str, str], ...],
-    execution: _OfflineMigrationExecution,
+    execution: _OfflineMigrationExecution | _StoppedSchema13Execution,
     capability: _MigrationCapability,
     fault_hook: Any | None = None,
 ) -> _AppliedOfflineMigration | None:
     """Apply one exact registered suffix under a single exclusive transaction.
 
-    The executor intentionally accepts only the closed suffix already bound by
-    an ``OfflineMigrationPlan``.  Every DDL statement, the applied-history row,
-    workspace metadata, user version, and successful execution marker commit
-    together.  A fault raised before ``COMMIT`` therefore restores the exact
-    pre-upgrade logical schema.  A post-commit fault is classified from a fresh
-    connection by the migration recovery owner before exact replay.
+    The executor accepts a closed registered suffix under either the existing
+    verified-BackupSet plan or the Store's exact stopped schema12-to13 request.
+    Their execution records and capability purposes remain distinct.  Every
+    DDL statement, the applied-history row, workspace metadata, user version,
+    and successful execution marker commit together.  A fault raised before
+    ``COMMIT`` restores the exact pre-upgrade logical schema.  A post-commit
+    fault is reconciled from a fresh connection by the owning operation.
     """
 
     if type(capability) is not _MigrationCapability or not capability.offline_proof:
         raise WorkspaceSchemaError("migration requires an offline store capability")
-    if type(execution) is not _OfflineMigrationExecution:
+    if type(execution) not in {_OfflineMigrationExecution, _StoppedSchema13Execution}:
         raise WorkspaceSchemaError("migration requires exact offline execution authority")
-    if capability.purpose != "offline_upgrade":
-        raise WorkspaceSchemaError("offline migration requires an upgrade capability")
+    stopped_schema13 = type(execution) is _StoppedSchema13Execution
+    if capability.purpose != ("stopped_schema13" if stopped_schema13 else "offline_upgrade"):
+        raise WorkspaceSchemaError("migration capability belongs to another authority lane")
     database_row = connection.execute("PRAGMA database_list").fetchone()
     database = Path(str(database_row[2])).resolve(strict=False)
     if database != capability.database:
@@ -801,9 +874,15 @@ def _apply_offline_migration_plan(
         raise WorkspaceSchemaError(
             "schema 12 offline migration requires the exact schema-10 suffix"
         )
+    if execution.target_schema_version == 13 and (
+        execution.source_schema_version != 12 or expected_versions != (13,)
+    ):
+        raise WorkspaceSchemaError(
+            "schema 13 offline migration requires the exact native schema-12 suffix"
+        )
 
     rebuilds_runtime_parents = any(
-        version in {5, 7, 8, 10, 11, 12}
+        version in {5, 7, 8, 10, 11, 12, 13}
         for version, _name, _digest_sha256 in pending_migrations
     )
     root_transition = None
@@ -846,6 +925,12 @@ def _apply_offline_migration_plan(
             root_transition = _issue_schema_v12_root_transition(
                 connection, execution=execution, capability=capability,
             )
+        elif execution.target_schema_version == 13:
+            from .workspace_store import _issue_schema_v13_root_transition
+
+            root_transition = _issue_schema_v13_root_transition(
+                connection, execution=execution, capability=capability,
+            )
         applied = _applied_migrations(connection)
         if tuple(sorted(applied)) != tuple(range(1, execution.source_schema_version + 1)):
             raise WorkspaceSchemaError("offline migration source history is not contiguous")
@@ -879,7 +964,7 @@ def _apply_offline_migration_plan(
                 },
             )
 
-        if execution.target_schema_version not in {7, 8, 10, 12}:
+        if execution.target_schema_version not in {7, 8, 10, 12, 13}:
             connection.execute(
                 "UPDATE workspace_metadata SET schema_version = ?, application_version = ? "
                 "WHERE singleton = 1",
@@ -890,23 +975,33 @@ def _apply_offline_migration_plan(
             )
             if connection.execute("SELECT changes()").fetchone()[0] != 1:
                 raise WorkspaceSchemaError("offline migration workspace metadata is absent")
-        connection.execute(
-            "INSERT INTO migration_execution("
-            "execution_id, attempt_id, source_schema_version, target_schema_version, "
-            "verified_backup_manifest_sha256, applied_history_sha256, plan_sha256, "
-            "started_at, completed_at, status, canonical_effect"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'applied', 'none')",
-            (
-                execution.execution_id,
-                execution.attempt_id,
-                execution.source_schema_version,
-                execution.target_schema_version,
-                execution.verified_backup_manifest_sha256,
-                execution.applied_history_sha256,
-                execution.plan_sha256,
-                execution.started_at,
-                execution.completed_at,
+        execution_values = {
+            "execution_id": execution.execution_id,
+            "attempt_id": execution.attempt_id,
+            "source_schema_version": execution.source_schema_version,
+            "target_schema_version": execution.target_schema_version,
+            "verified_backup_manifest_sha256": (
+                None if stopped_schema13 else execution.verified_backup_manifest_sha256
             ),
+            "applied_history_sha256": execution.applied_history_sha256,
+            "plan_sha256": execution.plan_sha256,
+            "started_at": execution.started_at,
+            "completed_at": execution.completed_at,
+            "status": "applied",
+            "canonical_effect": "none",
+        }
+        if execution.target_schema_version == 13:
+            execution_values.update(
+                authority_kind="stopped_schema13" if stopped_schema13 else "verified_backup",
+                stopped_source_json=(
+                    canonical_json_bytes(execution.stopped_source).decode("utf-8")
+                    if stopped_schema13 else None
+                ),
+            )
+        connection.execute(
+            "INSERT INTO migration_execution(" + ",".join(execution_values) + ") VALUES("
+            + ",".join("?" for _ in execution_values) + ")",
+            tuple(execution_values.values()),
         )
         if execution.target_schema_version == 7 and fault_hook is not None:
             fault_hook(
@@ -961,6 +1056,14 @@ def _apply_offline_migration_plan(
             validated_transition = _apply_schema_v12_root_transition(
                 connection, transition=root_transition, fault_hook=fault_hook,
             )
+        elif execution.target_schema_version == 13:
+            from .workspace_store import _apply_schema_v13_root_transition
+
+            if root_transition is None:
+                raise WorkspaceSchemaError("schema13 root transition capture is absent")
+            validated_transition = _apply_schema_v13_root_transition(
+                connection, transition=root_transition, fault_hook=fault_hook,
+            )
         if validated_transition is not None:
             applied = _AppliedOfflineMigration(
                 connection=connection, execution=execution, transition=validated_transition,
@@ -979,7 +1082,24 @@ def _apply_offline_migration_plan(
                     "target_schema_version": execution.target_schema_version,
                 },
             )
-        if rebuilds_runtime_parents:
+        if execution.target_schema_version == 13:
+            # This stopped transition changes only control metadata and one
+            # annotation provenance constraint.  Check those rebuilt/new owners
+            # and their direct references, not every retained scientific row.
+            for table in (
+                "migration_execution",
+                "workspace_root_contract_transition",
+                "workspace_root_transition_retained_head",
+                "capture_scope_annotation_revision",
+                "capture_scope_annotation_head",
+                "mission_organization_revision",
+                "mission_organization_head",
+            ):
+                if connection.execute(f"PRAGMA foreign_key_check({table})").fetchone() is not None:
+                    raise WorkspaceSchemaError(
+                        "Mission organization migration produced a foreign-key violation"
+                    )
+        elif rebuilds_runtime_parents:
             violations = tuple(connection.execute("PRAGMA foreign_key_check"))
             if violations:
                 raise WorkspaceSchemaError(
@@ -1143,6 +1263,8 @@ def verify_schema_contract(
         _SCHEMA10_REQUIRED_TABLES if schema_version >= 10 else frozenset()
     ) | (
         _SCHEMA11_REQUIRED_TABLES if schema_version >= 11 else frozenset()
+    ) | (
+        _SCHEMA13_REQUIRED_TABLES if schema_version >= 13 else frozenset()
     )
     missing = sorted(required_tables - tables) if schema_version >= 9 else []
     if missing:

@@ -836,8 +836,8 @@ def prepare_claimed_checkpoint_export(*, store: WorkspaceStore, cas: EvidenceCAS
             mission_id=source.mission_id, project_id=store.project_id, require_quiesced_source=True, immutable=True)
         source_binding = recovery.CheckpointSourceBinding.from_source(source)
         recovery._require_checkpoint_source_snapshot_binding(source_binding, metadata=metadata, checkpoint=checkpoint)
-        if int(metadata["schema_version"]) != 12 or int(metadata["root_digest_version"]) != 6:
-            _fail("borrowed checkpoint copy requires the current schema12/root6 generation")
+        if int(metadata["schema_version"]) not in {12, 13} or int(metadata["root_digest_version"]) != 6:
+            _fail("borrowed protected copy requires a supported native root6 generation")
         canonical = recovery._canonical_binding_from_installed_snapshot(database, immutable=True)
         recovery._verify_installed_release_canonical_binding(canonical, release, exact_source_commit=canonical.source_commit)
         selected = recovery._newest_journaled_closure_from_snapshot(database, immutable=True)

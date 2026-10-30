@@ -1,10 +1,12 @@
 """Private checkpoint-source acquisition/finalization; not a recovery authority.
 
-The Store owns the source-operation lease and the committed checkpoint.  This
+The Store owns the source-operation lease and the committed cut. This
 module owns one unpublished image and its temporary write witness.  A pending
 intent is explicitly NOT a usable snapshot: its SQLite read transaction dies
 with the owning process, and an abandoned image is discarded, never resumed
-against a later live cut.
+against a later live cut. An operational owner may separately retain the exact
+protected image proof after complete byte readback, immediately before rename;
+that proof can finish the same publication without reopening the dead snapshot.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ _INTENT_NAME = ".checkpoint-source-pending.json"
 _INTENT_STAGE_NAME = ".checkpoint-source-pending.stage"
 _WITNESS_NAME = ".checkpoint-source-digests.bin"
 _INTENT_SCHEMA = "mathematical_research.checkpoint_source_pending.v1"
+_RECOVERY_INTENT_SCHEMA = "mathematical_research.recovery_source_pending.v1"
 
 
 def _store_module():
@@ -157,19 +160,25 @@ class CheckpointSourceCancelled(Exception):
 
 
 @contextmanager
-def successor_writer_scope(store, *, lease, mission_id: str, checkpoint_id: str,
-                           checkpoint_sha256: str, expected_project_commit: int,
+def successor_writer_scope(store, *, lease, mission_id: str, checkpoint_id: str | None,
+                           checkpoint_sha256: str | None, expected_project_commit: int,
                            expected_root_digest: str,
-                           expected_canonical_authority_digest: str) -> Iterator[Any]:
+                           expected_canonical_authority_digest: str,
+                           source_kind: str = "checkpoint") -> Iterator[Any]:
     """Authenticate current writer plus the original committed historical cut.
 
     This is intentionally distinct from the pre-response exact-current-cut
-    proof.  Ordinary successor commits are allowed; writer fencing, changed
-    authority, altered historical commit or current-root corruption are not.
+    proof. Ordinary successor commits are allowed; writer fencing, altered
+    historical commit or current-root corruption are not. Operational recovery
+    binds the historical authority at its exact cut, even if a later legitimate
+    canonical transition occurred. Legacy checkpoint handoffs retain their
+    original same-current-authority restriction.
     One genuine read transaction supplies a stable view, without competing for
     SQLite's writer admission or changing the zero-busy-timeout policy.
     """
     ws = _store_module()
+    if source_kind not in {"checkpoint", "recovery"}:
+        raise ValueError("unsupported source kind")
     store.paths.revalidate_physical(require_root=True, require_database=True)
     store._require_no_incomplete_takeover()
     with store._connection(read_only=True) as connection:
@@ -178,7 +187,8 @@ def successor_writer_scope(store, *, lease, mission_id: str, checkpoint_id: str,
             store._assert_writer(connection, lease)
             metadata = store._metadata(connection)
             if (str(metadata["root_identity"]) != store.paths.root_identity
-                    or str(metadata["canonical_authority_digest"]) != expected_canonical_authority_digest
+                    or (source_kind == "checkpoint"
+                        and str(metadata["canonical_authority_digest"]) != expected_canonical_authority_digest)
                     or int(metadata["current_project_commit"]) < expected_project_commit):
                 raise ws.CheckpointSourceError("checkpoint_source_handoff_incomplete",
                                                "checkpoint source current authority or cut regressed")
@@ -201,7 +211,8 @@ def successor_writer_scope(store, *, lease, mission_id: str, checkpoint_id: str,
                 connection.execute("ROLLBACK")
 
 
-def _anchor_metadata(store, connection, *, mission_id: str, database_bytes: int):
+def _anchor_metadata(store, connection, *, mission_id: str, database_bytes: int,
+                     source_kind: str = "checkpoint"):
     ws = _store_module()
     schema = verify_schema_contract(connection,
         schema_version=int(connection.execute("PRAGMA user_version").fetchone()[0]))
@@ -217,14 +228,18 @@ def _anchor_metadata(store, connection, *, mission_id: str, database_bytes: int)
             or str(metadata["lifecycle"]) != "quiesced"
             or metadata["current_writer_epoch"] is not None
             or tail is None or str(tail["lifecycle"]) != "quiesced"
-            or checkpoint is None):
+            or (source_kind == "checkpoint" and checkpoint is None)
+            or (source_kind == "recovery" and schema.schema_version != 13)
+            or source_kind not in {"checkpoint", "recovery"}):
         raise ws.CheckpointSourceError("checkpoint_source_invalid",
                                        "snapshot anchor is not a quiesced direct-Mission checkpoint cut")
     return ws.WorkspaceCheckpointSourceMetadata(
         path=store.paths.database.absolute(), state="latest_unclaimed", claim_id=None,
-        mission_id=mission_id, checkpoint_id=checkpoint["checkpoint_id"],
-        checkpoint_sha256=checkpoint["payload_digest"],
-        checkpoint_project_commit=checkpoint["project_commit_no"], project_id=store.project_id,
+        mission_id=mission_id,
+        checkpoint_id=checkpoint["checkpoint_id"] if checkpoint is not None else None,
+        checkpoint_sha256=checkpoint["payload_digest"] if checkpoint is not None else None,
+        checkpoint_project_commit=checkpoint["project_commit_no"] if checkpoint is not None else None,
+        project_id=store.project_id, source_kind=source_kind,
         source_root_identity=str(metadata["root_identity"]),
         canonical_authority_digest=str(metadata["canonical_authority_digest"]),
         prior_writer_epoch=int(tail["epoch"]), prior_writer_owner=str(tail["owner"]),
@@ -243,16 +258,18 @@ class AnchoredSource:
     def __init__(self, store, *, mission_id, checkpoint_id, checkpoint_sha256,
                  expected_project_commit, expected_root_digest,
                  expected_canonical_authority_digest, cancelled=None, progress=None,
-                 fault_hook=None):
+                 fault_hook=None, source_kind="checkpoint", publication_ready=None):
         ws = _store_module()
         self.store = store
         self.request = dict(mission_id=mission_id, checkpoint_id=checkpoint_id,
             checkpoint_sha256=checkpoint_sha256, expected_project_commit=expected_project_commit,
             expected_root_digest=expected_root_digest,
-            expected_canonical_authority_digest=expected_canonical_authority_digest)
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            source_kind=source_kind)
         self.cancelled = cancelled or (lambda: False)
         self.progress = progress or (lambda _phase, _completed, _total: None)
         self.fault_hook = fault_hook
+        self.publication_ready = publication_ready
         self.stage = store.paths.recovery / ws._CHECKPOINT_SOURCE_STAGE
         self.witness = store.paths.recovery / _WITNESS_NAME
         self.intent = store.paths.recovery / _INTENT_NAME
@@ -301,7 +318,11 @@ class AnchoredSource:
                 expected_keys = {"schema_version", "state", "project_id", "source_root_identity", "checkpoint_id",
                                  "checkpoint_sha256", "project_commit", "root_digest", "canonical_authority_digest",
                                  "prior_writer_epoch", "stage_identity", "witness_identity", "database_bytes"}
-                if (set(value) != expected_keys or value["schema_version"] != _INTENT_SCHEMA
+                recovery_intent = value.get("schema_version") == _RECOVERY_INTENT_SCHEMA
+                if recovery_intent:
+                    expected_keys = expected_keys - {"checkpoint_id", "checkpoint_sha256"} | {"historical_checkpoint"}
+                if (set(value) != expected_keys
+                        or value["schema_version"] not in {_INTENT_SCHEMA, _RECOVERY_INTENT_SCHEMA}
                         or value["state"] != "pending_unpublished"
                         or value["project_id"] != self.store.project_id
                         or value["source_root_identity"] != self.store.paths.root_identity):
@@ -351,9 +372,11 @@ class AnchoredSource:
         self.page_size = int(self.connection.execute("PRAGMA page_size").fetchone()[0])
         self.database_bytes = self.page_size * int(self.connection.execute("PRAGMA page_count").fetchone()[0])
         self.metadata = _anchor_metadata(self.store, self.connection,
-            mission_id=self.request["mission_id"], database_bytes=self.database_bytes)
-        if (self.metadata.checkpoint_id != self.request["checkpoint_id"]
-                or self.metadata.checkpoint_sha256 != self.request["checkpoint_sha256"]):
+            mission_id=self.request["mission_id"], database_bytes=self.database_bytes,
+            source_kind=self.request["source_kind"])
+        if (self.request["source_kind"] == "checkpoint"
+                and (self.metadata.checkpoint_id != self.request["checkpoint_id"]
+                     or self.metadata.checkpoint_sha256 != self.request["checkpoint_sha256"])):
             raise ws.CheckpointSourceError("checkpoint_source_checkpoint_mismatch", "pinned source checkpoint differs")
         require_copy_capacity(self.store.paths.recovery, self.database_bytes,
                               self.fds[self.stage], self.fds[self.witness])
@@ -365,6 +388,15 @@ class AnchoredSource:
             prior_writer_epoch=self.metadata.prior_writer_epoch,
             stage_identity=list(self.identities[self.stage]), witness_identity=list(self.identities[self.witness]),
             database_bytes=self.database_bytes)
+        if self.request["source_kind"] == "recovery":
+            intent["schema_version"] = _RECOVERY_INTENT_SCHEMA
+            intent.pop("checkpoint_id")
+            intent.pop("checkpoint_sha256")
+            intent["historical_checkpoint"] = (
+                {"checkpoint_id": self.metadata.checkpoint_id,
+                 "checkpoint_sha256": self.metadata.checkpoint_sha256,
+                 "checkpoint_project_commit": self.metadata.checkpoint_project_commit}
+                if self.metadata.checkpoint_id is not None else None)
         # Publish only a complete durable intent. An interrupted JSON write
         # leaves this fixed non-authoritative scratch name, never a malformed
         # final intent that could block all later source acquisitions.
@@ -472,6 +504,19 @@ class AnchoredSource:
             if current_latest != self.old_latest:
                 raise ws.CheckpointSourceError("checkpoint_source_changed", "retained source changed during acquisition")
             with successor_writer_scope(self.store, lease=self.successor, **self.request):
+                if self.publication_ready is not None:
+                    verified = replace(actual, path=self.latest.absolute()).bind_database_digest(digest)
+                    self.publication_ready({
+                        "source_binding": verified.source_binding_payload(),
+                        "stage_identity": list(self.identities[self.stage]),
+                        "stage_pin": list(sealed),
+                        "old_latest_pin": list(self.old_latest) if self.old_latest is not None else None,
+                    })
+                    # Persisting the private publication proof may fail or
+                    # invoke owner code. Reconfirm the same sealed file before
+                    # the sole authoritative source replacement.
+                    if _pin(_plain_fd(self.stage, read_fd, self.identities[self.stage])) != sealed:
+                        raise ws.CheckpointSourceError("checkpoint_source_changed", "protected source changed while recording publication proof")
                 os.replace(self.stage, self.latest)
                 self.published = True
                 self.publication = replace(actual, path=self.latest.absolute()).bind_database_digest(digest)
@@ -506,13 +551,14 @@ class AnchoredSource:
 
 def publish_after_release(store, *, predecessor_lease, successor_owner,
                           successor_creation_basis, acquired: Callable[[], None],
-                          cancelled=None, progress=None, fault_hook=None,
+                          cancelled=None, progress=None, fault_hook=None, publication_ready=None,
                           **request):
     """Called only inside Store's source lease after original writer release."""
     ws = _store_module()
     started = monotonic()
     image = AnchoredSource(store, **request, cancelled=cancelled,
-                           progress=progress, fault_hook=fault_hook)
+                           progress=progress, fault_hook=fault_hook,
+                           publication_ready=publication_ready)
     successor = None
     error = None
     source = None
@@ -595,13 +641,16 @@ def publish_after_release(store, *, predecessor_lease, successor_owner,
                 or ws._checkpoint_source_failure_is_transient_unavailable(error)):
             raise ws.CheckpointSourceFailureWithSafeWriterError(error, successor_lease=successor) from error
         return ws.CheckpointSourceHandoffResult(status="capture_failed_writer_reacquired",
-            checkpoint_completed=True, source=None, successor_lease=successor,
+            checkpoint_completed=request.get("source_kind", "checkpoint") == "checkpoint",
+            source_kind=request.get("source_kind", "checkpoint"), source=None, successor_lease=successor,
             database_bytes=image.database_bytes or store._checkpoint_source_database_bytes(),
             handoff_elapsed_ms=int((monotonic() - started) * 1000),
             capture_failure_code=("checkpoint_source_cancelled" if isinstance(error, CheckpointSourceCancelled)
                                   else "checkpoint_source_capture_failed"),
-            capture_failure_message="unpublished checkpoint source was abandoned; scientific checkpoint and current writer are preserved")
+            capture_failure_message="unpublished recovery source was abandoned; committed work and current writer are preserved")
     assert source is not None
-    return ws.CheckpointSourceHandoffResult(status="published", checkpoint_completed=True,
+    return ws.CheckpointSourceHandoffResult(status="published",
+        checkpoint_completed=request.get("source_kind", "checkpoint") == "checkpoint",
+        source_kind=request.get("source_kind", "checkpoint"),
         source=source, successor_lease=successor, database_bytes=source.byte_length,
         handoff_elapsed_ms=int((monotonic() - started) * 1000))

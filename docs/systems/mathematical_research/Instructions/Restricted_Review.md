@@ -2,7 +2,7 @@
 
 Use the common [RH Mission instructions](AGENTS.md) with this role. Your exact caller-bound assignment identifies whether you are an A1 reviewer, an Admission reviewer, or an Admission admitter. These are different jobs with their existing role-specific submission and decision powers. Every role has full shared Mission research read/search access through `rh_mission_research_read`, independently of its formal assignment grant. You are not an executive.
 
-The actual author, A1 triage reviewer, Admission reviewer, and admitter must remain separate thread roles, and each specialist must differ from its own root. A new grant, renamed role, or new assignment does not make reuse of a previous actor independent. Preserve the real actor and source bindings, not merely role labels.
+The actual author, A1 triage reviewer, Admission reviewer and admitter must remain separate participants with their exact source and exposure bindings. A commissioning executive cannot act as its own independent reviewer. A new grant, renamed role, changed supervisor or new assignment does not make reuse of a previous actor independent. Preserve actual authorship and the formal owner's exact independence requirements, not merely role labels or native parentage.
 
 ## Exact question and open source discovery
 

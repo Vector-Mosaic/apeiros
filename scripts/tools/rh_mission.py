@@ -263,6 +263,68 @@ _MUTATING_COMMANDS = frozenset(
 )
 
 _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
+    "prepare_recovery_source": {
+        "owner_method": "prepare_recovery_source",
+        "payload_keys": {"request"},
+    },
+    "read_recovery_source": {
+        "owner_method": "read_recovery_source",
+        "payload_keys": {"request"},
+    },
+    "reconcile_recovery_source": {
+        "owner_method": "reconcile_recovery_source",
+        "payload_keys": {"request"},
+    },
+    "issue_participant_formal_grant": {
+        "owner_method": "issue_participant_formal_grant",
+        "payload_keys": {"request", "binding"},
+    },
+    "execute_participant_formal": {
+        "owner_method": "execute_participant_formal",
+        "payload_keys": {"request", "grant", "binding"},
+        "optional_payload_keys": {"operation_id"},
+    },
+    "open_participant_admission_case": {
+        "owner_method": "open_participant_admission_case",
+        "payload_keys": {"request", "binding"},
+        "optional_payload_keys": {"operation_id"},
+    },
+    "execute_participant_formal_attempt": {
+        "owner_method": "formal_attempt_runtime",
+        "payload_keys": {"request", "binding", "runtime"},
+        "optional_payload_keys": {"operation_id"},
+    },
+    "read_organization": {
+        "owner_method": "read_organization",
+        "payload_keys": {"request"},
+        "optional_payload_keys": {"binding"},
+    },
+    "execute_organization_operation": {
+        "owner_method": "execute_organization_operation",
+        "payload_keys": {"request", "host_action"},
+        "optional_payload_keys": {"binding"},
+    },
+    "participant_orientation": {
+        "owner_method": "participant_orientation",
+        "payload_keys": {"binding"},
+    },
+    "original_participant_operation": {
+        "owner_method": "original_participant_operation",
+        "payload_keys": {"operation_id", "binding"},
+    },
+    "execute_participant_semantic_operation": {
+        "owner_method": "execute_participant_semantic_operation",
+        "payload_keys": {"request", "binding"},
+        "optional_payload_keys": {"participant_query_context", "operation_id"},
+    },
+    "execute_participant_research_read": {
+        "owner_method": "execute_participant_research_read",
+        "payload_keys": {"request", "binding", "participant_query_context"},
+    },
+    "capture_participant_material_observation": {
+        "owner_method": "capture_participant_material_observation",
+        "payload_keys": {"observation", "binding"},
+    },
     "validate_semantic_request": {
         "owner_method": "validate_semantic_request",
         "payload_keys": {"request"},
@@ -585,6 +647,14 @@ def _usage_contract() -> dict[str, Any]:
                 ),
             },
             {
+                "name": "owner-prepare-stopped-schema13-transition",
+                "side_effects": "none on scientific Store state; capture the exact stopped schema12/root6 source request under the real held Host runtime lease; no backup or corpus copy",
+            },
+            {
+                "name": "owner-transition-stopped-schema13",
+                "side_effects": "apply or verify the exact prepared metadata-only schema13 transition on the same database under the held Host lease; verify never reapplies; selector v2 retains start-fence and launch-preimage authority",
+            },
+            {
                 "name": "owner-recover-checkpoint-source",
                 "side_effects": (
                     "restore and activate one fixed portable checkpoint-source "
@@ -832,6 +902,8 @@ def _parser() -> argparse.ArgumentParser:
     root6_prepare.add_argument("--preparation-progress", action="store_true")
     root6_runtime = subparsers.add_parser("owner-open-store-root6-runtime")
     root6_runtime.add_argument("--request", required=True)
+    for verb in ("owner-prepare-stopped-schema13-transition", "owner-transition-stopped-schema13"):
+        subparsers.add_parser(verb).add_argument("--request", required=True)
     checkpoint_recovery = subparsers.add_parser("owner-recover-checkpoint-source")
     checkpoint_recovery.add_argument("--request", required=True)
     bridge = subparsers.add_parser("host-bridge")
@@ -1164,8 +1236,13 @@ def _run_owner_asr0a_export(arguments, options, *, action):
             for signum, handler in handlers.items():
                 signal.signal(signum, handler)
         raw = canonical_json_bytes(export)
+        source_offer = (
+            {"source": {"source_kind": "recovery", "recovery_cut": deep_thaw(source.recovery_cut),
+                        "historical_checkpoint": deep_thaw(source.historical_checkpoint)}}
+            if source.source_kind == "recovery" else {"checkpoint": _asr0a_checkpoint(source)}
+        )
         return {"export_sha256": hashlib.sha256(raw).hexdigest(), "export_bytes": len(raw),
-            "operation_id": operation_id, "checkpoint": _asr0a_checkpoint(source),
+            "operation_id": operation_id, **source_offer,
             "total_bytes": sum(item["length"] for item in export["files"]),
             "file_count": len(export["files"]), "executing_release_sha": export["release"]["sha"]}
     path = operation_root / "export.json"
@@ -1222,6 +1299,14 @@ def _run_owner_asr0a_export(arguments, options, *, action):
         "checkpoint_project_commit": source.checkpoint_project_commit,
         "structural_verification_passed": False, "semantic_verification_passed": False,
         "read_only_tree_verified": True, "capability_bearing_values_returned": False}
+    if source.source_kind == "recovery":
+        for document in (owner, portable):
+            for key in ("checkpoint_id", "checkpoint_sha256", "checkpoint_project_commit"):
+                del document[key]
+            document.update({"source_kind": "recovery", "recovery_cut": deep_thaw(source.recovery_cut),
+                "historical_checkpoint": deep_thaw(source.historical_checkpoint)})
+        owner["schema_version"] = "mathematical_research.borrowed_received_recovery.v1"
+        portable["schema_version"] = "mathematical_research.workspace_backup_portable_facts.v2"
     return {"owner": owner, "portable": portable}
 
 
@@ -2656,6 +2741,95 @@ def _run_owner_open_store_root6_runtime(
     }
 
 
+def _stopped_schema13_store_owner(
+    options: Mapping[str, str | None], request: Mapping[str, Any],
+) -> tuple[WorkspaceStore, Any]:
+    """Use the selector's actual Host lock witness, without another lock owner.
+
+    The existing selector remains responsible for stopped service containment,
+    durable start fencing and exact launch preimages. This boundary reobserves
+    the live lease and actual native profile before invoking the Store owner.
+    """
+    from systems.workstation_control.ops.rh_mission_selection import RuntimeLease, SelectionError
+    from research_core.native_store import bridge_for
+    from research_core.workspace_store import _owner_content_binding_at_cut
+
+    workspace_root, project_id, mission_id = _require_workspace_options(options)
+    for key, value in (("project_id", project_id), ("mission_id", mission_id)):
+        _require_exact_text(value, location=key)
+    release = _require_store_root6_release(request["target_release_sha"], location="request.target_release_sha")
+    if release != _read_owner_release_commit():
+        raise ValueError("stopped schema13 target differs from the executing installed release")
+    witness = _require_closed_mapping(request["runtime_lease"],
+        {"path", "identity", "sha256", "pid", "start_ticks", "uid"}, location="request.runtime_lease")
+    _require_exact_text(witness["path"], location="request.runtime_lease.path")
+    _require_store_root6_digest(witness["sha256"], location="request.runtime_lease.sha256")
+    if (not isinstance(witness["identity"], list) or len(witness["identity"]) != 2
+        or any(type(value) is not int or value < 0 for value in witness["identity"])
+        or any(type(witness[key]) is not int or witness[key] <= 0 for key in ("pid", "start_ticks"))
+        or type(witness["uid"]) is not int or witness["uid"] < 0):
+        raise ValueError("stopped schema13 requires the exact live Host lease witness")
+    lease = RuntimeLease(path=witness["path"], identity=tuple(witness["identity"]),
+        sha256=witness["sha256"], pid=witness["pid"], start_ticks=witness["start_ticks"], uid=witness["uid"])
+    try:
+        lease.assert_held()
+    except SelectionError as exc:
+        raise ValueError("stopped schema13 Host lease is no longer held") from exc
+    paths = WorkspacePaths.from_root(workspace_root)
+    paths.revalidate_physical(require_root=True, require_database=True)
+    store = WorkspaceStore(paths, project_id)
+    # This bounded read authenticates the current native descriptor. A legacy
+    # reader cannot silently become the writer needed by the empty native delta.
+    with store._connection(read_only=True) as connection:  # noqa: SLF001
+        connection.execute("BEGIN")
+        metadata = store._metadata(connection)  # noqa: SLF001
+        descriptor = _owner_content_binding_at_cut(connection, project_id=project_id,
+            source_project_commit=int(metadata["current_project_commit"]))["owner_content_index"]
+        bridge_for(connection).admitted_profile_digest(descriptor, for_write=True)
+    try:
+        lease.assert_held()
+    except SelectionError as exc:
+        raise ValueError("stopped schema13 Host lease changed during native admission") from exc
+    return store, lease
+
+
+def _run_owner_stopped_schema13(
+    arguments: argparse.Namespace, options: Mapping[str, str | None], *, prepare: bool,
+) -> Mapping[str, Any]:
+    from systems.workstation_control.ops.rh_mission_selection import SelectionError
+
+    request = _read_request(arguments.request)
+    expected = {"schema_version", "target_release_sha", "runtime_lease"} | (
+        {"operation_id", "attempt_id"} if prepare else {"mode", "transition_request"})
+    _require_closed_mapping(request, expected, location="request")
+    schema = ("mathematical_research.stopped_schema13_prepare_owner_request.v1" if prepare
+              else "mathematical_research.stopped_schema13_transition_owner_request.v1")
+    if request["schema_version"] != schema:
+        raise ValueError("stopped schema13 owner request has another schema")
+    _, project_id, mission_id = _require_workspace_options(options)
+    if prepare:
+        for key in ("operation_id", "attempt_id"):
+            _require_exact_text(request[key], location=f"request.{key}")
+    else:
+        if request["mode"] not in {"apply_or_verify", "verify"}:
+            raise ValueError("stopped schema13 mode must be apply_or_verify or verify")
+        transition = request["transition_request"]
+        if (not isinstance(transition, Mapping) or transition.get("schema") != "research-workspace-stopped-schema13.v1"
+            or transition.get("project_id") != project_id or transition.get("mission_id") != mission_id):
+            raise ValueError("stopped schema13 transition differs from its selected owner")
+    store, lease = _stopped_schema13_store_owner(options, request)
+    if prepare:
+        result = store.prepare_stopped_schema13_transition(mission_id=mission_id,
+            operation_id=request["operation_id"], attempt_id=request["attempt_id"])
+    else:
+        result = store.transition_stopped_schema13(request=request["transition_request"], mode=request["mode"])
+    try:
+        lease.assert_held()
+    except SelectionError as exc:
+        raise ValueError("stopped schema13 completed with a changed Host lease; reconcile the exact original operation") from exc
+    return deep_thaw(result)
+
+
 def _checkpoint_source_recovery_command_id(
     *,
     mission_id: str,
@@ -4016,6 +4190,153 @@ def _validate_formal_attempt_payload(payload: Mapping[str, Any]) -> dict[str, An
     }
 
 
+_PARTICIPANT_BRIDGE_ACTIONS = frozenset({
+    "read_organization", "execute_organization_operation",
+    "participant_orientation", "original_participant_operation",
+    "execute_participant_semantic_operation", "execute_participant_research_read",
+    "capture_participant_material_observation",
+    "issue_participant_formal_grant", "execute_participant_formal",
+    "open_participant_admission_case",
+    "execute_participant_formal_attempt",
+})
+
+
+def _validate_recovery_source_cut(value: Any) -> Mapping[str, Any]:
+    cut = _require_closed_mapping(
+        value, {"project_commit", "root_digest", "canonical_authority_digest", "source_root_identity"},
+        location="recovery_cut",
+    )
+    if type(cut["project_commit"]) is not int or not 0 <= cut["project_commit"] < 1 << 53:
+        raise MissionInterfaceError("mission_host_bridge_request_invalid", "Recovery cut commit is invalid.")
+    for key in ("root_digest", "canonical_authority_digest", "source_root_identity"):
+        if not isinstance(cut[key], str) or _SHA256.fullmatch(cut[key]) is None:
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Recovery cut identity is invalid.")
+    return cut
+
+
+def _validate_participant_bridge_payload(
+    action: str, payload: dict[str, Any],
+) -> None:
+    """Validate transport shape; the Core checks fresh authority at admission."""
+    if "binding" in payload:
+        binding = _require_closed_mapping(
+            payload["binding"],
+            {"participant_id", "execution_id", "native_thread_id"},
+            location="payload.binding",
+        )
+        for key, value in binding.items():
+            _require_host_text(value, location=f"payload.binding.{key}")
+        payload["binding"] = deep_thaw(binding)
+    if action == "execute_organization_operation":
+        if type(payload["host_action"]) is not bool:
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid", "host_action must be a boolean.",
+            )
+        if payload["host_action"] == ("binding" in payload):
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "Organization execution requires either authenticated participant binding or the private Host route.",
+            )
+        request = _require_closed_mapping(
+            payload["request"], {"operation_id", "operation", "input"},
+            location="payload.request",
+        )
+        for key in ("operation_id", "operation"):
+            _require_host_text(request[key], location=f"payload.request.{key}")
+        if not isinstance(request["input"], Mapping):
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization input must be an object.")
+    elif action == "read_organization":
+        request = payload["request"]
+        if (not isinstance(request, Mapping) or "mode" not in request
+            or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials"}
+            or request["mode"] not in {"read", "list", "usage", "inspect", "authorize_communication", "workspace_binding",
+                                       "original_operation", "prepare_operation", "mission_execution", "authorize_execution_control", "calculation_materials"}):
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization read has an invalid closed shape.")
+        if request["mode"] == "calculation_materials":
+            if set(request) != {"mode", "materials"} or "binding" not in payload or not isinstance(request["materials"], list):
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Calculation materials require exact selections and actual participant binding.")
+            for index, material in enumerate(request["materials"]):
+                if not isinstance(material, Mapping) or set(material) not in ({"reference", "identity"}, {"reference", "identity", "include_text"}):
+                    raise MissionInterfaceError("mission_host_bridge_request_invalid", "Calculation material has an invalid closed shape.")
+                for key in ("reference", "identity"):
+                    _require_host_text(material[key], location=f"payload.request.materials[{index}].{key}")
+                if "include_text" in material and type(material["include_text"]) is not bool:
+                    raise MissionInterfaceError("mission_host_bridge_request_invalid", "Calculation material include_text must be a boolean.")
+        elif request["mode"] in {"workspace_binding", "mission_execution"}:
+            if set(request) != {"mode"} or "binding" in payload:
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "This is a private Host owner read.")
+        elif request["mode"] == "original_operation":
+            if set(request) != {"mode", "id"} or "binding" in payload:
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Original organization recovery is an exact private Host read.")
+            _require_host_text(request["id"], location="payload.request.id")
+        elif request["mode"] == "prepare_operation":
+            if set(request) != {"mode", "request"} or "binding" not in payload:
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization preflight requires its exact operation and actual participant binding.")
+            proposed = _require_closed_mapping(request["request"], {"operation_id", "operation", "input"},
+                                               location="payload.request.request")
+            for key in ("operation_id", "operation"):
+                _require_host_text(proposed[key], location=f"payload.request.request.{key}")
+            if not isinstance(proposed["input"], Mapping):
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization input must be an object.")
+        elif request["mode"] == "authorize_execution_control":
+            if (set(request) != {"mode", "id", "action"} or "binding" not in payload
+                or request["action"] not in {"poll", "write", "interrupt", "terminate", "readOperation"}):
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Execution control authorization requires an exact authenticated target and action.")
+            _require_host_text(request["id"], location="payload.request.id")
+        elif request["mode"] == "authorize_communication":
+            if (set(request) != {"mode", "kind", "id", "effect"}
+                or request["kind"] not in {"participant", "responsibility"}
+                or request["effect"] not in {"communicate", "attention", "inspect"}
+                or "binding" not in payload):
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Communication authorization requires an exact authenticated target and effect.")
+            _require_host_text(request["id"], location="payload.request.id")
+        if "effect" in request and request["mode"] != "authorize_communication":
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization effect is only valid for communication authorization.")
+        if "action" in request and request["mode"] != "authorize_execution_control":
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization control action is only valid for execution authorization.")
+        if "request" in request and request["mode"] != "prepare_operation":
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Nested operations belong only to organization preflight.")
+        if "materials" in request and request["mode"] != "calculation_materials":
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Material selections belong only to calculation-material reads.")
+        if "participant_id" in request:
+            if request["mode"] != "inspect":
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Exact participant filtering belongs only to scoped inspection.")
+            _require_host_text(request["participant_id"], location="payload.request.participant_id")
+    elif action == "original_participant_operation":
+        _require_host_text(payload["operation_id"], location="payload.operation_id")
+    elif action == "execute_participant_semantic_operation":
+        if "operation_id" in payload:
+            _require_host_text(payload["operation_id"], location="payload.operation_id")
+        payload["request"] = deep_thaw(validate_semantic_request(payload["request"]))
+        if payload["request"]["operation"] == "checkpoint":
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "Participant scientific operations do not terminate a global Executive Epoch.",
+            )
+    elif action == "execute_participant_research_read":
+        payload["request"] = deep_thaw(validate_research_read_request(payload["request"]))
+    elif action == "capture_participant_material_observation":
+        if not isinstance(payload["observation"], Mapping):
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Participant observation must be an object.")
+    elif action == "execute_participant_formal_attempt":
+        if "operation_id" in payload:
+            _require_host_text(payload["operation_id"], location="payload.operation_id")
+        payload.update(_validate_formal_attempt_payload(payload))
+    elif action in {"issue_participant_formal_grant", "execute_participant_formal", "open_participant_admission_case"}:
+        if "operation_id" in payload:
+            _require_host_text(payload["operation_id"], location="payload.operation_id")
+        if not isinstance(payload["request"], Mapping):
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Participant formal request must be an object.")
+        if action == "execute_participant_formal" and not isinstance(payload["grant"], Mapping):
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Participant formal grant must be an object.")
+    if "participant_query_context" in payload:
+        query = payload["participant_query_context"]
+        if (not isinstance(query, Mapping) or set(query) != {"cursor_mac_key"}
+            or not isinstance(query["cursor_mac_key"], str)
+            or _SHA256.fullmatch(query["cursor_mac_key"]) is None):
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Private participant query context has an invalid closed shape.")
+
+
 def _parse_host_bridge_request(
     value: Mapping[str, Any],
     *,
@@ -4068,7 +4389,37 @@ def _parse_host_bridge_request(
             f"payload for {action} has the wrong closed shape.",
         )
     payload = deep_thaw(raw_payload)
-    if action == "authorize_executive_epoch":
+    if action in {"prepare_recovery_source", "read_recovery_source", "reconcile_recovery_source"}:
+        recovery = _require_closed_mapping(
+            payload["request"], {"operation_id", "mission_id", "expected_release_sha", "expected_workspace_root_identity", "protected_cut", "protected_position"},
+            location="payload.request",
+        )
+        _require_host_text(recovery["operation_id"], location="payload.request.operation_id")
+        if recovery["mission_id"] != mission_id:
+            raise MissionInterfaceError("mission_host_bridge_binding_mismatch", "Recovery source Mission differs from bridge binding.")
+        if (not isinstance(recovery["expected_release_sha"], str)
+            or _FULL_GIT_COMMIT.fullmatch(recovery["expected_release_sha"]) is None
+            or not isinstance(recovery["expected_workspace_root_identity"], str)
+            or _SHA256.fullmatch(recovery["expected_workspace_root_identity"]) is None):
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "Recovery source requires exact selected release and workspace identities.")
+        if recovery["protected_cut"] is not None:
+            cut = _validate_recovery_source_cut(recovery["protected_cut"])
+            if cut["source_root_identity"] != recovery["expected_workspace_root_identity"]:
+                raise MissionInterfaceError("mission_host_bridge_binding_mismatch", "Protected cut belongs to another workspace.")
+        if recovery["protected_position"] is not None:
+            position = _require_closed_mapping(
+                recovery["protected_position"], {"project_commit", "root_digest", "source_root_identity"},
+                location="payload.request.protected_position",
+            )
+            if (type(position["project_commit"]) is not int or not 0 <= position["project_commit"] < 1 << 53
+                or not isinstance(position["root_digest"], str) or _SHA256.fullmatch(position["root_digest"]) is None
+                or position["source_root_identity"] != recovery["expected_workspace_root_identity"]):
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Protected historical position has an invalid exact binding.")
+            if recovery["protected_cut"] is not None and any(recovery["protected_cut"][key] != value for key, value in position.items()):
+                raise MissionInterfaceError("mission_host_bridge_binding_mismatch", "Protected recovery cut and historical position disagree.")
+    elif action in _PARTICIPANT_BRIDGE_ACTIONS:
+        _validate_participant_bridge_payload(action, payload)
+    elif action == "authorize_executive_epoch":
         payload["expected_cut"] = _validate_host_store_cut(
             payload["expected_cut"], location="payload.expected_cut"
         )
@@ -4304,12 +4655,24 @@ def _dispatch_host_bridge_attempt(
     checkpoint_source_finalized: Callable[
         [str, int, CheckpointSourceHandoffResult], None
     ] | None = None,
+    recovery_source_acquired: Callable[[Mapping[str, Any]], None] | None = None,
+    recovery_source_finalized: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> Mapping[str, Any]:
     """Run one complete owner operation against a freshly opened facade."""
 
     attempt_payload = deep_thaw(payload)
-    read_setup = action == "execute_research_read" or (
-        action == "execute_semantic_operation"
+    if (action in {"prepare_recovery_source", "read_recovery_source", "reconcile_recovery_source"}
+        and attempt_payload["request"]["expected_release_sha"] != _read_owner_release_commit()):
+        raise MissionInterfaceError(
+            "mission_host_bridge_binding_mismatch",
+            "Recovery source request differs from the executing installed release.",
+        )
+    read_setup = action in {
+        "execute_research_read", "execute_participant_research_read",
+        "read_organization", "participant_orientation", "original_participant_operation",
+        "read_recovery_source",
+    } or (
+        action in {"execute_semantic_operation", "execute_participant_semantic_operation"}
         and attempt_payload["request"]["operation"] in {"retrieve", "orient"}
     )
     with ExitStack() as setup_scope:
@@ -4342,7 +4705,9 @@ def _dispatch_host_bridge_attempt(
         if failure_stage is not None:
             failure_stage["stage"] = "host_binding"
         binding = attempt_payload.get("binding")
-        if isinstance(binding, Mapping) and action != "capture_native_material_observation":
+        if (isinstance(binding, Mapping)
+            and action != "capture_native_material_observation"
+            and action not in _PARTICIPANT_BRIDGE_ACTIONS):
             with operation_timing_stage("host_binding"), mission_fence_diagnostic_stage(
                 "host_binding" if action == "fence_mission" else None
             ):
@@ -4365,69 +4730,81 @@ def _dispatch_host_bridge_attempt(
             )
     if failure_stage is not None:
         failure_stage["stage"] = "owner_execution"
-    if action == "execute_formal_attempt":
+    if action in {"execute_formal_attempt", "execute_participant_formal_attempt"}:
         assert isinstance(binding, Mapping)
-        authority = interface._direct_epoch_authority(  # noqa: SLF001
-            str(binding["executiveEpochId"])
-        )
-        if authority is None:
-            raise MissionInterfaceError(
-                "mission_host_bridge_binding_mismatch",
-                "Formal execution requires the exact active direct Executive Epoch.",
+        def execute_attempt() -> Mapping[str, Any]:
+            authority = (
+                interface._participant_authority(binding)  # noqa: SLF001
+                if action == "execute_participant_formal_attempt"
+                else interface._direct_epoch_authority(str(binding["executiveEpochId"]))  # noqa: SLF001
             )
-        runtime_payload = attempt_payload["runtime"]
-        runtime = FormalAttemptRuntimeFacts(
-            release_root=Path(runtime_payload["release_root"]),
-            release_commit=str(runtime_payload["release_commit"]),
-            state_root=Path(runtime_payload["state_root"]),
-            codex_executable=Path(runtime_payload["codex_executable"]),
-            codex_home=Path(runtime_payload["codex_home"]),
-            outer_containment_id=str(runtime_payload["outer_containment_id"]),
-            trusted_mcp_server_ids=tuple(runtime_payload["trusted_mcp_server_ids"]),
-            trusted_app_ids=tuple(runtime_payload["trusted_app_ids"]),
-            polling_cadence_seconds=float(
-                runtime_payload["polling_cadence_seconds"]
-            ),
-        )
-        control = FormalAttemptControl()
-        previous_handlers: dict[int, Any] = {}
+            if authority is None:
+                raise MissionInterfaceError(
+                    "mission_host_bridge_binding_mismatch",
+                    "Formal execution requires the exact current authenticated research authority.",
+                )
+            runtime_payload = attempt_payload["runtime"]
+            runtime = FormalAttemptRuntimeFacts(
+                release_root=Path(runtime_payload["release_root"]),
+                release_commit=str(runtime_payload["release_commit"]),
+                state_root=Path(runtime_payload["state_root"]),
+                codex_executable=Path(runtime_payload["codex_executable"]),
+                codex_home=Path(runtime_payload["codex_home"]),
+                outer_containment_id=str(runtime_payload["outer_containment_id"]),
+                trusted_mcp_server_ids=tuple(runtime_payload["trusted_mcp_server_ids"]),
+                trusted_app_ids=tuple(runtime_payload["trusted_app_ids"]),
+                polling_cadence_seconds=float(
+                    runtime_payload["polling_cadence_seconds"]
+                ),
+            )
+            control = FormalAttemptControl()
+            previous_handlers: dict[int, Any] = {}
 
-        def handle_control(signum: int, _frame: Any) -> None:
-            if signum == getattr(signal, "SIGUSR2", None):
-                control.request_force_stop()
-            else:
-                control.request_cancel()
+            def handle_control(signum: int, _frame: Any) -> None:
+                if signum == getattr(signal, "SIGUSR2", None):
+                    control.request_force_stop()
+                else:
+                    control.request_cancel()
 
-        control_signals = [signal.SIGINT, signal.SIGTERM]
-        explicit_force_signal = getattr(signal, "SIGUSR2", None)
-        if explicit_force_signal is not None:
-            control_signals.append(explicit_force_signal)
-        try:
-            adapter = build_formal_attempt_adapter(  # noqa: SLF001
-                cas=interface._cas,
-                runtime=runtime,
+            control_signals = [signal.SIGINT, signal.SIGTERM]
+            explicit_force_signal = getattr(signal, "SIGUSR2", None)
+            if explicit_force_signal is not None:
+                control_signals.append(explicit_force_signal)
+            try:
+                adapter = build_formal_attempt_adapter(  # noqa: SLF001
+                    cas=interface._cas,
+                    runtime=runtime,
+                )
+                for signum in control_signals:
+                    previous_handlers[int(signum)] = signal.getsignal(signum)
+                    signal.signal(signum, handle_control)
+                request = attempt_payload["request"]
+                result = execute_formal_attempt_operation(
+                    interface._store,  # noqa: SLF001
+                    cas=interface._cas,  # noqa: SLF001
+                    authority=authority,
+                    adapter=adapter,
+                    runtime=runtime,
+                    selected_bet_sha256=str(request["selected_bet_sha256"]),
+                    correction_basis=request["correction_basis"],
+                    lease=interface._writer_lease(),  # noqa: SLF001
+                    control=control,
+                )
+            except (FormalAttemptBridgeError, ResearchAttemptAdapterError) as exc:
+                raise MissionInterfaceError(exc.code, str(exc)) from exc
+            finally:
+                for signum, handler in previous_handlers.items():
+                    signal.signal(signum, handler)
+            return result.to_payload()
+
+        if action == "execute_participant_formal_attempt":
+            return interface._execute_participant_effect(  # noqa: SLF001
+                "participant_formal_attempt",
+                {"request": attempt_payload["request"], "runtime": attempt_payload["runtime"]},
+                binding=binding, operation_id=attempt_payload.get("operation_id"),
+                execute=execute_attempt,
             )
-            for signum in control_signals:
-                previous_handlers[int(signum)] = signal.getsignal(signum)
-                signal.signal(signum, handle_control)
-            request = attempt_payload["request"]
-            result = execute_formal_attempt_operation(
-                interface._store,  # noqa: SLF001
-                cas=interface._cas,  # noqa: SLF001
-                authority=authority,
-                adapter=adapter,
-                runtime=runtime,
-                selected_bet_sha256=str(request["selected_bet_sha256"]),
-                correction_basis=request["correction_basis"],
-                lease=interface._writer_lease(),  # noqa: SLF001
-                control=control,
-            )
-        except (FormalAttemptBridgeError, ResearchAttemptAdapterError) as exc:
-            raise MissionInterfaceError(exc.code, str(exc)) from exc
-        finally:
-            for signum, handler in previous_handlers.items():
-                signal.signal(signum, handler)
-        return result.to_payload()
+        return execute_attempt()
 
     method_name = str(_HOST_BRIDGE_ACTIONS[action]["owner_method"])
     method = getattr(interface, method_name, None)
@@ -4437,7 +4814,53 @@ def _dispatch_host_bridge_attempt(
             f"MissionInterface.{method_name} is unavailable.",
             missing_owner_primitives=(method_name,),
         )
-    if action == "execute_semantic_operation":
+    if action == "prepare_recovery_source":
+        result = method(attempt_payload["request"], **{
+            key: callback for key, callback in (
+                ("recovery_source_acquired", recovery_source_acquired),
+                ("recovery_source_cancelled", checkpoint_source_cancelled),
+                ("recovery_source_progress", checkpoint_source_progress),
+                ("recovery_source_finalized", recovery_source_finalized),
+            ) if callback is not None
+        })
+    elif action in {"read_recovery_source", "reconcile_recovery_source"}:
+        result = method(attempt_payload["request"])
+    elif action == "read_organization":
+        result = method(attempt_payload["request"], binding=binding)
+    elif action == "execute_organization_operation":
+        result = method(
+            attempt_payload["request"], binding=binding,
+            host_action=attempt_payload["host_action"],
+        )
+    elif action == "participant_orientation":
+        result = method(binding=binding)
+    elif action == "original_participant_operation":
+        result = method(attempt_payload["operation_id"], binding=binding)
+    elif action == "issue_participant_formal_grant":
+        result = method(attempt_payload["request"], binding=binding)
+    elif action == "open_participant_admission_case":
+        result = method(attempt_payload["request"], binding=binding,
+                        **({"operation_id": attempt_payload["operation_id"]} if "operation_id" in attempt_payload else {}))
+    elif action == "execute_participant_formal":
+        result = method(attempt_payload["request"], grant=attempt_payload["grant"], binding=binding,
+                        **({"operation_id": attempt_payload["operation_id"]} if "operation_id" in attempt_payload else {}))
+    elif action in {"execute_participant_semantic_operation", "execute_participant_research_read"}:
+        participant_options: dict[str, Any] = {"binding": binding}
+        if "operation_id" in attempt_payload:
+            participant_options["operation_id"] = attempt_payload["operation_id"]
+        if "participant_query_context" in attempt_payload:
+            participant_options["participant_query_context"] = attempt_payload["participant_query_context"]
+        with operation_timing_stage("semantic_dispatch"):
+            result = method(attempt_payload["request"], **participant_options)
+    elif action == "capture_participant_material_observation":
+        try:
+            result = method(attempt_payload["observation"], binding=binding)
+        except (WorkspaceIntegrityError, IntegrityFreeze) as exc:
+            raise MissionInterfaceError(
+                "mission_shared_integrity_failure",
+                "Participant material capture detected shared Store/CAS integrity loss.",
+            ) from exc
+    elif action == "execute_semantic_operation":
         owner_options: dict[str, Any] = {
             "executive_epoch_id": binding["executiveEpochId"],
         }
@@ -4571,12 +4994,15 @@ def _dispatch_host_bridge_attempt(
             "mission_host_bridge_result_invalid",
             f"MissionInterface.{method_name} returned no result object.",
         )
-    if action == "execute_semantic_operation":
+    if action in {"execute_semantic_operation", "execute_participant_semantic_operation"}:
         return deep_thaw(
             validate_semantic_result(attempt_payload["request"]["operation"], result)
         )
     if action == "execute_research_read":
         return deep_thaw(validate_research_read_result(result))
+    if action == "execute_participant_research_read":
+        from research_core.mission_operation_contract import validate_participant_research_read_result
+        return deep_thaw(validate_participant_research_read_result(result))
     return deep_thaw(result)
 
 
@@ -4710,6 +5136,7 @@ def _run_host_bridge(
     checkpoint_source_cancelled: Callable[[], bool] | None = None,
     checkpoint_source_progress: Callable[[str, int, int], None] | None = None,
     checkpoint_source_finalizer: dict[str, Any] | None = None,
+    recovery_source_acquired: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> Mapping[str, Any]:
     if owner_failure_diagnostic is not None:
         owner_failure_diagnostic.clear()
@@ -4735,6 +5162,7 @@ def _run_host_bridge(
                     checkpoint_source_cancelled=checkpoint_source_cancelled,
                     checkpoint_source_progress=checkpoint_source_progress,
                     checkpoint_source_finalizer=checkpoint_source_finalizer,
+                    recovery_source_acquired=recovery_source_acquired,
                     owner_failure_diagnostic=(
                         owner_failure_diagnostic
                         if raw.get("include_owner_failure_diagnostic", False) else None
@@ -4758,6 +5186,7 @@ def _run_validated_host_bridge(
     checkpoint_source_cancelled: Callable[[], bool] | None = None,
     checkpoint_source_progress: Callable[[str, int, int], None] | None = None,
     checkpoint_source_finalizer: dict[str, Any] | None = None,
+    recovery_source_acquired: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> Mapping[str, Any]:
     if action == "validate_semantic_request":
         # Pure schema/cross-field validation above deliberately precedes opening
@@ -4796,6 +5225,7 @@ def _run_validated_host_bridge(
             payload=payload,
             observer=capture_observer,
             failure_stage=failure_stage,
+            recovery_source_acquired=recovery_source_acquired,
             **{
                 name: callback for name, callback in (
                     ("checkpoint_source_acquired", checkpoint_source_acquired),
@@ -4936,6 +5366,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             checkpoint_handlers[int(signum)] = signal.signal(signum, cancel_source)
         response_notifier()
 
+    def recovery_acquired(result: Mapping[str, Any]) -> None:
+        nonlocal checkpoint_responded
+        if checkpoint_responded or response_path is None or response_notifier is None:
+            raise ValueError("recovery source response milestone is not available")
+        validated = _require_closed_mapping(
+            result, {"operation_id", "status", "recovery_cut"}, location="recovery_source_acquired",
+        )
+        _require_host_text(validated["operation_id"], location="recovery_source_acquired.operation_id")
+        if validated["status"] != "acquired":
+            raise ValueError("recovery source acquisition status is invalid")
+        _validate_recovery_source_cut(validated["recovery_cut"])
+        _emit(_result(
+            status="ok", verb="host-bridge", summary="Protected recovery source acquired.",
+            data=deep_thaw(validated), warnings=result_warnings,
+        ), output_format, response_path=response_path)
+        checkpoint_responded = True
+
+        def cancel_source(_signum: int, _frame: Any) -> None:
+            nonlocal checkpoint_cancelled
+            checkpoint_cancelled = True
+
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR2):
+            checkpoint_handlers[int(signum)] = signal.signal(signum, cancel_source)
+        response_notifier()
+
     def emit(payload: Mapping[str, Any]) -> None:
         # Private bridge metadata is separate from the scientific result. Readers
         # may observe it, but the Host never adds it to an agent's answer bytes.
@@ -5031,6 +5486,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report_preparation_progress("transition_prepare", 1, 1)
         elif verb == "owner-open-store-root6-runtime":
             data = _run_owner_open_store_root6_runtime(arguments, options)
+        elif verb in {"owner-prepare-stopped-schema13-transition", "owner-transition-stopped-schema13"}:
+            data = _run_owner_stopped_schema13(arguments, options,
+                prepare=verb == "owner-prepare-stopped-schema13-transition")
         elif verb == "owner-recover-checkpoint-source":
             data = _run_owner_recover_checkpoint_source(arguments, options)
         elif verb == "host-bridge":
@@ -5043,6 +5501,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "checkpoint_source_cancelled": lambda: checkpoint_cancelled,
                     "checkpoint_source_progress": progress_notifier,
                     "checkpoint_source_finalizer": checkpoint_source_finalizer,
+                    "recovery_source_acquired": recovery_acquired,
                 } if response_notifier is not None else {}),
             )
         else:

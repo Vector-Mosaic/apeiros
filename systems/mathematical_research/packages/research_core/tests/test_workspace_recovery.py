@@ -128,7 +128,10 @@ from research_core.workspace_store import (  # noqa: E402
     WorkspaceIntegrityError,
     WorkspaceStore,
 )
-from research_core_test_support import resolve_verified_test_source_commit  # noqa: E402
+from research_core_test_support import (  # noqa: E402
+    TestSourceBindingError,
+    resolve_verified_test_source_commit,
+)
 
 
 def digest(value: bytes | str) -> str:
@@ -7294,6 +7297,70 @@ class StagingSchema9ImportTests(unittest.TestCase):
         self.assertFalse(
             (portable.parent / f"{backup.manifest.backup_id}.schema10").exists()
         )
+
+
+class SourceBundleBindingTests(unittest.TestCase):
+    def test_build_outputs_do_not_exempt_committed_or_unknown_source(self) -> None:
+        from remote_compute.models import canonical_json_bytes as source_json_bytes
+        from remote_compute.source import SOURCE_MANIFEST_SCHEMA_VERSION
+
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = Path(temporary)
+            source = bundle / "source"
+            source.mkdir()
+            output_root = "systems/workstation_control/services/rh-mission-host/dist"
+            contents = {
+                "source.py": b"committed source\n",
+                f"{output_root}/tracked.js": b"committed member under output root\n",
+            }
+            entries = []
+            for relative, content in contents.items():
+                path = source / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                entries.append({"path": relative, "bytes": len(content),
+                                "sha256": digest(content), "mode": 0o644})
+            commit = "a" * 40
+            manifest = source_json_bytes({
+                "schema_version": SOURCE_MANIFEST_SCHEMA_VERSION,
+                "source_commit": commit,
+                "file_count": len(entries),
+                "unpacked_bytes": sum(len(content) for content in contents.values()),
+                "entries": sorted(entries, key=lambda entry: entry["path"]),
+            })
+            (bundle / "source-manifest.json").write_bytes(manifest)
+            request = {
+                "source_commit": commit,
+                "source_delivery": "exact_pushed_commit_archive",
+                "controller_worktree_included": False,
+                "source_tree_manifest_sha256": digest(manifest),
+                "source_build_output_roots": [output_root],
+            }
+            request_path = bundle / "request.json"
+            request_path.write_bytes(source_json_bytes(request))
+            (source / output_root / "generated.js").write_bytes(b"generated output\n")
+            self.assertEqual(resolve_verified_test_source_commit(source), (commit, True))
+
+            tracked = source / output_root / "tracked.js"
+            tracked.write_bytes(b"changed committed member\n")
+            with self.assertRaises(TestSourceBindingError) as changed_source:
+                resolve_verified_test_source_commit(source)
+            self.assertIn("exit_code=1", str(changed_source.exception))
+            self.assertIn("Committed source file is missing or changed", str(changed_source.exception))
+            tracked.write_bytes(contents[f"{output_root}/tracked.js"])
+
+            unknown = source / "unexpected.py"
+            unknown.write_bytes(b"unlisted source\n")
+            with self.assertRaises(TestSourceBindingError) as unknown_output:
+                resolve_verified_test_source_commit(source)
+            self.assertIn("exit_code=1", str(unknown_output.exception))
+            self.assertIn("unexpected files outside the declared output roots", str(unknown_output.exception))
+            unknown.unlink()
+
+            request["source_build_output_roots"] = ["systems"]
+            request_path.write_bytes(source_json_bytes(request))
+            with self.assertRaisesRegex(TestSourceBindingError, "exact known outputs"):
+                resolve_verified_test_source_commit(source)
 
 
 if __name__ == "__main__":

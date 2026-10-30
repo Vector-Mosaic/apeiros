@@ -2,7 +2,7 @@
 
 Raw captures preserve exact source material and completion facts. Evidence
 revisions record independently correctable mathematical interpretation under
-the active direct Executive Epoch. Neither surface changes canonical
+an authenticated participant or legacy direct Executive Epoch. Neither surface changes canonical
 mathematics or invents a Session, Attempt, aggregate acceptance lane, or
 process-local semantic seal.
 """
@@ -25,6 +25,7 @@ from .evidence_store import (
 )
 from .json_support import canonical_json_bytes
 from .mission_executive import DirectExecutiveEpochAuthority
+from .participant_authority import ParticipantAuthority, authority_store_kwargs
 from .research_model import deep_freeze, deep_thaw
 from .workspace_store import (
     CommandOutcome,
@@ -497,12 +498,20 @@ def commit_raw_capture(
     lease: WriterLease,
     actor: str,
     command_id: str | None = None,
+    participant_authority: ParticipantAuthority | None = None,
 ) -> CommandOutcome:
     """Install exact artifacts and commit one immutable factual capture."""
 
     if type(record) is not RawCaptureRecord:
         raise TypeError("commit_raw_capture requires an exact RawCaptureRecord")
     record.verify_prepared()
+    if participant_authority is not None:
+        if type(participant_authority) is not ParticipantAuthority:
+            raise TypeError("raw capture requires exact participant authority")
+        participant_authority.verify_integrity()
+        if (participant_authority.project_id != record.project_id
+                or participant_authority.mission_id != record.mission_id):
+            raise ValueError("raw capture participant targets another Mission or project")
     if store.project_id != record.project_id:
         raise ValueError("raw capture targets another project")
     expected_blobs = _raw_capture_expected_blobs(record)
@@ -546,6 +555,7 @@ def commit_raw_capture(
             lease=lease,
             command_id=normalized_command_id,
             actor=normalized_actor,
+            **authority_store_kwargs(participant_authority),
         )
         for expected in expected_blobs:
             cas.verify_record(expected)
@@ -597,6 +607,7 @@ def commit_raw_capture(
         lease=lease,
         command_id=normalized_command_id,
         actor=normalized_actor,
+        **authority_store_kwargs(participant_authority),
     )
 
 
@@ -787,7 +798,7 @@ class EvidenceMeaningRecord:
     expected_head_revision: int | None
     expected_head_payload_digest: str | None
     expected_dependency_heads: Mapping[str, tuple[int, str]]
-    _authority: DirectExecutiveEpochAuthority | None = field(
+    _authority: DirectExecutiveEpochAuthority | ParticipantAuthority | None = field(
         default=None, repr=False, compare=False
     )
 
@@ -855,9 +866,9 @@ class EvidenceMeaningRecord:
         if self.payload_digest != _sha256(self.evidence.to_payload()):
             raise ValueError("Evidence meaning payload digest is stale")
         if self._authority is not None:
-            if type(self._authority) is not DirectExecutiveEpochAuthority:
+            if type(self._authority) not in (DirectExecutiveEpochAuthority, ParticipantAuthority):
                 raise TypeError(
-                    "Evidence meaning requires direct Executive Epoch authority"
+                    "Evidence meaning requires an authenticated Mission scientific authority"
                 )
             self._authority.verify_integrity()
 
@@ -905,7 +916,7 @@ def _optional_strings(values: Sequence[str], label: str) -> tuple[str, ...]:
 
 def prepare_evidence_meaning(
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     evidence_id: str,
     statement: str,
     exact_scope: str,
@@ -931,10 +942,10 @@ def prepare_evidence_meaning(
     security_classification: str = "workspace_internal",
     retention: str = "mission_evidence_meaning",
 ) -> EvidenceMeaningRecord:
-    """Prepare one sparse Evidence meaning under current executive authority."""
+    """Prepare one sparse Evidence meaning under authenticated scientific authority."""
 
-    if type(authority) is not DirectExecutiveEpochAuthority:
-        raise TypeError("Evidence meaning requires direct Executive Epoch authority")
+    if type(authority) not in (DirectExecutiveEpochAuthority, ParticipantAuthority):
+        raise TypeError("Evidence meaning requires an authenticated Mission scientific authority")
     authority.verify_integrity()
     if (expected_head_revision is None) != (expected_head_payload_digest is None):
         raise ValueError("expected Evidence head revision and digest travel together")
@@ -1063,6 +1074,7 @@ def commit_evidence_meaning(
         expected_canonical_authority_digest=(
             record._authority.canonical_authority_digest
         ),
+        **authority_store_kwargs(record._authority),
     )
 
 
@@ -1147,7 +1159,7 @@ class CaptureScopeAnnotationRecord:
     created_actor: str | None = None
     created_epoch_id: str | None = None
     created_at: str | None = None
-    _authority: DirectExecutiveEpochAuthority | None = field(
+    _authority: DirectExecutiveEpochAuthority | ParticipantAuthority | None = field(
         default=None, repr=False, compare=False
     )
 
@@ -1188,9 +1200,9 @@ class CaptureScopeAnnotationRecord:
             )
             if self.revision != expected_revision:
                 raise ValueError("capture annotation revision authority is stale")
-            if type(self._authority) is not DirectExecutiveEpochAuthority:
+            if type(self._authority) not in (DirectExecutiveEpochAuthority, ParticipantAuthority):
                 raise TypeError(
-                    "capture annotation requires direct Executive Epoch authority"
+                    "capture annotation requires an authenticated Mission scientific authority"
                 )
             self._authority.verify_integrity()
 
@@ -1210,13 +1222,13 @@ class CaptureScopeAnnotationRecord:
         if type(self) is not CaptureScopeAnnotationRecord:
             raise ValueError("capture annotation subclasses have no authority")
         if self._authority is None:
-            raise ValueError("annotation commit requires prepared executive judgment")
+            raise ValueError("annotation commit requires prepared scientific judgment")
         self.__post_init__()
 
 
 def prepare_capture_scope_annotation(
     *,
-    authority: DirectExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     annotation_id: str,
     capture_id: str,
     exact_scope: Mapping[str, Any],
@@ -1227,8 +1239,8 @@ def prepare_capture_scope_annotation(
 ) -> CaptureScopeAnnotationRecord:
     """Prepare the optional exact-scope neutral-material annotation."""
 
-    if type(authority) is not DirectExecutiveEpochAuthority:
-        raise TypeError("capture annotation requires direct Executive Epoch authority")
+    if type(authority) not in (DirectExecutiveEpochAuthority, ParticipantAuthority):
+        raise TypeError("capture annotation requires an authenticated Mission scientific authority")
     authority.verify_integrity()
     scope = _require_json_mapping(exact_scope, "annotation exact_scope")
     semantic_payload = {
@@ -1284,6 +1296,7 @@ def commit_capture_scope_annotation(
         expected_canonical_authority_digest=(
             record._authority.canonical_authority_digest
         ),
+        **authority_store_kwargs(record._authority),
     )
 
 
@@ -1309,7 +1322,9 @@ def read_capture_scope_annotation(
         expected_head_payload_digest=None,
         dependency_heads={},
         created_actor=str(stored["created_actor"]),
-        created_epoch_id=str(stored["created_epoch_id"]),
+        created_epoch_id=(
+            None if stored["created_epoch_id"] is None else str(stored["created_epoch_id"])
+        ),
         created_at=str(stored["created_at"]),
     )
 

@@ -258,12 +258,13 @@ indefinite substantive pursuit. The
 [succession cases](Mission_Organization/Succession_Cases.md) develop this
 lifecycle; the Host applies its actual execution consequences.
 
-The current nine-operation console and root-only semantic permissions remain
-accurate current contracts at [Contracts](Contracts.md); they are not the
-selected future set of role-scoped permissions. Likewise, a current
-`record_branch` call is not an investigation appointment. Concrete operation
-and schema design must realize the accepted meanings without inventing a new
-generic adoption authority over existing scientific owners.
+The previously deployed nine-operation console uses root-only semantic
+permissions. The participant implementation under qualification adds current
+responsibility and scoped permission checks through the shared owners;
+[Contracts](Contracts.md) distinguishes these source paths from the deployed
+release. A `record_branch` call is not an investigation appointment in either
+arrangement. Concrete operations must realize the accepted meanings without
+inventing a generic adoption authority over existing scientific owners.
 
 ## Effective succession while mathematics develops
 
@@ -380,24 +381,7 @@ per-role epoch or a new scientific beginning after every interruption.
 
 ## Selected meaning, current realization and remaining decisions
 
-The behavioral target establishes enduring responsibilities, substantive
-autonomy and integration, independent participant lifetimes, direct attributed
-contribution, scoped shared maintenance, effective succession and affected-scope
-reconciliation. Its applying account selects role permissions, scientific-write
-boundaries, assignment establishment and bounded launch, revision and withdrawal,
-and custody, control, retirement and faithful pause/recovery through continuing
-owners. Concrete inspection, information arrival and timely-attention handling
-are also selected, including direct access beyond selected reports and supported
-presentation without an implied cancellation power. Their agent-callable
-operations, source connections, actual native input behavior and focused
-qualification remain implementation work. Automatic ordinary-capacity continuation is selected; its supported
-wake mechanism, operational-state enforcement and the replacement backup-source
-trigger remain applying work. Whether particular calculations or unaffected
-participants continue during a differently scoped account outage remains an
-actual policy question, not an implicit blanket stop or continuation rule. The
-design does not select N, models, account/budget changes, resource allocation, scheduling ratios
-or a fixed replacement cadence. Always-on responsibility means useful sustained
-mathematical work and responsiveness, not mandatory busy polling.
+[Private operational or separate-project material omitted.]
 
 Actual concurrent execution is limited by the selected resources and must
 account for memory, computation, I/O and other useful work. Shared storage can
@@ -418,11 +402,14 @@ runtime convenience. Mechanism and focused qualification must demonstrate the
 properties claimed, including across failed startup, late outcomes and Host
 recovery.
 
-Current source supplies useful scientific owners, exact history, retrieval,
-custody and operation recovery. It also contains a single nonterminal Mission
-Executive Epoch, root-only mutation and native lifetime constraints. Their
-continued existence is neither proof of this target nor precedence over it.
-The status, contract and behavior owners retain those factual distinctions.
+The previously deployed opening release supplies useful scientific owners,
+exact history, retrieval, custody and operation recovery through a single
+nonterminal Mission Executive Epoch. The new participant source is being
+qualified against this target; retained historical readers and compatibility
+paths do not supply new participants' authority. Source implementation,
+qualification and production activation remain separate facts at the status,
+contract and behavior owners. Neither retained code nor installation alone
+establishes the target behavior.
 
 Documentation promotion does not change live role authority, create agents,
 alter scientific records or deploy a new runtime. Subsequent implementation

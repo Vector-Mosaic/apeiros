@@ -1,0 +1,461 @@
+"""Pure owner cases; persistence/crash replay is exercised by Store tests."""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import unittest
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+if str(PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_ROOT))
+
+from research_core.mission_organization import (  # noqa: E402
+    OrganizationError, OrganizationState, authorize_communication, authorize_execution_control, authorize_inspection,
+    authorize_participant, authorize_participant_custody,
+    authorize_scientific_effect, derive_organization_operation,
+    bootstrap_context_scopes, derive_context_entrustment,
+    organization_document_digest, role1_responsibility_id,
+)
+from research_core.research_model import deep_thaw  # noqa: E402
+
+
+class OrganizationHarness:
+    def __init__(self):
+        self.records = {}
+        self.serial = 0
+        self.mission_id = "mission.organization-test"
+
+    @property
+    def state(self):
+        return OrganizationState(self.mission_id, self.records)
+
+    def expected(self, kind, identity):
+        item = self.state.read(kind, identity)
+        return {"expected_revision": item["revision"], "expected_payload_digest": item["payload_digest"]}
+
+    def apply(self, operation, value, binding=None, *, host=False):
+        self.serial += 1
+        request = {"operation_id": f"operation.{self.serial}", "operation": operation, "input": value}
+        change = derive_organization_operation(self.state, request, binding, host)
+        for write in change.writes:
+            prior = self.records.get((write.record_kind, write.record_id))
+            assert write.expected_revision == (None if prior is None else prior["revision"])
+            assert write.expected_payload_digest == (None if prior is None else prior["payload_digest"])
+        for write in change.writes:
+            self.records[(write.record_kind, write.record_id)] = {
+                "revision": 1 if write.expected_revision is None else write.expected_revision + 1,
+                "payload_digest": organization_document_digest(write.document),
+                "document": write.document,
+            }
+        return deep_thaw(change.result)
+
+    def materialize(self, launch_id):
+        dispatch = f"dispatch.{launch_id}"
+        self.apply("authorize_dispatch", {"launch_id": launch_id, **self.expected("launch", launch_id), "dispatch_id": dispatch}, host=True)
+        result = self.apply("bind_materialization", {
+            "launch_id": launch_id, "dispatch_id": dispatch,
+            "execution_id": f"execution.{launch_id}", "native_thread_id": f"native.{launch_id}",
+        }, host=True)
+        binding = {key: result[key] for key in ("participant_id", "execution_id", "native_thread_id")}
+        self.apply("report_execution", {**binding, "execution_state": "running"}, host=True)
+        return binding
+
+    def bootstrap(self, scopes=()):
+        self.apply("bootstrap", {"participant_id": "p.role1", "launch_id": "l.role1", "mandate": "Resolve RH through sustained scientific work.", "maintenance_scopes": list(scopes)}, host=True)
+        return self.materialize("l.role1")
+
+    def investigation(self, role1, identity="investigation.a", scopes=()):
+        self.apply("establish_investigation", {
+            "investigation_id": identity, "mandate": "Investigate a mathematical obstruction.",
+            "participant_id": "p." + identity, "launch_id": "l." + identity,
+            "maintenance_scopes": list(scopes), "routine_succession": True,
+        }, role1)
+        return self.materialize("l." + identity)
+
+    def assignment(self, actor, responsibility_id="investigation.a", identity="assignment.a", *, parent=None, role="researcher", formal_scope=None, materialize=True):
+        value = {
+            "assignment_id": identity, "responsibility_id": responsibility_id,
+            "parent_assignment_id": parent, "role": role, "instructions": "Examine the stated question and preserve the actual result.",
+            "participant_id": "p." + identity, "launch_id": "l." + identity, "routine_succession": True,
+        }
+        if formal_scope is not None:
+            value["formal_scope"] = formal_scope
+        self.apply("assign_work", value, actor)
+        return self.materialize("l." + identity) if materialize else value
+
+    def successor(self, actor, kind, identity, suffix="next", *, transfer=True):
+        old_holder = self.state.read(kind, identity)["document"]["current_holder_participant_id"]
+        self.apply("prepare_successor", {
+            "target_kind": kind, "target_id": identity, **self.expected(kind, identity),
+            "participant_id": "p." + suffix, "launch_id": "l." + suffix,
+        }, actor)
+        successor = self.materialize("l." + suffix)
+        if transfer:
+            self.apply("transfer_responsibility", {
+                "target_kind": kind, "target_id": identity, **self.expected(kind, identity),
+                "expected_holder_participant_id": old_holder, "successor_participant_id": successor["participant_id"],
+            }, actor)
+        return successor
+
+    def change_state(self, actor, kind, identity, state):
+        return self.apply("set_work_state", {"target_kind": kind, "target_id": identity,
+                          **self.expected(kind, identity), "state": state, "reason": "Consequential revised direction."}, actor)
+
+
+def effect(kind, identity, *, creation=False, treatments=None):
+    return {"organization_effects": [{"owner_kind": kind, "owner_id": identity,
+            "treatment_ids": treatments, "creation": creation}]}
+
+
+def context_shape(mission_id, identity, treatments=(), version=3):
+    document = {"schema_version": version, "kind": "first_class_context", "mission_id": mission_id, "context_id": identity}
+    if version == 3:
+        document["treatments"] = {key: {} for key in treatments}
+    return document
+
+
+def apply_entrustment(harness, change):
+    for write in change.writes:
+        prior = harness.state.read(write.record_kind, write.record_id)
+        assert write.expected_revision == prior["revision"]
+        harness.records[(write.record_kind, write.record_id)] = {
+            "revision": prior["revision"] + 1, "payload_digest": organization_document_digest(write.document), "document": write.document,
+        }
+
+
+class MissionOrganizationTests(unittest.TestCase):
+    def setUp(self):
+        self.h = OrganizationHarness()
+        self.role1 = self.h.bootstrap()
+        self.executive = self.h.investigation(self.role1)
+
+    def denied(self, callable_, code=None):
+        with self.assertRaises(OrganizationError) as caught:
+            callable_()
+        if code:
+            self.assertEqual(code, caught.exception.code)
+
+    def test_actual_native_identity_not_claimed_role_authorizes(self):
+        forged = {**self.executive, "native_thread_id": self.role1["native_thread_id"]}
+        self.denied(lambda: authorize_participant(self.h.state, forged), "mission_participant_binding_mismatch")
+        self.denied(lambda: authorize_participant(self.h.state, {**self.executive, "role": "role1"}), "mission_organization_invalid")
+
+    def test_native_creation_does_not_claim_goal_running(self):
+        value = self.h.assignment(self.executive, materialize=False)
+        self.h.apply("authorize_dispatch", {"launch_id": value["launch_id"], **self.h.expected("launch", value["launch_id"]), "dispatch_id": "d"}, host=True)
+        result = self.h.apply("bind_materialization", {"launch_id": value["launch_id"], "dispatch_id": "d", "execution_id": "e", "native_thread_id": "t"}, host=True)
+        self.assertEqual("continue", result["disposition"])
+        self.assertEqual("not_started", self.h.state.read("participant", value["participant_id"])["document"]["execution_state"])
+
+    def test_unmaterialized_holder_has_no_native_authority(self):
+        value = self.h.assignment(self.executive, materialize=False)
+        self.denied(lambda: authorize_participant(self.h.state, {"participant_id": value["participant_id"], "execution_id": "invented", "native_thread_id": "invented"}))
+
+    def test_separate_investigations_do_not_share_direction_authority(self):
+        other = self.h.investigation(self.role1, "investigation.b")
+        self.denied(lambda: self.h.assignment(other, identity="assignment.cross"), "mission_organization_permission_denied")
+        self.h.assignment(other, responsibility_id="investigation.b", identity="assignment.b")
+        self.denied(lambda: authorize_inspection(self.h.state, self.executive, "responsibility", "investigation.b"))
+        self.assertEqual("role1", authorize_inspection(self.h.state, self.role1, "responsibility", "investigation.b")["role"])
+
+    def test_preparing_successor_can_inspect_but_not_direct(self):
+        successor = self.h.successor(self.role1, "responsibility", "investigation.a", transfer=False)
+        self.assertTrue(authorize_inspection(self.h.state, successor, "responsibility", "investigation.a")["preparing"])
+        self.denied(lambda: self.h.assignment(successor, identity="assignment.early"), "mission_organization_permission_denied")
+        authorize_scientific_effect(self.h.state, successor, "commit_mission_evidence", effect("evidence", "e.preparation", creation=True))
+
+    def test_assignment_and_original_launch_survive_executive_succession(self):
+        pending = self.h.assignment(self.executive, materialize=False)
+        original = self.h.state.read("assignment", pending["assignment_id"])
+        successor = self.h.successor(self.role1, "responsibility", "investigation.a")
+        researcher = self.h.materialize(pending["launch_id"])
+        self.assertEqual(original, self.h.state.read("assignment", pending["assignment_id"]))
+        self.assertTrue(authorize_participant(self.h.state, researcher)["current_holder"])
+        self.denied(lambda: self.h.assignment(self.executive, identity="assignment.stale"), "mission_participant_inactive")
+        self.h.assignment(successor, identity="assignment.successor")
+
+    def test_retired_original_identity_retains_custody_not_maintenance(self):
+        self.h.successor(self.role1, "responsibility", "investigation.a")
+        custody = authorize_participant_custody(self.h.state, self.executive)
+        self.assertEqual("retired", custody["status"])
+        self.denied(lambda: authorize_scientific_effect(self.h.state, self.executive, "commit_mission_evidence", effect("evidence", "e.late", creation=True)))
+        self.denied(lambda: authorize_participant_custody(self.h.state, {**self.executive, "execution_id": "replacement"}))
+
+    def test_withdraw_before_dispatch_preserves_unlaunched_original(self):
+        pending = self.h.assignment(self.executive, materialize=False)
+        self.h.change_state(self.executive, "assignment", pending["assignment_id"], "withdrawn")
+        result = self.h.apply("authorize_dispatch", {"launch_id": pending["launch_id"], **self.h.expected("launch", pending["launch_id"]), "dispatch_id": "d"}, host=True)
+        self.assertEqual(("withheld", "stop"), (result["disposition"], result["work_disposition"]))
+        self.assertEqual("authorized", self.h.state.read("launch", pending["launch_id"])["document"]["state"])
+
+    def test_late_materialization_after_withdraw_is_custodied_and_stopped(self):
+        pending = self.h.assignment(self.executive, materialize=False)
+        self.h.apply("authorize_dispatch", {"launch_id": pending["launch_id"], **self.h.expected("launch", pending["launch_id"]), "dispatch_id": "d"}, host=True)
+        self.h.change_state(self.executive, "assignment", pending["assignment_id"], "withdrawn")
+        value = {"launch_id": pending["launch_id"], "dispatch_id": "d", "execution_id": "e", "native_thread_id": "t"}
+        result = self.h.apply("bind_materialization", value, host=True)
+        self.assertEqual("stop", result["disposition"])
+        before = self.h.state.read("launch", pending["launch_id"])
+        self.h.apply("bind_materialization", value, host=True)
+        self.assertEqual(before, self.h.state.read("launch", pending["launch_id"]))
+        self.denied(lambda: self.h.apply("bind_materialization", {**value, "execution_id": "duplicate"}, host=True), "mission_launch_binding_mismatch")
+
+    def test_withdrawal_does_not_claim_physical_execution_stopped(self):
+        worker = self.h.assignment(self.executive)
+        outcome = self.h.change_state(self.executive, "assignment", "assignment.a", "withdrawn")
+        self.assertEqual("not_established", outcome["execution_effect"])
+        self.assertEqual("running", self.h.state.read("participant", worker["participant_id"])["document"]["execution_state"])
+        self.assertEqual("stop", authorize_participant(self.h.state, worker)["work_disposition"])
+
+    def test_exact_bind_reconciliation_after_transfer_reports_current_disposition(self):
+        successor = self.h.successor(self.role1, "responsibility", "investigation.a")
+        launch = self.h.state.read("launch", "l.next")["document"]
+        value = {key: launch[key] for key in ("dispatch_id", "execution_id", "native_thread_id")}
+        result = self.h.apply("bind_materialization", {"launch_id": "l.next", **value}, host=True)
+        self.assertEqual("continue", result["disposition"])
+        self.h.successor(self.role1, "responsibility", "investigation.a", suffix="later")
+        result = self.h.apply("bind_materialization", {"launch_id": "l.next", **value}, host=True)
+        self.assertEqual("stop", result["disposition"])
+        self.assertEqual("retired", authorize_participant_custody(self.h.state, successor)["status"])
+
+    def test_late_initial_materialization_does_not_resurrect_replaced_holder(self):
+        pending = self.h.assignment(self.executive, materialize=False)
+        self.h.apply("authorize_dispatch", {"launch_id": pending["launch_id"], **self.h.expected("launch", pending["launch_id"]), "dispatch_id": "old-dispatch"}, host=True)
+        self.h.successor(self.executive, "assignment", "assignment.a", suffix="replacement")
+        result = self.h.apply("bind_materialization", {"launch_id": pending["launch_id"], "dispatch_id": "old-dispatch", "execution_id": "old-execution", "native_thread_id": "old-thread"}, host=True)
+        self.assertEqual("stop", result["disposition"])
+        self.assertEqual("retired", self.h.state.read("participant", pending["participant_id"])["document"]["status"])
+
+    def test_one_native_thread_cannot_impersonate_two_participants(self):
+        pending = self.h.assignment(self.executive, materialize=False)
+        self.h.apply("authorize_dispatch", {"launch_id": pending["launch_id"], **self.h.expected("launch", pending["launch_id"]), "dispatch_id": "d"}, host=True)
+        self.denied(lambda: self.h.apply("bind_materialization", {"launch_id": pending["launch_id"], "dispatch_id": "d", "execution_id": "another-execution", "native_thread_id": self.executive["native_thread_id"]}, host=True), "mission_launch_binding_mismatch")
+
+    def test_parent_withdrawal_reaches_helper_dispatch(self):
+        worker = self.h.assignment(self.executive)
+        helper = self.h.assignment(worker, identity="assignment.helper", parent="assignment.a", role="helper", materialize=False)
+        self.h.change_state(self.executive, "assignment", "assignment.a", "withdrawn")
+        result = self.h.apply("authorize_dispatch", {"launch_id": helper["launch_id"], **self.h.expected("launch", helper["launch_id"]), "dispatch_id": "d"}, host=True)
+        self.assertEqual("stop", result["work_disposition"])
+
+    def test_unknown_creation_cannot_become_failed_noncreation(self):
+        pending = self.h.assignment(self.executive, materialize=False)
+        self.denied(lambda: self.h.apply("report_launch_failure", {
+            "launch_id": pending["launch_id"], **self.h.expected("launch", pending["launch_id"]),
+            "noncreation_established": False, "failure": "Reply missing.",
+        }, host=True), "mission_launch_outcome_unresolved")
+
+    def test_proven_noncreation_can_retry_same_logical_launch_with_fresh_dispatch(self):
+        pending = self.h.assignment(self.executive, materialize=False)
+        launch_id = pending["launch_id"]
+        self.h.apply("authorize_dispatch", {"launch_id": launch_id, **self.h.expected("launch", launch_id), "dispatch_id": "d.original"}, host=True)
+        self.h.apply("report_launch_failure", {"launch_id": launch_id, **self.h.expected("launch", launch_id), "noncreation_established": True, "failure": "Native owner established no participant was created."}, host=True)
+        self.denied(lambda: self.h.apply("authorize_dispatch", {"launch_id": launch_id, **self.h.expected("launch", launch_id), "dispatch_id": "d.original"}, host=True))
+        result = self.h.apply("authorize_dispatch", {"launch_id": launch_id, **self.h.expected("launch", launch_id), "dispatch_id": "d.retry"}, host=True)
+        self.assertEqual("dispatch", result["disposition"])
+        self.assertEqual(pending["participant_id"], result["participant_id"])
+
+    def test_changed_work_does_not_inherit_failed_launch_retry_authority(self):
+        pending = self.h.assignment(self.executive, materialize=False)
+        launch_id = pending["launch_id"]
+        self.h.apply("report_launch_failure", {"launch_id": launch_id, **self.h.expected("launch", launch_id), "noncreation_established": True, "failure": "No native creation attempted."}, host=True)
+        self.h.apply("revise_assignment", {"assignment_id": "assignment.a", **self.h.expected("assignment", "assignment.a"), "instructions": "A different consequential question.", "reason": "New mathematical grounds."}, self.executive)
+        self.denied(lambda: self.h.apply("authorize_dispatch", {"launch_id": launch_id, **self.h.expected("launch", launch_id), "dispatch_id": "d.retry"}, host=True), "mission_launch_reauthorization_required")
+
+    def test_store_grant_lookup_does_not_enumerate_organization(self):
+        worker = self.h.assignment(self.executive)
+        self.h.apply("grant_maintenance", {"grant_id": "grant.a", "grantee_kind": "assignment", "grantee_id": "assignment.a",
+            "scope": {"owner_kind": "context", "owner_id": "context:shared", "treatment_ids": ["treatment.a"]}, "reason": "Maintain this treatment."}, self.role1)
+        from collections.abc import Mapping
+
+        class IndexedRecords(Mapping):
+            def __getitem__(inner, key):
+                return self.h.records[key]
+
+            def __len__(inner):
+                return len(self.h.records)
+
+            def __iter__(inner):
+                raise AssertionError("scientific permission scanned all organization heads")
+
+            def maintenance_grant_ids(inner, **scope):
+                self.assertEqual(worker["participant_id"], scope["participant_id"])
+                self.assertEqual("assignment.a", scope["assignment_id"])
+                return ("grant.a",)
+
+        state = OrganizationState(self.h.mission_id, IndexedRecords())
+        authorize_scientific_effect(state, worker, "commit_context_revision", effect("context", "context:shared", treatments=["treatment.a"]))
+
+    def test_revised_assignment_rejects_stale_decision(self):
+        self.h.assignment(self.executive)
+        expected = self.h.expected("assignment", "assignment.a")
+        value = {"assignment_id": "assignment.a", **expected, "instructions": "Investigate the revised question.", "reason": "A finding changed the question."}
+        self.h.apply("revise_assignment", value, self.executive)
+        self.denied(lambda: self.h.apply("revise_assignment", value, self.executive), "mission_organization_conflict")
+
+    def test_exact_grant_is_found_without_agent_selecting_grant_id(self):
+        worker = self.h.assignment(self.executive)
+        self.h.apply("grant_maintenance", {"grant_id": "grant.a", "grantee_kind": "assignment", "grantee_id": "assignment.a",
+            "scope": {"owner_kind": "context", "owner_id": "context:shared", "treatment_ids": ["treatment.a"]}, "reason": "Maintain this treatment."}, self.role1)
+        authorize_scientific_effect(self.h.state, worker, "commit_context_revision", effect("context", "context:shared", treatments=["treatment.a"]))
+        self.denied(lambda: authorize_scientific_effect(self.h.state, worker, "commit_context_revision", effect("context", "context:shared")))
+        self.denied(lambda: authorize_scientific_effect(self.h.state, worker, "commit_context_revision", effect("context", "context:shared", treatments=["treatment.b"])))
+        self.h.successor(self.role1, "responsibility", "investigation.a")
+        authorize_scientific_effect(self.h.state, worker, "commit_context_revision", effect("context", "context:shared", treatments=["treatment.a"]))
+
+    def test_personal_grant_not_inherited_by_assignment_successor(self):
+        worker = self.h.assignment(self.executive)
+        self.h.apply("grant_maintenance", {"grant_id": "grant.personal", "grantee_kind": "participant", "grantee_id": worker["participant_id"],
+            "scope": {"owner_kind": "context", "owner_id": "context:private", "treatment_ids": None}, "reason": "Personal maintained scope."}, self.role1)
+        successor = self.h.successor(self.executive, "assignment", "assignment.a")
+        self.denied(lambda: authorize_scientific_effect(self.h.state, successor, "commit_context_revision", effect("context", "context:private")))
+
+    def test_direct_contribution_does_not_grant_revision_or_strategy(self):
+        worker = self.h.assignment(self.executive)
+        authorize_scientific_effect(self.h.state, worker, "commit_mission_evidence", effect("evidence", "e.new", creation=True))
+        self.denied(lambda: authorize_scientific_effect(self.h.state, worker, "commit_mission_evidence", effect("evidence", "e.new")))
+        self.denied(lambda: authorize_scientific_effect(self.h.state, self.executive, "commit_strategy_revision", effect("strategy", "s.current")))
+        authorize_scientific_effect(self.h.state, self.role1, "commit_strategy_revision", effect("strategy", "s.current"))
+
+    def test_context_creation_does_not_implicitly_grant_maintenance(self):
+        authorize_scientific_effect(self.h.state, self.executive, "commit_context_revision", effect("context", "context:new", creation=True))
+        self.denied(lambda: authorize_scientific_effect(self.h.state, self.executive, "commit_context_revision", effect("context", "context:new")))
+
+    def test_created_scientific_account_entrusts_exact_content_across_succession(self):
+        after = context_shape(self.h.mission_id, "created-context", ["authored"])
+        change = derive_context_entrustment(self.h.state, self.executive, [{"context_id": "created-context", "before": None, "after": after}])
+        self.assertEqual(1, len(change.writes))
+        old = self.h.state.read("responsibility", "investigation.a")["document"]
+        self.assertEqual(old["holder_generation"], change.writes[0].document["holder_generation"])
+        self.assertEqual(old["mandate"], change.writes[0].document["mandate"])
+        apply_entrustment(self.h, change)
+        successor = self.h.successor(self.role1, "responsibility", "investigation.a")
+        authorize_scientific_effect(self.h.state, successor, "commit_scientific_context_publication", effect("context_account", "created-context"))
+        authorize_scientific_effect(self.h.state, successor, "commit_scientific_context_publication", effect("context", "created-context", treatments=["authored"]))
+        self.denied(lambda: authorize_scientific_effect(self.h.state, successor, "commit_scientific_context_publication", effect("context", "created-context", treatments=["someone-elses-treatment"])))
+        self.denied(lambda: authorize_scientific_effect(self.h.state, successor, "commit_scientific_context_publication", effect("context_account", "another-context")))
+
+    def test_intrinsic_account_new_treatment_does_not_acquire_existing_shared_section(self):
+        initial = context_shape(self.h.mission_id, "c", ["own"])
+        apply_entrustment(self.h, derive_context_entrustment(self.h.state, self.executive, [{"context_id": "c", "before": None, "after": initial}]))
+        before = context_shape(self.h.mission_id, "c", ["own", "shared-other"])
+        after = context_shape(self.h.mission_id, "c", ["own", "shared-other", "new-authored"])
+        apply_entrustment(self.h, derive_context_entrustment(self.h.state, self.executive, [{"context_id": "c", "before": before, "after": after}]))
+        authorize_scientific_effect(self.h.state, self.executive, "commit_scientific_context_publication", effect("context", "c", treatments=["new-authored"]))
+        self.denied(lambda: authorize_scientific_effect(self.h.state, self.executive, "commit_scientific_context_publication", effect("context", "c", treatments=["shared-other"])))
+
+    def test_revocable_account_delegation_does_not_become_intrinsic_ownership(self):
+        self.h.apply("grant_maintenance", {"grant_id": "temporary-account", "grantee_kind": "participant", "grantee_id": self.executive["participant_id"],
+            "scope": {"owner_kind": "context_account", "owner_id": "c", "treatment_ids": None}, "reason": "Temporary account review."}, self.role1)
+        before = context_shape(self.h.mission_id, "c", ["other"])
+        after = context_shape(self.h.mission_id, "c", ["other", "new"])
+        change = derive_context_entrustment(self.h.state, self.executive, [{"context_id": "c", "before": before, "after": after}])
+        self.assertEqual((), change.writes)
+        authorize_scientific_effect(self.h.state, self.executive, "commit_scientific_context_publication", effect("context_account", "c"))
+        self.denied(lambda: authorize_scientific_effect(self.h.state, self.executive, "commit_scientific_context_publication", effect("context", "c", creation=True, treatments=["new"])))
+
+    def test_bootstrap_scopes_do_not_follow_exposed_contexts(self):
+        root = context_shape(self.h.mission_id, "root-context", ["root-treatment"])
+        root["exposed_treatments"] = [{"context_id": "other-context", "treatment_id": "outside"}]
+        scopes = bootstrap_context_scopes(self.h.mission_id, [root])
+        self.assertEqual({"root-context"}, {scope["owner_id"] for scope in scopes})
+        self.assertEqual({"context", "context_account"}, {scope["owner_kind"] for scope in scopes})
+
+    def test_legacy_context_creation_entrusts_exact_discrete_owner(self):
+        for version in (1, 2):
+            identity = f"legacy-{version}"
+            after = context_shape(self.h.mission_id, identity, version=version)
+            apply_entrustment(self.h, derive_context_entrustment(self.h.state, self.executive, [{"context_id": identity, "before": None, "after": after}]))
+            authorize_scientific_effect(self.h.state, self.executive, "commit_context_revision", effect("context", identity))
+        self.denied(lambda: authorize_scientific_effect(self.h.state, self.executive, "commit_context_revision", effect("context", "unrelated-legacy")))
+
+    def test_helper_cannot_delegate_even_by_forging_direct_operation(self):
+        researcher = self.h.assignment(self.executive)
+        helper = self.h.assignment(researcher, identity="assignment.helper", parent="assignment.a", role="helper")
+        self.denied(lambda: self.h.assignment(helper, identity="assignment.illegal-child", parent="assignment.helper", role="helper"), "mission_organization_permission_denied")
+
+    def test_actual_semantic_noop_acknowledgement_needs_no_invented_scope(self):
+        worker = self.h.assignment(self.executive)
+        authorize_scientific_effect(self.h.state, worker, "commit_scientific_context_publication", {"organization_effects": [], "semantic_noop": True})
+        self.denied(lambda: authorize_scientific_effect(self.h.state, worker, "commit_scientific_context_publication", {"organization_effects": []}))
+        self.denied(lambda: authorize_scientific_effect(self.h.state, worker, "commit_context_revision", {"organization_effects": [], "semantic_noop": True}))
+
+    def test_direct_exchange_crosses_investigations_without_direction_authority(self):
+        other = self.h.investigation(self.role1, "investigation.b")
+        facts = authorize_communication(self.h.state, self.executive, "participant", other["participant_id"])
+        self.assertEqual(self.executive["participant_id"], facts["participant_id"])
+        self.denied(lambda: authorize_communication(self.h.state, self.executive, "participant", other["participant_id"], "attention"))
+        self.denied(lambda: authorize_communication(self.h.state, self.executive, "participant", other["participant_id"], "inspect"))
+
+    def test_preparing_successor_can_ask_but_cannot_dispose_attention(self):
+        successor = self.h.successor(self.role1, "responsibility", "investigation.a", transfer=False)
+        authorize_communication(self.h.state, successor, "responsibility", "investigation.a")
+        self.denied(lambda: authorize_communication(self.h.state, successor, "responsibility", "investigation.a", "attention"))
+        authorize_communication(self.h.state, self.executive, "responsibility", "investigation.a", "attention")
+
+    def test_execution_inspection_does_not_grant_preparing_successor_control(self):
+        worker = self.h.assignment(self.executive)
+        successor = self.h.successor(self.role1, "responsibility", "investigation.a", transfer=False)
+        for action in ("poll", "readOperation"):
+            result = authorize_execution_control(self.h.state, successor, worker["participant_id"], action)
+            self.assertEqual(worker["execution_id"], result["target_execution_id"])
+        for action in ("write", "interrupt", "terminate"):
+            self.denied(lambda: authorize_execution_control(self.h.state, successor, worker["participant_id"], action))
+            authorize_execution_control(self.h.state, successor, successor["participant_id"], action)
+        self.denied(lambda: self.h.assignment(successor, identity="preparation-cannot-direct"))
+
+    def test_current_holder_controls_predecessor_execution_and_inherited_worker(self):
+        worker = self.h.assignment(self.executive)
+        successor = self.h.successor(self.role1, "responsibility", "investigation.a")
+        for target in (worker, self.executive):
+            result = authorize_execution_control(self.h.state, successor, target["participant_id"], "interrupt")
+            self.assertEqual(target["native_thread_id"], result["target_native_thread_id"])
+        self.denied(lambda: authorize_execution_control(self.h.state, self.executive, worker["participant_id"], "terminate"), "mission_participant_inactive")
+
+    def test_execution_controller_cannot_forge_role_or_cross_investigation(self):
+        other = self.h.investigation(self.role1, "investigation.b")
+        self.denied(lambda: authorize_execution_control(self.h.state, self.executive, other["participant_id"], "write"))
+        self.denied(lambda: authorize_execution_control(self.h.state, {**self.executive, "role": "role1"}, other["participant_id"], "write"), "mission_organization_invalid")
+        result = authorize_execution_control(self.h.state, other, other["participant_id"], "terminate")
+        self.assertEqual(other["participant_id"], result["participant_id"])
+
+    def test_researcher_controls_inherited_helpers_but_not_its_executive(self):
+        researcher = self.h.assignment(self.executive)
+        helper = self.h.assignment(researcher, identity="assignment.helper", parent="assignment.a", role="helper")
+        successor = self.h.successor(self.executive, "assignment", "assignment.a")
+        authorize_execution_control(self.h.state, successor, helper["participant_id"], "terminate")
+        self.denied(lambda: authorize_execution_control(self.h.state, successor, self.executive["participant_id"], "interrupt"))
+
+    def test_capture_annotation_follows_current_investigation_not_creator(self):
+        worker = self.h.assignment(self.executive)
+        payload = {"organization_capture_source": {"participant_id": worker["participant_id"]}}
+        self.denied(lambda: authorize_scientific_effect(self.h.state, worker, "commit_capture_scope_annotation_revision", payload))
+        successor = self.h.successor(self.role1, "responsibility", "investigation.a")
+        authorize_scientific_effect(self.h.state, successor, "commit_capture_scope_annotation_revision", payload)
+        other = self.h.investigation(self.role1, "investigation.b")
+        self.denied(lambda: authorize_scientific_effect(self.h.state, other, "commit_capture_scope_annotation_revision", payload))
+        self.denied(lambda: authorize_scientific_effect(self.h.state, successor, "commit_capture_scope_annotation_revision", {"organization_capture_source": {"participant_id": None}}))
+        authorize_scientific_effect(self.h.state, self.role1, "commit_capture_scope_annotation_revision", {"organization_capture_source": {"participant_id": None}})
+
+    def test_no_role_or_scope_fields_can_be_smuggled_into_operation(self):
+        self.denied(lambda: self.h.apply("revise_investigation", {
+            "investigation_id": "investigation.a", **self.h.expected("responsibility", "investigation.a"),
+            "mandate": "Different mandate", "reason": "Untrusted assertion", "role": "role1",
+        }, self.executive), "mission_organization_invalid")
+
+    def test_formal_assignment_only_role1_and_scope_survives_supervisor_change(self):
+        scope = {"role": "candidate_a1_reviewer", "target": {"kind": "candidate", "identity": "candidate:a", "revision": 2, "payload_sha256": "a" * 64},
+                 "context": {"id": "context:review", "revision": 3, "payload_sha256": "b" * 64}}
+        self.denied(lambda: self.h.assignment(self.executive, identity="assignment.forbidden-review", role="candidate_a1_reviewer", formal_scope=scope))
+        reviewer = self.h.assignment(self.role1, identity="assignment.review", role="candidate_a1_reviewer", formal_scope=scope)
+        before = authorize_participant(self.h.state, reviewer)
+        self.h.successor(self.role1, "responsibility", "investigation.a")
+        after = authorize_participant(self.h.state, reviewer)
+        self.assertEqual(before["assignment_revision"], after["assignment_revision"])
+        self.assertEqual(scope, deep_thaw(after["formal_scope"]))
+        authorize_scientific_effect(self.h.state, reviewer, "commit_candidate_a1_triage_revision", {})
+        self.denied(lambda: authorize_scientific_effect(self.h.state, reviewer, "commit_complete_claim_admission_decision", {}))
+
+
+if __name__ == "__main__":
+    unittest.main()

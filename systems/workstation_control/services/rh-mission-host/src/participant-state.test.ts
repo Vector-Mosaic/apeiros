@@ -1,0 +1,613 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+
+import type { ManagedParticipantCommand, ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import { ParticipantStateStore, type ParticipantClosedNativeCustody, type ParticipantCodeModeCollection, type ParticipantExecutionRecord } from './participant-state.js'
+
+const hash = (text: string): string => createHash('sha256').update(text).digest('hex')
+
+async function fixture(context: test.TestContext) {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-participant-state-'))
+  context.after(async () => { await fs.promises.rm(directory, { recursive: true, force: true }) })
+  const filename = path.join(directory, 'participants.json')
+  const store = new ParticipantStateStore(filename, 'mission-rh')
+  await store.load()
+  return { directory, filename, store }
+}
+
+function execution(id: string, text = 'Exact scientific working material.'): ParticipantExecutionRecord {
+  const workspaceRoot = `/private/execution-${id}`
+  const request: ManagedParticipantRequest = {
+    executionId: id, mode: 'goal', objective: text, developerInstructions: 'Preserve the exact continuing role.',
+    dynamicTools: [], environments: [{ environmentId: 'local', cwd: workspaceRoot }],
+  }
+  return {
+    participantId: `participant-${id}`, executionId: id, nativeThreadId: null, nativeCustodyId: null, nativeCodeModeCollections: {}, closedNativeCustodies: {},
+    launchId: `launch-${id}`, dispatchId: `dispatch-${id}`, responsibilityId: 'mission-rh.role1', assignmentId: null,
+    role: 'role1', workspaceRoot, phase: 'dispatch_prepared', request,
+    originalOperationId: `original-${id}`, dispatchRequest: { operation: 'authorize_dispatch', input: { launch_id: `launch-${id}` } },
+    formalGrant: null, observationIncarnations: [], openingPortions: [{ handle: `opening-${id}`, text }],
+    disposition: 'prepare', failure: null, lastNativeState: null,
+    createdAt: '2026-10-29T00:00:00.000Z', updatedAt: '2026-10-29T00:00:00.000Z',
+  }
+}
+
+async function filesFor(filename: string, id: string) {
+  const index = JSON.parse(await fs.promises.readFile(filename, 'utf8')) as {
+    schemaVersion: string; executions: Record<string, { controlSha256: string }>
+  }
+  assert.equal(index.schemaVersion, 'workstation_control.rh_participant_host_index.v2')
+  const directory = path.join(`${filename}.records`, 'executions', hash(id))
+  const controlPath = path.join(directory, `control-${index.executions[id]!.controlSha256}.json`)
+  const controlText = await fs.promises.readFile(controlPath, 'utf8')
+  assert.equal(hash(controlText), index.executions[id]!.controlSha256)
+  const control = JSON.parse(controlText) as { immutablePayloadSha256: string; control: Omit<ParticipantExecutionRecord, 'request' | 'openingPortions' | 'dispatchRequest' | 'formalGrant' | 'closedNativeCustodies'> }
+  const payloadPath = path.join(directory, `payload-${control.immutablePayloadSha256}.json`)
+  const payloadText = await fs.promises.readFile(payloadPath, 'utf8')
+  assert.equal(hash(payloadText), control.immutablePayloadSha256)
+  return { index, directory, controlPath, control, payloadPath, payloadText }
+}
+
+test('bootstrap and cursor identities survive reload without rewriting the index', async context => {
+  const { filename, store } = await fixture(context)
+  const first = store.snapshot()
+  const before = await fs.promises.stat(filename, { bigint: true })
+  const recovered = await new ParticipantStateStore(filename, 'mission-rh').load()
+  assert.equal(recovered.bootstrapOperationId, first.bootstrapOperationId)
+  assert.equal(recovered.queryCursorKey, first.queryCursorKey)
+  assert.equal((await fs.promises.stat(filename, { bigint: true })).mtimeNs, before.mtimeNs)
+  await assert.rejects(store.update(state => { state.queryCursorKey = 'a'.repeat(64) }), /identities cannot change/)
+  assert.equal(store.snapshot().queryCursorKey, first.queryCursorKey)
+})
+
+test('status changes reuse exact large input bytes and leave unrelated control records untouched', async context => {
+  const { filename, store } = await fixture(context)
+  const large = 'ζ(s): conditional argument; retain the exact assumptions.\n'.repeat(24000)
+  await store.update(state => { state.executions.one = execution('one', large); state.executions.two = execution('two', large) })
+  const first = await filesFor(filename, 'one')
+  const second = await filesFor(filename, 'two')
+  const payloadStat = await fs.promises.stat(first.payloadPath, { bigint: true })
+  const secondControlStat = await fs.promises.stat(second.controlPath, { bigint: true })
+  const originalRead = fs.promises.readFile.bind(fs.promises)
+  let payloadReads = 0
+  const read = context.mock.method(fs.promises, 'readFile', async (...args: Parameters<typeof fs.promises.readFile>) => {
+    if (String(args[0]).includes(`${path.sep}payload-`)) payloadReads++
+    return originalRead(...args)
+  })
+  await store.update(state => { state.executions.one!.phase = 'starting' })
+  const snapshot = store.snapshot()
+  assert.equal(snapshot.executions.one!.phase, 'starting')
+  assert.equal(snapshot.executions.one!.request.objective, large)
+  assert.equal(payloadReads, 0)
+  read.mock.restore()
+  const changed = await filesFor(filename, 'one')
+  const untouched = await filesFor(filename, 'two')
+  assert.equal(changed.payloadPath, first.payloadPath)
+  assert.equal((await fs.promises.stat(changed.payloadPath, { bigint: true })).mtimeNs, payloadStat.mtimeNs)
+  assert.notEqual(changed.controlPath, first.controlPath)
+  await assert.rejects(fs.promises.lstat(first.controlPath), { code: 'ENOENT' })
+  assert.equal(untouched.controlPath, second.controlPath)
+  assert.equal((await fs.promises.stat(untouched.controlPath, { bigint: true })).mtimeNs, secondControlStat.mtimeNs)
+  assert.ok((await fs.promises.stat(filename)).size < 2048)
+  assert.equal((await new ParticipantStateStore(filename, 'mission-rh').load()).executions.one!.request.objective, large)
+})
+
+test('snapshots isolate mutable control and share frozen input; explicit input revision retains the original', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = execution('one') })
+  const original = await filesFor(filename, 'one')
+  const snapshot = store.snapshot()
+  snapshot.executions.one!.phase = 'retired'
+  snapshot.executions.one!.observationIncarnations.push('caller-only')
+  snapshot.materialCustodyFailures.push({ caller_only: true })
+  assert.equal(store.snapshot().executions.one!.phase, 'dispatch_prepared')
+  assert.deepEqual(store.snapshot().executions.one!.observationIncarnations, [])
+  assert.deepEqual(store.snapshot().materialCustodyFailures, [])
+  assert.throws(() => { snapshot.executions.one!.request.objective = 'Silently replace the original.' }, TypeError)
+  assert.throws(() => { snapshot.executions.one!.openingPortions[0]!.text = 'Omit the qualification.' }, TypeError)
+  await store.update(state => {
+    const prior = state.executions.one!
+    state.executions.one = { ...prior, request: { ...prior.request, objective: 'Revised before activation.' },
+      openingPortions: [{ handle: 'opening-revised', text: 'Revised qualified opening.' }] }
+  })
+  const revised = await filesFor(filename, 'one')
+  assert.notEqual(revised.payloadPath, original.payloadPath)
+  assert.equal(await fs.promises.readFile(original.payloadPath, 'utf8'), original.payloadText)
+  assert.equal((await fs.promises.readdir(revised.directory)).filter(name => name.startsWith('control-')).length, 1)
+  assert.equal((await fs.promises.readdir(revised.directory)).filter(name => name.startsWith('payload-')).length, 2)
+  const recovered = await new ParticipantStateStore(filename, 'mission-rh').load()
+  assert.equal(recovered.executions.one!.request.objective, 'Revised before activation.')
+  assert.equal(recovered.executions.one!.openingPortions[0]!.text, 'Revised qualified opening.')
+  assert.equal(recovered.executions.one!.originalOperationId, 'original-one')
+})
+
+test('every indexed control and input is durable before the new index becomes visible', async context => {
+  const { filename, store } = await fixture(context)
+  const rename = fs.promises.rename.bind(fs.promises)
+  const open = fs.promises.open.bind(fs.promises)
+  const synced = new Set<string>()
+  const opened = context.mock.method(fs.promises, 'open', async (...args: Parameters<typeof fs.promises.open>) => {
+    const file = await open(...args)
+    const sync = file.sync.bind(file)
+    file.sync = async () => { await sync(); synced.add(String(args[0])) }
+    return file
+  })
+  let checked = false
+  const intercepted = context.mock.method(fs.promises, 'rename', async (source: fs.PathLike, destination: fs.PathLike) => {
+    if (String(destination) !== filename) assert.ok(synced.has(String(source)), 'record file must be synced before publication')
+    if (String(destination) === filename) {
+      assert.ok(synced.has(String(source)), 'index file must be synced before replacement')
+      const candidate = JSON.parse(await fs.promises.readFile(source, 'utf8')) as { executions: Record<string, { controlSha256: string }> }
+      assert.equal(Object.keys(candidate.executions).length, 2)
+      for (const [id, reference] of Object.entries(candidate.executions)) {
+        const base = path.join(`${filename}.records`, 'executions', hash(id))
+        const controlText = await fs.promises.readFile(path.join(base, `control-${reference.controlSha256}.json`), 'utf8')
+        assert.equal(hash(controlText), reference.controlSha256)
+        const control = JSON.parse(controlText) as { immutablePayloadSha256: string }
+        const payloadText = await fs.promises.readFile(path.join(base, `payload-${control.immutablePayloadSha256}.json`), 'utf8')
+        assert.equal(hash(payloadText), control.immutablePayloadSha256)
+        if (process.platform !== 'win32') assert.ok(synced.has(base), 'referenced record names must be durable before index publication')
+      }
+      checked = true
+    }
+    await rename(source, destination)
+  })
+  await store.update(state => { state.executions.one = execution('one'); state.executions.two = execution('two') })
+  intercepted.mock.restore()
+  opened.mock.restore()
+  assert.equal(checked, true)
+  assert.equal(Object.keys((await new ParticipantStateStore(filename, 'mission-rh').load()).executions).length, 2)
+})
+
+test('failure before index publication exposes neither half of a multi-execution change', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = execution('one'); state.executions.two = execution('two') })
+  const before = await fs.promises.readFile(filename, 'utf8')
+  const rename = fs.promises.rename.bind(fs.promises)
+  const intercepted = context.mock.method(fs.promises, 'rename', async (source: fs.PathLike, destination: fs.PathLike) => {
+    if (String(destination) === filename) throw new Error('fixture interruption before index replacement')
+    await rename(source, destination)
+  })
+  await assert.rejects(store.update(state => { state.executions.one!.phase = 'running'; state.executions.two!.phase = 'running' }), /fixture interruption/)
+  intercepted.mock.restore()
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), before)
+  await assert.rejects(store.update(state => { state.executions.one!.phase = 'suspended' }), /requires reconciliation/)
+  const recovered = await store.load()
+  assert.equal(recovered.executions.one!.phase, 'dispatch_prepared')
+  assert.equal(recovered.executions.two!.phase, 'dispatch_prepared')
+  await store.update(state => { state.executions.one!.phase = 'running'; state.executions.two!.phase = 'running' })
+  assert.equal((await new ParticipantStateStore(filename, 'mission-rh').load()).executions.two!.phase, 'running')
+})
+
+test('an uncertain reply after index replacement recovers the committed state before another update', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = execution('one') })
+  const rename = fs.promises.rename.bind(fs.promises)
+  const intercepted = context.mock.method(fs.promises, 'rename', async (source: fs.PathLike, destination: fs.PathLike) => {
+    await rename(source, destination)
+    if (String(destination) === filename) throw new Error('fixture interruption after index replacement')
+  })
+  await assert.rejects(store.update(state => { state.executions.one!.phase = 'running' }), /fixture interruption/)
+  intercepted.mock.restore()
+  assert.throws(() => store.snapshot(), /requires reconciliation/)
+  await assert.rejects(store.update(state => { state.executions.one!.phase = 'dispatch_prepared' }), /requires reconciliation/)
+  assert.equal((await store.load()).executions.one!.phase, 'running')
+  await store.update(state => { state.executions.one!.phase = 'suspended' })
+  assert.equal((await new ParticipantStateStore(filename, 'mission-rh').load()).executions.one!.phase, 'suspended')
+})
+
+test('a referenced missing or changed payload is a custody failure, never a fresh empty state', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = execution('one') })
+  const files = await filesFor(filename, 'one')
+  const index = await fs.promises.readFile(filename, 'utf8')
+  await fs.promises.writeFile(files.payloadPath, files.payloadText.replace('Exact scientific', 'Wrong scientific'))
+  await assert.rejects(new ParticipantStateStore(filename, 'mission-rh').load(), /content changed/)
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), index)
+  await fs.promises.unlink(files.payloadPath)
+  await assert.rejects(new ParticipantStateStore(filename, 'mission-rh').load(), { code: 'ENOENT' })
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), index)
+})
+
+test('retained records without an index cannot silently bootstrap a different empty Mission', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = execution('one') })
+  const files = await filesFor(filename, 'one')
+  await fs.promises.unlink(filename)
+  await assert.rejects(new ParticipantStateStore(filename, 'mission-rh').load(), /records exist without their index/)
+  assert.equal(await fs.promises.readFile(files.payloadPath, 'utf8'), files.payloadText)
+  await assert.rejects(fs.promises.lstat(filename), { code: 'ENOENT' })
+})
+
+test('single-file draft conversion retains every original execution and exact query identity', async context => {
+  const { filename, store } = await fixture(context)
+  const draft = { ...store.snapshot(), executions: { one: execution('one'), two: { ...execution('two'), phase: 'completed' as const } },
+    materialCustodyFailures: [{ original_unresolved_observation: 'kept' }] }
+  await fs.promises.writeFile(filename, JSON.stringify(draft), { mode: 0o600 })
+  const upgraded = await new ParticipantStateStore(filename, 'mission-rh').load()
+  assert.deepEqual(upgraded, draft)
+  await filesFor(filename, 'one')
+  await filesFor(filename, 'two')
+  assert.deepEqual(await new ParticipantStateStore(filename, 'mission-rh').load(), draft)
+})
+
+test('legacy single-file records recover missing native custody as unknown without inventing it from the thread', async context => {
+  const { filename, store } = await fixture(context)
+  const { nativeCustodyId: _missing, nativeCodeModeCollections: _missingCollections, closedNativeCustodies: _missingClosed, ...legacy } = { ...execution('one'), nativeThreadId: 'original-native-thread' }
+  const original = store.snapshot()
+  const legacyClosed = { custodyId: 'earlier-session-two', executionId: 'two', nativeThreadId: 'native-thread-two',
+    closedAt: '2026-10-29T09:00:00.000Z', commands: [] }
+  const draft = { ...original, executions: { one: legacy, two: { ...execution('two'), nativeThreadId: legacyClosed.nativeThreadId,
+    nativeCustodyId: 'actual-session-two', closedNativeCustodies: { [legacyClosed.custodyId]: legacyClosed } } } }
+  await fs.promises.writeFile(filename, JSON.stringify(draft), { mode: 0o600 })
+  const recovered = await new ParticipantStateStore(filename, 'mission-rh').load()
+  assert.deepEqual(recovered.executions.one, { ...legacy, nativeCustodyId: null, nativeCodeModeCollections: {}, closedNativeCustodies: {} })
+  assert.equal(recovered.executions.two!.nativeCustodyId, 'actual-session-two')
+  assert.deepEqual(recovered.executions.two!.closedNativeCustodies, { [legacyClosed.custodyId]: { ...legacyClosed, finalCommandSequence: null } })
+  assert.equal(recovered.bootstrapOperationId, original.bootstrapOperationId)
+  assert.equal(recovered.queryCursorKey, original.queryCursorKey)
+  assert.deepEqual(await new ParticipantStateStore(filename, 'mission-rh').load(), recovered)
+})
+
+test('old indexed records hydrate unknown custody and persist an actual native token without rewriting original inputs', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = { ...execution('one'), nativeThreadId: 'retained-native-thread' } })
+  const original = store.snapshot()
+  const files = await filesFor(filename, 'one')
+  const payloadStat = await fs.promises.stat(files.payloadPath, { bigint: true })
+  const legacyControl = JSON.parse(await fs.promises.readFile(files.controlPath, 'utf8')) as { immutablePayloadSha256: string; control: Record<string, unknown> }
+  delete legacyControl.control.nativeCustodyId
+  delete legacyControl.control.nativeCodeModeCollections
+  delete legacyControl.control.closedNativeCustodies
+  const legacyPayload = JSON.parse(files.payloadText) as { payload: Record<string, unknown> }
+  delete legacyPayload.payload.closedNativeCustodies
+  const legacyPayloadText = `${JSON.stringify(legacyPayload)}\n`
+  legacyControl.immutablePayloadSha256 = hash(legacyPayloadText)
+  const legacyPayloadPath = path.join(files.directory, `payload-${legacyControl.immutablePayloadSha256}.json`)
+  await fs.promises.writeFile(legacyPayloadPath, legacyPayloadText, { mode: 0o600 })
+  const legacyControlText = `${JSON.stringify(legacyControl)}\n`
+  const legacyControlSha = hash(legacyControlText)
+  await fs.promises.writeFile(path.join(files.directory, `control-${legacyControlSha}.json`), legacyControlText, { mode: 0o600 })
+  files.index.executions.one = { controlSha256: legacyControlSha }
+  const legacyIndexText = `${JSON.stringify(files.index)}\n`
+  await fs.promises.writeFile(filename, legacyIndexText, { mode: 0o600 })
+  const reopened = new ParticipantStateStore(filename, 'mission-rh')
+  const recovered = await reopened.load()
+  assert.equal(recovered.executions.one!.nativeCustodyId, null)
+  assert.deepEqual(recovered.executions.one!.nativeCodeModeCollections, {})
+  assert.deepEqual(recovered.executions.one!.closedNativeCustodies, {})
+  assert.equal(recovered.executions.one!.nativeThreadId, 'retained-native-thread')
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), legacyIndexText)
+  const actualCustody = 'native-custody:exact-physical-session-41'
+  await reopened.update(state => { state.executions.one!.nativeCustodyId = actualCustody })
+  const current = await filesFor(filename, 'one')
+  assert.equal(current.payloadPath, files.payloadPath)
+  assert.equal(await fs.promises.readFile(current.payloadPath, 'utf8'), files.payloadText)
+  assert.equal((await fs.promises.stat(current.payloadPath, { bigint: true })).mtimeNs, payloadStat.mtimeNs)
+  assert.equal(await fs.promises.readFile(legacyPayloadPath, 'utf8'), legacyPayloadText)
+  const restarted = await new ParticipantStateStore(filename, 'mission-rh').load()
+  assert.equal(restarted.executions.one!.nativeCustodyId, actualCustody)
+  assert.equal(restarted.executions.one!.originalOperationId, original.executions.one!.originalOperationId)
+  assert.equal(restarted.bootstrapOperationId, original.bootstrapOperationId)
+  assert.equal(restarted.queryCursorKey, original.queryCursorKey)
+})
+
+test('new native custody values must be explicit null or an exact nonempty string', async context => {
+  const { store } = await fixture(context)
+  await store.update(state => { state.executions.one = execution('one') })
+  for (const invalid of [undefined, '', ' padded ', 7]) {
+    await assert.rejects(store.update(state => {
+      state.executions.one!.nativeCustodyId = invalid as unknown as string | null
+    }), /native execution custody identity/)
+  }
+  assert.equal(store.snapshot().executions.one!.nativeCustodyId, null)
+})
+
+test('populated legacy control custody migrates into a new immutable payload only at an actual state update', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = { ...execution('one'), nativeThreadId: 'original-native-thread' } })
+  const original = store.snapshot()
+  const files = await filesFor(filename, 'one')
+  const closed: ParticipantClosedNativeCustody = { custodyId: 'original-closed-session', executionId: 'one', nativeThreadId: 'original-native-thread',
+    closedAt: '2026-10-29T10:30:00.000Z', finalCommandSequence: null, commands: [{ itemId: 'original-command', turnId: 'original-turn', processId: 'original-process',
+      status: 'completed', exitCode: 0, descendantStatus: 'settled' }] }
+  const { finalCommandSequence: _missingSequence, ...legacyClosed } = closed
+  const legacyPayload = JSON.parse(files.payloadText) as { payload: Record<string, unknown> }
+  delete legacyPayload.payload.closedNativeCustodies
+  const legacyPayloadText = `${JSON.stringify(legacyPayload)}\n`
+  const legacyPayloadSha = hash(legacyPayloadText)
+  const legacyPayloadPath = path.join(files.directory, `payload-${legacyPayloadSha}.json`)
+  await fs.promises.writeFile(legacyPayloadPath, legacyPayloadText, { mode: 0o600 })
+  const legacyControl = { ...files.control, immutablePayloadSha256: legacyPayloadSha,
+    control: { ...files.control.control, closedNativeCustodies: { [closed.custodyId]: legacyClosed } } }
+  const legacyControlText = `${JSON.stringify(legacyControl)}\n`
+  const legacyControlSha = hash(legacyControlText)
+  await fs.promises.writeFile(path.join(files.directory, `control-${legacyControlSha}.json`), legacyControlText, { mode: 0o600 })
+  files.index.executions.one = { controlSha256: legacyControlSha }
+  const legacyIndexText = `${JSON.stringify(files.index)}\n`
+  await fs.promises.writeFile(filename, legacyIndexText, { mode: 0o600 })
+  const reopened = new ParticipantStateStore(filename, 'mission-rh')
+  const recovered = await reopened.load()
+  assert.deepEqual(recovered.executions.one!.closedNativeCustodies, { [closed.custodyId]: closed })
+  assert.ok(Object.isFrozen(recovered.executions.one!.closedNativeCustodies))
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), legacyIndexText)
+  assert.equal((await filesFor(filename, 'one')).control.immutablePayloadSha256, legacyPayloadSha, 'loading does not claim that old bytes cover the closure record')
+  await reopened.update(state => { state.executions.one!.phase = 'suspended' })
+  const migrated = await filesFor(filename, 'one')
+  assert.notEqual(migrated.control.immutablePayloadSha256, legacyPayloadSha)
+  assert.equal(Object.hasOwn(migrated.control.control, 'closedNativeCustodies'), false)
+  const migratedPayload = JSON.parse(migrated.payloadText) as { payload: { closedNativeCustodies: unknown } }
+  assert.deepEqual(migratedPayload.payload.closedNativeCustodies, { [closed.custodyId]: closed })
+  assert.equal(await fs.promises.readFile(legacyPayloadPath, 'utf8'), legacyPayloadText)
+  const restarted = await new ParticipantStateStore(filename, 'mission-rh').load()
+  assert.deepEqual(restarted.executions.one!.closedNativeCustodies, { [closed.custodyId]: closed })
+  assert.deepEqual(restarted.executions.one!.request, original.executions.one!.request)
+  assert.equal(restarted.executions.one!.originalOperationId, original.executions.one!.originalOperationId)
+  assert.equal(restarted.queryCursorKey, original.queryCursorKey)
+  assert.equal(restarted.bootstrapOperationId, original.bootstrapOperationId)
+})
+
+test('conflicting closed custody copies in control and payload fail without selecting or rewriting either', async context => {
+  const { filename, store } = await fixture(context)
+  const closed: ParticipantClosedNativeCustody = { custodyId: 'closed-session', executionId: 'one', nativeThreadId: 'original-native-thread',
+    closedAt: '2026-10-29T10:30:00.000Z', finalCommandSequence: 0, commands: [] }
+  await store.update(state => {
+    state.executions.one = { ...execution('one'), nativeThreadId: closed.nativeThreadId, closedNativeCustodies: { [closed.custodyId]: closed } }
+  })
+  const files = await filesFor(filename, 'one')
+  const conflicting = { ...files.control, control: { ...files.control.control,
+    closedNativeCustodies: { [closed.custodyId]: { ...closed, closedAt: '2026-10-29T10:31:00.000Z' } } } }
+  const text = `${JSON.stringify(conflicting)}\n`, sha = hash(text)
+  await fs.promises.writeFile(path.join(files.directory, `control-${sha}.json`), text, { mode: 0o600 })
+  files.index.executions.one = { controlSha256: sha }
+  const indexText = `${JSON.stringify(files.index)}\n`
+  await fs.promises.writeFile(filename, indexText, { mode: 0o600 })
+  await assert.rejects(new ParticipantStateStore(filename, 'mission-rh').load(), /Conflicting closed native custody records/)
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), indexText)
+  assert.equal(await fs.promises.readFile(files.payloadPath, 'utf8'), files.payloadText)
+})
+
+test('an older immutable closure without a command sequence remains unknown until its normalized payload is published', async context => {
+  const { filename, store } = await fixture(context)
+  const closed: ParticipantClosedNativeCustody = { custodyId: 'closed-session', executionId: 'one', nativeThreadId: 'original-native-thread',
+    closedAt: '2026-10-29T10:30:00.000Z', finalCommandSequence: null, commands: [] }
+  await store.update(state => {
+    state.executions.one = { ...execution('one'), nativeThreadId: closed.nativeThreadId, closedNativeCustodies: { [closed.custodyId]: closed } }
+  })
+  const original = store.snapshot(), files = await filesFor(filename, 'one')
+  const legacyPayload = JSON.parse(files.payloadText) as { payload: { closedNativeCustodies: Record<string, Record<string, unknown>> } }
+  delete legacyPayload.payload.closedNativeCustodies[closed.custodyId]!.finalCommandSequence
+  const legacyText = `${JSON.stringify(legacyPayload)}\n`, legacySha = hash(legacyText)
+  const legacyPath = path.join(files.directory, `payload-${legacySha}.json`)
+  await fs.promises.writeFile(legacyPath, legacyText, { mode: 0o600 })
+  const controlText = `${JSON.stringify({ ...files.control, immutablePayloadSha256: legacySha })}\n`, controlSha = hash(controlText)
+  await fs.promises.writeFile(path.join(files.directory, `control-${controlSha}.json`), controlText, { mode: 0o600 })
+  files.index.executions.one = { controlSha256: controlSha }
+  const indexText = `${JSON.stringify(files.index)}\n`
+  await fs.promises.writeFile(filename, indexText, { mode: 0o600 })
+  const reopened = new ParticipantStateStore(filename, 'mission-rh')
+  const recovered = await reopened.load()
+  assert.deepEqual(recovered.executions.one!.closedNativeCustodies, { [closed.custodyId]: closed })
+  assert.equal(recovered.executions.one!.closedNativeCustodies[closed.custodyId]!.finalCommandSequence, null)
+  assert.ok(Object.isFrozen(recovered.executions.one!.closedNativeCustodies))
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), indexText)
+  assert.equal((await filesFor(filename, 'one')).control.immutablePayloadSha256, legacySha)
+  assert.equal(await fs.promises.readFile(legacyPath, 'utf8'), legacyText)
+  await reopened.update(state => { state.executions.one!.phase = 'suspended' })
+  const normalized = await filesFor(filename, 'one')
+  assert.notEqual(normalized.control.immutablePayloadSha256, legacySha)
+  assert.deepEqual(JSON.parse(normalized.payloadText), JSON.parse(files.payloadText), 'only the normalized unknown fact is added; original payload content is otherwise unchanged')
+  assert.equal(await fs.promises.readFile(legacyPath, 'utf8'), legacyText)
+  const restarted = await new ParticipantStateStore(filename, 'mission-rh').load()
+  assert.deepEqual(restarted.executions.one!.closedNativeCustodies, { [closed.custodyId]: closed })
+  assert.equal(restarted.queryCursorKey, original.queryCursorKey)
+  assert.equal(restarted.bootstrapOperationId, original.bootstrapOperationId)
+})
+
+test('code-mode collection heads retain exact pending and collected facts without changing original input payloads', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = execution('one') })
+  const original = store.snapshot()
+  const files = await filesFor(filename, 'one')
+  const payloadStat = await fs.promises.stat(files.payloadPath, { bigint: true })
+  const key = 'a'.repeat(64)
+  const pending: ParticipantCodeModeCollection = {
+    custodyId: 'physical-session-one', turnId: 'original-turn', callId: 'original-call', cellId: null,
+    ordinal: 0, pendingOperationId: 'original-collection-operation-0', lastRetainedOperationId: null, collected: false,
+  }
+  await store.update(state => { state.executions.one!.nativeCodeModeCollections[key] = pending })
+  const reopened = new ParticipantStateStore(filename, 'mission-rh')
+  assert.deepEqual((await reopened.load()).executions.one!.nativeCodeModeCollections, { [key]: pending })
+  const collected = { ...pending, ordinal: 1,
+    pendingOperationId: null, lastRetainedOperationId: 'original-collection-operation-0', collected: true }
+  await reopened.update(state => { state.executions.one!.nativeCodeModeCollections[key] = collected })
+  const current = await filesFor(filename, 'one')
+  const restarted = await new ParticipantStateStore(filename, 'mission-rh').load()
+  assert.deepEqual(restarted.executions.one!.nativeCodeModeCollections, { [key]: collected })
+  assert.equal(restarted.executions.one!.nativeCustodyId, null, 'a collection record cannot synthesize current native Session custody')
+  assert.equal(restarted.executions.one!.originalOperationId, original.executions.one!.originalOperationId)
+  assert.equal(restarted.bootstrapOperationId, original.bootstrapOperationId)
+  assert.equal(restarted.queryCursorKey, original.queryCursorKey)
+  assert.equal(current.payloadPath, files.payloadPath)
+  assert.equal(await fs.promises.readFile(current.payloadPath, 'utf8'), files.payloadText)
+  assert.equal((await fs.promises.stat(current.payloadPath, { bigint: true })).mtimeNs, payloadStat.mtimeNs)
+})
+
+test('code-mode collection records reject malformed stored facts without imposing collection lifecycle policy', async context => {
+  const { store } = await fixture(context)
+  await store.update(state => { state.executions.one = execution('one') })
+  const key = 'b'.repeat(64)
+  const head: ParticipantCodeModeCollection = { custodyId: 'actual-custody', turnId: 'turn', callId: 'call', cellId: 'cell',
+    ordinal: 4, pendingOperationId: 'pending-4', lastRetainedOperationId: 'retained-3', collected: false }
+  const { cellId: _cell, ...missingField } = head
+  const invalid: unknown[] = [
+    undefined, null, [], { not_a_hash: head }, { ['B'.repeat(64)]: head }, { [key]: missingField },
+    { [key]: { ...head, extra: true } }, { [key]: { ...head, ordinal: -1 } },
+    { [key]: { ...head, ordinal: 0.5 } }, { [key]: { ...head, ordinal: Number.MAX_SAFE_INTEGER + 1 } },
+    { [key]: { ...head, cellId: 7 } }, { [key]: { ...head, pendingOperationId: '' } },
+    { [key]: { ...head, collected: 'true' } }, { [key]: { ...head, custodyId: null } },
+  ]
+  for (const value of invalid) {
+    await assert.rejects(store.update(state => {
+      state.executions.one!.nativeCodeModeCollections = value as Record<string, ParticipantCodeModeCollection>
+    }), /native code-mode/)
+  }
+  assert.deepEqual(store.snapshot().executions.one!.nativeCodeModeCollections, {})
+  // Current owner facts are retained literally; storage does not decide when
+  // terminal collection has been acknowledged or reconcile pending operations.
+  const retained = { ...head, collected: true }
+  await store.update(state => { state.executions.one!.nativeCodeModeCollections[key] = retained })
+  assert.deepEqual(store.snapshot().executions.one!.nativeCodeModeCollections[key], retained)
+})
+
+test('closed native custody uses immutable revisions while ordinary phase changes reuse exact original facts', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => {
+    state.executions.one = { ...execution('one'), nativeThreadId: 'native-thread-one', nativeCustodyId: 'current-native-session' }
+  })
+  const original = store.snapshot()
+  const files = await filesFor(filename, 'one')
+  const payloadStat = await fs.promises.stat(files.payloadPath, { bigint: true })
+  const command: ManagedParticipantCommand = { itemId: 'original-command', turnId: 'original-turn', processId: 'original-process',
+    status: 'completed', exitCode: 0, descendantStatus: 'settled' }
+  const closed: ParticipantClosedNativeCustody = { custodyId: 'closed-native-session', executionId: 'one', nativeThreadId: 'native-thread-one',
+    closedAt: '2026-10-29T10:30:00.000Z', finalCommandSequence: 2, commands: [command, { ...command, turnId: 'different-turn', processId: null, exitCode: null }] }
+  await store.update(state => { state.executions.one!.closedNativeCustodies = { ...state.executions.one!.closedNativeCustodies, [closed.custodyId]: closed } })
+  const firstClosedFiles = await filesFor(filename, 'one')
+  assert.notEqual(firstClosedFiles.payloadPath, files.payloadPath)
+  const reopened = new ParticipantStateStore(filename, 'mission-rh')
+  const recovered = await reopened.load()
+  assert.deepEqual(recovered.executions.one!.closedNativeCustodies, { [closed.custodyId]: closed })
+  assert.equal(recovered.executions.one!.nativeCustodyId, 'current-native-session')
+  assert.equal(recovered.executions.one!.phase, original.executions.one!.phase, 'retention does not infer a current lifecycle transition')
+  const retainedFacts = recovered.executions.one!.closedNativeCustodies
+  const firstClosedStat = await fs.promises.stat(firstClosedFiles.payloadPath, { bigint: true })
+  assert.ok(Object.isFrozen(retainedFacts) && Object.isFrozen(retainedFacts[closed.custodyId]!.commands))
+  await reopened.update(state => { state.executions.one!.phase = 'suspended' })
+  assert.equal(reopened.snapshot().executions.one!.closedNativeCustodies, retainedFacts, 'a phase update reuses the immutable facts without copying their commands')
+  assert.equal((await filesFor(filename, 'one')).payloadPath, firstClosedFiles.payloadPath)
+  assert.equal((await fs.promises.stat(firstClosedFiles.payloadPath, { bigint: true })).mtimeNs, firstClosedStat.mtimeNs)
+  // A repeated historical command is not a contradiction when every original
+  // captured field agrees. The Host can avoid redundant inclusion itself.
+  const later = { ...closed, custodyId: 'later-closed-session', closedAt: '2026-10-29T10:40:00.000Z', finalCommandSequence: 3, commands: [command] }
+  await reopened.update(state => {
+    state.executions.one!.nativeCustodyId = 'another-current-session'
+    state.executions.one!.closedNativeCustodies = { ...state.executions.one!.closedNativeCustodies, [later.custodyId]: later }
+  })
+  const current = await filesFor(filename, 'one')
+  const restarted = await new ParticipantStateStore(filename, 'mission-rh').load()
+  assert.deepEqual(restarted.executions.one!.closedNativeCustodies, { [closed.custodyId]: closed, [later.custodyId]: later })
+  assert.equal(restarted.executions.one!.nativeCustodyId, 'another-current-session')
+  assert.equal(restarted.executions.one!.originalOperationId, original.executions.one!.originalOperationId)
+  assert.equal(restarted.bootstrapOperationId, original.bootstrapOperationId)
+  assert.equal(restarted.queryCursorKey, original.queryCursorKey)
+  assert.notEqual(current.payloadPath, firstClosedFiles.payloadPath)
+  assert.equal(Object.hasOwn(current.control.control, 'closedNativeCustodies'), false)
+  assert.equal(await fs.promises.readFile(files.payloadPath, 'utf8'), files.payloadText)
+  assert.equal((await fs.promises.stat(files.payloadPath, { bigint: true })).mtimeNs, payloadStat.mtimeNs)
+  assert.deepEqual(restarted.executions.one!.request, original.executions.one!.request)
+})
+
+test('closed native custody rejects unresolved, misbound, duplicate and contradictory retained commands', async context => {
+  const { store } = await fixture(context)
+  await store.update(state => { state.executions.one = { ...execution('one'), nativeThreadId: 'native-thread-one' } })
+  const command: ManagedParticipantCommand = { itemId: 'command-one', turnId: 'turn-one', processId: null,
+    status: 'completed', exitCode: 0, descendantStatus: 'settled' }
+  const closed: ParticipantClosedNativeCustody = { custodyId: 'closed-one', executionId: 'one', nativeThreadId: 'native-thread-one',
+    closedAt: '2026-10-29T10:30:00.000Z', finalCommandSequence: 1, commands: [command] }
+  const entry = (change: Record<string, unknown>): unknown => ({ [closed.custodyId]: { ...closed, ...change } })
+  const changedCommand = (change: Record<string, unknown>): unknown => entry({ commands: [{ ...command, ...change }] })
+  const invalid: unknown[] = [
+    undefined, null, [], { 'different-key': closed }, entry({ custodyId: '' }), entry({ executionId: 'other-execution' }),
+    entry({ nativeThreadId: 'other-thread' }), entry({ closedAt: '' }), entry({ commands: null }), entry({ extra: true }),
+    entry({ finalCommandSequence: undefined }), entry({ finalCommandSequence: -1 }), entry({ finalCommandSequence: 0.5 }),
+    entry({ finalCommandSequence: Number.MAX_SAFE_INTEGER + 1 }), entry({ finalCommandSequence: '1' }),
+    changedCommand({ status: 'inProgress' }), changedCommand({ descendantStatus: 'unestablished' }),
+    changedCommand({ status: 'declined', processId: 'actual-process', descendantStatus: 'unestablished' }),
+    changedCommand({ status: 'declined', processId: 'actual-process', descendantStatus: 'settled' }),
+    changedCommand({ status: 'invented', descendantStatus: 'settled' }),
+    changedCommand({ itemId: '' }), changedCommand({ turnId: 7 }), changedCommand({ processId: false }),
+    changedCommand({ exitCode: 0.5 }), changedCommand({ exitCode: undefined }), changedCommand({ extra: true }),
+    entry({ commands: [command, { ...command }] }),
+    { [closed.custodyId]: closed, 'closed-two': { ...closed, custodyId: 'closed-two', commands: [{ ...command, exitCode: 1 }] } },
+    { [closed.custodyId]: closed, 'closed-two': { ...closed, custodyId: 'closed-two', commands: [{ ...command, processId: 'changed-process' }] } },
+  ]
+  for (const value of invalid) {
+    await assert.rejects(store.update(state => {
+      state.executions.one!.closedNativeCustodies = value as Record<string, ParticipantClosedNativeCustody>
+    }), /closed native custod/)
+  }
+  assert.deepEqual(store.snapshot().executions.one!.closedNativeCustodies, {})
+  await assert.rejects(store.update(state => {
+    state.executions.one!.nativeThreadId = null
+    state.executions.one!.closedNativeCustodies = { [closed.custodyId]: closed }
+  }), /closed native custody binding/)
+})
+
+test('closed native custody preserves declined commands with no launched process without inventing settlement', async context => {
+  const { filename, store } = await fixture(context)
+  const command: ManagedParticipantCommand = { itemId: 'declined-command', turnId: 'held-turn', processId: null,
+    status: 'declined', exitCode: null, descendantStatus: 'unestablished' }
+  const closed: ParticipantClosedNativeCustody = { custodyId: 'closed-session', executionId: 'one', nativeThreadId: 'native-thread-one',
+    closedAt: '2026-10-29T10:30:00.000Z', finalCommandSequence: 0, commands: [command] }
+  await store.update(state => {
+    state.executions.one = { ...execution('one'), nativeThreadId: closed.nativeThreadId, closedNativeCustodies: { [closed.custodyId]: closed } }
+  })
+  assert.deepEqual((await new ParticipantStateStore(filename, 'mission-rh').load()).executions.one!.closedNativeCustodies,
+    { [closed.custodyId]: closed })
+})
+
+test('published closed native custody cannot be deleted or rewritten by an ordinary state update', async context => {
+  const { filename, store } = await fixture(context)
+  const closed: ParticipantClosedNativeCustody = { custodyId: 'closed-one', executionId: 'one', nativeThreadId: 'native-thread-one',
+    closedAt: '2026-10-29T10:30:00.000Z', finalCommandSequence: 1, commands: [{ itemId: 'command', turnId: 'turn', processId: null,
+      status: 'completed', exitCode: 0, descendantStatus: 'settled' }] }
+  await store.update(state => {
+    state.executions.one = { ...execution('one'), nativeThreadId: closed.nativeThreadId, closedNativeCustodies: { [closed.custodyId]: closed } }
+  })
+  await assert.rejects(store.update(state => { state.executions.one!.closedNativeCustodies = {} }), /cannot discard or change closed native custody originals/)
+  await assert.rejects(store.update(state => {
+    state.executions.one!.closedNativeCustodies = { [closed.custodyId]: { ...closed, closedAt: '2026-10-29T11:00:00.000Z' } }
+  }), /cannot discard or change closed native custody originals/)
+  await assert.rejects(store.update(state => {
+    state.executions.one!.closedNativeCustodies = { [closed.custodyId]: { ...closed, commands: [{ ...closed.commands[0]!, exitCode: 1 }] } }
+  }), /cannot discard or change closed native custody originals/)
+  await assert.rejects(store.update(state => {
+    state.executions.one!.closedNativeCustodies = { [closed.custodyId]: { ...closed, finalCommandSequence: null } }
+  }), /cannot discard or change closed native custody originals/)
+  assert.deepEqual((await new ParticipantStateStore(filename, 'mission-rh').load()).executions.one!.closedNativeCustodies, { [closed.custodyId]: closed })
+})
+
+test('publishing closed custody detaches the supplied execution, map and command record aliases', async context => {
+  const { filename, store } = await fixture(context)
+  const closed: ParticipantClosedNativeCustody = { custodyId: 'closed-one', executionId: 'one', nativeThreadId: 'native-thread-one',
+    closedAt: '2026-10-29T10:30:00.000Z', finalCommandSequence: 1, commands: [{ itemId: 'command', turnId: 'turn', processId: null,
+      status: 'completed', exitCode: 0, descendantStatus: 'settled' }] }
+  const retained = structuredClone(closed)
+  const suppliedMap = { [closed.custodyId]: closed }
+  const suppliedExecution = { ...execution('one'), nativeThreadId: closed.nativeThreadId, closedNativeCustodies: suppliedMap }
+  await store.update(state => { state.executions.one = suppliedExecution })
+  closed.commands = [{ ...closed.commands[0]!, exitCode: 9 }]
+  delete suppliedMap[closed.custodyId]
+  suppliedExecution.closedNativeCustodies = {}
+  assert.deepEqual(store.snapshot().executions.one!.closedNativeCustodies, { [retained.custodyId]: retained })
+  await store.update(state => { state.executions.one!.phase = 'suspended' })
+  assert.deepEqual((await new ParticipantStateStore(filename, 'mission-rh').load()).executions.one!.closedNativeCustodies, { [retained.custodyId]: retained })
+})
+
+test('concurrent updates serialize and do not erase active or original execution custody', async context => {
+  const { filename, store } = await fixture(context)
+  await Promise.all([
+    store.update(state => { state.executions.one = execution('one') }),
+    store.update(state => { state.executions.two = execution('two') }),
+  ])
+  await store.drain()
+  await assert.rejects(store.update(state => { delete state.executions.one }), /cannot discard/)
+  const recovered = await new ParticipantStateStore(filename, 'mission-rh').load()
+  assert.deepEqual(Object.keys(recovered.executions).sort(), ['one', 'two'])
+  assert.equal(recovered.executions.one!.originalOperationId, 'original-one')
+})
