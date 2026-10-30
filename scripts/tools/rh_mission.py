@@ -294,6 +294,10 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
         "payload_keys": {"request", "binding", "runtime"},
         "optional_payload_keys": {"operation_id"},
     },
+    "admit_participant_runtime": {
+        "owner_method": "admit_participant_runtime",
+        "payload_keys": set(),
+    },
     "read_organization": {
         "owner_method": "read_organization",
         "payload_keys": {"request"},
@@ -965,6 +969,17 @@ def _result(
         "warnings": warnings or [],
         "errors": errors or [],
     }
+
+
+def _workspace_error_type_details(exc: Exception) -> dict[str, str]:
+    """Keep a closed owner subtype after the transient bridge response is removed."""
+    if not isinstance(exc, WorkspaceStoreError):
+        return {}
+    known_types = {
+        WorkspaceStoreError, WorkspaceIntegrityError, StaleWriterError,
+        StaleCommandError, CommandConflictError, OwnerContentStorageMaintenanceError,
+    }
+    return {"owner_error_type": type(exc).__name__ if type(exc) in known_types else "WorkspaceStoreError"}
 
 
 def _mission_fence_error_details(exc: Exception) -> list[dict[str, str]]:
@@ -4191,7 +4206,7 @@ def _validate_formal_attempt_payload(payload: Mapping[str, Any]) -> dict[str, An
 
 
 _PARTICIPANT_BRIDGE_ACTIONS = frozenset({
-    "read_organization", "execute_organization_operation",
+    "admit_participant_runtime", "read_organization", "execute_organization_operation",
     "participant_orientation", "original_participant_operation",
     "execute_participant_semantic_operation", "execute_participant_research_read",
     "capture_participant_material_observation",
@@ -4825,6 +4840,8 @@ def _dispatch_host_bridge_attempt(
         })
     elif action in {"read_recovery_source", "reconcile_recovery_source"}:
         result = method(attempt_payload["request"])
+    elif action == "admit_participant_runtime":
+        result = method()
     elif action == "read_organization":
         result = method(attempt_payload["request"], binding=binding)
     elif action == "execute_organization_operation":
@@ -5623,6 +5640,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 {
                     "code": "workspace_error",
                     "message": str(exc),
+                    **_workspace_error_type_details(exc),
                 }
             ] + _mission_fence_error_details(exc),
         )

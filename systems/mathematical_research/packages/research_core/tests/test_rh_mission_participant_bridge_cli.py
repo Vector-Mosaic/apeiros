@@ -7,7 +7,7 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
@@ -119,6 +119,49 @@ def _semantic_request(operation="orient", payload=None):
 
 
 class ParticipantBridgeCliTests(unittest.TestCase):
+    def test_workspace_failure_metadata_retains_only_closed_owner_types(self):
+        for error_type in (TOOL.StaleWriterError, TOOL.WorkspaceIntegrityError, TOOL.WorkspaceStoreError):
+            self.assertEqual(TOOL._workspace_error_type_details(error_type("PRIVATE_OWNER_BODY")),
+                             {"owner_error_type": error_type.__name__})
+        private_subclass = type("PRIVATE_CLASS_NAME", (TOOL.WorkspaceStoreError,), {})
+        self.assertEqual(TOOL._workspace_error_type_details(private_subclass("PRIVATE_OWNER_BODY")),
+                         {"owner_error_type": "WorkspaceStoreError"})
+        self.assertEqual(TOOL._workspace_error_type_details(OSError("PRIVATE_PATH")), {})
+
+    def test_runtime_admission_is_a_closed_private_empty_payload(self):
+        self.assertEqual(_parse("admit_participant_runtime", {}), ("admit_participant_runtime", {}))
+        for payload in (
+            {"binding": PARTICIPANT}, {"host_action": True}, {"request": {}},
+            {"writer_owner": "authored-owner"}, {"executive_epoch_id": "old-epoch"},
+        ):
+            with self.subTest(payload=payload), patch.object(TOOL.MissionInterface, "open") as opened:
+                with self.assertRaises(TOOL.MissionInterfaceError):
+                    _parse("admit_participant_runtime", payload)
+                opened.assert_not_called()
+
+    def test_runtime_admission_dispatches_once_to_the_no_argument_owner_without_epoch_authority(self):
+        admitted = {
+            "status": "admitted", "mission_id": "mission.rh", "writer_epoch": 2,
+            "writer_owner": "mission-runtime:mission.rh", "writer_creation_basis": "same-principal-continuation",
+            "project_commit": 7, "current_root_digest": "a" * 64,
+            "canonical_authority_digest": "b" * 64,
+        }
+        failure = TOOL.StaleWriterError("actual current writer owner differs")
+        method = Mock(side_effect=[admitted, failure])
+        with patch.object(TOOL.MissionInterface, "open", return_value=SimpleNamespace(
+            admit_participant_runtime=method,
+        )) as opened, patch.object(
+            TOOL.MissionInterface, "open_read_setup", side_effect=AssertionError("admission is not read setup")
+        ), patch.object(
+            TOOL, "_validate_current_epoch_causality", side_effect=AssertionError("no legacy epoch authority")
+        ):
+            self.assertEqual(_dispatch("admit_participant_runtime", {}), admitted)
+            with self.assertRaises(TOOL.StaleWriterError) as raised:
+                _dispatch("admit_participant_runtime", {})
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(opened.call_count, 2)
+        self.assertEqual(method.call_args_list, [call(), call()])
+
     def test_every_participant_route_rejects_authored_or_old_epoch_authority(self):
         payloads = {
             "read_organization": {"request": {"mode": "list", "kind": "investigation"}},

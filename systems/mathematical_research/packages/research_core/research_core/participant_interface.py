@@ -18,6 +18,22 @@ from .research_model import deep_thaw
 
 
 class ParticipantMissionInterfaceMixin:
+    def admit_participant_runtime(self) -> Mapping[str, Any]:
+        """Admit the trusted Host's continuing runtime, not participant science.
+
+        The private Host bridge calls this while holding its runtime exclusion,
+        before organization bootstrap or retained-participant recovery. Ordinary
+        participant operations still only reissue an already-active writer.
+        """
+        from .workspace_paths import attest_current_principal
+
+        metadata = self._store.read_metadata()
+        return self._store.admit_mission_participant_writer(
+            mission_id=self._mission_id,
+            principal_attestation=attest_current_principal(),
+            expected_canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+        )
+
     def issue_participant_formal_grant(self, request: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
         from .participant_formal import issue_participant_formal_grant
         return issue_participant_formal_grant(self, request, binding=binding)

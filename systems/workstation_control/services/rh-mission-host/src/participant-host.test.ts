@@ -36,6 +36,9 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
   let semanticCalls = 0
   let semanticFailure = false
   const bridge = {
+    admitParticipantRuntime: async () => ({ status: 'admitted', mission_id: 'mission', writer_epoch: 2,
+      writer_owner: 'mission-runtime:mission', writer_creation_basis: 'same-principal-continuation',
+      project_commit: 7, current_root_digest: 'a'.repeat(64), canonical_authority_digest: 'b'.repeat(64) }),
     readOrganization: async (request: { mode: string; kind?: string; id?: string }) => request.mode === 'mission_execution' ? { mission_id: 'mission', effective: true, lifecycle: 'active', mission_continuation: 'continue', admitted_result: null } : ({ mission_id: 'mission', records: request.mode === 'read'
       ? [rows.get(`${request.kind}:${request.id}`)!] : [...rows.values()], next_after: null }),
     executeOrganizationOperation: async (request: { operation: string; input: JsonObject; operation_id: string }) => {
@@ -97,15 +100,19 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     parkManagedParticipant: async () => ({ state: 'parked', participant: live.get(id)! }),
     retireManagedParticipant: async () => { calls.push({ operation: 'retire', execution: id }); return { state: live.get(id)!.commands.length ? 'retained_execution' : 'retired', participant: live.get(id)!, stopResult: null } },
   } as unknown as ParticipantNativeExecution)
-  const host = new ParticipantMissionHost(config, bridge, { create(workspace, callback) {
-    const id = path.basename(workspace).replace(/^participant-/, '')
-    callbacks.set(id, callback)
-    return native(id, callback)
-  } }, null, store)
-  host.installOwners({ inspect: async () => ({}), communicate: async () => ({}), formal: async () => ({}), formalTools: () => [],
-    inputOpportunity: async () => undefined, reconcileInput: async () => undefined, responsibilityChanged: async () => undefined, organizationChanged: async () => [], calculation: async () => ({}),
-    stopCalculations: async () => ({ status: 'ready' }), calculationMaterials: async () => [] },
-  { admit, settle, blocked, pauseOperationIdentity: async () => 'fixture-original-pause', quotaSuspended: async () => undefined, changed: () => undefined })
+  function createHost() {
+    const host = new ParticipantMissionHost(config, bridge, { create(workspace, callback) {
+      const id = path.basename(workspace).replace(/^participant-/, '')
+      callbacks.set(id, callback)
+      return native(id, callback)
+    } }, null, store)
+    host.installOwners({ inspect: async () => ({}), communicate: async () => ({}), formal: async () => ({}), formalTools: () => [],
+      inputOpportunity: async () => undefined, reconcileInput: async () => undefined, responsibilityChanged: async () => undefined, organizationChanged: async () => [], calculation: async () => ({}),
+      stopCalculations: async () => ({ status: 'ready' }), calculationMaterials: async () => [] },
+    { admit, settle, blocked, pauseOperationIdentity: async () => 'fixture-original-pause', quotaSuspended: async () => undefined, changed: () => undefined })
+    return host
+  }
+  const host = createHost()
 
   async function add(id: string, responsibility: string, role: ParticipantExecutionRecord['role'], assignmentId: string | null = null) {
     const workspaceRoot = path.join(config.goalsRoot, id)
@@ -127,10 +134,77 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     const deadline = Date.now() + 3000
     while (!predicate()) { if (Date.now() >= deadline) throw new Error('fixture state did not arrive'); await new Promise(resolve => setTimeout(resolve, 5)) }
   }
-  return { directory, store, rows, callbacks, live, calls, bridge, host, add, waitFor,
+  return { directory, store, rows, callbacks, live, calls, bridge, host, createHost, add, waitFor,
     get semanticCalls() { return semanticCalls }, loseSemanticReply() { semanticFailure = true },
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
+
+test('runtime admission precedes organization recovery and repeats only for a new Host without resuming paused work', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  let releaseAdmission!: () => void
+  const admissionGate = new Promise<void>(resolve => { releaseAdmission = resolve })
+  const originalAdmission = h.bridge.admitParticipantRuntime.bind(h.bridge)
+  const originalRead = h.bridge.readOrganization.bind(h.bridge)
+  const events: string[] = []
+  let initializing: Promise<void> | null = null
+  h.bridge.admitParticipantRuntime = async () => {
+    events.push('admission-enter')
+    await admissionGate
+    events.push('admission-complete')
+    return originalAdmission()
+  }
+  h.bridge.readOrganization = async (...args) => { events.push('organization-read'); return originalRead(...args) }
+  try {
+    await h.add('root', 'mission.role1', 'role1')
+    const retained = h.store.snapshot()
+    initializing = h.host.initialize()
+    await h.waitFor(() => events.length === 1)
+    assert.deepEqual(events, ['admission-enter'])
+    assert.equal(h.callbacks.size, 0)
+    assert.deepEqual(h.calls, [])
+    releaseAdmission()
+    await initializing
+    await h.host.initialize()
+    assert.deepEqual(events, ['admission-enter', 'admission-complete', 'organization-read'])
+    assert.deepEqual(h.store.snapshot(), retained)
+    const successor = h.createHost()
+    await successor.initialize()
+    assert.deepEqual(events, ['admission-enter', 'admission-complete', 'organization-read',
+      'admission-enter', 'admission-complete', 'organization-read'])
+    assert.deepEqual(h.store.snapshot(), retained)
+    assert.deepEqual(h.calls, [])
+    assert.equal(h.callbacks.size, 0)
+  } finally { releaseAdmission(); await initializing?.catch(() => undefined); await h.cleanup() }
+})
+
+test('failed runtime admission stops before bootstrap, recovery or native launch and preserves the original bootstrap identity', async () => {
+  const h = await harness()
+  const failure = new Error('actual writer admission failed')
+  let admissions = 0
+  let reads = 0
+  h.bridge.admitParticipantRuntime = async () => { admissions++; throw failure }
+  h.bridge.readOrganization = async () => { reads++; throw new Error('must not reach organization read') }
+  try {
+    const retained = h.store.snapshot()
+    await assert.rejects(h.host.initialize(), error => error === failure)
+    assert.equal(admissions, 1)
+    assert.equal(reads, 0)
+    assert.deepEqual(h.calls, [])
+    assert.equal(h.callbacks.size, 0)
+    assert.deepEqual(h.store.snapshot(), retained)
+  } finally { await h.cleanup() }
+})
+
+test('runtime admission must acknowledge the selected Mission before startup continues', async () => {
+  const h = await harness()
+  h.bridge.admitParticipantRuntime = async () => ({ status: 'admitted', mission_id: 'another-mission' })
+  h.bridge.readOrganization = async () => { throw new Error('must not reach organization read') }
+  try {
+    await assert.rejects(h.host.initialize(), /did not acknowledge the selected Mission/)
+    assert.deepEqual(h.calls, [])
+    assert.equal(h.callbacks.size, 0)
+  } finally { await h.cleanup() }
+})
 
 test('investigation retirement preserves independent researcher execution and retains its own outstanding command', async () => {
   const h = await harness()

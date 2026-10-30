@@ -33690,6 +33690,112 @@ class WorkspaceStore:
                 expected_mission_host_store_cut=expected_mission_host_store_cut,
             )
 
+    def admit_mission_participant_writer(
+        self,
+        *,
+        mission_id: str,
+        principal_attestation: PrincipalAttestation,
+        expected_canonical_authority_digest: str,
+    ) -> Mapping[str, Any]:
+        """Admit one continuing Host through the genuine writer lifecycle.
+
+        Host runtime exclusion and private bridge authentication belong to the
+        caller. This owner validates current Mission/canonical custody and the
+        absence of a live legacy Executive Epoch before reissuing or claiming
+        the writer in one transaction. It does not authorize scientific work,
+        release a pause, bootstrap an organization, or create a research Epoch.
+
+        The durable writer row is the original admission identity. Reentry or
+        a lost reply returns that same active writer; a later cleanly stopped
+        restart claims its real successor. No process-local lease is returned.
+        """
+        mission_id = _require_text(mission_id, "participant runtime Mission identity")
+        owner = stable_principal_owner_binding(principal_attestation)
+        if (self._checkpoint_write_connection.get() is not None
+                or self._direct_recovery_read_connection.get() is not None):
+            raise WorkspaceIntegrityError("participant runtime admission cannot overlap a held Store scope")
+        self._require_no_incomplete_takeover()
+        claimed = False
+        with self._checkpoint_source_operation():
+            with self._connection() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    self._require_no_incomplete_takeover()
+                    metadata = self._metadata(connection)
+                    self._verify_current_generation_if_required(connection, metadata)
+                    if (int(metadata["schema_version"]) != 13
+                            or int(metadata["root_digest_version"]) != 6
+                            or str(metadata["operating_mode"]) != "mission_runtime"):
+                        raise WorkspaceIntegrityError("participant runtime requires the current schema13 Mission Store")
+                    if metadata["canonical_authority_digest"] != expected_canonical_authority_digest:
+                        raise StaleCommandError("participant runtime canonical authority changed")
+                    _reject_nonterminal_canonical_transaction(connection, operation="participant runtime admission")
+                    mission = _typed_head_from_connection(connection, TypedWorkspaceId(IdentityKind.MISSION, mission_id))
+                    if mission is None:
+                        raise StaleCommandError("participant runtime Mission is absent")
+                    document = loads_strict_json_object(str(mission["payload_json"]))
+                    if document.get("mission_id") != mission_id or document.get("project_id") != self.project_id:
+                        raise WorkspaceIntegrityError("participant runtime Mission binding differs")
+                    if _operation_active_executive_epoch_chains(connection, mission_id):
+                        raise StaleCommandError("participant runtime cannot overlap a legacy active Executive Epoch")
+                    if metadata["current_writer_epoch"] is not None:
+                        lease = self._reissue_writer_lease_from_connection(connection, owner=owner)
+                    else:
+                        if str(metadata["lifecycle"]) != "quiesced":
+                            raise StaleWriterError("participant runtime can claim only a cleanly quiesced Workspace")
+                        tail = _validated_writer_epoch_tail(connection, project_id=self.project_id)
+                        if tail is None or tail["lifecycle"] != "quiesced":
+                            raise StaleWriterError("participant runtime lacks a cleanly quiesced predecessor")
+                        custodian = tail
+                        if tail["owner"] == "workspace_schema.offline_migration":
+                            # The real additive migration has its own closed
+                            # writer, not a research principal. Authenticate
+                            # that exact current boundary before following its
+                            # immediate predecessor; a label is not custody.
+                            transition = _validated_schema_v13_root_transition(connection)
+                            if (transition["writer_epoch"] != tail["epoch"]
+                                    or transition["project_commit_no"] != metadata["current_project_commit"]
+                                    or transition["root_digest"] != metadata["current_root_digest"]
+                                    or transition["transition_digest"] != metadata["transition_head_digest"]
+                                    or transition["canonical_authority_digest"] != expected_canonical_authority_digest
+                                    or tail["predecessor_epoch"] != int(tail["epoch"]) - 1):
+                                raise StaleWriterError("participant runtime migration custody differs from its current cut")
+                            custodian = _validated_exact_writer(connection, project_id=self.project_id,
+                                epoch=int(tail["predecessor_epoch"]),
+                                error="participant runtime migration predecessor differs")
+                        if custodian["lifecycle"] != "quiesced" or custodian["owner"] != owner:
+                            raise StaleWriterError("participant runtime requires the same quiesced OS principal")
+                        cut = {"project_commit": int(metadata["current_project_commit"]),
+                            "current_root_digest": str(metadata["current_root_digest"]),
+                            "transition_head_digest": metadata["transition_head_digest"],
+                            "canonical_authority_digest": str(metadata["canonical_authority_digest"])}
+                        lease = self._claim_writer_in_transaction(connection, owner=owner,
+                            creation_basis=f"participant-runtime:{mission_id}",
+                            expected_project_commit=cut["project_commit"],
+                            expected_root_digest=cut["current_root_digest"],
+                            expected_canonical_authority_digest=expected_canonical_authority_digest,
+                            expected_current_epoch=None, expected_mission_host_store_cut=cut,
+                            now=self._clock())
+                        claimed = True
+                    writer = connection.execute("SELECT creation_basis FROM writer_epoch WHERE epoch=?", (lease.epoch,)).fetchone()
+                    result = deep_freeze({"status": "admitted", "mission_id": mission_id,
+                        "writer_epoch": lease.epoch, "writer_owner": lease.owner,
+                        "writer_creation_basis": str(writer["creation_basis"]),
+                        "project_commit": int(metadata["current_project_commit"]),
+                        "current_root_digest": str(metadata["current_root_digest"]),
+                        "canonical_authority_digest": str(metadata["canonical_authority_digest"])})
+                    self._require_no_incomplete_takeover()
+                    connection.execute("COMMIT")
+                except BaseException:
+                    if connection.in_transaction:
+                        connection.execute("ROLLBACK")
+                    raise
+        if claimed:
+            for kind in (EventKind.WRITER_EPOCH_CHANGED, EventKind.WRITER_LIFECYCLE_CHANGED):
+                self._observe_event(kind, {"project_id": self.project_id,
+                    "writer_epoch": lease.epoch, "status": "active"})
+        return result
+
     def reissue_writer_lease(
         self,
         principal_attestation: PrincipalAttestation,

@@ -139,6 +139,36 @@ function asynchronousRecoveryFixture() {
   }
 }
 
+test('runtime writer admission is a private empty-payload Host action and preserves owner failures without replay', async () => {
+  const local = fixture()
+  const calls: JsonObject[] = []
+  const admitted = { status: 'admitted', mission_id: 'mission.rh', writer_epoch: 2,
+    writer_owner: 'mission-runtime:mission.rh', writer_creation_basis: 'same-principal-continuation',
+    project_commit: 7, current_root_digest: 'a'.repeat(64), canonical_authority_digest: 'b'.repeat(64) }
+  const ownerErrors = [{ code: 'workspace_error', owner_error_type: 'StaleWriterError', message: 'owner rejected admission' }]
+  const bridge = new PythonMissionBridge(local.config, async (_executable, args) => {
+    calls.push(readRequest(args))
+    writeResponse(args, calls.length === 1 ? envelope(admitted) : {
+      ...envelope({}), status: 'error', errors: ownerErrors,
+    })
+    return { ...SUCCESS, exitCode: calls.length === 1 ? 0 : 2 }
+  })
+  try {
+    assert.deepEqual(await bridge.admitParticipantRuntime(), admitted)
+    await assert.rejects(bridge.admitParticipantRuntime(), error => {
+      assert.ok(error instanceof MissionBridgeError)
+      assert.deepEqual(error.ownerErrors, ownerErrors)
+      return true
+    })
+    assert.equal(calls.length, 2)
+    for (const call of calls) {
+      assert.equal(call.action, 'admit_participant_runtime')
+      assert.deepEqual(call.payload, {})
+      assert.deepEqual(call.binding, { project_id: 'project.rh', mission_id: 'mission.rh' })
+    }
+  } finally { await bridge.close(); fs.rmSync(local.root, { recursive: true, force: true }) }
+})
+
 test('participant bridge preserves scientific requests and sends only the authenticated execution binding', async () => {
   const local = fixture()
   const calls: JsonObject[] = []

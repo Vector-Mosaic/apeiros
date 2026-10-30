@@ -38,6 +38,10 @@ import {
 } from './agent-communications.js'
 
 const SAFE_TERMINATION_SIGNALS = new Set<string>(Object.keys(os.constants.signals))
+const SAFE_WORKSPACE_OWNER_ERROR_TYPES = new Set([
+  'WorkspaceStoreError', 'WorkspaceIntegrityError', 'StaleWriterError',
+  'StaleCommandError', 'CommandConflictError', 'OwnerContentStorageMaintenanceError',
+])
 const SAFE_ERROR_CLASSES = new Set([
   'AggregateError',
   'Error',
@@ -289,6 +293,12 @@ function serializeErrorFieldsForLog(
   }
   if (error instanceof MissionBridgeError) {
     const ownerErrorCodes = safeOwnerErrorCodes(error.ownerErrors)
+    const ownerErrorTypes = [...new Set(error.ownerErrors.flatMap(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return []
+      const value = item as Record<string, unknown>
+      return value.code === 'workspace_error' && typeof value.owner_error_type === 'string' &&
+        SAFE_WORKSPACE_OWNER_ERROR_TYPES.has(value.owner_error_type) ? [value.owner_error_type] : []
+    }))]
     return {
       type: 'MissionBridgeError',
       process_diagnostic: {
@@ -304,6 +314,7 @@ function serializeErrorFieldsForLog(
       },
       owner_error_count: error.ownerErrors.length,
       owner_error_codes: ownerErrorCodes,
+      ...(ownerErrorTypes.length ? { owner_error_types: ownerErrorTypes } : {}),
       ...checkpointSourceHandoffLogFields(error),
     }
   }

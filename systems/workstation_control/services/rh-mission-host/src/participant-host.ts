@@ -291,6 +291,13 @@ export class ParticipantMissionHost {
     if (this.initialized) return
     if (this.toolOwners === null || this.control === null) throw new Error('Participant owners must be installed before execution')
     await this.state.load()
+    // Restore the semantic writer through its lifecycle owner, including on a
+    // restart with existing organization. This does not resume research or
+    // release maintenance, usage or participant admission fences.
+    const admission = await this.bridge.admitParticipantRuntime()
+    if (admission.status !== 'admitted' || admission.mission_id !== this.config.missionId) {
+      throw new Error('Participant runtime admission did not acknowledge the selected Mission')
+    }
     await this.reloadOrganization()
     for (const record of await this.directions.pending()) this.pendingDirections.set(record.operation_id, record)
     if (!this.organization.has(`responsibility:${this.config.missionId}.role1`)) {

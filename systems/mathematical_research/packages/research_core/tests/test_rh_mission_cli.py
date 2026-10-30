@@ -3639,6 +3639,7 @@ class RhMissionCliTests(unittest.TestCase):
         )
         self.assertEqual(exit_code, 2)
         self.assertEqual(payload["errors"][0]["code"], "workspace_error")
+        self.assertEqual(payload["errors"][0]["owner_error_type"], "WorkspaceIntegrityError")
 
     def test_direct_mutating_verbs_require_host_bridge_before_owner_or_file_access(
         self,

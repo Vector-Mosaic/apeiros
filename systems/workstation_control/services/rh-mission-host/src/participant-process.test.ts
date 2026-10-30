@@ -17,6 +17,7 @@ import { runMissionHostProcess } from './main.js'
 import { MissionBridgeError, PythonMissionBridge, type JsonObject } from './mission-bridge.js'
 import { ParticipantStateStore } from './participant-state.js'
 import { ParticipantCalculations } from './participant-calculations.js'
+import { createParticipantRuntime, type ParticipantRuntime } from './participant-runtime.js'
 import type { ParticipantBoundaryFactory, ParticipantBoundaryCallbacks, ParticipantNativeExecution } from './participant-host.js'
 import { readRhObservationRows, readRhObservationContent } from './observation-store.js'
 
@@ -405,6 +406,98 @@ async function coreOrganization(config: MissionHostConfig): Promise<JsonObject[]
     return result.records.map(object)
   } finally { await bridge.close() }
 }
+
+/** The persistent writer outlives the Python worker. Quiesce it through its
+ * actual owner, using a fresh same-principal lease and the exact current cut. */
+function startupWorkspaceMetadata(config: MissionHostConfig, quiesce = false): JsonObject {
+  const source = [
+    'import json,sys', 'from pathlib import Path', 'repo=Path(sys.argv[1])',
+    "sys.path[:0]=[str(repo/'systems'/'mathematical_research'/'packages'/'research_core'),str(repo/'systems'/'workstation_control'/'packages')]",
+    'from research_core.workspace_paths import WorkspacePaths,attest_current_principal',
+    'from research_core.workspace_store import WorkspaceStore',
+    'store=WorkspaceStore.open(WorkspacePaths.from_root(sys.argv[2]),expected_project_id=sys.argv[3])',
+    'metadata=store.read_metadata()',
+    'if sys.argv[4]=="quiesce" and metadata["current_writer_epoch"] is not None:',
+    ' lease=store.reissue_writer_lease(attest_current_principal())',
+    ' store.release_writer(lease,expected_project_commit=int(metadata["current_project_commit"]),expected_root_digest=str(metadata["current_root_digest"]),expected_canonical_authority_digest=str(metadata["canonical_authority_digest"]),lifecycle="quiesced")',
+    ' metadata=store.read_metadata()',
+    'print(json.dumps({key:metadata[key] for key in ("schema_version","root_digest_version","lifecycle","current_writer_epoch","current_project_commit","current_root_digest")}))',
+  ].join('\n')
+  const done = spawnSync(config.pythonPath, ['-X', 'utf8', '-c', source, SOURCE_ROOT,
+    config.missionWorkspaceRoot, config.projectId, quiesce ? 'quiesce' : 'read'], {
+    cwd: SOURCE_ROOT, encoding: 'utf8', windowsHide: true,
+    env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
+  })
+  assert.equal(done.status, 0, done.stderr)
+  return object(JSON.parse(done.stdout))
+}
+
+test('quiesced schema13 startup admits the real Core before bootstrap and preserves Role1 on restart', processOptions, async context => {
+  const h = await fixture(context)
+  const quiesced = startupWorkspaceMetadata(h.config, true)
+  assert.equal(quiesced.schema_version, 13)
+  assert.equal(quiesced.root_digest_version, 6)
+  assert.equal(quiesced.lifecycle, 'quiesced')
+  assert.equal(quiesced.current_writer_epoch, null)
+  let nativeCalls = 0
+  const forbiddenNative: ParticipantBoundaryFactory = {
+    create() { nativeCalls += 1; throw new Error('Initialization must not start native or provider execution') },
+  }
+  let firstRows: JsonObject[] | null = null
+  let bootstrapId: string | null = null
+  let pauses: unknown = null
+  let previousWriter: unknown = null
+  for (let incarnation = 0; incarnation < 2; incarnation += 1) {
+    const lease = await acquireRuntimeLock(h.config.lockPath, h.config.releaseSha)
+    const bridge = new PythonMissionBridge(h.config)
+    let runtime: ParticipantRuntime | null = null
+    try {
+      // These are the real runtime, private CLI transport and persistent Core.
+      // Do not run the participant loop or start the control socket: bootstrap
+      // and restart need no native thread, account credential or model response.
+      runtime = await createParticipantRuntime(h.config, bridge, forbiddenNative)
+      const active = startupWorkspaceMetadata(h.config)
+      assert.equal(active.lifecycle, 'active')
+      assert.equal(typeof active.current_writer_epoch, 'number')
+      if (incarnation > 0) assert.notEqual(active.current_writer_epoch, previousWriter)
+      previousWriter = active.current_writer_epoch
+      await runtime.host.initialize()
+      assert.deepEqual(startupWorkspaceMetadata(h.config), active, 'same Host initialization does not reacquire or rewrite the writer')
+      const snapshot = await bridge.hostSnapshot()
+      assert.ok(snapshot.current_state)
+      const organization = await bridge.readOrganization({ mode: 'list' })
+      assert.equal(organization.mission_id, h.config.missionId)
+      assert.ok(Array.isArray(organization.records))
+      const rows = organization.records.map(object)
+      const role1 = rows.filter(row => row.record_kind === 'responsibility' && row.record_id === `${h.config.missionId}.role1`)
+      assert.equal(role1.length, 1)
+      const state = await new ParticipantStateStore(path.join(h.config.runtimeDir, 'participants.json'), h.config.missionId).load()
+      assert.deepEqual(state.executions, {})
+      assert.equal(object(role1[0]!.document).current_holder_participant_id, `participant-${state.bootstrapOperationId}`)
+      if (incarnation === 0) {
+        firstRows = rows
+        bootstrapId = state.bootstrapOperationId
+        const pause = await runtime.control.execute({ operation_id: randomUUID(), operation: 'pause', binding: h.binding,
+          input: { reason: 'maintenance', detail: 'Retain an explicit operational pause across writer admission and context renewal' } })
+        assert.equal(pause.state, 'completed')
+        pauses = (await runtime.control.snapshot()).pauses
+        assert.equal((pauses as unknown[]).length, 1)
+      } else {
+        assert.equal(state.bootstrapOperationId, bootstrapId)
+        assert.deepEqual(rows, firstRows, 'restart preserves the original Role1, launch and bootstrap organization')
+        assert.deepEqual((await runtime.control.snapshot()).pauses, pauses, 'writer admission does not release an operational pause')
+      }
+      assert.equal(nativeCalls, 0)
+    } finally {
+      try { if (runtime) await runtime.close(); else await bridge.close() }
+      finally { await lease.release() }
+      const stopped = startupWorkspaceMetadata(h.config, true)
+      assert.equal(stopped.lifecycle, 'quiesced')
+      assert.equal(stopped.current_writer_epoch, null)
+    }
+  }
+  assert.equal(nativeCalls, 0)
+})
 
 test('actual process bootstrap and stop retain the socket and lease through command settlement and owner close', processOptions, async context => {
   const h = await fixture(context)

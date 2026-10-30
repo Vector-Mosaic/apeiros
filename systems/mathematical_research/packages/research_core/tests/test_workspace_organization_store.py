@@ -13,6 +13,7 @@ from pathlib import Path
 import sys
 from typing import Any, Mapping
 import unittest
+from unittest.mock import patch
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 TEST_ROOT = Path(__file__).resolve().parent
@@ -24,12 +25,16 @@ from research_core import workspace_schema as schema
 from research_core import workspace_store as store
 from research_core.context_revision import issue_context_revision, _context_store_dependency_heads
 from research_core.mission_executive import prepare_direct_executive_epoch_failed_before_checkpoint_event
+from research_core.mission_interface import MissionInterface
 from research_core.mission_organization import (
     OrganizationError, OrganizationState, authorize_participant, role1_responsibility_id,
 )
 from research_core.participant_authority import issue_participant_authority, authority_actor
 from research_core.participant_operations import participant_operation_scope
 from research_core.research_model import deep_freeze, deep_thaw
+from research_core.workspace_paths import (
+    WorkspacePathError, attest_current_principal, stable_principal_owner_binding,
+)
 from test_mission_organization import OrganizationHarness
 from test_workspace_schema13_native_transition import Schema13NativeTransitionTests
 
@@ -147,12 +152,14 @@ class StoreOrganizationHarness(OrganizationHarness):
             context_id=context_id, purpose=purpose, operation_id=operation_id))
 
 
-def organization_store_fixture(testcase, *, maintenance_scopes=()):
-    """Real migrated small Store plus current Role1, reusable by source tests.
+def organization_store_fixture(testcase, *, maintenance_scopes=(), quiesced=False):
+    """Real migrated small Store, normally with a current Role1.
 
     The original fixture's legacy context ended without a checkpoint; record
     that exact terminal through its genuine owner before organization bootstrap.
     No old epoch is relabelled as a new participant or new scientific result.
+    ``quiesced=True`` leaves authentic Host custody stopped after migration,
+    with no active writer or organization, for actual runtime admission tests.
     """
     migration = Schema13NativeTransitionTests(methodName="runTest")
     def cleanup_migration():
@@ -172,28 +179,51 @@ def organization_store_fixture(testcase, *, maintenance_scopes=()):
             command_id="organization-fixture.close-original-epoch", actor="organization-test-host",
             expected_canonical_authority_digest=fixture.authority_digest)
     _helper, fixture, _introduction = migration._fixture(before_quiesce=close_legacy_context)
+    if quiesced:
+        # Native introduction has its own closed publication writer. Establish
+        # the real Host principal after that publication and before schema13,
+        # so the migration's immediate predecessor has actual stopped custody.
+        # No writer row, migration record, or process-local lease is fabricated;
+        # no writer is preclaimed after the migration under test.
+        metadata = fixture.store.read_metadata()
+        testcase.assertEqual(metadata["lifecycle"], "quiesced")
+        testcase.assertIsNone(metadata["current_writer_epoch"])
+        fixture.lease = fixture.store.claim_writer(
+            owner=stable_principal_owner_binding(attest_current_principal()),
+            creation_basis="continuing organization Host predecessor",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=fixture.authority_digest)
+        fixture.store.release_writer(fixture.lease,
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=fixture.authority_digest)
     request = fixture.store.prepare_stopped_schema13_transition(
         mission_id=fixture.mission_id, operation_id="organization-fixture.schema13",
         attempt_id="organization-fixture.schema13.attempt")
     outcome = fixture.store.transition_stopped_schema13(request=request)
     testcase.assertEqual(fixture.store.transition_stopped_schema13(request=request, mode="verify"), outcome)
     fixture.store = store.WorkspaceStore.open(fixture.store.paths)
-    metadata = fixture.store.read_metadata()
-    fixture.lease = fixture.store.claim_writer(owner="organization-test-host",
-        creation_basis="continuing organization fixture",
-        expected_project_commit=int(metadata["current_project_commit"]),
-        expected_root_digest=str(metadata["current_root_digest"]),
-        expected_canonical_authority_digest=fixture.authority_digest)
+    if not quiesced:
+        metadata = fixture.store.read_metadata()
+        fixture.lease = fixture.store.claim_writer(owner="organization-test-host",
+            creation_basis="continuing organization fixture",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=fixture.authority_digest)
     harness = StoreOrganizationHarness(fixture)
     def release():
         current = harness.store.read_metadata()
         if current["current_writer_epoch"] is not None:
-            harness.store.release_writer(harness.lease,
+            lease = (harness.store.reissue_writer_lease(attest_current_principal())
+                     if quiesced else harness.lease)
+            harness.store.release_writer(lease,
                 expected_project_commit=int(current["current_project_commit"]),
                 expected_root_digest=str(current["current_root_digest"]),
                 expected_canonical_authority_digest=fixture.authority_digest)
     testcase.addCleanup(release)
-    harness.role1 = harness.bootstrap(scopes=maintenance_scopes)
+    if not quiesced:
+        harness.role1 = harness.bootstrap(scopes=maintenance_scopes)
     return harness
 
 
@@ -201,6 +231,152 @@ def organization_store_fixture(testcase, *, maintenance_scopes=()):
                      and os.environ.get("RH_NATIVE_INDEX_SHA256"),
                      "requires the Linux staging-admitted native library")
 class WorkspaceOrganizationStoreTests(unittest.TestCase):
+    @staticmethod
+    def _interface(harness):
+        return MissionInterface.open(harness.store.paths.root,
+            expected_project_id=harness.store.project_id,
+            expected_mission_id=harness.mission_id)
+
+    @staticmethod
+    def _writer_state(harness):
+        with harness.store.snapshot_connection() as connection:
+            writers = tuple(tuple(row) for row in connection.execute(
+                "SELECT * FROM writer_epoch ORDER BY epoch"))
+        return dict(harness.store.read_metadata()), writers
+
+    def test_quiesced_participant_admission_precedes_real_interface_bootstrap(self):
+        h = organization_store_fixture(self, quiesced=True)
+        before, writers = self._writer_state(h)
+        self.assertEqual(before["lifecycle"], "quiesced")
+        self.assertIsNone(before["current_writer_epoch"])
+        self.assertIsNone(h.store.read_active_executive_epoch(h.mission_id))
+        interface = self._interface(h)
+        admitted = interface.admit_participant_runtime()
+        h.lease = h.store.reissue_writer_lease(attest_current_principal())
+        self.assertEqual(dict(admitted), {
+            "status": "admitted", "mission_id": h.mission_id,
+            "writer_epoch": h.lease.epoch,
+            "writer_owner": stable_principal_owner_binding(attest_current_principal()),
+            "writer_creation_basis": "participant-runtime:" + h.mission_id,
+            "project_commit": before["current_project_commit"],
+            "current_root_digest": before["current_root_digest"],
+            "canonical_authority_digest": before["canonical_authority_digest"],
+        })
+        after, admitted_writers = self._writer_state(h)
+        self.assertEqual(len(admitted_writers), len(writers) + 1)
+        self.assertEqual(after["current_writer_epoch"], h.lease.epoch)
+        self.assertEqual(after["lifecycle"], "active")
+        for key in ("current_project_commit", "current_root_digest", "canonical_authority_digest"):
+            self.assertEqual(after[key], before[key])
+        # A lost admission reply is recovered from the same durable writer.
+        self.assertEqual(self._interface(h).admit_participant_runtime(), admitted)
+        self.assertEqual(self._writer_state(h), (after, admitted_writers))
+        request = {"operation_id": "runtime-admission.bootstrap", "operation": "bootstrap",
+            "input": {"participant_id": "p.runtime.role1", "launch_id": "l.runtime.role1",
+                "mandate": "Resolve RH through sustained scientific work.", "maintenance_scopes": []}}
+        first = interface.execute_organization_operation(request, host_action=True)
+        self.assertEqual(first["status"], "completed")
+        self.assertFalse(first["replayed"])
+        responsibility = h.store.read_mission_organization_record(
+            h.mission_id, "responsibility", role1_responsibility_id(h.mission_id))
+        self.assertEqual(responsibility["document"]["current_holder_participant_id"], "p.runtime.role1")
+        committed = self._writer_state(h)
+        replay = self._interface(h).execute_organization_operation(request, host_action=True)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["result"], first["result"])
+        self.assertEqual(replay["changes"], first["changes"])
+        self.assertEqual(self._writer_state(h), committed)
+        self.assertIsNone(h.store.read_active_executive_epoch(h.mission_id))
+
+    def test_stopped_participant_restart_preserves_organization_and_admits_next_effect(self):
+        h = organization_store_fixture(self, quiesced=True)
+        first = self._interface(h).admit_participant_runtime()
+        h.lease = h.store.reissue_writer_lease(attest_current_principal())
+        h.role1 = h.bootstrap()
+        records = h.store.read_mission_organization_records(h.mission_id)
+        current = h.store.read_metadata()
+        h.store.release_writer(h.lease,
+            expected_project_commit=int(current["current_project_commit"]),
+            expected_root_digest=str(current["current_root_digest"]),
+            expected_canonical_authority_digest=h.fixture.authority_digest)
+        stopped, writers = self._writer_state(h)
+        self.assertEqual(stopped["lifecycle"], "quiesced")
+        interface = self._interface(h)
+        resumed = interface.admit_participant_runtime()
+        h.lease = h.store.reissue_writer_lease(attest_current_principal())
+        self.assertEqual(resumed["writer_epoch"], first["writer_epoch"] + 1)
+        self.assertEqual(resumed["project_commit"], stopped["current_project_commit"])
+        self.assertEqual(resumed["current_root_digest"], stopped["current_root_digest"])
+        self.assertEqual(h.store.read_mission_organization_records(h.mission_id), records)
+        self.assertEqual(len(self._writer_state(h)[1]), len(writers) + 1)
+        admitted_state = self._writer_state(h)
+        for key in ("current_project_commit", "current_root_digest", "canonical_authority_digest"):
+            self.assertEqual(admitted_state[0][key], stopped[key])
+        self.assertEqual(self._interface(h).admit_participant_runtime(), resumed)
+        self.assertEqual(self._writer_state(h), admitted_state)
+        result = interface.execute_organization_operation({
+            "operation_id": "runtime-admission.retained-report", "operation": "report_execution",
+            "input": {**h.role1, "execution_state": "stopped"}}, host_action=True)
+        self.assertEqual(result["status"], "completed")
+        participant = h.store.read_mission_organization_record(
+            h.mission_id, "participant", h.role1["participant_id"])
+        self.assertEqual(participant["document"]["execution_state"], "stopped")
+        self.assertEqual(participant["document"]["execution_id"], h.role1["execution_id"])
+        self.assertIsNone(h.store.read_active_executive_epoch(h.mission_id))
+
+    def test_invalid_admission_and_ordinary_participant_operation_do_not_claim_writer(self):
+        h = organization_store_fixture(self, quiesced=True)
+        before = self._writer_state(h)
+        principal = attest_current_principal()
+        for label, values, error in (
+            ("absent Mission", {"mission_id": "mission.absent", "principal_attestation": principal,
+                "expected_canonical_authority_digest": h.fixture.authority_digest}, store.StaleCommandError),
+            ("changed authority", {"mission_id": h.mission_id, "principal_attestation": principal,
+                "expected_canonical_authority_digest": "0" * 64}, store.StaleCommandError),
+            ("caller-authored principal", {"mission_id": h.mission_id,
+                "principal_attestation": principal.to_safe_mapping(),
+                "expected_canonical_authority_digest": h.fixture.authority_digest}, WorkspacePathError),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(error):
+                    h.store.admit_mission_participant_writer(**values)
+                self.assertEqual(self._writer_state(h), before)
+        with self.assertRaises(store.StaleWriterError):
+            self._interface(h).execute_organization_operation({
+                "operation_id": "runtime-admission.unauthorized-bootstrap", "operation": "bootstrap",
+                "input": {"participant_id": "p.unadmitted", "launch_id": "l.unadmitted",
+                    "mandate": "Must not claim a writer through an ordinary operation.", "maintenance_scopes": []}},
+                binding={"participant_id": "p.unadmitted", "execution_id": "execution.unadmitted",
+                         "native_thread_id": "native.unadmitted"})
+        self.assertEqual(self._writer_state(h), before)
+        original_claim = h.store._claim_writer_in_transaction
+        def interrupt_after_claim(*args, **kwargs):
+            original_claim(*args, **kwargs)
+            raise RuntimeError("interrupted after the real writer claim")
+        with patch.object(h.store, "_claim_writer_in_transaction", side_effect=interrupt_after_claim) as claimed:
+            with self.assertRaisesRegex(RuntimeError, "after the real writer claim"):
+                h.store.admit_mission_participant_writer(mission_id=h.mission_id,
+                    principal_attestation=attest_current_principal(),
+                    expected_canonical_authority_digest=h.fixture.authority_digest)
+            claimed.assert_called_once()
+        self.assertEqual(self._writer_state(h), before)
+        # Genuine, but differently owned, stopped custody is not an admission
+        # grant for the current OS principal merely because no writer is active.
+        metadata = h.store.read_metadata()
+        other = h.store.claim_writer(owner="organization-other-host",
+            creation_basis="different stopped fixture custodian",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=h.fixture.authority_digest)
+        h.store.release_writer(other,
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=h.fixture.authority_digest)
+        different_custody = self._writer_state(h)
+        with self.assertRaises(store.StaleWriterError):
+            self._interface(h).admit_participant_runtime()
+        self.assertEqual(self._writer_state(h), different_custody)
+
     def test_materialized_role1_commits_attributed_context_on_real_native_store(self):
         h = organization_store_fixture(self)
         responsibility = h.store.read_mission_organization_record(

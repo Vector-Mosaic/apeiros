@@ -288,6 +288,18 @@ test('ordinary containment cause chains retain safe validator and owner facts wi
   assert.doesNotMatch(JSON.stringify([serializeErrorForLog(wrapped), serialized]), /PRIVATE_/)
 })
 
+test('workspace owner diagnostics retain closed failure types without exposing owner messages or arbitrary class names', () => {
+  const serialized = serializeErrorForLog(new MissionBridgeError('PRIVATE_BRIDGE_MESSAGE', 2, [
+    { code: 'workspace_error', owner_error_type: 'StaleWriterError', message: 'PRIVATE_OWNER_BODY' },
+    { code: 'workspace_error', owner_error_type: 'WorkspaceIntegrityError', message: 'PRIVATE_SQL' },
+    { code: 'workspace_error', owner_error_type: 'PRIVATE_CLASS_NAME' },
+    { code: 'other_error', owner_error_type: 'WorkspaceStoreError' },
+    { code: 'workspace_error', owner_error_type: 'StaleWriterError' },
+  ]))
+  assert.deepEqual(serialized.owner_error_types, ['StaleWriterError', 'WorkspaceIntegrityError'])
+  assert.doesNotMatch(JSON.stringify(serialized), /PRIVATE_/)
+})
+
 test('error cause diagnostics reject raw fields, non-errors and accessors', () => {
   const validation = new ScientificContentValidationError('treatment.account')
   Object.defineProperty(validation, 'field', { value: 'PRIVATE_AUTHORED_VALUE' })
