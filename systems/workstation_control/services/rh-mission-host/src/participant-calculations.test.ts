@@ -10,6 +10,8 @@ import type { ManagedParticipantCommandOutcome } from '../../../packages/codex-t
 import { ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, verifyCalculationPlanSupport,
   type CalculationOwners, type CalculationPlan, type CalculationOriginal, type CalculationTarget, type CalculationDemonstrationWitness } from './participant-calculations.js'
 import { ParticipantOperationCustody } from './participant-results.js'
+import { createParticipantCalculationStop } from './participant-runtime.js'
+import type { ParticipantClosedNativeCustody, ParticipantExecutionRecord } from './participant-state.js'
 
 const caller = { participantId: 'researcher-one', executionId: 'execution-original', nativeThreadId: 'thread-original' }
 
@@ -132,6 +134,62 @@ async function fixture(t: test.TestContext) {
     interrupt(callback: () => void) { onInterrupt = callback }, stops: () => stopCount,
   }
 }
+
+function closedStop(f: Awaited<ReturnType<typeof fixture>>, finalCommandSequence: number | null,
+  commands: ParticipantClosedNativeCustody['commands'] = []) {
+  const closed: ParticipantClosedNativeCustody = { custodyId: 'native-session-one', executionId: caller.executionId, nativeThreadId: caller.nativeThreadId,
+    closedAt: '2026-11-02T18:00:00Z', finalCommandSequence, commands }
+  const execution = { ...caller, nativeCustodyId: closed.custodyId,
+    closedNativeCustodies: { [closed.custodyId]: closed } } as ParticipantExecutionRecord
+  const stop = createParticipantCalculationStop({ lookupExecution: () => execution, boundaryForExecution: () => null }, f.store)
+  return { closed, execution, stop }
+}
+
+test('actual runtime closed-custody reconciliation requires an exact complete unlaunched interval', async t => {
+  const f = await fixture(t)
+  await f.store.register('register-original', caller, f.plan)
+  f.hold(false)
+  const c = closedStop(f, 0)
+  assert.equal((await c.stop(caller.executionId, 'pause')).status, 'pending', 'missing native owner alone is not closed-custody proof')
+  assert.equal((await c.stop(caller.executionId, 'pause', 'another-custody')).status, 'pending')
+  const ready = await c.stop(caller.executionId, 'pause', c.closed.custodyId)
+  assert.equal(ready.status, 'ready')
+  assert.equal((ready.calculations as Array<{ state: string }>)[0]!.state, 'not_launched')
+  c.closed.finalCommandSequence = 1
+  assert.equal((await c.stop(caller.executionId, 'pause', c.closed.custodyId)).status, 'pending', 'unbound launch cannot disappear after a nonempty interval')
+  c.closed.finalCommandSequence = null
+  assert.equal((await c.stop(caller.executionId, 'pause', c.closed.custodyId)).status, 'pending', 'unknown legacy counters are not zero')
+  const later = { ...c.closed, custodyId: 'later-session', finalCommandSequence: 0 }
+  c.execution.nativeCustodyId = later.custodyId
+  c.execution.closedNativeCustodies[later.custodyId] = later
+  assert.equal((await c.stop(caller.executionId, 'pause', later.custodyId)).status, 'pending', 'a later empty Session cannot attest the earlier launch interval')
+  assert.deepEqual(f.calls, [])
+})
+
+test('actual runtime preserves saved closed-custody work and rejects changed material without native replay', async t => {
+  const f = await fixture(t)
+  await f.store.register('register-original', caller, f.plan)
+  f.launch(); f.finish(); await f.receipt()
+  assert.equal((await f.store.stop(caller.executionId, f.plan.calculationId, 'original-pause')).state, 'stopped')
+  const calls = [...f.calls]
+  f.hold(false)
+  const command: ParticipantClosedNativeCustody['commands'][number] = { itemId: f.target.itemId, turnId: f.target.turnId,
+    processId: f.target.processId, status: 'completed', exitCode: 0, descendantStatus: 'settled' }
+  const c = closedStop(f, 1, [command])
+  const later = { ...c.closed, custodyId: 'later-session', finalCommandSequence: 0, commands: [] }
+  c.execution.nativeCustodyId = later.custodyId
+  c.execution.closedNativeCustodies[later.custodyId] = later
+  const ready = await c.stop(caller.executionId, 'current-pause', later.custodyId)
+  assert.equal(ready.status, 'ready', 'original command may belong to an earlier closed Session')
+  assert.equal((ready.calculations as Array<{ disposition: string }>)[0]!.disposition, 'saved')
+  c.closed.commands = [{ ...command, exitCode: 1 }]
+  assert.equal((await c.stop(caller.executionId, 'current-pause', later.custodyId)).status, 'pending')
+  c.closed.commands = [command]
+  await fs.promises.appendFile(path.join(f.workspace, 'state.json'), 'changed')
+  assert.equal((await c.stop(caller.executionId, 'current-pause', later.custodyId)).status, 'pending', 'closed native custody cannot substitute for usable saved material')
+  assert.deepEqual(f.calls, calls, 'reconciliation never polls, interrupts or resurrects a closed Session')
+  assert.equal(f.stops(), 0)
+})
 
 test('prelaunch custody is attributed and cannot be registered after launch or silently rebound', async t => {
   const f = await fixture(t)

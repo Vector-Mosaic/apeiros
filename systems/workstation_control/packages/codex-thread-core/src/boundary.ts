@@ -325,9 +325,18 @@ class GoalEpochInitialContextAppendError extends Error {
  * native Session. The original thread and any prior custody remain separate;
  * the Host must still prove their closure before treating the execution as parked. */
 export class ManagedParticipantRecoveryPreflightError extends Error {
-  constructor(cause: unknown) {
+  readonly code: string
+  readonly nativeSubmissionStarted = false
+
+  constructor(cause: unknown, readonly stage: 'request_validation' | 'native_identity_preflight' = 'native_identity_preflight') {
     super('Managed participant recovery failed before native resume submission', { cause })
     this.name = 'ManagedParticipantRecoveryPreflightError'
+    // Only owner-defined exact messages receive a specific public code. Neither
+    // provider responses nor private request/path text belong in diagnostic state.
+    this.code = stage === 'request_validation' && cause instanceof Error
+      && cause.message === 'instructionHierarchy.authorityRoot must be covered by readOnlyRoots'
+      ? 'instruction_authority_outside_readonly_roots'
+      : stage === 'request_validation' ? 'managed_request_validation_failed' : 'native_identity_preflight_failed'
   }
 }
 
@@ -1926,6 +1935,10 @@ function stderrLogFields(value: unknown): Record<string, unknown> {
 }
 
 export function boundaryErrorLogFields(error: unknown): Record<string, unknown> {
+  if (error instanceof ManagedParticipantRecoveryPreflightError) {
+    return { error_class: error.name, recovery_stage: error.stage, recovery_code: error.code,
+      native_submission_started: error.nativeSubmissionStarted }
+  }
   if (error instanceof GoalDelegationDepthError) {
     return { error_class: 'GoalDelegationDepthError' }
   }
@@ -2067,6 +2080,9 @@ export class CodexAppServerBoundary
   private readonly resumedThreadIds = new Set<string>()
   private readonly activeGoals = new Map<string, GoalRuntime>()
   private readonly managedParticipants = new Map<string, ManagedParticipantRecord>()
+  // An unanswered thread submission can own native work without a local map
+  // entry. This lifetime marker is never cleared by stop/reconnect/failed reads.
+  private participantThreadSubmitted = false
   private readonly suspendedStates = new Map<string, GoalEpochState>()
   private readonly suspendedObjectives = new Map<string, string>()
   private readonly suspensionErrors = new Map<string, unknown>()
@@ -4526,10 +4542,21 @@ export class CodexAppServerBoundary
   }
 
   async recoverManagedParticipant(threadId: string, request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantState> {
-    this.validateManagedRequest(request)
+    const fresh = this.freshManagedRecoveryBoundary()
+    try { this.validateManagedRequest(request) }
+    catch (error) {
+      if (fresh && this.freshManagedRecoveryBoundary()) throw new ManagedParticipantRecoveryPreflightError(error, 'request_validation')
+      throw error
+    }
     if (await this.resumeRetainedManagedRuntime(threadId, request, false, signal)) return this.readManagedParticipantState(threadId, signal)
     await this.resumeParticipant(threadId, request, signal, request, false)
     return this.readManagedParticipantState(threadId, signal)
+  }
+
+  private freshManagedRecoveryBoundary(): boolean {
+    return !this.participantThreadSubmitted && this.activeGoals.size === 0 && this.managedParticipants.size === 0
+      && this.suspendedStates.size === 0 && this.suspendedObjectives.size === 0
+      && this.suspensionErrors.size === 0 && this.terminalStates.size === 0
   }
 
   private async resumeRetainedManagedRuntime(threadId: string, input: ManagedParticipantRequest, activate: boolean, signal?: AbortSignal): Promise<boolean> {
@@ -5462,6 +5489,7 @@ export class CodexAppServerBoundary
     try {
       // thread/start is a durable mutation. Once sent, explicit cancellation waits for
       // its reply so the exact returned thread can be contained rather than forgotten.
+      this.participantThreadSubmitted = true
       started = await this.request('thread/start', {
         cwd: request.workspaceRoot,
         approvalPolicy: 'never',
@@ -5649,26 +5677,23 @@ export class CodexAppServerBoundary
     managed?: ManagedParticipantRequest,
     activate = true,
   ): Promise<BoundedGoalEpochIdentity> {
-    throwIfCancelled(signal, 'before thread/resume')
-    const threadId = threadIdInput.trim()
-    if (!threadId) {
-      throw new Error('suspended Goal threadId must be non-empty')
-    }
-    const request = this.validateBoundedGoalEpochRequest(requestInput)
-    request.managed = managed
-    if (this.activeGoals.size !== 0) {
-      throw new Error('this dedicated boundary already owns an active bounded Goal')
-    }
-    if (this.suspendedStates.size !== 0 && !this.suspendedStates.has(threadId)) {
-      throw new Error('this dedicated boundary already owns another suspended bounded Goal')
-    }
-    if (this.terminalStates.has(threadId)) {
-      throw new Error('a terminal bounded Goal cannot be resumed')
-    }
-    if (this.suspensionErrors.has(threadId)) {
-      throw new Error('suspended Goal has not completed safe suspension reconciliation')
-    }
+    const freshRecovery = managed !== undefined && !activate && this.freshManagedRecoveryBoundary()
+    let threadId: string
+    let request: ValidatedBoundedGoalEpochRequest
+    let preflightStage: 'request_validation' | 'native_identity_preflight' = 'request_validation'
     try {
+      throwIfCancelled(signal, 'before thread/resume')
+      threadId = threadIdInput.trim()
+      if (!threadId) throw new Error('suspended Goal threadId must be non-empty')
+      request = this.validateBoundedGoalEpochRequest(requestInput)
+      request.managed = managed
+      if (this.activeGoals.size !== 0) throw new Error('this dedicated boundary already owns an active bounded Goal')
+      if (this.suspendedStates.size !== 0 && !this.suspendedStates.has(threadId)) {
+        throw new Error('this dedicated boundary already owns another suspended bounded Goal')
+      }
+      if (this.terminalStates.has(threadId)) throw new Error('a terminal bounded Goal cannot be resumed')
+      if (this.suspensionErrors.has(threadId)) throw new Error('suspended Goal has not completed safe suspension reconciliation')
+      preflightStage = 'native_identity_preflight'
       await this.ensureReady(signal)
       throwIfCancelled(signal, 'before thread/resume')
       if (managed) {
@@ -5700,13 +5725,14 @@ export class CodexAppServerBoundary
       // Only a fresh, inert recovery before the actual resume submission earns
       // this classification. A rejected/lost resume or a later binding failure
       // can own real native work even before the Host callback has run.
-      if (managed && !activate && !this.managedParticipants.has(threadId)) {
-        throw new ManagedParticipantRecoveryPreflightError(error)
+      if (freshRecovery && this.freshManagedRecoveryBoundary()) {
+        throw new ManagedParticipantRecoveryPreflightError(error, preflightStage)
       }
       throw error
     }
     // thread/resume is a durable mutation. Drain its exact reply before acting
     // on cancellation so a late resume cannot escape local reconciliation.
+    this.participantThreadSubmitted = true
     const resumed = await this.request(
       'thread/resume',
       {
@@ -6221,6 +6247,7 @@ export class CodexAppServerBoundary
       this.workspaceRoot,
     )
     try {
+      this.participantThreadSubmitted = true
       await this.request('thread/resume', { threadId, cwd: path.resolve(this.workspaceRoot) })
     } catch (error) {
       if (recovery.phase === 'pending') {
@@ -6931,6 +6958,7 @@ export class CodexAppServerBoundary
     if (this.resumedThreadIds.has(threadId)) {
       return
     }
+    this.participantThreadSubmitted = true
     await this.request('thread/resume', { threadId, cwd: this.workspaceRoot })
     this.resumedThreadIds.add(threadId)
   }
@@ -6940,6 +6968,7 @@ export class CodexAppServerBoundary
       throw new Error('generic thread creation is disabled inside a bounded Goal boundary')
     }
     await this.ensureReady()
+    this.participantThreadSubmitted = true
     const started = await this.request('thread/start', {
       cwd: this.workspaceRoot,
       approvalPolicy: 'never',

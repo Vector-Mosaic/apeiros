@@ -92,6 +92,7 @@ export interface StoppedParticipantCustodySnapshot {
     lastNativeState: JsonObject | null
     requestMode: ManagedParticipantRequest['mode']
     requestObjectiveSha256: string
+    requestBindingMetadata: ReturnType<typeof participantRequestBindingMetadata>
     closedNativeCustody: ParticipantClosedNativeCustody | null
     pendingNativeOutputCollections: number
   }>
@@ -117,6 +118,29 @@ interface ControlReference { sha256: string; text: string }
 const payloadKeys = ['request', 'openingPortions', 'dispatchRequest', 'formalGrant', 'closedNativeCustodies'] as const
 const digest = (value: string): string => createHash('sha256').update(value).digest('hex')
 const json = (value: unknown): string => `${JSON.stringify(value)}\n`
+
+/** Operational path bindings and digests, never scientific inputs or tool bodies. */
+export function participantRequestBindingMetadata(request: ManagedParticipantRequest) {
+  return {
+    mode: request.mode,
+    instructionHierarchy: request.instructionHierarchy ? {
+      authorityRoot: request.instructionHierarchy.authorityRoot,
+      targetPath: request.instructionHierarchy.targetPath,
+      instructionFileName: request.instructionHierarchy.instructionFileName ?? 'AGENTS.md',
+    } : null,
+    environments: (request.environments ?? []).map(environment => ({
+      environmentId: environment.environmentId, cwd: environment.cwd,
+    })),
+    capabilityRoots: (request.selectedCapabilities?.localRoots ?? []).map(root => ({
+      kind: root.kind, id: root.id,
+      location: { type: root.location.type, environmentId: root.location.environmentId, path: root.location.path },
+    })),
+    developerInstructionsSha256: digest(request.developerInstructions),
+    initialContextTextSha256: digest(request.initialContextText ?? ''),
+    dynamicToolsSha256: digest(JSON.stringify(request.dynamicTools ?? [])),
+    selectedCapabilitiesSha256: digest(JSON.stringify(request.selectedCapabilities ?? null)),
+  }
+}
 
 function freeze<T>(value: T): T {
   if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -299,6 +323,7 @@ export class ParticipantStateStore {
         failure: structuredClone(execution.failure), observationIncarnations: [...execution.observationIncarnations],
         lastNativeState: structuredClone(execution.lastNativeState), requestMode: execution.request.mode,
         requestObjectiveSha256: digest(execution.request.objective),
+        requestBindingMetadata: participantRequestBindingMetadata(execution.request),
         closedNativeCustody: execution.nativeCustodyId === null ? null
           : structuredClone(execution.closedNativeCustodies[execution.nativeCustodyId] ?? null),
         pendingNativeOutputCollections: Object.values(execution.nativeCodeModeCollections).filter(value => !value.collected).length,

@@ -7,9 +7,13 @@ import { ManagedParticipantRecoveryPreflightError } from '../../../packages/code
 import type { ManagedParticipantRequest, ManagedParticipantState, GoalEpochOperationContext } from '../../../packages/codex-thread-core/dist/index.js'
 import type { MissionHostConfig } from './config.js'
 import type { JsonObject, ParticipantMissionOwnerBridge } from './mission-bridge.js'
-import { ParticipantMissionHost, type ParticipantBoundaryCallbacks, type ParticipantNativeExecution, type ParticipantOperationalControl } from './participant-host.js'
+import { ParticipantMissionHost, type ParticipantBoundaryCallbacks, type ParticipantNativeExecution, type ParticipantOperationalControl, type ParticipantToolOwners } from './participant-host.js'
 import { ParticipantStateStore, type ParticipantExecutionRecord } from './participant-state.js'
 import { ParticipantControl } from './participant-control.js'
+import { participantInstructionLayout } from './participant-instructions.js'
+import { planOpeningDelivery } from './opening-delivery.js'
+import { ParticipantCalculations, type CalculationOwners } from './participant-calculations.js'
+import { createParticipantCalculationStop } from './participant-runtime.js'
 
 type Row = { record_kind: string; record_id: string; revision: number; payload_digest: string; document: JsonObject }
 const row = (kind: string, id: string, document: JsonObject): Row => ({ record_kind: kind, record_id: id, revision: 1, payload_digest: 'a'.repeat(64), document: { record_id: id, ...document } })
@@ -23,11 +27,19 @@ function nativeState(id: string, request: ManagedParticipantRequest): ManagedPar
 }
 
 async function harness(admit: ParticipantOperationalControl['admit'] = async callback => callback(),
-  settle: ParticipantOperationalControl['settle'] = async callback => callback(), blocked: () => boolean = () => false) {
+  settle: ParticipantOperationalControl['settle'] = async callback => callback(), blocked: () => boolean = () => false,
+  calculationStop?: (host: ParticipantMissionHost, directory: string) => ParticipantToolOwners['stopCalculations']) {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-participant-coordinator-'))
   const config = { runtimeDir: directory, statePath: path.join(directory, 'legacy.json'), goalsRoot: path.join(directory, 'goals'),
-    missionId: 'mission', pollIntervalMs: 10 } as MissionHostConfig
+    repoRoot: path.join(directory, 'release'), missionId: 'mission', pollIntervalMs: 10 } as MissionHostConfig
   await fs.promises.mkdir(config.goalsRoot)
+  const instructionRoot = path.join(config.repoRoot, 'docs', 'systems', 'mathematical_research', 'Instructions')
+  for (const name of ['AGENTS.md', 'executive/AGENTS.md', 'executive/role1/AGENTS.md', 'executive/investigation/AGENTS.md',
+    'Researcher.md', 'Helper.md', 'Restricted_Review.md', 'Grounding_Discovery_And_Capabilities.md']) {
+    const filename = path.join(instructionRoot, name)
+    await fs.promises.mkdir(path.dirname(filename), { recursive: true })
+    await fs.promises.writeFile(filename, 'Canonical fixture source: ' + name)
+  }
   const store = new ParticipantStateStore(path.join(directory, 'participants.json'), 'mission')
   await store.load()
   const rows = new Map<string, Row>()
@@ -35,7 +47,8 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
   const live = new Map<string, ManagedParticipantState>()
   const calls: Array<{ operation: string; execution: string }> = []
   const bound = new Set<string>()
-  const nativeFaults = new Map<string, { beforeRecoveryBinding?: Error; afterRecoveryBinding?: Error; stop?: Error }>()
+  const nativeFaults = new Map<string, { beforeRecoveryBinding?: Error; afterRecoveryBinding?: Error; stop?: Error;
+    beforeNativeStart?: () => Promise<void> }>()
   let semanticCalls = 0
   let semanticFailure = false
   const bridge = {
@@ -60,7 +73,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     close: async () => undefined,
   } as unknown as ParticipantMissionOwnerBridge
   const native = (id: string, callback: ParticipantBoundaryCallbacks): ParticipantNativeExecution => ({
-    start: async () => { calls.push({ operation: 'start-native', execution: id }) },
+    start: async () => { await nativeFaults.get(id)?.beforeNativeStart?.(); calls.push({ operation: 'start-native', execution: id }) },
     stop: async () => {
       calls.push({ operation: 'stop-native', execution: id })
       const failure = nativeFaults.get(id)?.stop
@@ -130,9 +143,13 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       callbacks.set(id, callback)
       return native(id, callback)
     } }, null, store)
+    const stopCalculations = calculationStop?.(host, directory)
     host.installOwners({ inspect: async () => ({}), communicate: async () => ({}), formal: async () => ({}), formalTools: () => [],
       inputOpportunity: async () => undefined, reconcileInput: async executionId => { calls.push({ operation: 'reconcile-input', execution: executionId }) }, responsibilityChanged: async () => undefined, organizationChanged: async () => [], calculation: async () => ({}),
-      stopCalculations: async executionId => { calls.push({ operation: 'stop-calculations', execution: executionId }); return { status: 'ready' } }, calculationMaterials: async () => [] },
+      stopCalculations: async (executionId, pauseId, closedCustodyId) => {
+        calls.push({ operation: 'stop-calculations', execution: executionId })
+        return stopCalculations ? stopCalculations(executionId, pauseId, closedCustodyId) : { status: 'ready' }
+      }, calculationMaterials: async () => [] },
     { admit, settle, blocked, pauseOperationIdentity: async () => 'fixture-original-pause', quotaSuspended: async () => undefined, changed: () => undefined })
     return host
   }
@@ -147,7 +164,9 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     }))
     if (assignmentId) rows.set(`assignment:${assignmentId}`, row('assignment', assignmentId, { lifecycle: 'active', parent_assignment_id: null, current_holder_participant_id: participantId, responsibility_id: responsibility }))
     rows.set(`participant:${participantId}`, row('participant', participantId, { status: 'active', responsibility_id: responsibility, assignment_id: assignmentId }))
-    const request: ManagedParticipantRequest = { executionId: id, mode: 'goal', objective: 'Exact continuing fixture purpose', developerInstructions: 'Fixture only', dynamicTools: [], environments: [{ environmentId: 'local', cwd: workspaceRoot }] }
+    const request: ManagedParticipantRequest = { executionId: id, mode: 'goal', objective: 'Exact continuing fixture purpose', developerInstructions: 'Fixture only',
+      instructionHierarchy: participantInstructionLayout(config.repoRoot, role).instructionHierarchy,
+      dynamicTools: [], environments: [{ environmentId: 'local', cwd: workspaceRoot }] }
     const record: ParticipantExecutionRecord = { participantId, executionId: id, nativeThreadId: `thread-${id}`, nativeCustodyId: null, nativeCodeModeCollections: {}, closedNativeCustodies: {}, launchId: `launch-${id}`, dispatchId: `dispatch-${id}`,
       responsibilityId: responsibility, assignmentId, role, workspaceRoot, phase: 'suspended', request, originalOperationId: `dispatch-${id}`, dispatchRequest: {}, formalGrant: null,
       observationIncarnations: [], openingPortions: [], disposition: 'continue', failure: null, lastNativeState: null, createdAt: '2026-10-29T00:00:00Z', updatedAt: '2026-10-29T00:00:00Z' }
@@ -158,7 +177,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     const deadline = Date.now() + 3000
     while (!predicate()) { if (Date.now() >= deadline) throw new Error('fixture state did not arrive'); await new Promise(resolve => setTimeout(resolve, 5)) }
   }
-  return { directory, store, rows, callbacks, live, calls, bound, nativeFaults, bridge, host, createHost, add, waitFor,
+  return { directory, config, store, rows, callbacks, live, calls, bound, nativeFaults, bridge, host, createHost, add, waitFor,
     get semanticCalls() { return semanticCalls }, loseSemanticReply() { semanticFailure = true },
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
@@ -349,6 +368,7 @@ test('queued prepared-dispatch reconciliation preserves the actual materialized 
     requestFixture.constructRequest = async (_launch, executionId, workspaceRoot) => ({
       role: 'role1', responsibilityId: 'mission.role1', assignmentId: null, portions: [],
       request: { executionId, mode: 'goal', objective: 'Retained actual dispatch fixture purpose', developerInstructions: 'Fixture only',
+        instructionHierarchy: participantInstructionLayout(h.config.repoRoot, 'role1').instructionHierarchy,
         dynamicTools: [], environments: [{ environmentId: 'local', cwd: workspaceRoot }] },
     })
     const originals = new Map<string, JsonObject>()
@@ -599,10 +619,128 @@ async function retainClosedSuspendedExecution(h: Awaited<ReturnType<typeof harne
   return structuredClone(h.store.snapshot().executions[id]!)
 }
 
-test('failed preflight closes only the fresh unbound boundary and does not retry during pause', async () => {
+test('retained recovery persists equal-content release rebinding before native startup without rebuilding science', async () => {
   const h = await harness(async callback => callback(), async callback => callback(), () => true)
   try {
-    const original = await retainClosedSuspendedExecution(h, 'root')
+    await retainClosedSuspendedExecution(h, 'root')
+    const previousRoot = path.join(h.directory, 'previous-release')
+    await fs.promises.cp(h.config.repoRoot, previousRoot, { recursive: true })
+    const opening = planOpeningDelivery({ scientific_context: { treatments: [{
+      text: 'Original unseen scientific portion'.padEnd(512 * 1024 + 1, '.'),
+    }] } }, { fixture: 'Original private scientific opening; never reconstruct or reinject.' },
+    h.host.lookupExecution('root')!.workspaceRoot)
+    assert.ok(opening.portions.length > 0, 'Fixture must preserve actual privately paged opening portions')
+    await h.store.update(state => {
+      const retained = state.executions.root!
+      retained.request = { ...retained.request,
+        instructionHierarchy: participantInstructionLayout(previousRoot, 'role1').instructionHierarchy,
+        initialContextText: opening.initialContextText,
+        selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null } }
+      retained.openingPortions = opening.portions.map(portion => ({ ...portion }))
+    })
+    const original = h.host.lookupExecution('root')!
+    let persistedBeforeNativeStart = false
+    h.nativeFaults.set('root', { beforeNativeStart: async () => {
+      const disk = await new ParticipantStateStore(h.store.filename, 'mission').load()
+      assert.deepEqual(disk.executions.root!.request, { ...original.request,
+        instructionHierarchy: participantInstructionLayout(h.config.repoRoot, 'role1').instructionHierarchy })
+      assert.deepEqual(disk.executions.root!.openingPortions, original.openingPortions)
+      assert.deepEqual(disk.executions.root!.closedNativeCustodies, original.closedNativeCustodies)
+      persistedBeforeNativeStart = true
+    } })
+    const privateHost = h.host as unknown as {
+      startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+      constructRequest(): Promise<never>
+    }
+    privateHost.constructRequest = async () => { throw new Error('Recovery cannot rebuild the scientific opening') }
+    await h.host.initialize()
+    await privateHost.startExecution(original, true, true)
+    assert.equal(persistedBeforeNativeStart, true)
+    const retained = h.host.lookupExecution('root')!
+    assert.equal(retained.failure, null, JSON.stringify(retained.failure))
+    assert.equal(retained.nativeThreadId, original.nativeThreadId)
+    assert.equal(retained.request.objective, original.request.objective)
+    assert.equal(retained.request.initialContextText, original.request.initialContextText)
+    assert.deepEqual(retained.request.selectedCapabilities, original.request.selectedCapabilities)
+    assert.deepEqual(retained.openingPortions, original.openingPortions)
+    assert.deepEqual(retained.closedNativeCustodies, original.closedNativeCustodies)
+    assert.equal(h.calls.filter(call => call.operation === 'recover-native').length, 1)
+    assert.equal(h.calls.some(call => call.operation === 'activate'), false)
+    assert.equal(retained.phase, 'suspending')
+    assert.equal(h.live.get('root')!.control!.held, true)
+    const status = await h.host.readStatus()
+    const metadata = (status.executions as Array<JsonObject>)[0]!.requestBindingMetadata as JsonObject
+    assert.deepEqual(metadata.instructionHierarchy, { ...retained.request.instructionHierarchy, instructionFileName: 'AGENTS.md' })
+    assert.equal(JSON.stringify(metadata).includes('Original private scientific opening'), false)
+    assert.equal(JSON.stringify(metadata).includes('Original unseen scientific portion'), false)
+    assert.equal((await h.host.pause('operator_stop', 'release-rebind-fixture-close')).status, 'stopped')
+    assert.equal(h.host.lookupExecution('root')!.phase, 'suspended')
+    assert.equal(h.calls.some(call => call.operation === 'activate'), false)
+    await h.host.close()
+  } finally { await h.cleanup() }
+})
+
+test('incompatible retained instructions fail visibly before native startup and do not retry during pause', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  try {
+    await retainClosedSuspendedExecution(h, 'root')
+    const previousRoot = path.join(h.directory, 'previous-release')
+    await fs.promises.cp(h.config.repoRoot, previousRoot, { recursive: true })
+    const hierarchy = participantInstructionLayout(previousRoot, 'role1').instructionHierarchy
+    await fs.promises.writeFile(path.join(hierarchy.authorityRoot, 'AGENTS.md'), 'Different original scientific instructions')
+    await h.store.update(state => { state.executions.root!.request = { ...state.executions.root!.request, instructionHierarchy: hierarchy } })
+    const original = h.host.lookupExecution('root')!
+    await h.host.initialize()
+    const privateHost = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void> }
+    await privateHost.startExecution(original, true, true)
+    assert.equal(h.calls.some(call => ['start-native', 'recover-native', 'activate', 'hold-native', 'park-native'].includes(call.operation)), false)
+    assert.equal(h.calls.filter(call => call.operation === 'stop-native').length, 1)
+    const retained = h.host.lookupExecution('root')!
+    assert.equal(retained.failure?.stage, 'request_binding')
+    assert.equal(retained.failure?.recovery_code, 'retained_instruction_content_changed')
+    assert.equal(retained.failure?.native_submission_started, false)
+    assert.equal(retained.failure?.recovery_required, true)
+    assert.deepEqual(retained.request, original.request)
+    assert.deepEqual(retained.closedNativeCustodies, original.closedNativeCustodies)
+    assert.equal((await h.host.pause('operator_stop', 'incompatible-source-pause')).status, 'stopped')
+    await privateHost.startExecution(retained, true, true)
+    assert.equal(h.calls.filter(call => call.operation === 'stop-native').length, 1)
+    assert.equal(h.calls.some(call => call.operation === 'start-native'), false)
+    await h.host.close()
+  } finally { await h.cleanup() }
+})
+
+test('request rebinding publication failure prevents native startup', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  const update = h.store.update.bind(h.store)
+  try {
+    await retainClosedSuspendedExecution(h, 'root')
+    const previousRoot = path.join(h.directory, 'previous-release')
+    await fs.promises.cp(h.config.repoRoot, previousRoot, { recursive: true })
+    await h.store.update(state => { state.executions.root!.request = { ...state.executions.root!.request,
+      instructionHierarchy: participantInstructionLayout(previousRoot, 'role1').instructionHierarchy } })
+    const original = h.host.lookupExecution('root')!
+    await h.host.initialize()
+    h.store.update = async () => { throw new Error('fixture publication unavailable') }
+    const privateHost = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void> }
+    await assert.rejects(privateHost.startExecution(original, true, true), /fixture publication unavailable/)
+    assert.equal(h.calls.some(call => ['start-native', 'recover-native', 'activate'].includes(call.operation)), false)
+    assert.deepEqual(h.host.lookupExecution('root')!.request, original.request)
+  } finally { h.store.update = update; await h.host.close(); await h.cleanup() }
+})
+
+test('failed preflight preserves exact parked custody despite a stale suspending phase and does not retry during pause', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true,
+    (host, directory) => createParticipantCalculationStop(host, new ParticipantCalculations({
+      missionId: 'mission', directory: path.join(directory, 'actual-calculations'),
+      // The empty durable owner must be enumerated; no native owner may be used
+      // after this preflight has physically closed its unbound boundary.
+      owners: new Proxy({} as CalculationOwners, { get: () => () => { throw new Error('closed native owner must not be called') } }),
+    })))
+  try {
+    await retainClosedSuspendedExecution(h, 'root')
+    await h.store.update(state => { state.executions.root!.phase = 'suspending' })
+    const original = structuredClone(h.store.snapshot().executions.root!)
     h.nativeFaults.set('root', { beforeRecoveryBinding: new ManagedParticipantRecoveryPreflightError(new Error('original Goal lookup unavailable')) })
     await h.host.initialize()
     const privateHost = h.host as unknown as {
@@ -633,6 +771,24 @@ test('failed preflight closes only the fresh unbound boundary and does not retry
     assert.equal(h.calls.filter(call => call.operation === 'stop-native').length, 1)
     assert.deepEqual(h.host.lookupExecution('root')!.closedNativeCustodies, original.closedNativeCustodies)
     assert.equal(h.calls.some(call => call.operation === 'activate'), false)
+  } finally { await h.cleanup() }
+})
+
+test('a closed Session without the original parked readback does not establish settled recovery', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  try {
+    await retainClosedSuspendedExecution(h, 'root')
+    await h.store.update(state => { state.executions.root!.lastNativeState = null })
+    const original = structuredClone(h.store.snapshot().executions.root!)
+    h.nativeFaults.set('root', { beforeRecoveryBinding: new ManagedParticipantRecoveryPreflightError(new Error('Goal lookup unavailable')) })
+    await h.host.initialize()
+    const privateHost = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void> }
+    await privateHost.startExecution(original, true, true)
+    assert.equal(h.host.lookupExecution('root')!.phase, 'unknown')
+    assert.equal((await h.host.pause('operator_stop', 'repair-stop')).status, 'pending')
+    assert.equal((await h.host.prepareResume()).status, 'pending')
+    assert.deepEqual(h.host.lookupExecution('root')!.closedNativeCustodies, original.closedNativeCustodies)
+    assert.equal(h.calls.some(call => ['activate', 'hold-native', 'park-native', 'bind_materialization'].includes(call.operation)), false)
   } finally { await h.cleanup() }
 })
 

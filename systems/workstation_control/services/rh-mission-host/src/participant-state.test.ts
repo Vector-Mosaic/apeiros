@@ -700,6 +700,32 @@ test('stopped recovery read does not prune candidates, fsync, publish or acquire
   assert.throws(() => reader.snapshot(), /has not been recovered/)
 })
 
+test('stopped recovery exposes only request path bindings and content digests', async context => {
+  const { filename, store } = await fixture(context)
+  const retained = execution('one', 'private objective')
+  retained.request.instructionHierarchy = { authorityRoot: '/old-release/Instructions', targetPath: '/old-release/Instructions/role1' }
+  retained.request.developerInstructions = 'private developer body'
+  retained.request.initialContextText = 'private scientific inheritance'
+  retained.request.environments = [{ environmentId: 'local', cwd: retained.workspaceRoot }]
+  retained.request.selectedCapabilities = { localRoots: [{ kind: 'skill', id: 'fixture-skill',
+    location: { type: 'environment', environmentId: 'local', path: '/old-release/skill' } }],
+    mcpServers: [{ id: 'fixture-server', enabledTools: ['private-tool-selection'] }], apps: [], browser: null }
+  await store.update(state => { state.executions.one = retained })
+  const before = await fs.promises.readFile(filename)
+  const snapshot = await new ParticipantStateStore(filename, 'mission-rh').readStoppedRecoverySnapshot()
+  const metadata = snapshot.executions[0]!.requestBindingMetadata
+  assert.deepEqual(metadata.instructionHierarchy, { ...retained.request.instructionHierarchy, instructionFileName: 'AGENTS.md' })
+  assert.deepEqual(metadata.environments, retained.request.environments)
+  assert.deepEqual(metadata.capabilityRoots, retained.request.selectedCapabilities.localRoots)
+  assert.equal(metadata.developerInstructionsSha256, hash(retained.request.developerInstructions))
+  assert.equal(metadata.initialContextTextSha256, hash(retained.request.initialContextText))
+  const projected = JSON.stringify(snapshot)
+  for (const privateText of ['private objective', 'private developer body', 'private scientific inheritance', 'private-tool-selection']) {
+    assert.equal(projected.includes(privateText), false)
+  }
+  assert.deepEqual(await fs.promises.readFile(filename), before)
+})
+
 test('stopped recovery rejects altered or missing indexed records without manufacturing empty state', async context => {
   for (const damage of ['control', 'payload', 'missing-payload'] as const) {
     const { filename, store } = await fixture(context)

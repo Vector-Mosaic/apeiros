@@ -5,6 +5,7 @@ import test from 'node:test'
 import {
   CodexAppServerBoundary,
   ManagedParticipantRecoveryPreflightError,
+  boundaryErrorLogFields,
   type CodexAppServerBoundaryOptions,
   type DynamicToolCallResult,
   type GoalEpochOperationContext,
@@ -1506,6 +1507,56 @@ test('managed recovery identifies a failed read-only preflight before native res
   assert.equal(boundary.calls.some(call => call.method === 'thread/archive' || call.method === 'thread/goal/clear'), false)
 })
 
+test('fresh recovery classifies retained instruction-root validation before any native thread request', async () => {
+  let materializations = 0
+  const boundary = new ManagedWireBoundary('old-release-instructions', {
+    onManagedParticipantIdentityMaterialized: async () => { materializations++ },
+  })
+  const authorityRoot = path.resolve(READ_ROOT, '..', 'previous-release', 'Instructions')
+  const request = managedRequest('old-release-instructions', {
+    instructionHierarchy: { authorityRoot, targetPath: path.join(authorityRoot, 'executive', 'role1') },
+  })
+  boundary.goal = { threadId: boundary.threadId, objective: request.objective, status: 'usageLimited',
+    tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1 }
+  const originalGoal = structuredClone(boundary.goal)
+  await assert.rejects(boundary.recoverManagedParticipant(boundary.threadId, request), error => {
+    assert.ok(error instanceof ManagedParticipantRecoveryPreflightError)
+    assert.deepEqual(boundaryErrorLogFields(error), {
+      error_class: 'ManagedParticipantRecoveryPreflightError', recovery_stage: 'request_validation',
+      recovery_code: 'instruction_authority_outside_readonly_roots', native_submission_started: false,
+    })
+    return true
+  })
+  assert.equal(materializations, 0)
+  assert.deepEqual(boundary.calls, [])
+  await boundary.stop()
+  assert.deepEqual(boundary.calls, [])
+  assert.deepEqual(boundary.goal, originalGoal)
+})
+
+test('fresh managed-request validation has a safe code without leaking arbitrary cause content', async () => {
+  const boundary = new ManagedWireBoundary('invalid-retained-request')
+  await assert.rejects(boundary.recoverManagedParticipant(boundary.threadId, managedRequest('')), error => {
+    assert.ok(error instanceof ManagedParticipantRecoveryPreflightError)
+    assert.equal(error.stage, 'request_validation')
+    assert.equal(error.code, 'managed_request_validation_failed')
+    assert.equal(error.nativeSubmissionStarted, false)
+    return true
+  })
+  assert.deepEqual(boundary.calls, [])
+  const safe = boundaryErrorLogFields(new ManagedParticipantRecoveryPreflightError(
+    new Error('private-diagnostic-sentinel'), 'native_identity_preflight'))
+  assert.deepEqual(safe, { error_class: 'ManagedParticipantRecoveryPreflightError',
+    recovery_stage: 'native_identity_preflight', recovery_code: 'native_identity_preflight_failed',
+    native_submission_started: false })
+  assert.equal(JSON.stringify(safe).includes('private-diagnostic-sentinel'), false)
+  assert.equal(new ManagedParticipantRecoveryPreflightError(
+    new Error('instructionHierarchy.authorityRoot must be covered by readOnlyRoots'),
+    'native_identity_preflight').code, 'native_identity_preflight_failed')
+  await boundary.stop()
+  assert.deepEqual(boundary.calls, [])
+})
+
 test('failed native resume dispatch is not classified as a read-only recovery preflight failure', async () => {
   let materializations = 0
   const boundary = new ManagedWireBoundary('uncertain-native-resume', {
@@ -1518,6 +1569,34 @@ test('failed native resume dispatch is not classified as a read-only recovery pr
   assert.equal(boundary.calls.filter(call => call.method === 'thread/resume').length, 1)
   assert.equal(boundary.calls.some(call => ['thread/start', 'thread/goal/clear', 'thread/archive',
     'thread/inject_items', 'turn/start'].includes(call.method)), false)
+  // No identity callback populated the maps, but the earlier submission still
+  // can own native work. Neither a local rejection nor a later read failure
+  // can now authorize disposal as a fresh unsubmitted recovery boundary.
+  const beforeValidation = boundary.calls.length
+  await assert.rejects(boundary.recoverManagedParticipant(boundary.threadId, managedRequest('')),
+    error => error instanceof Error && !(error instanceof ManagedParticipantRecoveryPreflightError))
+  const authorityRoot = path.resolve(READ_ROOT, '..', 'previous-release', 'Instructions')
+  await assert.rejects(boundary.recoverManagedParticipant(boundary.threadId, managedRequest('uncertain-native-resume', {
+    instructionHierarchy: { authorityRoot, targetPath: authorityRoot },
+  })), error => error instanceof Error && !(error instanceof ManagedParticipantRecoveryPreflightError))
+  assert.equal(boundary.calls.length, beforeValidation)
+  boundary.handlers.set('thread/read', () => boundary.nativeError('thread/read', 'later identity read unavailable', -32603))
+  await assert.rejects(boundary.recoverManagedParticipant(boundary.threadId, managedRequest('uncertain-native-resume')),
+    error => error instanceof Error && !(error instanceof ManagedParticipantRecoveryPreflightError))
+  assert.equal(boundary.calls.filter(call => call.method === 'thread/resume').length, 1)
+})
+
+test('an owned participant cannot become fresh preflight when another request fails validation', async () => {
+  const boundary = new ManagedWireBoundary('retained-native-owner')
+  await boundary.startManagedParticipant(managedRequest('retained-native-owner'))
+  const originalGoal = structuredClone(boundary.goal)
+  const before = boundary.calls.length
+  const authorityRoot = path.resolve(READ_ROOT, '..', 'previous-release', 'Instructions')
+  await assert.rejects(boundary.recoverManagedParticipant('another-thread', managedRequest('another-execution', {
+    instructionHierarchy: { authorityRoot, targetPath: authorityRoot },
+  })), error => error instanceof Error && !(error instanceof ManagedParticipantRecoveryPreflightError))
+  assert.equal(boundary.calls.length, before)
+  assert.deepEqual(boundary.goal, originalGoal)
 })
 
 

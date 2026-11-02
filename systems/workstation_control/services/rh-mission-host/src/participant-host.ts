@@ -15,12 +15,13 @@ import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { missionLaunchContract, requireMissionHostSnapshot } from './mission-host.js'
 import { planOpeningDelivery } from './opening-delivery.js'
+import { ParticipantInstructionBindingError, rebindParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import type { ParticipantNotifications } from './participant-notifications.js'
 import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './participant-directions.js'
 import { ParticipantOperationCustody, ParticipantResultCustody, type ParticipantOperationState } from './participant-results.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
 import {
-  ParticipantStateStore, type ParticipantExecutionRecord, type ParticipantRole, type ParticipantClosedNativeCustody,
+  ParticipantStateStore, participantRequestBindingMetadata, type ParticipantExecutionRecord, type ParticipantRole, type ParticipantClosedNativeCustody,
 } from './participant-state.js'
 
 type RecordRead = { record_kind: string; record_id: string; revision: number; payload_digest: string; document: JsonObject }
@@ -67,7 +68,9 @@ export interface ParticipantToolOwners {
   responsibilityChanged(responsibilityId: string): Promise<void>
   organizationChanged(event: { operationId: string; operation: string; changes: unknown[] }): Promise<JsonObject[]>
   calculation(request: unknown, caller: ParticipantBinding, operationId: string): Promise<JsonObject>
-  stopCalculations(executionId: string, pauseOperationId: string): Promise<JsonObject>
+  /** Closed custody is supplied only after failed recovery is proved unbound and
+   * physically closed; an absent boundary is not itself that authorization. */
+  stopCalculations(executionId: string, pauseOperationId: string, closedCustodyId?: string): Promise<JsonObject>
   calculationMaterials(executionId: string): Promise<JsonObject[]>
   /** Existing exact independent-review and formal owners, with participant authority. */
   formal(tool: string, request: unknown, caller: ParticipantBinding, signal: AbortSignal, operationId: string): Promise<JsonObject>
@@ -101,7 +104,34 @@ function operationId(executionId: string, callId: string): string {
 function wireError(error: unknown): JsonObject {
   // Error messages may contain provider response or private paths. Retain the
   // exception class in ordinary diagnostic state; the competent owner retains detail.
-  return { error_class: error instanceof Error ? error.name : 'UnknownError', outcome: 'unresolved' }
+  return { error_class: error instanceof Error ? error.name : 'UnknownError', outcome: 'unresolved',
+    ...(error instanceof ParticipantInstructionBindingError ? { recovery_code: error.code } : {}),
+    ...(error instanceof ManagedParticipantRecoveryPreflightError ? { recovery_code: error.code,
+      recovery_stage: error.stage, native_submission_started: error.nativeSubmissionStarted } : {}) }
+}
+
+function retainedClosedParkedCustody(execution: ParticipantExecutionRecord): boolean {
+  const record = (value: unknown): JsonObject | null => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : null
+  const closed = execution.nativeCustodyId === null ? undefined : execution.closedNativeCustodies[execution.nativeCustodyId]
+  const stopped = execution.lastNativeState
+  const participant = record(stopped?.participant)
+  const control = record(participant?.control)
+  const empty = (value: unknown) => Array.isArray(value) && value.length === 0
+  // A failed hold can leave phase=suspending without changing the already
+  // parked original. Conversely, a phase label alone is not native custody.
+  return execution.nativeThreadId !== null && closed?.executionId === execution.executionId
+    && closed.nativeThreadId === execution.nativeThreadId && closed.custodyId === execution.nativeCustodyId
+    && stopped?.state === 'parked' && participant?.threadId === execution.nativeThreadId
+    && participant.executionId === execution.executionId && participant.freshness === 'fresh'
+    && participant.lifecycle === 'suspended' && participant.commandCoverage !== 'recovered_partial'
+    && !['active', 'blocked'].includes(String(participant.goalStatus))
+    && participant.pendingOwnerOperations === 0 && empty(participant.uncertainInputs)
+    && control?.executionId === execution.executionId && control.custodyId === closed.custodyId
+    && control.held === true && !control.unsupportedReason && control.admittedTools === 0
+    && control.activeInference === 0 && control.activeOwnerOperations === 0 && empty(control.unresolvedCodeModeExecutions)
+    && (closed.finalCommandSequence === null || control.commandSequence === closed.finalCommandSequence)
+    && record(stopped.calculations)?.status === 'ready' && record(stopped.nativeOutputs)?.status === 'ready'
+    && Object.values(execution.nativeCodeModeCollections).every(collection => collection.collected)
 }
 
 function operationalNativeReadback(value: ManagedParticipantState): JsonObject {
@@ -151,7 +181,7 @@ export class ParticipantMissionHost {
   // Host retains its actual closure result until a repaired owner is restarted.
   private readonly recoveryPreflightFailures = new Map<string, {
     nativeThreadId: string | null; nativeCustodyId: string | null;
-    boundaryClosed: boolean; previouslySuspended: boolean;
+    boundaryClosed: boolean; originalCustodyParked: boolean;
   }>()
   private readonly nativeChanged = new Set<string>()
   private readonly nativeCloseProofs = new Map<string, { basis: Omit<ParticipantClosedNativeCustody, 'closedAt'>; completed: ParticipantClosedNativeCustody | null }>()
@@ -447,21 +477,8 @@ export class ParticipantMissionHost {
       : { initialContextText: JSON.stringify({ participant_continuity: continuity, assignment: target,
           scientific_read: { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } },
           meaning: 'The assignment is an attributed request, not mathematical authority. Shared scientific records remain available through deliberate exact reads.' }), portions: [] }
-    const instructionRoot = path.join(this.config.repoRoot, 'docs', 'systems', 'mathematical_research', 'Instructions')
     const specialist = ['candidate_a1_reviewer', 'admission_reviewer', 'admitter'].includes(role)
-    const rolePath = executive ? ['executive', role === 'executive' ? 'investigation' : role] : []
-    const targetPath = path.join(instructionRoot, ...rolePath)
-    const stat = await fs.promises.lstat(path.join(targetPath, 'AGENTS.md'))
-    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Participant scientific instruction owner is missing')
-    const roleSources = executive ? [] : specialist ? ['Restricted_Review.md'] : role === 'helper' ? ['Helper.md']
-      : role === 'advisory' ? ['Researcher.md', 'Grounding_Discovery_And_Capabilities.md'] : ['Researcher.md']
-    const roleInstructions: string[] = []
-    for (const source of roleSources) {
-      const file = path.join(instructionRoot, source)
-      const fileStat = await fs.promises.lstat(file)
-      if (!fileStat.isFile() || fileStat.isSymbolicLink()) throw new Error('Participant role source is not a regular release file')
-      roleInstructions.push(`Complete canonical role source: ${file}\n${await fs.promises.readFile(file, 'utf8')}`)
-    }
+    const { instructionHierarchy, roleInstructions } = resolveParticipantInstructions(this.config.repoRoot, role)
     const mode = role === 'helper' || role === 'advisory' || specialist ? 'turn' : 'goal'
     const tools: DynamicToolSpec[] = [
       ORGANIZATION_TOOL,
@@ -485,7 +502,7 @@ export class ParticipantMissionHost {
           'A retiring or preparing participant cannot direct work merely because its context still exists. Contributions, maintained understanding and current commitments have their distinct owner permissions. Preserve exact original operation identities after uncertain replies.',
           'Use exact private pages for selected opening portions and large results. A descriptor, unread portion or partial page is not examined mathematics. Shared scientific reads can deliberately expand beyond inherited selection.',
         ].join('\n'),
-        instructionHierarchy: { authorityRoot: instructionRoot, targetPath },
+        instructionHierarchy,
         initialContextText: `${opening.initialContextText}\nActual assigned purpose:\n${JSON.stringify({ instructions: instruction })}`,
         ...(mode === 'turn' ? { initialInput: { deliveryId: `initial-${executionId}`, text: instruction } } : {}),
         dynamicTools: tools, environments: [{ environmentId: 'local', cwd: workspaceRoot }], selectedCapabilities: contract.selectedCapabilities,
@@ -657,7 +674,24 @@ export class ParticipantMissionHost {
     })
     this.boundaries.set(execution.executionId, boundary)
     let boundaryStarted = false
+    let preparationStage = 'request_binding'
     try {
+      if (recovery) {
+        const retained = this.lookupExecution(execution.executionId)!
+        const request = rebindParticipantInstructions(retained.request, retained.role, this.config.repoRoot)
+        if (request !== retained.request) {
+          await this.state.update(state => {
+            const current = state.executions[execution.executionId]
+            if (!current || current.request !== retained.request || current.role !== retained.role
+                || current.nativeThreadId !== retained.nativeThreadId || current.nativeCustodyId !== retained.nativeCustodyId) {
+              throw new Error('Retained participant request changed during release rebinding')
+            }
+            state.executions[execution.executionId] = { ...current, request, updatedAt: new Date().toISOString() }
+          })
+          execution = { ...execution, request }
+        }
+      }
+      preparationStage = 'native_boundary_start'
       await boundary.start()
       boundaryStarted = true
       if (inert) this.inertRecoveries.add(execution.executionId)
@@ -717,10 +751,11 @@ export class ParticipantMissionHost {
         // native participant custody. Close this exact fresh boundary, never the
         // historical thread. The old custody still needs its original proof.
         const marker = { nativeThreadId: current.nativeThreadId, nativeCustodyId: current.nativeCustodyId,
-          boundaryClosed: false, previouslySuspended: execution.phase === 'suspended' }
+          boundaryClosed: false, originalCustodyParked: retainedClosedParkedCustody(execution) }
         this.recoveryPreflightFailures.set(execution.executionId, marker)
-        const failure = { ...wireError(error instanceof ManagedParticipantRecoveryPreflightError ? error.cause : error),
-          stage: boundaryStarted ? 'native_recovery_preflight' : 'native_boundary_start', recovery_required: true }
+        const failure = { ...wireError(error),
+          stage: boundaryStarted ? 'native_recovery_preflight' : preparationStage,
+          native_submission_started: false, recovery_required: true }
         await this.updateExecution(execution.executionId, { phase: 'unknown', failure: { ...failure, native_boundary_closed: false } })
         try {
           await boundary.stop()
@@ -734,7 +769,7 @@ export class ParticipantMissionHost {
         }
         const retained = this.lookupExecution(execution.executionId)!
         const closed = retained.nativeCustodyId === null ? undefined : retained.closedNativeCustodies[retained.nativeCustodyId]
-        const previouslyClosed = marker.previouslySuspended && closed?.executionId === retained.executionId
+        const previouslyClosed = marker.originalCustodyParked && closed?.executionId === retained.executionId
           && closed.nativeThreadId === retained.nativeThreadId
           && retained.nativeThreadId === marker.nativeThreadId && retained.nativeCustodyId === marker.nativeCustodyId
           && Object.values(retained.nativeCodeModeCollections).every(collection => collection.collected)
@@ -1299,7 +1334,7 @@ export class ParticipantMissionHost {
   private async pauseFailedRecovery(execution: ParticipantExecutionRecord, pauseId: string): Promise<JsonObject> {
     const marker = this.recoveryPreflightFailures.get(execution.executionId)!
     const closed = execution.nativeCustodyId === null ? undefined : execution.closedNativeCustodies[execution.nativeCustodyId]
-    if (!marker.boundaryClosed || this.boundaries.has(execution.executionId) || !marker.previouslySuspended
+    if (!marker.boundaryClosed || this.boundaries.has(execution.executionId) || !marker.originalCustodyParked
         || execution.nativeThreadId !== marker.nativeThreadId || execution.nativeCustodyId !== marker.nativeCustodyId
         || closed?.executionId !== execution.executionId || closed.nativeThreadId !== execution.nativeThreadId) {
       await this.updateExecution(execution.executionId, { phase: 'unknown' })
@@ -1309,7 +1344,7 @@ export class ParticipantMissionHost {
     // resumed it. Reconcile independent owners without pretending an absent
     // fresh Session can supply a new native output/readback proof.
     await this.requireTools().reconcileInput(execution.executionId)
-    const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId)
+    const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId, closed.custodyId)
     const current = this.lookupExecution(execution.executionId)!
     const outputCollected = Object.values(current.nativeCodeModeCollections).every(collection => collection.collected)
     const settled = calculations.status === 'ready' && outputCollected
@@ -1442,6 +1477,7 @@ export class ParticipantMissionHost {
       restriction_active: this.control?.blocked() ?? true, stopping: this.stopping,
       executions: this.executions().map(({ request: _request, openingPortions: _portions,
         closedNativeCustodies, nativeCodeModeCollections, ...record }) => ({ ...record,
+        requestBindingMetadata: participantRequestBindingMetadata(_request),
         closed_native_sessions: Object.keys(closedNativeCustodies).length,
         historical_closed_commands: Object.values(closedNativeCustodies).reduce((count, custody) => count + custody.commands.length, 0),
         retained_native_output_collections: Object.keys(nativeCodeModeCollections).length,

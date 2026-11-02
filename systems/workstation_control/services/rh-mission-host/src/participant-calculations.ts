@@ -6,6 +6,7 @@ import { TextDecoder } from 'node:util'
 import type { ManagedParticipantCommandOperation, ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 import { ParticipantOperationCustody, type ParticipantOperationState } from './participant-results.js'
+import type { ParticipantClosedNativeCustody } from './participant-state.js'
 
 /** References preserve the actual owner and identity; registration does not
  * certify their scientific content or create copies of the referenced work. */
@@ -769,6 +770,59 @@ export class ParticipantCalculations {
       record.observation = observation
       await this.write(record)
       return observation
+    })
+  }
+  /** Reconcile retained work only after Host has established that recovery never
+   * bound a new Session and the exact original Session is physically closed.
+   * No native hold/control, new command binding or resumed computation follows. */
+  async reconcileClosedCustody(caller: ParticipantBinding, current: ParticipantClosedNativeCustody,
+    closedCustodies: readonly ParticipantClosedNativeCustody[]): Promise<JsonObject> {
+    return this.locked(caller.executionId, async () => {
+      if (current.executionId !== caller.executionId || current.nativeThreadId !== caller.nativeThreadId
+          || !closedCustodies.includes(current)
+          || closedCustodies.some(closed => closed.executionId !== caller.executionId || closed.nativeThreadId !== caller.nativeThreadId)) {
+        return { status: 'pending', reason: 'closed_calculation_custody_binding_changed' }
+      }
+      const unknown = closedCustodies.flatMap(closed => closed.commands).filter(command =>
+        !(command.status === 'declined' && command.processId === null)
+        && (!['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled'))
+      const outcomes: JsonObject[] = []
+      for (const record of await this.listForExecution(caller.executionId)) {
+        let outcome = pending('closed_calculation_material_not_reconciled', record.target)
+        if (!sameBinding(record.registeredBy, caller)) outcome = pending('closed_calculation_execution_changed', record.target)
+        else if (record.target === null && record.stop === null && record.launchScope.custodyId === current.custodyId
+            && current.finalCommandSequence !== null && current.finalCommandSequence === record.launchScope.afterCommandSequence) {
+          // This is a complete held prelaunch interval, not an inference from
+          // target absence or from a later Session's empty command inventory.
+          outcome = { ...pending('closed_native_interval_without_launch'), state: 'not_launched' }
+        } else if (record.target && record.retainedTerminal && record.observation?.state === 'stopped'
+            && record.observation.settlement?.descendantStatus === 'settled') {
+          const native = record.observation.nativeOutcome
+          const original = closedCustodies.find(closed => closed.custodyId === native?.custodyId)
+          const command = original?.commands.find(command => command.itemId === record.target!.itemId
+            && command.turnId === record.target!.turnId && command.processId === record.target!.processId)
+          if (native?.state === 'completed' && native.executionId === caller.executionId
+              && native.result?.error === null && native.result.snapshotMode === 'current'
+              && native.result.exited && native.result.descendantStatus === 'settled' && native.result.sourceCommandMatches === true
+              && native.result.itemId === record.target.itemId && native.result.turnId === record.target.turnId
+              && native.result.processId === record.target.processId && command?.descendantStatus === 'settled'
+              && ['completed', 'failed'].includes(command.status) && command.exitCode === native.result.exitCode
+              && command.exitCode === record.retainedTerminal.receipt.exitCode) {
+            try {
+              const retained = await this.receipt(record)
+              outcome = { ...record.observation, reason: 'closed_native_terminal_workload_state_retained',
+                disposition: retained.receipt.disposition, receipt: retained.receipt, files: retained.files }
+            } catch (error) {
+              outcome = { ...pending(error instanceof Error ? error.message : 'calculation_state_readback_failed', record.target),
+                nativeOutcome: native, settlement: record.observation.settlement }
+            }
+          }
+        }
+        outcomes.push({ calculation_id: record.plan.calculationId, ...outcome })
+      }
+      return { status: unknown.length === 0 && outcomes.every(outcome => ['stopped', 'not_launched'].includes(String(outcome.state))) ? 'ready' : 'pending',
+        calculations: outcomes, unregistered_pending_commands: unknown, command_coverage: 'closed_native_custody',
+        custody_id: current.custodyId, observed_at: current.closedAt }
     })
   }
   /** The current holder obtains actual retained work. This is never a launch,
