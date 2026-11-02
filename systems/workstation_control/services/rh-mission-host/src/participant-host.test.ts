@@ -16,6 +16,7 @@ import { participantInstructionLayout } from './participant-instructions.js'
 import { planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantCalculations, type CalculationOwners } from './participant-calculations.js'
 import { createParticipantCalculationStop } from './participant-runtime.js'
+import type { ParticipantDirectionCustody, ParticipantDirectionRecord } from './participant-directions.js'
 
 type Row = { record_kind: string; record_id: string; revision: number; payload_digest: string; document: JsonObject }
 const row = (kind: string, id: string, document: JsonObject): Row => ({ record_kind: kind, record_id: id, revision: 1, payload_digest: 'a'.repeat(64), document: { record_id: id, ...document } })
@@ -58,6 +59,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
   const callbacks = new Map<string, ParticipantBoundaryCallbacks>()
   const live = new Map<string, ManagedParticipantState>()
   const calls: Array<{ operation: string; execution: string }> = []
+  const directionDeliveries = new Map<string, JsonObject>()
   const bound = new Set<string>()
   const nativeFaults = new Map<string, { beforeRecoveryBinding?: Error; afterRecoveryBinding?: Error; stop?: Error;
     beforeNativeStart?: () => Promise<void> }>()
@@ -99,7 +101,11 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       live.set(id, nativeState(id, request))
       bound.add(id)
       const identity = { threadId: `thread-${id}`, executionId: id, mode: request.mode }
-      await callback.onManagedParticipantIdentityMaterialized({ ...identity, custodyId: `custody-${id}`, workspaceRoot: request.environments![0]!.cwd, activation: 'initial', objective: request.objective })
+      const activation = await callback.onManagedParticipantIdentityMaterialized({ ...identity, custodyId: `custody-${id}`, workspaceRoot: request.environments![0]!.cwd, activation: 'initial', objective: request.objective })
+      if (activation && activation.objective !== undefined) {
+        const current = live.get(id)!
+        live.set(id, { ...current, goal: { ...current.goal!, objective: activation.objective } })
+      }
       calls.push({ operation: 'activate', execution: id })
       return identity
     },
@@ -140,6 +146,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       return live.get(id)!.control!
     },
     releaseManagedParticipant: async () => {
+      calls.push({ operation: 'release-native', execution: id })
       const previous = live.get(id)!
       live.set(id, { ...previous, control: { ...previous.control!, held: false } })
       return live.get(id)!.control!
@@ -159,7 +166,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     } }, null, store)
     const stopCalculations = calculationStop?.(host, directory)
     host.installOwners({ inspect: async () => ({}), communicate: async () => ({}), formal: async () => ({}), formalTools: () => [],
-      inputOpportunity: async () => undefined, reconcileInput: async executionId => { calls.push({ operation: 'reconcile-input', execution: executionId }) }, responsibilityChanged: async () => undefined, organizationChanged: async () => [], calculation: async () => ({}),
+      inputOpportunity: async () => undefined, reconcileInput: async executionId => { calls.push({ operation: 'reconcile-input', execution: executionId }) }, responsibilityChanged: async () => undefined, organizationChanged: async () => [...directionDeliveries.values()], calculation: async () => ({}),
       stopCalculations: async (executionId, pauseId, closedCustodyId) => {
         calls.push({ operation: 'stop-calculations', execution: executionId })
         return stopCalculations ? stopCalculations(executionId, pauseId, closedCustodyId) : { status: 'ready' }
@@ -191,7 +198,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     const deadline = Date.now() + 3000
     while (!predicate()) { if (Date.now() >= deadline) throw new Error('fixture state did not arrive'); await new Promise(resolve => setTimeout(resolve, 5)) }
   }
-  return { directory, config, store, rows, callbacks, live, calls, bound, nativeFaults, bridge, host, createHost, add, waitFor,
+  return { directory, config, store, rows, callbacks, live, calls, bound, nativeFaults, directionDeliveries, bridge, host, createHost, add, waitFor,
     get semanticCalls() { return semanticCalls }, loseSemanticReply() { semanticFailure = true },
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
@@ -620,6 +627,150 @@ test('queued prepared-dispatch reconciliation preserves the actual materialized 
     await running?.catch(() => undefined)
     await h.cleanup()
   }
+})
+
+async function directionScenario(completed: boolean, withHelper = false) {
+  const h = await harness()
+  const owner = h.host as unknown as {
+    directions: ParticipantDirectionCustody
+    pendingDirections: Map<string, ParticipantDirectionRecord>
+    startExecution(execution: ParticipantExecutionRecord, recovery: boolean): Promise<void>
+    recordNativeCompletion(execution: ParticipantExecutionRecord, actual: ManagedParticipantState): Promise<boolean>
+    holdDirection(record: ParticipantDirectionRecord): Promise<void>
+    applyDirection(record: ParticipantDirectionRecord): Promise<void>
+    directionBlocks(execution: ParticipantExecutionRecord): boolean
+    row(kind: string, id: string): Row
+    constructRequest(launch: Row, executionId: string, workspaceRoot: string): Promise<{
+      request: ManagedParticipantRequest; role: 'researcher'; responsibilityId: string; assignmentId: string; portions: []
+    }>
+  }
+  await h.add('root', 'mission.role1', 'role1')
+  await h.add('predecessor', 'investigation-A', 'researcher', 'assignment-A')
+  await h.add('successor', 'investigation-A', 'researcher', 'assignment-A')
+  const assignment = h.rows.get('assignment:assignment-A')!
+  assignment.document.current_holder_participant_id = 'participant-predecessor'
+  assignment.document.instructions = 'Exact continuing fixture purpose'
+  h.rows.get('participant:participant-successor')!.document.status = 'preparing'
+  h.rows.set('launch:launch-successor', row('launch', 'launch-successor', {
+    state: 'authorized', participant_id: 'participant-successor', target_kind: 'assignment', target_id: 'assignment-A', purpose: 'succession',
+  }))
+  await h.store.update(state => {
+    state.executions.successor = { ...state.executions.successor!, nativeThreadId: null, phase: 'dispatch_authorized', disposition: 'prepare' }
+  })
+  if (withHelper) {
+    await h.add('helper', 'investigation-A', 'helper', 'assignment-H')
+    h.rows.get('assignment:assignment-H')!.document.parent_assignment_id = 'assignment-A'
+  }
+  // Supply only the scientific snapshot construction. The actual direction,
+  // authority refresh, materialization callback and admission fence run below.
+  owner.constructRequest = async (_launch, executionId, workspaceRoot) => {
+    const current = owner.row('assignment', 'assignment-A').document
+    return { role: 'researcher', responsibilityId: 'investigation-A', assignmentId: 'assignment-A', portions: [],
+      request: { ...h.host.lookupExecution(executionId)!.request, objective: String(current.instructions),
+        initialContextText: JSON.stringify({ assignment: current }), environments: [{ environmentId: 'local', cwd: workspaceRoot }] } }
+  }
+  await h.host.initialize()
+  await owner.startExecution(h.host.lookupExecution('predecessor')!, true)
+  if (withHelper) await owner.startExecution(h.host.lookupExecution('helper')!, true)
+  if (completed) {
+    const native = h.live.get('predecessor')!
+    h.live.set('predecessor', { ...native, goal: { ...native.goal!, status: 'complete' } })
+    assert.equal(await owner.recordNativeCompletion(h.host.lookupExecution('predecessor')!, h.live.get('predecessor')!), true)
+    assert.equal(h.host.lookupExecution('predecessor')!.phase, 'completed')
+    assert.ok(h.host.boundaryForExecution('predecessor'), 'completion retains the actual boundary')
+  }
+  const request = { operation_id: 'original-assignment-revision', operation: 'revise_assignment', input: {
+    assignment_id: 'assignment-A', expected_revision: assignment.revision, instructions: 'Revised purpose with its current qualifications',
+  } }
+  await owner.directions.admit(request, { participantId: 'participant-root', executionId: 'root', nativeThreadId: 'thread-root' })
+  await owner.directions.planned(request.operation_id, { preflight: { affected_targets: [{ kind: 'assignment', id: 'assignment-A' }] },
+    execution_ids: ['predecessor'] })
+  const changed = { ...assignment, revision: 2, payload_digest: 'b'.repeat(64), document: { ...assignment.document, instructions: request.input.instructions } }
+  h.rows.set('assignment:assignment-A', changed)
+  const original = { status: 'completed', operation_id: request.operation_id, operation: request.operation, result: {}, changes: [changed] }
+  const record = await owner.directions.committed(request.operation_id, original)
+  owner.pendingDirections.set(record.operation_id, record)
+  const pending = { execution_id: 'predecessor', state: 'pending', message_id: 'original-predecessor-notice', delivery_id: null, delivery: null }
+  h.directionDeliveries.set('predecessor', pending)
+  if (withHelper) h.directionDeliveries.set('helper', { execution_id: 'helper', state: 'pending', message_id: 'original-helper-notice', delivery: null })
+  await owner.holdDirection(record)
+  return { h, owner, record, original, pending, revisedPurpose: request.input.instructions }
+}
+
+test('completed predecessor direction settles truthfully and releases an authorized successor under the revised assignment', async () => {
+  const { h, owner, record, original, pending, revisedPurpose } = await directionScenario(true)
+  try {
+    const oldRequest = structuredClone(h.host.lookupExecution('predecessor')!.request)
+    assert.equal(owner.directionBlocks(h.host.lookupExecution('successor')!), true)
+    await owner.startExecution(h.host.lookupExecution('successor')!, false)
+    assert.equal(h.host.boundaryForExecution('successor'), null)
+    const before = h.calls.length
+    await owner.applyDirection(record)
+    const settled = await owner.directions.read(record.operation_id)
+    assert.equal(settled.state, 'applied')
+    assert.deepEqual(settled.original_result, original)
+    assert.deepEqual(settled.application!.deliveries, [pending])
+    const completedDisposition = (settled.application!.dispositions as JsonObject[]).find(value => value.execution_id === 'predecessor')!
+    assert.equal(completedDisposition.admission, 'completed_execution')
+    assert.deepEqual(completedDisposition.arrival, pending)
+    assert.deepEqual(h.directionDeliveries.get('predecessor'), pending, 'retain the undelivered notice without claiming acceptance')
+    assert.equal(owner.directionBlocks(h.host.lookupExecution('successor')!), false)
+    assert.equal((await owner.directions.pending()).length, 0)
+    await owner.startExecution(h.host.lookupExecution('successor')!, false)
+    assert.equal(h.host.lookupExecution('successor')!.phase, 'running')
+    assert.equal(h.host.lookupExecution('successor')!.request.objective, revisedPurpose)
+    assert.equal(JSON.parse(h.host.lookupExecution('successor')!.request.initialContextText!).assignment.instructions, revisedPurpose)
+    assert.equal(h.live.get('successor')!.goal!.objective, revisedPurpose)
+    assert.equal(h.host.lookupExecution('predecessor')!.phase, 'completed')
+    assert.deepEqual(h.host.lookupExecution('predecessor')!.request, oldRequest)
+    assert.equal(h.calls.slice(before).some(call => call.execution === 'predecessor'), false, 'no old native release, restart or new scientific effect')
+    assert.equal(h.calls.filter(call => call.operation === 'revise_assignment').length, 0, 'reconcile the original committed direction without replay')
+    assert.equal(h.rows.get('assignment:assignment-A')!.document.lifecycle, 'active')
+    assert.equal(h.rows.get('assignment:assignment-A')!.document.current_holder_participant_id, 'participant-predecessor')
+  } finally { await h.host.pause('operator_stop', 'direction-test-complete'); await h.host.close(); await h.cleanup() }
+})
+
+test('running participant direction keeps the successor fenced until actual accepted delivery', async () => {
+  const { h, owner, record, pending } = await directionScenario(false)
+  try {
+    await owner.applyDirection(record)
+    assert.equal((await owner.directions.read(record.operation_id)).state, 'committed')
+    assert.equal(owner.directionBlocks(h.host.lookupExecution('successor')!), true)
+    assert.equal(h.live.get('predecessor')!.control!.held, true)
+    await owner.startExecution(h.host.lookupExecution('successor')!, false)
+    assert.equal(h.host.boundaryForExecution('successor'), null)
+    assert.equal(h.calls.some(call => call.operation === 'release-native'), false)
+    h.directionDeliveries.set('predecessor', { ...pending, state: 'accepted', delivery_id: 'actual-predecessor-arrival' })
+    await owner.applyDirection(record)
+    assert.equal((await owner.directions.read(record.operation_id)).state, 'applied')
+    assert.equal(owner.directionBlocks(h.host.lookupExecution('successor')!), false)
+    assert.equal(h.live.get('predecessor')!.control!.held, false)
+    assert.equal(h.host.lookupExecution('predecessor')!.phase, 'running')
+  } finally { await h.host.pause('operator_stop', 'direction-test-complete'); await h.host.close(); await h.cleanup() }
+})
+
+test('completed predecessor does not bypass its active helper pending direction or uncertain native state', async () => {
+  const { h, owner, record, pending } = await directionScenario(true, true)
+  try {
+    await owner.applyDirection(record)
+    assert.equal((await owner.directions.read(record.operation_id)).state, 'committed')
+    assert.equal(owner.directionBlocks(h.host.lookupExecution('successor')!), true)
+    assert.equal(h.live.get('helper')!.control!.held, true)
+    assert.equal(h.calls.some(call => call.operation === 'release-native'), false)
+    h.directionDeliveries.set('helper', { ...h.directionDeliveries.get('helper')!, state: 'accepted', delivery_id: 'actual-helper-arrival' })
+    h.live.set('helper', { ...h.live.get('helper')!, freshness: 'partial' })
+    await owner.applyDirection(record)
+    assert.equal((await owner.directions.read(record.operation_id)).state, 'committed')
+    assert.equal(owner.directionBlocks(h.host.lookupExecution('successor')!), true)
+    h.live.set('helper', { ...h.live.get('helper')!, freshness: 'fresh' })
+    await owner.applyDirection(record)
+    assert.equal((await owner.directions.read(record.operation_id)).state, 'applied')
+    assert.equal(owner.directionBlocks(h.host.lookupExecution('successor')!), false)
+    assert.equal(h.live.get('helper')!.control!.held, false)
+    assert.deepEqual(h.directionDeliveries.get('predecessor'), pending)
+    assert.equal(h.calls.some(call => call.operation === 'release-native' && call.execution === 'predecessor'), false)
+    assert.equal(h.host.lookupExecution('helper')!.phase, 'running')
+  } finally { await h.host.pause('operator_stop', 'direction-test-complete'); await h.host.close(); await h.cleanup() }
 })
 
 test('an ancestor assignment suspension reaches an independently hosted helper', async () => {

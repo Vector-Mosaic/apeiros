@@ -1125,9 +1125,11 @@ export class ParticipantMissionHost {
     const deliveries = await this.requireTools().organizationChanged({ operationId: record.operation_id, operation: record.request.operation, changes: original.changes })
     const dispositions: JsonObject[] = []
     for (const id of this.directionExecutions(record)) {
-      const execution = this.lookupExecution(id)
+      let execution = this.lookupExecution(id)
       if (!execution) continue
       await this.refreshExecutionAuthority(execution)
+      execution = this.lookupExecution(id)
+      if (!execution) continue
       const disposition = this.disposition(execution)
       const boundary = this.boundaries.get(id)
       if (disposition === 'stop' || disposition === 'suspend' || this.requireControl().blocked() || this.stopping) {
@@ -1136,6 +1138,15 @@ export class ParticipantMissionHost {
         continue
       }
       const delivery = deliveries.find(value => value.execution_id === id)
+      if (execution.phase === 'completed') {
+        // recordNativeCompletion established drained terminal cognition, not a
+        // completed assignment. Keep the notice's actual delivery state without
+        // requiring this old execution to receive input or releasing it again.
+        // Other affected executions still reconcile below; a new execution uses
+        // the effective assignment at its ordinary materialization boundary.
+        dispositions.push({ execution_id: id, disposition, admission: 'completed_execution', arrival: delivery ?? null })
+        continue
+      }
       if (boundary && execution.nativeThreadId !== null) {
         if (!delivery || delivery.state !== 'accepted') return
         // Presentation is established, not comprehension. The arriving owner
