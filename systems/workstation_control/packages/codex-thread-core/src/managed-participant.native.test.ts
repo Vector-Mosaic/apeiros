@@ -157,6 +157,20 @@ class ObservedNativeBoundary extends CodexAppServerBoundary {
   readonly methods: string[] = []
   readonly controlActions: string[] = []
   bindingFinished = false
+  async assertRetainedUnarchived(threadId: string): Promise<void> {
+    // The fixture owns this empty-origin Codex home. Both complete native lists
+    // are bounded by its handful of participants; do not infer archive status
+    // merely from thread/read succeeding or from the absence of an archive call.
+    for (const archived of [false, true]) {
+      const response = object(await this.request('thread/list', { archived, limit: 100,
+        sourceKinds: ['cli', 'vscode', 'exec', 'appServer', 'subAgent', 'subAgentReview',
+          'subAgentCompact', 'subAgentThreadSpawn', 'subAgentOther', 'unknown'] }))
+      const page = object(response.result ?? response)
+      assert.ok(Array.isArray(page.data))
+      assert.equal(page.nextCursor, null)
+      assert.equal(page.data.some((thread: WireObject) => thread.id === threadId), !archived)
+    }
+  }
 
   protected override request(method: string, params: unknown, signal?: AbortSignal, phase?: string): Promise<any> {
     this.methods.push(method)
@@ -183,6 +197,8 @@ type Participant = {
   marker: string
   workspace: string
   boundary: ObservedNativeBoundary
+  boundaryOptions: CodexAppServerBoundaryOptions
+  expectedNativeCloses: number
   request: ManagedParticipantRequest
   identity: ManagedParticipantMaterializedIdentity | null
   commandScope: ManagedParticipantCommandScope | null
@@ -468,7 +484,7 @@ test('native managed roots retain commands while another Goal continues and pers
         registrationAdmissionVerified: false, commandSourceVerified: false,
         codeModeCellId: null, codeModeInitialOutput: '',
         activeTurns: new Set<string>(), completedTurns: new Set<string>(), terminalTurns: [], nativeVersion: null,
-        nativeClosedBeforeCleanup: false } as unknown as Participant
+        nativeClosedBeforeCleanup: false, expectedNativeCloses: 0 } as unknown as Participant
       const options: CodexAppServerBoundaryOptions = {
         restartOnUnexpectedExit: false,
         goalPolicy: { permissionProfileId: 'managed-native-fixture', expectedCliVersion: CLI_VERSION,
@@ -610,9 +626,13 @@ test('native managed roots retain commands while another Goal continues and pers
             participant.completedTurns.add(event.identity.turn_id)
             participant.terminalTurns.push({ turnId: event.identity.turn_id, status: String(event.details.state) })
           }
-          if (event.source_method === 'core/native_process/close' && !cleaning) participant.nativeClosedBeforeCleanup = true
+          if (event.source_method === 'core/native_process/close' && !cleaning) {
+            if (participant.expectedNativeCloses > 0) participant.expectedNativeCloses--
+            else participant.nativeClosedBeforeCleanup = true
+          }
         },
       }
+      participant.boundaryOptions = options
       participant.boundary = new ObservedNativeBoundary(native, workspace, options)
       participant.request = {
         executionId: `native-fixture-${label}`, mode: boundedParticipant(label) ? 'turn' : 'goal',
@@ -863,6 +883,76 @@ test('native managed roots retain commands while another Goal continues and pers
     })
     assert.deepEqual(afterCloseOutcome, terminalCommand)
     assert.equal((await investigation.boundary.parkManagedParticipant(investigation.identity!.threadId, 'operator_stop')).state, 'parked')
+    phase = 'parked_same_thread_recovery'
+    const originalIdentity = structuredClone(investigation.identity!)
+    const beforePhysicalClose = await state(investigation)
+    assert.equal(beforePhysicalClose.goal?.status, 'paused')
+    assert.equal(safelyHeld(beforePhysicalClose), true)
+    assert.equal(beforePhysicalClose.commandCoverage, 'connection_lifetime')
+    assert.deepEqual(beforePhysicalClose.commands, [])
+    const originalGoal = structuredClone(beforePhysicalClose.goal)
+    const originalHistory = await pages(investigation)
+    assert.ok(originalHistory.length > 0)
+    await investigation.boundary.assertRetainedUnarchived(originalIdentity.threadId)
+    const originalBoundary = investigation.boundary
+    const closeMethods = originalBoundary.methods.length
+    const requestsBeforeClose = investigation.requests
+    assert.equal(investigation.nativeClosedBeforeCleanup, false)
+    investigation.expectedNativeCloses++
+    await originalBoundary.stop()
+    assert.equal(originalBoundary.isReady(), false)
+    await until(() => investigation.expectedNativeCloses === 0)
+    assert.equal(originalBoundary.methods.slice(closeMethods).some(method =>
+      ['thread/goal/set', 'thread/goal/clear', 'thread/archive', 'turn/interrupt'].includes(method)), false,
+    'physical closure must not manufacture a completed Goal or archive its thread')
+    // This proof is derived only after actual successful physical closure of
+    // the exact prior Session, with its final native registration cut. Recovery
+    // starts with partial historical command coverage until that proof is used.
+    const closedCustody = {
+      custodyId: beforePhysicalClose.control!.custodyId,
+      executionId: originalIdentity.executionId,
+      nativeThreadId: originalIdentity.threadId,
+      closedAt: new Date().toISOString(),
+      finalCommandSequence: beforePhysicalClose.control!.commandSequence,
+      commands: beforePhysicalClose.commands,
+    }
+    investigation.bindingRelease = gate()
+    investigation.boundary = new ObservedNativeBoundary(native, investigation.workspace, investigation.boundaryOptions)
+    const recovered = investigation.boundary.recoverManagedParticipant(originalIdentity.threadId, investigation.request, t.signal)
+    let recoveryError: unknown
+    void recovered.catch(error => { recoveryError = error })
+    await until(() => {
+      if (recoveryError) throw recoveryError
+      return investigation.identity?.activation === 'recover'
+    })
+    assert.equal(investigation.identity!.threadId, originalIdentity.threadId)
+    assert.equal(investigation.identity!.executionId, originalIdentity.executionId)
+    assert.notEqual(investigation.identity!.custodyId, originalIdentity.custodyId)
+    assert.equal(investigation.boundary.bindingFinished, false)
+    const bindingHeld = await state(investigation)
+    assert.equal(safelyHeld(bindingHeld), true)
+    assert.equal(bindingHeld.commandCoverage, 'recovered_partial')
+    assert.deepEqual(bindingHeld.goal, originalGoal)
+    assert.equal(investigation.requests, requestsBeforeClose)
+    assert.equal(investigation.boundary.methods.some(method =>
+      ['thread/start', 'thread/inject_items', 'turn/start', 'thread/goal/set'].includes(method)), false)
+    assert.equal(investigation.boundary.controlActions.includes('release'), false)
+    investigation.boundary.restoreClosedManagedCustody(originalIdentity.threadId, [closedCustody], originalIdentity.custodyId)
+    investigation.bindingRelease.release()
+    const recoveredHeld = await recovered
+    assert.equal(recoveredHeld.threadId, originalIdentity.threadId)
+    assert.equal(recoveredHeld.commandCoverage, 'closed_custody')
+    assert.equal(safelyHeld(recoveredHeld), true)
+    assert.deepEqual(recoveredHeld.goal, originalGoal)
+    assert.deepEqual(await pages(investigation), originalHistory)
+    await investigation.boundary.assertRetainedUnarchived(originalIdentity.threadId)
+    assert.equal(investigation.requests, requestsBeforeClose, 'held recovery must not admit inference')
+    assert.equal(investigation.boundary.methods.filter(method => method === 'thread/resume').length, 1)
+    assert.equal(investigation.boundary.methods.some(method =>
+      ['thread/start', 'thread/inject_items', 'turn/start', 'thread/goal/set'].includes(method)), false)
+    assert.equal(investigation.boundary.controlActions.includes('release'), false)
+    t.diagnostic('Real native parked investigation survived physical AppServer closure; a fresh boundary recovered the same unarchived thread, unchanged Goal and original history under held admission, with actual prior Session closure proof and no initial-context replay or inference.')
+
     phase = 'canonical_held_owner_input'
     const inputMethods = investigation.boundary.methods.length
     const inputReleases = investigation.boundary.controlActions.filter(action => action === 'release').length
@@ -912,6 +1002,10 @@ test('native managed roots retain commands while another Goal continues and pers
     await until(async () => investigation.requests === 5 && safelyHeld(await state(investigation)))
     assert.equal((await investigation.boundary.parkManagedParticipant(investigation.identity!.threadId, 'operator_stop')).state, 'parked')
     assert.equal((await investigation.boundary.retireManagedParticipant(investigation.identity!.threadId)).state, 'retired')
+    assert.equal(investigation.boundary.methods.includes('thread/inject_items'), false,
+      'continuation after held recovery must not replay the original initial context')
+    assert.deepEqual((await pages(investigation)).slice(0, originalHistory.length), originalHistory)
+    await investigation.boundary.assertRetainedUnarchived(originalIdentity.threadId)
 
     phase = 'bounded_helper'
     const helper = create('helper')
@@ -1329,7 +1423,22 @@ RH_NATIVE_SAVED_WORK
       const release = path.join(participant.workspace, 'command-release')
       if (participant.label === 'role1' && !fs.existsSync(release)) fs.writeFileSync(release, 'fixture cleanup\n', { flag: 'wx' })
     }
-    const stopped = await Promise.allSettled(participants.map(participant => participant.boundary.stop()))
+    const stopped = await Promise.allSettled(participants.map(async participant => {
+      const cleanupErrors: unknown[] = []
+      if (participant.identity && participant.boundary.isReady()) {
+        try { await participant.boundary.holdManagedParticipant(participant.identity.threadId) }
+        catch (error) { cleanupErrors.push(error) }
+        try {
+          // Only failed disposable fixture execution gets an explicit interrupt.
+          // Try retirement even if hold failed; passing coverage comes from the
+          // earlier natural settlement, never from this cleanup containment.
+          await participant.boundary.retireManagedParticipant(participant.identity.threadId, { interrupt: !passed })
+        } catch (error) { cleanupErrors.push(error) }
+      }
+      try { await participant.boundary.stop() }
+      catch (error) { cleanupErrors.push(error) }
+      if (cleanupErrors.length) throw new AggregateError(cleanupErrors, 'fixture participant cleanup failed')
+    }))
     if (homeChanged) {
       if (priorHome === undefined) delete process.env.CODEX_HOME
       else process.env.CODEX_HOME = priorHome

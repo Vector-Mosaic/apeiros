@@ -611,3 +611,126 @@ test('concurrent updates serialize and do not erase active or original execution
   assert.deepEqual(Object.keys(recovered.executions).sort(), ['one', 'two'])
   assert.equal(recovered.executions.one!.originalOperationId, 'original-one')
 })
+
+
+test('stopped recovery read requires an existing v2 index and never initializes or migrates', async context => {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-stopped-state-read-'))
+  context.after(async () => { await fs.promises.rm(directory, { recursive: true, force: true }) })
+  const filename = path.join(directory, 'participants.json')
+  const reader = new ParticipantStateStore(filename, 'mission-rh')
+  await assert.rejects(reader.readStoppedRecoverySnapshot(), { code: 'ENOENT' })
+  assert.deepEqual(await fs.promises.readdir(directory), [])
+  const legacy = { schemaVersion: 'workstation_control.rh_participant_host_state.v1', missionId: 'mission-rh',
+    queryCursorKey: 'a'.repeat(64), bootstrapOperationId: 'original-bootstrap', executions: {},
+    materialCustodyFailures: [], updatedAt: '2026-10-29T00:00:00Z' }
+  const text = JSON.stringify(legacy)
+  await fs.promises.writeFile(filename, text, { mode: 0o600 })
+  await assert.rejects(reader.readStoppedRecoverySnapshot(), /existing participant v2 index/)
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), text)
+  assert.deepEqual(await fs.promises.readdir(directory), ['participants.json'])
+  assert.throws(() => reader.snapshot(), /has not been recovered/)
+})
+
+test('stopped recovery projects actual current custody without exposing scientific inputs or claiming readiness', async context => {
+  const { filename, store } = await fixture(context)
+  const text = 'PRIVATE scientific objective ζ; must never appear in the projection.'
+  const command: ManagedParticipantCommand = { itemId: 'command', turnId: 'original-turn', processId: 'original-process',
+    status: 'completed', exitCode: 0, descendantStatus: 'settled' }
+  const closed: ParticipantClosedNativeCustody = { custodyId: 'closed-one', executionId: 'one', nativeThreadId: 'native-one',
+    closedAt: '2026-10-29T10:30:00.000Z', finalCommandSequence: 1, commands: [command] }
+  await store.update(state => {
+    state.executions.one = { ...execution('one', text), phase: 'unknown', nativeThreadId: 'native-one', nativeCustodyId: 'closed-one',
+      closedNativeCustodies: { 'closed-one': closed }, observationIncarnations: ['original-observer'],
+      failure: { error_class: 'JsonRpcResponseError', outcome: 'unresolved' }, lastNativeState: { state: 'parked' },
+      nativeCodeModeCollections: { ['d'.repeat(64)]: { custodyId: 'closed-one', turnId: 'original-turn', callId: 'original-cell',
+        cellId: 'cell', ordinal: 1, pendingOperationId: 'original-poll', lastRetainedOperationId: null, collected: false } } }
+    state.executions.two = { ...execution('two'), nativeThreadId: 'native-two', nativeCustodyId: 'unproven-current' }
+    state.materialCustodyFailures = [{ reason: 'retained original notice' }]
+  })
+  const raw = await fs.promises.readFile(filename)
+  const reader = new ParticipantStateStore(filename, 'mission-rh')
+  const snapshot = await reader.readStoppedRecoverySnapshot()
+  assert.equal(snapshot.schema_version, 'workstation_control.rh_stopped_participant_custody.v1')
+  assert.equal(snapshot.mission_id, 'mission-rh')
+  assert.equal(snapshot.participant_index_sha256, createHash('sha256').update(raw).digest('hex'))
+  assert.equal(snapshot.material_custody_failures_count, 1)
+  assert.equal(snapshot.material_custody_failures_sha256, hash(JSON.stringify(store.snapshot().materialCustodyFailures)))
+  const one = snapshot.executions.find(value => value.executionId === 'one')!
+  assert.equal(one.phase, 'unknown', 'valid retained closure does not itself settle a later recovery failure')
+  assert.deepEqual(one.closedNativeCustody, closed)
+  assert.equal(one.pendingNativeOutputCollections, 1)
+  assert.equal(one.requestMode, 'goal')
+  assert.equal(one.requestObjectiveSha256, hash(text))
+  assert.deepEqual(one.failure, { error_class: 'JsonRpcResponseError', outcome: 'unresolved' })
+  assert.deepEqual(one.observationIncarnations, ['original-observer'])
+  assert.deepEqual(one.lastNativeState, { state: 'parked' })
+  assert.equal(snapshot.executions.find(value => value.executionId === 'two')!.closedNativeCustody, null)
+  const projected = JSON.stringify(snapshot)
+  assert.equal(projected.includes(text), false)
+  for (const forbidden of ['queryCursorKey', 'developerInstructions', 'openingPortions', 'dispatchRequest', 'formalGrant']) {
+    assert.equal(projected.includes('"' + forbidden + '"'), false)
+  }
+  assert.equal(Object.hasOwn(snapshot, 'ready'), false)
+  assert.throws(() => reader.snapshot(), /has not been recovered/)
+})
+
+test('stopped recovery read does not prune candidates, fsync, publish or acquire writable state', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = execution('one') })
+  const files = await filesFor(filename, 'one')
+  const leftover = path.join(files.directory, `control-${'f'.repeat(64)}.json`)
+  await fs.promises.writeFile(leftover, 'retained unfinished candidate', { mode: 0o600 })
+  const names = await fs.promises.readdir(files.directory)
+  const originalIndex = await fs.promises.readFile(filename)
+  const originalControl = await fs.promises.readFile(files.controlPath)
+  const originalPayload = await fs.promises.readFile(files.payloadPath)
+  const reader = new ParticipantStateStore(filename, 'mission-rh')
+  const writes = reader as unknown as {
+    confirmIndexDurability(): Promise<void>; persist(value: unknown): Promise<void>; removeControl(id: string, sha: string): Promise<void>
+  }
+  context.mock.method(writes, 'confirmIndexDurability', async () => { assert.fail('read-only recovery must not fsync the writer index') })
+  context.mock.method(writes, 'persist', async () => { assert.fail('read-only recovery must not publish state') })
+  context.mock.method(writes, 'removeControl', async () => { assert.fail('read-only recovery must not remove retained candidates') })
+  await reader.readStoppedRecoverySnapshot()
+  assert.deepEqual(await fs.promises.readdir(files.directory), names)
+  assert.deepEqual(await fs.promises.readFile(filename), originalIndex)
+  assert.deepEqual(await fs.promises.readFile(files.controlPath), originalControl)
+  assert.deepEqual(await fs.promises.readFile(files.payloadPath), originalPayload)
+  assert.equal(await fs.promises.readFile(leftover, 'utf8'), 'retained unfinished candidate')
+  assert.throws(() => reader.snapshot(), /has not been recovered/)
+})
+
+test('stopped recovery rejects altered or missing indexed records without manufacturing empty state', async context => {
+  for (const damage of ['control', 'payload', 'missing-payload'] as const) {
+    const { filename, store } = await fixture(context)
+    await store.update(state => { state.executions.one = execution('one') })
+    const files = await filesFor(filename, 'one')
+    const originalIndex = await fs.promises.readFile(filename)
+    if (damage === 'missing-payload') await fs.promises.unlink(files.payloadPath)
+    else await fs.promises.appendFile(damage === 'control' ? files.controlPath : files.payloadPath, 'changed')
+    const reader = new ParticipantStateStore(filename, 'mission-rh')
+    await assert.rejects(reader.readStoppedRecoverySnapshot())
+    assert.deepEqual(await fs.promises.readFile(filename), originalIndex)
+    assert.throws(() => reader.snapshot(), /has not been recovered/)
+  }
+})
+
+test('stopped recovery rejects an index that changes during decoding', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = execution('one') })
+  const originalRead = fs.promises.readFile.bind(fs.promises)
+  const originalWrite = fs.promises.writeFile.bind(fs.promises)
+  let indexReads = 0
+  const changed = JSON.parse(await originalRead(filename, 'utf8'))
+  changed.updatedAt = '2026-10-30T00:00:00Z'
+  context.mock.method(fs.promises, 'readFile', async (...args: Parameters<typeof fs.promises.readFile>) => {
+    if (String(args[0]) === filename && ++indexReads === 2) {
+      await originalWrite(filename, JSON.stringify(changed), { mode: 0o600 })
+    }
+    return originalRead(...args)
+  })
+  const reader = new ParticipantStateStore(filename, 'mission-rh')
+  await assert.rejects(reader.readStoppedRecoverySnapshot(), /index changed during stopped recovery read/)
+  assert.equal(indexReads, 2)
+  assert.throws(() => reader.snapshot(), /has not been recovered/)
+})

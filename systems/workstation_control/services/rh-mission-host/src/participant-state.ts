@@ -72,6 +72,31 @@ export interface ParticipantHostState {
   updatedAt: string
 }
 
+/** Stopped metadata from this storage owner, never a claim that runtime,
+ * calculation, direction, input or Core owners are ready for selection/resume. */
+export interface StoppedParticipantCustodySnapshot {
+  schema_version: 'workstation_control.rh_stopped_participant_custody.v1'
+  mission_id: string
+  participant_index_sha256: string
+  material_custody_failures_count: number
+  material_custody_failures_sha256: string
+  executions: Array<{
+    executionId: string
+    participantId: string
+    nativeThreadId: string | null
+    nativeCustodyId: string | null
+    workspaceRoot: string
+    phase: ParticipantExecutionPhase
+    failure: JsonObject | null
+    observationIncarnations: string[]
+    lastNativeState: JsonObject | null
+    requestMode: ManagedParticipantRequest['mode']
+    requestObjectiveSha256: string
+    closedNativeCustody: ParticipantClosedNativeCustody | null
+    pendingNativeOutputCollections: number
+  }>
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -253,12 +278,49 @@ export class ParticipantStateStore {
     try { return await this.loading } finally { this.loading = null }
   }
 
-  private async loadState(): Promise<ParticipantHostState> {
+  /** Caller holds native stopped-process exclusion and the actual runtime lease.
+   * Decode the existing v2 index through the same storage owner, without creating,
+   * migrating, pruning, syncing, publishing, or acquiring a writable snapshot. */
+  async readStoppedRecoverySnapshot(): Promise<StoppedParticipantCustodySnapshot> {
+    const before = await this.readPrivate(this.filename, null)
+    const indexText = before.toString('utf8')
+    if (!Buffer.from(indexText, 'utf8').equals(before)) throw new Error('Participant index is not valid UTF-8')
+    const state = await this.loadState(indexText)
+    const executions = Object.values(state.executions).map(execution => {
+      if (!['goal', 'turn'].includes(execution.request.mode) || typeof execution.request.objective !== 'string'
+          || !Array.isArray(execution.observationIncarnations)
+          || execution.observationIncarnations.some(value => typeof value !== 'string')) {
+        throw new Error('Participant stopped recovery metadata is invalid')
+      }
+      return {
+        executionId: execution.executionId, participantId: execution.participantId,
+        nativeThreadId: execution.nativeThreadId, nativeCustodyId: execution.nativeCustodyId,
+        workspaceRoot: execution.workspaceRoot, phase: execution.phase,
+        failure: structuredClone(execution.failure), observationIncarnations: [...execution.observationIncarnations],
+        lastNativeState: structuredClone(execution.lastNativeState), requestMode: execution.request.mode,
+        requestObjectiveSha256: digest(execution.request.objective),
+        closedNativeCustody: execution.nativeCustodyId === null ? null
+          : structuredClone(execution.closedNativeCustodies[execution.nativeCustodyId] ?? null),
+        pendingNativeOutputCollections: Object.values(execution.nativeCodeModeCollections).filter(value => !value.collected).length,
+      }
+    })
+    const after = await this.readPrivate(this.filename, null)
+    if (!before.equals(after)) throw new Error('Participant index changed during stopped recovery read')
+    return {
+      schema_version: 'workstation_control.rh_stopped_participant_custody.v1', mission_id: this.missionId,
+      participant_index_sha256: createHash('sha256').update(before).digest('hex'),
+      material_custody_failures_count: state.materialCustodyFailures.length,
+      material_custody_failures_sha256: digest(JSON.stringify(state.materialCustodyFailures)), executions,
+    }
+  }
+
+  private async loadState(stoppedIndexText?: string): Promise<ParticipantHostState> {
     let value: unknown
     let publish = false
     try {
-      value = JSON.parse(await this.readPrivate(this.filename))
+      value = JSON.parse(stoppedIndexText ?? await this.readPrivate(this.filename))
     } catch (error) {
+      if (stoppedIndexText !== undefined) throw error
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       if (this.state !== null) throw new Error('Participant index disappeared during publication reconciliation')
       try {
@@ -273,6 +335,9 @@ export class ParticipantStateStore {
         queryCursorKey: randomBytes(32).toString('hex'), bootstrapOperationId: randomUUID(),
         executions: {}, materialCustodyFailures: [], updatedAt: new Date().toISOString(),
       }
+    }
+    if (stoppedIndexText !== undefined && (!record(value) || value.schemaVersion !== 'workstation_control.rh_participant_host_index.v2')) {
+      throw new Error('Stopped recovery requires an existing participant v2 index')
     }
     if (record(value) && value.schemaVersion === 'workstation_control.rh_participant_host_index.v2') {
       if (value.missionId !== this.missionId || !record(value.executions)) throw new Error('Participant index binding is invalid')
@@ -310,25 +375,27 @@ export class ParticipantStateStore {
       value = { ...value, schemaVersion: 'workstation_control.rh_participant_host_state.v1', executions }
       hydrateRetainedCustody(value)
       validateState(value, this.missionId)
-      // The exclusive Host owns these internal paths. Outside readers use the
-      // control socket/projection, never references into this storage layout.
-      // Reconcile leftover compact candidates from an interrupted index write.
-      await this.confirmIndexDurability()
-      for (const [id, current] of controls) {
-        const directory = path.dirname(this.contentPath(id, 'control', current.sha256))
-        const names = await fs.promises.readdir(directory)
-        let removed = false
-        for (const name of names) {
-          const match = /^control-([0-9a-f]{64})\.json$/.exec(name)
-          if (match && match[1] !== current.sha256) {
-            await this.removeControl(id, match[1]!)
-            removed = true
+      // The exclusive Host owns these internal paths. Outside readers use its
+      // socket or stopped projection, never the private split-store references.
+      if (stoppedIndexText === undefined) {
+        // Reconcile leftover compact candidates from an interrupted index write.
+        await this.confirmIndexDurability()
+        for (const [id, current] of controls) {
+          const directory = path.dirname(this.contentPath(id, 'control', current.sha256))
+          const names = await fs.promises.readdir(directory)
+          let removed = false
+          for (const name of names) {
+            const match = /^control-([0-9a-f]{64})\.json$/.exec(name)
+            if (match && match[1] !== current.sha256) {
+              await this.removeControl(id, match[1]!)
+              removed = true
+            }
           }
+          if (removed) await this.syncDirectory(directory)
         }
-        if (removed) await this.syncDirectory(directory)
+        this.payloads = payloads
+        this.controls = controls
       }
-      this.payloads = payloads
-      this.controls = controls
     } else {
       hydrateRetainedCustody(value)
       validateState(value, this.missionId)
@@ -337,6 +404,7 @@ export class ParticipantStateStore {
       publish = true
     }
     validateState(value, this.missionId)
+    if (stoppedIndexText !== undefined) return value
     if (publish) await this.persist(value)
     this.state = value
     this.needsReconciliation = false
@@ -449,11 +517,13 @@ export class ParticipantStateStore {
     return path.join(`${this.filename}.records`, 'executions', digest(executionId), `${kind}-${sha256}.json`)
   }
 
-  private async readPrivate(filename: string): Promise<string> {
+  private async readPrivate(filename: string): Promise<string>
+  private async readPrivate(filename: string, encoding: null): Promise<Buffer>
+  private async readPrivate(filename: string, encoding: null | 'utf8' = 'utf8'): Promise<string | Buffer> {
     const stat = await fs.promises.lstat(filename)
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 ||
         (process.platform !== 'win32' && (stat.mode & 0o077) !== 0)) throw new Error('Participant state is not a private regular file')
-    return fs.promises.readFile(filename, 'utf8')
+    return encoding === null ? fs.promises.readFile(filename) : fs.promises.readFile(filename, 'utf8')
   }
 
   private async readContent(id: string, kind: 'control' | 'payload', sha256: string): Promise<string> {

@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { ManagedParticipantRecoveryPreflightError } from '../../../packages/codex-thread-core/dist/index.js'
 import type { ManagedParticipantRequest, ManagedParticipantState, GoalEpochOperationContext } from '../../../packages/codex-thread-core/dist/index.js'
 import type { MissionHostConfig } from './config.js'
 import type { JsonObject, ParticipantMissionOwnerBridge } from './mission-bridge.js'
@@ -33,6 +34,8 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
   const callbacks = new Map<string, ParticipantBoundaryCallbacks>()
   const live = new Map<string, ManagedParticipantState>()
   const calls: Array<{ operation: string; execution: string }> = []
+  const bound = new Set<string>()
+  const nativeFaults = new Map<string, { beforeRecoveryBinding?: Error; afterRecoveryBinding?: Error; stop?: Error }>()
   let semanticCalls = 0
   let semanticFailure = false
   const bridge = {
@@ -57,24 +60,38 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     close: async () => undefined,
   } as unknown as ParticipantMissionOwnerBridge
   const native = (id: string, callback: ParticipantBoundaryCallbacks): ParticipantNativeExecution => ({
-    start: async () => undefined, stop: async () => { calls.push({ operation: 'stop-native', execution: id }) },
+    start: async () => { calls.push({ operation: 'start-native', execution: id }) },
+    stop: async () => {
+      calls.push({ operation: 'stop-native', execution: id })
+      const failure = nativeFaults.get(id)?.stop
+      if (failure) throw failure
+      bound.delete(id)
+    },
     waitForFatalBoundaryFence: async () => undefined,
     restoreClosedManagedCustody: () => undefined,
     startManagedParticipant: async (request: ManagedParticipantRequest) => {
       assert.equal(request.executionId, id)
       live.set(id, nativeState(id, request))
+      bound.add(id)
       const identity = { threadId: `thread-${id}`, executionId: id, mode: request.mode }
       await callback.onManagedParticipantIdentityMaterialized({ ...identity, custodyId: `custody-${id}`, workspaceRoot: request.environments![0]!.cwd, activation: 'initial', objective: request.objective })
       calls.push({ operation: 'activate', execution: id })
       return identity
     },
     recoverManagedParticipant: async (threadId: string, request: ManagedParticipantRequest) => {
+      calls.push({ operation: 'recover-native', execution: id })
+      const before = nativeFaults.get(id)?.beforeRecoveryBinding
+      if (before) throw before
+      bound.add(id)
       await callback.onManagedParticipantIdentityMaterialized({ threadId, executionId: id, custodyId: `custody-${id}`, mode: request.mode, workspaceRoot: request.environments![0]!.cwd, activation: 'recover', objective: request.objective })
+      const after = nativeFaults.get(id)?.afterRecoveryBinding
+      if (after) throw after
       const previous = live.get(id)!
       live.set(id, { ...previous, lifecycle: 'parking', control: { ...previous.control!, held: true } })
       return live.get(id)!
     },
     resumeManagedParticipant: async (threadId: string, request: ManagedParticipantRequest) => {
+      bound.add(id)
       await callback.onManagedParticipantIdentityMaterialized({ threadId, executionId: id, custodyId: `custody-${id}`, mode: request.mode, workspaceRoot: request.environments![0]!.cwd, activation: 'resume', objective: request.objective })
       const previous = live.get(id)!
       live.set(id, { ...previous, lifecycle: 'active', control: { ...previous.control!, held: false } })
@@ -83,11 +100,14 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     },
     findMaterializedManagedParticipant: async () => null,
     readManagedParticipantState: async () => {
+      assert.equal(bound.has(id), true, 'native read requires this boundary to own the managed participant')
       const previous = live.get(id)!
       live.set(id, { ...previous, control: { ...previous.control!, commandSequence: previous.commands.length } })
       return live.get(id)!
     },
     holdManagedParticipant: async () => {
+      calls.push({ operation: 'hold-native', execution: id })
+      assert.equal(bound.has(id), true, 'native hold cannot park an unbound recovery boundary')
       const previous = live.get(id)!
       live.set(id, { ...previous, control: { ...previous.control!, held: true } })
       return live.get(id)!.control!
@@ -97,7 +117,11 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       live.set(id, { ...previous, control: { ...previous.control!, held: false } })
       return live.get(id)!.control!
     },
-    parkManagedParticipant: async () => ({ state: 'parked', participant: live.get(id)! }),
+    parkManagedParticipant: async () => {
+      calls.push({ operation: 'park-native', execution: id })
+      assert.equal(bound.has(id), true, 'native park requires materialization in this boundary')
+      return { state: 'parked', participant: live.get(id)! }
+    },
     retireManagedParticipant: async () => { calls.push({ operation: 'retire', execution: id }); return { state: live.get(id)!.commands.length ? 'retained_execution' : 'retired', participant: live.get(id)!, stopResult: null } },
   } as unknown as ParticipantNativeExecution)
   function createHost() {
@@ -107,8 +131,8 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       return native(id, callback)
     } }, null, store)
     host.installOwners({ inspect: async () => ({}), communicate: async () => ({}), formal: async () => ({}), formalTools: () => [],
-      inputOpportunity: async () => undefined, reconcileInput: async () => undefined, responsibilityChanged: async () => undefined, organizationChanged: async () => [], calculation: async () => ({}),
-      stopCalculations: async () => ({ status: 'ready' }), calculationMaterials: async () => [] },
+      inputOpportunity: async () => undefined, reconcileInput: async executionId => { calls.push({ operation: 'reconcile-input', execution: executionId }) }, responsibilityChanged: async () => undefined, organizationChanged: async () => [], calculation: async () => ({}),
+      stopCalculations: async executionId => { calls.push({ operation: 'stop-calculations', execution: executionId }); return { status: 'ready' } }, calculationMaterials: async () => [] },
     { admit, settle, blocked, pauseOperationIdentity: async () => 'fixture-original-pause', quotaSuspended: async () => undefined, changed: () => undefined })
     return host
   }
@@ -134,7 +158,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     const deadline = Date.now() + 3000
     while (!predicate()) { if (Date.now() >= deadline) throw new Error('fixture state did not arrive'); await new Promise(resolve => setTimeout(resolve, 5)) }
   }
-  return { directory, store, rows, callbacks, live, calls, bridge, host, createHost, add, waitFor,
+  return { directory, store, rows, callbacks, live, calls, bound, nativeFaults, bridge, host, createHost, add, waitFor,
     get semanticCalls() { return semanticCalls }, loseSemanticReply() { semanticFailure = true },
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
@@ -552,4 +576,348 @@ test('a successor receives the retained original response under fresh owner auth
     running = null
     await h.host.close()
   } finally { controller.abort(); await running?.catch(() => undefined); await h.cleanup() }
+})
+
+
+async function retainClosedSuspendedExecution(h: Awaited<ReturnType<typeof harness>>, id: string): Promise<ParticipantExecutionRecord> {
+  await h.add(id, 'mission.role1', 'role1')
+  await h.store.update(state => {
+    const execution = state.executions[id]!
+    const custodyId = 'closed-original-' + id
+    const previous = nativeState(id, execution.request)
+    const participant = { threadId: previous.threadId, executionId: id, mode: previous.mode,
+      freshness: 'fresh', observedAt: previous.observedAt, readErrors: [], lifecycle: 'suspended',
+      threadStatus: previous.threadStatus, activeTurnId: null, latestTurn: null, goalStatus: 'usageLimited',
+      pendingOwnerOperations: 0, uncertainInputs: [], commands: [], commandCoverage: 'connection_lifetime',
+      control: { ...previous.control!, custodyId, held: true } }
+    execution.nativeCustodyId = custodyId
+    execution.closedNativeCustodies = { [custodyId]: { custodyId, executionId: id,
+      nativeThreadId: execution.nativeThreadId!, closedAt: '2026-10-29T00:01:00Z', finalCommandSequence: 0, commands: [] } }
+    execution.lastNativeState = { state: 'parked', participant, calculations: { status: 'ready' },
+      nativeOutputs: { status: 'ready' }, pause_operation_id: 'original-closed-pause' }
+  })
+  return structuredClone(h.store.snapshot().executions[id]!)
+}
+
+test('failed preflight closes only the fresh unbound boundary and does not retry during pause', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  try {
+    const original = await retainClosedSuspendedExecution(h, 'root')
+    h.nativeFaults.set('root', { beforeRecoveryBinding: new ManagedParticipantRecoveryPreflightError(new Error('original Goal lookup unavailable')) })
+    await h.host.initialize()
+    const privateHost = h.host as unknown as {
+      startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+      reconcileExecution(record: ParticipantExecutionRecord): Promise<void>
+    }
+    await privateHost.startExecution(original, true, true)
+    assert.equal(h.calls.filter(call => call.operation === 'recover-native').length, 1)
+    assert.equal(h.calls.filter(call => call.operation === 'stop-native').length, 1)
+    assert.equal(h.calls.some(call => ['activate', 'hold-native', 'park-native', 'bind_materialization'].includes(call.operation)), false)
+    const retained = h.host.lookupExecution('root')!
+    assert.equal(retained.phase, 'suspended')
+    assert.equal(retained.nativeThreadId, original.nativeThreadId)
+    assert.equal(retained.nativeCustodyId, original.nativeCustodyId)
+    assert.deepEqual(retained.request, original.request)
+    assert.deepEqual(retained.closedNativeCustodies, original.closedNativeCustodies)
+    assert.notEqual(retained.failure, null)
+    assert.deepEqual(await h.host.prepareResume(), { status: 'pending', unresolved_execution_ids: ['root'] })
+
+    assert.equal((await h.host.pause('operator_stop', 'repair-stop')).status, 'stopped')
+    await privateHost.reconcileExecution(h.host.lookupExecution('root')!)
+    await privateHost.startExecution(h.host.lookupExecution('root')!, true, true)
+    assert.equal((await h.host.pause('operator_stop', 'repair-stop')).status, 'stopped')
+    assert.equal(h.calls.filter(call => call.operation === 'recover-native').length, 1, 'pause and reconciliation cannot spin on the retained failed preflight')
+    assert.equal(h.calls.some(call => call.operation === 'reconcile-input' && call.execution === 'root'), true)
+    assert.equal(h.calls.some(call => call.operation === 'stop-calculations' && call.execution === 'root'), true)
+    await h.host.close()
+    assert.equal(h.calls.filter(call => call.operation === 'stop-native').length, 1)
+    assert.deepEqual(h.host.lookupExecution('root')!.closedNativeCustodies, original.closedNativeCustodies)
+    assert.equal(h.calls.some(call => call.operation === 'activate'), false)
+  } finally { await h.cleanup() }
+})
+
+test('a typed preflight failure without exact prior closed custody remains unresolved', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  try {
+    await h.add('root', 'mission.role1', 'role1')
+    const original = structuredClone(h.store.snapshot().executions.root!)
+    h.nativeFaults.set('root', { beforeRecoveryBinding: new ManagedParticipantRecoveryPreflightError(new Error('Goal lookup unavailable')) })
+    await h.host.initialize()
+    const privateHost = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void> }
+    await privateHost.startExecution(original, true, true).catch(() => undefined)
+    const retained = h.host.lookupExecution('root')!
+    assert.equal(retained.phase, 'unknown')
+    assert.equal(retained.nativeThreadId, original.nativeThreadId)
+    assert.deepEqual(retained.closedNativeCustodies, {})
+    assert.notEqual(retained.failure, null)
+    assert.equal((await h.host.prepareResume()).status, 'pending')
+    assert.equal(h.calls.some(call => ['activate', 'hold-native', 'park-native', 'bind_materialization'].includes(call.operation)), false)
+  } finally { await h.cleanup() }
+})
+
+test('a failure after native recovery binds custody cannot use preflight-only cleanup', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  try {
+    const original = await retainClosedSuspendedExecution(h, 'root')
+    h.nativeFaults.set('root', { afterRecoveryBinding: new Error('recovered native readback response lost') })
+    await h.host.initialize()
+    const privateHost = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void> }
+    await privateHost.startExecution(original, true, true).catch(() => undefined)
+    const retained = h.host.lookupExecution('root')!
+    assert.equal(retained.phase, 'unknown')
+    assert.equal(retained.nativeCustodyId, 'custody-root')
+    assert.equal(h.bound.has('root'), true)
+    assert.equal(h.calls.some(call => call.operation === 'stop-native' || call.operation === 'activate'), false)
+    assert.deepEqual(retained.closedNativeCustodies, original.closedNativeCustodies)
+    assert.equal((await h.host.prepareResume()).status, 'pending')
+  } finally { await h.cleanup() }
+})
+
+test('failed cleanup of an unbound recovery cannot publish successful closure', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  try {
+    const original = await retainClosedSuspendedExecution(h, 'root')
+    h.nativeFaults.set('root', {
+      beforeRecoveryBinding: new ManagedParticipantRecoveryPreflightError(new Error('Goal preflight failed')),
+      stop: new Error('native process close not established'),
+    })
+    await h.host.initialize()
+    const privateHost = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void> }
+    await privateHost.startExecution(original, true, true).catch(() => undefined)
+    const retained = h.host.lookupExecution('root')!
+    assert.equal(retained.phase, 'unknown')
+    assert.notEqual(retained.failure, null)
+    assert.equal(h.calls.filter(call => call.operation === 'stop-native').length, 1)
+    assert.deepEqual(retained.closedNativeCustodies, original.closedNativeCustodies)
+    assert.equal((await h.host.prepareResume()).status, 'pending')
+    assert.equal(h.calls.some(call => call.operation === 'activate' || call.operation === 'park-native'), false)
+  } finally { await h.cleanup() }
+})
+
+
+test('pause parks a bound activation before awaiting its suppressed first turn', async () => {
+  let paused = false
+  const h = await harness(async callback => callback(), async callback => callback(), () => paused)
+  let releaseFirstTurn!: () => void
+  const firstTurn = new Promise<void>(resolve => { releaseFirstTurn = resolve })
+  let starting: Promise<void> | null = null
+  let pausing: Promise<JsonObject> | null = null
+  const privateHost = h.host as unknown as {
+    boundaryFactory: { create(workspace: string, callbacks: ParticipantBoundaryCallbacks): ParticipantNativeExecution }
+    startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+  }
+  const create = privateHost.boundaryFactory.create.bind(privateHost.boundaryFactory)
+  privateHost.boundaryFactory.create = (workspace, callbacks) => {
+    const native = create(workspace, callbacks)
+    return { ...native,
+      startManagedParticipant: async (request, signal) => {
+        const identity = await native.startManagedParticipant(request, signal)
+        // Actual boundary startup may await firstTurn or managed.inactive after
+        // activation. This fixture suppresses firstTurn; only parking releases it.
+        await firstTurn
+        return identity
+      },
+      parkManagedParticipant: async (threadId, reason) => {
+        const previous = h.live.get('root')!
+        h.live.set('root', { ...previous, lifecycle: 'suspended',
+          goal: previous.goal === null ? null : { ...previous.goal, status: 'paused' },
+          control: { ...previous.control!, held: true } })
+        const result = await native.parkManagedParticipant(threadId, reason)
+        releaseFirstTurn()
+        return result
+      },
+    }
+  }
+  try {
+    await h.add('root', 'mission.role1', 'role1')
+    await h.store.update(state => {
+      const execution = state.executions.root!
+      execution.phase = 'dispatch_authorized'
+      execution.nativeThreadId = null
+      execution.nativeCustodyId = null
+    })
+    h.rows.get('responsibility:mission.role1')!.document.mandate = h.store.snapshot().executions.root!.request.objective
+    await h.host.initialize()
+    starting = privateHost.startExecution(h.host.lookupExecution('root')!, false, false)
+    void starting.catch(() => undefined)
+    await h.waitFor(() => h.calls.some(call => call.operation === 'activate'))
+    paused = true
+    pausing = h.host.pause('operator_stop', 'pause-during-initial-activation')
+    void pausing.catch(() => undefined)
+    // With the regression, pause awaits startup and never reaches this park.
+    await h.waitFor(() => h.calls.some(call => call.operation === 'park-native'))
+    assert.equal((await pausing).status, 'stopped')
+    await starting
+    assert.equal(h.host.lookupExecution('root')!.phase, 'suspended')
+    assert.equal(h.calls.filter(call => call.operation === 'activate').length, 1)
+    await h.host.close()
+  } finally {
+    releaseFirstTurn()
+    await starting?.catch(() => undefined)
+    await pausing?.catch(() => undefined)
+    await h.cleanup()
+  }
+})
+
+test('pause waits for fresh recovery binding rather than using retained historical identities', async () => {
+  let paused = false
+  const h = await harness(async callback => callback(), async callback => callback(), () => paused)
+  let releaseBinding!: () => void
+  const binding = new Promise<void>(resolve => { releaseBinding = resolve })
+  let enteredRecovery = false
+  let starting: Promise<void> | null = null
+  let pausing: Promise<JsonObject> | null = null
+  const privateHost = h.host as unknown as {
+    boundaryFactory: { create(workspace: string, callbacks: ParticipantBoundaryCallbacks): ParticipantNativeExecution }
+    startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+  }
+  const create = privateHost.boundaryFactory.create.bind(privateHost.boundaryFactory)
+  privateHost.boundaryFactory.create = (workspace, callbacks) => {
+    const native = create(workspace, callbacks)
+    return { ...native, recoverManagedParticipant: async (threadId, request, signal) => {
+      enteredRecovery = true
+      await binding
+      return native.recoverManagedParticipant(threadId, request, signal)
+    } }
+  }
+  try {
+    const original = await retainClosedSuspendedExecution(h, 'root')
+    await h.host.initialize()
+    starting = privateHost.startExecution(original, true, false)
+    void starting.catch(() => undefined)
+    await h.waitFor(() => enteredRecovery)
+    paused = true
+    pausing = h.host.pause('operator_stop', 'pause-during-recovery-preflight')
+    void pausing.catch(() => undefined)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(h.bound.has('root'), false)
+    assert.equal(h.calls.some(call => ['hold-native', 'park-native'].includes(call.operation)), false)
+    assert.equal(h.host.lookupExecution('root')!.nativeCustodyId, original.nativeCustodyId)
+    releaseBinding()
+    assert.equal((await pausing).status, 'stopped')
+    await starting
+    assert.equal(h.host.lookupExecution('root')!.nativeCustodyId, 'custody-root')
+    assert.equal(h.calls.some(call => call.operation === 'park-native'), true)
+    assert.equal(h.calls.some(call => call.operation === 'activate'), false)
+    await h.host.close()
+  } finally {
+    releaseBinding()
+    await starting?.catch(() => undefined)
+    await pausing?.catch(() => undefined)
+    await h.cleanup()
+  }
+})
+
+
+test('pause reconciles a recovery phase published after the participant was already parked', async () => {
+  let paused = false
+  const h = await harness(async callback => callback(), async callback => callback(), () => paused)
+  let releaseRecovery!: () => void
+  const recoveryReturn = new Promise<void>(resolve => { releaseRecovery = resolve })
+  let recoveredBinding = false
+  let starting: Promise<void> | null = null
+  let pausing: Promise<JsonObject> | null = null
+  const privateHost = h.host as unknown as {
+    boundaryFactory: { create(workspace: string, callbacks: ParticipantBoundaryCallbacks): ParticipantNativeExecution }
+    startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+  }
+  const create = privateHost.boundaryFactory.create.bind(privateHost.boundaryFactory)
+  privateHost.boundaryFactory.create = (workspace, callbacks) => {
+    const native = create(workspace, callbacks)
+    return { ...native, recoverManagedParticipant: async (threadId, request, signal) => {
+      const recovered = await native.recoverManagedParticipant(threadId, request, signal)
+      recoveredBinding = true
+      // Materialization is complete, but the recovery operation's final reply
+      // arrives only after pause has already recorded settled suspended custody.
+      await recoveryReturn
+      return recovered
+    } }
+  }
+  try {
+    const original = await retainClosedSuspendedExecution(h, 'root')
+    await h.host.initialize()
+    starting = privateHost.startExecution(original, true, false)
+    void starting.catch(() => undefined)
+    await h.waitFor(() => recoveredBinding)
+    paused = true
+    pausing = h.host.pause('operator_stop', 'pause-crossing-recovery-reply')
+    void pausing.catch(() => undefined)
+    await h.waitFor(() => h.calls.some(call => call.operation === 'park-native')
+      && h.host.lookupExecution('root')!.phase === 'suspended')
+    releaseRecovery()
+    assert.equal((await pausing).status, 'stopped')
+    await starting
+    assert.equal(h.host.lookupExecution('root')!.phase, 'suspended')
+    assert.equal(h.host.lookupExecution('root')!.nativeThreadId, original.nativeThreadId)
+    assert.equal(h.host.lookupExecution('root')!.nativeCustodyId, 'custody-root')
+    assert.equal(h.calls.some(call => call.operation === 'activate'), false)
+    assert.equal(h.calls.filter(call => call.operation === 'park-native').length, 2,
+      'one final owner reconciliation is needed after the late startup phase')
+    await h.host.close()
+  } finally {
+    releaseRecovery()
+    await starting?.catch(() => undefined)
+    await pausing?.catch(() => undefined)
+    await h.cleanup()
+  }
+})
+
+
+test('pause reconciles late materialization from an already-bound in-place resume', async () => {
+  let paused = true
+  const h = await harness(async callback => callback(), async callback => callback(), () => paused)
+  let releaseRead!: () => void
+  const nativeRead = new Promise<void>(resolve => { releaseRead = resolve })
+  let delayNextRead = false
+  let enteredRead = false
+  let resuming: Promise<void> | null = null
+  let pausing: Promise<JsonObject> | null = null
+  const privateHost = h.host as unknown as {
+    boundaryFactory: { create(workspace: string, callbacks: ParticipantBoundaryCallbacks): ParticipantNativeExecution }
+    startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+    resumeExistingExecution(record: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void>
+  }
+  const create = privateHost.boundaryFactory.create.bind(privateHost.boundaryFactory)
+  privateHost.boundaryFactory.create = (workspace, callbacks) => {
+    const native = create(workspace, callbacks)
+    return { ...native, readManagedParticipantState: async (threadId, signal) => {
+      if (delayNextRead) {
+        delayNextRead = false
+        enteredRead = true
+        await nativeRead
+      }
+      return native.readManagedParticipantState(threadId, signal)
+    } }
+  }
+  try {
+    const original = await retainClosedSuspendedExecution(h, 'root')
+    await h.host.initialize()
+    await privateHost.startExecution(original, true, true)
+    assert.equal((await h.host.pause('operator_stop', 'initial-held-recovery')).status, 'stopped')
+    const priorParks = h.calls.filter(call => call.operation === 'park-native').length
+    paused = false
+    delayNextRead = true
+    resuming = privateHost.resumeExistingExecution(h.host.lookupExecution('root')!, h.host.boundaryForExecution('root')!)
+    void resuming.catch(() => undefined)
+    await h.waitFor(() => enteredRead)
+    paused = true
+    pausing = h.host.pause('operator_stop', 'pause-crossing-in-place-resume')
+    void pausing.catch(() => undefined)
+    await h.waitFor(() => h.calls.filter(call => call.operation === 'park-native').length > priorParks
+      && h.host.lookupExecution('root')!.phase === 'suspended')
+    // The late callback first records materialization, then correctly rejects
+    // activation under the new restriction. That phase still needs settlement.
+    releaseRead()
+    assert.equal((await pausing).status, 'stopped')
+    await assert.rejects(resuming, /Participant materialized under a later execution restriction/)
+    assert.equal(h.host.lookupExecution('root')!.phase, 'suspended')
+    assert.equal(h.calls.some(call => call.operation === 'activate'), false)
+    assert.equal(h.calls.filter(call => call.operation === 'park-native').length, priorParks + 2)
+    await h.host.close()
+  } finally {
+    releaseRead()
+    await resuming?.catch(() => undefined)
+    await pausing?.catch(() => undefined)
+    await h.cleanup()
+  }
 })

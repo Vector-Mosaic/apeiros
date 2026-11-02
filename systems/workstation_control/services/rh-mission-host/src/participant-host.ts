@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { managedRegistrationAdmissionReady } from '../../../packages/codex-thread-core/dist/index.js'
+import { managedRegistrationAdmissionReady, ManagedParticipantRecoveryPreflightError } from '../../../packages/codex-thread-core/dist/index.js'
 
 import type {
   CodexExecutionObservation, DynamicToolCall, DynamicToolCallResult, DynamicToolSpec,
@@ -143,6 +143,16 @@ export class ParticipantMissionHost {
   private readonly organization = new Map<string, RecordRead>()
   private readonly inertRecoveries = new Set<string>()
   private readonly starts = new Map<string, Promise<void>>()
+  // Current native binding, not a historical thread/custody ID. A pause may
+  // park a bound startup before its first turn, but must not address an unbound
+  // fresh recovery. Reserve this signal before the first startup await.
+  private readonly materializations = new Map<string, Promise<void>>()
+  // One failed recovery preparation is not a recurring native launch. This
+  // Host retains its actual closure result until a repaired owner is restarted.
+  private readonly recoveryPreflightFailures = new Map<string, {
+    nativeThreadId: string | null; nativeCustodyId: string | null;
+    boundaryClosed: boolean; previouslySuspended: boolean;
+  }>()
   private readonly nativeChanged = new Set<string>()
   private readonly nativeCloseProofs = new Map<string, { basis: Omit<ParticipantClosedNativeCustody, 'closedAt'>; completed: ParticipantClosedNativeCustody | null }>()
   private readonly calculationRegistrationHolds = new Map<string, Set<string>>()
@@ -605,17 +615,27 @@ export class ParticipantMissionHost {
   }
 
   private startExecution(execution: ParticipantExecutionRecord, recovery: boolean, inert = false): Promise<void> {
+    if (this.recoveryPreflightFailures.has(execution.executionId)) return Promise.resolve()
     const existing = this.starts.get(execution.executionId)
     if (existing) return existing
     // Reserve synchronously before the first filesystem/native await. Launch and
     // recovery are separate triggers for the same one materialization operation.
-    const starting = Promise.resolve().then(() => this.startExecutionOnce(execution, recovery, inert))
+    let signalMaterialized!: () => void
+    const materialized = new Promise<void>(resolve => { signalMaterialized = resolve })
+    this.materializations.set(execution.executionId, materialized)
+    const starting = Promise.resolve().then(() => this.startExecutionOnce(execution, recovery, inert, signalMaterialized))
     this.starts.set(execution.executionId, starting)
-    void starting.finally(() => { if (this.starts.get(execution.executionId) === starting) this.starts.delete(execution.executionId) }).catch(() => undefined)
+    void starting.finally(() => {
+      if (this.starts.get(execution.executionId) === starting) {
+        this.starts.delete(execution.executionId)
+        this.materializations.delete(execution.executionId)
+      }
+    }).catch(() => undefined)
     return starting
   }
 
-  private async startExecutionOnce(execution: ParticipantExecutionRecord, recovery: boolean, inert = false): Promise<void> {
+  private async startExecutionOnce(execution: ParticipantExecutionRecord, recovery: boolean, inert: boolean,
+    signalMaterialized: () => void): Promise<void> {
     if (this.boundaries.has(execution.executionId)) return
     if (!inert && (this.directionBlocks(execution) || this.stopping || this.requireControl().blocked())) return
     if (execution.phase === 'dispatch_authorized') {
@@ -626,10 +646,20 @@ export class ParticipantMissionHost {
     if (this.observer && !execution.observationIncarnations.includes(this.observer.incarnation)) {
       await this.updateExecution(execution.executionId, { observationIncarnations: [...execution.observationIncarnations, this.observer.incarnation] })
     }
-    const boundary = this.boundaryFactory.create(execution.workspaceRoot, this.callbacks(execution.executionId))
+    const callbacks = this.callbacks(execution.executionId)
+    const boundary = this.boundaryFactory.create(execution.workspaceRoot, { ...callbacks,
+      onManagedParticipantIdentityMaterialized: async identity => {
+        const content = await callbacks.onManagedParticipantIdentityMaterialized(identity)
+        if (this.boundaries.get(execution.executionId) !== boundary) throw new Error('Participant materialized under a different current boundary')
+        signalMaterialized()
+        return content
+      },
+    })
     this.boundaries.set(execution.executionId, boundary)
-    await boundary.start()
+    let boundaryStarted = false
     try {
+      await boundary.start()
+      boundaryStarted = true
       if (inert) this.inertRecoveries.add(execution.executionId)
       if (recovery) {
         // An uncertain thread/start is reconciled by its dedicated workspace and
@@ -681,6 +711,38 @@ export class ParticipantMissionHost {
       await this.reportExecution(current, 'running')
     } catch (error) {
       const current = this.lookupExecution(execution.executionId)!
+      if (recovery && (!boundaryStarted || error instanceof ManagedParticipantRecoveryPreflightError)
+          && current.nativeThreadId === execution.nativeThreadId && current.nativeCustodyId === execution.nativeCustodyId) {
+        // Neither this failed startup nor the typed pre-resume failure acquired
+        // native participant custody. Close this exact fresh boundary, never the
+        // historical thread. The old custody still needs its original proof.
+        const marker = { nativeThreadId: current.nativeThreadId, nativeCustodyId: current.nativeCustodyId,
+          boundaryClosed: false, previouslySuspended: execution.phase === 'suspended' }
+        this.recoveryPreflightFailures.set(execution.executionId, marker)
+        const failure = { ...wireError(error instanceof ManagedParticipantRecoveryPreflightError ? error.cause : error),
+          stage: boundaryStarted ? 'native_recovery_preflight' : 'native_boundary_start', recovery_required: true }
+        await this.updateExecution(execution.executionId, { phase: 'unknown', failure: { ...failure, native_boundary_closed: false } })
+        try {
+          await boundary.stop()
+          if (this.boundaries.get(execution.executionId) !== boundary) throw new Error('Failed recovery boundary binding changed during close')
+          this.boundaries.delete(execution.executionId)
+          marker.boundaryClosed = true
+        } catch (closeError) {
+          await this.updateExecution(execution.executionId, { failure: { ...failure, native_boundary_closed: false,
+            close_error_class: closeError instanceof Error ? closeError.name : 'UnknownError' } })
+          throw new AggregateError([error, closeError], 'Failed participant recovery retains unresolved native closure')
+        }
+        const retained = this.lookupExecution(execution.executionId)!
+        const closed = retained.nativeCustodyId === null ? undefined : retained.closedNativeCustodies[retained.nativeCustodyId]
+        const previouslyClosed = marker.previouslySuspended && closed?.executionId === retained.executionId
+          && closed.nativeThreadId === retained.nativeThreadId
+          && retained.nativeThreadId === marker.nativeThreadId && retained.nativeCustodyId === marker.nativeCustodyId
+          && Object.values(retained.nativeCodeModeCollections).every(collection => collection.collected)
+        await this.updateExecution(execution.executionId, { phase: previouslyClosed ? 'suspended' : 'unknown',
+          failure: { ...failure, native_boundary_closed: true } })
+        if (this.control?.blocked() || this.stopping || inert || ['stop', 'suspend'].includes(current.disposition)) return
+        throw error
+      }
       await this.updateExecution(execution.executionId, { phase: 'unknown', failure: wireError(error) })
       // Do not cancel or retry an unknown launch. Existing exact materialization
       // and a current suspend/stop disposition are reconciled by the next cycle.
@@ -1182,6 +1244,19 @@ export class ParticipantMissionHost {
       })))
     if (pauseId === null) return { status: 'pending', reason: 'original_pause_identity_unavailable' }
     const outcomes = await Promise.all(this.executions().filter(e => !['retired', 'failed'].includes(e.phase)).map(async execution => {
+      // Wait for actual binding or the original startup failure, not for a
+      // first-turn promise that parking itself may need to release. In-place
+      // resume already owns its native binding and has no fresh materialization.
+      const starting = this.starts.get(execution.executionId)
+      const materialized = this.materializations.get(execution.executionId)
+      if (starting && materialized) {
+        try { await Promise.race([starting, materialized]) }
+        catch { /* The exact failure remains in execution custody. */ }
+      }
+      execution = this.lookupExecution(execution.executionId)!
+      if (this.recoveryPreflightFailures.has(execution.executionId)) {
+        return this.pauseFailedRecovery(execution, pauseId)
+      }
       let boundary = this.boundaries.get(execution.executionId)
       if (!boundary && this.closing && execution.phase === 'suspended') {
         return { execution_id: execution.executionId, status: 'already_closed_native_owner' }
@@ -1194,23 +1269,61 @@ export class ParticipantMissionHost {
         boundary = this.boundaries.get(execution.executionId)
       }
       execution = this.lookupExecution(execution.executionId)!
+      if (this.recoveryPreflightFailures.has(execution.executionId)) return this.pauseFailedRecovery(execution, pauseId)
       if (!boundary || execution.nativeThreadId === null) return { execution_id: execution.executionId, status: 'unresolved_materialization' }
       if (['retiring', 'execution_custody'].includes(execution.phase)) {
         await this.reconcileExecution(execution)
         return { execution_id: execution.executionId, status: this.lookupExecution(execution.executionId)?.phase }
       }
-      const outcome = await this.parkExecution(execution, boundary, reason, pauseId)
+      let outcome = await this.parkExecution(execution, boundary, reason, pauseId)
+      // Parking can release an activation waiting for its first native turn.
+      // Collect that operation before publishing the resulting stop decision.
+      if (starting) {
+        try { await starting } catch { /* Retained failure is evaluated by the final phase check. */ }
+        const current = this.lookupExecution(execution.executionId)!
+        if (['starting', 'materialized', 'running', 'suspending', 'unknown'].includes(current.phase)) {
+          // A late startup callback/readback may supersede the phase written by
+          // park. Reconcile once through the same owner and original pause;
+          // never promote the earlier outcome over a changed execution binding.
+          if (this.boundaries.get(execution.executionId) !== boundary || current.nativeThreadId !== execution.nativeThreadId
+              || current.nativeCustodyId !== execution.nativeCustodyId) throw new Error('Participant startup changed binding during pause settlement')
+          outcome = await this.parkExecution(current, boundary, reason, pauseId)
+        }
+      }
       return { execution_id: execution.executionId, ...outcome }
     }))
     await this.state.drain()
     return { status: outcomes.every(item => ['suspended', 'retired', 'failed', 'completed', 'dispatch_prepared', 'dispatch_authorized'].includes(this.lookupExecution(String(item.execution_id))?.phase ?? 'unknown')) ? 'stopped' : 'pending', participants: outcomes }
   }
 
+  private async pauseFailedRecovery(execution: ParticipantExecutionRecord, pauseId: string): Promise<JsonObject> {
+    const marker = this.recoveryPreflightFailures.get(execution.executionId)!
+    const closed = execution.nativeCustodyId === null ? undefined : execution.closedNativeCustodies[execution.nativeCustodyId]
+    if (!marker.boundaryClosed || this.boundaries.has(execution.executionId) || !marker.previouslySuspended
+        || execution.nativeThreadId !== marker.nativeThreadId || execution.nativeCustodyId !== marker.nativeCustodyId
+        || closed?.executionId !== execution.executionId || closed.nativeThreadId !== execution.nativeThreadId) {
+      await this.updateExecution(execution.executionId, { phase: 'unknown' })
+      return { execution_id: execution.executionId, status: 'unresolved_recovery_custody' }
+    }
+    // The original native Session is already closed and this attempt never
+    // resumed it. Reconcile independent owners without pretending an absent
+    // fresh Session can supply a new native output/readback proof.
+    await this.requireTools().reconcileInput(execution.executionId)
+    const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId)
+    const current = this.lookupExecution(execution.executionId)!
+    const outputCollected = Object.values(current.nativeCodeModeCollections).every(collection => collection.collected)
+    const settled = calculations.status === 'ready' && outputCollected
+    await this.updateExecution(execution.executionId, { phase: settled ? 'suspended' : 'unknown' })
+    return { execution_id: execution.executionId, status: settled ? 'suspended' : 'pending', calculations,
+      native_boundary_closed: true, original_native_custody_closed: true,
+      native_output_collected: outputCollected, recovery_required: true, pause_operation_id: pauseId }
+  }
+
   async prepareResume(): Promise<JsonObject> {
     // Refresh relevant current authority after pauses; a retained request is not
     // authority to resurrect a withdrawn assignment or former holder.
     await this.reloadOrganization()
-    const unresolved = this.executions().filter(e => ['starting', 'unknown', 'suspending'].includes(e.phase))
+    const unresolved = this.executions().filter(e => ['starting', 'unknown', 'suspending'].includes(e.phase) || this.recoveryPreflightFailures.has(e.executionId))
     return { status: unresolved.length === 0 ? 'ready' : 'pending', unresolved_execution_ids: unresolved.map(e => e.executionId) }
   }
 
@@ -1275,6 +1388,7 @@ export class ParticipantMissionHost {
     }
     const disposition = this.disposition(execution)
     if (disposition !== execution.disposition) await this.updateExecution(execution.executionId, { disposition })
+    if (this.recoveryPreflightFailures.has(execution.executionId)) return
     const boundary = this.boundaries.get(execution.executionId)
     if (!boundary && execution.nativeThreadId !== null && (disposition === 'stop' || disposition === 'suspend' || this.requireControl().blocked() || this.stopping)) {
       await this.startExecution(execution, true, true)

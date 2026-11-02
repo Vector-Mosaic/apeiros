@@ -4,6 +4,7 @@ import test from 'node:test'
 
 import {
   CodexAppServerBoundary,
+  ManagedParticipantRecoveryPreflightError,
   type CodexAppServerBoundaryOptions,
   type DynamicToolCallResult,
   type GoalEpochOperationContext,
@@ -1435,4 +1436,105 @@ test('same-connection capacity read preserves unavailable windows and makes no m
   assert.deepEqual(empty.buckets, [])
   assert.throws(() => projectManagedCapacity({}, '2026-10-29T00:00:00.000Z'))
   assert.throws(() => projectManagedCapacity({ rateLimits: { primary: { usedPercent: null } } }, '2026-10-29T00:00:00.000Z'))
+})
+
+
+test('physical close preserves a parked managed Goal and its unfinished history', async () => {
+  for (const reason of ['operator_stop', 'usage_limited'] as const) {
+    const boundary = new ManagedWireBoundary('physical-close-' + reason)
+    const request = managedRequest('physical-close-' + reason)
+    await boundary.startManagedParticipant(request)
+    const originalTurn = boundary.activeTurnId
+    assert.ok(originalTurn)
+    const parked = await boundary.parkManagedParticipant(boundary.threadId, reason)
+    assert.equal(parked.state, 'parked')
+    assert.equal(parked.participant.activeTurnId, originalTurn, 'held unfinished turn is not a completed turn')
+    assert.equal(parked.participant.control?.held, true)
+    const originalGoal = structuredClone(boundary.goal)
+    const originalItems = structuredClone(boundary.items)
+    const beforeClose = boundary.calls.length
+
+    await boundary.stop()
+
+    const closingCalls = boundary.calls.slice(beforeClose)
+    assert.deepEqual(boundary.goal, originalGoal)
+    assert.deepEqual(boundary.items, originalItems)
+    assert.equal(boundary.activeTurnId, originalTurn)
+    assert.equal(closingCalls.some(call => ['thread/goal/clear', 'thread/archive', 'turn/interrupt',
+      'thread/start', 'thread/resume', 'thread/inject_items', 'turn/start'].includes(call.method)), false)
+    assert.equal(closingCalls.some(call => call.method === 'thread/goal/set'), false)
+    assert.equal(boundary.calls.filter(call => call.method === 'thread/start').length, 1)
+  }
+})
+
+test('physical managed close refuses an active Goal rather than applying terminal cleanup', async () => {
+  const boundary = new ManagedWireBoundary('active-close')
+  await boundary.startManagedParticipant(managedRequest('active-close'))
+  const originalGoal = structuredClone(boundary.goal)
+  const beforeClose = boundary.calls.length
+  await assert.rejects(boundary.stop())
+  assert.deepEqual(boundary.goal, originalGoal)
+  assert.equal(boundary.calls.slice(beforeClose).some(call => ['thread/goal/clear', 'thread/archive',
+    'thread/goal/set', 'turn/interrupt'].includes(call.method)), false)
+})
+
+test('physical managed close checks current custody rather than trusting an earlier parked read', async () => {
+  const boundary = new ManagedWireBoundary('late-custody-close')
+  await boundary.startManagedParticipant(managedRequest('late-custody-close'))
+  assert.equal((await boundary.parkManagedParticipant(boundary.threadId, 'operator_stop')).state, 'parked')
+  const originalGoal = structuredClone(boundary.goal)
+  boundary.unresolvedCodeModeExecutions = [{ turnId: boundary.activeTurnId!, callId: 'late-execute', cellId: 'retained-cell' }]
+  const beforeClose = boundary.calls.length
+  await assert.rejects(boundary.stop())
+  assert.deepEqual(boundary.goal, originalGoal)
+  assert.equal(boundary.calls.slice(beforeClose).some(call => ['thread/goal/clear', 'thread/archive',
+    'thread/goal/set', 'turn/interrupt'].includes(call.method)), false)
+})
+
+test('managed recovery identifies a failed read-only preflight before native resume dispatch', async () => {
+  let materializations = 0
+  const boundary = new ManagedWireBoundary('failed-recovery-preflight', {
+    onManagedParticipantIdentityMaterialized: async () => { materializations++ },
+  })
+  boundary.handlers.set('thread/goal/get', () => boundary.nativeError('thread/goal/get', 'thread not found: ' + boundary.threadId))
+  await assert.rejects(boundary.recoverManagedParticipant(boundary.threadId, managedRequest('failed-recovery-preflight')),
+    error => error instanceof ManagedParticipantRecoveryPreflightError)
+  assert.equal(materializations, 0)
+  assert.equal(boundary.calls.some(call => ['thread/resume', 'thread/start', 'thread/managed/control',
+    'thread/inject_items', 'thread/goal/set', 'turn/start'].includes(call.method)), false)
+  await boundary.stop()
+  assert.equal(boundary.calls.some(call => call.method === 'thread/archive' || call.method === 'thread/goal/clear'), false)
+})
+
+test('failed native resume dispatch is not classified as a read-only recovery preflight failure', async () => {
+  let materializations = 0
+  const boundary = new ManagedWireBoundary('uncertain-native-resume', {
+    onManagedParticipantIdentityMaterialized: async () => { materializations++ },
+  })
+  boundary.handlers.set('thread/resume', () => boundary.nativeError('thread/resume', 'resume response unavailable', -32603))
+  await assert.rejects(boundary.recoverManagedParticipant(boundary.threadId, managedRequest('uncertain-native-resume')),
+    error => error instanceof Error && !(error instanceof ManagedParticipantRecoveryPreflightError))
+  assert.equal(materializations, 0)
+  assert.equal(boundary.calls.filter(call => call.method === 'thread/resume').length, 1)
+  assert.equal(boundary.calls.some(call => ['thread/start', 'thread/goal/clear', 'thread/archive',
+    'thread/inject_items', 'turn/start'].includes(call.method)), false)
+})
+
+
+test('physical close also preserves a parked bounded-turn participant without inventing a Goal', async () => {
+  const boundary = new ManagedWireBoundary('helper-physical-close')
+  const request = managedRequest('helper-physical-close', {
+    mode: 'turn', initialInput: { deliveryId: 'original-helper-input', text: 'Examine the assigned implication.' },
+  })
+  await boundary.startManagedParticipant(request)
+  const originalTurn = boundary.activeTurnId
+  const originalItems = structuredClone(boundary.items)
+  assert.equal((await boundary.parkManagedParticipant(boundary.threadId, 'operator_stop')).state, 'parked')
+  const beforeClose = boundary.calls.length
+  await boundary.stop()
+  assert.equal(boundary.goal, null)
+  assert.equal(boundary.activeTurnId, originalTurn)
+  assert.deepEqual(boundary.items, originalItems)
+  assert.equal(boundary.calls.slice(beforeClose).some(call => ['thread/goal/set', 'thread/goal/clear',
+    'thread/archive', 'turn/interrupt', 'thread/start', 'thread/resume', 'thread/inject_items', 'turn/start'].includes(call.method)), false)
 })

@@ -321,6 +321,16 @@ class GoalEpochInitialContextAppendError extends Error {
   }
 }
 
+/** This recovery attempt has not submitted thread/resume or acquired a new
+ * native Session. The original thread and any prior custody remain separate;
+ * the Host must still prove their closure before treating the execution as parked. */
+export class ManagedParticipantRecoveryPreflightError extends Error {
+  constructor(cause: unknown) {
+    super('Managed participant recovery failed before native resume submission', { cause })
+    this.name = 'ManagedParticipantRecoveryPreflightError'
+  }
+}
+
 export class GoalEpochMissionConsistencyError extends Error {
   constructor(message: string, options?: ErrorOptions, readonly diagnostic?: GoalFailureDiagnostic) {
     super(message, options)
@@ -5658,32 +5668,42 @@ export class CodexAppServerBoundary
     if (this.suspensionErrors.has(threadId)) {
       throw new Error('suspended Goal has not completed safe suspension reconciliation')
     }
-    await this.ensureReady(signal)
-    throwIfCancelled(signal, 'before thread/resume')
-    if (managed) {
-      const retained = this.managedParticipants.get(threadId)
-      if (retained && (retained.policyDigest !== this.managedPolicyDigest(request) || retained.identity.executionId !== managed.executionId ||
-          retained.identity.mode !== managed.mode || retained.objective !== request.objective)) {
-        throw new Error('managed resume differs from the retained execution binding')
+    try {
+      await this.ensureReady(signal)
+      throwIfCancelled(signal, 'before thread/resume')
+      if (managed) {
+        const retained = this.managedParticipants.get(threadId)
+        if (retained && (retained.policyDigest !== this.managedPolicyDigest(request) || retained.identity.executionId !== managed.executionId ||
+            retained.identity.mode !== managed.mode || retained.objective !== request.objective)) {
+          throw new Error('managed resume differs from the retained execution binding')
+        }
+        const original = extractThreadResult(await this.request('thread/read', { threadId, includeTurns: false }, signal, 'managed resume identity')).thread
+        if (original?.id !== threadId || original.parentThreadId !== null || original.ephemeral !== false ||
+            typeof original.cwd !== 'string' || path.resolve(original.cwd) !== request.workspaceRoot) {
+          throw new Error('managed resume differs from the original native root or execution workspace')
+        }
+        // Native resume restores Goal scheduling. Hold the exact persisted Goal
+        // before loading its context so the Host callback always precedes cognition.
+        const before = extractThreadResult(await this.request('thread/goal/get', { threadId }, signal, 'managed resume preflight'))
+        const previous = before.goal == null ? null : coerceThreadGoal(before.goal)
+        if (previous && (managed.mode !== 'goal' || previous.threadId !== threadId || previous.objective !== request.objective)) {
+          throw new Error('managed resume preflight found a different Goal')
+        }
+        if (activate && previous?.status === 'complete') throw new Error('completed managed Goal needs a new execution, not implicit reactivation')
+        if (previous && ['active', 'blocked'].includes(previous.status)) {
+          const held = coerceThreadGoal(extractThreadResult(await this.request('thread/goal/set', { threadId, status: 'paused' })).goal)
+          if (held.threadId !== threadId || held.objective !== request.objective || held.status !== 'paused') throw new Error('managed resume could not hold exact Goal scheduling')
+        }
+        throwIfCancelled(signal, 'managed resume preflight reconciliation')
       }
-      const original = extractThreadResult(await this.request('thread/read', { threadId, includeTurns: false }, signal, 'managed resume identity')).thread
-      if (original?.id !== threadId || original.parentThreadId !== null || original.ephemeral !== false ||
-          typeof original.cwd !== 'string' || path.resolve(original.cwd) !== request.workspaceRoot) {
-        throw new Error('managed resume differs from the original native root or execution workspace')
+    } catch (error) {
+      // Only a fresh, inert recovery before the actual resume submission earns
+      // this classification. A rejected/lost resume or a later binding failure
+      // can own real native work even before the Host callback has run.
+      if (managed && !activate && !this.managedParticipants.has(threadId)) {
+        throw new ManagedParticipantRecoveryPreflightError(error)
       }
-      // Native resume restores Goal scheduling. Hold the exact persisted Goal
-      // before loading its context so the Host callback always precedes cognition.
-      const before = extractThreadResult(await this.request('thread/goal/get', { threadId }, signal, 'managed resume preflight'))
-      const previous = before.goal == null ? null : coerceThreadGoal(before.goal)
-      if (previous && (managed.mode !== 'goal' || previous.threadId !== threadId || previous.objective !== request.objective)) {
-        throw new Error('managed resume preflight found a different Goal')
-      }
-      if (activate && previous?.status === 'complete') throw new Error('completed managed Goal needs a new execution, not implicit reactivation')
-      if (previous && ['active', 'blocked'].includes(previous.status)) {
-        const held = coerceThreadGoal(extractThreadResult(await this.request('thread/goal/set', { threadId, status: 'paused' })).goal)
-        if (held.threadId !== threadId || held.objective !== request.objective || held.status !== 'paused') throw new Error('managed resume could not hold exact Goal scheduling')
-      }
-      throwIfCancelled(signal, 'managed resume preflight reconciliation')
+      throw error
     }
     // thread/resume is a durable mutation. Drain its exact reply before acting
     // on cancellation so a late resume cannot escape local reconciliation.
@@ -6994,8 +7014,25 @@ export class CodexAppServerBoundary
   }
 
   async stop(): Promise<void> {
+    // Closing a parked managed Session is physical custody release, not Goal
+    // termination. Validate every retained managed runtime before any shutdown
+    // effect; failure must not fall through to the unconditional process close.
+    const managedClosures = new Map<string, ManagedParticipantState>()
+    for (const runtime of this.activeGoals.values()) {
+      if (!runtime.managed) continue
+      if (runtime.stopPromise !== null) throw new Error('Managed participant has an unresolved lifecycle operation')
+      await this.drainRuntimeMessagesAndMaterials(runtime)
+      const actual = await this.readManagedParticipantState(runtime.threadId)
+      if (this.managedExecutionRemains(actual) || actual.control?.unsupportedReason
+          || actual.control?.custodyId !== runtime.managed.custodyId
+          || (actual.goal !== null && ['active', 'blocked'].includes(actual.goal.status))) {
+        throw new Error('Managed participant physical close requires fresh held quiescent custody and inactive Goal scheduling')
+      }
+      managedClosures.set(runtime.threadId, actual)
+    }
     const errors: unknown[] = []
     for (const threadId of [...this.activeGoals.keys()]) {
+      if (managedClosures.has(threadId)) continue
       try {
         await this.stopBoundedGoalEpoch(threadId, 'boundary_shutdown')
       } catch (error) {
@@ -7013,6 +7050,16 @@ export class CodexAppServerBoundary
     try {
       await this.stopNativeAppServerProcess()
       this.cancelPendingRequests(this.readyReason)
+      // Retain an honest stopped readback without clearing or archiving the
+      // native Goal/history. A future boundary must recover this same thread.
+      for (const [threadId, actual] of managedClosures) {
+        this.suspendedStates.set(threadId, structuredClone({
+          goal: actual.goal, threadStatus: actual.threadStatus, activeTurnId: actual.activeTurnId,
+          descendants: actual.descendants, nativeMaterialObservations: actual.nativeMaterialObservations,
+        }))
+        this.suspendedObjectives.set(threadId, this.managedParticipant(threadId).objective)
+        await this.removeRuntime(threadId)
+      }
     } catch (error) {
       errors.push(error)
     }
