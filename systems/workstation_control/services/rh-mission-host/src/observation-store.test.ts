@@ -384,12 +384,22 @@ test('worker snapshot requires successful registration and preserves status thro
   assert.equal((await readRhObservationManifest(directory, 'workers')).workers.length, 0)
   writer.admit({ ...registration, sequence: 2, phase: 'processed' })
   await writer.flush()
-  writer.admit(observation('workers', 3))
+  const sibling = observation('workers', 3)
+  writer.admit({ ...sibling, identity: { ...sibling.identity, epoch_id: 'other-execution',
+    root_thread_id: 'other-root', thread_id: 'other-root', parent_thread_id: null } })
   await writer.flush()
   const manifest = await readRhObservationManifest(directory, 'workers')
   assert.equal(manifest.workers[0].thread_id, 'worker')
+  assert.equal(manifest.workers[0].epoch_id, 'epoch-test')
   assert.equal(manifest.segments[0].first_sequence, 3)
   assert.ok((await readRhObservationRows(directory, 'workers', 1)).expired)
+  writer.admit({ ...registration, sequence: 4, phase: 'processed',
+    identity: { ...registration.identity, epoch_id: 'successor-execution' },
+    details: { action: 'status', child_thread_id: 'worker', status: 'pending' } })
+  await writer.flush()
+  const updated = (await readRhObservationManifest(directory, 'workers')).workers[0]
+  assert.equal(updated.epoch_id, 'successor-execution')
+  assert.equal(updated.status, 'pending')
 })
 
 test('native handshake version enriches the committed source once without overwriting observed facts', async (t) => {

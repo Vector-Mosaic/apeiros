@@ -74,6 +74,11 @@ export interface RhObservationStoreSegment {
   level: number
 }
 
+interface RhObservationStoredWorker extends RhObservationWorker {
+  /** Observed Goal/execution membership; absent in older private publications. */
+  epoch_id?: string | null
+}
+
 /** Internal artifact index. Wire rows/handles retain the shared contract. */
 export interface RhObservationStoreManifest {
   schema_version: typeof RH_OBSERVATION_SCHEMA_VERSION
@@ -85,7 +90,7 @@ export interface RhObservationStoreManifest {
   clean_shutdown: boolean
   updated_at: string
   segments: RhObservationStoreSegment[]
-  workers: RhObservationWorker[]
+  workers: RhObservationStoredWorker[]
 }
 
 interface QueuedObservation {
@@ -620,7 +625,7 @@ export class RhObservationStore {
     } finally { this.queueBytes -= reserved }
   }
 
-  private projectWorkers(batch: QueuedObservation[]): RhObservationWorker[] {
+  private projectWorkers(batch: QueuedObservation[]): RhObservationStoredWorker[] {
     const workers = new Map(this.manifest.workers.map((worker) => [worker.thread_id, { ...worker }]))
     let snapshotBytes = Buffer.byteLength(JSON.stringify([...workers.values()]), 'utf8')
     for (const { observation } of batch) {
@@ -638,6 +643,7 @@ export class RhObservationStore {
       }
       const worker = {
         thread_id: threadId,
+        epoch_id: observation.identity.epoch_id,
         parent_thread_id: observation.identity.parent_thread_id,
         root_thread_id: observation.identity.root_thread_id,
         status: observation.details.status ?? existing?.status ?? null,
