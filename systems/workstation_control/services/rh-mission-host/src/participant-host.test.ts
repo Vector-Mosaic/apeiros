@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { ManagedParticipantRecoveryPreflightError } from '../../../packages/codex-thread-core/dist/index.js'
 import type { ManagedParticipantRequest, ManagedParticipantState, GoalEpochOperationContext } from '../../../packages/codex-thread-core/dist/index.js'
 import type { MissionHostConfig } from './config.js'
 import type { JsonObject, ParticipantMissionOwnerBridge } from './mission-bridge.js'
-import { ParticipantMissionHost, type ParticipantBoundaryCallbacks, type ParticipantNativeExecution, type ParticipantOperationalControl, type ParticipantToolOwners } from './participant-host.js'
+import { MissionBridgeError } from './mission-bridge.js'
+import { ParticipantMissionHost, participantGoalObjective, type ParticipantBoundaryCallbacks, type ParticipantNativeExecution, type ParticipantOperationalControl, type ParticipantToolOwners } from './participant-host.js'
 import { ParticipantStateStore, type ParticipantExecutionRecord } from './participant-state.js'
 import { ParticipantControl } from './participant-control.js'
 import { participantInstructionLayout } from './participant-instructions.js'
@@ -32,6 +34,16 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-participant-coordinator-'))
   const config = { runtimeDir: directory, statePath: path.join(directory, 'legacy.json'), goalsRoot: path.join(directory, 'goals'),
     repoRoot: path.join(directory, 'release'), missionId: 'mission', pollIntervalMs: 10 } as MissionHostConfig
+  const operations = ['retrieve', 'record_context', 'interpret_material', 'checkpoint']
+  config.missionModelProjection = {
+    semanticRequestSchemaVersion: 'mathematical_research.mission_semantic_request.v1',
+    inputSchema: { type: 'object', properties: { operation: { enum: ['usage', ...operations] }, input: { type: 'object' } }, required: ['operation', 'input'], additionalProperties: false },
+    usageIndex: { status: 'ok', semantic_operation_count: operations.length,
+      operations: operations.map(operation => ({ operation, usage_call: { operation: 'usage', input: { for_operation: operation } } })) },
+    operationGuides: Object.fromEntries(operations.map(operation => [operation, { status: 'ok', operation,
+      input_schema: { type: 'object', properties: { exact_owner_field: { const: operation } } },
+      examples: [{ call: { operation, input: { exact_owner_field: operation } } }] }])),
+  }
   await fs.promises.mkdir(config.goalsRoot)
   const instructionRoot = path.join(config.repoRoot, 'docs', 'systems', 'mathematical_research', 'Instructions')
   for (const name of ['AGENTS.md', 'executive/AGENTS.md', 'executive/role1/AGENTS.md', 'executive/investigation/AGENTS.md',
@@ -96,7 +108,8 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       const before = nativeFaults.get(id)?.beforeRecoveryBinding
       if (before) throw before
       bound.add(id)
-      await callback.onManagedParticipantIdentityMaterialized({ threadId, executionId: id, custodyId: `custody-${id}`, mode: request.mode, workspaceRoot: request.environments![0]!.cwd, activation: 'recover', objective: request.objective })
+      await callback.onManagedParticipantIdentityMaterialized({ threadId, executionId: id, custodyId: `custody-${id}`, mode: request.mode, workspaceRoot: request.environments![0]!.cwd, activation: 'recover', objective: request.objective,
+        nativeGoalState: live.get(id)!.goal === null ? 'absent' : 'present' })
       const after = nativeFaults.get(id)?.afterRecoveryBinding
       if (after) throw after
       const previous = live.get(id)!
@@ -107,7 +120,8 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       bound.add(id)
       await callback.onManagedParticipantIdentityMaterialized({ threadId, executionId: id, custodyId: `custody-${id}`, mode: request.mode, workspaceRoot: request.environments![0]!.cwd, activation: 'resume', objective: request.objective })
       const previous = live.get(id)!
-      live.set(id, { ...previous, lifecycle: 'active', control: { ...previous.control!, held: false } })
+      live.set(id, { ...previous, goal: request.mode === 'goal' ? { ...(previous.goal ?? nativeState(id, request).goal!), objective: request.objective, status: 'active' } : null,
+        lifecycle: 'active', control: { ...previous.control!, held: false } })
       calls.push({ operation: 'activate', execution: id })
       return { threadId, executionId: id, mode: request.mode }
     },
@@ -181,6 +195,80 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     get semanticCalls() { return semanticCalls }, loseSemanticReply() { semanticFailure = true },
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
+
+test('native Goal carrier preserves short Unicode purposes and names the full oversized scientific assignment', () => {
+  const atLimit = '𝜁'.repeat(4000)
+  assert.equal(participantGoalObjective(atLimit, 'mission', 'responsibility', 'assignment'), atLimit)
+  const purpose = 'Full mathematical assumptions and qualifications. '.repeat(120)
+  assert.ok(Array.from(purpose).length > 5607)
+  const objective = participantGoalObjective(purpose, 'mission', 'responsibility', 'assignment')
+  assert.ok(Array.from(objective).length <= 4000)
+  assert.match(objective, /complete assigned mathematical purpose supplied verbatim/)
+  assert.match(objective, /Canonical assignment: assignment/)
+  assert.match(objective, /Canonical responsibility: responsibility/)
+  assert.ok(objective.includes(createHash('sha256').update(purpose).digest('hex')))
+  assert.equal(participantGoalObjective('Exact existing Role1 purpose', 'mission', 'responsibility', null), 'Exact existing Role1 purpose')
+})
+
+test('held recovery repairs only an absent oversized Goal carrier and preserves full assignment plus existing Role1', async () => {
+  let restricted = true
+  const h = await harness(async callback => callback(), async callback => callback(), () => restricted)
+  try {
+    await h.add('root', 'mission.role1', 'role1')
+    await h.add('researcher', 'mission.role1', 'researcher', 'assignment-long')
+    const purpose = 'Preserve every conditional hypothesis and original source. '.repeat(110)
+    const context = `Retained exact source account.\nActual assigned purpose:\n${JSON.stringify({ instructions: purpose })}`
+    await h.store.update(state => {
+      state.executions.researcher!.request = { ...state.executions.researcher!.request, objective: purpose, initialContextText: context }
+    })
+    h.live.set('researcher', { ...h.live.get('researcher')!, goal: null })
+    const rootOriginal = structuredClone(h.store.snapshot().executions.root!.request)
+    const researcherOriginal = structuredClone(h.store.snapshot().executions.researcher!)
+    await h.host.initialize()
+    const owner = h.host as unknown as {
+      startExecution(execution: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+      resumeExistingExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void>
+      boundaries: Map<string, ParticipantNativeExecution>
+    }
+    await owner.startExecution(h.host.lookupExecution('root')!, true, true)
+    await owner.startExecution(h.host.lookupExecution('researcher')!, true, true)
+    const repaired = h.host.lookupExecution('researcher')!
+    assert.equal(repaired.nativeThreadId, researcherOriginal.nativeThreadId)
+    assert.equal(repaired.executionId, researcherOriginal.executionId)
+    assert.equal(repaired.assignmentId, 'assignment-long')
+    assert.equal(repaired.request.initialContextText, context)
+    assert.deepEqual({ ...repaired.request, objective: purpose }, researcherOriginal.request)
+    assert.ok(Array.from(repaired.request.objective).length <= 4000)
+    assert.deepEqual(h.host.lookupExecution('root')!.request, rootOriginal)
+    assert.equal(h.calls.some(call => call.operation === 'activate'), false)
+    assert.equal(h.live.get('researcher')!.goal, null)
+    await owner.resumeExistingExecution(repaired, owner.boundaries.get('researcher')!)
+    assert.equal(h.calls.some(call => call.operation === 'activate'), false, 'carrier repair does not release an operational pause')
+    restricted = false
+    await owner.resumeExistingExecution(repaired, owner.boundaries.get('researcher')!)
+    assert.equal(h.live.get('researcher')!.goal?.objective, repaired.request.objective)
+    assert.equal(h.host.lookupExecution('researcher')!.phase, 'running')
+    assert.equal(h.calls.filter(call => call.operation === 'activate').length, 1)
+    await h.host.pause('operator_stop', 'test-complete')
+    await h.host.close()
+  } finally { await h.cleanup() }
+})
+
+test('absent Goal repair refuses missing original scientific context', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  try {
+    await h.add('researcher', 'mission.role1', 'researcher', 'assignment-long')
+    await h.store.update(state => { state.executions.researcher!.request = { ...state.executions.researcher!.request, objective: 'x'.repeat(5607), initialContextText: 'Incomplete summary only.' } })
+    h.live.set('researcher', { ...h.live.get('researcher')!, goal: null })
+    await h.host.initialize()
+    const original = structuredClone(h.host.lookupExecution('researcher')!.request)
+    const owner = h.host as unknown as { materialized(id: string, identity: unknown): Promise<unknown> }
+    await assert.rejects(owner.materialized('researcher', { threadId: 'thread-researcher', executionId: 'researcher',
+      mode: 'goal', activation: 'recover', objective: original.objective, nativeGoalState: 'absent' }), /complete original assigned purpose/)
+    assert.deepEqual(h.host.lookupExecution('researcher')!.request, original)
+    assert.equal(h.calls.some(call => call.operation === 'activate'), false)
+  } finally { await h.cleanup() }
+})
 
 test('runtime admission precedes organization recovery and repeats only for a new Host without resuming paused work', async () => {
   const h = await harness(async callback => callback(), async callback => callback(), () => true)
@@ -300,6 +388,8 @@ test('a lost scientific reply retains the original operation and never repeats i
     assert.equal(h.semanticCalls, 1)
     assert.match(repeat.contentItems[0]!.text, /not_confirmed/)
     const id = (JSON.parse(first.contentItems[0]!.text) as { operation_id: string }).operation_id
+    assert.deepEqual(JSON.parse(first.contentItems[0]!.text).owner_read,
+      { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: id } } })
     const recovered = await callback.onDynamicToolCall({ ...call, callId: 'read-original', tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: id } } }, context)
     assert.match(recovered.contentItems[0]!.text, /effects_recorded/)
     assert.match(recovered.contentItems[0]!.text, /unavailable/)
@@ -309,6 +399,109 @@ test('a lost scientific reply retains the original operation and never repeats i
     await running
     running = null
     await h.host.close()
+  } finally { controller.abort(); await running?.catch(() => undefined); await h.cleanup() }
+})
+
+test('participant scientific usage serves exact owner guides without dispatching a semantic operation', async () => {
+  const h = await harness()
+  const controller = new AbortController()
+  let running: Promise<unknown> | null = null
+  try {
+    await h.add('root', 'mission.role1', 'role1')
+    running = h.host.run(controller.signal)
+    await h.waitFor(() => h.host.lookupExecution('root')?.phase === 'running')
+    const callback = h.callbacks.get('root')!
+    const context = { signal: controller.signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root', parentThreadId: null,
+      depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null, executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+    const projection = structuredClone(h.config.missionModelProjection)
+    const originalRead = h.bridge.readOrganization.bind(h.bridge)
+    let authorityReads = 0
+    h.bridge.readOrganization = async (...args) => {
+      if (args[0].mode === 'usage') {
+        authorityReads++
+        assert.deepEqual(args[1], { participantId: 'participant-root', executionId: 'root', nativeThreadId: 'thread-root' })
+        assert.equal(args[2], controller.signal)
+      }
+      return originalRead(...args)
+    }
+    let serial = 0
+    const call = async (input: JsonObject) => callback.onDynamicToolCall({ threadId: 'thread-root', turnId: 'turn',
+      callId: `usage-${serial++}`, tool: 'rh_mission', namespace: null, arguments: { operation: 'usage', input } }, context)
+    const index = await call({})
+    assert.equal(index.success, true)
+    const indexBody = JSON.parse(index.contentItems[0]!.text)
+    assert.deepEqual(indexBody, { ...projection.usageIndex, semantic_operation_count: 3,
+      operations: (projection.usageIndex.operations as JsonObject[]).filter(item => item.operation !== 'checkpoint') })
+    for (const operation of ['retrieve', 'record_context', 'interpret_material']) {
+      const guide = await call({ for_operation: operation })
+      assert.equal(guide.success, true)
+      assert.deepEqual(JSON.parse(guide.contentItems[0]!.text), projection.operationGuides[operation])
+    }
+    for (const input of [{ for_operation: 'unknown' }, { for_operation: '__proto__' }, { for_operation: 'toString' },
+      { for_operation: 1 }, { for_operation: 'retrieve', extra: true }, { extra: true }]) {
+      const invalid = await call(input)
+      const body = JSON.parse(invalid.contentItems[0]!.text)
+      assert.equal(invalid.success, false)
+      assert.equal(body.error.code, 'mission_usage_request_invalid')
+      assert.deepEqual(body.correction.allowed_semantic_operations, ['retrieve', 'record_context', 'interpret_material'])
+      assert.equal(body.owner_read, undefined)
+    }
+    const checkpoint = await call({ for_operation: 'checkpoint' })
+    assert.equal(checkpoint.success, false)
+    assert.equal(JSON.parse(checkpoint.contentItems[0]!.text).error.code, 'mission_operation_not_allowed')
+    assert.deepEqual(JSON.parse(checkpoint.contentItems[0]!.text).correction.usage_call,
+      { tool: 'rh_mission_organization', arguments: { operation: 'usage', input: {} } })
+    assert.equal(authorityReads, serial)
+    assert.equal(h.semanticCalls, 0)
+    assert.deepEqual(h.config.missionModelProjection, projection, 'participant exclusion must not mutate the legacy owner projection')
+    const organizationUsage = await callback.onDynamicToolCall({ threadId: 'thread-root', turnId: 'turn', callId: 'organization-usage',
+      tool: 'rh_mission_organization', namespace: null, arguments: { operation: 'usage', input: {} } }, context)
+    assert.equal(organizationUsage.success, true)
+    assert.deepEqual(JSON.parse(organizationUsage.contentItems[0]!.text).original_operation_read.arguments,
+      { operation: 'original_operation', input: { operation_id: '<exact original operation_id>' } })
+    controller.abort(); await running; running = null; await h.host.close()
+  } finally { controller.abort(); await running?.catch(() => undefined); await h.cleanup() }
+})
+
+test('participant read failures retain safe owner codes without inventing a mutating receipt or leaking diagnostics', async () => {
+  const h = await harness()
+  const controller = new AbortController()
+  let running: Promise<unknown> | null = null
+  try {
+    await h.add('root', 'mission.role1', 'role1')
+    running = h.host.run(controller.signal)
+    await h.waitFor(() => h.host.lookupExecution('root')?.phase === 'running')
+    const callback = h.callbacks.get('root')!
+    const context = { signal: controller.signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root', parentThreadId: null,
+      depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null, executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+    const originalRead = h.bridge.readOrganization.bind(h.bridge)
+    h.bridge.readOrganization = async (...args) => {
+      if (args[0].mode === 'usage') throw new MissionBridgeError('private provider detail', 1,
+        [{ code: 'mission_organization_permission_denied', message: 'private owner detail' },
+          { code: 'private_unrecognized_code', location: '/private/path' }], null,
+        { exitCode: 1, terminationSignal: null, stderrTail: 'private stderr', stderrTruncated: false, responseError: 'private response' })
+      return originalRead(...args)
+    }
+    const response = await callback.onDynamicToolCall({ threadId: 'thread-root', turnId: 'turn', callId: 'denied-usage',
+      tool: 'rh_mission', namespace: null, arguments: { operation: 'usage', input: {} } }, context)
+    const encoded = response.contentItems[0]!.text
+    const body = JSON.parse(encoded)
+    assert.equal(response.success, false)
+    assert.equal(body.status, 'read_failed')
+    assert.deepEqual(body.error, { error_class: 'MissionBridgeError', outcome: 'unresolved', owner_codes: ['mission_organization_permission_denied'] })
+    assert.equal(body.owner_read, undefined)
+    assert.doesNotMatch(encoded, /private|not_confirmed|original_operation/)
+    assert.equal(h.semanticCalls, 0)
+    const malformed = await callback.onDynamicToolCall({ threadId: 'thread-root', turnId: 'turn', callId: 'bad-usage-shape',
+      tool: 'rh_mission', namespace: null, arguments: { operation: 'usage', input: {}, authority: 'forged' } }, context)
+    assert.equal(malformed.success, false)
+    assert.equal(JSON.parse(malformed.contentItems[0]!.text).status, 'read_failed')
+    const checkpoint = await callback.onDynamicToolCall({ threadId: 'thread-root', turnId: 'turn', callId: 'forbidden-checkpoint',
+      tool: 'rh_mission', namespace: null, arguments: { operation: 'checkpoint', input: {} } }, context)
+    assert.equal(checkpoint.success, false)
+    assert.equal(JSON.parse(checkpoint.contentItems[0]!.text).error.code, 'mission_operation_not_allowed')
+    assert.equal(h.semanticCalls, 0)
+    controller.abort(); await running; running = null; await h.host.close()
   } finally { controller.abort(); await running?.catch(() => undefined); await h.cleanup() }
 })
 

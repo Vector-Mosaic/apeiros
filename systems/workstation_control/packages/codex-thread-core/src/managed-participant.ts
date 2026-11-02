@@ -43,6 +43,8 @@ export type ManagedParticipantMaterializedIdentity = ManagedParticipantIdentity 
   activation: 'initial' | 'resume' | 'recover'
   objective: string
   custodyId: string
+  /** Fresh native Goal read while held during recovery; omission is unknown. */
+  nativeGoalState?: 'absent' | 'present'
 }>
 export type ManagedParticipantItemPageRequest = Readonly<{
   cursor?: string | null

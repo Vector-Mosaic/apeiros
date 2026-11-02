@@ -4646,6 +4646,23 @@ export class CodexAppServerBoundary
       await this.nativeManagedControl(runtime.managed!, 'bind')
       await this.nativeManagedControl(runtime.managed!, 'hold')
     })
+    // A materialized thread can have no Goal when its original goal/set was
+    // rejected. Only this fresh native read under held admission permits the
+    // Host to repair that not-yet-created Goal's execution carrier. An existing
+    // Goal keeps its exact objective, even during release recovery.
+    let nativeGoalState: 'absent' | 'present' | undefined
+    if (activation === 'recover' && original.mode === 'goal') {
+      const response = extractThreadResult(await this.request('thread/goal/get', { threadId: runtime.threadId }))
+      if (!Object.prototype.hasOwnProperty.call(response, 'goal') || response.goal === undefined) {
+        throw new Error('managed recovery could not establish native Goal presence')
+      }
+      const goal = response.goal === null ? null : coerceThreadGoal(response.goal)
+      if (goal !== null && (goal.threadId !== runtime.threadId || goal.objective !== request.objective)) {
+        throw new Error('managed recovery found a different existing Goal')
+      }
+      runtime.goal = goal
+      nativeGoalState = goal === null ? 'absent' : 'present'
+    }
     // Only this freshly created, held Session has never admitted initial input.
     // Resume/recovery cannot infer an empty history from an unavailable page.
     let content: void | ManagedParticipantActivationContent
@@ -4654,6 +4671,7 @@ export class CodexAppServerBoundary
       content = await this.options.onManagedParticipantIdentityMaterialized?.({
         ...runtime.managed!.identity, workspaceRoot: request.workspaceRoot, activation, objective: request.objective,
         custodyId: runtime.managed!.custodyId!,
+        ...(nativeGoalState === undefined ? {} : { nativeGoalState }),
       })
     } finally {
       // Clear before context injection or activation, including a failed callback.
@@ -4662,7 +4680,15 @@ export class CodexAppServerBoundary
     if (!content) return original
     const objective = content.objective ?? request.objective
     requireNonEmpty(objective, 'managed activation objective')
-    if (activation !== 'initial' && objective !== request.objective) throw new Error('existing native execution objective cannot be replaced during resume')
+    if (activation !== 'initial' && objective !== request.objective) {
+      if (activation !== 'recover' || nativeGoalState !== 'absent') {
+        throw new Error('existing native execution objective cannot be replaced during resume')
+      }
+      if ((content.initialContextText !== undefined && content.initialContextText !== request.initialContextText)
+          || (content.initialInput !== undefined && JSON.stringify(content.initialInput) !== JSON.stringify(original.initialInput))) {
+        throw new Error('absent Goal carrier repair cannot replace retained scientific content')
+      }
+    }
     if (content.initialContextText !== undefined && content.initialContextText !== null && typeof content.initialContextText !== 'string') {
       throw new Error('managed activation context must be text or null')
     }

@@ -13,7 +13,8 @@ import type { RhObservationPosition } from '../../../packages/codex-remote-core/
 import type { MissionHostConfig } from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
-import { missionLaunchContract, requireMissionHostSnapshot } from './mission-host.js'
+import { MissionBridgeError } from './mission-bridge.js'
+import { missionLaunchContract, modelMissionCall, modelMissionUsage, requireMissionHostSnapshot } from './mission-host.js'
 import { planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantInstructionBindingError, rebindParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import type { ParticipantNotifications } from './participant-notifications.js'
@@ -101,10 +102,38 @@ function result(value: JsonObject): JsonObject { return object(value.result, 'or
 function operationId(executionId: string, callId: string): string {
   return createHash('sha256').update(`${executionId}\0${callId}`).digest('hex')
 }
+// Native GoalService limits an objective to 4000 Unicode characters. The full
+// scientific purpose remains owner data in initial context and the Core record;
+// it must never be truncated merely to fit the execution carrier.
+export function participantGoalObjective(purpose: string, missionId: string, responsibilityId: string, assignmentId: string | null): string {
+  if (Array.from(purpose).length <= 4000) return purpose
+  const carrier = [
+    'Carry out the complete assigned mathematical purpose supplied verbatim in your initial scientific context, toward the Mission\'s RH objective.',
+    'Preserve every scope condition and qualification in that full purpose. This native Goal is an execution carrier, not a shortened scientific assignment.',
+    `Canonical Mission: ${missionId}`,
+    `Canonical responsibility: ${responsibilityId}`,
+    ...(assignmentId === null ? [] : [`Canonical assignment: ${assignmentId}`]),
+    `Complete assigned purpose SHA-256: ${createHash('sha256').update(purpose).digest('hex')}`,
+  ].join('\n')
+  if (Array.from(carrier).length > 4000) throw new Error('Canonical purpose references exceed the native Goal carrier bound')
+  return carrier
+}
+const SAFE_OWNER_FAILURE_CODES = new Set([
+  'mission_operation_not_allowed', 'mission_operation_request_invalid',
+  'mission_host_bridge_request_invalid', 'mission_organization_invalid',
+  'mission_organization_permission_denied', 'invalid_invocation', 'workspace_error',
+])
 function wireError(error: unknown): JsonObject {
-  // Error messages may contain provider response or private paths. Retain the
-  // exception class in ordinary diagnostic state; the competent owner retains detail.
+  // Raw messages/stderr can contain provider responses or private paths. These
+  // exact owner codes preserve a useful rejection distinction without copying
+  // arbitrary strings or implying that an interrupted effect did not commit.
+  const ownerCodes = error instanceof MissionBridgeError ? [...new Set(error.ownerErrors.flatMap(value => {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return []
+    const code = (value as JsonObject).code
+    return typeof code === 'string' && SAFE_OWNER_FAILURE_CODES.has(code) ? [code] : []
+  }))] : []
   return { error_class: error instanceof Error ? error.name : 'UnknownError', outcome: 'unresolved',
+    ...(ownerCodes.length ? { owner_codes: ownerCodes } : {}),
     ...(error instanceof ParticipantInstructionBindingError ? { recovery_code: error.code } : {}),
     ...(error instanceof ManagedParticipantRecoveryPreflightError ? { recovery_code: error.code,
       recovery_stage: error.stage, native_submission_started: error.nativeSubmissionStarted } : {}) }
@@ -145,12 +174,33 @@ function operationalNativeReadback(value: ManagedParticipantState): JsonObject {
 
 const ORGANIZATION_TOOL: DynamicToolSpec = {
   type: 'function', name: 'rh_mission_organization',
-  description: 'Shared Mission organization owner. Begin with operation=usage and input={}. Read current responsibilities, assignments and actual participants; establish or revise work and transfer responsibility through exact revision-bound operations. Native parentage does not confer authority. Operations return their original operation_id; recover that exact outcome rather than repeating an uncertain effect. Creating an assignment requests bounded Host launch; dispatch and actual materialization are separately observable.',
+  description: 'Shared Mission organization owner. Begin with operation=usage and input={}. Read current responsibilities, assignments and actual participants; establish or revise work and transfer responsibility through exact revision-bound operations. Native parentage does not confer authority. Recover an uncertain effect with operation=original_operation,input={"operation_id":"<original operation_id>"}; this reads its exact outcome without repeating the effect. Creating an assignment requests bounded Host launch; dispatch and actual materialization are separately observable.',
   inputSchema: { type: 'object', properties: { operation: { type: 'string' }, input: { type: 'object', additionalProperties: true } }, required: ['operation', 'input'], additionalProperties: false },
 }
 const PAGE_TOOL: DynamicToolSpec = {
   type: 'function', name: 'rh_mission_page', description: 'Exact private continuation of this participant execution\'s large result or selected opening account. Copy handle and next_offset. A successor obtains its own authorized view; it does not inherit the predecessor\'s handles.',
   inputSchema: { type: 'object', properties: { handle: { type: 'string' }, offset: { type: 'integer', minimum: 0 } }, required: ['handle', 'offset'], additionalProperties: false },
+}
+
+function participantMissionProjection(source: MissionHostConfig['missionModelProjection']): MissionHostConfig['missionModelProjection'] {
+  // Preserve the generated scientific catalog. Only the legacy terminal Epoch
+  // checkpoint is excluded by the participant dispatcher itself; role-specific
+  // authority remains with the current Core owner at each operation.
+  const projection = structuredClone(source)
+  const { checkpoint: _checkpoint, ...operationGuides } = projection.operationGuides
+  projection.operationGuides = operationGuides
+  projection.usageIndex.operations = (projection.usageIndex.operations as JsonObject[]).filter(item => item.operation !== 'checkpoint')
+  projection.usageIndex.semantic_operation_count = Object.keys(operationGuides).length
+  const operation = object(object(projection.inputSchema.properties, 'Mission tool properties').operation, 'Mission operation schema')
+  operation.enum = (operation.enum as string[]).filter(value => value !== 'checkpoint')
+  return projection
+}
+
+function participantCheckpointUnavailable(): JsonObject {
+  return { status: 'error', error: { code: 'mission_operation_not_allowed',
+    message: 'Legacy terminal Executive Epoch checkpoint is unavailable to independently managed participants.' },
+    correction: { usage_call: { tool: 'rh_mission_organization', arguments: { operation: 'usage', input: {} } },
+      meaning: 'Scientific contributions, responsibility transitions and operational stopping have separate owners. Use the current organization contract for responsibility changes; checkpoint is not a participant pause, completion or handoff operation.' } }
 }
 
 /**
@@ -159,6 +209,7 @@ const PAGE_TOOL: DynamicToolSpec = {
  * scientific checkpoint is used to schedule these lifetimes.
  */
 export class ParticipantMissionHost {
+  private participantProjection: MissionHostConfig['missionModelProjection'] | null = null
   private readonly state: ParticipantStateStore
   private readonly pages: ParticipantResultCustody
   private readonly operations: ParticipantOperationCustody
@@ -217,6 +268,10 @@ export class ParticipantMissionHost {
   }
 
   wake(): void { this.wakeResolve?.(); this.wakeResolve = null }
+
+  private missionProjection(): MissionHostConfig['missionModelProjection'] {
+    return this.participantProjection ??= participantMissionProjection(this.config.missionModelProjection)
+  }
 
   lookupExecution(executionId: string): ParticipantExecutionRecord | null {
     return this.state.snapshot().executions[executionId] ?? null
@@ -482,7 +537,7 @@ export class ParticipantMissionHost {
     const mode = role === 'helper' || role === 'advisory' || specialist ? 'turn' : 'goal'
     const tools: DynamicToolSpec[] = [
       ORGANIZATION_TOOL,
-      { type: 'function', name: 'rh_mission', description: 'Role-authorized scientific Mission owner. Begin with operation=usage,input={}. Direct contribution is distinct from revision of maintained shared understanding. The shared owner resolves your current responsibility; original native lineage is not permission. Scientific checkpoint is not a terminal or suspension mechanism.', inputSchema: this.config.missionModelProjection.inputSchema },
+      { type: 'function', name: 'rh_mission', description: 'Role-authorized scientific Mission owner. Begin with operation=usage,input={}. Direct contribution is distinct from revision of maintained shared understanding. The shared owner resolves your current responsibility; original native lineage is not permission. Legacy terminal Executive Epoch checkpoint is unavailable; participant lifecycle uses its own organization and operational owners.', inputSchema: this.missionProjection().inputSchema },
       { type: 'function', name: 'rh_mission_research_read', description: 'Shared scientific discovery and exact-source reading. Begin with mode=usage. Reads do not confer scientific writing or directing authority.', inputSchema: this.config.researchReadRequestSchema },
       PAGE_TOOL, { ...PAGE_TOOL, name: 'rh_mission_research_read_page' },
       { type: 'function', name: 'rh_mission_inspect', description: 'Inspect authorized responsibilities, participants, expressed activity and exact retained content. Begin with mode=usage. Projections and messages are evidence with stated coverage; absence is not a conclusion about hidden reasoning or unseen work.', inputSchema: { type: 'object', additionalProperties: true } },
@@ -492,7 +547,8 @@ export class ParticipantMissionHost {
     return {
       role, responsibilityId, assignmentId, portions: [...opening.portions],
       request: {
-        executionId, mode, objective: instruction,
+        executionId, mode, objective: mode === 'goal'
+          ? participantGoalObjective(instruction, this.config.missionId, responsibilityId, assignmentId) : instruction,
         developerInstructions: [
           ...roleInstructions,
           'Apply the release-bound RH scientific hierarchy to your authenticated continuing responsibility. Do not substitute repository engineering procedures for mathematical research.',
@@ -599,12 +655,24 @@ export class ParticipantMissionHost {
     let activation: ManagedParticipantActivationContent | undefined
     if ('activation' in identity && identity.activation === 'initial') {
       const target = this.row(execution.assignmentId === null ? 'responsibility' : 'assignment', execution.assignmentId ?? execution.responsibilityId).document
-      const currentObjective = text(execution.assignmentId === null ? target.mandate : target.instructions, 'current activation purpose')
+      const currentPurpose = text(execution.assignmentId === null ? target.mandate : target.instructions, 'current activation purpose')
+      const currentObjective = execution.request.mode === 'goal'
+        ? participantGoalObjective(currentPurpose, this.config.missionId, execution.responsibilityId, execution.assignmentId) : currentPurpose
       if (currentObjective !== execution.request.objective) {
         const built = await this.constructRequest(this.row('launch', execution.launchId), executionId, execution.workspaceRoot)
         await this.updateExecution(executionId, { request: built.request, openingPortions: built.portions })
         activation = { objective: built.request.objective, initialContextText: built.request.initialContextText, initialInput: built.request.initialInput }
       }
+    } else if ('activation' in identity && identity.activation === 'recover' && identity.nativeGoalState === 'absent'
+        && execution.request.mode === 'goal' && Array.from(execution.request.objective).length > 4000) {
+      const originalPurpose = execution.request.objective
+      const retainedPurpose = `\nActual assigned purpose:\n${JSON.stringify({ instructions: originalPurpose })}`
+      if (!execution.request.initialContextText?.endsWith(retainedPurpose)) {
+        throw new Error('Absent Goal repair requires the complete original assigned purpose in retained context')
+      }
+      const objective = participantGoalObjective(originalPurpose, this.config.missionId, execution.responsibilityId, execution.assignmentId)
+      await this.updateExecution(executionId, { request: { ...execution.request, objective } })
+      activation = { objective }
     }
     const refreshed = this.lookupExecution(executionId)!
     await this.pages.registerOpening(refreshed.openingPortions, { participantId: execution.participantId, executionId, nativeThreadId: threadId }, operationId(executionId, 'opening'))
@@ -710,7 +778,8 @@ export class ParticipantMissionHost {
             await this.updateExecution(execution.executionId, { phase: 'suspending', lastNativeState: operationalNativeReadback(recovered) })
             return
           }
-          await boundary.resumeManagedParticipant(current.nativeThreadId, current.request)
+          const ready = this.lookupExecution(execution.executionId)!
+          await boundary.resumeManagedParticipant(text(ready.nativeThreadId, 'recovered native identity'), ready.request)
         } else {
           if (inert) {
             await boundary.stop()
@@ -867,6 +936,9 @@ export class ParticipantMissionHost {
         const input = object(request.input, 'organization operation input')
         if (operation === 'read' || operation === 'list' || operation === 'usage') {
           output = await this.bridge.readOrganization({ ...input, mode: operation } as Parameters<ParticipantMissionOwnerBridge['readOrganization']>[0], binding, context.signal)
+          if (operation === 'usage') output = { ...output, original_operation_read: {
+            tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: '<exact original operation_id>' } },
+            meaning: 'Recover the original scientific, organization or Host tool outcome without reissuing it. This is not the calculation readOperation action, which addresses an exact native command operation.' } }
         } else if (operation === 'original_operation') {
           const requestedId = text(input.operation_id, 'original operation identity')
           let own: Awaited<ReturnType<ParticipantOperationCustody['read']>> | null = null
@@ -898,12 +970,21 @@ export class ParticipantMissionHost {
           output = await this.changeOrganization({ operation_id: originalId, operation, input }, binding, context.signal)
         }
       } else if (call.tool === 'rh_mission') {
-        const raw = object(call.arguments, 'scientific request')
-        if (raw.operation === 'checkpoint') throw new Error('Scientific checkpoint is not a participant lifecycle operation')
-        const request = { schema_version: 'mathematical_research.mission_semantic_request.v1', ...raw }
-        const read = raw.operation === 'orient' || raw.operation === 'retrieve' || raw.operation === 'usage'
-        const action = () => this.bridge.executeParticipantSemanticOperation(request, binding, context.signal, { cursor_mac_key: this.state.snapshot().queryCursorKey }, undefined, undefined, originalId)
-        output = read ? await action() : await this.requireControl().admit(action)
+        const raw = modelMissionCall(call.arguments)
+        if (raw.operation === 'checkpoint') output = participantCheckpointUnavailable()
+        else if (raw.operation === 'usage') {
+          // Check the current participant through the real authority owner,
+          // then use the same immutable model projection as the existing Host.
+          // A guide describes requests; it does not grant scientific authority.
+          await this.bridge.readOrganization({ mode: 'usage' }, binding, context.signal)
+          output = Object.keys(raw.input).length === 1 && raw.input.for_operation === 'checkpoint'
+            ? participantCheckpointUnavailable() : modelMissionUsage(raw.input, this.missionProjection()).payload
+        } else {
+          const request = { schema_version: 'mathematical_research.mission_semantic_request.v1', ...raw }
+          const read = raw.operation === 'orient' || raw.operation === 'retrieve'
+          const action = () => this.bridge.executeParticipantSemanticOperation(request, binding, context.signal, { cursor_mac_key: this.state.snapshot().queryCursorKey }, undefined, undefined, originalId)
+          output = read ? await action() : await this.requireControl().admit(action)
+        }
       } else {
         output = await this.requireControl().admit(() => this.requireTools().formal(call.tool, call.arguments, binding, context.signal, originalId))
       }
@@ -914,10 +995,15 @@ export class ParticipantMissionHost {
       if (call.tool === 'rh_mission') this.notifications?.observeSemanticResult(output)
       return { success, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(output, binding, originalId)) }] }
     } catch (error) {
-      // An error result does not imply a previously admitted write failed to
-      // commit. The original identity is always returned for owner reconciliation.
-      const response: JsonObject = { status: 'not_confirmed', operation_id: originalId, error: wireError(error),
-        meaning: 'Recover the exact original owner operation before repeating an effect. This response is not proof of noncommit.' }
+      // A read has no mutating original outcome to recover. An admitted effect
+      // still requires its original owner result; a caught error proves neither
+      // commit nor noncommit. Preserve the actual recovery tool and operands.
+      const response: JsonObject = readOnly
+        ? { status: 'read_failed', operation_id: originalId, error: wireError(error),
+            meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }
+        : { status: 'not_confirmed', operation_id: originalId, error: wireError(error),
+            owner_read: { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: originalId } } },
+            meaning: 'Recover the exact original owner operation before repeating an effect. This response is not proof of noncommit.' }
       if (admittedRequestDigest !== null && !responseRecorded) {
         try { await this.operations.complete(originalId, binding, originalRequest, response, false) }
         catch { response.response_custody = 'unconfirmed' }

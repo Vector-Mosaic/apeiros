@@ -1082,7 +1082,7 @@ function ownerCorrectionInstruction(correction: unknown): string {
   }
 }
 
-function modelMissionCall(value: unknown): Readonly<{ operation: string; input: JsonObject }> {
+export function modelMissionCall(value: unknown): Readonly<{ operation: string; input: JsonObject }> {
   if (
     !isRecord(value) ||
     !exactKeys(value, ['operation', 'input']) ||
@@ -1681,7 +1681,8 @@ function admissionResult(
   return value
 }
 
-function modelMissionUsage(
+/** Discovery belongs to the model interface, not the scientific operation dispatcher. */
+export function modelMissionUsage(
   input: JsonObject,
   projection: MissionHostConfig['missionModelProjection'],
 ): Readonly<{ success: boolean; payload: JsonObject }> {

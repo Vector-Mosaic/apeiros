@@ -55,6 +55,101 @@ const boundedParticipant = (label: Label): boolean => !['role1', 'investigation'
 type WireObject = Record<string, any>
 type Gate = { promise: Promise<void>; release: () => void }
 
+const THREAD_TURN_OBSERVATION_PENDING = 'active managed thread and latest turn read do not establish one current turn'
+
+class PendingNativeThreadTurnObservation extends Error {}
+
+function assertFreshFixtureState(state: Pick<ManagedParticipantState, 'freshness' | 'readErrors'>): void {
+  // These two native reads are independent. A turn transition can leave their
+  // observations inconsistent; it is still partial evidence, never fresh state.
+  // Only an already-bounded observation loop may await another complete sample.
+  if (state.freshness === 'partial' && state.readErrors.length === 1 &&
+      state.readErrors[0].source === 'thread' && state.readErrors[0].reason === THREAD_TURN_OBSERVATION_PENDING) {
+    throw new PendingNativeThreadTurnObservation(THREAD_TURN_OBSERVATION_PENDING)
+  }
+  assert.equal(state.freshness, 'fresh')
+}
+
+async function untilNativeObservation(predicate: () => boolean | Promise<boolean>,
+  checkProvider: () => void, signal: AbortSignal, timeout = 20_000): Promise<void> {
+  const deadline = Date.now() + timeout
+  for (;;) {
+    let observed = false
+    try { observed = await predicate() } catch (error) {
+      if (!(error instanceof PendingNativeThreadTurnObservation)) throw error
+    }
+    if (observed) { checkProvider(); return }
+    checkProvider()
+    signal.throwIfAborted()
+    assert.ok(Date.now() < deadline, 'native fixture observation timed out')
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+}
+
+test('native observation polling awaits fresh evidence after the exact thread/turn transition', async () => {
+  const partial = { freshness: 'partial' as const,
+    readErrors: [{ source: 'thread' as const, reason: THREAD_TURN_OBSERVATION_PENDING }] }
+  // A direct read cannot use this partial observation as a passing assertion.
+  assert.throws(() => assertFreshFixtureState(partial), PendingNativeThreadTurnObservation)
+  let observations = 0
+  let freshPredicateChecks = 0
+  await untilNativeObservation(() => {
+    observations += 1
+    assertFreshFixtureState(observations === 1 ? partial : { freshness: 'fresh', readErrors: [] })
+    freshPredicateChecks += 1
+    return true
+  }, () => {}, new AbortController().signal)
+  assert.equal(observations, 2)
+  assert.equal(freshPredicateChecks, 1)
+})
+
+test('native observation polling fails when the exact partial observation does not resolve', async () => {
+  let observations = 0
+  await assert.rejects(untilNativeObservation(() => {
+    observations += 1
+    assertFreshFixtureState({ freshness: 'partial',
+      readErrors: [{ source: 'thread', reason: THREAD_TURN_OBSERVATION_PENDING }] })
+    return true
+  }, () => {}, new AbortController().signal, 0), /native fixture observation timed out/)
+  assert.equal(observations, 1)
+})
+
+test('native observation polling preserves other failures and cancellation', async () => {
+  const states: Array<Pick<ManagedParticipantState, 'freshness' | 'readErrors'>> = [
+    { freshness: 'cached', readErrors: [{ source: 'thread', reason: THREAD_TURN_OBSERVATION_PENDING }] },
+    { freshness: 'partial', readErrors: [{ source: 'thread', reason: 'different native failure' }] },
+    { freshness: 'partial', readErrors: [{ source: 'control', reason: THREAD_TURN_OBSERVATION_PENDING }] },
+    { freshness: 'partial', readErrors: [{ source: 'thread', reason: THREAD_TURN_OBSERVATION_PENDING },
+      { source: 'commands', reason: 'command observation unavailable' }] },
+  ]
+  for (const state of states) {
+    let observations = 0
+    await assert.rejects(untilNativeObservation(() => {
+      observations += 1
+      assertFreshFixtureState(state)
+      return true
+    }, () => {}, new AbortController().signal), assert.AssertionError)
+    assert.equal(observations, 1)
+  }
+  const assertion = new assert.AssertionError({ message: 'fixture custody assertion failed' })
+  await assert.rejects(untilNativeObservation(() => { throw assertion },
+    () => {}, new AbortController().signal), error => error === assertion)
+  const providerFailure = new Error('fixture provider failed')
+  await assert.rejects(untilNativeObservation(() => {
+    assertFreshFixtureState({ freshness: 'partial',
+      readErrors: [{ source: 'thread', reason: THREAD_TURN_OBSERVATION_PENDING }] })
+    return true
+  }, () => { throw providerFailure }, new AbortController().signal), error => error === providerFailure)
+  const controller = new AbortController()
+  const cancellation = new Error('fixture observation cancelled')
+  controller.abort(cancellation)
+  await assert.rejects(untilNativeObservation(() => {
+    assertFreshFixtureState({ freshness: 'partial',
+      readErrors: [{ source: 'thread', reason: THREAD_TURN_OBSERVATION_PENDING }] })
+    return true
+  }, () => {}, controller.signal), error => error === cancellation)
+})
+
 function gate(): Gate {
   let release!: () => void
   const promise = new Promise<void>(resolve => { release = resolve })
@@ -237,16 +332,8 @@ test('native managed roots retain commands while another Goal continues and pers
   const participants: Participant[] = []
   const calculationPlans = new Map<Label, WireObject>()
   const checkProvider = (): void => { if (providerFailure) throw providerFailure }
-  const until = async (predicate: () => boolean | Promise<boolean>, timeout = 20_000): Promise<void> => {
-    const deadline = Date.now() + timeout
-    while (!(await predicate())) {
-      checkProvider()
-      t.signal.throwIfAborted()
-      assert.ok(Date.now() < deadline, 'native fixture observation timed out')
-      await new Promise(resolve => setTimeout(resolve, 20))
-    }
-    checkProvider()
-  }
+  const until = (predicate: () => boolean | Promise<boolean>, timeout = 20_000): Promise<void> =>
+    untilNativeObservation(predicate, checkProvider, t.signal, timeout)
   const state = async (participant: Participant): Promise<ManagedParticipantState> => {
     assert.ok(participant.identity)
     const result = await participant.boundary.readManagedParticipantState(participant.identity.threadId, t.signal)
@@ -263,7 +350,7 @@ test('native managed roots retain commands while another Goal continues and pers
       unresolvedCodeModeCount: result.control?.unresolvedCodeModeExecutions.length ?? null,
       pendingOwnerOperations: result.pendingOwnerOperations,
     }
-    assert.equal(result.freshness, 'fresh')
+    assertFreshFixtureState(result)
     assert.ok(result.control)
     assert.equal(result.control.custodyId, participant.identity.custodyId)
     assert.equal(result.control.admittedToolCalls.length, result.control.admittedTools)

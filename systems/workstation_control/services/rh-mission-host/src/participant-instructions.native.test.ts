@@ -1,8 +1,9 @@
 /**
  * Staging-only, credentialless qualification of Host release rebinding against
- * the pinned native App Server. The loopback endpoint rejects all inference;
- * the successful path must make zero ordinary HTTP/inference requests, including
- * seeding. Native startup WebSocket setup is refused without accepting a WebSocket.
+ * the pinned native App Server. Held recovery admits no inference. One explicit
+ * repaired-Goal activation receives a scripted response from the private loopback
+ * endpoint, without provider credentials or external model work. Native startup
+ * WebSocket setup is refused without accepting a WebSocket.
  * The staging runner supplies the three RH_MANAGED_NATIVE_* selectors and owns
  * the private network namespace and authenticated existing native product.
  */
@@ -27,6 +28,7 @@ import {
   type ThreadGoal,
 } from '../../../packages/codex-thread-core/dist/index.js'
 import { rebindParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
+import { participantGoalObjective } from './participant-host.js'
 
 const MODEL = 'gpt-6-astra'
 const CLI_VERSION = '0.153.4'
@@ -99,23 +101,44 @@ class ObservedBoundary extends CodexAppServerBoundary {
   readonly actions: string[] = []
   private seedReleasePermitted = false
   private seedReleaseSubmitted = false
+  private carrierResume: { objective: string; releases: number; goalSets: number } | null = null
 
   protected override request(method: string, params: unknown, signal?: AbortSignal, phase?: string): Promise<any> {
     this.methods.push(method)
     const input = object(params)
-    // There is no scientific or scripted model work in this fixture. The sole
-    // release is the checked empty-origin seed below, before any Goal exists.
+    // Only the explicit repaired-Goal resume below can activate scripted work.
+    // No turn/start or rewritten native mutation is used by this fixture.
     assert.notEqual(method, 'turn/start')
-    if (method === 'thread/goal/set') assert.equal(input.status, 'paused')
+    if (method === 'thread/goal/set' && input.status === 'active') {
+      assert.ok(this.carrierResume)
+      assert.equal(input.objective, this.carrierResume.objective)
+      assert.equal(++this.carrierResume.goalSets, 1)
+    } else if (method === 'thread/goal/set') assert.equal(input.status, 'paused')
     if (method === 'thread/managed/control') {
       this.actions.push(String(input.action))
       if (input.action === 'release') {
-        assert.equal(this.seedReleasePermitted, true)
-        assert.equal(this.seedReleaseSubmitted, false)
-        this.seedReleaseSubmitted = true
+        if (this.carrierResume) assert.equal(++this.carrierResume.releases, 1)
+        else {
+          assert.equal(this.seedReleasePermitted, true)
+          assert.equal(this.seedReleaseSubmitted, false)
+          this.seedReleaseSubmitted = true
+        }
       }
     }
     return super.request(method, params, signal, phase)
+  }
+
+  async resumeRepairedCarrier(threadId: string, request: ManagedParticipantRequest, signal: AbortSignal): Promise<void> {
+    assert.equal(this.carrierResume, null)
+    const permitted = { objective: request.objective, releases: 0, goalSets: 0 }
+    this.carrierResume = permitted
+    try {
+      const identity = await this.resumeManagedParticipant(threadId, request, signal)
+      assert.equal(identity.threadId, threadId)
+      assert.equal(identity.executionId, request.executionId)
+      assert.equal(permitted.releases, 1)
+      assert.equal(permitted.goalSets, 1)
+    } finally { this.carrierResume = null }
   }
 
   async createPausedGoal(threadId: string, objective: string): Promise<ThreadGoal> {
@@ -190,6 +213,7 @@ function fixtureContextSnapshot(rolloutPath: string, codexHome: string, threadId
   assert.deepEqual(seedMessages[0]!.content, [{ type: 'output_text', text: seed }])
   return { response_items: responses.length,
     response_items_sha256: createHash('sha256').update(JSON.stringify(responses)).digest('hex'),
+    response_item_sha256: responses.map(item => createHash('sha256').update(JSON.stringify(item)).digest('hex')),
     initial_context_sha256: createHash('sha256').update(seed).digest('hex'), initial_context_occurrences: seedMessages.length }
 }
 
@@ -241,6 +265,9 @@ test('native held Role1 recovers across equal-content release paths without infe
   let ordinaryHttpRequests = 0
   let refusedWebsocketSetups = 0
   let unexpectedWebsocketSetups = 0
+  let scriptedRequests = 0
+  let scriptedHandler: ((request: http.IncomingMessage, response: http.ServerResponse) => Promise<void>) | null = null
+  let providerFailure: unknown = null
   const upgradeSockets = new Set<Duplex>()
   const providerRequestMetadata: Array<Record<string, unknown>> = []
   const recordProviderRequest = (kind: 'http' | 'upgrade', request: http.IncomingMessage): void => {
@@ -255,9 +282,11 @@ test('native held Role1 recovers across equal-content release paths without infe
       authorization_present: request.headers.authorization !== undefined })
   }
   const providerObservation = () => ({ ordinary_http_requests: ordinaryHttpRequests,
+    scripted_loopback_requests: scriptedRequests,
     refused_websocket_setups: refusedWebsocketSetups, unexpected_websocket_setups: unexpectedWebsocketSetups,
     request_metadata: providerRequestMetadata.slice() })
   const assertNoInferenceRequests = (): void => {
+    if (providerFailure !== null) throw providerFailure
     assert.equal(ordinaryHttpRequests, 0)
     assert.equal(unexpectedWebsocketSetups, 0)
   }
@@ -267,11 +296,11 @@ test('native held Role1 recovers across equal-content release paths without infe
   const methodTrail = () => owned.map((holder, index) => ({ boundary: index,
     has_thread: holder.threadId !== null, closed: holder.closed, physical_closes: holder.closes,
     methods: holder.boundary.methods.filter(method => SAFE_DIAGNOSTIC_METHODS.has(method)).slice(-32) }))
-  const until = async (predicate: () => boolean): Promise<void> => {
+  const until = async (predicate: () => boolean | Promise<boolean>): Promise<void> => {
     const deadline = Date.now() + 5_000
-    while (!predicate()) {
+    while (!await predicate()) {
       t.signal.throwIfAborted()
-      assert.ok(Date.now() < deadline, 'native physical closure was not observed')
+      assert.ok(Date.now() < deadline, 'bounded native fixture observation did not settle')
       await new Promise(resolve => setTimeout(resolve, 10))
     }
   }
@@ -297,7 +326,7 @@ test('native held Role1 recovers across equal-content release paths without infe
     const releaseA = path.join(root, 'release-a')
     const releaseB = path.join(root, 'release-b')
     const relativeSources = [path.join(INSTRUCTIONS, 'AGENTS.md'), path.join(INSTRUCTIONS, 'executive', 'AGENTS.md'),
-      path.join(INSTRUCTIONS, 'executive', 'role1', 'AGENTS.md'), CATALOG]
+      path.join(INSTRUCTIONS, 'executive', 'role1', 'AGENTS.md'), path.join(INSTRUCTIONS, 'Researcher.md'), CATALOG]
     for (const relative of relativeSources) {
       const original = path.join(repo, relative)
       const stat = fs.lstatSync(original)
@@ -310,7 +339,20 @@ test('native held Role1 recovers across equal-content release paths without infe
         assert.ok(fs.readFileSync(destination).equals(bytes))
       }
     }
-    server = http.createServer((request, response) => {
+    server = http.createServer(async (request, response) => {
+      if (scriptedHandler !== null) {
+        try {
+          assert.equal(++scriptedRequests, 1)
+          recordProviderRequest('http', request)
+          await scriptedHandler(request, response)
+        } catch (error) {
+          providerFailure = error
+          request.resume()
+          response.writeHead(503, { 'Content-Type': 'application/json' })
+          response.end('{"error":{"message":"Scripted fixture request failed"}}')
+        }
+        return
+      }
       ordinaryHttpRequests++
       recordProviderRequest('http', request)
       request.resume()
@@ -345,9 +387,9 @@ test('native held Role1 recovers across equal-content release paths without infe
     priorHome = process.env.CODEX_HOME
     process.env.CODEX_HOME = codexHome
     homeChanged = true
-    const make = (release: string, onIdentity: NonNullable<CodexAppServerBoundaryOptions['onManagedParticipantIdentityMaterialized']>) => {
+    const make = (release: string, onIdentity: NonNullable<CodexAppServerBoundaryOptions['onManagedParticipantIdentityMaterialized']>, executionWorkspace = workspace) => {
       const holder = { boundary: null as unknown as ObservedBoundary, threadId: null as string | null, closed: false, closes: 0 }
-      holder.boundary = new ObservedBoundary(native, workspace, {
+      holder.boundary = new ObservedBoundary(native, executionWorkspace, {
         restartOnUnexpectedExit: false,
         goalPolicy: { permissionProfileId: 'managed-native-instruction-recovery', expectedCliVersion: CLI_VERSION,
           expectedModelProvider: 'openai', expectedModel: MODEL, reasoningEffort: 'ultra',
@@ -483,8 +525,148 @@ test('native held Role1 recovers across equal-content release paths without infe
     await close(recovered)
     assert.deepEqual(fixtureContextSnapshot(rolloutPath, codexHome, started.threadId, request.initialContextText!), originalContext)
     assertNoInferenceRequests()
+    assert.equal(scriptedRequests, 0)
+
+    phase = 'long_assignment_seed_without_goal'
+    const longPurpose = 'Preserve every mathematical assumption, scope condition, qualification and unresolved question in this full assignment. '.repeat(50).trimEnd()
+    assert.ok(Array.from(longPurpose).length > 5607)
+    const carrier = participantGoalObjective(longPurpose, 'fixture-mission', 'fixture-researcher', 'fixture-assignment')
+    assert.ok(Array.from(carrier).length <= 4000)
+    assert.ok(carrier.includes(createHash('sha256').update(longPurpose).digest('hex')))
+    const longContext = 'Credentialless synthetic research assignment; retain its complete original meaning.\nActual assigned purpose:\n'
+      + JSON.stringify({ instructions: longPurpose })
+    const researcher = resolveParticipantInstructions(releaseB, 'researcher')
+    const longRequest: ManagedParticipantRequest = {
+      executionId: 'native-long-assignment-recovery', mode: 'goal', objective: longPurpose,
+      developerInstructions: researcher.roleInstructions.join('\n\n') + '\nCredentialless synthetic fixture only.',
+      instructionHierarchy: researcher.instructionHierarchy, initialContextText: longContext, dynamicTools: [],
+    }
+    const retainedRequest = structuredClone(longRequest)
+    const longWorkspace = path.join(root, 'long-assignment-workspace')
+    fs.mkdirSync(longWorkspace, { mode: 0o700 })
+    const longSeed = make(releaseB, async identity => {
+      assert.equal(identity.activation, 'initial')
+      assert.equal(identity.objective, longPurpose)
+      const parked = await longSeed.boundary.parkManagedParticipant(identity.threadId, 'operator_stop')
+      assert.equal(parked.state, 'parked')
+      assertHeld(parked.participant)
+      assert.equal(parked.participant.goal, null)
+    }, longWorkspace)
+    const longIdentity = await longSeed.boundary.startManagedParticipant(longRequest, t.signal)
+    const noGoal = await longSeed.boundary.parkManagedParticipant(longIdentity.threadId, 'operator_stop')
+    assert.equal(noGoal.state, 'parked')
+    assertHeld(noGoal.participant)
+    assert.equal(noGoal.participant.goal, null)
+    assert.equal(longSeed.boundary.methods.filter(method => method === 'thread/inject_items').length, 1)
+    assert.equal(longSeed.boundary.methods.includes('thread/goal/set'), false)
+    const longPath = await longSeed.boundary.fixtureRolloutPath(longIdentity.threadId)
+    const fullContext = fixtureContextSnapshot(longPath, codexHome, longIdentity.threadId, longContext)
+    await close(longSeed)
+    const longProof: ManagedParticipantClosedCustody = {
+      custodyId: noGoal.participant.control!.custodyId, executionId: longIdentity.executionId, nativeThreadId: longIdentity.threadId,
+      closedAt: new Date().toISOString(), finalCommandSequence: noGoal.participant.control!.commandSequence, commands: noGoal.participant.commands,
+    }
+    assert.deepEqual(fixtureContextSnapshot(longPath, codexHome, longIdentity.threadId, longContext), fullContext)
+    phase = 'long_assignment_inert_absent_goal_recovery'
+    const activations: string[] = []
+    const longRecovered = make(releaseB, async identity => {
+      activations.push(identity.activation)
+      assert.equal(identity.threadId, longIdentity.threadId)
+      assert.equal(identity.executionId, longIdentity.executionId)
+      if (identity.activation === 'recover') {
+        assert.equal(identity.nativeGoalState, 'absent')
+        assert.equal(identity.objective, longPurpose)
+        const held = await longRecovered.boundary.readManagedParticipantState(identity.threadId, t.signal)
+        assertHeld(held)
+        assert.equal(held.goal, null)
+        longRecovered.boundary.restoreClosedManagedCustody(identity.threadId, [longProof], longProof.custodyId)
+        return { objective: carrier }
+      }
+      assert.equal(identity.activation, 'resume')
+      assert.equal(identity.objective, carrier)
+    }, longWorkspace)
+    const inert = await longRecovered.boundary.recoverManagedParticipant(longIdentity.threadId, longRequest, t.signal)
+    assertHeld(inert)
+    assert.equal(inert.goal, null)
+    assert.equal(inert.commandCoverage, 'closed_custody')
+    assert.deepEqual(longRequest, retainedRequest)
+    assert.equal(await longRecovered.boundary.fixtureRolloutPath(longIdentity.threadId), longPath)
+    assert.deepEqual(fixtureContextSnapshot(longPath, codexHome, longIdentity.threadId, longContext), fullContext)
+    assert.equal(longRecovered.boundary.methods.some(method => ['thread/start', 'thread/inject_items', 'thread/goal/set', 'turn/start'].includes(method)), false)
+    assert.equal(longRecovered.boundary.actions.includes('release'), false)
+    assert.equal(scriptedRequests, 0)
+    assertNoInferenceRequests()
+
+    phase = 'long_assignment_explicit_scripted_activation'
+    scriptedHandler = async (httpRequest, response) => {
+      assert.equal(httpRequest.method, 'POST')
+      assert.equal(httpRequest.url, '/v1/responses')
+      assert.equal(httpRequest.headers.authorization, undefined)
+      assert.ok(!httpRequest.headers['content-encoding'] || httpRequest.headers['content-encoding'] === 'identity')
+      const chunks: Buffer[] = []
+      let bytes = 0
+      for await (const chunk of httpRequest) {
+        bytes += chunk.length
+        assert.ok(bytes < 8 * 1024 * 1024)
+        chunks.push(Buffer.from(chunk))
+      }
+      const body = object(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      assert.equal(body.model, MODEL)
+      assert.ok(Array.isArray(body.input))
+      const texts = body.input.filter((item: unknown) => object(item).type === 'message')
+        .flatMap((item: unknown) => Array.isArray(object(item).content) ? object(item).content : [])
+        .map((part: unknown) => object(part).text)
+      assert.equal(texts.filter((text: unknown) => text === longContext).length, 1)
+      // Park the actual native Goal while its one synthetic response is held.
+      // Completion is observed only after returning that response, never here.
+      const parking = await longRecovered.boundary.parkManagedParticipant(longIdentity.threadId, 'operator_stop')
+      assert.equal(parking.participant.control?.held, true)
+      assert.equal(parking.participant.goal?.objective, carrier)
+      assert.equal(parking.participant.goal?.status, 'paused')
+      const id = 'long-assignment-scripted-response'
+      const events = [{ type: 'response.created', response: { id } },
+        { type: 'response.output_item.done', item: { type: 'message', id: 'long-assignment-result', role: 'assistant',
+          content: [{ type: 'output_text', text: 'Synthetic fixture response only; the full original assignment remains retained.' }] } },
+        { type: 'response.completed', response: { id, usage: { input_tokens: 0, input_tokens_details: null,
+          output_tokens: 0, output_tokens_details: null, total_tokens: 0 } } }]
+      const payload = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')
+      response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Content-Length': Buffer.byteLength(payload) })
+      response.end(payload)
+    }
+    await longRecovered.boundary.resumeRepairedCarrier(longIdentity.threadId, { ...longRequest, objective: carrier }, t.signal)
+    await until(async () => {
+      assertNoInferenceRequests()
+      if (scriptedRequests !== 1) return false
+      const state = await longRecovered.boundary.readManagedParticipantState(longIdentity.threadId, t.signal)
+      if (state.freshness === 'partial' && state.readErrors.length === 1 && state.readErrors[0]!.source === 'thread'
+        && state.readErrors[0]!.reason === 'active managed thread and latest turn read do not establish one current turn') return false
+      assert.equal(state.freshness, 'fresh')
+      assert.deepEqual(state.readErrors, [])
+      if (!state.control?.held || state.control.activeInference !== 0 || state.control.admittedTools !== 0
+        || state.control.activeOwnerOperations !== 0 || state.pendingOwnerOperations !== 0) return false
+      // A real held RegularTask may retain its unfinished turn at admission.
+      // Use actual drained custody, not a fabricated turn-completion premise.
+      assert.deepEqual(state.control.unresolvedCodeModeExecutions, [])
+      assert.deepEqual(state.uncertainInputs, [])
+      assert.deepEqual(state.commands, [])
+      assert.equal(state.goal?.objective, carrier)
+      assert.equal(state.goal?.status, 'paused')
+      return true
+    })
+    assert.deepEqual(activations, ['recover', 'resume'])
+    assert.equal(longRecovered.boundary.methods.filter(method => method === 'thread/resume').length, 1)
+    assert.equal(longRecovered.boundary.methods.includes('thread/inject_items'), false)
+    assert.equal((await longRecovered.boundary.parkManagedParticipant(longIdentity.threadId, 'operator_stop')).state, 'parked')
+    assert.equal(await longRecovered.boundary.fixtureRolloutPath(longIdentity.threadId), longPath)
+    await close(longRecovered)
+    const afterActivation = fixtureContextSnapshot(longPath, codexHome, longIdentity.threadId, longContext)
+    assert.deepEqual(afterActivation.response_item_sha256.slice(0, fullContext.response_items), fullContext.response_item_sha256)
+    assert.equal(afterActivation.initial_context_sha256, fullContext.initial_context_sha256)
+    assert.equal(afterActivation.initial_context_occurrences, 1)
+    assert.equal(scriptedRequests, 1)
+    assertNoInferenceRequests()
     passed = true
-    t.diagnostic('Real pinned native Role1 Goal and exact original pre-turn Context survived held physical closure and equivalent release-path rebinding; all original native response records and the separate turn projection remained unchanged. Old-path validation rejected before native thread access, positive recovery retained exact identity and restored closed custody, and the entire fixture made zero ordinary HTTP/inference requests. Refused native startup WebSocket setups: ' + refusedWebsocketSetups + '.')
+    t.diagnostic('Real pinned native Role1 Goal and original Context survived release-path recovery unchanged. An oversized full researcher assignment survived same-thread absent-Goal recovery without activation or replay; separate ordinary resume created its bounded native Goal and delivered the exact full Context to one credentialless scripted loopback response. No external model request was made. Refused native startup WebSocket setups: ' + refusedWebsocketSetups + '.')
   } catch (error) {
     primaryFailure = { phase, causes: failureCauses(error), method_trail: methodTrail(), provider: providerObservation() }
   } finally {

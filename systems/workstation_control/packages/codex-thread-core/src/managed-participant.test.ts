@@ -1386,6 +1386,102 @@ test('recovery binds retained execution without appending context, starting a tu
   })).state, 'unavailable')
 })
 
+test('bounded Goal activation delivers the full larger scientific purpose as initial context', async () => {
+  const boundary = new ManagedWireBoundary('full-purpose')
+  const purpose = 'P'.repeat(5607)
+  const initialContextText = `Actual assigned purpose:\n${JSON.stringify({ instructions: purpose })}`
+  const request = managedRequest('full-purpose', {
+    objective: 'Carry out the full retained canonical scientific assignment and its qualifications.', initialContextText,
+  })
+  await boundary.startManagedParticipant(request)
+  const contextCalls = boundary.calls.filter(call => call.method === 'thread/inject_items')
+  assert.equal(contextCalls.length, 1)
+  assert.deepEqual(contextCalls[0]!.params.items, [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: initialContextText }] }])
+  assert.equal(boundary.goal?.objective, request.objective)
+  assert.ok(boundary.calls.indexOf(contextCalls[0]!) < boundary.calls.findIndex(call => call.method === 'thread/goal/set'))
+  await boundary.completeTurn()
+})
+
+test('held recovery repairs an absent Goal carrier without replacing scientific context or activating it', async () => {
+  const original = managedRequest('recover-no-goal', {
+    objective: 'Complete original scientific assignment. '.repeat(160),
+    initialContextText: 'The complete original scientific context stays exactly here.',
+  })
+  const carrier = 'Perform the full retained canonical assignment and its exact qualifications.'
+  const activations: string[] = []
+  const boundary: ManagedWireBoundary = new ManagedWireBoundary('absent-goal', {
+    onManagedParticipantIdentityMaterialized: async identity => {
+      activations.push(identity.activation)
+      assert.equal(boundary.nativeHeld, true)
+      if (identity.activation === 'recover') {
+        assert.equal(identity.nativeGoalState, 'absent')
+        return { objective: carrier }
+      }
+      assert.equal(identity.objective, carrier)
+    },
+  })
+  const recovered = await boundary.recoverManagedParticipant(boundary.threadId, original)
+  assert.equal(recovered.threadId, boundary.threadId)
+  assert.equal(recovered.executionId, original.executionId)
+  assert.equal(recovered.goal, null)
+  assert.equal(recovered.lifecycle, 'parking')
+  assert.equal(boundary.nativeHeld, true)
+  assert.equal(boundary.calls.some(call => ['thread/inject_items', 'turn/start', 'thread/goal/set'].includes(call.method)), false)
+  const resumed = await boundary.resumeManagedParticipant(boundary.threadId, { ...original, objective: carrier })
+  assert.equal(resumed.threadId, recovered.threadId)
+  assert.equal(boundary.goal?.objective, carrier)
+  assert.deepEqual(activations, ['recover', 'resume'])
+  assert.equal(boundary.calls.filter(call => call.method === 'thread/resume').length, 1)
+  assert.equal(boundary.calls.some(call => call.method === 'thread/inject_items'), false)
+  assert.equal(boundary.calls.filter(call => call.method === 'thread/goal/set' && call.params.status === 'active').length, 1)
+  await boundary.completeTurn()
+})
+
+test('held recovery cannot change an existing native Goal or substitute context for an absent Goal', async () => {
+  for (const present of [true, false]) {
+    const original = managedRequest('protected-goal', { initialContextText: 'Original scientific context.' })
+    const boundary = new ManagedWireBoundary('protected-' + present, {
+      onManagedParticipantIdentityMaterialized: async identity => {
+        assert.equal(identity.nativeGoalState, present ? 'present' : 'absent')
+        return { objective: 'A changed objective.', ...(present ? {} : { initialContextText: 'Replacement context.' }) }
+      },
+    })
+    if (present) boundary.goal = {
+      threadId: boundary.threadId, objective: original.objective, status: 'paused',
+      tokensUsed: 19, timeUsedSeconds: 2, createdAt: 1, updatedAt: 2,
+    }
+    await assert.rejects(boundary.recoverManagedParticipant(boundary.threadId, original),
+      present ? /existing native execution objective cannot be replaced/ : /cannot replace retained scientific content/)
+    assert.equal(boundary.goal?.objective ?? null, present ? original.objective : null)
+    assert.equal(boundary.nativeHeld, true)
+    assert.equal(boundary.calls.some(call => ['thread/inject_items', 'turn/start', 'thread/goal/set'].includes(call.method)), false)
+  }
+})
+
+test('unknown native Goal presence during held recovery never authorizes carrier repair', async () => {
+  for (const failure of ['missing', 'unavailable'] as const) {
+    let callbacks = 0
+    const boundary = new ManagedWireBoundary('unknown-goal-' + failure, {
+      onManagedParticipantIdentityMaterialized: async () => { callbacks++; return { objective: 'Must not be installed.' } },
+    })
+    let failedRead = false
+    boundary.handlers.set('thread/goal/get', async () => {
+      // The preceding read-only preflight and resume may find no Goal. It is
+      // the actual held binding read that must independently establish absence.
+      if (boundary.nativeExecutionId === null || failedRead) return { result: { goal: null } }
+      failedRead = true
+      if (failure === 'unavailable') throw new Error('fresh Goal read unavailable')
+      return { result: {} }
+    })
+    await assert.rejects(boundary.recoverManagedParticipant(boundary.threadId, managedRequest()),
+      failure === 'missing' ? /could not establish native Goal presence/ : /fresh Goal read unavailable/)
+    assert.equal(callbacks, 0)
+    assert.equal(boundary.nativeHeld, true)
+    assert.equal(boundary.goal, null)
+    assert.equal(boundary.calls.some(call => ['thread/inject_items', 'turn/start', 'thread/goal/set'].includes(call.method)), false)
+  }
+})
+
 test('retained participant inspection reads the exact original source without binding or resuming it', async () => {
   const boundary = new ManagedWireBoundary('retained-native', {
     onManagedParticipantIdentityMaterialized: async () => {
