@@ -169,8 +169,14 @@ function nativeSnapshot(execution: ParticipantExecutionRecord, row: JsonObject, 
     return read
   }
   const preclose = execution.nativeThreadId === null ? null : obj(obj(row.lastNativeState).participant)
+  const sameRetainedReadback = same(custodyReadback(row.lastNativeState), custodyReadback(execution.lastNativeState))
+  // parkExecution records suspending before asking the native owner to hold.
+  // A repeated original pause can stop at that first write after native exit,
+  // leaving its earlier held census intact. This phase alone does not undo the
+  // preserved custody or establish a new census; all other closure checks apply.
+  const interruptedRepeatPause = row.phase === 'suspended' && execution.phase === 'suspending' && sameRetainedReadback
   let laterUnavailable = false
-  if (preclose !== null && execution.lastNativeState !== null && !same(custodyReadback(row.lastNativeState), custodyReadback(execution.lastNativeState))) {
+  if (preclose !== null && execution.lastNativeState !== null && !sameRetainedReadback) {
     const retained = obj(execution.lastNativeState), current = obj(retained.participant ?? retained)
     // An exited original process cannot supply a new fresh census. The native
     // reader retains command/input custody while reporting failed reads; accept
@@ -192,11 +198,11 @@ function nativeSnapshot(execution: ParticipantExecutionRecord, row: JsonObject, 
   }
   if (row.executionId !== execution.executionId || row.participantId !== execution.participantId
       || row.nativeThreadId !== execution.nativeThreadId || row.nativeCustodyId !== execution.nativeCustodyId
-      || (!laterUnavailable && !same(custodyReadback(row.lastNativeState), custodyReadback(execution.lastNativeState)))
+      || (!laterUnavailable && !sameRetainedReadback)
       || !same(row.requestBindingMetadata, participantRequestBindingMetadata(execution.request))
       || ['launchId', 'dispatchId', 'responsibilityId', 'assignmentId', 'role', 'workspaceRoot', 'disposition', 'originalOperationId']
         .some(key => !same(row[key], (execution as unknown as JsonObject)[key]))
-      || (row.phase !== execution.phase && !(laterUnavailable && execution.phase === 'unknown'))
+      || (row.phase !== execution.phase && !interruptedRepeatPause && !(laterUnavailable && execution.phase === 'unknown'))
       || !same(row.dispatchRequest, execution.dispatchRequest) || !same(row.formalGrant, execution.formalGrant)) throw new Error('stopped_recovery_participant_binding_changed')
   if (execution.nativeThreadId === null) {
     if (!['dispatch_prepared', 'dispatch_authorized'].includes(execution.phase) || execution.nativeCustodyId !== null) throw new Error('stopped_recovery_unmaterialized_identity_changed')

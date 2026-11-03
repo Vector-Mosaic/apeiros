@@ -115,7 +115,7 @@ async function holder(t: test.TestContext, canonicalPath: string) {
   return { child, identity, close }
 }
 
-async function fixture(t: test.TestContext, keepProcesses = false) {
+async function fixture(t: test.TestContext, keepProcesses = false, settledInput = false) {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-stopped-recovery-'))
   t.after(async () => { await fs.promises.rm(root, { recursive: true, force: true }) })
   const runtime = path.join(root, 'runtime'), evidenceDirectory = path.join(root, 'evidence')
@@ -146,7 +146,10 @@ async function fixture(t: test.TestContext, keepProcesses = false) {
     async reconcile() { throw new Error('cold reconciliation may not call native history') },
   }
   const communications = new ParticipantCommunications(path.join(runtime, 'participant-communications'), communicationOwners)
-  for (let i = 0; i < 2; i++) {
+  // A settled participant still belongs to an existing communication store;
+  // an empty store is distinct from losing that owner's directory.
+  if (settledInput) await fs.promises.mkdir(path.join(runtime, 'participant-communications'), { mode: 0o700 })
+  for (let i = 0; i < (settledInput ? 0 : 2); i++) {
     const result = await communications.execute({ operation: 'send', operation_id: `original-message-${i}`,
       target: { kind: 'participant', id: inputExecution.participantId }, attention: 'next_input',
       body: `Original pending scientific notice ${i}; it has not been accepted or examined.` },
@@ -166,6 +169,11 @@ async function fixture(t: test.TestContext, keepProcesses = false) {
   outputExecution.nativeCodeModeCollections[collectionKey] = head
   const observedAt = new Date().toISOString()
   inputExecution.lastNativeState = historicalSnapshot(inputExecution, attempts.map(item => item.deliveryId), observedAt)
+  if (settledInput) {
+    inputExecution.phase = 'suspended'
+    inputExecution.lastNativeState.state = 'parked'
+    asObject(inputExecution.lastNativeState.participant).lifecycle = 'suspended'
+  }
   outputExecution.lastNativeState = historicalSnapshot(outputExecution, [], observedAt)
   const store = new ParticipantStateStore(path.join(runtime, 'participants.json'), mission)
   await store.load()
@@ -321,6 +329,56 @@ test('stopped reconciliation preserves exact uncertain input, pending poll, hist
   const beforeReplay = await fs.promises.readFile(path.join(f.runtime, 'participants.json'))
   assert.deepEqual(await applyStoppedParticipantRecovery(f.request), applied)
   assert.deepEqual(await fs.promises.readFile(path.join(f.runtime, 'participants.json')), beforeReplay)
+})
+
+test('stopped reconciliation preserves an interrupted repeat pause with unchanged held custody', rootLane, async t => {
+  const f = await fixture(t, false, true)
+  const original = structuredClone(f.inputExecution.lastNativeState!)
+  const retained = structuredClone(original)
+  // A final successful pre-exit census advances these timestamps. The next
+  // original pause writes only suspending before its hold encounters the closed
+  // native process. Do not turn this historical fresh envelope into a new read.
+  asObject(retained.participant).observedAt = f.before.observed_at
+  asObject(retained.calculations).observed_at = f.before.observed_at
+  await f.store.update(state => {
+    const execution = state.executions[inputId]!
+    execution.phase = 'suspending'
+    execution.lastNativeState = retained
+    execution.updatedAt = f.after.observed_at
+  })
+  f.request.participant_index_sha256 = (await f.readState()).participantIndexSha256
+  assert.equal((await inspectStoppedParticipantRecovery(f.request)).status, 'ready')
+  // The phase exception must not hide changed active work or admit a resumed
+  // execution. Each rejection occurs before any recovery operation is created.
+  await f.store.update(state => {
+    asObject(asObject(state.executions[inputId]!.lastNativeState!.participant).control).activeInference = 1
+  })
+  f.request.participant_index_sha256 = (await f.readState()).participantIndexSha256
+  await assert.rejects(inspectStoppedParticipantRecovery(f.request), /participant_binding_changed/)
+  assert.equal((await readStoppedParticipantRecovery(f.request)).status, 'not_started')
+  await f.store.update(state => {
+    state.executions[inputId]!.lastNativeState = structuredClone(retained)
+    state.executions[inputId]!.phase = 'running'
+  })
+  f.request.participant_index_sha256 = (await f.readState()).participantIndexSha256
+  await assert.rejects(inspectStoppedParticipantRecovery(f.request), /participant_binding_changed/)
+  await f.store.update(state => { state.executions[inputId]!.phase = 'suspending' })
+  f.request.participant_index_sha256 = (await f.readState()).participantIndexSha256
+  const applied = await applyStoppedParticipantRecovery(f.request)
+  assert.equal(applied.status, 'completed'); assert.equal(applied.participant_quiescence, null)
+  const current = (await f.readState()).state.executions[inputId]!
+  assert.equal(current.phase, 'suspending')
+  assert.deepEqual(current.lastNativeState, retained)
+  assert.deepEqual(f.status.result.host.participants.executions[0]!.lastNativeState, original)
+  assert.equal(f.status.result.host.participants.executions[0]!.phase, 'suspended')
+  await validateParticipantRecoveryReferences(current, f.operations, f.results)
+  assert.equal((await f.operations.read(f.pollId, binding(f.outputExecution))).state, 'pending')
+  const pause = await readStoppedParticipantControl(path.join(f.runtime, 'participant-control'),
+    { mission_id: f.request.mission_id, release_sha: release, workspace_root: f.request.workspace_root }, pauseId)
+  assert.equal(pause.operation.state, 'pending')
+  assert.equal(pause.stateSha256, f.request.original_pause.state_sha256)
+  assert.equal(pause.operationSha256, f.request.original_pause.operation_sha256)
+  assert.equal(f.presentations(), 0)
 })
 
 test('stopped reconciliation rejects still-live original processes before creating a recovery operation', rootLane, async t => {
