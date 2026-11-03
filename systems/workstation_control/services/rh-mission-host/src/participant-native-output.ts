@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto'
 import type { ManagedParticipantCodeModeOperation, ManagedParticipantCodeModeOutcome, ManagedParticipantState } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 import type { ParticipantNativeExecution } from './participant-host.js'
-import { ParticipantOperationCustody } from './participant-results.js'
-import { ParticipantStateStore, type ParticipantCodeModeCollection, type ParticipantExecutionRecord } from './participant-state.js'
+import { ParticipantOperationCustody, type ParticipantOperationState } from './participant-results.js'
+import { ParticipantStateStore, isCollectionSettled, validateParticipantRecoveryReference,
+  type ParticipantCodeModeCollection, type ParticipantExecutionRecord, type ParticipantRecoveryReference } from './participant-state.js'
 
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex')
 const collectionKey = (value: Pick<ParticipantCodeModeCollection, 'custodyId' | 'turnId' | 'callId' | 'cellId'>): string =>
@@ -41,6 +42,46 @@ export class ParticipantNativeOutputCustody {
     })
     this.active.set(executionId, running)
     return running
+  }
+
+  /** The stopped recovery owner has validated and retained the exact negative poll and canonical
+   * terminal result. This owner joins the original Host request before publishing that resolution;
+   * it never obtains output, acknowledges a dead Session or completes the original pending poll. */
+  async reconcileStoppedCollection(input: { executionId: string; collectionKey: string;
+    expectedHead: ParticipantCodeModeCollection; recovery: ParticipantRecoveryReference; terminalResultSha256: string }): Promise<void> {
+    input = structuredClone(input)
+    if (this.active.has(input.executionId)) throw new Error('participant_native_output_collection_active')
+    validateParticipantRecoveryReference(input.recovery)
+    const execution = this.execution(input.executionId)
+    const expected = structuredClone(input.expectedHead)
+    if (!/^[a-f0-9]{64}$/.test(input.terminalResultSha256)) throw new Error('participant_native_output_cold_binding_invalid')
+    const original = await this.validateStoppedCollection(execution, input.collectionKey, expected)
+    await this.state.reconcileStoppedCollection({ executionId: input.executionId, collectionKey: input.collectionKey,
+      expectedHead: expected, resolution: { kind: 'not_admitted_terminal_preserved', recovery: input.recovery,
+        originalOperationId: original.operationId, terminalResultSha256: input.terminalResultSha256 } })
+  }
+
+  /** Read-only admission proof used before a cold operation mutates any owner.
+   * The supplied execution is decoded by the stopped state reader under its
+   * exclusive runtime lease; this method never loads a writable state snapshot. */
+  async validateStoppedCollection(execution: ParticipantExecutionRecord, key: string,
+    expectedHead: ParticipantCodeModeCollection): Promise<ParticipantOperationState> {
+    const expected = structuredClone(expectedHead)
+    const originalId = operationId(execution.executionId, key, expected.ordinal)
+    const actual = execution.nativeCodeModeCollections[key]
+    const retained = actual ? { ...actual } : null
+    if (retained) delete retained.resolution
+    if (execution.nativeThreadId === null || execution.nativeCustodyId !== expected.custodyId
+        || collectionKey(expected) !== key || expected.pendingOperationId !== originalId
+        || expected.cellId === null || expected.collected || expected.resolution !== undefined
+        || !sameJSON(retained, expected)) throw new Error('participant_native_output_cold_binding_invalid')
+    const binding: ParticipantBinding = { participantId: execution.participantId, executionId: execution.executionId,
+      nativeThreadId: execution.nativeThreadId }
+    const original = await this.operations.read(originalId, binding)
+    if (original.state !== 'pending' || !sameJSON(original.request, this.request(execution, expected, originalId))) {
+      throw new Error('participant_native_output_cold_original_changed')
+    }
+    return original
   }
 
   private execution(executionId: string): ParticipantExecutionRecord {
@@ -136,13 +177,25 @@ export class ParticipantNativeOutputCustody {
     try { actual = await native.readManagedParticipantState(execution.nativeThreadId) }
     catch { pending.push({ reason: 'native_execution_read_unavailable' }); return result() }
     if (!this.fresh(actual, execution)) { pending.push({ reason: 'native_execution_read_not_current' }); return result() }
+    // Establish the census only after native tool admission is held and drained.
+    // An execute/wait handler clears an ordinarily collected terminal cell before
+    // releasing its tool admission. Observing it earlier can retain a head whose
+    // subsequent original poll is rejected before native collection admission.
+    // A previous owner collection can also outlive its RPC, so let that actual
+    // owner finish before taking this census. This collector is single-flight
+    // per execution; it does not create a second consuming control meanwhile.
+    if (!actual.control!.held || actual.control!.admittedTools !== 0
+        || actual.control!.activeOwnerOperations !== 0) {
+      pending.push({ reason: 'native_collection_admission_not_settled' })
+      return result()
+    }
     await this.observeHeads(execution, actual)
     const binding: ParticipantBinding = { participantId: execution.participantId, executionId, nativeThreadId: execution.nativeThreadId }
     // One pass per actual cell. A yielded response advances its head, but the
     // next poll belongs to a later ordinary wake, not a busy collection loop.
     for (const key of Object.keys(this.execution(executionId).nativeCodeModeCollections)) {
       let head = this.currentHead(executionId, key)
-      if (head.collected) continue
+      if (isCollectionSettled(head)) continue
       if (head.custodyId !== actual.control!.custodyId) {
         pending.push({ collection_key: key, reason: 'original_native_session_unavailable' }); continue
       }

@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+
+import { validateParticipantRecoveryReference, type ParticipantRecoveryReference } from './participant-state.js'
 
 export interface ParticipantCaller {
   participantId: string
@@ -29,6 +32,12 @@ export type ParticipantInputOutcome = {
 /** Exact native preparation retained before presentation, not another inbox. */
 export type ParticipantPreparedInput = { text: string; locator: Record<string, unknown> }
 
+export interface ParticipantPreparationReconciliation {
+  state: 'unavailable'
+  reason: 'native_prepare_not_admitted'
+  recovery: ParticipantRecoveryReference
+}
+
 export interface ParticipantCommunicationOwners {
   /** Authenticate on every request; past authorship does not restore governing powers. */
   authorize(caller: ParticipantCaller, target: ParticipantTarget, effect: 'communicate' | 'inspect' | 'attention'): Promise<void>
@@ -36,7 +45,8 @@ export interface ParticipantCommunicationOwners {
   resolve(target: ParticipantTarget): Promise<ParticipantDeliveryTarget | null>
   present(target: ParticipantDeliveryTarget, input: { deliveryId: string; text: string },
     retainPrepared: (locator: Record<string, unknown>) => Promise<void>): Promise<ParticipantInputOutcome>
-  /** Only positive original-input evidence establishes delivery. Absence is not permission to replay. */
+  /** Original evidence establishes accepted input or a known pre-admission rejection.
+   * Missing evidence stays uncertain and never permits replay. */
   reconcile(target: ParticipantDeliveryTarget, deliveryId: string, prepared?: ParticipantPreparedInput): Promise<ParticipantInputOutcome>
 }
 
@@ -87,6 +97,10 @@ export class ParticipantRecordDirectory<T> {
 
   private async prepare(): Promise<void> {
     await fs.promises.mkdir(this.directory, { recursive: true, mode: 0o700 })
+    await this.verifyDirectory()
+  }
+
+  private async verifyDirectory(): Promise<void> {
     let current = this.directory
     while (true) {
       const stat = await fs.promises.lstat(current)
@@ -100,6 +114,16 @@ export class ParticipantRecordDirectory<T> {
 
   async load(id: string): Promise<T | null> {
     await this.prepare()
+    return this.readRecord(id)
+  }
+
+  /** Stopped inspection must not create or repair the custody directory. */
+  async readExisting(id: string): Promise<T | null> {
+    await this.verifyDirectory()
+    return this.readRecord(id)
+  }
+
+  private async readRecord(id: string): Promise<T | null> {
     let file: fs.promises.FileHandle
     try { file = await fs.promises.open(this.filename(id), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0)) }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error }
@@ -129,6 +153,15 @@ export class ParticipantRecordDirectory<T> {
 
   async ids(): Promise<string[]> {
     await this.prepare()
+    return this.readIds()
+  }
+
+  async idsExisting(): Promise<string[]> {
+    await this.verifyDirectory()
+    return this.readIds()
+  }
+
+  private async readIds(): Promise<string[]> {
     const matcher = new RegExp(`^${this.prefix}\\.([a-f0-9]{64})\\.json$`)
     return (await fs.promises.readdir(this.directory)).flatMap((name) => {
       const found = matcher.exec(name)
@@ -158,6 +191,8 @@ export interface ParticipantCommunication {
     presentation?: string
     native_prepared?: Record<string, unknown>
     outcome: ParticipantInputOutcome
+    /** Original outcome remains intact; only a validated negative PREPARE resolves this attempt. */
+    reconciliation?: ParticipantPreparationReconciliation
   }>
   /** Participant-authored handling, never a Host assessment of scientific resolution. */
   attention_notes: Array<{ author: ParticipantCaller; text: string; carry_forward: boolean; recorded_at: string }>
@@ -176,7 +211,19 @@ function assertMessage(value: ParticipantCommunication, id: string): void {
       || delivery.native_prepared === null || typeof delivery.native_prepared !== 'object' || Array.isArray(delivery.native_prepared))) {
       throw new Error('participant_communication_prepared_input_invalid')
     }
+    if (delivery.reconciliation !== undefined) {
+      const reconciliation = record(delivery.reconciliation)
+      exactKeys(reconciliation, ['state', 'reason', 'recovery'], ['state', 'reason', 'recovery'])
+      if (reconciliation.state !== 'unavailable' || reconciliation.reason !== 'native_prepare_not_admitted'
+          || delivery.outcome.state !== 'uncertain' || delivery.native_prepared !== undefined
+          || typeof delivery.presentation !== 'string') throw new Error('participant_communication_reconciliation_invalid')
+      validateParticipantRecoveryReference(reconciliation.recovery)
+    }
   }
+}
+
+export function participantEffectiveInputOutcome(delivery: ParticipantCommunication['deliveries'][number]): ParticipantInputOutcome {
+  return delivery.reconciliation ?? delivery.outcome
 }
 
 /** The runtime publishes this owner contract rather than guessing operation names. */
@@ -234,8 +281,9 @@ export class ParticipantCommunications {
   private remember(message: ParticipantCommunication): void {
     const handling = message.attention_notes.at(-1)
     const carry = handling?.carry_forward !== false && (handling?.carry_forward === true || message.attention === 'next_input')
-    const pending = message.deliveries.some(delivery => delivery.outcome.state === 'uncertain')
-      || (handling?.carry_forward !== false && (message.awaiting_current_recipient === true || message.deliveries.at(-1)?.outcome.state !== 'accepted'))
+    const latest = message.deliveries.at(-1)
+    const pending = message.deliveries.some(delivery => participantEffectiveInputOutcome(delivery).state === 'uncertain')
+      || (handling?.carry_forward !== false && (message.awaiting_current_recipient === true || !latest || participantEffectiveInputOutcome(latest).state !== 'accepted'))
     if (pending) this.pending.add(message.message_id)
     else this.pending.delete(message.message_id)
     if (message.target.kind === 'responsibility') {
@@ -355,7 +403,7 @@ export class ParticipantCommunications {
     const recipient = await this.owners.resolve(message.target)
     if (message.attention_notes.at(-1)?.carry_forward === false) return
     const prior = recipient ? message.deliveries.filter((item) => item.target.executionId === recipient.executionId).at(-1) : undefined
-    if (prior?.outcome.state === 'accepted') {
+    if (prior && participantEffectiveInputOutcome(prior).state === 'accepted') {
       if (message.awaiting_current_recipient) { delete message.awaiting_current_recipient; await this.save(message) }
       return
     }
@@ -363,17 +411,22 @@ export class ParticipantCommunications {
     // interruption. Explicit timely matters or a participant's carry-forward note
     // stay eligible until their handling changes; no mandatory acknowledgement.
     if (!prior && message.attention === 'normal' && message.attention_notes.at(-1)?.carry_forward !== true
-      && message.deliveries.some((item) => item.outcome.state === 'accepted')) return
+      && message.deliveries.some((item) => participantEffectiveInputOutcome(item).state === 'accepted')) return
     if (!recipient || !recipient.acceptsInput) {
       if (!message.awaiting_current_recipient) { message.awaiting_current_recipient = true; await this.save(message) }
       return
     }
-    if (prior?.outcome.state === 'uncertain') {
+    if (prior && participantEffectiveInputOutcome(prior).state === 'uncertain') {
       if (!reconcileOriginal) return
       const outcome = await this.owners.reconcile(prior.target, prior.delivery_id,
         prior.native_prepared === undefined ? undefined : { text: prior.presentation!, locator: prior.native_prepared })
-      // Missing retained evidence is never proof that the original input was not submitted.
-      if (outcome.state === 'accepted') { prior.outcome = outcome; delete message.awaiting_current_recipient; await this.save(message) }
+      // Persist a known rejection as well as acceptance before a later opportunity
+      // can present anything. Missing evidence never establishes non-submission.
+      if (outcome.state !== 'uncertain') {
+        prior.outcome = outcome
+        if (outcome.state === 'accepted') delete message.awaiting_current_recipient
+        await this.save(message)
+      }
       return
     }
     const deliveryId = participantDigest({ message_id: message.message_id, execution_id: recipient.executionId })
@@ -408,14 +461,78 @@ export class ParticipantCommunications {
         const message = await this.load(id)
         let changed = false
         for (const attempt of message.deliveries) {
-          if (attempt.target.executionId !== executionId || attempt.outcome.state !== 'uncertain') continue
+          if (attempt.target.executionId !== executionId || participantEffectiveInputOutcome(attempt).state !== 'uncertain') continue
           const result = await this.owners.reconcile(attempt.target, attempt.delivery_id,
             attempt.native_prepared === undefined ? undefined : { text: attempt.presentation!, locator: attempt.native_prepared })
-          if (result.state === 'accepted') { attempt.outcome = result; changed = true }
+          if (result.state !== 'uncertain') { attempt.outcome = result; changed = true }
         }
         if (changed) await this.save(message)
       }
     })
+  }
+
+  /** Called only by the stopped recovery owner after joining the actual negative PREPARE response.
+   * This records its disposition, never presents it or rewrites the original attempt. */
+  async reconcileStoppedPreparation(input: { messageId: string; deliveryId: string; attemptIndex: number;
+    expectedAttemptSha256: string; executionId: string; nativeThreadId: string; presentationSha256: string;
+    recovery: ParticipantRecoveryReference }): Promise<void> {
+    input = structuredClone(input)
+    validateParticipantRecoveryReference(input.recovery)
+    if (!Number.isSafeInteger(input.attemptIndex) || input.attemptIndex < 0
+        || !/^[a-f0-9]{64}$/.test(input.expectedAttemptSha256) || !/^[a-f0-9]{64}$/.test(input.presentationSha256)) {
+      throw new Error('participant_communication_recovery_request_invalid')
+    }
+    const recovery = structuredClone(input.recovery)
+    await this.serial(async () => {
+      const message = await this.load(input.messageId)
+      const attempt = message.deliveries[input.attemptIndex]
+      if (!attempt || attempt.delivery_id !== input.deliveryId || attempt.target.executionId !== input.executionId
+          || attempt.target.nativeThreadId !== input.nativeThreadId || attempt.outcome.state !== 'uncertain'
+          || attempt.native_prepared !== undefined || typeof attempt.presentation !== 'string'
+          || createHash('sha256').update(attempt.presentation).digest('hex') !== input.presentationSha256) {
+        throw new Error('participant_communication_recovery_attempt_changed')
+      }
+      const { reconciliation: _reconciliation, ...original } = attempt
+      if (participantDigest(original) !== input.expectedAttemptSha256) throw new Error('participant_communication_recovery_attempt_changed')
+      const resolution: ParticipantPreparationReconciliation = { state: 'unavailable', reason: 'native_prepare_not_admitted', recovery }
+      if (attempt.reconciliation !== undefined) {
+        if (!isDeepStrictEqual(attempt.reconciliation, resolution)) throw new Error('participant_communication_recovery_conflict')
+        return
+      }
+      attempt.reconciliation = resolution
+      assertMessage(message, input.messageId)
+      await this.save(message)
+    })
+  }
+
+  /** Exact internal owner read, without directory creation, queue initialization or delivery. */
+  async readStoppedPreparation(messageId: string, deliveryId: string, attemptIndex: number): Promise<ParticipantCommunication['deliveries'][number]> {
+    if (!Number.isSafeInteger(attemptIndex) || attemptIndex < 0) throw new Error('participant_communication_recovery_request_invalid')
+    const message = await this.records.readExisting(messageId)
+    if (!message) throw new Error('participant_communication_unavailable')
+    assertMessage(message, messageId)
+    const attempt = message.deliveries[attemptIndex]
+    if (!attempt || attempt.delivery_id !== deliveryId) throw new Error('participant_communication_recovery_attempt_changed')
+    return structuredClone(attempt)
+  }
+
+  /** Enumerate exact retained attempts for one stopped execution, including earlier attempts
+   * needed to disambiguate a native request. The runtime lease excludes concurrent writers. */
+  async readStoppedExecutionPreparations(executionId: string): Promise<Array<{ messageId: string; deliveryId: string;
+    attemptIndex: number; attempt: ParticipantCommunication['deliveries'][number] }>> {
+    text(executionId)
+    const attempts: Array<{ messageId: string; deliveryId: string; attemptIndex: number;
+      attempt: ParticipantCommunication['deliveries'][number] }> = []
+    for (const messageId of await this.records.idsExisting()) {
+      const message = await this.records.readExisting(messageId)
+      if (!message) throw new Error('participant_communication_changed_during_stopped_read')
+      assertMessage(message, messageId)
+      for (const [attemptIndex, attempt] of message.deliveries.entries()) {
+        if (attempt.target.executionId === executionId) attempts.push({ messageId, deliveryId: attempt.delivery_id,
+          attemptIndex, attempt: structuredClone(attempt) })
+      }
+    }
+    return attempts
   }
 
   async onParticipantInputOpportunity(executionId: string): Promise<void> {

@@ -1,0 +1,510 @@
+import assert from 'node:assert/strict'
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+
+import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
+import { ParticipantCommunications, participantDigest, participantEffectiveInputOutcome,
+  type ParticipantCommunication, type ParticipantCommunicationOwners } from './participant-communications.js'
+import { ParticipantControl, readStoppedParticipantControl } from './participant-control.js'
+import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
+import { ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled,
+  type ParticipantExecutionRecord, type ParticipantCodeModeCollection } from './participant-state.js'
+import { applyStoppedParticipantRecovery, inspectStoppedParticipantRecovery, readStoppedParticipantRecovery,
+  validateParticipantRecoveryReferences, type StoppedParticipantRecoveryRequest } from './participant-stopped-recovery.js'
+
+const rootLane = { skip: process.platform !== 'linux' || process.geteuid?.() !== 0
+  ? 'Stopped-recovery evidence is root sealed; this module runs in the staging root fixture lane.' : false }
+const hash = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex')
+const inputId = 'feedface-8c9a-42a6-b1dc-782dfcb0b137'
+const outputId = 'feedface-2e9e-4855-b1bf-ebdb583c39ee'
+const unstartedId = 'c226-unstarted-execution'
+const inputThread = 'feedface-f20f-704b-8f4e-edc225725627'
+const outputThread = 'feedface-7e58-7af8-a847-ed1d2fc56dc6'
+const outputTurn = 'feedface-cf10-790c-92f5-d79bb40f792a'
+const outputCall = 'call_cace63ee502e43f0b4d85df6f2e06823'
+const outputItem = 'ctco_01a19eac-50ad-7ce1-a19a-4b031b875240'
+const pauseId = 'feedface-f582-460a-a4c0-a470e95cf2a2'
+const release = '0000000000000000000000000000000000000000'
+const incarnation = 'feedface-af0d-4e71-a297-31f9d3168863'
+const asObject = (value: unknown): JsonObject => value as JsonObject
+
+function binding(execution: ParticipantExecutionRecord): ParticipantBinding {
+  assert.notEqual(execution.nativeThreadId, null)
+  return { participantId: execution.participantId, executionId: execution.executionId,
+    nativeThreadId: execution.nativeThreadId! }
+}
+
+function execution(root: string, id: string, thread: string | null, custody: string | null): ParticipantExecutionRecord {
+  const workspaceRoot = path.join(root, 'workspaces', id)
+  const request: ManagedParticipantRequest = { executionId: id, mode: 'goal',
+    objective: 'Keep the exact conditional scientific question and its unfinished reasoning.',
+    developerInstructions: 'Preserve current authority, evidence and unresolved assumptions.',
+    dynamicTools: [], environments: [{ environmentId: 'local', cwd: workspaceRoot }] }
+  return { participantId: `participant-${id}`, executionId: id, nativeThreadId: thread, nativeCustodyId: custody,
+    nativeCodeModeCollections: {}, closedNativeCustodies: {}, launchId: `launch-${id}`, dispatchId: `dispatch-${id}`,
+    responsibilityId: 'mission-rh.role1', assignmentId: `assignment-${id}`, role: 'researcher', workspaceRoot,
+    phase: thread ? 'suspending' : 'dispatch_authorized', request, originalOperationId: `original-${id}`,
+    dispatchRequest: { operation: 'authorize_dispatch', input: { launch_id: `launch-${id}` } }, formalGrant: null,
+    observationIncarnations: [incarnation], openingPortions: [{ handle: `opening-${id}`, text: 'Exact scientific inheritance.' }],
+    disposition: 'continue', failure: null, lastNativeState: null,
+    createdAt: '2026-11-02T23:23:50.056Z', updatedAt: '2026-11-03T00:19:03.316Z' }
+}
+
+/** These are deliberately the incident's historical shapes, not a fabricated
+ * parked/ready snapshot. Cold recovery must preserve both outstanding meanings. */
+function historicalSnapshot(execution: ParticipantExecutionRecord, uncertainInputs: string[], observedAt: string): JsonObject {
+  const output = execution.executionId === outputId
+  const turnId = output ? outputTurn : 'feedface-9b19-7281-85e0-6f3d080a2e44'
+  const commands = [{ turnId, itemId: `command-${execution.executionId}`, processId: '66450', status: 'completed',
+    exitCode: 0, descendantStatus: 'settled' }]
+  return { state: output ? 'parked' : 'retained_execution', pause_operation_id: pauseId,
+    participant: { executionId: execution.executionId, threadId: execution.nativeThreadId, mode: 'goal',
+      lifecycle: output ? 'suspended' : 'parking', freshness: 'fresh', observedAt, goalStatus: 'paused',
+      activeTurnId: turnId, latestTurn: { id: turnId, status: 'inProgress' },
+      threadStatus: { type: 'active', activeFlags: [] }, pendingOwnerOperations: 0, readErrors: [],
+      uncertainInputs, commandCoverage: 'connection_lifetime', commands,
+      control: { executionId: execution.executionId, custodyId: execution.nativeCustodyId, held: true,
+        activeInference: 0, waitingInference: 1, admittedTools: 0, blockedTools: 1, activeOwnerOperations: 0,
+        unresolvedCodeModeExecutions: [], admittedToolCalls: [], commandSequence: commands.length } },
+    calculations: { status: 'ready', command_coverage: 'connection_lifetime', observed_at: observedAt,
+      calculations: [], unregistered_pending_commands: [] },
+    nativeOutputs: { execution_id: execution.executionId, receipts: [], status: output ? 'pending' : 'ready',
+      pending: output ? [{ reason: 'original_collection_outcome_unknown' }] : [] } }
+}
+
+async function seal(directory: string, name: string, value: unknown) {
+  const filename = path.join(directory, name)
+  const raw = Buffer.from(JSON.stringify(value) + '\n')
+  await fs.promises.writeFile(filename, raw, { mode: 0o600 })
+  await fs.promises.chmod(filename, 0o600)
+  return { path: filename, sha256: hash(raw) }
+}
+
+async function holder(t: test.TestContext, canonicalPath: string) {
+  // A real process holds the exact file while its start identity is observed.
+  // Closing its input lets its own normal exit close the file; no forced kill.
+  const child: ChildProcessWithoutNullStreams = spawn(process.execPath, ['-e',
+    "const f=require('node:fs');const fd=f.openSync(process.argv[1],'r');process.stdout.write(String(fd)+'\\n');process.stdin.resume();process.stdin.once('end',()=>{f.closeSync(fd);process.exit(0)});", canonicalPath],
+  { stdio: ['pipe', 'pipe', 'pipe'] })
+  const exited = once(child, 'exit')
+  const stdout = once(child.stdout, 'data')
+  await Promise.race([stdout, once(child, 'error').then(([error]) => Promise.reject(error))])
+  assert.ok(child.pid)
+  const raw = await fs.promises.readFile(`/proc/${child.pid}/stat`, 'utf8')
+  const fields = raw.slice(raw.lastIndexOf(')') + 2).trim().split(/\s+/)
+  const startTicks = Number(fields[19])
+  const stat = await fs.promises.stat(canonicalPath, { bigint: true })
+  const identity = { pid: child.pid!, start_ticks: startTicks,
+    canonical_fds: [{ path: canonicalPath, device: Number(stat.dev), inode: Number(stat.ino),
+      bytes: Number(stat.size), uid: Number(stat.uid), mtime_ns: stat.mtimeNs.toString() }] }
+  let closed = false
+  const close = async () => {
+    if (closed) return
+    child.stdin.end()
+    const [code, signal] = await exited
+    assert.equal(code, 0); assert.equal(signal, null)
+    closed = true
+  }
+  t.after(close)
+  return { child, identity, close }
+}
+
+async function fixture(t: test.TestContext, keepProcesses = false) {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-stopped-recovery-'))
+  t.after(async () => { await fs.promises.rm(root, { recursive: true, force: true }) })
+  const runtime = path.join(root, 'runtime'), evidenceDirectory = path.join(root, 'evidence')
+  await fs.promises.mkdir(runtime, { mode: 0o700 }); await fs.promises.mkdir(evidenceDirectory, { mode: 0o700 })
+  const mission = 'mission-rh', workspace = path.join(root, 'workspace')
+  const controlBinding = { mission_id: mission, release_sha: release, workspace_root: workspace }
+  const control = new ParticipantControl({ directory: path.join(runtime, 'participant-control'), binding: controlBinding,
+    accountBinding: 'same-current-account', owners: {
+      async stop() { return { state: 'pending', result: { participant_quiescence: null, reason: 'original_input_and_collection_uncertain' } } },
+      async prepareResume() { throw new Error('cold recovery may not resume') },
+      async prepareRecoverySource() { throw new Error('cold recovery may not prepare a backup') },
+      async reconcileOperation() { throw new Error('cold recovery must preserve the original pending pause') },
+      async readCapacity() { throw new Error('cold recovery may not query the account') },
+    } })
+  await control.execute({ operation: 'pause', operation_id: pauseId, binding: controlBinding,
+    input: { reason: 'operator', detail: 'Preserve exact work while the stopped owners reconcile.' } })
+  const pause = await readStoppedParticipantControl(path.join(runtime, 'participant-control'), controlBinding, pauseId)
+  const inputExecution = execution(root, inputId, inputThread, 'feedface-9551-4aed-b1e3-4dafa33b6686')
+  const outputExecution = execution(root, outputId, outputThread, 'feedface-1428-4019-ab4b-825cbd7ea4ae')
+  const unstarted = execution(root, unstartedId, null, null)
+  const attempts: Array<{ messageId: string; deliveryId: string; attemptIndex: number;
+    attempt: ParticipantCommunication['deliveries'][number] }> = []
+  let presentations = 0
+  const communicationOwners: ParticipantCommunicationOwners = {
+    async authorize() {},
+    async resolve() { return { ...binding(inputExecution), acceptsInput: true } },
+    async present() { presentations++; return { state: 'uncertain', reason: 'presentation_reply_unavailable' } },
+    async reconcile() { throw new Error('cold reconciliation may not call native history') },
+  }
+  const communications = new ParticipantCommunications(path.join(runtime, 'participant-communications'), communicationOwners)
+  for (let i = 0; i < 2; i++) {
+    const result = await communications.execute({ operation: 'send', operation_id: `original-message-${i}`,
+      target: { kind: 'participant', id: inputExecution.participantId }, attention: 'next_input',
+      body: `Original pending scientific notice ${i}; it has not been accepted or examined.` },
+    { participantId: 'author', executionId: 'author-execution', nativeThreadId: 'author-thread' })
+    const message = result.communication as ParticipantCommunication
+    const attempt = message.deliveries[0]!
+    attempts.push({ messageId: message.message_id, deliveryId: attempt.delivery_id, attemptIndex: 0, attempt })
+    // Ordering, not elapsed-time inference, joins each one-attempt presentation
+    // to its exact request; the next fixture attempt has a distinct timestamp.
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  const head: ParticipantCodeModeCollection = { custodyId: outputExecution.nativeCustodyId!, turnId: outputTurn,
+    callId: outputCall, cellId: '18', ordinal: 0, pendingOperationId: null, lastRetainedOperationId: null, collected: false }
+  const collectionKey = hash(JSON.stringify([head.custodyId, head.turnId, head.callId, head.cellId]))
+  const pollId = hash(`${outputId}\0host-code-mode:${collectionKey}:0`)
+  head.pendingOperationId = pollId
+  outputExecution.nativeCodeModeCollections[collectionKey] = head
+  const observedAt = new Date().toISOString()
+  inputExecution.lastNativeState = historicalSnapshot(inputExecution, attempts.map(item => item.deliveryId), observedAt)
+  outputExecution.lastNativeState = historicalSnapshot(outputExecution, [], observedAt)
+  const store = new ParticipantStateStore(path.join(runtime, 'participants.json'), mission)
+  await store.load()
+  await store.update(state => { state.executions = { [inputId]: inputExecution, [outputId]: outputExecution,
+    [unstartedId]: unstarted } })
+  const results = new ParticipantResultCustody(path.join(runtime, 'participant-results'))
+  const operations = new ParticipantOperationCustody(path.join(runtime, 'participant-operations'), results)
+  const originalPoll = { tool: 'host_code_mode_collection', source: { kind: 'host_native_execution_observation',
+    execution_id: outputId, native_thread_id: outputThread, custody_id: head.custodyId },
+  operation: { operationId: pollId, action: 'poll', custodyId: head.custodyId,
+    turnId: outputTurn, callId: outputCall, cellId: '18' } }
+  await operations.begin(pollId, binding(outputExecution), originalPoll)
+  const events: JsonObject[] = []
+  async function rejection(execution: ParticipantExecutionRecord, sequence: number, method: string, errorText: string, timestamp: string) {
+    const identity = { mission_id: mission, epoch_id: execution.executionId, thread_id: execution.nativeThreadId,
+      turn_id: execution.executionId === outputId ? outputTurn : 'feedface-9b19-7281-85e0-6f3d080a2e44' }
+    const handle = { complete: true, start_byte: 0, end_byte: Buffer.byteLength(errorText), total_bytes: Buffer.byteLength(errorText),
+      sha256: hash(errorText), revision: sequence + 1, incarnation }
+    events.push({ sequence, identity, source_method: method, incarnation, received_at: timestamp,
+      phase: 'received', details: { stage: 'request_dispatch' } },
+    { sequence: sequence + 1, identity, source_method: method, incarnation, received_at: timestamp,
+      phase: 'rejected', details: { actual: -32600 }, caused_by: { sequence, incarnation }, content: [handle] })
+    const error = await seal(evidenceDirectory, `negative-${sequence}.json`, { data: { availability: 'available', kind: 'content',
+      text: errorText, handle, source: { release_sha: release }, selection: { mission_id: mission } } })
+    return { requestSequence: sequence, responseSequence: sequence + 1, error }
+  }
+  const inputReconciliations: StoppedParticipantRecoveryRequest['input_reconciliations'] = []
+  for (const [index, item] of attempts.entries()) inputReconciliations.push({ executionId: inputId,
+    messageId: item.messageId, deliveryId: item.deliveryId, attemptIndex: item.attemptIndex,
+    expectedAttemptSha256: participantDigest(item.attempt), presentationSha256: hash(item.attempt.presentation!),
+    rejection: await rejection(inputExecution, 43406 + index * 81, 'thread/managed/input',
+      'managed input requires held, settled tool and inference admission', item.attempt.attempted_at) })
+  const outputRejection = await rejection(outputExecution, 63266, 'thread/managed/codeMode',
+    'original code-mode execution is not in current custody', observedAt)
+
+  const outputValue = [{ type: 'input_text', text: 'Script failed\nWall time 0.1 seconds\nOutput:\n' },
+    { type: 'input_text', text: 'Exact original model-visible mathematical output; retain the qualification.' }]
+  const records = [
+    { timestamp: observedAt, ordinal: 1, type: 'session_meta', payload: { id: outputThread, cli_version: '0.153.4' } },
+    { timestamp: observedAt, ordinal: 2, type: 'response_item', payload: { type: 'custom_tool_call', id: 'ctc-original',
+      call_id: outputCall, name: 'exec', input: 'return originalComputation()',
+      internal_chat_message_metadata_passthrough: { turn_id: outputTurn } } },
+    { timestamp: observedAt, ordinal: 3, type: 'response_item', payload: { type: 'custom_tool_call_output', id: outputItem,
+      call_id: outputCall, name: 'exec', output: outputValue,
+      internal_chat_message_metadata_passthrough: { turn_id: outputTurn } } },
+  ]
+  const rawRecords = records.map(record => JSON.stringify(record) + '\n')
+  const canonicalPath = path.join(root, `rollout-2026-11-02T23-44-38-${outputThread}.jsonl`)
+  const inputCanonicalPath = path.join(root, `rollout-2026-11-02T23-24-06-${inputThread}.jsonl`)
+  await fs.promises.writeFile(canonicalPath, rawRecords.join(''), { mode: 0o600 })
+  await fs.promises.writeFile(inputCanonicalPath, JSON.stringify({ ordinal: 1, type: 'session_meta', payload: { id: inputThread } }) + '\n', { mode: 0o600 })
+  const inputHolder = await holder(t, inputCanonicalPath), outputHolder = await holder(t, canonicalPath)
+  const beforeAt = new Date().toISOString()
+  const cgroup = `/system.slice/rh-cold-fixture-${randomUUID()}.service`
+  const before = { observed_at: beforeAt, unit: { ActiveState: 'deactivating', MainPID: String(inputHolder.child.pid),
+    InvocationID: randomUUID().replaceAll('-', ''), ControlGroup: cgroup },
+  processes: [inputHolder.identity, outputHolder.identity] }
+  if (!keepProcesses) { await inputHolder.close(); await outputHolder.close() }
+  const after = { observed_at: new Date().toISOString(), unit: { ActiveState: 'inactive', MainPID: '0',
+    InvocationID: before.unit.InvocationID, ControlGroup: cgroup }, processes: [] }
+  const stat = await fs.promises.stat(canonicalPath, { bigint: true })
+  let offset = Buffer.byteLength(rawRecords[0]!)
+  const selectedRecords = rawRecords.slice(1).map((rawLine, index) => {
+    const record = { kind: index === 0 ? 'execute_call' : 'execute_output', byte_offset: offset,
+      end_byte_offset: offset + Buffer.byteLength(rawLine), ordinal: index + 2,
+      sha256: hash(rawLine), raw_line: rawLine }
+    offset = record.end_byte_offset
+    return record
+  })
+  const terminal = { schema_version: 'workstation_control.rh_native_terminal_evidence.v1', status: 'terminal_preserved',
+    selection: { thread_id: outputThread, original_turn_id: outputTurn, original_call_id: outputCall, cell_id: '18',
+      expected_terminal_item_id: outputItem },
+    source: { path: canonicalPath, device: Number(stat.dev), inode: Number(stat.ino), uid: Number(stat.uid),
+      extent_bytes: Number(stat.size), mtime_ns: stat.mtimeNs.toString(), sha256: hash(rawRecords.join('')),
+      rollout_id: outputThread, first_ordinal: 1, last_ordinal: 3 },
+    validation: { session_meta_thread_match: true, canonical_order_verified: true, complete_extent: true, records_scanned: 3 },
+    not_established_reason: null,
+    terminal: { origin: 'original_execute', turn_id: outputTurn, call_id: outputCall, item_id: outputItem,
+      outcome: 'failed', native_source: 'original_execute', status_provenance: 'native_execute_response', record_index: 1,
+      identity_basis: 'original_execute_call', runtime_cell_id: null as string | null, prompt_originating_call_id: null as string | null },
+    terminal_output: { scope: 'canonical_model_visible_result', raw_json: JSON.stringify(outputValue),
+      bytes: Buffer.byteLength(JSON.stringify(outputValue)), sha256: hash(JSON.stringify(outputValue)) }, records: selectedRecords }
+  const status = { result: { binding: controlBinding, state: pause.state,
+    host: { participants: { restriction_active: true, stopping: true, unresolved_material_custody: [],
+      executions: [inputExecution, outputExecution, unstarted].map(value => ({ ...value,
+        requestBindingMetadata: participantRequestBindingMetadata(value.request) })) } } } }
+  const request: StoppedParticipantRecoveryRequest = {
+    schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1', operation_id: `cold-${randomUUID()}`,
+    mission_id: mission, release_sha: release, workspace_root: workspace, runtime_dir: runtime,
+    participant_index_sha256: (await store.readStoppedRecoveryState()).participantIndexSha256,
+    anchor_execution_id: inputId, original_pause: { operation_id: pauseId, revision: pause.state.revision,
+      state_sha256: pause.stateSha256, operation_sha256: pause.operationSha256 },
+    evidence: { status: await seal(evidenceDirectory, 'status.json', status),
+      processes_before: await seal(evidenceDirectory, 'before.json', before),
+      processes_after: await seal(evidenceDirectory, 'after.json', after),
+      observations: await seal(evidenceDirectory, 'observations.json', { source_binding: release, observations: events }) },
+    input_reconciliations: inputReconciliations,
+    collection_reconciliations: [{ executionId: outputId, collectionKey, expectedHead: head,
+      rejection: outputRejection, terminal: await seal(evidenceDirectory, 'terminal.json', terminal) }],
+  }
+  const baseline = await store.readStoppedRecoveryState()
+  const readState = () => new ParticipantStateStore(path.join(runtime, 'participants.json'), mission).readStoppedRecoveryState()
+  const storedAttempt = (index: number) => communications.readStoppedPreparation(attempts[index]!.messageId, attempts[index]!.deliveryId, 0)
+  t.after(async () => { await control.close() })
+  return { root, runtime, evidenceDirectory, request, baseline, store, readState, communications, results, operations, control,
+    attempts, storedAttempt, presentations: () => presentations, inputExecution, outputExecution, unstarted,
+    collectionKey, originalPoll, pollId, status, before, after, events, terminal, canonicalPath,
+    inputHolder, outputHolder }
+}
+
+test('stopped reconciliation preserves exact uncertain input, pending poll, historical snapshots and original pause', rootLane, async t => {
+  const f = await fixture(t)
+  const indexBefore = await fs.promises.readFile(path.join(f.runtime, 'participants.json'))
+  const operationDirectory = path.join(f.runtime, 'participant-operations')
+  const inspection = await inspectStoppedParticipantRecovery(f.request)
+  assert.equal(inspection.status, 'ready')
+  assert.deepEqual(await fs.promises.readFile(path.join(f.runtime, 'participants.json')), indexBefore)
+  assert.equal((await readStoppedParticipantRecovery(f.request)).status, 'not_started')
+  assert.equal((await f.operations.read(f.pollId, binding(f.outputExecution))).state, 'pending')
+  assert.ok((await fs.promises.readdir(operationDirectory)).length > 0)
+  const applied = await applyStoppedParticipantRecovery(f.request)
+  assert.equal(applied.status, 'completed'); assert.equal(applied.participant_quiescence, null)
+  const current = (await f.readState()).state
+  for (const original of [f.inputExecution, f.outputExecution]) {
+    const execution = current.executions[original.executionId]!
+    assert.deepEqual(execution.request, original.request)
+    assert.deepEqual(execution.lastNativeState, original.lastNativeState)
+    assert.equal(execution.phase, original.phase)
+    assert.equal(execution.disposition, original.disposition)
+    assert.equal(execution.pendingStoppedRecovery, undefined)
+    assert.equal(execution.closedNativeCustodyRecovery?.[original.nativeCustodyId!]?.kind, 'external_containment_reconciled')
+    await validateParticipantRecoveryReferences(execution, f.operations, f.results)
+  }
+  assert.deepEqual(current.executions[unstartedId], f.baseline.state.executions[unstartedId])
+  for (let i = 0; i < 2; i++) {
+    const attempt = await f.storedAttempt(i)
+    assert.deepEqual(attempt.outcome, f.attempts[i]!.attempt.outcome)
+    assert.equal(attempt.native_prepared, undefined)
+    assert.equal(attempt.reconciliation?.reason, 'native_prepare_not_admitted')
+    assert.equal(participantEffectiveInputOutcome(attempt).state, 'unavailable')
+  }
+  const head = current.executions[outputId]!.nativeCodeModeCollections[f.collectionKey]!
+  assert.equal(head.collected, false); assert.equal(head.pendingOperationId, f.pollId)
+  assert.equal(head.lastRetainedOperationId, null); assert.equal(isCollectionSettled(head), true)
+  assert.deepEqual((await f.operations.read(f.pollId, binding(f.outputExecution))).request, f.originalPoll)
+  assert.equal((await f.operations.read(f.pollId, binding(f.outputExecution))).state, 'pending')
+  const pause = await readStoppedParticipantControl(path.join(f.runtime, 'participant-control'),
+    { mission_id: f.request.mission_id, release_sha: release, workspace_root: f.request.workspace_root }, pauseId)
+  assert.equal(pause.operation.state, 'pending'); assert.equal(pause.stateSha256, f.request.original_pause.state_sha256)
+  assert.equal(pause.operationSha256, f.request.original_pause.operation_sha256)
+  await assert.rejects(f.control.admit(async () => 'must not resume'), /participant_execution_paused/)
+  assert.equal(f.presentations(), 2, 'cold operation never resends the original notices')
+  const beforeReplay = await fs.promises.readFile(path.join(f.runtime, 'participants.json'))
+  assert.deepEqual(await applyStoppedParticipantRecovery(f.request), applied)
+  assert.deepEqual(await fs.promises.readFile(path.join(f.runtime, 'participants.json')), beforeReplay)
+})
+
+test('stopped reconciliation rejects still-live original processes before creating a recovery operation', rootLane, async t => {
+  const f = await fixture(t, true)
+  await assert.rejects(applyStoppedParticipantRecovery(f.request), /original_process_still_present/)
+  assert.equal((await readStoppedParticipantRecovery(f.request)).status, 'not_started')
+  assert.deepEqual((await f.readState()).state, f.baseline.state)
+  await f.inputHolder.close(); await f.outputHolder.close()
+})
+
+test('stopped reconciliation rejects forged RPC attribution and a changed held scientific snapshot', rootLane, async t => {
+  const f = await fixture(t)
+  const response = f.events.find(event => event.sequence === f.request.input_reconciliations[0]!.rejection.responseSequence)!
+  asObject(response.caused_by).sequence = 999
+  f.request.evidence.observations = await seal(f.evidenceDirectory, 'observations.json', { source_binding: release, observations: f.events })
+  await assert.rejects(applyStoppedParticipantRecovery(f.request), /original_rpc_binding_changed/)
+  asObject(response.caused_by).sequence = f.request.input_reconciliations[0]!.rejection.requestSequence
+  f.request.evidence.observations = await seal(f.evidenceDirectory, 'observations.json', { source_binding: release, observations: f.events })
+  const statusRow = f.status.result.host.participants.executions[0]!
+  statusRow.lastNativeState = { ...statusRow.lastNativeState, state: 'parked' }
+  f.request.evidence.status = await seal(f.evidenceDirectory, 'status.json', f.status)
+  await assert.rejects(applyStoppedParticipantRecovery(f.request), /snapshot|binding|original_execution/)
+  assert.equal((await readStoppedParticipantRecovery(f.request)).status, 'not_started')
+  assert.deepEqual((await f.readState()).state, f.baseline.state)
+})
+
+test('stopped reconciliation rejects a forged canonical body and changed actual canonical source bytes', rootLane, async t => {
+  const f = await fixture(t)
+  // The actual canonical direct-exec envelope has no runtime cell stamp. The
+  // selector is not evidence: even an equal caller-supplied cell cannot turn
+  // the narrower original-call proof into independent canonical cell identity.
+  f.terminal.terminal.runtime_cell_id = '18'
+  f.request.collection_reconciliations[0]!.terminal = await seal(f.evidenceDirectory, 'terminal.json', f.terminal)
+  await assert.rejects(applyStoppedParticipantRecovery(f.request), /terminal_origin_invalid/)
+  f.terminal.terminal.runtime_cell_id = null
+  f.terminal.terminal.prompt_originating_call_id = '18'
+  f.request.collection_reconciliations[0]!.terminal = await seal(f.evidenceDirectory, 'terminal.json', f.terminal)
+  await assert.rejects(applyStoppedParticipantRecovery(f.request), /terminal_record_join_invalid/)
+  f.terminal.terminal.prompt_originating_call_id = null
+  const output = f.terminal.terminal_output
+  output.raw_json = JSON.stringify([{ type: 'input_text', text: 'A replacement is not the original result.' }])
+  output.bytes = Buffer.byteLength(output.raw_json); output.sha256 = hash(output.raw_json)
+  f.request.collection_reconciliations[0]!.terminal = await seal(f.evidenceDirectory, 'terminal.json', f.terminal)
+  await assert.rejects(applyStoppedParticipantRecovery(f.request), /terminal.*join|terminal.*record|terminal.*binding|canonical.*output/)
+  assert.deepEqual((await f.readState()).state, f.baseline.state)
+  const originalBody = JSON.stringify(asObject(JSON.parse(f.terminal.records[1]!.raw_line).payload).output)
+  output.raw_json = originalBody; output.bytes = Buffer.byteLength(originalBody); output.sha256 = hash(originalBody)
+  f.request.collection_reconciliations[0]!.terminal = await seal(f.evidenceDirectory, 'terminal.json', f.terminal)
+  await fs.promises.appendFile(f.canonicalPath, '{}\n')
+  await assert.rejects(applyStoppedParticipantRecovery(f.request), /canonical.*changed|canonical.*identity|canonical.*source|terminal_source_changed/)
+  assert.equal((await readStoppedParticipantRecovery(f.request)).status, 'not_started')
+})
+
+test('stopped reconciliation requires an unambiguous retained native cell for a direct original-call terminal', rootLane, async t => {
+  const f = await fixture(t)
+  await f.store.update(state => {
+    const execution = state.executions[outputId]!
+    const different = { ...execution.nativeCodeModeCollections[f.collectionKey]!, cellId: '19', pendingOperationId: 'different-pending-poll' }
+    const key = hash(JSON.stringify([different.custodyId, different.turnId, different.callId, different.cellId]))
+    execution.nativeCodeModeCollections[key] = different
+  })
+  f.request.participant_index_sha256 = (await f.readState()).participantIndexSha256
+  await assert.rejects(inspectStoppedParticipantRecovery(f.request), /terminal_collection_identity_ambiguous/)
+  assert.equal((await readStoppedParticipantRecovery(f.request)).status, 'not_started')
+  assert.equal((await f.operations.read(f.pollId, binding(f.outputExecution))).state, 'pending')
+  assert.equal(f.presentations(), 2)
+})
+
+test('stopped reconciliation keeps partial cross-owner publication fenced and resumes the same original operation', rootLane, async t => {
+  const f = await fixture(t)
+  const reconcile = ParticipantStateStore.prototype.reconcileStoppedNativeCustody
+  let interrupted = false
+  const injected = t.mock.method(ParticipantStateStore.prototype, 'reconcileStoppedNativeCustody', async function (
+    this: ParticipantStateStore, input: Parameters<ParticipantStateStore['reconcileStoppedNativeCustody']>[0],
+  ) {
+    await reconcile.call(this, input)
+    if (!interrupted) { interrupted = true; throw new Error('fixture interruption after first physical closure publication') }
+  })
+  await assert.rejects(applyStoppedParticipantRecovery(f.request), /fixture interruption/)
+  injected.mock.restore()
+  const partial = (await f.readState()).state
+  assert.ok(partial.executions[inputId]!.pendingStoppedRecovery)
+  assert.ok(partial.executions[outputId]!.pendingStoppedRecovery)
+  await assert.rejects(validateParticipantRecoveryReferences(partial.executions[inputId]!, f.operations, f.results), /application_pending/)
+  assert.equal((await readStoppedParticipantRecovery(f.request)).status, 'pending')
+  assert.equal((await applyStoppedParticipantRecovery(f.request)).status, 'completed')
+  assert.equal(f.presentations(), 2)
+  assert.equal((await f.operations.read(f.pollId, binding(f.outputExecution))).state, 'pending')
+  assert.deepEqual((await f.readState()).state.executions[inputId]!.lastNativeState, f.inputExecution.lastNativeState)
+})
+
+for (const boundary of ['execution', 'recovery'] as const) {
+  test(`stopped reconciliation resumes ${boundary} result publication without replacing original receipt bytes`, rootLane, async t => {
+    const f = await fixture(t)
+    const retain = ParticipantResultCustody.prototype.retain
+    let interrupted = false, retainedDigest: string | undefined
+    const schema = boundary === 'execution' ? 'workstation_control.rh_stopped_participant_execution_receipt.v1'
+      : 'workstation_control.rh_stopped_participant_recovery_receipt.v1'
+    const injected = t.mock.method(ParticipantResultCustody.prototype, 'retain', async function (
+      this: ParticipantResultCustody, value: JsonObject, caller: ParticipantBinding, operationId: string,
+    ) {
+      const retained = await retain.call(this, value, caller, operationId)
+      if (value.schema_version === schema && !interrupted) {
+        interrupted = true; retainedDigest = retained.payloadSha256
+        throw new Error(`fixture interruption after ${boundary} response bytes before completion marker`)
+      }
+      return retained
+    })
+    await assert.rejects(applyStoppedParticipantRecovery(f.request), /fixture interruption/)
+    injected.mock.restore()
+    assert.equal((await readStoppedParticipantRecovery(f.request)).status, 'pending')
+    assert.equal((await applyStoppedParticipantRecovery(f.request)).status, 'completed')
+    const ownerId = boundary === 'execution' ? `${f.request.operation_id}:execution:${inputId}` : f.request.operation_id
+    const original = await f.operations.read(ownerId, binding(f.inputExecution))
+    assert.equal(original.state, 'completed')
+    assert.equal(hash(JSON.stringify(original.response)), retainedDigest)
+    assert.equal(f.presentations(), 2)
+    assert.deepEqual((await f.readState()).state.executions[outputId]!.lastNativeState, f.outputExecution.lastNativeState)
+  })
+}
+
+test('stopped recovery references reject forged references and damaged retained evidence', rootLane, async t => {
+  const f = await fixture(t)
+  await applyStoppedParticipantRecovery(f.request)
+  const current = (await f.readState()).state.executions[outputId]!
+  const forged = structuredClone(current)
+  const provenance = forged.closedNativeCustodyRecovery![forged.nativeCustodyId!]!
+  provenance.recovery.evidence.payloadSha256 = 'a'.repeat(64)
+  await assert.rejects(validateParticipantRecoveryReferences(forged, f.operations, f.results), /evidence|receipt|payload|identity/i)
+  await validateParticipantRecoveryReferences(current, f.operations, f.results)
+  const evidence = current.closedNativeCustodyRecovery![current.nativeCustodyId!]!.recovery.evidence
+  const ownerKey = hash(JSON.stringify([current.participantId, current.executionId, current.nativeThreadId]))
+  const evidencePath = path.join(f.runtime, 'participant-results', ownerKey, `${evidence.handle}.json-page`)
+  const bytes = await fs.promises.readFile(evidencePath)
+  bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1
+  await fs.promises.writeFile(evidencePath, bytes)
+  await assert.rejects(validateParticipantRecoveryReferences(current, f.operations, f.results), /result|custody|payload|identity|page/i)
+})
+
+test('stopped reconciliation retains actual unavailable post-exit diagnostics while rejecting changed custody facts', rootLane, async t => {
+  const f = await fixture(t)
+  const diagnostics = new Map<string, JsonObject>()
+  for (const original of [f.inputExecution, f.outputExecution]) {
+    diagnostics.set(original.executionId, { ...structuredClone(asObject(original.lastNativeState!.participant)),
+      observedAt: new Date().toISOString(), freshness: 'cached', control: null,
+      readErrors: [{ source: 'control', reason: 'original_native_process_exited' }] })
+  }
+  const updateActual = async (change?: (diagnostic: JsonObject) => void) => {
+    await f.store.update(state => {
+      for (const [id, diagnostic] of diagnostics) {
+        const current = state.executions[id]!
+        current.lastNativeState = structuredClone(diagnostic)
+        current.phase = 'unknown'
+        current.failure = { error_class: 'native_process_exited', outcome: 'unresolved' }
+      }
+      if (change) change(state.executions[inputId]!.lastNativeState!)
+    })
+    f.request.participant_index_sha256 = (await f.readState()).participantIndexSha256
+    f.after.observed_at = new Date().toISOString()
+    f.request.evidence.processes_after = await seal(f.evidenceDirectory, 'after.json', f.after)
+  }
+  await updateActual()
+  assert.equal((await inspectStoppedParticipantRecovery(f.request)).status, 'ready')
+  // The preclose status remains the separately sealed, fresh held observation.
+  assert.equal(asObject(f.status.result.host.participants.executions[0]!.lastNativeState!.participant).freshness, 'fresh')
+  await updateActual(diagnostic => { (diagnostic.commands as JsonObject[])[0]!.exitCode = 17 })
+  await assert.rejects(inspectStoppedParticipantRecovery(f.request), /participant_binding_changed/)
+  await updateActual(diagnostic => { diagnostic.uncertainInputs = [] })
+  await assert.rejects(inspectStoppedParticipantRecovery(f.request), /participant_binding_changed/)
+  assert.equal((await readStoppedParticipantRecovery(f.request)).status, 'not_started')
+  await updateActual()
+  const before = (await f.readState()).state
+  assert.equal((await applyStoppedParticipantRecovery(f.request)).status, 'completed')
+  const after = (await f.readState()).state
+  for (const id of [inputId, outputId]) {
+    const execution = after.executions[id]!
+    assert.deepEqual(execution.lastNativeState, before.executions[id]!.lastNativeState)
+    assert.deepEqual(execution.failure, before.executions[id]!.failure)
+    assert.equal(execution.phase, 'unknown')
+    assert.equal(execution.lastNativeState!.freshness, 'cached')
+    assert.equal(execution.lastNativeState!.control, null)
+    await validateParticipantRecoveryReferences(execution, f.operations, f.results)
+  }
+  assert.equal((await readStoppedParticipantControl(path.join(f.runtime, 'participant-control'),
+    { mission_id: f.request.mission_id, release_sha: release, workspace_root: f.request.workspace_root }, pauseId)).operation.state, 'pending')
+  assert.equal(f.presentations(), 2)
+})

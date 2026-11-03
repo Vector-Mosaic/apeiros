@@ -10,9 +10,13 @@ import type { MissionHostConfig } from './config.js'
 import type { JsonObject, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
 import { ParticipantMissionHost, participantGoalObjective, type ParticipantBoundaryCallbacks, type ParticipantNativeExecution, type ParticipantOperationalControl, type ParticipantToolOwners } from './participant-host.js'
-import { ParticipantStateStore, type ParticipantExecutionRecord } from './participant-state.js'
+import { ParticipantStateStore, participantRequestBindingMetadata, type ParticipantExecutionRecord, type ParticipantClosedNativeCustody,
+  type ParticipantCodeModeCollection, type ParticipantRecoveryReference } from './participant-state.js'
+import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
+import { ParticipantCommunications, ParticipantRecordDirectory, participantDigest,
+  type ParticipantCommunication, type ParticipantCommunicationOwners } from './participant-communications.js'
 import { ParticipantControl } from './participant-control.js'
-import { participantInstructionLayout } from './participant-instructions.js'
+import { participantInstructionLayout, resolveParticipantInstructions } from './participant-instructions.js'
 import { planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantCalculations, type CalculationOwners } from './participant-calculations.js'
 import { createParticipantCalculationStop } from './participant-runtime.js'
@@ -61,6 +65,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
   const calls: Array<{ operation: string; execution: string }> = []
   const directionDeliveries = new Map<string, JsonObject>()
   const bound = new Set<string>()
+  const restoredCustodies = new Map<string, Array<{ threadId: string; closed: ParticipantClosedNativeCustody[]; priorCustodyId: string | null }>>()
   const nativeFaults = new Map<string, { beforeRecoveryBinding?: Error; afterRecoveryBinding?: Error; stop?: Error;
     beforeNativeStart?: () => Promise<void> }>()
   let semanticCalls = 0
@@ -95,7 +100,11 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       bound.delete(id)
     },
     waitForFatalBoundaryFence: async () => undefined,
-    restoreClosedManagedCustody: () => undefined,
+    restoreClosedManagedCustody: (threadId: string, closed: readonly ParticipantClosedNativeCustody[], priorCustodyId: string | null = null) => {
+      const original = restoredCustodies.get(id) ?? []
+      original.push({ threadId, closed: structuredClone([...closed]), priorCustodyId })
+      restoredCustodies.set(id, original)
+    },
     startManagedParticipant: async (request: ManagedParticipantRequest) => {
       assert.equal(request.executionId, id)
       live.set(id, nativeState(id, request))
@@ -198,7 +207,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     const deadline = Date.now() + 3000
     while (!predicate()) { if (Date.now() >= deadline) throw new Error('fixture state did not arrive'); await new Promise(resolve => setTimeout(resolve, 5)) }
   }
-  return { directory, config, store, rows, callbacks, live, calls, bound, nativeFaults, directionDeliveries, bridge, host, createHost, add, waitFor,
+  return { directory, config, store, rows, callbacks, live, calls, bound, nativeFaults, directionDeliveries, restoredCustodies, bridge, host, createHost, add, waitFor,
     get semanticCalls() { return semanticCalls }, loseSemanticReply() { semanticFailure = true },
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
@@ -962,6 +971,363 @@ async function retainClosedSuspendedExecution(h: Awaited<ReturnType<typeof harne
   })
   return structuredClone(h.store.snapshot().executions[id]!)
 }
+
+const incidentPause = 'feedface-f582-460a-a4c0-a470e95cf2a2'
+const incidentCollectionKey = '90224276f4d2ca97e7cd5a0d9602e62173ced7177c8d4d45a46dd2e9a9f2a668'
+const incidentPoll = 'e2a0b5cbdf02678754590cca32bfed5cb602062b5423d58cbc54c562f266a1a6'
+
+/** The two retained operational envelopes from stop-status04. Scientific inputs
+ * are fixture text; parked/uncertain/pending facts retain their actual shapes. */
+async function retainColdHistoricalExecution(h: Awaited<ReturnType<typeof harness>>, kind: 'input' | 'output') {
+  const input = kind === 'input'
+  const id = input ? 'feedface-8c9a-42a6-b1dc-782dfcb0b137' : 'feedface-2e9e-4855-b1bf-ebdb583c39ee'
+  const threadId = input ? 'feedface-f20f-704b-8f4e-edc225725627' : 'feedface-7e58-7af8-a847-ed1d2fc56dc6'
+  const turnId = input ? 'feedface-9b19-7281-85e0-6f3d080a2e44' : 'feedface-cf10-790c-92f5-d79bb40f792a'
+  const custodyId = input ? 'feedface-9551-4aed-b1e3-4dafa33b6686' : 'feedface-1428-4019-ab4b-825cbd7ea4ae'
+  await h.add(id, 'mission.role1', 'researcher', 'fixture-assignment-' + kind)
+  const commands = (input ? [
+    ['exec-feedface-85e7-4c49-a9d7-e7e2461de026', '66450'],
+    ['exec-feedface-ff7f-46fb-9d39-d09711c013ae', '29795'],
+  ] : [['exec-feedface-513d-4836-a74f-08458a4ee104', '38401']]).map(([itemId, processId]) => ({
+    itemId: itemId!, processId: processId!, turnId, status: 'completed' as const, exitCode: 0, descendantStatus: 'settled' as const,
+  }))
+  const uncertainInputs = input ? [
+    '1dc2b8bdcbb792aeaa30adef911c9265bff56368a947f17daa30fb6d1d47a136',
+    '714303c845c81f40c86f1516620d098569e70829771a49110e0521bafc9b835f',
+  ] : []
+  const head: ParticipantCodeModeCollection = { custodyId, turnId, callId: 'call_cace63ee502e43f0b4d85df6f2e06823', cellId: '18',
+    ordinal: 0, pendingOperationId: incidentPoll, lastRetainedOperationId: null, collected: false }
+  const participant = { activeTurnId: turnId, commandCoverage: 'connection_lifetime', commands,
+    control: { activeInference: 0, activeOwnerOperations: 0, admittedToolCalls: [], admittedTools: 0, blockedTools: 1,
+      commandSequence: commands.length, custodyId, executionId: id, held: true, unresolvedCodeModeExecutions: [], waitingInference: 1 },
+    executionId: id, freshness: 'fresh', goalStatus: 'paused', latestTurn: { id: turnId, status: 'inProgress' },
+    lifecycle: input ? 'parking' : 'suspended', mode: 'goal', observedAt: input ? '2026-11-03T00:19:03.316Z' : '2026-11-03T00:19:03.329Z',
+    pendingOwnerOperations: 0, readErrors: [], threadId, threadStatus: { activeFlags: [], type: 'active' }, uncertainInputs }
+  await h.store.update(state => {
+    const execution = state.executions[id]!
+    execution.phase = 'suspending'
+    execution.nativeThreadId = threadId
+    execution.nativeCustodyId = custodyId
+    execution.nativeCodeModeCollections = input ? {} : { [incidentCollectionKey]: head }
+    execution.lastNativeState = { calculations: { calculations: [], command_coverage: 'connection_lifetime',
+      observed_at: input ? '2026-11-03T00:19:03.306Z' : '2026-11-03T00:19:03.311Z', status: 'ready', unregistered_pending_commands: [] },
+    nativeOutputs: { execution_id: id, pending: input ? [] : [{ collection_key: incidentCollectionKey,
+      operation_id: incidentPoll, reason: 'original_collection_outcome_unknown' }], receipts: [], status: input ? 'ready' : 'pending' },
+    participant, pause_operation_id: incidentPause, state: input ? 'retained_execution' : 'parked' }
+  })
+  const original = structuredClone(h.store.snapshot().executions[id]!)
+  const live = nativeState(id, original.request)
+  h.live.set(id, { ...live, threadId, goal: { ...live.goal!, threadId, status: 'paused' },
+    activeTurnId: turnId, latestTurn: { id: turnId, status: 'inProgress' } as ManagedParticipantState['latestTurn'],
+    lifecycle: 'parking', control: { ...live.control!, held: true, blockedTools: 1, waitingInference: 1 } })
+  return { original, commands, inputDeliveryIds: uncertainInputs, head: input ? null : head }
+}
+
+/** Seed the already-verified owner boundary, using real private result,
+ * operation, communication and split-state stores. The stopped-owner suite
+ * separately qualifies canonical/process proof construction. */
+async function publishColdRecoveryFixture(h: Awaited<ReturnType<typeof harness>>,
+  values: Array<Awaited<ReturnType<typeof retainColdHistoricalExecution>>>, completeMaster = true, misbindHeldSnapshot = false) {
+  const results = new ParticipantResultCustody(path.join(h.directory, 'participant-results'))
+  const operations = new ParticipantOperationCustody(path.join(h.directory, 'participant-operations'), results)
+  const noEffects = async (): Promise<never> => { throw new Error('cold Host fixture cannot perform native or scientific work') }
+  const communicationOwners: ParticipantCommunicationOwners = { authorize: noEffects, resolve: noEffects, present: noEffects, reconcile: noEffects }
+  const communications = new ParticipantCommunications(path.join(h.directory, 'participant-communications'), communicationOwners)
+  const records = new ParticipantRecordDirectory<ParticipantCommunication>(path.join(h.directory, 'participant-communications'), 'communication')
+  const hash = (value: string) => createHash('sha256').update(value).digest('hex')
+  const owner = (execution: ParticipantExecutionRecord) => ({ participantId: execution.participantId,
+    executionId: execution.executionId, nativeThreadId: execution.nativeThreadId! })
+  const anchor = owner(values[0]!.original)
+  const evidenceRef = { path: path.join(h.directory, 'fixture-already-retained-evidence.json'), sha256: hash('fixture retained evidence') }
+  const inputOriginals = new Map<string, Array<{ messageId: string; attempt: ParticipantCommunication['deliveries'][number] }>>()
+  for (const value of values) {
+    const retained: Array<{ messageId: string; attempt: ParticipantCommunication['deliveries'][number] }> = []
+    for (const [index, deliveryId] of value.inputDeliveryIds.entries()) {
+      const author = { owner: 'fixture-owner', operation_id: 'fixture-original-message-' + index }
+      const messageId = participantDigest(author)
+      const body = 'Fixture correction remains due; this is not scientific certification.'
+      const target = { kind: 'participant' as const, id: value.original.participantId }
+      const attention = 'next_input' as const
+      const references: unknown[] = []
+      const attempt: ParticipantCommunication['deliveries'][number] = { delivery_id: deliveryId,
+        target: { ...owner(value.original), acceptsInput: true }, attempted_at: `2026-11-02T23:26:${index === 0 ? '00' : '32'}.000Z`,
+        presentation: body, outcome: { state: 'uncertain', reason: 'presentation_reply_unavailable' } }
+      const message: ParticipantCommunication = { schema_version: 1, message_id: messageId, operation_id: author.operation_id,
+        body_digest: participantDigest({ author, target, body, attention, references }), author, target, body, attention, references,
+        created_at: attempt.attempted_at, awaiting_current_recipient: true, deliveries: [attempt], attention_notes: [] }
+      await records.save(messageId, message)
+      retained.push({ messageId, attempt })
+    }
+    inputOriginals.set(value.original.executionId, retained)
+    if (value.head) {
+      await operations.begin(incidentPoll, owner(value.original), { tool: 'host_code_mode_collection',
+        source: { kind: 'host_native_execution_observation', execution_id: value.original.executionId,
+          native_thread_id: value.original.nativeThreadId, custody_id: value.original.nativeCustodyId },
+        operation: { operationId: incidentPoll, action: 'poll', custodyId: value.head.custodyId,
+          turnId: value.head.turnId, callId: value.head.callId, cellId: value.head.cellId } })
+    }
+  }
+  const initialIndex = await h.store.readStoppedRecoveryState()
+  const masterId = 'fixture-stopped-recovery'
+  const originalPause = { operation_id: incidentPause, revision: 12, state_sha256: hash('fixture original pause state'), operation_sha256: hash('fixture original pause operation') }
+  const pauseProof = { ...originalPause, state: 'pending' }
+  const masterRequest = { schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1',
+    operation_id: masterId, mission_id: 'mission', release_sha: 'a'.repeat(40), workspace_root: h.config.repoRoot,
+    runtime_dir: h.directory, participant_index_sha256: initialIndex.participantIndexSha256, anchor_execution_id: anchor.executionId,
+    original_pause: originalPause, evidence: { status: evidenceRef, processes_before: evidenceRef, processes_after: evidenceRef, observations: evidenceRef },
+    input_reconciliations: values.flatMap(value => inputOriginals.get(value.original.executionId)!.map(({ messageId, attempt }, index) => ({
+      executionId: value.original.executionId, messageId, deliveryId: attempt.delivery_id, attemptIndex: 0,
+      expectedAttemptSha256: participantDigest(attempt), presentationSha256: hash(attempt.presentation!),
+      rejection: { requestSequence: index === 0 ? 43406 : 43487, responseSequence: index === 0 ? 43407 : 43488, error: evidenceRef },
+    }))), collection_reconciliations: values.flatMap(value => value.head ? [{ executionId: value.original.executionId,
+      collectionKey: incidentCollectionKey, expectedHead: value.head, rejection: { requestSequence: 63266, responseSequence: 63267, error: evidenceRef }, terminal: evidenceRef }] : []) }
+  const master = await operations.begin(masterId, anchor, masterRequest)
+  const retained = new Map<string, ParticipantRecoveryReference>()
+  for (const value of values) {
+    const execution = value.original, caller = owner(execution), childId = masterId + ':execution:' + execution.executionId
+    const childRequest = { schema_version: 'workstation_control.rh_stopped_participant_execution_request.v1', operation_id: childId,
+      master_operation_id: masterId, master_request_digest: master.requestDigest, master_binding: anchor, mission_id: 'mission',
+      execution_id: execution.executionId, native_thread_id: execution.nativeThreadId, native_custody_id: execution.nativeCustodyId,
+      baseline: execution }
+    const child = await operations.begin(childId, caller, childRequest)
+    const closed: ParticipantClosedNativeCustody = { custodyId: execution.nativeCustodyId!, executionId: execution.executionId,
+      nativeThreadId: execution.nativeThreadId!, closedAt: '2026-11-03T00:32:00.000Z', finalCommandSequence: value.commands.length,
+      commands: value.commands }
+    const inputs = inputOriginals.get(execution.executionId)!
+    const terminalResultSha256 = hash('fixture exact canonical terminal response')
+    const originalPoll = value.head ? await operations.read(incidentPoll, caller) : null
+    const originals: JsonObject[] = [
+      ...inputs.map(({ messageId, attempt }) => ({ kind: 'prepare_not_admitted', message_id: messageId, delivery_id: attempt.delivery_id,
+        attempt_index: 0, attempt, negative: { fixture: 'exact PREPARE rejection was retained by the stopped owner' } })),
+      ...(value.head ? [{ kind: 'collection_not_admitted_terminal_preserved', collection_key: incidentCollectionKey,
+        original_operation: originalPoll, terminal: { terminal_output: { sha256: terminalResultSha256 } } }] : []),
+      { kind: 'external_physical_closure', closed, held_native_snapshot: execution.lastNativeState!.participant,
+        held_status_execution: { ...execution, ...(misbindHeldSnapshot ? { nativeThreadId: 'another-retained-native-thread' } : {}),
+          requestBindingMetadata: participantRequestBindingMetadata(execution.request) },
+        before: { fixture: 'held native identities' }, after: { fixture: 'exact process closure' } },
+    ]
+    const proof = await results.retain({ schema_version: 'workstation_control.rh_stopped_participant_recovery_evidence.v1',
+      master_operation_id: masterId, master_request_digest: master.requestDigest, execution_id: execution.executionId,
+      original_pause: pauseProof, originals }, caller, childId + ':evidence')
+    const recovery: ParticipantRecoveryReference = { operationId: childId, requestDigest: child.requestDigest, evidence: proof }
+    retained.set(execution.executionId, recovery)
+    await h.store.markStoppedRecoveryPending(execution.executionId, recovery)
+    for (const { messageId, attempt } of inputs) await communications.reconcileStoppedPreparation({ messageId,
+      deliveryId: attempt.delivery_id, attemptIndex: 0, executionId: execution.executionId, nativeThreadId: execution.nativeThreadId!,
+      expectedAttemptSha256: participantDigest(attempt), presentationSha256: hash(attempt.presentation!), recovery })
+    if (value.head) await h.store.reconcileStoppedCollection({ executionId: execution.executionId, collectionKey: incidentCollectionKey,
+      expectedHead: value.head, resolution: { kind: 'not_admitted_terminal_preserved', originalOperationId: incidentPoll, terminalResultSha256, recovery } })
+    await h.store.reconcileStoppedNativeCustody({ executionId: execution.executionId, nativeThreadId: execution.nativeThreadId!,
+      custodyId: execution.nativeCustodyId!, closed, recovery })
+    await operations.complete(childId, caller, childRequest, { schema_version: 'workstation_control.rh_stopped_participant_execution_receipt.v1',
+      operation_id: childId, request_digest: child.requestDigest, master_operation_id: masterId, master_request_digest: master.requestDigest,
+      execution_id: execution.executionId, native_thread_id: execution.nativeThreadId, native_custody_id: execution.nativeCustodyId,
+      recovery, closed, input_delivery_ids: value.inputDeliveryIds, collection_keys: value.head ? [incidentCollectionKey] : [], participant_quiescence: null })
+    await h.store.clearStoppedRecoveryPending(execution.executionId, recovery)
+  }
+  const current = await h.store.readStoppedRecoveryState()
+  const masterReceipt = { schema_version: 'workstation_control.rh_stopped_participant_recovery_receipt.v1', operation_id: masterId,
+    mission_id: 'mission', release_sha: masterRequest.release_sha, workspace_root: h.config.repoRoot, runtime_dir: h.directory,
+    request_digest: master.requestDigest, participant_quiescence: null, original_pause: pauseProof,
+    initial_index_sha256: initialIndex.participantIndexSha256, resulting_index_sha256: current.participantIndexSha256,
+    execution_ids: Object.keys(current.state.executions).sort(), recovered_execution_ids: values.map(value => value.original.executionId).sort() }
+  if (completeMaster) await operations.complete(masterId, anchor, masterRequest, masterReceipt)
+  return { operations, results, communications, records, references: retained, masterRequest, masterReceipt, anchor, inputOriginals,
+    completeMaster: () => operations.complete(masterId, anchor, masterRequest, masterReceipt) }
+}
+
+test('an unfinished stopped-recovery publication prevents Host and native admission without rewriting historical uncertainty', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  try {
+    const input = await retainColdHistoricalExecution(h, 'input')
+    const reference: ParticipantRecoveryReference = { operationId: 'unfinished-cold-recovery', requestDigest: 'a'.repeat(64),
+      evidence: { handle: 'result.' + 'b'.repeat(64), operationId: 'unfinished-cold-recovery:evidence', payloadSha256: 'c'.repeat(64), totalBytes: 100 } }
+    await h.store.markStoppedRecoveryPending(input.original.executionId, reference)
+    let admissions = 0
+    h.bridge.admitParticipantRuntime = async () => { admissions++; throw new Error('runtime admission must not happen') }
+    await assert.rejects(h.host.initialize(), /stopped_recovery_application_pending/)
+    assert.equal(admissions, 0)
+    assert.deepEqual(h.calls, [])
+    assert.deepEqual(h.store.snapshot().executions[input.original.executionId]!.lastNativeState, input.original.lastNativeState)
+    assert.deepEqual(h.store.snapshot().executions[input.original.executionId]!.request, input.original.request)
+    assert.deepEqual((await new ParticipantStateStore(h.store.filename, 'mission').load()).executions[input.original.executionId]!.pendingStoppedRecovery, reference)
+  } finally { await h.cleanup() }
+})
+
+test('a stopped-recovery fence appearing after initialization still prevents a new native process', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  try {
+    const input = await retainColdHistoricalExecution(h, 'input')
+    await h.host.initialize()
+    const reference: ParticipantRecoveryReference = { operationId: 'later-cold-recovery', requestDigest: 'a'.repeat(64),
+      evidence: { handle: 'result.' + 'b'.repeat(64), operationId: 'later-cold-recovery:evidence', payloadSha256: 'c'.repeat(64), totalBytes: 100 } }
+    await h.store.markStoppedRecoveryPending(input.original.executionId, reference)
+    const owner = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void> }
+    await assert.rejects(owner.startExecution(input.original, true, true), /stopped_recovery_application_pending/)
+    assert.deepEqual(h.calls, [])
+    assert.equal(h.host.boundaryForExecution(input.original.executionId), null)
+    assert.deepEqual(h.store.snapshot().executions[input.original.executionId]!.lastNativeState, input.original.lastNativeState)
+  } finally { await h.cleanup() }
+})
+
+test('completed cold recovery retains historical input and output uncertainty until fresh held recovery and separate resume', async () => {
+  let restricted = true
+  const h = await harness(async callback => callback(), async callback => callback(), () => restricted)
+  try {
+    const inputs = await retainColdHistoricalExecution(h, 'input')
+    const output = await retainColdHistoricalExecution(h, 'output')
+    const values = [inputs, output]
+    const evidence = await publishColdRecoveryFixture(h, values)
+    const originalPoll = await evidence.operations.read(incidentPoll, { participantId: output.original.participantId,
+      executionId: output.original.executionId, nativeThreadId: output.original.nativeThreadId! })
+    assert.equal(originalPoll.state, 'pending')
+    await h.host.initialize()
+    assert.equal(h.calls.length, 0, 'initialization of complete cold custody does not start research')
+    const owner = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+      resumeExistingExecution(record: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void> }
+    for (const value of values) {
+      const id = value.original.executionId
+      assert.deepEqual(h.host.lookupExecution(id)!.lastNativeState, value.original.lastNativeState,
+        'external physical closure never substitutes a synthetic parked or ready snapshot')
+      await owner.startExecution(h.host.lookupExecution(id)!, true, true)
+      const execution = h.host.lookupExecution(id)!
+      assert.equal(execution.nativeThreadId, value.original.nativeThreadId)
+      assert.notEqual(execution.nativeCustodyId, value.original.nativeCustodyId, 'the fresh Session has distinct custody')
+      assert.deepEqual(execution.request, value.original.request)
+      assert.equal(execution.originalOperationId, value.original.originalOperationId)
+      assert.equal(execution.phase, 'suspending')
+      assert.equal(h.live.get(id)!.goal?.status, 'paused')
+      assert.equal(h.live.get(id)!.control!.held, true)
+      const restored = h.restoredCustodies.get(id)!
+      assert.equal(restored.length, 1)
+      assert.equal(restored[0]!.threadId, value.original.nativeThreadId)
+      assert.equal(restored[0]!.priorCustodyId, value.original.nativeCustodyId)
+      assert.deepEqual(restored[0]!.closed[0]!.commands, value.commands)
+      await owner.resumeExistingExecution(execution, h.host.boundaryForExecution(id)!)
+    }
+    assert.equal(h.calls.some(call => ['activate', 'release-native'].includes(call.operation)), false)
+    assert.equal((await h.host.pause('operator_stop', incidentPause)).status, 'stopped', 'the original pause is completed by its ordinary live owner')
+    for (const value of values) {
+      const reference = evidence.references.get(value.original.executionId)!
+      const proof = await evidence.results.readComplete(reference.evidence.handle, { participantId: value.original.participantId,
+        executionId: value.original.executionId, nativeThreadId: value.original.nativeThreadId! }, reference.evidence.payloadSha256)
+      const closure = (proof.originals as JsonObject[]).find(original => original.kind === 'external_physical_closure')!
+      assert.deepEqual(closure.held_native_snapshot, value.original.lastNativeState!.participant,
+        'the retained original evidence survives later genuine readbacks')
+    }
+    const head = h.host.lookupExecution(output.original.executionId)!.nativeCodeModeCollections[incidentCollectionKey]!
+    assert.equal(head.collected, false)
+    assert.equal(head.pendingOperationId, incidentPoll)
+    assert.equal(head.resolution?.kind, 'not_admitted_terminal_preserved')
+    assert.deepEqual(await evidence.operations.read(incidentPoll, { participantId: output.original.participantId,
+      executionId: output.original.executionId, nativeThreadId: output.original.nativeThreadId! }), originalPoll)
+    assert.equal((await h.host.prepareResume()).status, 'ready')
+    assert.equal(h.calls.some(call => call.operation === 'activate'), false)
+    restricted = false
+    for (const value of values) await owner.resumeExistingExecution(h.host.lookupExecution(value.original.executionId)!,
+      h.host.boundaryForExecution(value.original.executionId)!)
+    assert.equal(h.calls.filter(call => call.operation === 'activate').length, 2)
+    for (const value of values) assert.equal(h.host.lookupExecution(value.original.executionId)!.phase, 'running')
+    restricted = true
+    await h.host.pause('operator_stop', 'fixture-close-after-separate-resume')
+    await h.host.close()
+  } finally { await h.cleanup() }
+})
+
+test('cold closure preserves the exact 042 and 63c1 unfinished envelopes through a new preflight failure', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  try {
+    const values = [await retainColdHistoricalExecution(h, 'input'), await retainColdHistoricalExecution(h, 'output')]
+    await publishColdRecoveryFixture(h, values)
+    for (const value of values) h.nativeFaults.set(value.original.executionId, {
+      beforeRecoveryBinding: new ManagedParticipantRecoveryPreflightError(new Error('fixture fresh Goal lookup unavailable')) })
+    await h.host.initialize()
+    const owner = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void> }
+    for (const value of values) {
+      await owner.startExecution(h.host.lookupExecution(value.original.executionId)!, true, true)
+      const retained = h.host.lookupExecution(value.original.executionId)!
+      assert.equal(retained.phase, 'suspended', 'physical closure does not depend on pretending the old pause finished')
+      assert.equal(retained.nativeCustodyId, value.original.nativeCustodyId)
+      assert.deepEqual(retained.lastNativeState, value.original.lastNativeState)
+      assert.deepEqual(retained.request, value.original.request)
+    }
+    assert.equal(h.calls.some(call => ['activate', 'hold-native', 'park-native', 'bind_materialization'].includes(call.operation)), false)
+    const paused = await h.host.pause('operator_stop', incidentPause)
+    assert.equal(paused.status, 'stopped')
+    const output = (paused.participants as JsonObject[]).find(value => value.execution_id === values[1]!.original.executionId)!
+    assert.equal(output.native_output_settled, true)
+    assert.equal(output.native_output_collected, false, 'separate preservation never becomes an old poll acknowledgement')
+    assert.equal((await h.host.prepareResume()).status, 'pending', 'failed fresh preflight is still a visible recovery requirement')
+    for (const value of values) assert.deepEqual(h.host.lookupExecution(value.original.executionId)!.lastNativeState, value.original.lastNativeState)
+    await h.host.close()
+  } finally { await h.cleanup() }
+})
+
+test('completed child closures cannot admit native recovery before the master result is durably complete', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  try {
+    const output = await retainColdHistoricalExecution(h, 'output')
+    const proof = await publishColdRecoveryFixture(h, [output], false)
+    let admissions = 0
+    const admit = h.bridge.admitParticipantRuntime.bind(h.bridge)
+    h.bridge.admitParticipantRuntime = async (...args) => { admissions++; return admit(...args) }
+    await assert.rejects(h.host.initialize(), /stopped_recovery_master_receipt_incomplete/)
+    assert.equal(admissions, 0)
+    assert.deepEqual(h.calls, [])
+    assert.deepEqual(h.host.lookupExecution(output.original.executionId)!.lastNativeState, output.original.lastNativeState)
+    await proof.completeMaster()
+    await h.host.initialize()
+    assert.equal(admissions, 1)
+    assert.deepEqual(h.calls, [])
+  } finally { await h.cleanup() }
+})
+
+test('a completed recovery receipt with a forged held thread binding cannot admit the Host', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  try {
+    const output = await retainColdHistoricalExecution(h, 'output')
+    await publishColdRecoveryFixture(h, [output], true, true)
+    let admissions = 0
+    h.bridge.admitParticipantRuntime = async () => { admissions++; throw new Error('forged custody cannot reach runtime admission') }
+    await assert.rejects(h.host.initialize(), /stopped_recovery_participant_binding_changed/)
+    assert.equal(admissions, 0)
+    assert.deepEqual(h.calls, [])
+    assert.deepEqual(h.host.lookupExecution(output.original.executionId)!.lastNativeState, output.original.lastNativeState)
+  } finally { await h.cleanup() }
+})
+
+test('cold recovery permits only the genuine equal-content instruction rebind while keeping original proof and purpose', async () => {
+  const h = await harness(async callback => callback(), async callback => callback(), () => true)
+  try {
+    const output = await retainColdHistoricalExecution(h, 'output')
+    const previousRoot = path.join(h.directory, 'previous-release')
+    await fs.promises.cp(h.config.repoRoot, previousRoot, { recursive: true })
+    const originalScientificInstructions = output.original.request.developerInstructions
+    const previousInstructions = resolveParticipantInstructions(previousRoot, output.original.role)
+    const selectedInstructions = resolveParticipantInstructions(h.config.repoRoot, output.original.role)
+    await h.store.update(state => { state.executions[output.original.executionId]!.request = {
+      ...state.executions[output.original.executionId]!.request,
+      developerInstructions: [...previousInstructions.roleInstructions, originalScientificInstructions].join('\n'),
+      instructionHierarchy: previousInstructions.instructionHierarchy } })
+    output.original = structuredClone(h.store.snapshot().executions[output.original.executionId]!)
+    const proof = await publishColdRecoveryFixture(h, [output])
+    await h.host.initialize()
+    const owner = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void> }
+    await owner.startExecution(h.host.lookupExecution(output.original.executionId)!, true, true)
+    const retained = h.host.lookupExecution(output.original.executionId)!
+    assert.equal(retained.failure, null)
+    assert.deepEqual(retained.request, { ...output.original.request,
+      developerInstructions: [...selectedInstructions.roleInstructions, originalScientificInstructions].join('\n'),
+      instructionHierarchy: selectedInstructions.instructionHierarchy })
+    assert.equal(h.calls.some(call => call.operation === 'activate'), false)
+    const reference = proof.references.get(output.original.executionId)!
+    const original = await proof.operations.read(reference.operationId, { participantId: output.original.participantId,
+      executionId: output.original.executionId, nativeThreadId: output.original.nativeThreadId! })
+    assert.deepEqual((original.request as { baseline: ParticipantExecutionRecord }).baseline.request, output.original.request)
+    await h.host.pause('operator_stop', incidentPause)
+    await h.host.close()
+  } finally { await h.cleanup() }
+})
 
 test('retained recovery persists equal-content release rebinding before native startup without rebuilding science', async () => {
   const h = await harness(async callback => callback(), async callback => callback(), () => true)

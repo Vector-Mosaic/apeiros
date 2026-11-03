@@ -21,8 +21,9 @@ import type { ParticipantNotifications } from './participant-notifications.js'
 import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './participant-directions.js'
 import { ParticipantOperationCustody, ParticipantResultCustody, type ParticipantOperationState } from './participant-results.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
+import { validateParticipantRecoveryReferences } from './participant-stopped-recovery.js'
 import {
-  ParticipantStateStore, participantRequestBindingMetadata, type ParticipantExecutionRecord, type ParticipantRole, type ParticipantClosedNativeCustody,
+  ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled, type ParticipantExecutionRecord, type ParticipantRole, type ParticipantClosedNativeCustody,
 } from './participant-state.js'
 
 type RecordRead = { record_kind: string; record_id: string; revision: number; payload_digest: string; document: JsonObject }
@@ -146,6 +147,16 @@ function retainedClosedParkedCustody(execution: ParticipantExecutionRecord): boo
   const participant = record(stopped?.participant)
   const control = record(participant?.control)
   const empty = (value: unknown) => Array.isArray(value) && value.length === 0
+  // initialize() has validated the completed recovery operation before native
+  // admission. This basis is an actual externally closed, preserved Session,
+  // not a rewritten historical parked readback. A new preflight failure must
+  // not erase that closed custody merely because the old pause was unfinished.
+  const recovered = execution.nativeCustodyId === null ? undefined
+    : execution.closedNativeCustodyRecovery?.[execution.nativeCustodyId]
+  if (recovered?.kind === 'external_containment_reconciled'
+      && execution.nativeThreadId !== null && closed?.executionId === execution.executionId
+      && closed.nativeThreadId === execution.nativeThreadId && closed.custodyId === execution.nativeCustodyId
+      && !execution.pendingStoppedRecovery && Object.values(execution.nativeCodeModeCollections).every(isCollectionSettled)) return true
   // A failed hold can leave phase=suspending without changing the already
   // parked original. Conversely, a phase label alone is not native custody.
   return execution.nativeThreadId !== null && closed?.executionId === execution.executionId
@@ -160,7 +171,7 @@ function retainedClosedParkedCustody(execution: ParticipantExecutionRecord): boo
     && control.activeInference === 0 && control.activeOwnerOperations === 0 && empty(control.unresolvedCodeModeExecutions)
     && (closed.finalCommandSequence === null || control.commandSequence === closed.finalCommandSequence)
     && record(stopped.calculations)?.status === 'ready' && record(stopped.nativeOutputs)?.status === 'ready'
-    && Object.values(execution.nativeCodeModeCollections).every(collection => collection.collected)
+    && Object.values(execution.nativeCodeModeCollections).every(isCollectionSettled)
 }
 
 function operationalNativeReadback(value: ManagedParticipantState): JsonObject {
@@ -386,6 +397,10 @@ export class ParticipantMissionHost {
     if (this.initialized) return
     if (this.toolOwners === null || this.control === null) throw new Error('Participant owners must be installed before execution')
     await this.state.load()
+    // A cold publication can be interrupted between competent owners. It does
+    // not authorize native recovery until its actual new reconciliation result
+    // is complete; the old pause and original operation replies stay intact.
+    for (const execution of this.executions()) await validateParticipantRecoveryReferences(execution, this.operations, this.pages, this.config.repoRoot)
     // Restore the semantic writer through its lifecycle owner, including on a
     // restart with existing organization. This does not resume research or
     // release maintenance, usage or participant admission fences.
@@ -636,6 +651,7 @@ export class ParticipantMissionHost {
     if (!execution) throw new Error('Materialized participant has no durable dispatch')
     const threadId = text(identity.threadId, 'materialized native identity')
     if (execution.nativeThreadId !== null && execution.nativeThreadId !== threadId) throw new Error('One dispatch materialized twice')
+    await validateParticipantRecoveryReferences(execution, this.operations, this.pages, this.config.repoRoot)
     if ('custodyId' in identity) this.boundaries.get(executionId)?.restoreClosedManagedCustody(threadId,
       Object.values(execution.closedNativeCustodies), execution.nativeCustodyId === identity.custodyId ? null : execution.nativeCustodyId)
     await this.updateExecution(executionId, { nativeThreadId: threadId, phase: 'materialized',
@@ -723,6 +739,10 @@ export class ParticipantMissionHost {
     signalMaterialized: () => void): Promise<void> {
     if (this.boundaries.has(execution.executionId)) return
     if (!inert && (this.directionBlocks(execution) || this.stopping || this.requireControl().blocked())) return
+    // The index can be republished after initialize. Check the actual retained
+    // recovery basis before even starting a new native process, as well as at
+    // materialization. A partial or changed reconciliation never starts work.
+    await validateParticipantRecoveryReferences(this.lookupExecution(execution.executionId)!, this.operations, this.pages, this.config.repoRoot)
     if (execution.phase === 'dispatch_authorized') {
       await fs.promises.mkdir(execution.workspaceRoot, { recursive: true, mode: 0o700 })
       const stat = await fs.promises.lstat(execution.workspaceRoot)
@@ -841,7 +861,7 @@ export class ParticipantMissionHost {
         const previouslyClosed = marker.originalCustodyParked && closed?.executionId === retained.executionId
           && closed.nativeThreadId === retained.nativeThreadId
           && retained.nativeThreadId === marker.nativeThreadId && retained.nativeCustodyId === marker.nativeCustodyId
-          && Object.values(retained.nativeCodeModeCollections).every(collection => collection.collected)
+          && Object.values(retained.nativeCodeModeCollections).every(isCollectionSettled)
         await this.updateExecution(execution.executionId, { phase: previouslyClosed ? 'suspended' : 'unknown',
           failure: { ...failure, native_boundary_closed: true } })
         if (this.control?.blocked() || this.stopping || inert || ['stop', 'suspend'].includes(current.disposition)) return
@@ -1278,7 +1298,7 @@ export class ParticipantMissionHost {
         || actual.uncertainInputs.length !== 0
         || actual.control === null || actual.control.admittedTools !== 0 || actual.control.activeInference !== 0
         || actual.control.activeOwnerOperations !== 0 || actual.control.unresolvedCodeModeExecutions.length !== 0
-        || Object.values(execution.nativeCodeModeCollections).some(collection => !collection.collected)
+        || Object.values(execution.nativeCodeModeCollections).some(collection => !isCollectionSettled(collection))
         || actual.commands.some(command => command.status === 'inProgress' || command.descendantStatus !== 'settled')) return false
     if (execution.phase !== 'completed') {
       await this.updateExecution(execution.executionId, { phase: 'completed', lastNativeState: operationalNativeReadback(actual) })
@@ -1310,7 +1330,7 @@ export class ParticipantMissionHost {
           || control.unresolvedCodeModeExecutions.length !== 0
           || actual.commands.some(command => !(command.status === 'declined' && command.processId === null)
             && (!['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled'))
-          || Object.values(execution.nativeCodeModeCollections).some(collection => !collection.collected)) {
+          || Object.values(execution.nativeCodeModeCollections).some(collection => !isCollectionSettled(collection))) {
         throw new Error('Native close has no current quiescent custody readback')
       }
       // A held RegularTask can retain its unfinished turn while waiting at the
@@ -1443,12 +1463,14 @@ export class ParticipantMissionHost {
     await this.requireTools().reconcileInput(execution.executionId)
     const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId, closed.custodyId)
     const current = this.lookupExecution(execution.executionId)!
+    const outputSettled = Object.values(current.nativeCodeModeCollections).every(isCollectionSettled)
     const outputCollected = Object.values(current.nativeCodeModeCollections).every(collection => collection.collected)
-    const settled = calculations.status === 'ready' && outputCollected
+    const settled = calculations.status === 'ready' && outputSettled
     await this.updateExecution(execution.executionId, { phase: settled ? 'suspended' : 'unknown' })
     return { execution_id: execution.executionId, status: settled ? 'suspended' : 'pending', calculations,
       native_boundary_closed: true, original_native_custody_closed: true,
-      native_output_collected: outputCollected, recovery_required: true, pause_operation_id: pauseId }
+      native_output_collected: outputCollected, native_output_settled: outputSettled,
+      recovery_required: true, pause_operation_id: pauseId }
   }
 
   async prepareResume(): Promise<JsonObject> {
@@ -1578,7 +1600,7 @@ export class ParticipantMissionHost {
         closed_native_sessions: Object.keys(closedNativeCustodies).length,
         historical_closed_commands: Object.values(closedNativeCustodies).reduce((count, custody) => count + custody.commands.length, 0),
         retained_native_output_collections: Object.keys(nativeCodeModeCollections).length,
-        pending_native_output_collections: Object.entries(nativeCodeModeCollections).filter(([, collection]) => !collection.collected).map(([key]) => key),
+        pending_native_output_collections: Object.entries(nativeCodeModeCollections).filter(([, collection]) => !isCollectionSettled(collection)).map(([key]) => key),
       })),
       unresolved_material_custody: this.state.snapshot().materialCustodyFailures,
       pending_direction_operations: [...this.pendingDirections.keys()],

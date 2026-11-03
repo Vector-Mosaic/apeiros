@@ -6,7 +6,8 @@ import path from 'node:path'
 import test from 'node:test'
 
 import type { ManagedParticipantCommand, ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
-import { ParticipantStateStore, type ParticipantClosedNativeCustody, type ParticipantCodeModeCollection, type ParticipantExecutionRecord } from './participant-state.js'
+import { ParticipantStateStore, isCollectionSettled, type ParticipantClosedNativeCustody, type ParticipantCodeModeCollection,
+  type ParticipantCodeModeResolution, type ParticipantExecutionRecord, type ParticipantRecoveryReference } from './participant-state.js'
 
 const hash = (text: string): string => createHash('sha256').update(text).digest('hex')
 
@@ -612,6 +613,195 @@ test('concurrent updates serialize and do not erase active or original execution
   assert.equal(recovered.executions.one!.originalOperationId, 'original-one')
 })
 
+function stoppedRecoveryReference(): ParticipantRecoveryReference {
+  return { operationId: 'stopped-recovery-operation', requestDigest: hash('exact stopped recovery request'),
+    evidence: { handle: 'retained-evidence', operationId: 'recovery-evidence-operation',
+      payloadSha256: hash('exact original negative response and terminal result'), totalBytes: 182 } }
+}
+
+function stoppedCollection() {
+  const head: ParticipantCodeModeCollection = { custodyId: 'stopped-custody', turnId: 'original-turn', callId: 'original-call',
+    cellId: 'original-cell', ordinal: 3, pendingOperationId: 'rejected-original-poll', lastRetainedOperationId: 'retained-poll-2', collected: false }
+  const key = hash(JSON.stringify([head.custodyId, head.turnId, head.callId, head.cellId]))
+  const resolution: ParticipantCodeModeResolution = { kind: 'not_admitted_terminal_preserved', recovery: stoppedRecoveryReference(),
+    originalOperationId: head.pendingOperationId!, terminalResultSha256: hash('exact canonical terminal response') }
+  return { head, key, resolution }
+}
+
+test('pending stopped recovery preserves unrelated state and clears only the exact retained admission', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => {
+    state.executions.one = { ...execution('one'), phase: 'suspending', nativeThreadId: 'original-thread', nativeCustodyId: 'original-custody' }
+    state.executions.two = execution('two')
+  })
+  const before = store.snapshot()
+  const files = await filesFor(filename, 'one')
+  const unrelated = await filesFor(filename, 'two')
+  const recovery = stoppedRecoveryReference()
+  const supplied = structuredClone(recovery)
+  await store.markStoppedRecoveryPending('one', supplied)
+  supplied.evidence.handle = 'caller-mutation'
+  const { pendingStoppedRecovery, updatedAt: _markedAt, ...marked } = store.snapshot().executions.one!
+  const { updatedAt: _originalAt, ...original } = before.executions.one!
+  assert.deepEqual(pendingStoppedRecovery, recovery)
+  assert.deepEqual(marked, original)
+  assert.equal((await filesFor(filename, 'one')).payloadPath, files.payloadPath)
+  assert.equal((await filesFor(filename, 'two')).controlPath, unrelated.controlPath)
+  assert.deepEqual((await store.readStoppedRecoverySnapshot()).executions.find(item => item.executionId === 'one')!.pendingStoppedRecovery, recovery)
+  const published = await fs.promises.readFile(filename, 'utf8')
+  const restarted = new ParticipantStateStore(filename, 'mission-rh')
+  await restarted.load()
+  await restarted.markStoppedRecoveryPending('one', recovery)
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), published)
+  const other = { ...recovery, requestDigest: hash('different admitted recovery') }
+  await assert.rejects(restarted.markStoppedRecoveryPending('one', other), /admission changed/)
+  await assert.rejects(restarted.clearStoppedRecoveryPending('one', other), /admission changed/)
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), published)
+  await restarted.clearStoppedRecoveryPending('one', recovery)
+  const { updatedAt: _clearedAt, ...cleared } = restarted.snapshot().executions.one!
+  assert.deepEqual(cleared, original)
+  assert.equal((await restarted.readStoppedRecoverySnapshot()).executions.find(item => item.executionId === 'one')!.pendingStoppedRecovery, null)
+  const clearedIndex = await fs.promises.readFile(filename, 'utf8')
+  const again = new ParticipantStateStore(filename, 'mission-rh')
+  await again.load()
+  await again.clearStoppedRecoveryPending('one', recovery)
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), clearedIndex)
+  assert.equal(again.snapshot().queryCursorKey, before.queryCursorKey)
+  assert.equal(again.snapshot().bootstrapOperationId, before.bootstrapOperationId)
+  assert.equal((await filesFor(filename, 'two')).controlPath, unrelated.controlPath)
+})
+
+test('stopped collection recovery retains the original uncollected head and survives exact restart replay', async context => {
+  const { filename, store } = await fixture(context)
+  const { head, key, resolution } = stoppedCollection()
+  await store.update(state => {
+    state.executions.one = { ...execution('one'), nativeThreadId: 'original-thread', nativeCustodyId: head.custodyId,
+      phase: 'suspending', nativeCodeModeCollections: { [key]: head } }
+    state.executions.two = execution('two')
+  })
+  const before = store.snapshot()
+  const originalFiles = await filesFor(filename, 'one')
+  const unrelated = await filesFor(filename, 'two')
+  const input = { executionId: 'one', collectionKey: key, expectedHead: structuredClone(head), resolution: structuredClone(resolution) }
+  await store.reconcileStoppedCollection(input)
+  input.resolution.recovery.evidence.handle = 'caller-mutated-after-return'
+  input.expectedHead.ordinal = 99
+  const settled = store.snapshot().executions.one!
+  assert.deepEqual(settled.nativeCodeModeCollections[key], { ...head, resolution })
+  assert.equal(settled.nativeCodeModeCollections[key]!.collected, false, 'terminal preservation is not an old native collection acknowledgement')
+  assert.equal(isCollectionSettled(settled.nativeCodeModeCollections[key]!), true)
+  assert.equal(settled.phase, 'suspending', 'the storage operation does not declare participant or Mission quiescence')
+  assert.equal(settled.nativeCustodyId, head.custodyId)
+  assert.deepEqual(settled.request, before.executions.one!.request)
+  assert.equal((await filesFor(filename, 'one')).payloadPath, originalFiles.payloadPath)
+  assert.equal((await filesFor(filename, 'two')).controlPath, unrelated.controlPath)
+  const originalIndex = await fs.promises.readFile(filename, 'utf8')
+  const restarted = new ParticipantStateStore(filename, 'mission-rh')
+  await restarted.load()
+  await restarted.reconcileStoppedCollection({ executionId: 'one', collectionKey: key, expectedHead: head, resolution })
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), originalIndex, 'same completed recovery is read back without another publication')
+  assert.equal((await restarted.readStoppedRecoverySnapshot()).executions.find(item => item.executionId === 'one')!.pendingNativeOutputCollections, 0)
+  assert.equal(restarted.snapshot().queryCursorKey, before.queryCursorKey)
+  assert.equal(restarted.snapshot().bootstrapOperationId, before.bootstrapOperationId)
+})
+
+test('stopped collection recovery rejects changed originals and cannot rewrite published terminal provenance', async context => {
+  const { filename, store } = await fixture(context)
+  const { head, key, resolution } = stoppedCollection()
+  await store.update(state => {
+    state.executions.one = { ...execution('one'), nativeCustodyId: head.custodyId, nativeCodeModeCollections: { [key]: head } }
+  })
+  const exact = { executionId: 'one', collectionKey: key, expectedHead: head, resolution }
+  const before = await fs.promises.readFile(filename, 'utf8')
+  for (const changed of [
+    { ...exact, executionId: 'missing-execution' },
+    { ...exact, collectionKey: hash('another cell') },
+    { ...exact, expectedHead: { ...head, ordinal: head.ordinal + 1 } },
+    { ...exact, expectedHead: { ...head, lastRetainedOperationId: 'another retained result' } },
+    { ...exact, expectedHead: { ...head, collected: true } },
+    { ...exact, resolution: { ...resolution, originalOperationId: 'another poll' } },
+    { ...exact, resolution: { ...resolution, terminalResultSha256: 'not-a-digest' } },
+    { ...exact, resolution: { ...resolution, recovery: { ...resolution.recovery, requestDigest: 'not-a-digest' } } },
+  ]) {
+    await assert.rejects(store.reconcileStoppedCollection(changed))
+    assert.equal(await fs.promises.readFile(filename, 'utf8'), before)
+  }
+  await store.reconcileStoppedCollection(exact)
+  const published = await fs.promises.readFile(filename, 'utf8')
+  await assert.rejects(store.reconcileStoppedCollection({ ...exact,
+    resolution: { ...resolution, terminalResultSha256: hash('different terminal result') } }), /original changed/)
+  for (const change of [
+    (state: ReturnType<ParticipantStateStore['snapshot']>) => { delete state.executions.one!.nativeCodeModeCollections[key] },
+    (state: ReturnType<ParticipantStateStore['snapshot']>) => { delete state.executions.one!.nativeCodeModeCollections[key]!.resolution },
+    (state: ReturnType<ParticipantStateStore['snapshot']>) => { state.executions.one!.nativeCodeModeCollections[key]!.resolution!.recovery.evidence.handle = 'replacement' },
+  ]) await assert.rejects(store.update(change), /terminal preservation originals/)
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), published)
+})
+
+test('external custody closure preserves command originals with separate immutable recovery provenance', async context => {
+  const { filename, store } = await fixture(context)
+  const closed: ParticipantClosedNativeCustody = { custodyId: 'stopped-custody', executionId: 'one', nativeThreadId: 'original-thread',
+    closedAt: '2026-11-03T00:00:00.000Z', finalCommandSequence: 2,
+    commands: [{ itemId: 'original-command', turnId: 'original-turn', processId: 'original-process',
+      status: 'completed', exitCode: 0, descendantStatus: 'settled' }] }
+  const recovery = stoppedRecoveryReference()
+  await store.update(state => {
+    state.executions.one = { ...execution('one'), nativeThreadId: closed.nativeThreadId, nativeCustodyId: closed.custodyId, phase: 'suspending' }
+  })
+  const original = store.snapshot()
+  const input = { executionId: 'one', nativeThreadId: closed.nativeThreadId, custodyId: closed.custodyId,
+    closed: structuredClone(closed), recovery: structuredClone(recovery) }
+  await store.reconcileStoppedNativeCustody(input)
+  input.closed.commands[0] = { ...input.closed.commands[0]!, exitCode: 9 }
+  input.recovery.evidence.handle = 'caller-mutated'
+  const restarted = new ParticipantStateStore(filename, 'mission-rh')
+  await restarted.load()
+  const published = await fs.promises.readFile(filename, 'utf8')
+  await restarted.reconcileStoppedNativeCustody({ ...input, closed, recovery })
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), published)
+  const recovered = restarted.snapshot().executions.one!
+  assert.deepEqual(recovered.closedNativeCustodies, { [closed.custodyId]: closed })
+  assert.deepEqual(recovered.closedNativeCustodyRecovery, { [closed.custodyId]: { kind: 'external_containment_reconciled', recovery } })
+  assert.equal(recovered.phase, original.executions.one!.phase)
+  assert.equal(recovered.nativeCustodyId, closed.custodyId)
+  assert.deepEqual(recovered.request, original.executions.one!.request)
+  const projected = (await restarted.readStoppedRecoverySnapshot()).executions[0]!
+  assert.deepEqual(projected.closedNativeCustody, closed)
+  assert.deepEqual(projected.closedNativeCustodyRecovery, { kind: 'external_containment_reconciled', recovery })
+  await assert.rejects(restarted.update(state => { state.executions.one!.closedNativeCustodyRecovery = {} }), /cannot discard or change cold custody recovery/)
+  await assert.rejects(restarted.reconcileStoppedNativeCustody({ ...input, closed,
+    recovery: { ...recovery, operationId: 'different-recovery' } }), /original changed/)
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), published)
+})
+
+test('external custody closure cannot substitute another session or unsettled command history', async context => {
+  const { filename, store } = await fixture(context)
+  const closed: ParticipantClosedNativeCustody = { custodyId: 'stopped-custody', executionId: 'one', nativeThreadId: 'original-thread',
+    closedAt: '2026-11-03T00:00:00.000Z', finalCommandSequence: 1,
+    commands: [{ itemId: 'original-command', turnId: 'original-turn', processId: 'original-process',
+      status: 'completed', exitCode: 0, descendantStatus: 'settled' }] }
+  await store.update(state => {
+    state.executions.one = { ...execution('one'), nativeThreadId: closed.nativeThreadId, nativeCustodyId: closed.custodyId }
+  })
+  const before = await fs.promises.readFile(filename, 'utf8')
+  const exact = { executionId: 'one', nativeThreadId: closed.nativeThreadId, custodyId: closed.custodyId, closed, recovery: stoppedRecoveryReference() }
+  for (const changed of [
+    { ...exact, nativeThreadId: 'other-thread' },
+    { ...exact, custodyId: 'other-custody', closed: { ...closed, custodyId: 'other-custody' } },
+    { ...exact, closed: { ...closed, commands: [{ ...closed.commands[0]!, descendantStatus: 'unestablished' as const }] } },
+    { ...exact, recovery: { ...exact.recovery, evidence: { ...exact.recovery.evidence, operationId: exact.recovery.operationId } } },
+  ]) {
+    await assert.rejects(store.reconcileStoppedNativeCustody(changed))
+    assert.equal(await fs.promises.readFile(filename, 'utf8'), before)
+  }
+  await store.update(state => { state.executions.one!.closedNativeCustodies = { [closed.custodyId]: closed } })
+  const ordinaryClosure = await fs.promises.readFile(filename, 'utf8')
+  await assert.rejects(store.reconcileStoppedNativeCustody(exact), /original changed/)
+  assert.equal(store.snapshot().executions.one!.closedNativeCustodyRecovery?.[closed.custodyId], undefined,
+    'an existing ordinary closure cannot acquire invented external-containment provenance')
+  assert.equal(await fs.promises.readFile(filename, 'utf8'), ordinaryClosure)
+})
+
 
 test('stopped recovery read requires an existing v2 index and never initializes or migrates', async context => {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-stopped-state-read-'))
@@ -691,6 +881,11 @@ test('stopped recovery read does not prune candidates, fsync, publish or acquire
   context.mock.method(writes, 'confirmIndexDurability', async () => { assert.fail('read-only recovery must not fsync the writer index') })
   context.mock.method(writes, 'persist', async () => { assert.fail('read-only recovery must not publish state') })
   context.mock.method(writes, 'removeControl', async () => { assert.fail('read-only recovery must not remove retained candidates') })
+  const decoded = await reader.readStoppedRecoveryState()
+  assert.deepEqual(decoded.state, store.snapshot(), 'internal recovery receives the exact retained state, not the public projection')
+  assert.equal(decoded.participantIndexSha256, createHash('sha256').update(originalIndex).digest('hex'))
+  decoded.state.executions.one!.phase = 'retired'
+  assert.equal((await reader.readStoppedRecoveryState()).state.executions.one!.phase, 'dispatch_prepared')
   await reader.readStoppedRecoverySnapshot()
   assert.deepEqual(await fs.promises.readdir(files.directory), names)
   assert.deepEqual(await fs.promises.readFile(filename), originalIndex)

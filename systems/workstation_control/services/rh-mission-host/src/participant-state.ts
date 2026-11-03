@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 
 import type { ManagedParticipantCommand, ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject } from './mission-bridge.js'
@@ -9,6 +10,25 @@ export type ParticipantRole = 'role1' | 'executive' | 'researcher' | 'helper' | 
 export type ParticipantExecutionPhase =
   | 'dispatch_prepared' | 'dispatch_authorized' | 'starting' | 'materialized' | 'running' | 'suspending'
   | 'suspended' | 'retiring' | 'execution_custody' | 'retired' | 'completed' | 'failed' | 'unknown'
+
+/** Immutable evidence retained by a new recovery operation, never an old RPC's response. */
+export interface ParticipantRecoveryReference {
+  operationId: string
+  requestDigest: string
+  evidence: { handle: string; operationId: string; payloadSha256: string; totalBytes: number }
+}
+
+export interface ParticipantCodeModeResolution {
+  kind: 'not_admitted_terminal_preserved'
+  recovery: ParticipantRecoveryReference
+  originalOperationId: string
+  terminalResultSha256: string
+}
+
+export interface ParticipantClosedCustodyRecovery {
+  kind: 'external_containment_reconciled'
+  recovery: ParticipantRecoveryReference
+}
 
 /** Compact collection head; exact original responses have separate operation custody. */
 export interface ParticipantCodeModeCollection {
@@ -20,6 +40,8 @@ export interface ParticipantCodeModeCollection {
   pendingOperationId: string | null
   lastRetainedOperationId: string | null
   collected: boolean
+  /** Separate canonical terminal preservation; it does not change collected/acknowledged history. */
+  resolution?: ParticipantCodeModeResolution
 }
 
 /** Actual commands retained when the Host closes their original native session. */
@@ -42,6 +64,10 @@ export interface ParticipantExecutionRecord {
   nativeCustodyId: string | null
   nativeCodeModeCollections: Record<string, ParticipantCodeModeCollection>
   closedNativeCustodies: Record<string, ParticipantClosedNativeCustody>
+  /** External containment provenance; ordinary Host-close originals have no such entry. */
+  closedNativeCustodyRecovery?: Record<string, ParticipantClosedCustodyRecovery>
+  /** Cross-owner recovery admission fences native startup until its exact operation is reconciled. */
+  pendingStoppedRecovery?: ParticipantRecoveryReference
   launchId: string
   dispatchId: string
   responsibilityId: string
@@ -94,6 +120,8 @@ export interface StoppedParticipantCustodySnapshot {
     requestObjectiveSha256: string
     requestBindingMetadata: ReturnType<typeof participantRequestBindingMetadata>
     closedNativeCustody: ParticipantClosedNativeCustody | null
+    closedNativeCustodyRecovery: ParticipantClosedCustodyRecovery | null
+    pendingStoppedRecovery: ParticipantRecoveryReference | null
     pendingNativeOutputCollections: number
   }>
 }
@@ -104,6 +132,40 @@ function record(value: unknown): value is Record<string, unknown> {
 
 function required(value: unknown, label: string): asserts value is string {
   if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) throw new Error(`Invalid ${label}`)
+}
+
+function exact(value: Record<string, unknown>, fields: readonly string[]): boolean {
+  return Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field))
+}
+
+export function validateParticipantRecoveryReference(value: unknown): asserts value is ParticipantRecoveryReference {
+  if (!record(value) || !exact(value, ['operationId', 'requestDigest', 'evidence']) || !record(value.evidence)
+      || !exact(value.evidence, ['handle', 'operationId', 'payloadSha256', 'totalBytes'])) throw new Error('Invalid participant recovery reference')
+  required(value.operationId, 'recovery operation')
+  required(value.evidence.handle, 'recovery evidence handle')
+  required(value.evidence.operationId, 'recovery evidence operation')
+  if (typeof value.requestDigest !== 'string' || !/^[a-f0-9]{64}$/.test(value.requestDigest)
+      || typeof value.evidence.payloadSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.evidence.payloadSha256)
+      || !Number.isSafeInteger(value.evidence.totalBytes) || (value.evidence.totalBytes as number) <= 0
+      || value.evidence.operationId === value.operationId) throw new Error('Invalid participant recovery evidence')
+}
+
+function validateCollectionResolution(head: ParticipantCodeModeCollection): void {
+  const value: unknown = head.resolution
+  if (!record(value) || !exact(value, ['kind', 'recovery', 'originalOperationId', 'terminalResultSha256'])
+      || value.kind !== 'not_admitted_terminal_preserved' || head.collected || head.cellId === null
+      || typeof value.originalOperationId !== 'string' || value.originalOperationId !== head.pendingOperationId
+      || typeof value.terminalResultSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.terminalResultSha256)) {
+    throw new Error('Invalid native code-mode terminal preservation')
+  }
+  validateParticipantRecoveryReference(value.recovery)
+  required(value.originalOperationId, 'original rejected collection operation')
+}
+
+/** Stored resolution is published only after the cold owner validates and retains the exact terminal result. */
+export function isCollectionSettled(head: ParticipantCodeModeCollection): boolean {
+  if (head.resolution !== undefined) { validateCollectionResolution(head); return true }
+  return head.collected
 }
 
 type ExecutionPayload = Pick<ParticipantExecutionRecord, 'request' | 'openingPortions' | 'dispatchRequest' | 'formalGrant' | 'closedNativeCustodies'>
@@ -196,7 +258,7 @@ function validateCodeModeCollections(value: unknown): void {
   for (const [key, head] of Object.entries(value)) {
     // The Host owns the key derivation and collection transitions. This owner
     // validates the stored shape without inventing a cell or an acknowledgement.
-    if (!/^[0-9a-f]{64}$/.test(key) || !record(head) || Object.keys(head).length !== fields.length ||
+    if (!/^[0-9a-f]{64}$/.test(key) || !record(head) || Object.keys(head).some(field => !fields.includes(field) && field !== 'resolution') ||
         fields.some(field => !Object.hasOwn(head, field))) throw new Error('Invalid native code-mode collection head')
     for (const field of ['custodyId', 'turnId', 'callId']) required(head[field], `native code-mode ${field}`)
     for (const field of ['cellId', 'pendingOperationId', 'lastRetainedOperationId']) {
@@ -205,6 +267,7 @@ function validateCodeModeCollections(value: unknown): void {
     if (!Number.isSafeInteger(head.ordinal) || (head.ordinal as number) < 0 || typeof head.collected !== 'boolean') {
       throw new Error('Invalid native code-mode collection ordinal or acknowledgement')
     }
+    if (Object.hasOwn(head, 'resolution')) validateCollectionResolution(head as unknown as ParticipantCodeModeCollection)
   }
 }
 
@@ -273,9 +336,18 @@ function validateState(value: unknown, missionId: string): asserts value is Part
     if (execution.nativeThreadId !== null) required(execution.nativeThreadId, 'native thread identity')
     if (execution.nativeCustodyId !== null) required(execution.nativeCustodyId, 'native execution custody identity')
     validateCodeModeCollections(execution.nativeCodeModeCollections)
+    if (execution.pendingStoppedRecovery !== undefined) validateParticipantRecoveryReference(execution.pendingStoppedRecovery)
     // Closure is supplied by the actual Host boundary. Storage checks retained
     // facts; it does not infer closure from a phase, thread ID or current session.
     validateClosedNativeCustodies(execution.closedNativeCustodies, id, execution.nativeThreadId)
+    if (execution.closedNativeCustodyRecovery !== undefined) {
+      if (!record(execution.closedNativeCustodyRecovery)) throw new Error('Invalid closed native custody recovery')
+      for (const [custodyId, provenance] of Object.entries(execution.closedNativeCustodyRecovery)) {
+        if (!record(provenance) || !exact(provenance, ['kind', 'recovery']) || provenance.kind !== 'external_containment_reconciled'
+            || !Object.hasOwn(execution.closedNativeCustodies as object, custodyId)) throw new Error('Invalid closed native custody recovery binding')
+        validateParticipantRecoveryReference(provenance.recovery)
+      }
+    }
   }
 }
 
@@ -305,11 +377,19 @@ export class ParticipantStateStore {
   /** Caller holds native stopped-process exclusion and the actual runtime lease.
    * Decode the existing v2 index through the same storage owner, without creating,
    * migrating, pruning, syncing, publishing, or acquiring a writable snapshot. */
-  async readStoppedRecoverySnapshot(): Promise<StoppedParticipantCustodySnapshot> {
+  async readStoppedRecoveryState(): Promise<{ state: ParticipantHostState; participantIndexSha256: string }> {
     const before = await this.readPrivate(this.filename, null)
     const indexText = before.toString('utf8')
     if (!Buffer.from(indexText, 'utf8').equals(before)) throw new Error('Participant index is not valid UTF-8')
     const state = await this.loadState(indexText)
+    const after = await this.readPrivate(this.filename, null)
+    if (!before.equals(after)) throw new Error('Participant index changed during stopped recovery read')
+    // Internal owner-to-owner access only. Public diagnostics use the bounded projection below.
+    return { state, participantIndexSha256: createHash('sha256').update(before).digest('hex') }
+  }
+
+  async readStoppedRecoverySnapshot(): Promise<StoppedParticipantCustodySnapshot> {
+    const { state, participantIndexSha256 } = await this.readStoppedRecoveryState()
     const executions = Object.values(state.executions).map(execution => {
       if (!['goal', 'turn'].includes(execution.request.mode) || typeof execution.request.objective !== 'string'
           || !Array.isArray(execution.observationIncarnations)
@@ -326,14 +406,15 @@ export class ParticipantStateStore {
         requestBindingMetadata: participantRequestBindingMetadata(execution.request),
         closedNativeCustody: execution.nativeCustodyId === null ? null
           : structuredClone(execution.closedNativeCustodies[execution.nativeCustodyId] ?? null),
-        pendingNativeOutputCollections: Object.values(execution.nativeCodeModeCollections).filter(value => !value.collected).length,
+        closedNativeCustodyRecovery: execution.nativeCustodyId === null ? null
+          : structuredClone(execution.closedNativeCustodyRecovery?.[execution.nativeCustodyId] ?? null),
+        pendingStoppedRecovery: structuredClone(execution.pendingStoppedRecovery ?? null),
+        pendingNativeOutputCollections: Object.values(execution.nativeCodeModeCollections).filter(value => !isCollectionSettled(value)).length,
       }
     })
-    const after = await this.readPrivate(this.filename, null)
-    if (!before.equals(after)) throw new Error('Participant index changed during stopped recovery read')
     return {
       schema_version: 'workstation_control.rh_stopped_participant_custody.v1', mission_id: this.missionId,
-      participant_index_sha256: createHash('sha256').update(before).digest('hex'),
+      participant_index_sha256: participantIndexSha256,
       material_custody_failures_count: state.materialCustodyFailures.length,
       material_custody_failures_sha256: digest(JSON.stringify(state.materialCustodyFailures)), executions,
     }
@@ -464,6 +545,16 @@ export class ParticipantStateStore {
             throw new Error('Participant state cannot discard or change closed native custody originals')
           }
         }
+        for (const [custodyId, original] of Object.entries(this.state.executions[id]!.closedNativeCustodyRecovery ?? {})) {
+          if (!isDeepStrictEqual(original, candidate.executions[id]!.closedNativeCustodyRecovery?.[custodyId])) {
+            throw new Error('Participant state cannot discard or change cold custody recovery')
+          }
+        }
+        for (const [key, original] of Object.entries(this.state.executions[id]!.nativeCodeModeCollections)) {
+          if (original.resolution !== undefined && !isDeepStrictEqual(original, candidate.executions[id]!.nativeCodeModeCollections[key])) {
+            throw new Error('Participant state cannot discard or change terminal preservation originals')
+          }
+        }
       }
       // A newly supplied execution can be caller-owned. Detach its shell before
       // persist installs the privately cloned immutable payload. Existing payload
@@ -485,6 +576,82 @@ export class ParticipantStateStore {
   }
 
   async drain(): Promise<void> { await this.tail }
+
+  async markStoppedRecoveryPending(executionId: string, recovery: ParticipantRecoveryReference): Promise<void> {
+    validateParticipantRecoveryReference(recovery)
+    const retained = structuredClone(recovery)
+    await this.drain()
+    const current = this.snapshot().executions[executionId]
+    if (current && isDeepStrictEqual(current.pendingStoppedRecovery, retained)) return
+    await this.update(state => {
+      const execution = state.executions[executionId]
+      if (!execution || execution.pendingStoppedRecovery !== undefined) throw new Error('Stopped recovery admission changed')
+      execution.pendingStoppedRecovery = retained
+      execution.updatedAt = new Date().toISOString()
+    })
+  }
+
+  /** The cold operation owner verifies completion before releasing this startup fence. */
+  async clearStoppedRecoveryPending(executionId: string, recovery: ParticipantRecoveryReference): Promise<void> {
+    validateParticipantRecoveryReference(recovery)
+    const retained = structuredClone(recovery)
+    await this.drain()
+    const current = this.snapshot().executions[executionId]
+    if (current && current.pendingStoppedRecovery === undefined) return
+    await this.update(state => {
+      const execution = state.executions[executionId]
+      if (!execution || !isDeepStrictEqual(execution.pendingStoppedRecovery, retained)) throw new Error('Stopped recovery admission changed')
+      delete execution.pendingStoppedRecovery
+      execution.updatedAt = new Date().toISOString()
+    })
+  }
+
+  /** Persistence half of the cold output owner; evidence validation/retention precedes this call. */
+  async reconcileStoppedCollection(input: { executionId: string; collectionKey: string;
+    expectedHead: ParticipantCodeModeCollection; resolution: ParticipantCodeModeResolution }): Promise<void> {
+    input = structuredClone(input)
+    const expected = structuredClone(input.expectedHead)
+    const resolution = structuredClone(input.resolution)
+    const key = digest(JSON.stringify([expected.custodyId, expected.turnId, expected.callId, expected.cellId]))
+    if (key !== input.collectionKey || expected.resolution !== undefined) throw new Error('Cold collection expected binding is invalid')
+    const settled = { ...expected, resolution }
+    validateCodeModeCollections({ [key]: settled })
+    await this.drain()
+    const current = this.snapshot().executions[input.executionId]
+    if (current?.nativeCustodyId === expected.custodyId && isDeepStrictEqual(current.nativeCodeModeCollections[key], settled)) return
+    await this.update(state => {
+      const execution = state.executions[input.executionId]
+      if (!execution || execution.nativeCustodyId !== expected.custodyId || !isDeepStrictEqual(execution.nativeCodeModeCollections[key], expected)) {
+        throw new Error('Cold collection original changed')
+      }
+      execution.nativeCodeModeCollections[key] = settled
+      execution.updatedAt = new Date().toISOString()
+    })
+  }
+
+  /** Records external closure separately from a successful ordinary boundary.stop. */
+  async reconcileStoppedNativeCustody(input: { executionId: string; nativeThreadId: string; custodyId: string;
+    closed: ParticipantClosedNativeCustody; recovery: ParticipantRecoveryReference }): Promise<void> {
+    input = structuredClone(input)
+    const closed = structuredClone(input.closed)
+    const provenance: ParticipantClosedCustodyRecovery = { kind: 'external_containment_reconciled', recovery: structuredClone(input.recovery) }
+    validateParticipantRecoveryReference(provenance.recovery)
+    validateClosedNativeCustodies({ [input.custodyId]: closed }, input.executionId, input.nativeThreadId)
+    await this.drain()
+    const current = this.snapshot().executions[input.executionId]
+    if (current?.nativeThreadId === input.nativeThreadId && current.nativeCustodyId === input.custodyId
+        && isDeepStrictEqual(current.closedNativeCustodies[input.custodyId], closed)
+        && isDeepStrictEqual(current.closedNativeCustodyRecovery?.[input.custodyId], provenance)) return
+    await this.update(state => {
+      const execution = state.executions[input.executionId]
+      if (!execution || execution.nativeThreadId !== input.nativeThreadId || execution.nativeCustodyId !== input.custodyId
+          || execution.closedNativeCustodies[input.custodyId] !== undefined
+          || execution.closedNativeCustodyRecovery?.[input.custodyId] !== undefined) throw new Error('Cold native custody original changed')
+      execution.closedNativeCustodies = { ...execution.closedNativeCustodies, [input.custodyId]: closed }
+      execution.closedNativeCustodyRecovery = { ...execution.closedNativeCustodyRecovery, [input.custodyId]: provenance }
+      execution.updatedAt = new Date().toISOString()
+    })
+  }
 
   private copyState(state: ParticipantHostState): ParticipantHostState {
     const executions: Record<string, ParticipantExecutionRecord> = {}

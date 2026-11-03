@@ -706,7 +706,7 @@ type ManagedParticipantRecord = {
   inputQueue: Promise<void>
   inactive: Promise<void>
   signalInactive: () => void
-  inputs: Map<string, { text: string | null; result: ManagedParticipantInputResult }>
+  inputs: Map<string, { text: string | null; result: ManagedParticipantInputResult; preparationNotSubmitted?: true }>
 }
 
 type GoalEpochDiagnosticEventInput = Readonly<
@@ -5313,10 +5313,26 @@ export class CodexAppServerBoundary
         let locator: ManagedParticipantInputLocator
         if (options.prepared) locator = this.managedInputLocator(managed, input.deliveryId, options.prepared)
         else {
-          const prepared = extractResult(await this.request('thread/managed/input', {
-            threadId, executionId: managed.identity.executionId, custodyId: control.custodyId,
-            deliveryId: input.deliveryId, text: input.text, action: 'prepare',
-          }, undefined, 'prepare managed canonical owner input'))
+          let response: unknown
+          try {
+            // Only a newly dispatched preparation supersedes the earlier proof.
+            // Returning before this point did not submit another original input.
+            if (retained?.preparationNotSubmitted) managed.inputs.delete(input.deliveryId)
+            response = await this.request('thread/managed/input', {
+              threadId, executionId: managed.identity.executionId, custodyId: control.custodyId,
+              deliveryId: input.deliveryId, text: input.text, action: 'prepare',
+            }, undefined, 'prepare managed canonical owner input')
+          } catch (error) {
+            // This pinned refusal precedes locator creation and any append.
+            // The same error during APPEND is not this non-submission evidence.
+            if (!(error instanceof JsonRpcResponseError) || error.jsonRpcMethod !== 'thread/managed/input'
+                || error.jsonRpcCode !== -32600
+                || error.message !== 'managed input requires held, settled tool and inference admission') throw error
+            const unavailable = { ...result, reason: 'native managed input preparation was not submitted' }
+            managed.inputs.set(input.deliveryId, { text: input.text, result: unavailable, preparationNotSubmitted: true })
+            return unavailable
+          }
+          const prepared = extractResult(response)
           if (prepared?.state !== 'prepared') throw new Error('native input preparation did not return an original locator')
           locator = this.managedInputLocator(managed, input.deliveryId, prepared.locator)
           if (locator.custodyId !== control.custodyId) throw new Error('native input prepared a different Session custody')
@@ -5367,11 +5383,20 @@ export class CodexAppServerBoundary
     requireNonEmpty(deliveryId, 'deliveryId')
     const managed = this.managedParticipant(threadId)
     const retained = managed.inputs.get(deliveryId)
+    if (!prepared && retained?.preparationNotSubmitted) return { result: retained.result, nextCursor: null }
     if (prepared) {
       requireNonEmpty(prepared.text, 'prepared text')
       if (retained?.text != null && retained.text !== prepared.text) throw new Error('managed input changed its retained original text')
       const locator = this.managedInputLocator(managed, deliveryId, prepared.locator)
       return this.serializeManagedControl(managed, async () => {
+        if (managed.inputs.get(deliveryId)?.preparationNotSubmitted) {
+          // A supplied original locator can reconcile/apply an input. The old
+          // rejected preparation cannot settle that operation if its reply is lost.
+          managed.inputs.set(deliveryId, { text: prepared.text, result: {
+            state: 'uncertain', deliveryId, nativeTurnId: null, nativeInputId: null,
+            reason: 'original prepared input reconciliation pending',
+          } })
+        }
         try { return await this.managedCanonicalInput(managed, { deliveryId, text: prepared.text }, locator, 'reconcile', cursor) }
         catch (error) { return { result: { state: 'uncertain', deliveryId, nativeTurnId: null, nativeInputId: null,
           reason: error instanceof Error ? error.message : String(error) }, nextCursor: cursor ?? null } }

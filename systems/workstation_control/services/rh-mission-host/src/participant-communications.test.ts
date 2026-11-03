@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { constants } from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { ParticipantCommunications, type ParticipantCaller, type ParticipantCommunicationOwners,
-  type ParticipantDeliveryTarget, type ParticipantInputOutcome, participantCommunicationUsage } from './participant-communications.js'
+  type ParticipantCommunication, type ParticipantDeliveryTarget, type ParticipantInputOutcome,
+  participantCommunicationUsage, participantDigest, participantEffectiveInputOutcome } from './participant-communications.js'
+import type { ParticipantRecoveryReference } from './participant-state.js'
 
 const caller: ParticipantCaller = { participantId: 'author', executionId: 'author-execution', nativeThreadId: 'author-thread' }
 const target = { kind: 'responsibility' as const, id: 'mission.role1' }
@@ -217,3 +221,288 @@ test('exact owner event re-entry attempts only known not-submitted input and pre
   await f.instance.reportOwnerEvent(event)
   assert.equal(f.calls.length, 2)
 })
+
+function preparationRecovery(): ParticipantRecoveryReference {
+  return { operationId: 'stopped-preparation-recovery', requestDigest: participantDigest({ original: 'negative prepare response' }),
+    evidence: { handle: 'retained-negative-prepare', operationId: 'retained-preparation-evidence',
+      payloadSha256: participantDigest({ exactOriginal: 'native preparation rejected before admission' }), totalBytes: 192 } }
+}
+
+function preparationRequest(message: ParticipantCommunication, attemptIndex = 0) {
+  const attempt = message.deliveries[attemptIndex]!
+  return { messageId: message.message_id, deliveryId: attempt.delivery_id, attemptIndex,
+    expectedAttemptSha256: participantDigest(attempt), executionId: attempt.target.executionId,
+    nativeThreadId: attempt.target.nativeThreadId,
+    presentationSha256: createHash('sha256').update(attempt.presentation!).digest('hex'), recovery: preparationRecovery() }
+}
+
+test('stopped preparation reads only the exact existing attempt without writes, initialization or delivery', async t => {
+  const f = await fixture(t)
+  f.setOutcome({ state: 'uncertain', reason: 'original_preparation_reply_unavailable' })
+  const message = (await f.instance.execute({ operation: 'send', operation_id: 'read-only-original', target,
+    body: 'Keep the original preparation and exact rendering.' }, caller)).communication as ParticipantCommunication
+  const original = message.deliveries[0]!
+  f.setCurrent({ participantId: 'other-participant', executionId: 'other-execution', nativeThreadId: 'other-thread', acceptsInput: true })
+  await f.instance.onResponsibilityChanged(target.id)
+  const second = ((await f.instance.execute({ operation: 'read', message_id: message.message_id }, caller))
+    .communication as ParticipantCommunication).deliveries[1]!
+  const filename = path.join(f.directory, `communication.${message.message_id}.json`)
+  const before = await fs.readFile(filename, 'utf8')
+  const beforeStat = await fs.stat(filename, { bigint: true })
+  const reader = new ParticipantCommunications(f.directory, f.owners)
+  const queued = reader as unknown as { serial(work: () => Promise<unknown>): Promise<unknown> }
+  t.mock.method(queued, 'serial', async () => { assert.fail('stopped inspection must not initialize or enter the delivery queue') })
+  for (const name of ['authorize', 'resolve', 'present', 'reconcile'] as const) {
+    t.mock.method(f.owners, name, async () => { assert.fail('stopped inspection must not call participant or native delivery owners') })
+  }
+  t.mock.method(fs, 'mkdir', async () => { assert.fail('stopped inspection must not create custody directories') })
+  t.mock.method(fs, 'rename', async () => { assert.fail('stopped inspection must not publish custody') })
+  const open = fs.open.bind(fs)
+  t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+    assert.equal(typeof args[1], 'number')
+    assert.equal((args[1] as number) & (constants.O_WRONLY | constants.O_RDWR | constants.O_CREAT | constants.O_TRUNC | constants.O_APPEND), 0)
+    return open(...args)
+  })
+  const read = await reader.readStoppedPreparation(message.message_id, original.delivery_id, 0)
+  assert.deepEqual(read, original)
+  read.target.executionId = 'caller-mutated'
+  read.outcome.reason = 'caller-mutated'
+  assert.deepEqual(await reader.readStoppedPreparation(message.message_id, original.delivery_id, 0), original)
+  const listing = await reader.readStoppedExecutionPreparations(original.target.executionId)
+  const exactListing = [{ messageId: message.message_id, deliveryId: original.delivery_id, attemptIndex: 0, attempt: original }]
+  assert.deepEqual(listing, exactListing, 'other executions in the same message are excluded')
+  listing[0]!.attempt.target.executionId = 'caller-mutated-listing'
+  assert.deepEqual(await reader.readStoppedExecutionPreparations(original.target.executionId), exactListing)
+  assert.deepEqual(await reader.readStoppedExecutionPreparations(second.target.executionId),
+    [{ messageId: message.message_id, deliveryId: second.delivery_id, attemptIndex: 1, attempt: second }])
+  assert.deepEqual(await reader.readStoppedExecutionPreparations('absent-execution'), [])
+  await assert.rejects(reader.readStoppedPreparation(message.message_id, 'wrong-delivery', 0), /attempt_changed/)
+  await assert.rejects(reader.readStoppedPreparation(message.message_id, original.delivery_id, 1), /attempt_changed/)
+  const missingDirectory = path.join(f.directory, 'missing-custody')
+  await assert.rejects(new ParticipantCommunications(missingDirectory, f.owners)
+    .readStoppedPreparation(message.message_id, original.delivery_id, 0), { code: 'ENOENT' })
+  await assert.rejects(new ParticipantCommunications(missingDirectory, f.owners)
+    .readStoppedExecutionPreparations(original.target.executionId), { code: 'ENOENT' })
+  await assert.rejects(fs.lstat(missingDirectory), { code: 'ENOENT' })
+  assert.equal(await fs.readFile(filename, 'utf8'), before)
+  assert.equal((await fs.stat(filename, { bigint: true })).mtimeNs, beforeStat.mtimeNs)
+  assert.equal(f.calls.length, 2)
+  assert.equal(f.reconciles(), 0)
+})
+
+test('stopped negative preparation preserves its uncertain original and only a later ordinary opportunity retries', async t => {
+  const f = await fixture(t)
+  const present = f.owners.present
+  f.owners.present = async (...args) => {
+    await present(...args)
+    throw new Error('managed input requires held, settled tool and inference admission')
+  }
+  const original = (await f.instance.execute({ operation: 'send', operation_id: 'cold-original', target,
+    body: 'The bound remains conditional on λ > 0.', attention: 'next_input' }, caller)).communication as ParticipantCommunication
+  const originalAttempt = structuredClone(original.deliveries[0]!)
+  assert.deepEqual(originalAttempt.outcome, { state: 'uncertain', reason: 'presentation_reply_unavailable' })
+  assert.equal(originalAttempt.native_prepared, undefined, 'rejected PREPARE did not create a locator')
+  const request = preparationRequest(original)
+  const exact = structuredClone(request)
+  f.setCurrent({ ...originalAttempt.target, acceptsInput: false })
+  await f.instance.onResponsibilityChanged(target.id)
+  const beforeRecovery = (await f.instance.execute({ operation: 'read', message_id: original.message_id }, caller))
+    .communication as ParticipantCommunication
+  assert.equal(beforeRecovery.awaiting_current_recipient, true)
+  await f.instance.reconcileStoppedPreparation(request)
+  request.recovery.evidence.handle = 'caller-modified-after-publication'
+  assert.equal(f.calls.length, 1, 'cold recovery never presents the message again')
+  assert.equal(f.reconciles(), 0, 'cold recovery uses supplied retained proof, not a new native exchange')
+  const recovered = (await f.instance.execute({ operation: 'read', message_id: original.message_id }, caller)).communication as ParticipantCommunication
+  const { reconciliation, ...retainedOriginal } = recovered.deliveries[0]!
+  assert.deepEqual(retainedOriginal, originalAttempt)
+  assert.deepEqual(reconciliation, { state: 'unavailable', reason: 'native_prepare_not_admitted', recovery: exact.recovery })
+  assert.equal(recovered.deliveries.length, 1)
+  assert.equal(recovered.awaiting_current_recipient, true, 'physical recovery does not discharge the pending notice')
+  assert.deepEqual(recovered.attention_notes, beforeRecovery.attention_notes)
+  assert.equal(recovered.attention, beforeRecovery.attention)
+  assert.equal(recovered.deliveries[0]!.outcome.state, 'uncertain', 'the original response cannot be rewritten as a successful native rejection reply')
+  assert.equal(participantEffectiveInputOutcome(recovered.deliveries[0]!).state, 'unavailable')
+  const filename = path.join(f.directory, `communication.${original.message_id}.json`)
+  const published = await fs.readFile(filename, 'utf8')
+  const restarted = new ParticipantCommunications(f.directory, f.owners)
+  await restarted.reconcileStoppedPreparation(exact)
+  assert.equal(await fs.readFile(filename, 'utf8'), published, 'exact restart replay does not republish the retained attempt')
+  await restarted.reconcileExecutionDeliveries(originalAttempt.target.executionId)
+  await restarted.onParticipantInputOpportunity(originalAttempt.target.executionId)
+  assert.equal(f.calls.length, 1, 'a restricted participant remains restricted after recovery')
+  assert.equal(f.reconciles(), 0, 'the settled original is never sent back to native reconciliation')
+  f.setCurrent(originalAttempt.target)
+  f.owners.present = present
+  f.setOutcome({ state: 'accepted', nativeInputId: 'newly-admitted-input' })
+  await restarted.onParticipantInputOpportunity(originalAttempt.target.executionId)
+  await restarted.onParticipantInputOpportunity(originalAttempt.target.executionId)
+  assert.equal(f.calls.length, 2)
+  assert.equal(f.calls[1]!.deliveryId, originalAttempt.delivery_id, 'ordinary retry retains the message and recipient identity')
+  const final = (await restarted.execute({ operation: 'read', message_id: original.message_id }, caller)).communication as ParticipantCommunication
+  assert.equal(final.deliveries.length, 2)
+  assert.deepEqual(final.deliveries[0], recovered.deliveries[0], 'the original attempt and its separate recovery survive the new accepted attempt')
+  assert.equal(final.deliveries[1]!.outcome.state, 'accepted')
+  await restarted.reconcileStoppedPreparation(exact)
+  assert.equal(f.calls.length, 2)
+})
+
+test('stopped preparation recovery binds exact attempt, presentation and recipient and rejects replacement provenance', async t => {
+  const f = await fixture(t)
+  f.setOutcome({ state: 'uncertain', reason: 'original_reply_missing' })
+  const original = (await f.instance.execute({ operation: 'send', operation_id: 'exact-cold-proof', target,
+    body: 'Preserve the exact hypotheses.' }, caller)).communication as ParticipantCommunication
+  const exact = preparationRequest(original)
+  const filename = path.join(f.directory, `communication.${original.message_id}.json`)
+  const before = await fs.readFile(filename, 'utf8')
+  for (const changed of [
+    { ...exact, expectedAttemptSha256: 'a'.repeat(64) },
+    { ...exact, presentationSha256: 'b'.repeat(64) },
+    { ...exact, executionId: 'another-execution' },
+    { ...exact, nativeThreadId: 'another-thread' },
+    { ...exact, deliveryId: 'another-delivery' },
+    { ...exact, attemptIndex: 1 },
+    { ...exact, attemptIndex: -1 },
+    { ...exact, recovery: { ...exact.recovery, requestDigest: 'malformed' } },
+    { ...exact, recovery: { ...exact.recovery, evidence: { ...exact.recovery.evidence, payloadSha256: 'malformed' } } },
+    { ...exact, recovery: { ...exact.recovery, evidence: { ...exact.recovery.evidence, totalBytes: 0 } } },
+    { ...exact, recovery: { ...exact.recovery, evidence: { ...exact.recovery.evidence, operationId: exact.recovery.operationId } } },
+  ]) {
+    await assert.rejects(f.instance.reconcileStoppedPreparation(changed))
+    assert.equal(await fs.readFile(filename, 'utf8'), before)
+  }
+  await f.instance.reconcileStoppedPreparation(exact)
+  const published = await fs.readFile(filename, 'utf8')
+  await assert.rejects(f.instance.reconcileStoppedPreparation({ ...exact,
+    recovery: { ...exact.recovery, operationId: 'different-recovery' } }), /recovery_conflict/)
+  assert.equal(await fs.readFile(filename, 'utf8'), published)
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.reconciles(), 0)
+})
+
+test('interrupted stopped preparation publication recovers the same original without native delivery', async t => {
+  const f = await fixture(t)
+  f.setOutcome({ state: 'uncertain', reason: 'presentation_reply_unavailable' })
+  const original = (await f.instance.execute({ operation: 'send', operation_id: 'cold-publication-interruption', target,
+    body: 'Keep this pending scientific notice through physical recovery.', attention: 'next_input' }, caller))
+    .communication as ParticipantCommunication
+  f.setCurrent({ ...original.deliveries[0]!.target, acceptsInput: false })
+  await f.instance.onResponsibilityChanged(target.id)
+  const exact = preparationRequest(original)
+  const filename = path.join(f.directory, `communication.${original.message_id}.json`)
+  const before = await fs.readFile(filename, 'utf8')
+  const rename = fs.rename.bind(fs)
+  const publication = t.mock.method(fs, 'rename', async (...args: Parameters<typeof fs.rename>) => {
+    if (args[1] === filename) throw new Error('Fixture stopped-reconciliation publication interrupted.')
+    return rename(...args)
+  })
+  await assert.rejects(f.instance.reconcileStoppedPreparation(exact), /publication interrupted/)
+  publication.mock.restore()
+  assert.equal(await fs.readFile(filename, 'utf8'), before, 'an unpublished reconciliation does not alter the original attempt')
+  const restarted = new ParticipantCommunications(f.directory, f.owners)
+  await restarted.reconcileStoppedPreparation(exact)
+  const recoveredBytes = await fs.readFile(filename, 'utf8')
+  const recovered = JSON.parse(recoveredBytes) as ParticipantCommunication
+  const { reconciliation, ...retainedOriginal } = recovered.deliveries[0]!
+  assert.deepEqual(retainedOriginal, original.deliveries[0])
+  assert.deepEqual(reconciliation, { state: 'unavailable', reason: 'native_prepare_not_admitted', recovery: exact.recovery })
+  assert.equal(recovered.awaiting_current_recipient, true)
+  await new ParticipantCommunications(f.directory, f.owners).reconcileStoppedPreparation(exact)
+  assert.equal(await fs.readFile(filename, 'utf8'), recoveredBytes, 'a lost successful return is recovered without replacing its receipt')
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.reconciles(), 0)
+})
+
+test('unknown original reconciliation preserves exact uncertainty and a restricted successor notice', async t => {
+  const f = await fixture(t)
+  f.setOutcome({ state: 'uncertain', reason: 'presentation_reply_unavailable' })
+  const original = (await f.instance.execute({ operation: 'send', operation_id: 'unresolved-original-under-pause', target,
+    body: 'No absence-based inference about the original input.', attention: 'next_input' }, caller))
+    .communication as ParticipantCommunication
+  f.setCurrent({ participantId: 'successor', executionId: 'successor-execution', nativeThreadId: 'successor-thread', acceptsInput: false })
+  await f.instance.onResponsibilityChanged(target.id)
+  const filename = path.join(f.directory, `communication.${original.message_id}.json`)
+  const before = await fs.readFile(filename, 'utf8')
+  f.setReconcile({ state: 'uncertain', reason: 'canonical_original_unavailable' })
+  const restarted = new ParticipantCommunications(f.directory, f.owners)
+  await restarted.reconcileExecutionDeliveries('before-execution')
+  assert.equal(await fs.readFile(filename, 'utf8'), before, 'a failed evidence read cannot replace the original retained uncertainty')
+  await restarted.onParticipantInputOpportunity('successor-execution')
+  const retained = JSON.parse(await fs.readFile(filename, 'utf8')) as ParticipantCommunication
+  assert.deepEqual(retained.deliveries, original.deliveries)
+  assert.equal(retained.awaiting_current_recipient, true)
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.reconciles(), 1)
+})
+
+test('stopped negative preparation cannot erase an accepted or canonically prepared native input', async t => {
+  for (const kind of ['accepted', 'prepared'] as const) {
+    const f = await fixture(t)
+    if (kind === 'prepared') {
+      f.owners.present = async (_recipient, input, retainPrepared) => {
+        await retainPrepared({ version: 1, threadId: 'before-thread', executionId: 'before-execution',
+          custodyId: 'actual-session', deliveryId: input.deliveryId, nativeItemId: 'original-native-input',
+          sourceName: 'canonical-history', byteOffset: 412, nextOrdinal: 7 })
+        throw new Error('Native preparation succeeded before response loss.')
+      }
+    }
+    const original = (await f.instance.execute({ operation: 'send', operation_id: `protected-${kind}`, target,
+      body: 'Do not reinterpret admitted input as a rejected preparation.' }, caller)).communication as ParticipantCommunication
+    const exact = preparationRequest(original)
+    const filename = path.join(f.directory, `communication.${original.message_id}.json`)
+    const before = await fs.readFile(filename, 'utf8')
+    await assert.rejects(f.instance.reconcileStoppedPreparation(exact), /recovery_attempt_changed/)
+    assert.equal(await fs.readFile(filename, 'utf8'), before)
+    assert.equal(f.reconciles(), 0)
+  }
+})
+
+for (const recoveryPath of ['execution reconciliation', 'owner event re-entry'] as const) {
+  test(`known unavailable input survives a lost post-call save through ${recoveryPath} before any retry`, async t => {
+    const f = await fixture(t)
+    f.setOutcome({ state: 'unavailable', reason: 'native_prepare_not_admitted' })
+    const present = f.owners.present
+    let failPublication = false
+    f.owners.present = async (...args) => {
+      const outcome = await present(...args)
+      failPublication = true
+      return outcome
+    }
+    const rename = fs.rename.bind(fs)
+    const publication = t.mock.method(fs, 'rename', async (...args: Parameters<typeof fs.rename>) => {
+      if (failPublication && String(args[1]).includes('communication.')) {
+        failPublication = false
+        throw new Error('Fixture post-call outcome publication failed.')
+      }
+      return rename(...args)
+    })
+    const event = { owner: 'organization', operation_id: 'lost-unavailable-publication', target,
+      body: 'Preserve the exact pending direction.' }
+    await assert.rejects(f.instance.reportOwnerEvent(event), /post-call outcome publication failed/)
+    publication.mock.restore()
+    f.owners.present = present
+    const messageId = participantDigest({ owner: event.owner, operation_id: event.operation_id })
+    const filename = path.join(f.directory, `communication.${messageId}.json`)
+    const durable = JSON.parse(await fs.readFile(filename, 'utf8')) as ParticipantCommunication
+    assert.equal(durable.deliveries[0]!.outcome.state, 'uncertain', 'the native return was lost before it became durable')
+    assert.equal(f.calls.length, 1)
+    f.setReconcile({ state: 'unavailable', reason: 'native_prepare_not_admitted' })
+    const restarted = new ParticipantCommunications(f.directory, f.owners)
+    if (recoveryPath === 'execution reconciliation') await restarted.reconcileExecutionDeliveries('before-execution')
+    else await restarted.reportOwnerEvent(event)
+    const recovered = JSON.parse(await fs.readFile(filename, 'utf8')) as ParticipantCommunication
+    assert.equal(recovered.deliveries.length, 1)
+    assert.deepEqual(recovered.deliveries[0], { ...durable.deliveries[0], outcome: { state: 'unavailable', reason: 'native_prepare_not_admitted' } })
+    assert.equal(f.calls.length, 1, 'settling the original response is not a second native presentation')
+    assert.equal(f.reconciles(), 1)
+    f.setOutcome({ state: 'accepted', nativeInputId: 'later-input' })
+    const resumed = new ParticipantCommunications(f.directory, f.owners)
+    await resumed.onParticipantInputOpportunity('before-execution')
+    await resumed.onParticipantInputOpportunity('before-execution')
+    assert.equal(f.calls.length, 2)
+    assert.equal(f.reconciles(), 1, 'the durable known-unavailable outcome does not need another original read')
+    const final = JSON.parse(await fs.readFile(filename, 'utf8')) as ParticipantCommunication
+    assert.deepEqual(final.deliveries[0], recovered.deliveries[0])
+    assert.equal(final.deliveries[1]!.outcome.state, 'accepted')
+  })
+}

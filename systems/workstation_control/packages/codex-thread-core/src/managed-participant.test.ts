@@ -768,6 +768,124 @@ test('failed locator custody prevents append and missing canonical acknowledgeme
   assert.equal(boundary.nativeHeld, true)
 })
 
+test('definitive held-input preparation rejection remains not submitted through reconciliation and park', async () => {
+  const boundary = new ManagedWireBoundary('held-input-prepare-rejected')
+  await boundary.startManagedParticipant(managedRequest('prepare-rejected-execution'))
+  await boundary.holdManagedParticipant(boundary.threadId)
+  const locator = { version: 1 as const, threadId: boundary.threadId, executionId: 'prepare-rejected-execution',
+    custodyId: boundary.custodyId, deliveryId: 'original-rejected-input', nativeItemId: 'original-input-item',
+    sourceName: 'original.jsonl', byteOffset: 900, nextOrdinal: 15 }
+  const input = { deliveryId: locator.deliveryId, text: 'Keep this original notice pending until native preparation can accept it.' }
+  let eligible = false, prepared = 0, appended = 0
+  boundary.handlers.set('thread/managed/input', async params => {
+    if (params.action === 'prepare') {
+      if (!eligible) return boundary.nativeError('thread/managed/input', 'managed input requires held, settled tool and inference admission')
+      return { result: { state: 'prepared', locator } }
+    }
+    assert.equal(params.action, 'append')
+    assert.deepEqual(params.locator, locator)
+    assert.equal(params.text, input.text)
+    appended++
+    return { result: { ...locator, clientId: locator.deliveryId, turnId: null, source: 'canonical_history',
+      state: 'accepted', contextApplied: true, record: { byteOffset: 900, endByteOffset: 1000, ordinal: 15 } } }
+  })
+  const onPrepared = async (value: unknown) => { assert.deepEqual(value, locator); prepared++ }
+  const rejected = await boundary.presentParticipantInput(boundary.threadId, input, { onPrepared })
+  assert.equal(rejected.state, 'unavailable')
+  assert.equal(rejected.reason, 'native managed input preparation was not submitted')
+  assert.equal(prepared, 0)
+  assert.equal(appended, 0)
+  const beforeRead = boundary.calls.length
+  assert.deepEqual(await boundary.reconcileParticipantInput(boundary.threadId, input.deliveryId), { result: rejected, nextCursor: null })
+  assert.equal(boundary.calls.length, beforeRead, 'known preparation rejection needs neither history search nor another native submission')
+  const prepares = boundary.calls.filter(call => call.method === 'thread/managed/input').length
+  const notAdmitted = await boundary.presentParticipantInput(boundary.threadId, input)
+  assert.equal(notAdmitted.state, 'unavailable')
+  assert.equal(boundary.calls.filter(call => call.method === 'thread/managed/input').length, prepares)
+  assert.deepEqual(await boundary.reconcileParticipantInput(boundary.threadId, input.deliveryId), { result: rejected, nextCursor: null },
+    'a presentation that never dispatches preparation must retain the original non-submission evidence')
+  boundary.handlers.set('thread/managed/control', async () => { throw new Error('control read unavailable before input dispatch') })
+  await assert.rejects(boundary.presentParticipantInput(boundary.threadId, input, { onPrepared }), /control read unavailable/)
+  boundary.handlers.delete('thread/managed/control')
+  assert.deepEqual(await boundary.reconcileParticipantInput(boundary.threadId, input.deliveryId), { result: rejected, nextCursor: null })
+  assert.deepEqual((await boundary.readManagedParticipantState(boundary.threadId)).uncertainInputs, [])
+  assert.equal((await boundary.parkManagedParticipant(boundary.threadId, 'operator_stop')).state, 'parked')
+  await assert.rejects(boundary.presentParticipantInput(boundary.threadId, { ...input, text: 'Changed original notice.' }, { onPrepared }), /changed its text/)
+  eligible = true
+  const beforePresentation = boundary.calls.length
+  const accepted = await boundary.presentParticipantInput(boundary.threadId, input, { onPrepared })
+  assert.equal(accepted.state, 'accepted')
+  assert.equal(prepared, 1)
+  assert.equal(appended, 1)
+  assert.equal(boundary.nativeHeld, true)
+  assert.equal(boundary.calls.slice(beforePresentation).some(call => ['turn/start', 'turn/steer', 'turn/interrupt'].includes(call.method)), false)
+  assert.deepEqual((await boundary.readManagedParticipantState(boundary.threadId)).uncertainInputs, [])
+})
+
+test('unrecognized preparation failures and append refusals retain uncertainty without stale non-submission evidence', async () => {
+  const rejection = 'managed input requires held, settled tool and inference admission'
+  for (const variant of ['transport', 'code', 'method', 'message', 'append'] as const) {
+    const boundary = new ManagedWireBoundary(`held-input-${variant}`)
+    const executionId = `input-${variant}-execution`
+    await boundary.startManagedParticipant(managedRequest(executionId))
+    await boundary.holdManagedParticipant(boundary.threadId)
+    const locator = { version: 1 as const, threadId: boundary.threadId, executionId,
+      custodyId: boundary.custodyId, deliveryId: `input-${variant}`, nativeItemId: 'original-input-item',
+      sourceName: 'original.jsonl', byteOffset: 900, nextOrdinal: 15 }
+    const input = { deliveryId: locator.deliveryId, text: 'Retain the unknown outcome of this exact input.' }
+    boundary.handlers.set('thread/managed/input', async () => boundary.nativeError('thread/managed/input', rejection))
+    assert.equal((await boundary.presentParticipantInput(boundary.threadId, input, { onPrepared: async () => undefined })).state, 'unavailable')
+    boundary.handlers.set('thread/managed/input', async params => {
+      if (variant === 'append' && params.action === 'prepare') return { result: { state: 'prepared', locator } }
+      if (variant === 'transport') throw new Error(rejection)
+      return boundary.nativeError(variant === 'method' ? 'thread/managed/control' : 'thread/managed/input',
+        variant === 'message' ? 'unrecognized native preparation failure' : rejection, variant === 'code' ? -32603 : -32600)
+    })
+    if (variant === 'append') {
+      assert.equal((await boundary.presentParticipantInput(boundary.threadId, input, { onPrepared: async () => undefined })).state, 'uncertain')
+    } else {
+      await assert.rejects(boundary.presentParticipantInput(boundary.threadId, input, { onPrepared: async () => undefined }))
+    }
+    const beforeReconcile = boundary.calls.length
+    const read = await boundary.reconcileParticipantInput(boundary.threadId, input.deliveryId, null,
+      variant === 'append' ? { text: input.text, locator } : undefined)
+    assert.equal(read.result.state, 'uncertain', variant)
+    assert.ok(boundary.calls.length > beforeReconcile, 'the new unknown attempt cannot reuse the earlier non-submission result')
+    assert.deepEqual((await boundary.readManagedParticipantState(boundary.threadId)).uncertainInputs, [input.deliveryId])
+    assert.equal((await boundary.parkManagedParticipant(boundary.threadId, 'operator_stop')).state, 'retained_execution')
+    assert.equal(boundary.calls.filter(call => call.method === 'thread/managed/input' && call.params.action === 'append').length,
+      variant === 'append' ? 1 : 0, 'no automatic repeat of the input append')
+  }
+})
+
+test('prepared input reconciliation cannot retain an earlier rejected preparation as non-submission proof', async () => {
+  const boundary = new ManagedWireBoundary('held-input-original-reconciliation')
+  await boundary.startManagedParticipant(managedRequest('original-reconciliation-execution'))
+  await boundary.holdManagedParticipant(boundary.threadId)
+  const locator = { version: 1 as const, threadId: boundary.threadId, executionId: 'original-reconciliation-execution',
+    custodyId: boundary.custodyId, deliveryId: 'original-reconciled-input', nativeItemId: 'original-input-item',
+    sourceName: 'original.jsonl', byteOffset: 900, nextOrdinal: 15 }
+  const input = { deliveryId: locator.deliveryId, text: 'Preserve the independently retained original locator.' }
+  boundary.handlers.set('thread/managed/input', async () => boundary.nativeError('thread/managed/input',
+    'managed input requires held, settled tool and inference admission'))
+  assert.equal((await boundary.presentParticipantInput(boundary.threadId, input, { onPrepared: async () => undefined })).state, 'unavailable')
+  let appends = 0
+  boundary.handlers.set('thread/managed/input', async params => {
+    if (params.action === 'reconcile') return { result: { ...locator, clientId: locator.deliveryId, turnId: null,
+      source: 'canonical_history', state: 'absent', contextApplied: null, originalAppendAbsent: true } }
+    assert.equal(params.action, 'append')
+    appends++
+    throw new Error('reply lost after original append')
+  })
+  const uncertain = await boundary.reconcileParticipantInput(boundary.threadId, input.deliveryId, null, { text: input.text, locator })
+  assert.equal(uncertain.result.state, 'uncertain')
+  assert.equal(appends, 1)
+  assert.equal((await boundary.reconcileParticipantInput(boundary.threadId, input.deliveryId)).result.state, 'uncertain')
+  assert.deepEqual((await boundary.readManagedParticipantState(boundary.threadId)).uncertainInputs, [input.deliveryId])
+  assert.equal((await boundary.parkManagedParticipant(boundary.threadId, 'operator_stop')).state, 'retained_execution')
+  assert.equal(appends, 1, 'loss of an original append reply cannot authorize another append')
+})
+
 test('only serialized same-custody absence completes the original prepared input', async () => {
   const boundary = new ManagedWireBoundary('held-input-unsubmitted')
   await boundary.startManagedParticipant(managedRequest('held-unsubmitted-execution'))

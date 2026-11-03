@@ -13,7 +13,7 @@ import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 import type { ParticipantNativeExecution } from './participant-host.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
 import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
-import { ParticipantStateStore, type ParticipantExecutionRecord } from './participant-state.js'
+import { ParticipantStateStore, type ParticipantExecutionRecord, type ParticipantRecoveryReference } from './participant-state.js'
 
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex')
 const binding: ParticipantBinding = { participantId: 'participant-one', executionId: 'execution-one', nativeThreadId: 'native-thread-one' }
@@ -58,6 +58,9 @@ function nativeOutcome(operation: ManagedParticipantCodeModeOperation, terminal:
 
 class ControlledNativeOutput {
   actualCustodyId = custodyId
+  held = true
+  admittedTools = 0
+  activeOwnerOperations = 0
   cells: ManagedParticipantCodeModeExecution[] = [cell]
   readonly calls: ManagedParticipantCodeModeOperation[] = []
   readonly originals = new Map<string, ManagedParticipantCodeModeOutcome>()
@@ -73,10 +76,13 @@ class ControlledNativeOutput {
       threadStatus: 'idle', activeTurnId: null, descendants: [], nativeMaterialObservations: [],
       freshness: 'fresh', observedAt: new Date().toISOString(), readErrors: [], lifecycle: 'parking',
       pendingOwnerOperations: 0, uncertainInputs: [], commands: [], commandCoverage: 'connection_lifetime', latestTurn: null,
-      control: { executionId: binding.executionId, custodyId: this.actualCustodyId, held: true,
+      control: { executionId: binding.executionId, custodyId: this.actualCustodyId, held: this.held,
         commandSequence: 0,
-        admittedTools: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: this.cells,
-        activeInference: 0, activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0 },
+        admittedTools: this.admittedTools,
+        admittedToolCalls: this.admittedTools === 0 ? [] : [{ turnId: cell.turnId, callId: cell.callId,
+          toolName: 'exec', handler: 'code_mode_execute', cellId: cell.cellId! }],
+        unresolvedCodeModeExecutions: this.cells,
+        activeInference: 0, activeOwnerOperations: this.activeOwnerOperations, blockedTools: 0, waitingInference: 0 },
     }
   }
 
@@ -143,6 +149,52 @@ function assertPending(value: JsonObject): void {
   assert.ok(Array.isArray(value.pending) && value.pending.length > 0)
 }
 
+test('collection waits for held and drained native admission before retaining a cell head', async context => {
+  const h = await fixture(context)
+  for (const admission of [
+    { held: false, admittedTools: 0, activeOwnerOperations: 0 },
+    { held: true, admittedTools: 1, activeOwnerOperations: 0 },
+    { held: true, admittedTools: 0, activeOwnerOperations: 1 },
+  ]) {
+    Object.assign(h.native, admission)
+    const outcome = await h.output.collect(binding.executionId)
+    assertPending(outcome)
+    assert.deepEqual(outcome.pending, [{ reason: 'native_collection_admission_not_settled' }])
+    assert.deepEqual(outcome.receipts, [])
+    assert.deepEqual(h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections, {})
+    assert.deepEqual(h.native.calls, [], 'no original poll is admitted from an unstable census')
+  }
+})
+
+test('ordinary terminal collection during admission drain leaves no stale Host collection or invented receipt', async context => {
+  const h = await fixture(context)
+  h.native.admittedTools = 1
+  assertPending(await h.output.collect(binding.executionId))
+  // Native execute/wait retains its ordinary result and clears the terminal
+  // cell before dropping its tool admission. The Host never collected it.
+  h.native.cells = []
+  h.native.admittedTools = 0
+  const outcome = await h.output.collect(binding.executionId)
+  assert.equal(outcome.status, 'ready')
+  assert.deepEqual(outcome.receipts, [])
+  assert.deepEqual(h.native.calls, [])
+  assert.deepEqual(h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections, {})
+})
+
+test('a yielded cell remaining after admission drains uses the original retain and acknowledge path', async context => {
+  const h = await fixture(context)
+  h.native.admittedTools = 1
+  assertPending(await h.output.collect(binding.executionId))
+  h.native.admittedTools = 0
+  const outcome = await h.output.collect(binding.executionId)
+  assert.equal(outcome.status, 'ready')
+  assert.deepEqual(h.native.calls.map(call => call.action), ['poll', 'acknowledge'])
+  const retained = await h.operations.read(operationId(0), binding)
+  assert.equal(retained.state, 'completed')
+  assert.equal(object(retained.response).state, 'completed')
+  assert.equal(h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!.collected, true)
+})
+
 test('partial output is retained before acknowledgement and the next ordinal collects terminal output', async context => {
   const h = await fixture(context)
   h.native.terminals.splice(0, 1, false, true)
@@ -206,6 +258,7 @@ test('a lost first poll reply survives restart and an absent native receipt neve
   h.native.onPoll = async () => { throw new Error('Lost original poll acknowledgement.') }
   assertPending(await h.output.collect(binding.executionId))
   assert.equal((await h.operations.read(operationId(0), binding)).state, 'pending')
+  h.native.cells = []
   const restarted = await h.restart()
   assertPending(await restarted.output.collect(binding.executionId))
   assertPending(await restarted.output.collect(binding.executionId))
@@ -214,6 +267,8 @@ test('a lost first poll reply survives restart and an absent native receipt neve
   assert.ok(h.native.calls.filter(call => call.action === 'readOperation').length >= 1)
   assert.ok(h.native.calls.every(call => call.operationId === operationId(0)))
   assert.equal(restarted.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!.pendingOperationId, operationId(0))
+  assert.equal(restarted.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!.collected, false,
+    'a drained empty census does not settle an earlier uncertain original')
 })
 
 test('lost acknowledgement is reconciled from the retained head after its terminal cell disappears', async context => {
@@ -309,4 +364,120 @@ test('a returned source or identity mismatch cannot be acknowledged as this cell
     assert.equal(h.native.calls.filter(call => call.action === 'acknowledge').length, 0)
     assert.equal(h.native.cells.length, 1)
   }
+})
+
+function terminalRecovery(): ParticipantRecoveryReference {
+  return { operationId: 'cold-terminal-recovery', requestDigest: hash('exact rejected poll and retained terminal request'),
+    evidence: { handle: 'canonical-terminal-evidence', operationId: 'canonical-terminal-evidence-operation',
+      payloadSha256: hash('retained original negative poll and canonical terminal response'), totalBytes: 248 } }
+}
+
+test('stopped collection inspection validates its original request without loading writable state or calling native', async context => {
+  const h = await fixture(context)
+  h.native.onPoll = async () => { throw new Error('Original PREPARE was rejected before collection admission.') }
+  assertPending(await h.output.collect(binding.executionId))
+  const execution = h.state.snapshot().executions[binding.executionId]!
+  const head = execution.nativeCodeModeCollections[collectionKey]!
+  const original = await h.operations.read(operationId(0), binding)
+  const before = await fs.promises.readFile(h.filename, 'utf8')
+  const unopened = new ParticipantStateStore(h.filename, 'mission')
+  const reader = new ParticipantNativeOutputCustody(unopened, h.operations, () => { throw new Error('inspection cannot bind native') })
+  assert.deepEqual(await reader.validateStoppedCollection(execution, collectionKey, head), original)
+  assert.throws(() => unopened.snapshot(), /has not been recovered/)
+  assert.equal(await fs.promises.readFile(h.filename, 'utf8'), before)
+  assert.equal(h.native.calls.length, 1)
+  await assert.rejects(reader.validateStoppedCollection({ ...execution, nativeCodeModeCollections: {} }, collectionKey, head), /cold_binding_invalid/)
+  assert.equal(await fs.promises.readFile(h.filename, 'utf8'), before)
+})
+
+test('stopped terminal preservation leaves the original poll pending and prevents recollection after restart', async context => {
+  const h = await fixture(context)
+  h.native.onPoll = async () => { throw new Error('Original poll was not admitted; reply unavailable to Host.') }
+  assertPending(await h.output.collect(binding.executionId))
+  const expectedHead = h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!
+  const original = await h.operations.read(operationId(0), binding)
+  assert.equal(original.state, 'pending')
+  const request = { executionId: binding.executionId, collectionKey, expectedHead,
+    recovery: terminalRecovery(), terminalResultSha256: hash('exact separately preserved terminal result') }
+  h.setAvailable(false)
+  await h.output.reconcileStoppedCollection(request)
+  assert.equal(h.native.calls.length, 1, 'stopped reconciliation does not consult or acknowledge the old native Session')
+  assert.deepEqual(await h.operations.read(operationId(0), binding), original, 'a new recovery cannot manufacture the old poll response')
+  const recovered = await h.restart()
+  const index = await fs.promises.readFile(h.filename, 'utf8')
+  await recovered.output.reconcileStoppedCollection(request)
+  assert.equal(await fs.promises.readFile(h.filename, 'utf8'), index)
+  const head = recovered.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!
+  const { resolution, ...retainedOriginal } = head
+  assert.deepEqual(retainedOriginal, expectedHead)
+  assert.equal(head.collected, false)
+  assert.equal(head.pendingOperationId, operationId(0))
+  assert.deepEqual(resolution, { kind: 'not_admitted_terminal_preserved', recovery: request.recovery,
+    originalOperationId: operationId(0), terminalResultSha256: request.terminalResultSha256 })
+  await recovered.state.update(state => { state.executions[binding.executionId]!.nativeCustodyId = 'successor-native-session' })
+  h.native.actualCustodyId = 'successor-native-session'
+  h.native.cells = []
+  h.setAvailable(true)
+  const settled = await recovered.output.collect(binding.executionId)
+  assert.equal(settled.status, 'ready', 'a preserved old terminal cannot block a new settled native session')
+  assert.deepEqual(settled.receipts, [], 'preservation is not a new collection receipt')
+  assert.equal(h.native.calls.length, 1)
+  assert.deepEqual(await recovered.operations.read(operationId(0), binding), original)
+})
+
+test('stopped terminal preservation requires the exact retained poll request and derived collection identity', async context => {
+  const h = await fixture(context)
+  h.native.onPoll = async () => { throw new Error('Original reply unavailable.') }
+  assertPending(await h.output.collect(binding.executionId))
+  const expectedHead = h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!
+  const exact = { executionId: binding.executionId, collectionKey, expectedHead,
+    recovery: terminalRecovery(), terminalResultSha256: hash('canonical terminal response') }
+  const before = await fs.promises.readFile(h.filename, 'utf8')
+  for (const changed of [
+    { ...exact, collectionKey: hash('different cell') },
+    { ...exact, expectedHead: { ...expectedHead, pendingOperationId: 'different original poll' } },
+    { ...exact, expectedHead: { ...expectedHead, custodyId: 'different session' } },
+    { ...exact, expectedHead: { ...expectedHead, ordinal: 1 } },
+    { ...exact, terminalResultSha256: 'not-a-digest' },
+  ]) {
+    await assert.rejects(h.output.reconcileStoppedCollection(changed), /cold_binding_invalid/)
+    assert.equal(await fs.promises.readFile(h.filename, 'utf8'), before)
+  }
+  const original = await h.operations.read(operationId(0), binding)
+  const read = context.mock.method(h.operations, 'read', async () => ({ ...original,
+    request: { tool: 'host_code_mode_collection', source: { execution_id: 'different-original-execution' } } }))
+  await assert.rejects(h.output.reconcileStoppedCollection(exact), /cold_original_changed/)
+  read.mock.restore()
+  assert.equal(await fs.promises.readFile(h.filename, 'utf8'), before)
+  assert.equal(h.native.calls.length, 1)
+})
+
+test('stopped terminal preservation cannot replace an already returned native collection result', async context => {
+  const h = await fixture(context)
+  h.native.afterAcknowledge = async () => { throw new Error('Actual terminal acknowledgement reply lost.') }
+  assertPending(await h.output.collect(binding.executionId))
+  const original = await h.operations.read(operationId(0), binding)
+  assert.equal(original.state, 'completed')
+  const expectedHead = h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!
+  const before = await fs.promises.readFile(h.filename, 'utf8')
+  await assert.rejects(h.output.reconcileStoppedCollection({ executionId: binding.executionId, collectionKey, expectedHead,
+    recovery: terminalRecovery(), terminalResultSha256: hash('another terminal response') }), /cold_original_changed/)
+  assert.equal(await fs.promises.readFile(h.filename, 'utf8'), before)
+  assert.deepEqual(await h.operations.read(operationId(0), binding), original)
+  assert.equal(h.native.calls.length, 2)
+})
+
+test('stopped terminal preservation cannot overlap an active ordinary collector', async context => {
+  const h = await fixture(context)
+  const entered = pendingGate(), release = pendingGate()
+  context.after(() => release.release())
+  h.native.onPoll = async operation => { entered.release(); await release.promise; return nativeOutcome(operation, true) }
+  const collecting = h.output.collect(binding.executionId)
+  await Promise.race([entered.promise, collecting.then(() => { throw new Error('Collector never reached its original poll.') })])
+  const expectedHead = h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!
+  await assert.rejects(h.output.reconcileStoppedCollection({ executionId: binding.executionId, collectionKey, expectedHead,
+    recovery: terminalRecovery(), terminalResultSha256: hash('separate terminal') }), /collection_active/)
+  release.release()
+  assert.equal((await collecting).status, 'ready')
+  assert.equal(h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections[collectionKey]!.resolution, undefined)
 })

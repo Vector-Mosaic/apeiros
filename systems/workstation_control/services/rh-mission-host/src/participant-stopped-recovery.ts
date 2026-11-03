@@ -1,0 +1,678 @@
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+
+import type { ManagedParticipantCommand } from '../../../packages/codex-thread-core/dist/index.js'
+import { ParticipantCommunications, participantDigest, type ParticipantCommunicationOwners } from './participant-communications.js'
+import { readStoppedParticipantControl } from './participant-control.js'
+import { rebindParticipantInstructions } from './participant-instructions.js'
+import { ParticipantNativeOutputCustody } from './participant-native-output.js'
+import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
+import { ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled, type ParticipantExecutionRecord, type ParticipantRecoveryReference,
+  type ParticipantCodeModeCollection, type ParticipantClosedNativeCustody, type ParticipantHostState } from './participant-state.js'
+import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
+
+type Evidence = { path: string; sha256: string }
+type Rejection = { requestSequence: number; responseSequence: number; error: Evidence }
+export interface StoppedParticipantRecoveryRequest {
+  schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1'
+  operation_id: string
+  mission_id: string
+  release_sha: string
+  workspace_root: string
+  runtime_dir: string
+  participant_index_sha256: string
+  anchor_execution_id: string
+  original_pause: { operation_id: string; revision: number; state_sha256: string; operation_sha256: string }
+  evidence: { status: Evidence; processes_before: Evidence; processes_after: Evidence; observations: Evidence }
+  input_reconciliations: Array<{ executionId: string; messageId: string; deliveryId: string; attemptIndex: number;
+    expectedAttemptSha256: string; presentationSha256: string; rejection: Rejection }>
+  collection_reconciliations: Array<{ executionId: string; collectionKey: string; expectedHead: ParticipantCodeModeCollection;
+    rejection: Rejection; terminal: Evidence }>
+}
+const hash = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex')
+const obj = (value: unknown, label = 'object'): JsonObject => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('stopped_recovery_' + label + '_invalid')
+  return value as JsonObject
+}
+const str = (value: unknown, label = 'text'): string => {
+  if (typeof value !== 'string' || !value || value.trim() !== value || value.includes('\0')) throw new Error('stopped_recovery_' + label + '_invalid')
+  return value
+}
+const list = (value: unknown, label = 'array'): unknown[] => {
+  if (!Array.isArray(value)) throw new Error('stopped_recovery_' + label + '_invalid')
+  return value
+}
+const sha = (value: unknown): string => {
+  const text = str(value, 'sha256')
+  if (!/^[a-f0-9]{64}$/.test(text)) throw new Error('stopped_recovery_sha256_invalid')
+  return text
+}
+const time = (value: unknown): number => {
+  const parsed = Date.parse(str(value, 'timestamp'))
+  if (!Number.isFinite(parsed)) throw new Error('stopped_recovery_timestamp_invalid')
+  return parsed
+}
+const same = (a: unknown, b: unknown): boolean => participantDigest(a) === participantDigest(b)
+function parseRequest(value: unknown): StoppedParticipantRecoveryRequest {
+  const request = obj(value)
+  if (request.schema_version !== 'workstation_control.rh_stopped_participant_recovery_request.v1') throw new Error('stopped_recovery_request_schema_invalid')
+  for (const key of ['operation_id', 'mission_id', 'release_sha', 'anchor_execution_id']) str(request[key], key)
+  for (const key of ['workspace_root', 'runtime_dir']) if (!path.isAbsolute(str(request[key], key))) throw new Error('stopped_recovery_path_invalid')
+  sha(request.participant_index_sha256)
+  const pause = obj(request.original_pause)
+  str(pause.operation_id); sha(pause.state_sha256); sha(pause.operation_sha256)
+  if (!Number.isSafeInteger(pause.revision) || (pause.revision as number) < 0) throw new Error('stopped_recovery_revision_invalid')
+  const evidence = obj(request.evidence)
+  for (const name of ['status', 'processes_before', 'processes_after', 'observations']) evidenceRef(evidence[name])
+  list(request.input_reconciliations); list(request.collection_reconciliations)
+  return request as unknown as StoppedParticipantRecoveryRequest
+}
+function evidenceRef(value: unknown): Evidence {
+  const ref = obj(value)
+  if (!path.isAbsolute(str(ref.path))) throw new Error('stopped_recovery_evidence_path_invalid')
+  return { path: ref.path as string, sha256: sha(ref.sha256) }
+}
+/** Sealed root-supplied originals are read with no-follow and exact byte identity.
+ * The invoking Python domain owner additionally checks root custody and the
+ * currently held runtime lease. This module never creates that authority. */
+async function evidence(value: unknown): Promise<JsonObject> {
+  const ref = evidenceRef(value)
+  let directory = path.dirname(ref.path)
+  while (true) {
+    const stat = await fs.promises.lstat(directory)
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('stopped_recovery_evidence_directory_invalid')
+    const parent = path.dirname(directory); if (parent === directory) break; directory = parent
+  }
+  const file = await fs.promises.open(ref.path, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+  try {
+    const before = await file.stat()
+    if (!before.isFile() || before.nlink !== 1 || before.size <= 0 || before.size > 32 * 1024 * 1024
+        || (process.platform !== 'win32' && (before.uid !== 0 || (before.mode & 0o022) !== 0))) throw new Error('stopped_recovery_evidence_file_invalid')
+    const raw = await file.readFile(), after = await file.stat()
+    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== raw.length || after.size !== raw.length
+        || before.mtimeMs !== after.mtimeMs || hash(raw) !== ref.sha256) throw new Error('stopped_recovery_evidence_changed')
+    const text = raw.toString('utf8')
+    if (!Buffer.from(text).equals(raw)) throw new Error('stopped_recovery_evidence_encoding_invalid')
+    return obj(JSON.parse(text))
+  } finally { await file.close() }
+}
+const binding = (execution: ParticipantExecutionRecord): ParticipantBinding => {
+  if (execution.nativeThreadId === null) throw new Error('stopped_recovery_materialized_binding_required')
+  return { participantId: execution.participantId, executionId: execution.executionId, nativeThreadId: execution.nativeThreadId }
+}
+const childOperation = (request: StoppedParticipantRecoveryRequest, id: string): string => request.operation_id + ':execution:' + id
+function owners(request: StoppedParticipantRecoveryRequest) {
+  const results = new ParticipantResultCustody(path.join(request.runtime_dir, 'participant-results'))
+  const operations = new ParticipantOperationCustody(path.join(request.runtime_dir, 'participant-operations'), results)
+  const state = new ParticipantStateStore(path.join(request.runtime_dir, 'participants.json'), request.mission_id)
+  const forbidden = async (): Promise<never> => { throw new Error('stopped_recovery_may_not_execute_native_or_scientific_work') }
+  const communicationOwners: ParticipantCommunicationOwners = { authorize: forbidden, resolve: forbidden, present: forbidden, reconcile: forbidden }
+  const communications = new ParticipantCommunications(path.join(request.runtime_dir, 'participant-communications'), communicationOwners)
+  return { results, operations, state, communications, output: new ParticipantNativeOutputCustody(state, operations, () => undefined) }
+}
+async function pauseProof(request: StoppedParticipantRecoveryRequest) {
+  const actual = await readStoppedParticipantControl(path.join(request.runtime_dir, 'participant-control'),
+    { mission_id: request.mission_id, release_sha: request.release_sha, workspace_root: request.workspace_root }, request.original_pause.operation_id)
+  if (actual.state.revision !== request.original_pause.revision || actual.stateSha256 !== request.original_pause.state_sha256
+      || actual.operationSha256 !== request.original_pause.operation_sha256) throw new Error('stopped_recovery_original_pause_changed')
+  return { ...request.original_pause, state: actual.operation.state }
+}
+async function absentProcess(pid: number, startTicks: number): Promise<void> {
+  try {
+    const raw = await fs.promises.readFile('/proc/' + pid + '/stat', 'utf8')
+    const close = raw.lastIndexOf(')')
+    const fields = raw.slice(close + 2).trim().split(/\s+/)
+    if (Number(fields[19]) === startTicks) throw new Error('stopped_recovery_original_process_still_present')
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+}
+async function containmentProof(request: StoppedParticipantRecoveryRequest, executions: ParticipantExecutionRecord[]) {
+  const before = await evidence(request.evidence.processes_before), after = await evidence(request.evidence.processes_after)
+  const preUnit = obj(before.unit), postUnit = obj(after.unit)
+  const processes = list(before.processes).map(value => obj(value))
+  if (!['deactivating', 'inactive', 'failed'].includes(String(preUnit.ActiveState)) || !str(preUnit.InvocationID)
+      || !['inactive', 'failed'].includes(String(postUnit.ActiveState)) || String(postUnit.MainPID) !== '0'
+      || list(after.processes).length !== 0 || time(after.observed_at) < time(before.observed_at)) throw new Error('stopped_recovery_physical_closure_unestablished')
+  const cgroup = str(preUnit.ControlGroup)
+  if (!cgroup.startsWith('/system.slice/') || cgroup.includes('..') || !cgroup.endsWith('.service')) throw new Error('stopped_recovery_cgroup_invalid')
+  const seen = new Set<number>()
+  for (const process of processes) {
+    const pid = process.pid, ticks = process.start_ticks
+    if (!Number.isSafeInteger(pid) || (pid as number) <= 1 || seen.has(pid as number) || !Number.isSafeInteger(ticks) || (ticks as number) < 1) throw new Error('stopped_recovery_process_identity_invalid')
+    seen.add(pid as number); await absentProcess(pid as number, ticks as number)
+  }
+  if (!seen.has(Number(preUnit.MainPID))) throw new Error('stopped_recovery_host_process_missing')
+  try {
+    const remaining = await fs.promises.readFile('/sys/fs/cgroup' + cgroup + '/cgroup.procs', 'utf8')
+    if (remaining.trim()) throw new Error('stopped_recovery_cgroup_not_empty')
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+  const canonical = processes.flatMap(process => list(process.canonical_fds).map(value => ({ process, fd: obj(value) })))
+  for (const execution of executions) {
+    if (execution.nativeThreadId === null) continue
+    const candidates = canonical.filter(item => str(item.fd.path).endsWith('-' + execution.nativeThreadId + '.jsonl'))
+    if (candidates.length !== 1) throw new Error('stopped_recovery_original_thread_process_ambiguous')
+    const source = candidates[0]!.fd, stat = await fs.promises.lstat(str(source.path))
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error('stopped_recovery_canonical_history_unavailable')
+    // Fresh containment inventory supplies identity; old pathname-only inventory
+    // cannot establish that the retained original survived process closure.
+    if (!Number.isSafeInteger(source.device) || !Number.isSafeInteger(source.inode) || !Number.isSafeInteger(source.bytes)
+        || stat.dev !== source.device || stat.ino !== source.inode || stat.size < (source.bytes as number)) throw new Error('stopped_recovery_canonical_identity_changed')
+  }
+  return { before, after, closedAt: str(after.observed_at) }
+}
+function nativeSnapshot(execution: ParticipantExecutionRecord, row: JsonObject, request: StoppedParticipantRecoveryRequest) {
+  const custodyReadback = (value: unknown): unknown => {
+    if (value === null) return null
+    const read = structuredClone(obj(value))
+    if (read.participant) delete obj(read.participant).observedAt
+    if (read.calculations) delete obj(read.calculations).observed_at
+    return read
+  }
+  const preclose = execution.nativeThreadId === null ? null : obj(obj(row.lastNativeState).participant)
+  let laterUnavailable = false
+  if (preclose !== null && execution.lastNativeState !== null && !same(custodyReadback(row.lastNativeState), custodyReadback(execution.lastNativeState))) {
+    const retained = obj(execution.lastNativeState), current = obj(retained.participant ?? retained)
+    // An exited original process cannot supply a new fresh census. The native
+    // reader retains command/input custody while reporting failed reads; accept
+    // only that diagnostic envelope, never new work or a substitute fresh state.
+    const errors = list(current.readErrors).map(value => obj(value))
+    laterUnavailable = ['cached', 'partial'].includes(String(current.freshness)) && errors.length > 0
+      && errors.every(error => ['thread', 'goal', 'control', 'commands'].includes(String(error.source)) && typeof error.reason === 'string')
+      && current.executionId === preclose.executionId && current.threadId === preclose.threadId && current.mode === preclose.mode
+      && current.pendingOwnerOperations === 0 && same(current.commands, preclose.commands)
+      && current.commandCoverage === preclose.commandCoverage && same(current.uncertainInputs, preclose.uncertainInputs)
+      && (current.control === null || same(current.control, preclose.control))
+      && (errors.some(error => error.source === 'goal') || current.goalStatus === preclose.goalStatus)
+      && (errors.some(error => error.source === 'thread')
+        || (same(current.activeTurnId, preclose.activeTurnId) && same(current.latestTurn, preclose.latestTurn)))
+      && time(current.observedAt) >= time(preclose.observedAt)
+      && (retained.participant === undefined || (retained.pause_operation_id === request.original_pause.operation_id
+        && same(custodyReadback({ calculations: retained.calculations }), custodyReadback({ calculations: obj(row.lastNativeState).calculations }))
+        && same(retained.nativeOutputs, obj(row.lastNativeState).nativeOutputs)))
+  }
+  if (row.executionId !== execution.executionId || row.participantId !== execution.participantId
+      || row.nativeThreadId !== execution.nativeThreadId || row.nativeCustodyId !== execution.nativeCustodyId
+      || (!laterUnavailable && !same(custodyReadback(row.lastNativeState), custodyReadback(execution.lastNativeState)))
+      || !same(row.requestBindingMetadata, participantRequestBindingMetadata(execution.request))
+      || ['launchId', 'dispatchId', 'responsibilityId', 'assignmentId', 'role', 'workspaceRoot', 'disposition', 'originalOperationId']
+        .some(key => !same(row[key], (execution as unknown as JsonObject)[key]))
+      || (row.phase !== execution.phase && !(laterUnavailable && execution.phase === 'unknown'))
+      || !same(row.dispatchRequest, execution.dispatchRequest) || !same(row.formalGrant, execution.formalGrant)) throw new Error('stopped_recovery_participant_binding_changed')
+  if (execution.nativeThreadId === null) {
+    if (!['dispatch_prepared', 'dispatch_authorized'].includes(execution.phase) || execution.nativeCustodyId !== null) throw new Error('stopped_recovery_unmaterialized_identity_changed')
+    return null
+  }
+  const last = obj(row.lastNativeState), native = obj(last.participant), control = obj(native.control)
+  const calculations = obj(last.calculations)
+  if (last.pause_operation_id !== request.original_pause.operation_id || native.freshness !== 'fresh'
+      || native.executionId !== execution.executionId || native.threadId !== execution.nativeThreadId
+      || control.executionId !== execution.executionId || control.custodyId !== execution.nativeCustodyId
+      || control.held !== true || control.activeInference !== 0 || control.activeOwnerOperations !== 0 || control.admittedTools !== 0
+      || native.pendingOwnerOperations !== 0 || list(native.readErrors).length !== 0
+      || list(control.unresolvedCodeModeExecutions).length !== 0 || list(control.admittedToolCalls).length !== 0
+      || native.commandCoverage === 'recovered_partial' || calculations.status !== 'ready'
+      || list(calculations.unregistered_pending_commands).length !== 0
+      || (execution.request.mode === 'goal' && native.goalStatus !== 'paused' && native.goalStatus !== 'complete' && native.goalStatus !== 'blocked')) {
+    throw new Error('stopped_recovery_native_custody_not_held_and_drained')
+  }
+  // Blocked Goal scheduling remains active; it is never a cold close basis.
+  if (native.goalStatus === 'active' || native.goalStatus === 'blocked') throw new Error('stopped_recovery_goal_scheduling_active')
+  const commands = list(native.commands).map(value => obj(value))
+  for (const command of commands) {
+    if (!(command.status === 'declined' && command.processId === null)
+        && (!['completed', 'failed'].includes(String(command.status)) || command.descendantStatus !== 'settled')) throw new Error('stopped_recovery_command_not_settled')
+  }
+  if (!Number.isSafeInteger(control.commandSequence) || (control.commandSequence as number) < 0) throw new Error('stopped_recovery_final_command_cut_invalid')
+  return { native, control, commands: commands as unknown as ManagedParticipantCommand[] }
+}
+async function negativeProof(request: StoppedParticipantRecoveryRequest, execution: ParticipantExecutionRecord, proof: Rejection,
+  observations: JsonObject, method: string, errorText: string) {
+  const events = list(observations.observations).map(value => obj(value))
+  const source = events.filter(value => value.sequence === proof.requestSequence), response = events.filter(value => value.sequence === proof.responseSequence)
+  if (source.length !== 1 || response.length !== 1) throw new Error('stopped_recovery_original_rpc_missing')
+  const sent = source[0]!, failed = response[0]!, identity = obj(sent.identity), failedIdentity = obj(failed.identity)
+  if (!same(identity, failedIdentity) || sent.source_method !== method || failed.source_method !== method
+      || sent.phase !== 'received' || obj(sent.details).stage !== 'request_dispatch' || failed.phase !== 'rejected'
+      || obj(failed.details).actual !== -32600 || identity.epoch_id !== execution.executionId || identity.thread_id !== execution.nativeThreadId
+      || identity.mission_id !== request.mission_id || sent.incarnation !== failed.incarnation
+      || obj(failed.caused_by).sequence !== sent.sequence || obj(failed.caused_by).incarnation !== sent.incarnation) throw new Error('stopped_recovery_original_rpc_binding_changed')
+  const original = await evidence(proof.error), data = obj(original.data), handle = obj(data.handle)
+  if (data.availability !== 'available' || data.kind !== 'content' || data.text !== errorText || handle.complete !== true
+      || handle.start_byte !== 0 || handle.end_byte !== Buffer.byteLength(errorText) || handle.total_bytes !== Buffer.byteLength(errorText)
+      || handle.sha256 !== hash(errorText) || handle.revision !== failed.sequence || handle.incarnation !== failed.incarnation
+      || !list(failed.content).some(value => same(value, handle)) || obj(data.source).release_sha !== request.release_sha
+      || obj(data.selection).mission_id !== request.mission_id) throw new Error('stopped_recovery_original_negative_response_changed')
+  return { sent, failed, original }
+}
+async function terminalProof(ref: Evidence, execution: ParticipantExecutionRecord, head: ParticipantCodeModeCollection, before: JsonObject) {
+  const value = await evidence(ref), selected = obj(value.selection), validation = obj(value.validation), terminal = obj(value.terminal)
+  const output = obj(value.terminal_output), source = obj(value.source), records = list(value.records).map(item => obj(item))
+  if (value.schema_version !== 'workstation_control.rh_native_terminal_evidence.v1' || value.status !== 'terminal_preserved'
+      || selected.thread_id !== execution.nativeThreadId || selected.original_turn_id !== head.turnId
+      || selected.original_call_id !== head.callId || selected.cell_id !== head.cellId
+      || validation.session_meta_thread_match !== true || validation.canonical_order_verified !== true || validation.complete_extent !== true
+      || !['completed', 'failed', 'terminated'].includes(String(terminal.outcome))
+      || !['native_execute_response', 'native_wait_live_response'].includes(String(terminal.status_provenance))
+      || output.scope !== 'canonical_model_visible_result' || typeof output.raw_json !== 'string'
+      || output.bytes !== Buffer.byteLength(output.raw_json) || output.sha256 !== hash(output.raw_json)
+      || records.length === 0) throw new Error('stopped_recovery_terminal_preservation_unestablished')
+  const rawTerminal: unknown = JSON.parse(output.raw_json)
+  // record_index is the decoder's index into its selected records, not the
+  // canonical ordinal. raw_json is the output field, not the enclosing line.
+  const terminalRecord = Number.isSafeInteger(terminal.record_index) ? records[terminal.record_index as number] : undefined
+  if (typeof terminal.item_id !== 'string' || !terminalRecord
+      || typeof terminalRecord.raw_line !== 'string'
+      || !same(obj(obj(JSON.parse(terminalRecord.raw_line)).payload).output, rawTerminal)
+      || (selected.expected_terminal_item_id !== null && selected.expected_terminal_item_id !== terminal.item_id)) throw new Error('stopped_recovery_terminal_record_join_invalid')
+  const terminalPayload = obj(obj(JSON.parse(terminalRecord.raw_line as string)).payload)
+  const terminalMetadata = obj(terminalPayload.internal_chat_message_metadata_passthrough)
+  const promptOriginatingCallId = terminalMetadata.cell_id ?? null
+  if (terminalPayload.id !== terminal.item_id || terminalPayload.call_id !== terminal.call_id
+      || terminalMetadata.turn_id !== terminal.turn_id
+      || (promptOriginatingCallId !== null && promptOriginatingCallId !== head.callId)
+      || terminal.prompt_originating_call_id !== promptOriginatingCallId) throw new Error('stopped_recovery_terminal_record_join_invalid')
+  // The native prompt decorator's optional cell_id identifies the originating
+  // call, not the runtime cell. A direct canonical output may have no such
+  // decoration. Runtime identity comes independently from the actual retained
+  // managed census head and its exact original pending collection operation.
+  const callHeads = Object.values(execution.nativeCodeModeCollections).filter(value => value.custodyId === head.custodyId
+    && value.turnId === head.turnId && value.callId === head.callId)
+  if (callHeads.length !== 1 || callHeads[0]!.cellId !== head.cellId || head.cellId === null) throw new Error('stopped_recovery_terminal_collection_identity_ambiguous')
+  if (terminal.origin === 'original_execute') {
+    if (terminal.status_provenance !== 'native_execute_response' || terminal.turn_id !== head.turnId || terminal.call_id !== head.callId
+        || terminal.native_source !== 'original_execute' || terminal.identity_basis !== 'original_execute_call' || terminal.runtime_cell_id !== null
+        || terminalPayload.type !== 'custom_tool_call_output' || terminalRecord.kind !== 'execute_output') throw new Error('stopped_recovery_terminal_origin_invalid')
+  } else if (terminal.origin === 'wait_for_original_execute') {
+    if (terminal.status_provenance !== 'native_wait_live_response' || !['completed', 'terminated'].includes(String(terminal.outcome))
+        || terminal.native_source !== 'live_cell' || terminal.identity_basis !== 'native_yield_wait_chain' || terminal.runtime_cell_id !== head.cellId
+        || terminalPayload.type !== 'function_call_output' || terminalRecord.kind !== 'wait_output') throw new Error('stopped_recovery_terminal_origin_invalid')
+  } else throw new Error('stopped_recovery_terminal_origin_invalid')
+  const sourcePath = str(source.path)
+  if (!path.isAbsolute(sourcePath) || !sourcePath.endsWith('-' + execution.nativeThreadId + '.jsonl')
+      || source.rollout_id !== execution.nativeThreadId || !Number.isSafeInteger(source.extent_bytes)
+      || (source.extent_bytes as number) <= 0 || typeof source.mtime_ns !== 'string' || !/^\d+$/.test(source.mtime_ns)
+      || !Number.isSafeInteger(source.device) || !Number.isSafeInteger(source.inode) || !Number.isSafeInteger(source.uid)) throw new Error('stopped_recovery_canonical_source_invalid')
+  if (await fs.promises.realpath(sourcePath) !== sourcePath) throw new Error('stopped_recovery_canonical_source_invalid')
+  const descriptors = list(before.processes).flatMap(value => list(obj(value).canonical_fds).map(fd => obj(fd)))
+    .filter(fd => fd.path === sourcePath)
+  if (descriptors.length !== 1 || descriptors[0]!.device !== source.device || descriptors[0]!.inode !== source.inode
+      || (descriptors[0]!.bytes as number) > (source.extent_bytes as number)) throw new Error('stopped_recovery_terminal_custody_join_invalid')
+  sha(source.sha256)
+  let end = 0, ordinal = -1
+  for (const record of records) {
+    if (typeof record.raw_line !== 'string' || record.sha256 !== hash(record.raw_line)
+        || !Number.isSafeInteger(record.byte_offset) || !Number.isSafeInteger(record.end_byte_offset)
+        || !Number.isSafeInteger(record.ordinal) || (record.ordinal as number) <= ordinal
+        || (record.byte_offset as number) < end || (record.end_byte_offset as number) <= (record.byte_offset as number)
+        || (record.end_byte_offset as number) - (record.byte_offset as number) !== Buffer.byteLength(record.raw_line)
+        || (record.end_byte_offset as number) > Number(source.extent_bytes)) throw new Error('stopped_recovery_canonical_record_invalid')
+    end = record.end_byte_offset as number; ordinal = record.ordinal as number
+  }
+  const canonical = await fs.promises.open(sourcePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
+  try {
+    const current = await canonical.stat({ bigint: true })
+    if (!current.isFile() || current.nlink !== 1n || current.dev !== BigInt(source.device as number)
+        || current.ino !== BigInt(source.inode as number) || current.uid !== BigInt(source.uid as number)
+        || current.size !== BigInt(source.extent_bytes as number) || current.mtimeNs !== BigInt(String(source.mtime_ns))) {
+      throw new Error('stopped_recovery_terminal_source_changed')
+    }
+    // The qualified decoder has already scanned/hash-verified this bound extent.
+    // Re-read only the selected original records; no repeated whole-history scan.
+    for (const record of records) {
+      const bytes = Buffer.alloc(Buffer.byteLength(record.raw_line as string))
+      const read = await canonical.read(bytes, 0, bytes.length, record.byte_offset as number)
+      if (read.bytesRead !== bytes.length || !bytes.equals(Buffer.from(record.raw_line as string))) throw new Error('stopped_recovery_terminal_source_changed')
+    }
+    const after = await canonical.stat({ bigint: true })
+    if (after.dev !== current.dev || after.ino !== current.ino || after.size !== current.size || after.mtimeNs !== current.mtimeNs) throw new Error('stopped_recovery_terminal_source_changed')
+  } finally { await canonical.close() }
+  // The qualified native decoder distinguishes real terminal state from the
+  // MissingCell formatter. Retain its exact original records, not a header-based
+  // reconstruction or a claimed Host collection acknowledgement.
+  return { value, rawTerminal, terminalResultSha256: sha(output.sha256) }
+}
+function protectedExecution(execution: ParticipantExecutionRecord): JsonObject {
+  const copy = structuredClone(execution) as unknown as JsonObject
+  delete copy.updatedAt; delete copy.pendingStoppedRecovery
+  return copy
+}
+async function loadContext(value: unknown) {
+  const request = parseRequest(value), owned = owners(request), stopped = await owned.state.readStoppedRecoveryState()
+  if (stopped.state.missionId !== request.mission_id || stopped.state.materialCustodyFailures.some(item => obj(item).source !== 'retained_legacy_host_custody')) {
+    throw new Error('stopped_recovery_mission_or_material_custody_changed')
+  }
+  const anchor = stopped.state.executions[request.anchor_execution_id]
+  if (!anchor) throw new Error('stopped_recovery_anchor_unknown')
+  const originalPause = await pauseProof(request), requestDigest = participantDigest(request)
+  return { request, owned, stopped, anchor, originalPause, requestDigest }
+}
+
+async function readOperationOrNull(operations: ParticipantOperationCustody, id: string, caller: ParticipantBinding) {
+  try { return await operations.read(id, caller) }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error }
+}
+type Context = Awaited<ReturnType<typeof loadContext>>
+type Plan = { execution: ParticipantExecutionRecord; closed: ParticipantClosedNativeCustody;
+  inputs: StoppedParticipantRecoveryRequest['input_reconciliations'];
+  collections: Array<StoppedParticipantRecoveryRequest['collection_reconciliations'][number] & { terminalResultSha256: string }>;
+  originals: JsonObject[] }
+async function validateEffects(context: Context): Promise<Plan[]> {
+  const { request, owned, stopped } = context
+  const status = await evidence(request.evidence.status), observed = obj(status.result), host = obj(observed.host)
+  const participants = obj(host.participants), rows = list(participants.executions).map(value => obj(value))
+  if (!same(observed.binding, { mission_id: request.mission_id, release_sha: request.release_sha, workspace_root: request.workspace_root })
+      || !same(obj(observed.state).pauses, (await readStoppedParticipantControl(path.join(request.runtime_dir, 'participant-control'),
+        { mission_id: request.mission_id, release_sha: request.release_sha, workspace_root: request.workspace_root }, request.original_pause.operation_id)).state.pauses)
+      || obj(observed.state).revision !== request.original_pause.revision || participants.restriction_active !== true || participants.stopping !== true
+      || !same(participants.unresolved_material_custody, stopped.state.materialCustodyFailures)) throw new Error('stopped_recovery_status_binding_changed')
+  const executions = Object.values(stopped.state.executions)
+  if (rows.length !== executions.length || new Set(rows.map(row => row.executionId)).size !== rows.length) throw new Error('stopped_recovery_participant_membership_changed')
+  const physical = await containmentProof(request, executions), observations = await evidence(request.evidence.observations)
+  if (observations.source_binding !== request.release_sha) throw new Error('stopped_recovery_observation_release_changed')
+  const plans: Plan[] = []
+  const usedInputs = new Set<object>(), usedCollections = new Set<object>()
+  for (const execution of executions) {
+    const row = rows.find(value => value.executionId === execution.executionId)
+    if (!row) throw new Error('stopped_recovery_participant_missing')
+    const snapshot = nativeSnapshot(execution, row, request)
+    if (snapshot === null) continue
+    const retainedRead = obj(execution.lastNativeState), retainedNative = obj(retainedRead.participant ?? retainedRead)
+    if (time(snapshot.native.observedAt) > time(physical.before.observed_at)
+        || time(retainedNative.observedAt) > time(physical.after.observed_at)
+        || time(retainedNative.observedAt) < time(snapshot.native.observedAt)) throw new Error('stopped_recovery_snapshot_after_inventory')
+    const inputs = request.input_reconciliations.filter(value => value.executionId === execution.executionId)
+    const collections = request.collection_reconciliations.filter(value => value.executionId === execution.executionId)
+    const uncertainInputs = list(snapshot.native.uncertainInputs)
+    if (new Set(inputs.map(input => input.deliveryId)).size !== inputs.length || !same([...uncertainInputs].sort(), inputs.map(input => input.deliveryId).sort())) throw new Error('stopped_recovery_input_coverage_incomplete')
+    const allAttempts = await owned.communications.readStoppedExecutionPreparations(execution.executionId)
+    const originals: JsonObject[] = []
+    for (const input of inputs) {
+      usedInputs.add(input)
+      const attempt = await owned.communications.readStoppedPreparation(input.messageId, input.deliveryId, input.attemptIndex)
+      const clean = { ...attempt } as JsonObject; delete clean.reconciliation
+      if (participantDigest(clean) !== input.expectedAttemptSha256 || attempt.native_prepared !== undefined
+          || attempt.target.executionId !== execution.executionId || attempt.target.nativeThreadId !== execution.nativeThreadId
+          || attempt.outcome.state !== 'uncertain' || typeof attempt.presentation !== 'string'
+          || hash(attempt.presentation) !== input.presentationSha256) throw new Error('stopped_recovery_original_input_attempt_changed')
+      const negative = await negativeProof(request, execution, input.rejection, observations, 'thread/managed/input',
+        'managed input requires held, settled tool and inference admission')
+      const sentAt = time(negative.sent.received_at), failedAt = time(negative.failed.received_at), attemptedAt = time(attempt.attempted_at)
+      // Source ordering is material: present() persists this attempt before its
+      // PREPARE; onPrepared persists the locator before APPEND. Complete owner
+      // attempt enumeration excludes another presentation in this RPC interval.
+      const preceding = allAttempts.filter(value => time(value.attempt.attempted_at) <= sentAt)
+        .sort((a, b) => time(b.attempt.attempted_at) - time(a.attempt.attempted_at))
+      const next = allAttempts.filter(value => time(value.attempt.attempted_at) > attemptedAt)
+        .sort((a, b) => time(a.attempt.attempted_at) - time(b.attempt.attempted_at))[0]
+      if (!preceding[0] || preceding[0].messageId !== input.messageId || preceding[0].deliveryId !== input.deliveryId
+          || preceding[0].attemptIndex !== input.attemptIndex || sentAt < attemptedAt || failedAt < sentAt
+          || (next && failedAt >= time(next.attempt.attempted_at))
+          || preceding.filter(value => time(value.attempt.attempted_at) === attemptedAt).length !== 1) throw new Error('stopped_recovery_input_rpc_join_ambiguous')
+      const competing = list(observations.observations).map(value => obj(value)).filter(value =>
+        value.source_method === 'thread/managed/input' && value.phase === 'received' && obj(value.identity).epoch_id === execution.executionId
+        && time(value.received_at) >= attemptedAt && time(value.received_at) <= failedAt)
+      if (competing.length !== 1 || competing[0]!.sequence !== input.rejection.requestSequence) throw new Error('stopped_recovery_input_rpc_join_ambiguous')
+      originals.push({ kind: 'prepare_not_admitted', message_id: input.messageId, delivery_id: input.deliveryId,
+        attempt_index: input.attemptIndex, attempt: clean, negative })
+    }
+    const plannedCollections: Plan['collections'] = []
+    for (const collection of collections) {
+      usedCollections.add(collection)
+      const actual = execution.nativeCodeModeCollections[collection.collectionKey]
+      const original = actual ? { ...actual } : null
+      if (original) delete original.resolution
+      if (!actual || !same(original, collection.expectedHead) || actual.custodyId !== execution.nativeCustodyId
+          || actual.collected || actual.pendingOperationId === null) throw new Error('stopped_recovery_original_collection_changed')
+      const negative = await negativeProof(request, execution, collection.rejection, observations, 'thread/managed/codeMode',
+        'original code-mode execution is not in current custody')
+      if (obj(negative.sent.identity).turn_id !== actual.turnId) throw new Error('stopped_recovery_collection_rpc_join_changed')
+      const originalOperation = await owned.output.validateStoppedCollection(execution, collection.collectionKey, collection.expectedHead)
+      const terminal = await terminalProof(collection.terminal, execution, actual, physical.before)
+      plannedCollections.push({ ...collection, terminalResultSha256: terminal.terminalResultSha256 })
+      originals.push({ kind: 'collection_not_admitted_terminal_preserved', collection_key: collection.collectionKey,
+        original_operation: originalOperation, negative, terminal: terminal.value })
+    }
+    const unresolved = Object.entries(execution.nativeCodeModeCollections).filter(([, head]) => !head.collected)
+    if (!same(unresolved.map(([key]) => key).sort(), collections.map(value => value.collectionKey).sort())) throw new Error('stopped_recovery_collection_coverage_incomplete')
+    const historicalCommands = new Set(Object.entries(execution.closedNativeCustodies)
+      .filter(([custody]) => custody !== execution.nativeCustodyId)
+      .flatMap(([, custody]) => custody.commands.map(command => JSON.stringify([command.turnId, command.itemId]))))
+    const closed: ParticipantClosedNativeCustody = {
+      custodyId: execution.nativeCustodyId!, executionId: execution.executionId, nativeThreadId: execution.nativeThreadId!,
+      closedAt: physical.closedAt, finalCommandSequence: snapshot.control.commandSequence as number,
+      commands: snapshot.commands.filter(command => !historicalCommands.has(JSON.stringify([command.turnId, command.itemId]))),
+    }
+    if (closed.commands.filter(command => command.processId !== null).length !== closed.finalCommandSequence) throw new Error('stopped_recovery_command_coverage_incomplete')
+    originals.push({ kind: 'external_physical_closure', closed, held_native_snapshot: snapshot.native, held_status_execution: row,
+      before: physical.before, after: physical.after })
+    plans.push({ execution, closed, inputs, collections: plannedCollections, originals })
+  }
+  if (usedInputs.size !== request.input_reconciliations.length || usedCollections.size !== request.collection_reconciliations.length) throw new Error('stopped_recovery_unbound_effect')
+  return plans
+}
+function responseBase(context: Context) {
+  const { request, requestDigest } = context
+  return { mission_id: request.mission_id, release_sha: request.release_sha, workspace_root: request.workspace_root,
+    runtime_dir: request.runtime_dir, operation_id: request.operation_id, request_digest: requestDigest, participant_quiescence: null }
+}
+function executableBaseline(current: ParticipantExecutionRecord, baseline: ParticipantExecutionRecord, ref: ParticipantRecoveryReference): void {
+  const expected = protectedExecution(baseline), actual = protectedExecution(current)
+  const closures = obj(actual.closedNativeCustodies), originalClosures = obj(expected.closedNativeCustodies)
+  const recoveryClosures = obj(actual.closedNativeCustodyRecovery ?? {})
+  const beforeRecoveryClosures = obj(expected.closedNativeCustodyRecovery ?? {})
+  for (const [custody, value] of Object.entries(recoveryClosures)) {
+    if (Object.hasOwn(beforeRecoveryClosures, custody)) continue
+    if (!same(obj(value).recovery, ref)) throw new Error('stopped_recovery_unrelated_closure_revision')
+    delete closures[custody]; delete recoveryClosures[custody]
+  }
+  actual.closedNativeCustodies = closures; expected.closedNativeCustodies = originalClosures
+  if (Object.keys(recoveryClosures).length || Object.hasOwn(expected, 'closedNativeCustodyRecovery')) actual.closedNativeCustodyRecovery = recoveryClosures
+  else delete actual.closedNativeCustodyRecovery
+  const heads = obj(actual.nativeCodeModeCollections)
+  for (const [key, value] of Object.entries(heads)) {
+    const head = obj(value), old = obj(obj(expected.nativeCodeModeCollections)[key])
+    if (head.resolution !== undefined && old.resolution === undefined) {
+      if (!same(obj(head.resolution).recovery, ref)) throw new Error('stopped_recovery_unrelated_collection_revision')
+      delete head.resolution
+    }
+  }
+  if (!same(actual, expected)) throw new Error('stopped_recovery_original_execution_changed')
+}
+async function childState(context: Context, plan: Plan, create: boolean) {
+  const { request, owned, requestDigest } = context, caller = binding(plan.execution), id = childOperation(request, plan.execution.executionId)
+  const existing = await readOperationOrNull(owned.operations, id, caller)
+  const childRequest = existing?.request ?? {
+    schema_version: 'workstation_control.rh_stopped_participant_execution_request.v1', operation_id: id,
+    master_operation_id: request.operation_id, master_request_digest: requestDigest, mission_id: request.mission_id,
+    master_binding: binding(context.anchor),
+    execution_id: plan.execution.executionId, native_thread_id: plan.execution.nativeThreadId, native_custody_id: plan.execution.nativeCustodyId,
+    baseline: plan.execution,
+  }
+  const original = obj(childRequest)
+  if (original.schema_version !== 'workstation_control.rh_stopped_participant_execution_request.v1'
+      || original.master_operation_id !== request.operation_id || original.master_request_digest !== requestDigest
+      || !same(original.master_binding, binding(context.anchor))
+      || original.execution_id !== plan.execution.executionId || original.native_thread_id !== plan.execution.nativeThreadId
+      || original.native_custody_id !== plan.execution.nativeCustodyId) throw new Error('stopped_recovery_execution_operation_changed')
+  const admitted = create ? await owned.operations.begin(id, caller, childRequest) : existing
+  return { caller, id, childRequest, admitted }
+}
+export async function inspectStoppedParticipantRecovery(value: unknown): Promise<JsonObject> {
+  const context = await loadContext(value)
+  const original = await readOperationOrNull(context.owned.operations, context.request.operation_id, binding(context.anchor))
+  if (original && original.requestDigest !== context.requestDigest) throw new Error('stopped_recovery_operation_reused')
+  if (original === null && context.stopped.participantIndexSha256 !== context.request.participant_index_sha256) throw new Error('stopped_recovery_initial_index_changed')
+  const plans = await validateEffects(context)
+  return { schema_version: 'workstation_control.rh_stopped_participant_recovery_inspect.v1', ...responseBase(context),
+    status: 'ready', participant_index_sha256: context.stopped.participantIndexSha256, original_pause: context.originalPause,
+    execution_ids: Object.keys(context.stopped.state.executions).sort(), recovered_execution_ids: plans.map(plan => plan.execution.executionId).sort(), blockers: [] }
+}
+
+/** No process control or native RPC occurs here. The invoking root owner holds
+ * stopped-process, runtime, source and backup exclusion for the entire call. */
+export async function applyStoppedParticipantRecovery(value: unknown): Promise<JsonObject> {
+  const context = await loadContext(value), { request, owned, requestDigest } = context
+  const original = await readOperationOrNull(owned.operations, request.operation_id, binding(context.anchor))
+  if (original && original.requestDigest !== requestDigest) throw new Error('stopped_recovery_operation_reused')
+  if (original?.state === 'completed') return readStoppedParticipantRecovery(value)
+  if (original === null && context.stopped.participantIndexSha256 !== request.participant_index_sha256) throw new Error('stopped_recovery_initial_index_changed')
+  const plans = await validateEffects(context)
+  await owned.operations.begin(request.operation_id, binding(context.anchor), request)
+  await owned.state.load()
+  const prepared: Array<{ plan: Plan; child: Awaited<ReturnType<typeof childState>>; recovery: ParticipantRecoveryReference }> = []
+  for (const plan of plans) {
+    const child = await childState(context, plan, true)
+    const actualEvidence = { schema_version: 'workstation_control.rh_stopped_participant_recovery_evidence.v1',
+      master_operation_id: request.operation_id, master_request_digest: requestDigest, execution_id: plan.execution.executionId,
+      original_pause: context.originalPause, originals: plan.originals }
+    const retained = await owned.results.retain(actualEvidence, child.caller, child.id + ':evidence')
+    const recovery: ParticipantRecoveryReference = { operationId: child.id, requestDigest: participantDigest(child.childRequest), evidence: retained }
+    executableBaseline(owned.state.snapshot().executions[plan.execution.executionId]!, obj(child.childRequest).baseline as ParticipantExecutionRecord, recovery)
+    prepared.push({ plan, child, recovery })
+  }
+  // Publish every fence before changing another owner. An interrupted apply can
+  // never leave a partially reconciled execution apparently eligible to start.
+  for (const { plan, child, recovery } of prepared) {
+    // A completed child already has its complete durable effect/receipt. Do not
+    // re-fence and rewrite its index on master-result publication recovery.
+    if (child.admitted?.state !== 'completed') await owned.state.markStoppedRecoveryPending(plan.execution.executionId, recovery)
+  }
+  for (const { plan, child, recovery } of prepared) {
+    for (const input of plan.inputs) await owned.communications.reconcileStoppedPreparation({ ...input,
+      nativeThreadId: plan.execution.nativeThreadId!, recovery })
+    for (const collection of plan.collections) await owned.output.reconcileStoppedCollection({
+      executionId: plan.execution.executionId, collectionKey: collection.collectionKey, expectedHead: collection.expectedHead,
+      terminalResultSha256: collection.terminalResultSha256, recovery,
+    })
+    await owned.state.reconcileStoppedNativeCustody({ executionId: plan.execution.executionId, nativeThreadId: plan.execution.nativeThreadId!,
+      custodyId: plan.execution.nativeCustodyId!, closed: plan.closed, recovery })
+    const completed = { schema_version: 'workstation_control.rh_stopped_participant_execution_receipt.v1',
+      operation_id: child.id, request_digest: recovery.requestDigest, master_operation_id: request.operation_id, master_request_digest: requestDigest,
+      execution_id: plan.execution.executionId, native_thread_id: plan.execution.nativeThreadId, native_custody_id: plan.execution.nativeCustodyId,
+      recovery, closed: plan.closed, input_delivery_ids: plan.inputs.map(input => input.deliveryId),
+      collection_keys: plan.collections.map(collection => collection.collectionKey), participant_quiescence: null }
+    await owned.operations.complete(child.id, child.caller, child.childRequest, completed)
+  }
+  // Retained per-execution receipts precede clearing the admission fences. The
+  // original pause remains installed even after all these fences are cleared.
+  for (const { plan, recovery } of prepared) await owned.state.clearStoppedRecoveryPending(plan.execution.executionId, recovery)
+  await owned.state.drain()
+  const current = await owned.state.readStoppedRecoveryState()
+  await pauseProof(request)
+  const receipt = { schema_version: 'workstation_control.rh_stopped_participant_recovery_receipt.v1',
+    ...responseBase(context), original_pause: context.originalPause, initial_index_sha256: request.participant_index_sha256,
+    resulting_index_sha256: current.participantIndexSha256, execution_ids: Object.keys(current.state.executions).sort(),
+    recovered_execution_ids: plans.map(plan => plan.execution.executionId).sort() }
+  await owned.operations.complete(request.operation_id, binding(context.anchor), request, receipt)
+  return readStoppedParticipantRecovery(value)
+}
+export async function readStoppedParticipantRecovery(value: unknown): Promise<JsonObject> {
+  const context = await loadContext(value), { request, owned } = context
+  const original = await readOperationOrNull(owned.operations, request.operation_id, binding(context.anchor))
+  const base = { schema_version: 'workstation_control.rh_stopped_participant_recovery_read.v1', ...responseBase(context),
+    participant_index_sha256: context.stopped.participantIndexSha256, original_pause: context.originalPause }
+  if (original === null) return { ...base, status: 'not_started' }
+  if (original.requestDigest !== context.requestDigest) throw new Error('stopped_recovery_operation_reused')
+  if (original.state !== 'completed') return { ...base, status: 'pending' }
+  const receipt = obj(original.response)
+  if (receipt.schema_version !== 'workstation_control.rh_stopped_participant_recovery_receipt.v1'
+      || receipt.operation_id !== request.operation_id || receipt.request_digest !== context.requestDigest
+      || receipt.resulting_index_sha256 !== context.stopped.participantIndexSha256 || !same(receipt.original_pause, context.originalPause)
+      || !same(receipt.execution_ids, Object.keys(context.stopped.state.executions).sort())) throw new Error('stopped_recovery_completed_receipt_changed')
+  for (const execution of Object.values(context.stopped.state.executions)) await validateParticipantRecoveryReferences(execution, owned.operations, owned.results)
+  await containmentProof(request, Object.values(context.stopped.state.executions))
+  return { ...base, status: 'completed', receipt_sha256: hash(JSON.stringify(receipt)), receipt }
+}
+
+/** Called by the Host before native recovery, not merely by the deployment
+ * selector. Partial cross-owner publication is an admission barrier. */
+export async function validateParticipantRecoveryReferences(execution: ParticipantExecutionRecord, operations: ParticipantOperationCustody,
+  results: ParticipantResultCustody, selectedRepoRoot?: string): Promise<void> {
+  if (execution.pendingStoppedRecovery !== undefined) throw new Error('stopped_recovery_application_pending')
+  const references: ParticipantRecoveryReference[] = [
+    ...Object.values(execution.closedNativeCustodyRecovery ?? {}).map(value => value.recovery),
+    ...Object.values(execution.nativeCodeModeCollections).flatMap(head => head.resolution ? [head.resolution.recovery] : []),
+  ]
+  const visited = new Set<string>()
+  for (const reference of references) {
+    const key = participantDigest(reference)
+    if (visited.has(key)) continue
+    visited.add(key)
+    const original = await operations.read(reference.operationId, binding(execution))
+    if (original.state !== 'completed' || original.success !== true || original.requestDigest !== reference.requestDigest) throw new Error('stopped_recovery_execution_receipt_incomplete')
+    const receipt = obj(original.response)
+    if (receipt.schema_version !== 'workstation_control.rh_stopped_participant_execution_receipt.v1'
+        || receipt.operation_id !== reference.operationId || receipt.request_digest !== reference.requestDigest
+        || receipt.execution_id !== execution.executionId || receipt.native_thread_id !== execution.nativeThreadId
+        || !same(receipt.recovery, reference) || receipt.participant_quiescence !== null) throw new Error('stopped_recovery_execution_receipt_incomplete')
+    const request = obj(original.request), baseline = obj(request.baseline)
+    let sameRequest = same(baseline.request, execution.request)
+    if (!sameRequest && selectedRepoRoot !== undefined) {
+      // The existing instruction owner permits only content-identical, sibling
+      // release rebinding. It does not reconstruct the scientific request.
+      sameRequest = same(rebindParticipantInstructions(baseline.request as ParticipantExecutionRecord['request'],
+        baseline.role as ParticipantExecutionRecord['role'], selectedRepoRoot), execution.request)
+    }
+    if (baseline.participantId !== execution.participantId || baseline.executionId !== execution.executionId
+        || baseline.nativeThreadId !== execution.nativeThreadId || baseline.role !== execution.role || !sameRequest) throw new Error('stopped_recovery_original_request_changed')
+    const retainedBinding = obj(request.master_binding)
+    if (!same(Object.keys(retainedBinding).sort(), ['executionId', 'nativeThreadId', 'participantId'])) throw new Error('stopped_recovery_master_binding_invalid')
+    const masterBinding: ParticipantBinding = { participantId: str(retainedBinding.participantId),
+      executionId: str(retainedBinding.executionId), nativeThreadId: str(retainedBinding.nativeThreadId) }
+    const master = await operations.read(str(request.master_operation_id), masterBinding)
+    if (request.schema_version !== 'workstation_control.rh_stopped_participant_execution_request.v1'
+        || master.state !== 'completed' || master.success !== true || master.requestDigest !== request.master_request_digest) {
+      throw new Error('stopped_recovery_master_receipt_incomplete')
+    }
+    const masterReceipt = obj(master.response), masterRequest = parseRequest(master.request)
+    if (masterReceipt.schema_version !== 'workstation_control.rh_stopped_participant_recovery_receipt.v1'
+        || masterReceipt.operation_id !== masterRequest.operation_id || masterReceipt.request_digest !== master.requestDigest
+        || masterReceipt.participant_quiescence !== null || !list(masterReceipt.recovered_execution_ids).includes(execution.executionId)
+        || receipt.master_operation_id !== masterRequest.operation_id || receipt.master_request_digest !== master.requestDigest
+        || request.mission_id !== masterRequest.mission_id) throw new Error('stopped_recovery_master_receipt_incomplete')
+    if (reference.evidence.operationId !== reference.operationId + ':evidence') throw new Error('stopped_recovery_evidence_binding_changed')
+    const proof = await results.readComplete(reference.evidence.handle, binding(execution), reference.evidence.payloadSha256)
+    if (Buffer.byteLength(JSON.stringify(proof)) !== reference.evidence.totalBytes
+        || proof.schema_version !== 'workstation_control.rh_stopped_participant_recovery_evidence.v1'
+        || proof.master_operation_id !== masterRequest.operation_id || proof.master_request_digest !== master.requestDigest
+        || proof.execution_id !== execution.executionId || !same(proof.original_pause, masterReceipt.original_pause)) throw new Error('stopped_recovery_evidence_binding_changed')
+    const originals = list(proof.originals).map(value => obj(value))
+    const closureProof = originals.filter(value => value.kind === 'external_physical_closure')
+    if (closureProof.length !== 1 || !same(closureProof[0]!.closed, receipt.closed)) throw new Error('stopped_recovery_closure_receipt_changed')
+    const held = nativeSnapshot(baseline as unknown as ParticipantExecutionRecord, obj(closureProof[0]!.held_status_execution), masterRequest)
+    if (held === null || !same(closureProof[0]!.held_native_snapshot, held.native)) throw new Error('stopped_recovery_closure_receipt_changed')
+    const neededCollections = Object.entries(obj(baseline.nativeCodeModeCollections)).filter(([, head]) => obj(head).collected !== true).map(([key]) => key).sort()
+    if (!same(neededCollections, [...list(receipt.collection_keys)].sort())
+        || !same(neededCollections, originals.filter(value => value.kind === 'collection_not_admitted_terminal_preserved').map(value => value.collection_key).sort())) {
+      throw new Error('stopped_recovery_collection_receipt_changed')
+    }
+    for (const [custody, closed] of Object.entries(execution.closedNativeCustodies)) {
+      if (same(execution.closedNativeCustodyRecovery?.[custody]?.recovery ?? null, reference) && !same(receipt.closed, closed)) throw new Error('stopped_recovery_closure_receipt_changed')
+    }
+    for (const [key, head] of Object.entries(execution.nativeCodeModeCollections)) {
+      if (head.resolution && same(head.resolution.recovery, reference)
+          && (!isCollectionSettled(head) || !list(receipt.collection_keys).includes(key))) throw new Error('stopped_recovery_collection_receipt_changed')
+      if (head.resolution && same(head.resolution.recovery, reference)) {
+        const before = obj(obj(baseline.nativeCodeModeCollections)[key]), preserved = { ...head }
+        delete preserved.resolution
+        const terminal = originals.filter(value => value.kind === 'collection_not_admitted_terminal_preserved' && value.collection_key === key)
+        if (!same(before, preserved) || terminal.length !== 1
+            || obj(obj(terminal[0]!.terminal).terminal_output).sha256 !== head.resolution.terminalResultSha256) throw new Error('stopped_recovery_collection_receipt_changed')
+        const pending = await operations.read(head.resolution.originalOperationId, binding(execution))
+        if (pending.state !== 'pending' || !same(pending, terminal[0]!.original_operation)) throw new Error('stopped_recovery_original_collection_changed')
+      }
+    }
+    const communications = owners(masterRequest).communications
+    const inputs = originals.filter(value => value.kind === 'prepare_not_admitted')
+    if (!same(inputs.map(value => value.delivery_id).sort(), [...list(receipt.input_delivery_ids)].sort())
+        || !same(inputs.map(value => value.delivery_id).sort(), [...list(held.native.uncertainInputs)].sort())) throw new Error('stopped_recovery_input_receipt_changed')
+    for (const input of inputs) {
+      const attempt = await communications.readStoppedPreparation(str(input.message_id), str(input.delivery_id), input.attempt_index as number)
+      const originalAttempt = { ...attempt }; delete originalAttempt.reconciliation
+      if (!same(originalAttempt, input.attempt) || !attempt.reconciliation || !same(attempt.reconciliation.recovery, reference)
+          || attempt.reconciliation.reason !== 'native_prepare_not_admitted') throw new Error('stopped_recovery_input_receipt_changed')
+    }
+  }
+}
+
+
