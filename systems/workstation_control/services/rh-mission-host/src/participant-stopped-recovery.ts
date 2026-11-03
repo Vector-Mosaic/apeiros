@@ -645,7 +645,22 @@ export async function validateParticipantRecoveryReferences(execution: Participa
     const originals = list(proof.originals).map(value => obj(value))
     const closureProof = originals.filter(value => value.kind === 'external_physical_closure')
     if (closureProof.length !== 1 || !same(closureProof[0]!.closed, receipt.closed)) throw new Error('stopped_recovery_closure_receipt_changed')
-    const held = nativeSnapshot(baseline as unknown as ParticipantExecutionRecord, obj(closureProof[0]!.held_status_execution), masterRequest)
+    // Original-operation custody canonicalizes object keys when it persists
+    // the baseline. The held status predates that serialization and hashes the
+    // exact JSON representations of tools and capabilities. The split-store
+    // request retains those representations; reuse only these two components
+    // after checking their full semantic equality. Keep the baseline's original
+    // instruction text and release paths even after an allowed instruction
+    // rebind. Neither an original receipt nor the current request is rewritten.
+    const retainedBaseline = baseline as unknown as ParticipantExecutionRecord
+    if (!same(retainedBaseline.request.dynamicTools ?? [], execution.request.dynamicTools ?? [])
+        || !same(retainedBaseline.request.selectedCapabilities ?? null, execution.request.selectedCapabilities ?? null)) {
+      throw new Error('stopped_recovery_original_request_changed')
+    }
+    const snapshotBaseline: ParticipantExecutionRecord = { ...retainedBaseline,
+      request: { ...retainedBaseline.request, dynamicTools: execution.request.dynamicTools,
+        selectedCapabilities: execution.request.selectedCapabilities } }
+    const held = nativeSnapshot(snapshotBaseline, obj(closureProof[0]!.held_status_execution), masterRequest)
     if (held === null || !same(closureProof[0]!.held_native_snapshot, held.native)) throw new Error('stopped_recovery_closure_receipt_changed')
     const neededCollections = Object.entries(obj(baseline.nativeCodeModeCollections)).filter(([, head]) => obj(head).collected !== true).map(([key]) => key).sort()
     if (!same(neededCollections, [...list(receipt.collection_keys)].sort())

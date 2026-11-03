@@ -12,6 +12,7 @@ import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
 import { ParticipantCommunications, participantDigest, participantEffectiveInputOutcome,
   type ParticipantCommunication, type ParticipantCommunicationOwners } from './participant-communications.js'
 import { ParticipantControl, readStoppedParticipantControl } from './participant-control.js'
+import { rebindParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
 import { ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled,
   type ParticipantExecutionRecord, type ParticipantCodeModeCollection } from './participant-state.js'
@@ -45,7 +46,15 @@ function execution(root: string, id: string, thread: string | null, custody: str
   const request: ManagedParticipantRequest = { executionId: id, mode: 'goal',
     objective: 'Keep the exact conditional scientific question and its unfinished reasoning.',
     developerInstructions: 'Preserve current authority, evidence and unresolved assumptions.',
-    dynamicTools: [], environments: [{ environmentId: 'local', cwd: workspaceRoot }] }
+    // Deliberately noncanonical object order, including nested fields. Original
+    // operation custody canonicalizes JSON; split-store requests retain order.
+    dynamicTools: [{ type: 'function', name: 'fixture_scientific_read', description: 'Read exact retained mathematics.',
+      inputSchema: { type: 'object', properties: { zeta: { description: 'Exact target', type: 'string' },
+        alpha: { description: 'Retained cut', type: 'integer' } }, required: ['zeta', 'alpha'], additionalProperties: false } }],
+    selectedCapabilities: { browser: null, mcpServers: [{ enabledTools: ['read_exact', 'inspect'], id: 'fixture-owner' }],
+      apps: [], localRoots: [{ location: { type: 'environment', path: path.join(root, 'capabilities'), environmentId: 'local' },
+        kind: 'skill', id: 'fixture-mathematical-reading' }] },
+    environments: [{ environmentId: 'local', cwd: workspaceRoot }] }
   return { participantId: `participant-${id}`, executionId: id, nativeThreadId: thread, nativeCustodyId: custody,
     nativeCodeModeCollections: {}, closedNativeCustodies: {}, launchId: `launch-${id}`, dispatchId: `dispatch-${id}`,
     responsibilityId: 'mission-rh.role1', assignmentId: `assignment-${id}`, role: 'researcher', workspaceRoot,
@@ -115,7 +124,7 @@ async function holder(t: test.TestContext, canonicalPath: string) {
   return { child, identity, close }
 }
 
-async function fixture(t: test.TestContext, keepProcesses = false, settledInput = false) {
+async function fixture(t: test.TestContext, keepProcesses = false, settledInput = false, instructionRebind = false) {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-stopped-recovery-'))
   t.after(async () => { await fs.promises.rm(root, { recursive: true, force: true }) })
   const runtime = path.join(root, 'runtime'), evidenceDirectory = path.join(root, 'evidence')
@@ -136,6 +145,21 @@ async function fixture(t: test.TestContext, keepProcesses = false, settledInput 
   const inputExecution = execution(root, inputId, inputThread, 'feedface-9551-4aed-b1e3-4dafa33b6686')
   const outputExecution = execution(root, outputId, outputThread, 'feedface-1428-4019-ab4b-825cbd7ea4ae')
   const unstarted = execution(root, unstartedId, null, null)
+  const previousRoot = path.join(root, 'previous-release'), selectedRoot = path.join(root, 'selected-release')
+  if (instructionRebind) {
+    for (const repoRoot of [previousRoot, selectedRoot]) {
+      const owner = path.join(repoRoot, 'docs', 'systems', 'mathematical_research', 'Instructions')
+      await fs.promises.mkdir(owner, { recursive: true })
+      for (const name of ['AGENTS.md', 'Researcher.md']) {
+        await fs.promises.writeFile(path.join(owner, name), 'Canonical fixture source: ' + name)
+      }
+    }
+    for (const participant of [inputExecution, outputExecution, unstarted]) {
+      const instructions = resolveParticipantInstructions(previousRoot, participant.role)
+      participant.request = { ...participant.request, instructionHierarchy: instructions.instructionHierarchy,
+        developerInstructions: [...instructions.roleInstructions, participant.request.developerInstructions].join('\n') }
+    }
+  }
   const attempts: Array<{ messageId: string; deliveryId: string; attemptIndex: number;
     attempt: ParticipantCommunication['deliveries'][number] }> = []
   let presentations = 0
@@ -281,8 +305,87 @@ async function fixture(t: test.TestContext, keepProcesses = false, settledInput 
   return { root, runtime, evidenceDirectory, request, baseline, store, readState, communications, results, operations, control,
     attempts, storedAttempt, presentations: () => presentations, inputExecution, outputExecution, unstarted,
     collectionKey, originalPoll, pollId, status, before, after, events, terminal, canonicalPath,
-    inputHolder, outputHolder }
+    inputHolder, outputHolder, previousRoot, selectedRoot }
 }
+
+test('completed stopped recovery survives canonical operation rereads without changing original request or receipt bytes', rootLane, async t => {
+  const f = await fixture(t, false, false, true)
+  const complete = ParticipantOperationCustody.prototype.complete
+  let interrupted = false
+  const injected = t.mock.method(ParticipantOperationCustody.prototype, 'complete', async function (
+    this: ParticipantOperationCustody, ...args: Parameters<ParticipantOperationCustody['complete']>
+  ) {
+    await complete.apply(this, args)
+    if (args[0] === f.request.operation_id && !interrupted) {
+      interrupted = true
+      throw new Error('fixture caller lost the reply after durable master completion')
+    }
+  })
+  await assert.rejects(applyStoppedParticipantRecovery(f.request), /fixture caller lost the reply/)
+  injected.mock.restore()
+
+  // Reopen all owners from actual split-store and canonical operation files.
+  const freshStore = new ParticipantStateStore(path.join(f.runtime, 'participants.json'), f.request.mission_id)
+  const current = await freshStore.load()
+  const freshResults = new ParticipantResultCustody(path.join(f.runtime, 'participant-results'))
+  const freshOperations = new ParticipantOperationCustody(path.join(f.runtime, 'participant-operations'), freshResults)
+  const master = await freshOperations.read(f.request.operation_id, binding(f.inputExecution))
+  assert.equal(master.state, 'completed')
+  for (const original of [f.inputExecution, f.outputExecution]) {
+    const child = await freshOperations.read(`${f.request.operation_id}:execution:${original.executionId}`, binding(original))
+    assert.equal(child.state, 'completed')
+    const baseline = (child.request as { baseline: ParticipantExecutionRecord }).baseline
+    const retained = current.executions[original.executionId]!
+    assert.equal(participantDigest(baseline.request), participantDigest(retained.request))
+    const canonicalMetadata = participantRequestBindingMetadata(baseline.request)
+    const retainedMetadata = participantRequestBindingMetadata(retained.request)
+    assert.notEqual(canonicalMetadata.dynamicToolsSha256, retainedMetadata.dynamicToolsSha256)
+    assert.notEqual(canonicalMetadata.selectedCapabilitiesSha256, retainedMetadata.selectedCapabilitiesSha256)
+    assert.deepEqual(retainedMetadata, participantRequestBindingMetadata(original.request))
+    assert.deepEqual(retained.lastNativeState, original.lastNativeState)
+    await validateParticipantRecoveryReferences(retained, freshOperations, freshResults)
+  }
+  const retainedBytes = async () => {
+    const files: Record<string, string> = {}
+    const visit = async (directory: string): Promise<void> => {
+      for (const entry of await fs.promises.readdir(directory, { withFileTypes: true })) {
+        const filename = path.join(directory, entry.name)
+        if (entry.isDirectory()) await visit(filename)
+        else files[path.relative(f.root, filename)] = hash(await fs.promises.readFile(filename))
+      }
+    }
+    await visit(f.runtime); await visit(f.evidenceDirectory)
+    return files
+  }
+  const beforeRead = await retainedBytes()
+  const read = await readStoppedParticipantRecovery(f.request)
+  assert.equal(read.status, 'completed')
+  assert.deepEqual(await applyStoppedParticipantRecovery(f.request), read)
+  assert.deepEqual(await retainedBytes(), beforeRead, 'completed read/apply must preserve original receipts, evidence and split-store bytes')
+
+  const retained = current.executions[outputId]!
+  const rebound = structuredClone(retained)
+  rebound.request = rebindParticipantInstructions(retained.request, retained.role, f.selectedRoot)
+  assert.notEqual(rebound.request.developerInstructions, retained.request.developerInstructions)
+  assert.equal(rebound.request.instructionHierarchy?.authorityRoot,
+    resolveParticipantInstructions(f.selectedRoot, retained.role).instructionHierarchy.authorityRoot)
+  await validateParticipantRecoveryReferences(rebound, freshOperations, freshResults, f.selectedRoot)
+
+  const changedTool = structuredClone(rebound)
+  const tool = changedTool.request.dynamicTools![0]!
+  asObject(asObject(asObject(tool.inputSchema).properties).zeta).type = 'integer'
+  await assert.rejects(validateParticipantRecoveryReferences(changedTool, freshOperations, freshResults, f.selectedRoot),
+    /stopped_recovery_original_request_changed/)
+  const changedCapability = structuredClone(rebound)
+  const capabilities = changedCapability.request.selectedCapabilities!
+  changedCapability.request.selectedCapabilities = { ...capabilities,
+    mcpServers: [{ ...capabilities.mcpServers[0]!, enabledTools: ['different_tool'] }] }
+  await assert.rejects(validateParticipantRecoveryReferences(changedCapability, freshOperations, freshResults, f.selectedRoot),
+    /stopped_recovery_original_request_changed/)
+  assert.deepEqual(await retainedBytes(), beforeRead)
+  assert.equal((await freshOperations.read(f.pollId, binding(f.outputExecution))).state, 'pending')
+  assert.equal(f.presentations(), 2, 'completed recovery never resends original notices')
+})
 
 test('stopped reconciliation preserves exact uncertain input, pending poll, historical snapshots and original pause', rootLane, async t => {
   const f = await fixture(t)
