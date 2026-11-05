@@ -328,9 +328,11 @@ class NativeDescriptorTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("RH_NATIVE_INDEX_LIBRARY") and os.environ.get("RH_NATIVE_INDEX_SHA256"),
                      "requires the exact staging-admitted native library")
 class NativeStoreColdOpenTests(unittest.TestCase):
-    def fixture(self):
+    def fixture(self, *, commissioning_parent=None, commissioning_source_commit=None):
         from test_workspace_store_successor_writes import SuccessorWorkspaceWriterTests
         fixture = SuccessorWorkspaceWriterTests(methodName="runTest")
+        fixture.commissioning_parent = commissioning_parent
+        fixture.commissioning_source_commit = commissioning_source_commit
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         return fixture
@@ -389,7 +391,15 @@ class NativeStoreColdOpenTests(unittest.TestCase):
         working = schema._connect_workspace(root / "extraction.sqlite3")
         self.addCleanup(working.close)
         bridge = native.attach(working)
-        release, _ = resolve_verified_test_source_commit(PACKAGE_ROOT.parents[3])
+        release = getattr(fixture, "commissioning_source_commit", None)
+        if release is None:
+            release, _ = resolve_verified_test_source_commit(PACKAGE_ROOT.parents[3])
+        else:
+            import re
+            if not isinstance(release, str) or re.fullmatch(r"[0-9a-f]{40}", release) is None:
+                raise ValueError("commissioning source must be the controller-admitted exact release SHA")
+            # Explicit fixture input from the admitted installed built-v1 product;
+            # this is not Git discovery or a fabricated worker-bundle identity.
         request = dict(schema=REQUEST_SCHEMA, job_id=uuid.uuid4().hex,
             source=dict(backup_root=str(source_root), manifest_sha256=envelope.sha256,
                 database_sha256=report.backup_sha256, project_id=report.project_id,

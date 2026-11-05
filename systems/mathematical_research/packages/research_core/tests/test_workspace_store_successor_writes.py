@@ -105,9 +105,20 @@ def _direct_genesis_fixture(
 
 class SuccessorWorkspaceWriterTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        loaded = load_canonical_snapshot(REPO_ROOT, source_commit="a" * 40)
+        retained_parent = getattr(self, "commissioning_parent", None)
+        if retained_parent is None:
+            self.temporary = tempfile.TemporaryDirectory()
+            self.addCleanup(self.temporary.cleanup)
+        else:
+            # Explicit caller-owned commissioning output survives the fixture.
+            # Never adopt an existing workspace or silently choose a temp root.
+            from types import SimpleNamespace
+            parent = Path(retained_parent)
+            if not parent.is_absolute() or parent != parent.resolve(strict=True) or any(parent.iterdir()):
+                raise ValueError("commissioning parent must be an existing empty exact absolute directory")
+            self.temporary = SimpleNamespace(name=str(parent))
+        loaded = load_canonical_snapshot(REPO_ROOT,
+            source_commit=getattr(self, "commissioning_source_commit", None) or "a" * 40)
         self.assertTrue(loaded.ok, loaded.failure)
         assert loaded.value is not None
         self.canonical_snapshot = loaded.value

@@ -118,12 +118,14 @@ class Schema13NativeTransitionTests(unittest.TestCase):
             command_id="schema13-fixture.close-original-epoch", actor="schema13-test-host",
             expected_canonical_authority_digest=fixture.authority_digest)
 
-    def _fixture(self, *, before_quiesce=None):
+    def _fixture(self, *, before_quiesce=None, commissioning_parent=None,
+                 commissioning_source_commit=None):
         helper = NativeStoreColdOpenTests(methodName="runTest")
         self.addCleanup(helper.doCleanups)
         with patch.object(store.WorkspaceStore, "initialize_direct_mission_workspace",
                           side_effect=_initialize_schema12_fixture):
-            fixture = helper.fixture()
+            fixture = helper.fixture(commissioning_parent=commissioning_parent,
+                commissioning_source_commit=commissioning_source_commit)
         fixture._commit_context(context_id="context.schema13.preserved",
             payload={"purpose": "Strasse retained mathematical context"},
             command_id="schema13.context.first", expected_revision=None, expected_digest=None)

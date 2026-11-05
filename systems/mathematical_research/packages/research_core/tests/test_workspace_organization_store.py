@@ -152,7 +152,8 @@ class StoreOrganizationHarness(OrganizationHarness):
             context_id=context_id, purpose=purpose, operation_id=operation_id))
 
 
-def organization_store_fixture(testcase, *, maintenance_scopes=(), quiesced=False):
+def organization_store_fixture(testcase, *, maintenance_scopes=(), quiesced=False,
+                               commissioning_parent=None, commissioning_source_commit=None):
     """Real migrated small Store, normally with a current Role1.
 
     The original fixture's legacy context ended without a checkpoint; record
@@ -178,7 +179,9 @@ def organization_store_fixture(testcase, *, maintenance_scopes=(), quiesced=Fals
             expected_event_digest=str(chain[-1]["event_digest"]), lease=fixture.lease,
             command_id="organization-fixture.close-original-epoch", actor="organization-test-host",
             expected_canonical_authority_digest=fixture.authority_digest)
-    _helper, fixture, _introduction = migration._fixture(before_quiesce=close_legacy_context)
+    _helper, fixture, _introduction = migration._fixture(before_quiesce=close_legacy_context,
+        commissioning_parent=commissioning_parent,
+        commissioning_source_commit=commissioning_source_commit)
     if quiesced:
         # Native introduction has its own closed publication writer. Establish
         # the real Host principal after that publication and before schema13,
