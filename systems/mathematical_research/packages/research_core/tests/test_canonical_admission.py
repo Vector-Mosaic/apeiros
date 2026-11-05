@@ -309,6 +309,58 @@ class CanonicalAdmissionTests(unittest.TestCase):
             )
             self.assertEqual(target.read_bytes(), raw)
 
+    def test_clean_operator_preview_and_write_use_actual_git_boundary(self) -> None:
+        """The real writer changes only its authorized file in a fixture repo."""
+        raw = STATE_PATH.read_bytes()
+        decision = self.decision("proof")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / STATE_RELATIVE
+            target.parent.mkdir(parents=True)
+            target.write_bytes(raw)
+            unrelated = root / "operator-boundary.txt"
+            unrelated.write_bytes(b"The research service does not own canonical writes.\n")
+            subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Admission Fixture"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "fixture@example.invalid"], cwd=root, check=True)
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            subprocess.run(["git", "commit", "--quiet", "-m", "Isolated canonical prestate"], cwd=root, check=True)
+            source_commit = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=root, text=True
+            ).strip()
+            before_unrelated = unrelated.read_bytes()
+
+            preview = preview_admitted_result(
+                root, source_commit=source_commit,
+                expected_prestate_sha256=_sha256(raw), decision=decision,
+            )
+            self.assertEqual(target.read_bytes(), raw)
+            self.assertEqual(subprocess.check_output(
+                ["git", "status", "--porcelain"], cwd=root
+            ), b"")
+            result = write_admitted_result(
+                root, source_commit=source_commit,
+                expected_prestate_sha256=_sha256(raw), decision=decision,
+            )
+            self.assertEqual(result, preview)
+            self.assertEqual(result.poststate_sha256, _sha256(target.read_bytes()))
+            self.assertEqual(unrelated.read_bytes(), before_unrelated)
+            self.assertEqual(subprocess.check_output(
+                ["git", "diff", "--name-only"], cwd=root, text=True
+            ).splitlines(), [STATE_RELATIVE.as_posix()])
+            self.assertEqual(subprocess.check_output(
+                ["git", "ls-files", "--others", "--exclude-standard"], cwd=root
+            ), b"")
+            expected, _binding, _replayed = prepare_admitted_research_state(
+                json.loads(raw), decision
+            )
+            self.assertEqual(json.loads(target.read_bytes()), expected)
+            self.assertEqual(subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=root, text=True
+            ).strip(), source_commit)
+
+
+
 
 if __name__ == "__main__":
     unittest.main()
