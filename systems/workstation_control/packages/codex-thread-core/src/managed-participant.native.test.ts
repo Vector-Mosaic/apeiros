@@ -6,6 +6,8 @@
  * RH_MANAGED_NATIVE_FIXTURE_ROOT (an existing empty disposable parent).
  * The staging runner owns the credentialless, loopback-only network namespace.
  * This establishes neither model understanding nor actual context compaction.
+ * Optional RH_MANAGED_NATIVE_CORE_SOURCE_COMMIT + RH_MANAGED_NATIVE_CORE_PYTHON
+ * select the installed real Core permission join and retain its original state.
  * The separate verify_managed_participant_control.py native verifier covers
  * abrupt supervisor loss and independently verifies its process-tree cleanup.
  */
@@ -33,6 +35,7 @@ import type {
   ManagedParticipantState,
 } from './managed-participant.js'
 import { managedRegistrationAdmissionReady } from './managed-participant.js'
+import { prepareNativeCoreFixture, type NativeCoreFixture } from './managed-participant-core-fixture.js'
 
 const MODEL = 'gpt-6-astra'
 const CLI_VERSION = '0.153.4'
@@ -316,13 +319,14 @@ type Participant = {
 
 test('native managed roots retain commands while another Goal continues and persist attributed input', {
   skip: process.env.RH_MANAGED_NATIVE_CODEX ? false : 'requires the closed staging managed-native runtime selector',
-  timeout: 180_000,
+  timeout: process.env.RH_MANAGED_NATIVE_CORE_SOURCE_COMMIT ? 300_000 : 180_000,
 }, async t => {
   let phase = 'setup'
   let startupStep: string | null = null
   let lastStateDiagnostic: WireObject | null = null
   let lastCalculationStopDiagnostic: WireObject | null = null
   let root: string | null = null
+  let coreFixture: NativeCoreFixture | null = null
   let providerFailure: Error | null = null
   let passed = false
   let cleaning = false
@@ -1255,11 +1259,13 @@ test('native managed roots retain commands while another Goal continues and pers
     assert.equal(investigation.requests, 5)
     phase = 'native_saved_calculation_delivery'
     // Exercise the real Host calculation owner at its native process/file boundary.
-    // These callbacks are explicit Core permission/support fixtures, not a claim
-    // that this test repeats scientific admission or the full Host process test.
+    // Optional installed Core composition replaces permission callbacks only.
+    // Fixed-program support remains an explicit fixture witness, not production
+    // scientific/source admission or a full Host process qualification.
     // Dynamic import keeps the production Core-thread package independent of Host.
     const calculationModule = await import(pathToFileURL(path.join(repo,
       'systems/workstation_control/services/rh-mission-host/dist/participant-calculations.js')).href)
+    coreFixture = await prepareNativeCoreFixture({ repo, root: root!, native, codexHome })
     const program = `exec /usr/bin/python3 - <<'RH_NATIVE_SAVED_WORK'
 import hashlib,json,os,pathlib,signal,time
 p=json.loads(os.environ['RH_CALCULATION_STATE'])
@@ -1315,7 +1321,7 @@ RH_NATIVE_SAVED_WORK
     const programIdentity = 'sha256:' + createHash('sha256').update(program).digest('hex')
     const originalCalculation = create('calculation')
     const successor = create('successor')
-    const binding = (participant: Participant): WireObject => {
+    const binding = (participant: Participant): { participantId: string; executionId: string; nativeThreadId: string } => {
       assert.ok(participant.identity)
       return { participantId: `participant-${participant.label}`, executionId: participant.identity.executionId,
         nativeThreadId: participant.identity.threadId }
@@ -1327,8 +1333,11 @@ RH_NATIVE_SAVED_WORK
       return participant
     }
     const calculationStore = new calculationModule.ParticipantCalculations({
-      directory: path.join(root!, 'calculation-custody'), missionId: 'native-saved-work-fixture', owners: {
-        async authorizeRegistration(caller: WireObject) { participantFor(caller) },
+      directory: path.join(root!, 'calculation-custody'), missionId: coreFixture?.facts.mission_id ?? 'native-saved-work-fixture', owners: {
+        async authorizeRegistration(caller: WireObject, action: string) {
+          const exact = binding(participantFor(caller))
+          await coreFixture?.authorize(exact, exact, action)
+        },
         async readPlanSupport(_caller: WireObject, plan: WireObject) {
           assert.equal(plan.source.identity, programIdentity)
           assert.equal(plan.command, calculationModule.calculationInlineCommand(program, plan))
@@ -1353,21 +1362,26 @@ RH_NATIVE_SAVED_WORK
               target: { ...binding(participant), turnId: command.turnId, itemId: command.itemId, processId: command.processId } })) }
         },
         async admissionHeld(caller: WireObject) { return (await state(participantFor(caller))).control!.held },
-        async publishRegistration(caller: WireObject, _action: string, publish: () => Promise<void>) {
+        async publishRegistration(caller: WireObject, action: string, publish: () => Promise<void>) {
           assert.equal((await state(participantFor(caller))).control!.held, true)
+          const exact = binding(participantFor(caller))
+          await coreFixture?.authorize(exact, exact, action)
           await publish()
         },
         async authorizeDelivery(caller: WireObject, sourceExecutionId: string) {
           assert.equal(participantFor(caller), successor)
           assert.equal(sourceExecutionId, originalCalculation.identity!.executionId)
+          await coreFixture?.delivery(binding(successor), binding(originalCalculation))
         },
         async publishDelivery(caller: WireObject, sourceExecutionId: string, publish: () => Promise<void>) {
           assert.equal(participantFor(caller), successor)
           assert.equal(sourceExecutionId, originalCalculation.identity!.executionId)
+          await coreFixture?.delivery(binding(successor), binding(originalCalculation))
           await publish()
         },
         async control(target: WireObject, operation: any) {
           const participant = participantFor(target)
+          await coreFixture?.authorize(binding(participant), binding(participant), operation.action)
           let outcome = await participant.boundary.controlManagedCommand(target.nativeThreadId, operation)
           await until(async () => {
             if (outcome.state !== 'pending') return true
@@ -1416,18 +1430,29 @@ RH_NATIVE_SAVED_WORK
       return plan
     }
     const startCalculation = async (participant: Participant, prepare: () => Promise<WireObject>): Promise<WireObject> => {
+      assert.ok(participant.label === 'calculation' || participant.label === 'successor')
+      await coreFixture?.prepareStart(participant.label)
       const started = participant.boundary.startManagedParticipant(participant.request, t.signal)
       let startError: unknown
       void started.catch(error => { startError = error })
       await until(() => { if (startError) throw startError; return participant.identity !== null })
       assert.equal(participant.requests, 0)
       assert.equal((await state(participant)).control!.held, true)
+      await coreFixture?.materialized(participant.label, binding(participant))
+      if (coreFixture && participant === successor) {
+        // Transfer while the exact predecessor still exists, then close it
+        // before copying/resuming its already collected original saved work.
+        assert.equal((await originalCalculation.boundary.retireManagedParticipant(originalCalculation.identity!.threadId)).state, 'retired')
+        await originalCalculation.boundary.stop()
+        await coreFixture.reportExecution(binding(originalCalculation), 'stopped')
+      }
       const plan = await prepare()
       const registered = await calculationStore.register(`register-${participant.label}`, binding(participant), plan)
       assert.equal(registered.admission.state, 'supported')
       calculationPlans.set(participant.label, plan)
       participant.bindingRelease.release()
       await started
+      await coreFixture?.reportExecution(binding(participant), 'running')
       await until(async () => {
         const current = await state(participant)
         return participant.requests === 2 && current.control!.admittedTools === 0 &&
@@ -1436,6 +1461,7 @@ RH_NATIVE_SAVED_WORK
       })
       await participant.boundary.holdManagedParticipant(participant.identity!.threadId)
       await until(async () => safelyHeld(await state(participant)))
+      await coreFixture?.reportExecution(binding(participant), 'suspended')
       return plan
     }
     const originalPlan = await startCalculation(originalCalculation, async () => calculationPlan(originalCalculation))
@@ -1453,8 +1479,10 @@ RH_NATIVE_SAVED_WORK
     assert.ok(savedCount > 0 && savedCount < 500)
     const originalSavedBytes = fs.readFileSync(stoppedCalculation.files[0].path)
     const savedBasis = calculationModule.calculationSavedBasis(stoppedCalculation.receipt, originalCalculation.identity!.executionId)
-    assert.equal((await originalCalculation.boundary.retireManagedParticipant(originalCalculation.identity!.threadId)).state, 'retired')
-    await originalCalculation.boundary.stop()
+    if (!coreFixture) {
+      assert.equal((await originalCalculation.boundary.retireManagedParticipant(originalCalculation.identity!.threadId)).state, 'retired')
+      await originalCalculation.boundary.stop()
+    }
     let delivered: WireObject | null = null
     const resumedPlan = await startCalculation(successor, async () => {
       const prepared = await calculationStore.prepareDelivery('native-fixture-delivery', binding(successor),
@@ -1488,7 +1516,12 @@ RH_NATIVE_SAVED_WORK
     assert.deepEqual(fs.readFileSync(savedBasis.files[0].path), originalSavedBytes)
     assert.equal((await calculationStore.continuation(successor.identity!.executionId, resumedPlan.calculationId)).resume, null)
     assert.equal((await successor.boundary.retireManagedParticipant(successor.identity!.threadId)).state, 'retired')
-    t.diagnostic('Real native sandbox calculation: supported SIGINT produced durable arithmetic with settled descendants; the original Session closed; actual Host calculation delivery placed retained bytes in a distinct successor workspace; actual native execution resumed the original counter and accumulator and completed the exact sum. Core authorization/support are explicit fixture callbacks.')
+    if (coreFixture) {
+      await coreFixture.reportExecution(binding(successor), 'stopped')
+      await coreFixture.verifyColdReadback()
+    }
+    t.diagnostic('Real native sandbox calculation: supported SIGINT produced durable arithmetic with settled descendants; the original native Session closed; actual Host calculation delivery placed retained bytes in a distinct successor workspace; actual native execution resumed the original counter and accumulator and completed the exact sum. ' +
+      (coreFixture ? 'Actual installed Core authorized exact native bindings, registration and delivery, transferred continuing ownership, denied retired control and preserved fresh-bridge readback. Fixed-program support remains fixture-authored; original Store/results retained.' : 'Core authorization/support are explicit fixture callbacks.'))
     checkProvider()
     passed = true
     t.diagnostic('Real native 0.153.4: code-mode/Host registration lineage and original command source comparison during the admitted callback, independent continuing Goals, held cognition with live command heartbeat/custody, current owner polls, natural descendant settlement before retirement, paginated attributed input, bounded helper retaining a yielded pure-runtime cell through turn completion and durable receipt acknowledgement. Abrupt supervisor loss belongs to the separate native verifier; compaction and model understanding were not evaluated.')
@@ -1534,9 +1567,13 @@ RH_NATIVE_SAVED_WORK
       server.closeAllConnections()
       await new Promise<void>(resolve => server!.close(() => resolve()))
     }
+    if (coreFixture) {
+      await coreFixture.close(stopped.every(result => result.status === 'fulfilled'))
+      t.diagnostic(`Original joined Core/native fixture retained at ${root}`)
+    }
     // Failed fixture state remains in its selected run owner for diagnosis.
     // Never remove the supplied parent, donor, candidate tree or unrelated state.
-    if (passed && stopped.every(result => result.status === 'fulfilled') && root) fs.rmSync(root, { recursive: true })
+    if (passed && stopped.every(result => result.status === 'fulfilled') && root && !coreFixture) fs.rmSync(root, { recursive: true })
     if (stopped.some(result => result.status === 'rejected')) throw closedFailure('cleanup', new Error())
   }
 })
