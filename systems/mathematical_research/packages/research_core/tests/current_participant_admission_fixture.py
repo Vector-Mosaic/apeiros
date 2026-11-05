@@ -1,0 +1,184 @@
+"""Real schema13 participant Admission chain with fixed engineering inputs.
+
+Organization assignments, grants, original operation identities, captures and
+immutable Evidence use their actual Core owners. Logical native identities and
+all mathematical submissions are authored fixture inputs: no model/reviewer
+competence, real RH result, canonical transaction or public effect is claimed.
+The caller owns test cleanup or retained commissioning output and current lease.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import sys
+from typing import Any
+
+for path in (Path(__file__).resolve().parents[1], Path(__file__).resolve().parent):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+from research_core.candidate_a1_triage import CandidateA1Ref
+from research_core.complete_claim_admission import AdmissionEvidenceRef
+from research_core.context_revision import commit_context_revision, issue_context_revision
+from research_core.mission_interface import MissionInterface
+from research_core.mission_operation_contract import MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION
+from research_core.participant_authority import authority_actor
+from research_core.participant_operations import participant_operation_scope
+from research_core.research_model import deep_thaw
+from research_core.workspace_schema import IdentityKind, TypedWorkspaceId
+from test_workspace_organization_store import organization_store_fixture
+
+
+@dataclass(frozen=True)
+class CurrentParticipantAdmissionFixture:
+    harness: Any
+    interface: MissionInterface
+    candidate_ref: CandidateA1Ref
+    triage_ref: AdmissionEvidenceRef
+    case_ref: AdmissionEvidenceRef
+    review_ref: AdmissionEvidenceRef
+    decision_ref: AdmissionEvidenceRef
+    context_ref: dict
+    actors: dict
+    grants: dict
+    operation_ids: dict
+    submissions: dict
+    outcomes: dict
+    canonical_authority_digest: str
+
+    @property
+    def store(self):
+        return self.harness.store
+
+    @property
+    def lease(self):
+        return self.harness.lease
+
+
+def _evidence_ref(value):
+    return AdmissionEvidenceRef(value["id"].removeprefix("evidence:"),
+        value["revision"], value["payload_sha256"])
+
+
+def current_participant_admission_fixture(testcase, *, commissioning_parent=None,
+                                          commissioning_source_commit=None):
+    h = organization_store_fixture(testcase, quiesced=True,
+        commissioning_parent=commissioning_parent,
+        commissioning_source_commit=commissioning_source_commit)
+    interface = MissionInterface.open(h.store.paths.root, h.store.project_id, h.mission_id,
+        canonical_snapshot=h.fixture.canonical_snapshot)
+    interface.admit_participant_runtime()
+    h.lease = interface._writer_lease()
+    h.fixture.lease = h.lease
+    h.role1 = h.bootstrap()
+    h.investigation(h.role1, identity="investigation.admission-fixture")
+    authority = interface._participant_authority(h.role1)
+    canonical_digest = str(h.store.read_metadata()["canonical_authority_digest"])
+    operations = {name: "participant-admission-fixture." + name
+        for name in ("context", "candidate", "triage", "case", "review", "decision")}
+
+    # Genuine first-class Context uses the actual Mission root. The migration
+    # fixture's thin historical Context is not a formal source document.
+    mission = h.store.get_head(TypedWorkspaceId(IdentityKind.MISSION, h.mission_id))
+    testcase.assertIsNotNone(mission)
+    mission_ref = {"kind": "mission", "identity": h.mission_id,
+        "revision": mission.reference.revision, "payload_sha256": mission.payload_digest}
+    context_id = "context.participant-admission-fixture"
+    context = issue_context_revision(authority=authority, context_id=context_id,
+        purpose="Exercise the actual participant Admission chain with fixed inputs.",
+        question="Do exact roles, source references and original effects survive this engineering fixture?",
+        indispensable_ground=[{"reference": mission_ref,
+            "why": "The isolated Mission supplies the actual authority boundary."}],
+        owner_source_references=[{"reference": mission_ref,
+            "retrieval": "Exact native Store Mission revision.",
+            "provenance": "Current owner in this isolated commissioning Store."}],
+        known_omissions=["No mathematical proof or model review is performed."],
+        restricted_uses=[], restrictions=[], invalidation_conditions=[],
+        independence_treatment={"status": "not_independent",
+            "treatment": "Fixed engineering inputs; distinct authenticated roles do not prove mathematical independence."})
+    with participant_operation_scope(mission_id=h.mission_id,
+            operation_id=operations["context"], binding=h.role1,
+            request={"operation": "record_context", "input": deep_thaw(context.document)}):
+        commit_context_revision(h.store, authority=authority, record=context,
+            lease=h.lease, actor=authority_actor(authority), command_id=operations["context"])
+    saved_context = h.store.read_context_revision(context_id)
+    context_ref = {"id": "context:" + context_id, "revision": saved_context["revision"],
+                   "payload_sha256": saved_context["payload_digest"]}
+
+    candidate_id = "candidate.participant-admission-fixture"
+    candidate_input = {
+        "candidate_id": "candidate:" + candidate_id, "proposal_kind": "proof_architecture",
+        "exact_statement": "Every nontrivial zero of the Riemann zeta function lies on the critical line.",
+        "mechanism": "Fixed synthetic purported argument for engineering qualification only.",
+        "scope_and_reach": "An authored purported complete RH claim, not established mathematics.",
+        "complete_target_claim": {"target": "riemann_hypothesis", "disposition": "proof"},
+        "standing": {"status": "open", "basis": "Synthetic input; no real mathematical review has occurred."},
+        "non_inferences": ["No RH conclusion or public/canonical authority follows from this fixture."],
+    }
+    candidate_request = {"schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+                         "operation": "record_candidate", "input": candidate_input}
+    candidate_outcome = interface.execute_participant_semantic_operation(candidate_request,
+        binding=h.role1, operation_id=operations["candidate"])
+    testcase.assertEqual(candidate_outcome["status"], "completed", candidate_outcome)
+    candidate = h.store.read_candidate_revision(mission_id=h.mission_id, candidate_id=candidate_id)
+    candidate_ref = CandidateA1Ref(h.mission_id, candidate_id, candidate["revision"], candidate["payload_digest"])
+    actors = {"author": deep_thaw(h.role1)}
+    grants = {}
+
+    def assign(role, target):
+        identity = "assignment.admission-fixture." + role
+        actor = h.assignment(h.role1, responsibility_id="investigation.admission-fixture",
+            identity=identity, role=role,
+            formal_scope={"role": role, "target": target, "context": context_ref})
+        assignment = h.store.read_mission_organization_record(h.mission_id, "assignment", identity)
+        grant = interface.issue_participant_formal_grant({"participant_id": actor["participant_id"],
+            "assignment_revision": assignment["revision"]}, binding=h.role1)
+        actors[role], grants[role] = deep_thaw(actor), deep_thaw(grant)
+        return actor, grant
+
+    actor, grant = assign("candidate_a1_reviewer", {"kind": "candidate", "identity": candidate_id,
+        "revision": candidate_ref.revision, "payload_sha256": candidate_ref.digest_sha256})
+    submissions = {"triage": {"mode": "submit", "disposition": "admission_ready",
+        "review_finding": "Fixed role-separated engineering submission; no mathematical conclusion is asserted.",
+        "no_remaining_material_objection": True,
+        "limitations": ["Synthetic input, not evidence that an RH proof survived review."],
+        "non_inferences": ["No mathematical, canonical or public result is qualified."]}}
+    triage = interface.execute_participant_formal(submissions["triage"], grant=grant,
+        binding=actor, operation_id=operations["triage"])
+    triage_ref = AdmissionEvidenceRef.from_payload(triage["triage_evidence_ref"])
+    case = interface.open_participant_admission_case({"candidate_ref": {
+        "id": "candidate:" + candidate_id, "revision": candidate_ref.revision,
+        "payload_sha256": candidate_ref.digest_sha256}}, binding=h.role1, operation_id=operations["case"])
+    case_ref = _evidence_ref(case["case_ref"])
+    formal_target = {"kind": "evidence", "identity": case_ref.evidence_id,
+                     "revision": case_ref.revision, "payload_sha256": case_ref.payload_sha256}
+
+    actor, grant = assign("admission_reviewer", formal_target)
+    submissions["review"] = {"mode": "submit", "disposition": "no_material_objection",
+        "review_finding": "Fixed synthetic review input over the exact Case; actual reviewer cognition is not exercised.",
+        "limitations": ["Engineering fixture only; canonical mutation remains separate."],
+        "non_inferences": ["No real independent mathematical review is claimed."]}
+    review = interface.execute_participant_formal(submissions["review"], grant=grant,
+        binding=actor, operation_id=operations["review"])
+    review_ref = _evidence_ref(review["record_ref"])
+
+    actor, grant = assign("admitter", formal_target)
+    submissions["decision"] = {"mode": "submit", "disposition": "authorize_exact_delta",
+        "decision_basis": "Fixed synthetic decision input bound to the actual persisted Case and Review.",
+        "limitations": ["The canonical writer is not invoked by this fixture."],
+        "non_inferences": ["No RH proof, production authorization or publication follows."]}
+    decision = interface.execute_participant_formal(submissions["decision"], grant=grant,
+        binding=actor, operation_id=operations["decision"])
+    decision_ref = _evidence_ref(decision["record_ref"])
+    outcomes = {"candidate": deep_thaw(candidate_outcome), "triage": deep_thaw(triage),
+        "case": deep_thaw(case), "review": deep_thaw(review), "decision": deep_thaw(decision)}
+    for result in (triage, case, review, decision):
+        testcase.assertEqual(result["canonical_effect"], "none")
+        testcase.assertEqual(result["public_effect"], "none")
+    testcase.assertEqual(h.store.read_metadata()["canonical_authority_digest"], canonical_digest)
+    testcase.assertEqual(h.store.read_metadata()["schema_version"], 13)
+    testcase.assertEqual(len({value["participant_id"] for value in actors.values()}), 4)
+    testcase.assertEqual(len({value["native_thread_id"] for value in actors.values()}), 4)
+    return CurrentParticipantAdmissionFixture(h, interface, candidate_ref, triage_ref,
+        case_ref, review_ref, decision_ref, context_ref, actors, grants, operations,
+        submissions, outcomes, canonical_digest)

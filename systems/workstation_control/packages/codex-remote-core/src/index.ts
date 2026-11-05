@@ -1,4 +1,6 @@
 export * from './desktop-helper.js'
+export * from './desktop-account.js'
+export * from './managed-runtime-signal.js'
 export * from './paths.js'
 export * from './reboot-maintenance.js'
 export * from './redaction.js'
