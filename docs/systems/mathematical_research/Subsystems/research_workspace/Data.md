@@ -291,6 +291,16 @@ manifest and source/receiver receipts. Cross-principal activation remains a
 separate explicitly authorized Recovery operation; physical copying is not
 takeover or database/runtime selection.
 
+Stopped-transfer activation can report its existing byte verification through
+an optional phase-tagged callback (`backup_verify`, then `target_verify`). The
+callback may stop the operation before target unsealing or writer succession;
+exact replay rechecks the same grant and protected bytes without recopying them.
+Database reads report progress in 1 MiB units, while CAS verification reports
+before and after each complete blob. Operators must account for that blob-sized
+cancellation latency and the repeated verification cost. These callbacks do not
+skip byte checks, grant authority, change the retained verification basis, or
+make activation resume the Mission.
+
 Resumable file identities retain device, inode, extent, content mtime, one
 platform-defined timestamp, mode and link count. On POSIX that timestamp remains
 ctime. On Windows it is the explicit integer birth time for both path and open

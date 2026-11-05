@@ -34,7 +34,18 @@ from test_retained_migration_publication import RetainedMigrationPublicationTest
 
 
 class NativeBackupLifecycleTests(_Fixture):
-    """Select this method explicitly, not inherited fixture tests."""
+    """Select these lifecycle methods explicitly, not inherited fixture tests."""
+
+    @classmethod
+    def setUpClass(cls):
+        from test_workspace_schema13_native_transition import _initialize_schema12_fixture
+
+        # This retained build/catch-up starts at its actual schema12 contract.
+        # Current construction creates schema13, where legacy Epoch writes are
+        # correctly rejected. The current-generation case migrates explicitly.
+        with patch.object(store_module.WorkspaceStore, "initialize_direct_mission_workspace",
+                          side_effect=_initialize_schema12_fixture):
+            super().setUpClass()
 
     @contextmanager
     def _same_producer_runtime(self):
@@ -151,6 +162,13 @@ class NativeBackupLifecycleTests(_Fixture):
 
     @unittest.skipUnless(os.name == "posix", "requires the Linux staging filesystem contract")
     def test_stopped_native_transfer_grant_takeover_and_successor_save(self):
+        self._stopped_native_transfer(current_schema13=False)
+
+    @unittest.skipUnless(os.name == "posix", "requires the Linux staging filesystem contract")
+    def test_stopped_schema13_transfer_grant_takeover_and_participant_admission(self):
+        self._stopped_native_transfer(current_schema13=True)
+
+    def _stopped_native_transfer(self, *, current_schema13):
         paths, endpoint, published = self._publish_for_backup()
         owner = stable_principal_owner_binding(attest_current_principal())
         authority = self.case_root / "transfer-authority"
@@ -174,15 +192,30 @@ class NativeBackupLifecycleTests(_Fixture):
                 source_lease, checkpoint = self.fixture.complete_checkpoint_and_keep_writer(
                     writer_owner="native-transfer-fixture-source")
                 self.fixture.release_writer(source_lease)
+            if current_schema13:
+                request = original.prepare_stopped_schema13_transition(
+                    mission_id=self.fixture.mission_id, operation_id="native-transfer.schema13",
+                    attempt_id="native-transfer.schema13.attempt")
+                transition = original.transition_stopped_schema13(request=request)
+                self.assertEqual(original.transition_stopped_schema13(request=request, mode="verify"), transition)
+                original = store_module.WorkspaceStore.open(paths)
             self.assertNotEqual(source_lease.owner, owner)
             metadata = original.read_metadata()
+            self.assertEqual(metadata["schema_version"], 13 if current_schema13 else 12)
             base = self.request["source"]["project_commit"]
             cases = ((base, "strasse", "current_at_cut"),
                      (endpoint, "replacement", "current_at_cut"),
                      (endpoint, "strasse", "retained_history"))
             expected = {case: self._ordinary_matches(original, *case) for case in cases}
             with original.snapshot_connection() as connection:
-                history = self._source_history(connection, endpoint)
+                source_tail = store_module._validated_writer_epoch_tail(connection, project_id=original.project_id)
+                source_epoch, source_owner = source_tail["epoch"], source_tail["owner"]
+                self.assertEqual(source_tail["lifecycle"], "quiesced")
+                # Include the real checkpoint and, for schema13, its migration
+                # transition. Comparing only the earlier native cut would miss
+                # loss or rewriting of this newer retained source history.
+                history_cut = metadata["current_project_commit"]
+                history = self._source_history(connection, history_cut)
                 construction = connection.execute("SELECT state_json FROM rhx_rebuild_job WHERE singleton=1").fetchone()[0]
             wal = original.checkpoint_wal(mode="TRUNCATE",
                 expected_project_commit=metadata["current_project_commit"],
@@ -193,7 +226,7 @@ class NativeBackupLifecycleTests(_Fixture):
             source = {"root": str(paths.root), "root_identity": paths.root_identity,
                 "directory_identity": [paths.root.stat().st_dev, paths.root.stat().st_ino],
                 "database_identity": [paths.database.stat().st_dev, paths.database.stat().st_ino],
-                "prior_writer_epoch": source_lease.epoch, "prior_writer_owner": source_lease.owner}
+                "prior_writer_epoch": source_epoch, "prior_writer_owner": source_owner}
             operation_id = uuid.uuid4().hex
             admission_path, admission_sha = sealed_record("export-admission.json", {
                 "schema": transfer.ADMISSION_SCHEMA, "operation_id": operation_id,
@@ -347,10 +380,40 @@ class NativeBackupLifecycleTests(_Fixture):
                 with self._changed_small_file(target / "workspace.sqlite3"):
                     with self.assertRaises(recovery.RecoveryError):
                         recovery.activate_portable_stopped_transfer_from_owner(**arguments)
-                activated = recovery.activate_portable_stopped_transfer_from_owner(**arguments)
+                for interrupted_phase in ("backup_verify", "target_verify"):
+                    seen = []
+
+                    def stop_after_read(phase, count):
+                        seen.append((phase, count))
+                        if phase == interrupted_phase and count > 0:
+                            raise transfer.TransferStopped("requested activation stop")
+
+                    with self.subTest(interrupted_phase=interrupted_phase):
+                        with self.assertRaises(transfer.TransferStopped):
+                            recovery.activate_portable_stopped_transfer_from_owner(
+                                **arguments, on_verification_bytes=stop_after_read)
+                        self.assertTrue(any(phase == interrupted_phase and count > 0
+                                            for phase, count in seen))
+                        self.assertTrue((target / recovery._READ_ONLY_SEAL).is_file())
+                        self.assertFalse((target / recovery.TAKEOVER_UNSEAL_MARKER).exists())
+                        self.assertFalse(target.stat().st_mode & stat.S_IWUSR)
+                        self.assertFalse((target / "workspace.sqlite3").stat().st_mode & stat.S_IWUSR)
+                        with closing(schema.open_immutable_snapshot_connection(target / "workspace.sqlite3")) as connection:
+                            tail = store_module._validated_writer_epoch_tail(
+                                connection, project_id=original.project_id)
+                            self.assertEqual((tail["epoch"], tail["owner"], tail["lifecycle"]),
+                                             (source_epoch, source_owner, "quiesced"))
+                        self.assertEqual(hashlib.sha256((target / "workspace.sqlite3").read_bytes()).hexdigest(),
+                                         backup.manifest.sqlite_sha256)
+                activation_reads = []
+                activated = recovery.activate_portable_stopped_transfer_from_owner(
+                    **arguments, on_verification_bytes=lambda phase, count: activation_reads.append((phase, count)))
+                for phase, files in (("backup_verify", receiver.files), ("target_verify", receiver.restore_files)):
+                    self.assertEqual(sum(count for observed, count in activation_reads if observed == phase),
+                                     sum(item["length"] for item in files))
                 self.assertEqual(activated["disposition"], "sealed_target")
                 self.assertEqual(activated["writer_owner"], owner)
-                self.assertEqual(activated["writer_epoch"], source_lease.epoch + 1)
+                self.assertEqual(activated["writer_epoch"], source_epoch + 1)
                 self.assertEqual(activated["project_commit"], metadata["current_project_commit"])
                 replayed = recovery.activate_portable_stopped_transfer_from_owner(**arguments)
                 self.assertEqual(replayed["disposition"], "active_replay")
@@ -359,34 +422,45 @@ class NativeBackupLifecycleTests(_Fixture):
                 for case, matches in expected.items():
                     self.assertEqual(self._ordinary_matches(cold, *case), matches)
                 lease = cold.reissue_writer_lease(attest_current_principal())
-                with patch.object(self.fixture, "store", cold), patch.object(self.fixture, "paths", cold.paths):
-                    epoch_id = self.fixture.start_successor_epoch(lease, checkpoint)
-                prior = cold.read_context_revision(self.context_id)
-                current = cold.read_metadata()
-                saved = cold.commit_context_revision(executive_epoch_id=epoch_id, context_id=self.context_id,
-                    payload={"mission_id": self.fixture.mission_id, "purpose": "stopped transfer successor sentinel"},
-                    expected_head_revision=prior["revision"], expected_head_payload_digest=prior["payload_digest"],
-                    lease=lease, command_id="native-transfer.save", actor=owner,
-                    expected_canonical_authority_digest=current["canonical_authority_digest"])
+                if current_schema13:
+                    admitted = cold.admit_mission_participant_writer(
+                        mission_id=self.fixture.mission_id, principal_attestation=attest_current_principal(),
+                        expected_canonical_authority_digest=metadata["canonical_authority_digest"])
+                    self.assertEqual(admitted["writer_epoch"], lease.epoch)
+                    self.assertEqual(admitted["writer_owner"], owner)
+                    self.assertIsNone(cold.read_active_executive_epoch(self.fixture.mission_id))
+                else:
+                    with patch.object(self.fixture, "store", cold), patch.object(self.fixture, "paths", cold.paths):
+                        epoch_id = self.fixture.start_successor_epoch(lease, checkpoint)
+                    prior = cold.read_context_revision(self.context_id)
+                    current = cold.read_metadata()
+                    saved = cold.commit_context_revision(executive_epoch_id=epoch_id, context_id=self.context_id,
+                        payload={"mission_id": self.fixture.mission_id, "purpose": "stopped transfer successor sentinel"},
+                        expected_head_revision=prior["revision"], expected_head_payload_digest=prior["payload_digest"],
+                        lease=lease, command_id="native-transfer.save", actor=owner,
+                        expected_canonical_authority_digest=current["canonical_authority_digest"])
                 current = cold.read_metadata()
                 cold.release_writer(lease, expected_project_commit=current["current_project_commit"],
                     expected_root_digest=current["current_root_digest"],
                     expected_canonical_authority_digest=current["canonical_authority_digest"])
                 reopened = store_module.WorkspaceStore.open(cold.paths)
-                self.assertEqual(self._ordinary_matches(reopened, saved.project_commit, "stopped transfer successor"),
-                    [(self.context_id, prior["revision"] + 1)])
-                self.assertEqual(self._ordinary_matches(reopened, saved.project_commit - 1, "stopped transfer successor"), [])
+                if current_schema13:
+                    self.assertEqual(reopened.read_metadata()["current_project_commit"], metadata["current_project_commit"])
+                else:
+                    self.assertEqual(self._ordinary_matches(reopened, saved.project_commit, "stopped transfer successor"),
+                        [(self.context_id, prior["revision"] + 1)])
+                    self.assertEqual(self._ordinary_matches(reopened, saved.project_commit - 1, "stopped transfer successor"), [])
                 for case, matches in expected.items():
                     self.assertEqual(self._ordinary_matches(reopened, *case), matches)
                 with reopened.snapshot_connection() as connection:
                     self.assertEqual(profile.witness(connection), published)
-                    self.assertEqual(self._source_history(connection, endpoint), history)
+                    self.assertEqual(self._source_history(connection, history_cut), history)
                     self.assertEqual(connection.execute("SELECT state_json FROM rhx_rebuild_job WHERE singleton=1").fetchone()[0], construction)
                 with closing(schema.open_immutable_snapshot_connection(paths.database)) as connection:
                     self.assertEqual(connection.execute("SELECT current_project_commit FROM workspace_metadata").fetchone()[0],
                         metadata["current_project_commit"])
                     self.assertEqual(profile.witness(connection), published)
-                    self.assertEqual(self._source_history(connection, endpoint), history)
+                    self.assertEqual(self._source_history(connection, history_cut), history)
 
     @unittest.skipUnless(os.name == "posix" and hasattr(os, "geteuid")
         and os.geteuid() != 0 and Path("/usr/bin/test").is_file(),

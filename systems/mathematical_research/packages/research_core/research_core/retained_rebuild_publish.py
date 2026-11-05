@@ -175,7 +175,9 @@ def verify_sealed(layout: JobLayout) -> None:
     recovery._verify_windows_paths_write_denied((database,), deny_delete=False)
     with closing(schema.open_immutable_snapshot_connection(database)) as connection:
         connection.execute("BEGIN")
-        schema.verify_schema_contract(connection, allow_sealed_delete=True)
+        # This retained construction admits schema12/root6 and preserves that
+        # scientific contract. The current new-Store default may be newer.
+        schema.verify_schema_contract(connection, schema_version=12, allow_sealed_delete=True)
 
 
 def seal_target(job: RetainedJob, layout: JobLayout) -> None:

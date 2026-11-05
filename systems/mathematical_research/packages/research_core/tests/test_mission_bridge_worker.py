@@ -1,4 +1,4 @@
-"""Real Linux fork-parent tests; execute on staging.example.invalid, never the workstation.
+"""Real Linux fork-parent tests; execute on the selected RH staging host, never the workstation.
 
 The dispatch fixture owns only private temporary files and short-lived children.
 It exercises the production supervisor, pipes, fork and waitpid, not an RH

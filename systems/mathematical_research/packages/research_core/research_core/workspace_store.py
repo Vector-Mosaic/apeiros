@@ -30266,7 +30266,7 @@ class WorkspaceStore:
             schema_version = int(
                 connection.execute("PRAGMA user_version").fetchone()[0]
             )
-            if schema_version not in {9, 10, SCHEMA_VERSION}:
+            if schema_version not in {9, 10, 12, SCHEMA_VERSION}:
                 raise WorkspaceIntegrityError(
                     "takeover target is not a retained direct Mission generation"
                 )

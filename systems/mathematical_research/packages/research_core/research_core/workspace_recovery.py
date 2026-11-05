@@ -12193,6 +12193,7 @@ def activate_portable_stopped_transfer_from_owner(
     installed_release_root: Path | str, executing_release_sha: str,
     expected_manifest_sha256: str, mission_id: str, command_id: str,
     grant_path: Path | str, grant_sha256: str,
+    on_verification_bytes: Callable[[str, int], None] | None = None,
 ) -> Mapping[str, Any]:
     """Activate an independently copied, root-authorized stopped transfer.
 
@@ -12202,10 +12203,18 @@ def activate_portable_stopped_transfer_from_owner(
     neither a copied receipt nor a caller-created Python object issues a permit.
     No full integrity audit, research start, scientific commit or extra copy is
     implied by this route. The existing writer transaction records succession.
+
+    Optional byte callbacks identify ``backup_verify`` or ``target_verify``.
+    Zero-byte calls allow cancellation before the next read; positive counts
+    report bytes read. A callback may raise to stop before target unsealing
+    or writer activation. Exact replay repeats verification, never the copy.
+    Database callbacks occur in 1 MiB units; CAS callbacks bracket each blob.
     """
 
     backup, _report = inspect_portable_backup_set(
         backup_directory, expected_manifest_sha256=expected_manifest_sha256,
+        on_bytes=(None if on_verification_bytes is None else
+                  lambda count: on_verification_bytes("backup_verify", count)),
     )
     manifest = backup.manifest
     if (manifest.integrity_result != "stopped_copy_verified" or manifest.checkpoint_source is not None
@@ -12245,6 +12254,8 @@ def activate_portable_stopped_transfer_from_owner(
         if seal.is_file() and not seal.is_symlink() and not os.path.lexists(marker):
             restored = _inspect_portable_fixed_target_restore(
                 backup=backup, target_root=target, verified_source=backup,
+                on_bytes=(None if on_verification_bytes is None else
+                          lambda count: on_verification_bytes("target_verify", count)),
             )
             root_sha = restored.verification.restored_root_sha256
             seal_sha = restored.verification.read_only_seal_sha256
