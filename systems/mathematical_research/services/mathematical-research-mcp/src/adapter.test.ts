@@ -8,10 +8,16 @@ import test from "node:test";
 import {
   ChildProcessMathematicalResearchValidationClient,
   MathematicalResearchValidationError,
+  installedAdapterOptions,
   type SpawnLike,
 } from "./adapter.js";
 
 const ATTEMPT_ID = "rca-0123456789abcdef0123";
+
+function bindings(root: string) {
+  return {repoRoot: root, collectedRoot: path.join(root, "artifacts/workstation_control/remote_compute/collected"), pythonExecutable: process.execPath};
+}
+
 
 class FakeChild extends EventEmitter {
   readonly pid = 41231;
@@ -116,7 +122,7 @@ for (const outcome of ["passed", "failed"] as const) {
         return asSpawned(child);
       };
       const result = await new ChildProcessMathematicalResearchValidationClient({
-        repoRoot: root,
+        ...bindings(root),
         spawnImpl,
       }).validateRemoteAttempt({ attempt_id: ATTEMPT_ID });
       assert.deepEqual(result, {
@@ -133,6 +139,8 @@ for (const outcome of ["passed", "failed"] as const) {
         "-B",
         path.join(root, "scripts", "tools", "rh_remote_research_verification.py"),
         "validate",
+        "--root", root,
+        "--collected-root", bindings(root).collectedRoot,
         "--attempt-id",
         ATTEMPT_ID,
         "--format",
@@ -154,7 +162,7 @@ test("invalid remote assessment is a fixed invalid_evidence error", async () => 
       return asSpawned(child);
     };
     await expectErrorClass(
-      new ChildProcessMathematicalResearchValidationClient({ repoRoot: root, spawnImpl })
+      new ChildProcessMathematicalResearchValidationClient({ ...bindings(root), spawnImpl })
         .validateRemoteAttempt({ attempt_id: ATTEMPT_ID }),
       "invalid_evidence",
     );
@@ -172,7 +180,7 @@ test("missing remote evidence fails before child spawn as invalid_evidence", asy
       return asSpawned(new FakeChild());
     };
     await expectErrorClass(
-      new ChildProcessMathematicalResearchValidationClient({ repoRoot: root, spawnImpl })
+      new ChildProcessMathematicalResearchValidationClient({ ...bindings(root), spawnImpl })
         .validateRemoteAttempt({ attempt_id: ATTEMPT_ID }),
       "invalid_evidence",
     );
@@ -208,7 +216,7 @@ test("symlinked fixed remote input is rejected before child spawn", async (conte
       throw error;
     }
     await expectErrorClass(
-      new ChildProcessMathematicalResearchValidationClient({ repoRoot: root })
+      new ChildProcessMathematicalResearchValidationClient({ ...bindings(root) })
         .validateRemoteAttempt({ attempt_id: ATTEMPT_ID }),
       "invalid_evidence",
     );
@@ -232,7 +240,7 @@ test("large fixed input is hashed and validated without a repository ceiling", a
       return asSpawned(child);
     };
     const result = await new ChildProcessMathematicalResearchValidationClient({
-      repoRoot: root,
+      ...bindings(root),
       spawnImpl,
     }).validateRemoteAttempt({ attempt_id: ATTEMPT_ID });
     assert.equal(result.valid, true);
@@ -263,7 +271,7 @@ test("fixed input digest change during execution is rejected", async () => {
       return asSpawned(child);
     };
     await expectErrorClass(
-      new ChildProcessMathematicalResearchValidationClient({ repoRoot: root, spawnImpl })
+      new ChildProcessMathematicalResearchValidationClient({ ...bindings(root), spawnImpl })
         .validateRemoteAttempt({ attempt_id: ATTEMPT_ID }),
       "invalid_evidence",
     );
@@ -281,7 +289,7 @@ test("a slow child is allowed to reach its terminal result without a repository 
       return asSpawned(child);
     };
     const result = await new ChildProcessMathematicalResearchValidationClient({
-      repoRoot: root,
+      ...bindings(root),
       spawnImpl,
     }).validateRemoteAttempt({ attempt_id: ATTEMPT_ID });
     assert.equal(result.valid, true);
@@ -301,7 +309,7 @@ test("large valid child output is projected without a repository payload ceiling
       return asSpawned(child);
     };
     const result = await new ChildProcessMathematicalResearchValidationClient({
-      repoRoot: root,
+      ...bindings(root),
       spawnImpl,
     }).validateRemoteAttempt({ attempt_id: ATTEMPT_ID });
     assert.equal(result.valid, true);
@@ -323,7 +331,7 @@ test("concurrent read-only validations are not rejected by an adapter worker cap
       void gate.then(() => closeWith(child, remotePayload("passed"), 0));
       return asSpawned(child);
     };
-    const client = new ChildProcessMathematicalResearchValidationClient({ repoRoot: root, spawnImpl });
+    const client = new ChildProcessMathematicalResearchValidationClient({ ...bindings(root), spawnImpl });
     const first = client.validateRemoteAttempt({ attempt_id: ATTEMPT_ID });
     await new Promise<void>((resolve) => setImmediate(resolve));
     const second = client.validateRemoteAttempt({ attempt_id: ATTEMPT_ID });
@@ -347,7 +355,7 @@ test("malformed child JSON and impossible exit semantics fail with fixed classes
       return asSpawned(child);
     };
     await expectErrorClass(
-      new ChildProcessMathematicalResearchValidationClient({ repoRoot: root, spawnImpl: malformedSpawn })
+      new ChildProcessMathematicalResearchValidationClient({ ...bindings(root), spawnImpl: malformedSpawn })
         .validateRemoteAttempt({ attempt_id: ATTEMPT_ID }),
       "child_contract_invalid",
     );
@@ -358,11 +366,43 @@ test("malformed child JSON and impossible exit semantics fail with fixed classes
       return asSpawned(child);
     };
     await expectErrorClass(
-      new ChildProcessMathematicalResearchValidationClient({ repoRoot: root, spawnImpl: wrongExitSpawn })
+      new ChildProcessMathematicalResearchValidationClient({ ...bindings(root), spawnImpl: wrongExitSpawn })
         .validateRemoteAttempt({ attempt_id: ATTEMPT_ID }),
       "child_exit_invalid",
     );
   } finally {
     await removeRepo(root);
+  }
+});
+
+
+test("installed binding requires explicit absolute interpreter, source and evidence homes", async () => {
+  await expectErrorClass(installedAdapterOptions({}), "input_unavailable");
+  await expectErrorClass(installedAdapterOptions({MATHEMATICAL_RESEARCH_SOURCE_ROOT: ".",
+    MATHEMATICAL_RESEARCH_COLLECTED_ROOT: os.tmpdir(), MATHEMATICAL_RESEARCH_PYTHON: process.execPath}), "input_unavailable");
+});
+
+test("explicit collected home is independent of prepared source and exact interpreter ignores PATH", async () => {
+  const root = await makeRepo({remote: true});
+  const collected = await fs.mkdtemp(path.join(os.tmpdir(), "math-collected-"));
+  try {
+    await fs.rename(path.join(bindings(root).collectedRoot, ATTEMPT_ID), path.join(collected, ATTEMPT_ID));
+    const configured = await installedAdapterOptions({MATHEMATICAL_RESEARCH_SOURCE_ROOT: root,
+      MATHEMATICAL_RESEARCH_COLLECTED_ROOT: collected, MATHEMATICAL_RESEARCH_PYTHON: process.execPath});
+    const spawnImpl: SpawnLike = (command, args, options) => {
+      assert.equal(command, process.execPath);
+      assert.equal(options.cwd, configured.repoRoot);
+      assert.equal(args[args.indexOf("--collected-root") + 1], configured.collectedRoot);
+      assert.equal(args[args.indexOf("--root") + 1], configured.repoRoot);
+      const child = new FakeChild();
+      closeWith(child, remotePayload("passed"), 0);
+      return asSpawned(child);
+    };
+    const result = await new ChildProcessMathematicalResearchValidationClient({...configured, spawnImpl})
+      .validateRemoteAttempt({attempt_id: ATTEMPT_ID});
+    assert.equal(result.valid, true);
+  } finally {
+    await removeRepo(root);
+    await removeRepo(collected);
   }
 });

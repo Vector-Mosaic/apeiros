@@ -53,6 +53,7 @@ const DIGEST_SOURCE_PATHS = [
   "systems/mathematical_research/packages/research_core/research_core/validator.py",
   "systems/mathematical_research/services/mathematical-research-mcp/package.json",
   ADAPTER_SOURCE,
+  "systems/mathematical_research/services/mathematical-research-mcp/src/installation.ts",
   AUDIT_SOURCE,
   CONTRACT_SCHEMA_SOURCE,
   GENERATOR_SOURCE,

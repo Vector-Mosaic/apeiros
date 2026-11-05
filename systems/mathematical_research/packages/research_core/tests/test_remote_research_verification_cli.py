@@ -57,11 +57,11 @@ class RemoteResearchVerificationCliTests(unittest.TestCase):
         spec.loader.exec_module(fixtures)
         for version, selector in ((1, "rh_sys_ci"), (2, "rh_store_focused"),
                                   (3, "rh_store_sys_ci"), (4, "rh_sys_ci")):
-            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as collected:
                 root = Path(directory)
                 source_authority = fixtures._candidate_authority() if version == 4 else None
                 receipt = fixtures._receipt(selector, version=version, source_authority=source_authority)
-                evidence = root / "artifacts/workstation_control/remote_compute/collected" / receipt["attempt_id"]
+                evidence = Path(collected) / receipt["attempt_id"]
                 evidence.mkdir(parents=True)
                 (evidence / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
                 (evidence / "collection-attestation.json").write_text(
@@ -71,12 +71,29 @@ class RemoteResearchVerificationCliTests(unittest.TestCase):
                 profile = root / relative
                 profile.parent.mkdir(parents=True)
                 profile.write_bytes((REPO_ROOT / relative).read_bytes())
-                result = self._run("validate", "--root", str(root), "--attempt-id",
+                result = self._run("validate", "--root", str(root), "--collected-root", collected, "--attempt-id",
                                    receipt["attempt_id"], "--format", "json")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 payload = json.loads(result.stdout)
                 self.assertEqual(payload["data"]["mathematical_effect"], "none")
                 self.assertFalse(payload["data"]["may_promote_claim"])
+
+    def test_relative_collection_home_is_rejected(self):
+        result = self._run("validate", "--collected-root", "relative", "--attempt-id",
+                           "rca-0123456789abcdef0123", "--format", "json")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("absolute operator-selected", result.stdout)
+
+    def test_collection_symlink_is_not_a_read_route(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            attempt = root / "rca-0123456789abcdef0123"
+            attempt.symlink_to(outside, target_is_directory=True)
+            (Path(outside) / "receipt.json").write_text("{}")
+            result = self._run("validate", "--collected-root", str(root), "--attempt-id",
+                               attempt.name, "--format", "json")
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("redirected component", result.stdout)
 
 
 if __name__ == "__main__":

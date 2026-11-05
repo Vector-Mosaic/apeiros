@@ -142,6 +142,7 @@ test("snapshot carries exact identities, provenance, revision, and sorted tools"
 test("snapshot and runtime expose no mutation, arbitrary selector, network, or listener lane", async () => {
   const runtimeFiles = [
     "adapter.ts",
+    "installation.ts",
     "audit.ts",
     "mcp-contract.ts",
     "transport.ts",
@@ -165,7 +166,7 @@ test("snapshot and runtime expose no mutation, arbitrary selector, network, or l
   );
   const snapshotText = await fs.readFile(mcpSnapshotPath(), "utf8");
 
-  assert.match(adapterSource, /const PYTHON_EXECUTABLE = "python"/);
+  assert.doesNotMatch(adapterSource, /const PYTHON_EXECUTABLE = "python"/);
   assert.match(adapterSource, /"-I"/);
   assert.match(adapterSource, /"-B"/);
   assert.match(adapterSource, /shell: false/);

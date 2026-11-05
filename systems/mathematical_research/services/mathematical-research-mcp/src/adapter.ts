@@ -1,8 +1,7 @@
 import { spawn, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { constants, promises as fs } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { Readable } from "node:stream";
 import { z } from "zod";
 import {
@@ -14,13 +13,9 @@ import {
   type ValidateRemoteAttemptOutput,
 } from "./mcp-contract.js";
 
-const PYTHON_EXECUTABLE = "python";
-
 const REMOTE_WRAPPER = "scripts/tools/rh_remote_research_verification.py";
 const REMOTE_PROFILE_PATH =
   "systems/mathematical_research/contracts/rh_remote_research_verification_profile.v1.json";
-const REMOTE_EVIDENCE_PREFIX =
-  "artifacts/workstation_control/remote_compute/collected";
 
 export type ValidationErrorClass =
   | "input_unavailable"
@@ -62,8 +57,10 @@ export type SpawnLike = (
   options: SpawnOptions,
 ) => SpawnedChild;
 
-interface AdapterOptions {
-  repoRoot?: string;
+export interface AdapterOptions {
+  repoRoot: string;
+  collectedRoot: string;
+  pythonExecutable: string;
   spawnImpl?: SpawnLike;
 }
 
@@ -80,10 +77,26 @@ interface ChildResult {
 const nodeSpawn: SpawnLike = (command, args, options) =>
   spawn(command, [...args], options) as unknown as SpawnedChild;
 
-function defaultRepoRoot(): string {
-  const sourcePath = fileURLToPath(import.meta.url);
-  const serviceRoot = path.resolve(path.dirname(sourcePath), "..");
-  return path.resolve(serviceRoot, "..", "..", "..", "..");
+export async function installedAdapterOptions(environment: NodeJS.ProcessEnv): Promise<AdapterOptions> {
+  const repoRoot = environment.MATHEMATICAL_RESEARCH_SOURCE_ROOT;
+  const collectedRoot = environment.MATHEMATICAL_RESEARCH_COLLECTED_ROOT;
+  const pythonExecutable = environment.MATHEMATICAL_RESEARCH_PYTHON;
+  if (!repoRoot || !collectedRoot || !pythonExecutable ||
+      ![repoRoot, collectedRoot, pythonExecutable].every((value) => path.isAbsolute(value))) {
+    throw new MathematicalResearchValidationError("input_unavailable");
+  }
+  try {
+    const [source, collected, executable] = await Promise.all([
+      fs.stat(repoRoot), fs.stat(collectedRoot), fs.stat(pythonExecutable),
+    ]);
+    if (!source.isDirectory() || !collected.isDirectory() || !executable.isFile()) {
+      throw new Error("binding");
+    }
+    await fs.access(pythonExecutable, constants.X_OK);
+    return {repoRoot: await fs.realpath(repoRoot), collectedRoot: await fs.realpath(collectedRoot), pythonExecutable};
+  } catch {
+    throw new MathematicalResearchValidationError("input_unavailable");
+  }
 }
 
 function environmentValue(name: string): string | undefined {
@@ -222,12 +235,7 @@ async function assertInputsUnchanged(
 }
 
 function remoteInputPaths(attemptId: string): string[] {
-  return [
-    REMOTE_WRAPPER,
-    REMOTE_PROFILE_PATH,
-    `${REMOTE_EVIDENCE_PREFIX}/${attemptId}/receipt.json`,
-    `${REMOTE_EVIDENCE_PREFIX}/${attemptId}/collection-attestation.json`,
-  ];
+  return [`${attemptId}/receipt.json`, `${attemptId}/collection-attestation.json`];
 }
 
 function decodeJson(text: string): unknown {
@@ -312,12 +320,13 @@ function parseRemoteResult(
 
 async function runChild(
   spawnImpl: SpawnLike,
+  pythonExecutable: string,
   repoRoot: string,
   args: readonly string[],
 ): Promise<ChildResult> {
   let child: SpawnedChild;
   try {
-    child = spawnImpl(PYTHON_EXECUTABLE, args, {
+    child = spawnImpl(pythonExecutable, args, {
       cwd: repoRoot,
       env: sanitizedPythonEnvironment(),
       shell: false,
@@ -378,9 +387,16 @@ export class ChildProcessMathematicalResearchValidationClient
 {
   readonly #repoRoot: string;
   readonly #spawn: SpawnLike;
+  readonly #collectedRoot: string;
+  readonly #pythonExecutable: string;
 
-  constructor(options: AdapterOptions = {}) {
-    this.#repoRoot = path.resolve(options.repoRoot ?? defaultRepoRoot());
+  constructor(options: AdapterOptions) {
+    if (![options.repoRoot, options.collectedRoot, options.pythonExecutable].every((value) => path.isAbsolute(value))) {
+      throw new MathematicalResearchValidationError("input_unavailable");
+    }
+    this.#repoRoot = path.resolve(options.repoRoot);
+    this.#collectedRoot = path.resolve(options.collectedRoot);
+    this.#pythonExecutable = options.pythonExecutable;
     this.#spawn = options.spawnImpl ?? nodeSpawn;
   }
 
@@ -389,25 +405,31 @@ export class ChildProcessMathematicalResearchValidationClient
   ): Promise<ValidateRemoteAttemptOutput> {
     const safeInput = ValidateRemoteAttemptInputSchema.parse(input);
     try {
-      const before = await digestFixedInputs(
-        this.#repoRoot,
-        remoteInputPaths(safeInput.attempt_id),
-      );
+      const [sourceBefore, evidenceBefore] = await Promise.all([
+        digestFixedInputs(this.#repoRoot, [REMOTE_WRAPPER, REMOTE_PROFILE_PATH]),
+        digestFixedInputs(this.#collectedRoot, remoteInputPaths(safeInput.attempt_id)),
+      ]);
       const result = await runChild(
         this.#spawn,
+        this.#pythonExecutable,
         this.#repoRoot,
         [
           "-I",
           "-B",
           path.join(this.#repoRoot, ...REMOTE_WRAPPER.split("/")),
           "validate",
+          "--root", this.#repoRoot,
+          "--collected-root", this.#collectedRoot,
           "--attempt-id",
           safeInput.attempt_id,
           "--format",
           "json",
         ],
       );
-      await assertInputsUnchanged(this.#repoRoot, before);
+      await Promise.all([
+        assertInputsUnchanged(this.#repoRoot, sourceBefore),
+        assertInputsUnchanged(this.#collectedRoot, evidenceBefore),
+      ]);
       return parseRemoteResult(result, safeInput.attempt_id);
     } catch (error) {
       const errorClass = validationErrorClass(error);

@@ -135,6 +135,7 @@
       "systems/mathematical_research/packages/research_core/research_core/validator.py",
       "systems/mathematical_research/services/mathematical-research-mcp/package.json",
       "systems/mathematical_research/services/mathematical-research-mcp/src/adapter.ts",
+      "systems/mathematical_research/services/mathematical-research-mcp/src/installation.ts",
       "systems/mathematical_research/services/mathematical-research-mcp/src/audit.ts",
       "systems/mathematical_research/services/mathematical-research-mcp/src/mcp-contract.ts",
       "systems/mathematical_research/services/mathematical-research-mcp/src/mcp-contract-snapshot.ts",
@@ -147,7 +148,7 @@
       "systems/workstation_control/contracts/remote-compute-receipt.v2.schema.json",
       "normalized-live-catalog"
     ],
-    "source_sha256": "5085d29003b1a8f591900a98a2293b18822330d929127759487a2b0683b8f107",
+    "source_sha256": "15b63f85352f4c140be52b66cabdc23af0086cce97d59625b15f9c8a216f7243",
     "version_gate_source": "systems/mathematical_research/services/mathematical-research-mcp/src/transport.ts"
   },
   "interface_id": "if.mathematical_research.local_operator_mcp",

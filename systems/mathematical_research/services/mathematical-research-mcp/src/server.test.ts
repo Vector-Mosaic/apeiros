@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -434,7 +434,7 @@ test("exact current revision discovers only the curated remote-evidence descript
 });
 
 test(
-  "built stdio process negotiates and lists tools without client-info leakage",
+  "built stdio protocol fixture negotiates and lists tools without client-info leakage",
   { timeout: 30_000 },
   async () => {
     const sensitiveClientName = "SENSITIVE_CLIENT_INFO_NAME";
@@ -444,18 +444,14 @@ test(
     const protocolErrors: string[] = [];
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [
-        path.join(
-          SOURCE_REPO_ROOT,
-          "systems",
-          "mathematical_research",
-          "services",
-          "mathematical-research-mcp",
-          "dist",
-          "main.js",
-        ),
-      ],
-      cwd: SOURCE_REPO_ROOT,
+      args: ["--input-type=module", "--eval", `
+        import {StdioServerTransport} from "@modelcontextprotocol/sdk/server/stdio.js";
+        import {createMathematicalResearchMcpServer} from ${JSON.stringify(pathToFileURL(path.join(SOURCE_REPO_ROOT, "systems/mathematical_research/services/mathematical-research-mcp/dist/server.js")).href)};
+        import {ExactProtocolVersionTransport} from ${JSON.stringify(pathToFileURL(path.join(SOURCE_REPO_ROOT, "systems/mathematical_research/services/mathematical-research-mcp/dist/transport.js")).href)};
+        const server = createMathematicalResearchMcpServer({validateRemoteAttempt: async () => {throw new Error("inert fixture");}}, () => {});
+        await server.connect(new ExactProtocolVersionTransport(new StdioServerTransport()));
+      `],
+      cwd: path.join(SOURCE_REPO_ROOT, "systems/mathematical_research/services/mathematical-research-mcp"),
       stderr: "pipe",
     });
     transport.stderr?.on("data", (chunk: Buffer | string) => {
@@ -555,6 +551,8 @@ test(
       await withClient(
         new ChildProcessMathematicalResearchValidationClient({
           repoRoot: fixture.root,
+          collectedRoot: path.join(fixture.root, "artifacts/workstation_control/remote_compute/collected"),
+          pythonExecutable: "/usr/bin/python3",
         }),
         (record) => audits.push(record),
         async (client) => {

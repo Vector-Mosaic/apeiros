@@ -1304,6 +1304,16 @@ The local stdio MCP server exposes exactly one retained tool:
 `mathematical_research.validate_remote_attempt` with one exact `rca-` identity.
 The former `mathematical_research.validate_authority` tool is retired.
 
+Installed `node dist/main.js` uses prepared output; `start` performs no build.
+The operator supplies `MATHEMATICAL_RESEARCH_PYTHON`,
+`MATHEMATICAL_RESEARCH_SOURCE_ROOT` and `MATHEMATICAL_RESEARCH_COLLECTED_ROOT`
+as absolute installed bindings. Missing bindings fail startup. The public tool
+still accepts only `attempt_id`; no caller-selected interpreter or path is added.
+The fixed CLI's operator `--collected-root` separates the canonical attempt
+collection directory from `--root` (prepared source/profile root), retaining
+fixed `receipt.json` and `collection-attestation.json` names under the exact id.
+Without this CLI option the established repository collection home is preserved.
+
 This MCP tool is a read-only, fixed-command adapter with a closed environment,
 no listener, no network, no file write, no retry, no repository deadline or
 payload ceiling, and minimized outputs. It provides no shell, Git, path,

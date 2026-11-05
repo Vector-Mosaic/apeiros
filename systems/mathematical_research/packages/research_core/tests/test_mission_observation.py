@@ -2343,15 +2343,82 @@ def producer_observation_fixture():
     fixture.goal_workspace = root / "goal-workspaces" / "fixed-producer"
     fixture.goal_workspace.mkdir(parents=True)
     try:
-        epoch = fixture._authorize()
-        fixture._bind(epoch)
-        capture_handle = retrieval_fixtures.RootRetrievalTests._capture(fixture, epoch, "fixed-producer-source")
-        capture_id = capture_handle.removeprefix("capture:")
-        evidence = fixture._source_evidence(epoch, "evidence.observer-boundary-fixture", sources=(
-            CaptureScope(capture_id, 0, {"description": "Exact synthetic boundary fixture; no RH claim."}),
-        ))
+        # This is a current continuing Mission, not a historical Epoch replay.
+        # Logical native identities below are synthetic fixture inputs; all
+        # authority and scientific publication still pass through the real Store.
+        from research_core.context_revision import issue_context_revision_v3, read_context_revision
+        from research_core.mission_evidence import prepare_evidence_meaning, commit_evidence_meaning
+        from research_core.participant_authority import authority_actor
+        from research_core.participant_operations import participant_operation_scope
+
+        interface = fixture.interface
+        interface.admit_participant_runtime()
+        def organization(operation, value):
+            return interface.execute_organization_operation({
+                "operation_id": "observer-producer." + operation,
+                "operation": operation, "input": value,
+            }, host_action=True)["result"]
+        organization("bootstrap", {
+            "participant_id": "participant.observer-producer", "launch_id": "launch.observer-producer",
+            "mandate": "Prepare synthetic observation payloads; no RH claim.", "maintenance_scopes": [],
+        })
+        launch = fixture.store.read_mission_organization_record(
+            interface._mission_id, "launch", "launch.observer-producer")
+        organization("authorize_dispatch", {
+            "launch_id": "launch.observer-producer", "expected_revision": launch["revision"],
+            "expected_payload_digest": launch["payload_digest"], "dispatch_id": "dispatch.observer-producer",
+        })
+        materialized = organization("bind_materialization", {
+            "launch_id": "launch.observer-producer", "dispatch_id": "dispatch.observer-producer",
+            "execution_id": "execution.observer-producer", "native_thread_id": fixture.goal_thread_id,
+        })
+        participant = {key: materialized[key] for key in ("participant_id", "execution_id", "native_thread_id")}
+        organization("report_execution", {**participant, "execution_state": "running"})
+        capture = interface.capture_participant_material_observation({
+            "observation_id": "observation:fixed-producer-source", "material_kind": "output",
+            "content": 'Exact synthetic output. Quoted proof: {"closure":"δ😀"}',
+        }, binding=participant)
+        capture_id = capture["material_id"].removeprefix("capture:")
+        authority = interface._participant_authority(participant)
+        evidence = prepare_evidence_meaning(
+            authority=authority, evidence_id="evidence.observer-boundary-fixture",
+            statement="Exact source-navigation fixture.", exact_scope="Synthetic fixture only.",
+            strength="conditional", semantic_role="result", authority_basis="Synthetic participant interpretation.",
+            sources=(CaptureScope(capture_id, 0, {"description": "Exact synthetic boundary fixture; no RH claim."}),),
+            interpreted_inputs=(), expected_dependency_heads={}, non_inferences=("No RH conclusion follows.",),
+            expected_head_revision=None, expected_head_payload_digest=None,
+        )
+        with participant_operation_scope(mission_id=interface._mission_id,
+                operation_id="observer-producer.evidence", binding=participant,
+                request={"operation": "interpret_material", "input": {"evidence_id": evidence.evidence_id}}):
+            commit_evidence_meaning(fixture.store, record=evidence, lease=interface._writer_lease(),
+                actor=authority_actor(authority))
         evidence_handle = f"evidence:{evidence.evidence_id}@1"
-        fixture._bind_independent_scientific_context(epoch)
+        context = issue_context_revision_v3(
+            authority=authority, context_id="context.observer.science",
+            purpose="Synthetic Mission-wide understanding, not Strategy selection.",
+            question="What remains established across the parent program?",
+            treatments={"parent": {"question": "Which qualified result survives a scoped correction?",
+                "account": "The parent question remains open; the finite result survives.",
+                "qualifications": ["Finite support does not establish a uniform bound."], "sources": []}},
+            exposed_treatments=[], known_omissions=[], restricted_uses=[],
+            restrictions=["Synthetic structural fixture; no mathematical proof."],
+            independence_treatment={"approach": "Synthetic fixture; no independence claim."},
+        )
+        result = interface.execute_participant_semantic_operation(fixture._request("record_context", {
+            "mode": "scientific", "updates": [{"context_id": "context:context.observer.science",
+                "expected_head": None, "create": deep_thaw(context.document), "patch": None}],
+            "exposure_required": [],
+        }), binding=participant, operation_id="observer-producer.context")
+        fixture.assertEqual(result["status"], "completed", result)
+        context = read_context_revision(fixture.store, context_id="context.observer.science")
+        mission, _ = interface._resolve_owner_selector({"id": f"mission:{interface._mission_id}"})
+        interface.bind_scientific_context_from_owner(
+            expected_mission_revision=mission["revision"], expected_mission_payload_sha256=mission["payload_sha256"],
+            expected_canonical_authority_digest=fixture.store.read_metadata()["canonical_authority_digest"],
+            context_id="context.observer.science", expected_context_revision=context.revision,
+            expected_context_payload_sha256=context.payload_digest,
+        )
         current = fixture._observe("current_decision")
         binding = current["source_binding"]
         return {
