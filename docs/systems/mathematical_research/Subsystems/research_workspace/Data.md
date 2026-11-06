@@ -301,6 +301,13 @@ cancellation latency and the repeated verification cost. These callbacks do not
 skip byte checks, grant authority, change the retained verification basis, or
 make activation resume the Mission.
 
+The issued stopped-transfer grant also selects exact schema-contract validation
+when opening the takeover target, preserving its physical version, registered
+schema, native lineage, connection/journal profile, metadata and writer checks.
+It does not insert a whole-database SQLite integrity or foreign-key sweep after
+byte verification. Other Recovery permits retain their existing full checks;
+this is the grant-bound transfer route, not a caller-selected audit bypass.
+
 Resumable file identities retain device, inode, extent, content mtime, one
 platform-defined timestamp, mode and link count. On POSIX that timestamp remains
 ctime. On Windows it is the explicit integer birth time for both path and open

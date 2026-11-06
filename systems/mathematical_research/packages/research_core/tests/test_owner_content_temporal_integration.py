@@ -335,7 +335,19 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("INSERT INTO scientific_records VALUES(10)")
             control = bridge.index(descriptor)
+            custody_names = ("temporal_owner_custody_cache_hits",
+                "temporal_owner_custody_cache_misses")
+            control_before = bridge.stats()["counters"]
             control.apply_delta(delta, update_lifetime=False, store_cut=store_cut)
+            # The real KeyView has returned. Its terminal drain must preserve
+            # attempted custody work without requiring a later read or finalize.
+            control_after = bridge.stats()["counters"]
+            for name in custody_names:
+                self.assertGreater(control_after.get(name, 0), control_before.get(name, 0), name)
+            self.assertEqual(
+                {name: bridge.stats()["counters"].get(name, 0) for name in custody_names},
+                {name: control_after.get(name, 0) for name in custody_names},
+                "statistics reads must not double-drain a completed KeyView")
             control.retire_previous_root(descriptor)
             wanted_descriptor = dict(control.descriptor)
             wanted_snapshot = self._snapshot(connection)
@@ -367,6 +379,14 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
                 [(9,), (10,)])
             self.assertEqual(self._snapshot(connection), snapshot)
             failed = bridge.stats()["counters"]
+            # The E-record failure occurs inside temporal work after original
+            # custody reads. Returned-error teardown must drain the actual
+            # KeyView counters just like success, while authority stays failed.
+            for name in custody_names:
+                self.assertGreater(failed.get(name, 0), before.get(name, 0), name)
+            self.assertEqual(
+                {name: bridge.stats()["counters"].get(name, 0) for name in custody_names},
+                {name: failed.get(name, 0) for name in custody_names})
             self.assertGreater(failed["temporal_scratch_statement_reuses"],
                 before.get("temporal_scratch_statement_reuses", 0))
             self.assertGreaterEqual(failed["temporal_scratch_rows_written"]
@@ -399,7 +419,11 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("INSERT INTO scientific_records VALUES(10)")
             retry = bridge.index(descriptor)
+            retry_before = bridge.stats()["counters"]
             retry.apply_delta(delta, update_lifetime=False, store_cut=store_cut)
+            retry_after = bridge.stats()["counters"]
+            for name in custody_names:
+                self.assertGreater(retry_after.get(name, 0), retry_before.get(name, 0), name)
             retry.retire_previous_root(descriptor)
             self.assertEqual(retry.descriptor, wanted_descriptor)
             self.assertEqual(self._snapshot(connection), wanted_snapshot)

@@ -32,6 +32,7 @@ if sys.platform == "linux":
 _MUTABLE = []
 _CONTEXT = ContextVar("fork_fixture_context", default="fresh")
 _ENV = "RH_BRIDGE_FIXTURE_MUTATION"
+_SCHEMA_SETUP = {"opened": 0, "open": set()}
 TIMEOUT = 10
 
 
@@ -65,6 +66,24 @@ def _dispatch(argv):
     snapshot = {"pid": os.getpid(), "parent": os.getppid(),
                 "prior": list(_MUTABLE), "context": _CONTEXT.get(),
                 "environment": os.environ.get(_ENV)}
+    if value.get("action") == "schema_cache":
+        from research_core import native_store_profile as profile
+        from research_core.native_store import _REQUEST_LIBRARY_ADMISSION
+        before = profile.expected_schema_objects.cache_info()
+        declarations = [profile.expected_schema_objects(version) for version in (12, 13)]
+        after = profile.expected_schema_objects.cache_info()
+        snapshot["schema_cache"] = {
+            "before": before._asdict(), "after": after._asdict(),
+            "digests": [hashlib.sha256(json.dumps(declaration, sort_keys=True).encode()).hexdigest()
+                        for declaration in declarations],
+            "library_admission": _REQUEST_LIBRARY_ADMISSION.get() is not None,
+            "read_proofs": profile._DIRECT_READ_PROOFS.get() is not None,
+            "setup_connections_opened": _SCHEMA_SETUP["opened"],
+            "setup_connections_still_open": len(_SCHEMA_SETUP["open"]),
+        }
+        # This deliberately corrupts only a disposable child's inherited value.
+        # The pristine parent and a later sibling must retain the original bytes.
+        declarations[1][0].append({"fixture_child_mutation": value["tag"]})
     _MUTABLE.append(value["tag"])
     _CONTEXT.set(value["tag"])
     os.environ[_ENV] = value["tag"]
@@ -129,20 +148,42 @@ def _fixture_main():
         # PR_SET_PDEATHSIG, not through test-driven worker cancellation.
         while True:
             signal.pause()
+    if mode == "--warm-worker-fixture":
+        import sqlite3
+        original_connect = sqlite3.connect
+        class SetupConnection(sqlite3.Connection):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                _SCHEMA_SETUP["opened"] += 1
+                _SCHEMA_SETUP["open"].add(id(self))
+            def close(self):
+                try:
+                    super().close()
+                finally:
+                    _SCHEMA_SETUP["open"].discard(id(self))
+            def load_extension(self, *args, **kwargs):
+                raise AssertionError("immutable setup must not load the native extension")
+        def setup_connect(database, *args, **kwargs):
+            if database != ":memory:":
+                raise AssertionError("immutable setup must not open a workspace")
+            return original_connect(database, *args, factory=SetupConnection, **kwargs)
+        sqlite3.connect = setup_connect
     _CONTEXT.set("preloader-context-must-not-leak")
     os.environ.pop(_ENV, None)
     return worker.run_worker(_dispatch, workspace_root=runtime,
         project_id="project.fixture", mission_id="mission.fixture",
-        runtime_dir=runtime, parent_pid=int(sys.argv[3]), warm=False)
+        runtime_dir=runtime, parent_pid=int(sys.argv[3]), warm=(mode == "--warm-worker-fixture"))
 
 
 class _Harness:
-    def __init__(self, case, *, proxy=False):
+    def __init__(self, case, *, proxy=False, warm=False):
         self.case = case
         self.temporary = tempfile.TemporaryDirectory(prefix="rh-fork-parent-")
         self.runtime = Path(self.temporary.name).resolve()
         self.runtime.chmod(0o700)
-        mode = "--host-fixture" if proxy else "--worker-fixture"
+        if proxy and warm:
+            raise ValueError("warm fixture uses direct supervisor ownership")
+        mode = "--host-fixture" if proxy else ("--warm-worker-fixture" if warm else "--worker-fixture")
         self.process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
             mode, str(self.runtime), str(os.getpid())], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
@@ -261,6 +302,30 @@ class MissionBridgeForkParentTests(unittest.TestCase):
         self.assertEqual((c["prior"], c["context"], c["environment"]), ([], "fresh", None))
         self.assertNotIn(c["pid"], {a["pid"], b["pid"]})
         harness.assert_reaped(c["pid"])
+        harness.shutdown()
+
+    def test_current_and_historical_schema_declarations_are_warm_in_fresh_children(self):
+        harness = _Harness(self, warm=True)
+        values = []
+        for tag in ("first", "second"):
+            invocation = harness.invoke(tag, action="schema_cache")
+            value = harness.entered(invocation)
+            harness.complete(invocation[0])
+            harness.assert_reaped(value["pid"])
+            values.append(value)
+            cached = value["schema_cache"]
+            self.assertEqual(cached["before"]["misses"], 2)
+            self.assertEqual(cached["before"]["currsize"], 2)
+            self.assertEqual(cached["after"]["misses"], cached["before"]["misses"])
+            self.assertEqual(cached["after"]["hits"], cached["before"]["hits"] + 2)
+            self.assertFalse(cached["library_admission"])
+            self.assertFalse(cached["read_proofs"])
+            self.assertGreater(cached["setup_connections_opened"], 0)
+            self.assertEqual(cached["setup_connections_still_open"], 0)
+            self.assertEqual((value["prior"], value["context"], value["environment"]),
+                             ([], "fresh", None))
+        self.assertEqual(values[0]["schema_cache"]["digests"], values[1]["schema_cache"]["digests"])
+        self.assertNotEqual(values[0]["pid"], values[1]["pid"])
         harness.shutdown()
 
     def test_response_and_progress_are_not_terminal_child_completion(self):
@@ -427,6 +492,6 @@ class MissionBridgeForkParentTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] in {"--worker-fixture", "--host-fixture"}:
+    if len(sys.argv) > 1 and sys.argv[1] in {"--worker-fixture", "--warm-worker-fixture", "--host-fixture"}:
         raise SystemExit(_fixture_main())
     unittest.main()

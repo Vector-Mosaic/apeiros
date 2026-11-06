@@ -168,6 +168,34 @@ class NativeBackupLifecycleTests(_Fixture):
     def test_stopped_schema13_transfer_grant_takeover_and_participant_admission(self):
         self._stopped_native_transfer(current_schema13=True)
 
+    @contextmanager
+    def _reject_takeover_sqlite_audits(self):
+        snapshot = recovery._takeover_state_snapshot
+        attempted = []
+
+        @contextmanager
+        def guarded_snapshot(*args, **kwargs):
+            with snapshot(*args, **kwargs) as connection:
+                def authorize(action, name, _argument, _database, _trigger):
+                    if action == sqlite3.SQLITE_PRAGMA and name.lower() in {
+                        "integrity_check", "foreign_key_check",
+                    }:
+                        attempted.append(name)
+                        return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
+
+                # Guard actual SQLite execution: the schema verifier is a
+                # separate audit route from Recovery's _sqlite_integrity.
+                connection.set_authorizer(authorize)
+                try:
+                    yield connection
+                finally:
+                    connection.set_authorizer(None)
+
+        with patch.object(recovery, "_takeover_state_snapshot", guarded_snapshot):
+            yield
+        self.assertEqual(attempted, [])
+
     def _stopped_native_transfer(self, *, current_schema13):
         paths, endpoint, published = self._publish_for_backup()
         owner = stable_principal_owner_binding(attest_current_principal())
@@ -246,6 +274,7 @@ class NativeBackupLifecycleTests(_Fixture):
                     side_effect=AssertionError("stopped transfer ran full SQLite audit")),
                 patch.object(recovery, "_verify_recovery_snapshot_semantics",
                     side_effect=AssertionError("stopped transfer promoted copy verification to audit")),
+                self._reject_takeover_sqlite_audits(),
                 closing(sqlite3.connect(":memory:", isolation_level=None, factory=schema._WorkspaceConnection)) as hashes,
             ):
                 hashes._native_store_bridge = native.NativeConnection(hashes,

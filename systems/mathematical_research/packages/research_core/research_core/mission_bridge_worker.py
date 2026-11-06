@@ -62,7 +62,11 @@ def _warm_immutable_setup():
     from .workspace_schema import load_migrations
     load_migrations()
     casefold_configuration()
-    expected_schema_objects()
+    # Match the explicit version keys used by physical-contract verification.
+    # The no-argument default is a different lru_cache entry, and schema13
+    # otherwise rebuilds both immutable :memory: schemas in every child.
+    for schema_version in (12, 13):
+        expected_schema_objects(schema_version)
     # All schema builder :memory: connections have closed before any fork.
 
 

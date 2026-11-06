@@ -30451,7 +30451,15 @@ class WorkspaceStore:
                 raise WorkspaceIntegrityError(
                     "takeover target has an unsupported journal mode"
                 )
-            verify_schema(
+            # The issued stopped-transfer grant authorizes succession of an
+            # exactly byte-verified copy, not a new whole-database audit.
+            # Other recovery permits retain their full SQLite/FK validation.
+            verify_takeover_schema = (
+                verify_schema_contract
+                if plan.stopped_transfer_sha256 is not None
+                else verify_schema
+            )
+            verify_takeover_schema(
                 connection,
                 allow_sealed_delete=journal_mode == "delete",
                 schema_version=schema_version,

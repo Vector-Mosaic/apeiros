@@ -464,21 +464,32 @@ fn locate<I: OwnerKeyIo + ?Sized>(
         if n.height < height {
             return Err(fail("batch navigation height"));
         }
-        let mut chosen = None;
-        for r in selected.iter() {
-            let low = w.bounds(r.lo, bound)?;
-            let high = w.bounds(bound, r.hi)?;
-            let owns = if left {
-                low == Ordering::Less && high != Ordering::Greater
+        // eligible() has already checked the complete original node and its
+        // ordered, gap-free selected coverage at both cuts. Search that admitted
+        // ordering; do not replace first-load validation with a sampled path.
+        let (mut begin, mut end) = (0, selected.len());
+        while begin < end {
+            let middle = begin + (end - begin) / 2;
+            let high = w.bounds(bound, selected[middle].hi)?;
+            let before_end = if left {
+                high != Ordering::Greater
             } else {
-                low != Ordering::Greater && high == Ordering::Less
+                high == Ordering::Less
             };
-            if owns {
-                chosen = Some(r);
-                break;
-            }
+            if before_end { end = middle; } else { begin = middle + 1; }
         }
-        let r = chosen.ok_or_else(|| fail("batch navigation lost fence"))?;
+        let r = selected.get(begin)
+            .ok_or_else(|| fail("batch navigation lost fence"))?;
+        // Keep exact half-open ownership, including the outer infinities and
+        // the predecessor selected at a left fence. IDs never own key order.
+        let low = w.bounds(r.lo, bound)?;
+        let high = w.bounds(bound, r.hi)?;
+        let owns = if left {
+            low == Ordering::Less && high != Ordering::Greater
+        } else {
+            low != Ordering::Greater && high == Ordering::Less
+        };
+        if !owns { return Err(fail("batch navigation lost fence")); }
         let child = original(w, r.child)?;
         if child.height.checked_add(1) != Some(n.height) || child.lo != r.lo || child.hi != r.hi {
             return Err(fail("child differs from selected routing rectangle"));
@@ -924,6 +935,32 @@ fn publish_level<I: OwnerKeyIo + ?Sized>(
     Ok(root_output)
 }
 
+/// Select from an original leaf whose complete (canonical key, born) ordering
+/// and nonoverlapping lifetimes were already authenticated by original().
+/// Upper-bound the pair (key, cut), then examine its predecessor: this preserves
+/// multiple historical versions, gaps, and the exact born <= cut < end rule.
+fn selected_leaf_index<I: OwnerKeyIo + ?Sized>(
+    w: &mut Work<'_, I>,
+    rows: &[Leaf],
+    key: Key,
+) -> Result<Option<usize>> {
+    let (mut begin, mut end) = (0, rows.len());
+    while begin < end {
+        let middle = begin + (end - begin) / 2;
+        let row = &rows[middle];
+        let order = w.cmp(row.key, key)?;
+        if order == Ordering::Less || (order == Ordering::Equal && row.born <= w.cut) {
+            begin = middle + 1;
+        } else {
+            end = middle;
+        }
+    }
+    let Some(index) = begin.checked_sub(1) else { return Ok(None); };
+    let row = &rows[index];
+    Ok((row.born <= w.cut && w.cut < row.end
+        && w.cmp(row.key, key)? == Ordering::Equal).then_some(index))
+}
+
 fn stage_leaves<I: OwnerKeyIo + ?Sized>(
     w: &mut Work<'_, I>,
     root: u64,
@@ -962,13 +999,7 @@ fn stage_leaves<I: OwnerKeyIo + ?Sized>(
                 term: change.term,
                 owner: w.dir.raw_io()?.owner_id(&key_hash(&change.owner))?,
             };
-            let mut selected = None;
-            for r in rows {
-                if r.born <= w.cut && w.cut < r.end && w.cmp(r.key, key)? == Ordering::Equal {
-                    selected = Some(r);
-                    break;
-                }
-            }
+            let selected = selected_leaf_index(w, rows, key)?.map(|index| &rows[index]);
             let expected = change
                 .expected
                 .map(|hash| w.dir.raw_io()?.value_id(change.term, &hash))
@@ -1426,6 +1457,109 @@ mod leaf_candidate_tests {
         assert_eq!(scan_at(io, tree, 1, 1, None, 100).unwrap().0, wanted);
         assert!(io.batch.is_empty());
         assert!(io.temporal_writes.values().all(|&count| count == 1));
+    }
+
+    #[test]
+    fn temporal_batch_ordered_navigation_preserves_canonical_fences_and_infinities() {
+        let rows: Vec<_> = (0..64).map(|i| Row {
+            term: 1, owner: format!("owner-{i:02}").into_bytes(), value: [1; 32],
+        }).collect();
+        let mut io = Memory::default();
+        // Deliberately give canonical neighbors reverse numerical IDs.
+        for row in rows.iter().rev() {
+            io.retain_owner_key(key_hash(&row.owner), &row.owner).unwrap();
+        }
+        let tree = create_with_genesis(
+            &mut io, Config { leaf_q: 2, branch_q: 2 }, &rows,
+        ).unwrap();
+        let root = decode(tree.current_root, &io.pages[&tree.current_root], &tree.config).unwrap();
+        let Body::Branch(routers) = &root.body else { panic!("fixture needs routing"); };
+        assert_eq!(root.height, 1);
+        assert!(routers.len() > 2);
+        let mut w = batch_work(&mut io, &tree);
+        install_originals(&mut w, &tree);
+        assert_eq!(locate(&mut w, tree.current_root, 0, 0, Bound::Minus, false).unwrap().id,
+                   routers[0].child);
+        assert!(locate(&mut w, tree.current_root, 0, 0, Bound::Minus, true).is_err());
+        assert_eq!(locate(&mut w, tree.current_root, 0, 0, Bound::Plus, true).unwrap().id,
+                   routers.last().unwrap().child);
+        assert!(locate(&mut w, tree.current_root, 0, 0, Bound::Plus, false).is_err());
+        for index in 1..routers.len() {
+            let fence = routers[index].lo;
+            assert_eq!(locate(&mut w, tree.current_root, 0, 0, fence, false).unwrap().id,
+                       routers[index].child);
+            assert_eq!(locate(&mut w, tree.current_root, 0, 0, fence, true).unwrap().id,
+                       routers[index - 1].child);
+        }
+        for row in rows {
+            let key = Key { term: row.term,
+                owner: w.dir.raw_io().unwrap().owner_id(&key_hash(&row.owner)).unwrap() };
+            let leaf = locate(&mut w, tree.current_root, 0, 0, Bound::Key(key), false).unwrap();
+            assert!(w.bounds(leaf.lo, Bound::Key(key)).unwrap() != Ordering::Greater);
+            assert_eq!(w.bounds(Bound::Key(key), leaf.hi).unwrap(), Ordering::Less);
+        }
+    }
+
+    #[test]
+    fn temporal_batch_ordered_leaf_lookup_preserves_versions_gaps_and_absence() {
+        let (mut io, tree, _, _) = fixture();
+        let mut ids = BTreeMap::new();
+        for raw in [b"z".as_slice(), b"m", b"a", b"b", b"0"] {
+            io.retain_owner_key(key_hash(raw), raw).unwrap();
+            ids.insert(raw.to_vec(), io.owner_id(&key_hash(raw)).unwrap());
+        }
+        let key = |name: &[u8]| Key { term: 1, owner: ids[name] };
+        let value = io.value_id(1, &[3; 32]).unwrap();
+        let rows = vec![
+            Leaf { key: key(b"a"), born: 0, end: 2, value },
+            Leaf { key: key(b"a"), born: 2, end: 4, value },
+            Leaf { key: key(b"a"), born: 6, end: INF, value },
+            Leaf { key: key(b"m"), born: 3, end: 5, value },
+        ];
+        let node = Node { id: 99999, height: 0, lo: Bound::Minus, hi: Bound::Plus,
+            born: 0, end: INF, body: Body::Leaf(rows.clone()) };
+        let mut w = batch_work(&mut io, &tree);
+        w.validate(&node).unwrap();
+        for (cut, wanted) in [
+            (0, Some(0)), (1, Some(0)), (2, Some(1)), (3, Some(1)),
+            (4, None), (5, None), (6, Some(2)), (7, Some(2)),
+        ] {
+            w.cut = cut;
+            assert_eq!(selected_leaf_index(&mut w, &rows, key(b"a")).unwrap(), wanted);
+            let m = if (3..5).contains(&cut) { Some(3) } else { None };
+            assert_eq!(selected_leaf_index(&mut w, &rows, key(b"m")).unwrap(), m);
+            for name in [b"0".as_slice(), b"b", b"z"] {
+                assert_eq!(selected_leaf_index(&mut w, &rows, key(name)).unwrap(), None);
+            }
+            assert_eq!(selected_leaf_index(&mut w, &rows,
+                Key { term: 2, owner: key(b"a").owner }).unwrap(), None);
+            assert_eq!(selected_leaf_index(&mut w, &[], key(b"a")).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn temporal_batch_ordered_navigation_still_validates_unselected_routing() {
+        let (mut io, mut tree, rows, _) = fixture();
+        let mut root = decode(tree.current_root, &io.pages[&tree.current_root], &tree.config).unwrap();
+        let Body::Branch(routers) = &mut root.body else { unreachable!() };
+        // Keep an authentic encoded body and directory binding, but introduce a
+        // gap in the OTHER branch. Selecting the right branch must still fail.
+        routers[0].hi = Bound::Key(Key {
+            term: 1, owner: io.owner_ids[&key_hash(&rows[1].owner)],
+        });
+        let raw = encode(&root, &tree.config).unwrap();
+        {
+            let mut directory = Directory::new(&mut io, tree.directory.clone()).unwrap();
+            pages::PageIo::put(&mut directory, root.id, raw).unwrap();
+            tree.directory = directory.finish().unwrap();
+        }
+        let query = Bound::Key(Key {
+            term: 1, owner: io.owner_ids[&key_hash(&rows[15].owner)],
+        });
+        let mut w = batch_work(&mut io, &tree);
+        install_originals(&mut w, &tree);
+        assert!(locate(&mut w, tree.current_root, 0, 0, query, false).unwrap_err()
+            .contains("routing gap or overlap"));
     }
 
     #[test]

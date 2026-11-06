@@ -609,6 +609,26 @@ RSS. A failed/poisoned adapter may not expose a terminal sample; absence is not
 zero. This is not cross-cut trust, an in-memory corpus
 map, altered history/density semantics or deferred indexing work.
 
+Temporal batch navigation uses the ordering already established by the complete
+original-page and selected-coverage checks. Within that admitted scope, it
+binary-searches selected upper fences rather than scanning every router on each
+descent. At an exact fence, left navigation still selects its predecessor and
+right navigation the node beginning there; both outer infinities retain their
+existing ownership rules. The selected child's height and exact fences are
+checked afterward. Full first-load validation and the existing private pre-cut
+`O` scratch custody remain intact; an unselected malformed router cannot become
+invisible merely because navigation no longer scans it repeatedly.
+
+Original leaf membership lookup similarly upper-bounds the pair of canonical
+key and target cut, then checks the predecessor's exact key and
+`born <= cut < end` lifetime. This uses the already validated ordering and
+nonoverlapping historical versions; lifetime gaps remain absence. Compact owner
+IDs and hashes never replace canonical byte ordering. The complete-cut input,
+exact preimage, density, publication and caller-owned rollback rules remain
+unchanged.
+
+[Private operational or separate-project material omitted.]
+
 These allowances target a measured save working set, not merely larger constants:
 one retained-corpus Capture authenticated 4,711 unique temporal originals
 (42,590,342 encoded bytes) but decoded 8,259, and its ordinary writer evicted

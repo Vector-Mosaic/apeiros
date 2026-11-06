@@ -26,6 +26,7 @@ from research_core import workspace_store as store
 from research_core.context_revision import issue_context_revision, _context_store_dependency_heads
 from research_core.mission_executive import prepare_direct_executive_epoch_failed_before_checkpoint_event
 from research_core.mission_interface import MissionInterface
+from research_core.mission_evidence import read_raw_capture, read_raw_capture_artifact
 from research_core.mission_organization import (
     OrganizationError, OrganizationState, authorize_participant, role1_responsibility_id,
 )
@@ -260,6 +261,7 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
         h.lease = h.store.reissue_writer_lease(attest_current_principal())
         self.assertEqual(dict(admitted), {
             "status": "admitted", "mission_id": h.mission_id,
+            "runtime_kind": "research", "admitted_result_digest": None,
             "writer_epoch": h.lease.epoch,
             "writer_owner": stable_principal_owner_binding(attest_current_principal()),
             "writer_creation_basis": "participant-runtime:" + h.mission_id,
@@ -319,6 +321,34 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
             self.assertEqual(admitted_state[0][key], stopped[key])
         self.assertEqual(self._interface(h).admit_participant_runtime(), resumed)
         self.assertEqual(self._writer_state(h), admitted_state)
+        observation = {"observation_id": "runtime-admission.retained-output",
+            "material_kind": "output", "content": "Retained participant output after restart.\n"}
+        captured = interface.capture_participant_material_observation(observation, binding=h.role1)
+        capture_id = captured["material_id"].removeprefix("capture:")
+        self.assertEqual(dict(captured), {"material_id": "capture:" + capture_id,
+            "revision": 1, "custody_status": "store_cas_verified", "canonical_effect": "none"})
+        record = read_raw_capture(h.store, capture_id=capture_id)
+        artifact = read_raw_capture_artifact(h.store, cas=interface._cas,
+            mission_id=h.mission_id, capture_id=capture_id, artifact_ordinal=0)
+        self.assertEqual(artifact.content_bytes, observation["content"].encode("utf-8"))
+        self.assertEqual((record.project_id, record.mission_id, record.observation_id),
+            (h.store.project_id, h.mission_id, observation["observation_id"]))
+        self.assertIsNone(record.executive_epoch_id)
+        self.assertEqual(record.assignment_id, h.role1["native_thread_id"])
+        self.assertEqual(deep_thaw(record.provenance), {
+            "bridge": "managed_participant_observation", **h.role1,
+            "responsibility_id": role1_responsibility_id(h.mission_id), "assignment_id": None,
+            "observation_id": observation["observation_id"], "material_kind": "output"})
+        captured_state = self._writer_state(h)
+        self.assertEqual(captured_state[0]["current_project_commit"],
+            admitted_state[0]["current_project_commit"] + 1)
+        self.assertEqual(captured_state[1], admitted_state[1])
+        self.assertEqual(captured_state[0]["canonical_authority_digest"],
+            admitted_state[0]["canonical_authority_digest"])
+        self.assertEqual(h.store.read_mission_organization_records(h.mission_id), records)
+        self.assertEqual(interface.capture_participant_material_observation(
+            observation, binding=h.role1), captured)
+        self.assertEqual(self._writer_state(h), captured_state)
         result = interface.execute_organization_operation({
             "operation_id": "runtime-admission.retained-report", "operation": "report_execution",
             "input": {**h.role1, "execution_state": "stopped"}}, host_action=True)

@@ -220,7 +220,10 @@ measured and deployed results from the target.
 
 The Linux Host owns a pristine, single-threaded Python preloader. It warms only
 code and immutable schema/Unicode declarations, then forks a fresh child for
-each owner request. The parent never loads the native database extension or
+each owner request. Schema declarations are warmed under the explicit supported
+version keys used by verification, including current schema13 and historical
+schema12; warming a default-argument cache entry does not warm those keys. The
+parent never loads the native database extension or
 opens a workspace. Both Python and operating-system thread counts must be one
 after warm-up and before each fork. This amortizes immutable setup without an
 idle-worker pool, request queue or new research-concurrency policy.

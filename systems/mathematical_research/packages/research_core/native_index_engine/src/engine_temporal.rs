@@ -203,6 +203,10 @@ impl KeyView<'_, '_> {
 }
 impl Drop for KeyView<'_, '_> {
     fn drop(&mut self) {
+        // One terminal drain per adapter lifetime, on both success and error.
+        // Per-hit custody checks remain in ReadCache; numeric counters confer
+        // no authority and need not allocate/update the metrics map per hit.
+        self.record_owner_cache_metrics();
         if self.cache.shares_writer_owners() {
             // Sample once, including error return: repeating four map updates
             // on every custody hit would add work to the path being repaired.
@@ -255,20 +259,14 @@ impl OwnerKeyIo for KeyView<'_, '_> {
         scratch::seek(self.view, prefix, after)
     }
     fn owner_key(&mut self, id: OwnerId) -> Result<Vec<u8>> {
-        let result = self.cache.owner_bytes(self.compact, self.view, self.keys.as_ref(), id);
-        self.record_owner_cache_metrics();
-        result
+        self.cache.owner_bytes(self.compact, self.view, self.keys.as_ref(), id)
     }
     fn writer_owner_key_shared(&mut self, id: OwnerId) -> Option<Result<Arc<[u8]>>> {
         if !self.cache.shares_writer_owners() { return None; }
-        let result = self.cache.owner_bytes_shared(self.compact, self.view, self.keys.as_ref(), id);
-        self.record_owner_cache_metrics();
-        Some(result)
+        Some(self.cache.owner_bytes_shared(self.compact, self.view, self.keys.as_ref(), id))
     }
     fn owner_id(&mut self, digest: &[u8; 32]) -> Result<OwnerId> {
-        let result = self.cache.owner_id(self.compact, self.view, self.keys.as_ref(), digest);
-        self.record_owner_cache_metrics();
-        result
+        self.cache.owner_id(self.compact, self.view, self.keys.as_ref(), digest)
     }
     fn value_id(&mut self, term: u64, digest: &[u8; 32]) -> Result<ValueId> {
         self.cache
@@ -283,9 +281,7 @@ impl OwnerKeyIo for KeyView<'_, '_> {
             .validate_term(self.compact, self.view, self.terms, term)
     }
     fn retain_owner_key(&mut self, digest: [u8; 32], raw: &[u8]) -> Result<()> {
-        let result = self.cache.retain_owner_key(self.compact, self.view, self.keys, digest, raw);
-        self.record_owner_cache_metrics();
-        result
+        self.cache.retain_owner_key(self.compact, self.view, self.keys, digest, raw)
     }
 }
 fn term(view: &mut View<'_>, state: &TemporalState, key: &[Value]) -> Result<Option<u64>> {
