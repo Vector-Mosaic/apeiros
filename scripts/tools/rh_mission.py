@@ -297,6 +297,7 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
     "admit_participant_runtime": {
         "owner_method": "admit_participant_runtime",
         "payload_keys": set(),
+        "optional_payload_keys": {"closeout", "admitted_result_digest"},
     },
     "read_organization": {
         "owner_method": "read_organization",
@@ -4233,6 +4234,12 @@ def _validate_participant_bridge_payload(
     action: str, payload: dict[str, Any],
 ) -> None:
     """Validate transport shape; the Core checks fresh authority at admission."""
+    if action == "admit_participant_runtime":
+        closeout = payload.get("closeout", False)
+        digest = payload.get("admitted_result_digest")
+        if (type(closeout) is not bool or (closeout and (not isinstance(digest, str) or _SHA256.fullmatch(digest) is None))
+                or (not closeout and "admitted_result_digest" in payload)):
+            raise MissionInterfaceError("mission_host_bridge_request_invalid", "End-stage runtime admission requires its explicit exact result digest.")
     if "binding" in payload:
         binding = _require_closed_mapping(
             payload["binding"],
@@ -4841,7 +4848,7 @@ def _dispatch_host_bridge_attempt(
     elif action in {"read_recovery_source", "reconcile_recovery_source"}:
         result = method(attempt_payload["request"])
     elif action == "admit_participant_runtime":
-        result = method()
+        result = method(**{key: attempt_payload[key] for key in ("closeout", "admitted_result_digest") if key in attempt_payload})
     elif action == "read_organization":
         result = method(attempt_payload["request"], binding=binding)
     elif action == "execute_organization_operation":

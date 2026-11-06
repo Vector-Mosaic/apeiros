@@ -28,12 +28,13 @@ _KEYS = {
     "maintenance_grant": {"grantee_kind", "grantee_id", "scope", "lifecycle", "issuer_participant_id", "issuer_responsibility_id", "reason"},
 }
 _FORMAL_ROLES = {"candidate_a1_reviewer", "admission_reviewer", "admitter"}
-_ASSIGNMENT_ROLES = {"researcher", "helper", "advisory"} | _FORMAL_ROLES
+_ASSIGNMENT_ROLES = {"researcher", "helper", "advisory", "closeout"} | _FORMAL_ROLES
 _ROLES = {"role1", "executive"} | _ASSIGNMENT_ROLES
 _TARGET_KINDS = {"responsibility", "assignment"}
-_HOST_OPERATIONS = {"bootstrap", "authorize_dispatch", "bind_materialization", "report_execution", "report_launch_failure"}
+_HOST_OPERATIONS = {"bootstrap", "establish_closeout", "authorize_dispatch", "bind_materialization", "report_execution", "report_launch_failure"}
 _INPUT_KEYS = {
     "bootstrap": {"participant_id", "launch_id", "mandate", "maintenance_scopes"},
+    "establish_closeout": {"participant_id", "launch_id", "admitted_result_digest"},
     "establish_investigation": {"investigation_id", "mandate", "participant_id", "launch_id", "maintenance_scopes", "routine_succession"},
     "revise_investigation": {"investigation_id", "expected_revision", "expected_payload_digest", "mandate", "reason"},
     "assign_work": {"assignment_id", "responsibility_id", "parent_assignment_id", "role", "instructions", "participant_id", "launch_id", "routine_succession"},
@@ -153,6 +154,8 @@ def validate_organization_document(document: Mapping[str, Any]) -> Mapping[str, 
             _fail("mission_organization_invalid", "ordinary assignment cannot claim formal authority")
         _text(value["instructions"], "instructions")
         _choice(value["lifecycle"], {"active", "suspended", "withdrawn", "completed"}, "lifecycle")
+        if value["role"] == "closeout" and (value["parent_assignment_id"] is not None or value["routine_succession"] is not False):
+            _fail("mission_organization_invalid", "end-stage closeout has no parent assignment or routine successor")
     elif kind == "participant":
         _choice(value["role"], _ROLES, "participant role")
         _text(value["responsibility_id"], "responsibility_id")
@@ -205,6 +208,31 @@ def organization_document_digest(document: Mapping[str, Any]) -> str:
 
 def role1_responsibility_id(mission_id: str) -> str:
     return _text(mission_id, "mission_id") + ".role1"
+
+
+def closeout_admitted_result_digest(admitted_result: Mapping[str, Any]) -> str:
+    """Bind the exact result already authenticated by the canonical Store owner.
+
+    This hash identifies an assignment; it cannot authenticate a Decision or
+    replace the Store's current canonical-result verification.
+    """
+    if not isinstance(admitted_result, Mapping) or not admitted_result:
+        _fail("mission_closeout_authority_required", "closeout requires the Store-derived admitted result")
+    return hashlib.sha256(canonical_json_bytes(admitted_result)).hexdigest()
+
+
+def closeout_assignment_id(mission_id: str, admitted_result: Mapping[str, Any]) -> str:
+    return _text(mission_id, "mission_id") + ".closeout." + closeout_admitted_result_digest(admitted_result)
+
+
+def authorize_closeout(state: OrganizationState, binding: Mapping[str, Any], admitted_result: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Current bounded end-stage authority, never inherited Role1 authority."""
+    facts = authorize_participant(state, binding)
+    _require_active(facts)
+    if (facts["role"] != "closeout" or facts["assignment_id"] != closeout_assignment_id(state.mission_id, admitted_result)
+            or facts["responsibility_id"] != role1_responsibility_id(state.mission_id)):
+        _fail("mission_closeout_authority_required", "participant is not the exact admitted-result closeout assignee")
+    return facts
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,6 +448,8 @@ def authorize_communication(state: OrganizationState, binding: Mapping[str, Any]
     if effect == "inspect":
         return authorize_inspection(state, binding, target_kind, target_id)
     facts = authorize_participant(state, binding)
+    if facts["role"] == "closeout":
+        _fail("mission_organization_permission_denied", "end-stage assignment has no communication or attention-control authority")
     target = state.read(target_kind, target_id)["document"]
     if effect == "communicate":
         return facts
@@ -454,6 +484,8 @@ def authorize_execution_control(state: OrganizationState, binding: Mapping[str, 
         facts = authorize_inspection(state, binding, "participant", target_participant_id)
     else:
         facts = authorize_participant(state, binding)
+        if facts["role"] == "closeout":
+            _fail("mission_organization_permission_denied", "end-stage assignment has no execution-control authority")
         own_preparation = target_participant_id == facts["participant_id"] and facts["preparing"] and facts["work_disposition"] == "continue"
         if not own_preparation:
             _require_active(facts)
@@ -613,7 +645,7 @@ def _maintenance_scope(state: OrganizationState, facts: Mapping[str, Any], scope
     return False
 
 
-def authorize_scientific_effect(state: OrganizationState, binding: Mapping[str, Any], command_kind: str, semantic_payload: Mapping[str, Any]) -> Mapping[str, Any]:
+def authorize_scientific_effect(state: OrganizationState, binding: Mapping[str, Any], command_kind: str, semantic_payload: Mapping[str, Any], *, admitted_result: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
     """Check concrete Store-derived effects, not model-asserted scientific truth.
 
     ``organization_effects`` is the validating scientific owner's projection of
@@ -623,6 +655,19 @@ def authorize_scientific_effect(state: OrganizationState, binding: Mapping[str, 
     the physical command projection before calling this owner.
     """
     facts = authorize_participant(state, binding)
+    if facts["role"] == "closeout":
+        facts = authorize_closeout(state, binding, admitted_result)
+        if command_kind != "commit_strategy_revision" or semantic_payload.get("mission_continuation") != "closeout":
+            _fail("mission_scientific_permission_denied", "end-stage assignment permits only final Strategy closeout")
+        # The Strategy owner and Store also verify the actual continuation and
+        # current canonical result inside the write transaction.
+        effects = semantic_payload.get("organization_effects")
+        if (not isinstance(effects, (tuple, list)) or len(effects) != 1 or not isinstance(effects[0], Mapping)
+                or effects[0].get("owner_kind") != "strategy"):
+            _fail("mission_scientific_permission_denied", "closeout cannot carry another scientific effect")
+        return facts
+    if admitted_result is not None:
+        _fail("mission_scientific_permission_denied", "canonical result permits no further ordinary research")
     if facts["work_disposition"] != "continue":
         _fail("mission_scientific_permission_denied", "substantive publication needs current continuing work")
     if command_kind in {"fence_mission_revision", "reauthorize_mission_revision", "migrate_mission_model_policy", "checkpoint_executive_epoch"}:
@@ -701,7 +746,7 @@ def _launch_result(state: OrganizationState, launch: Mapping[str, Any], *, dispo
             "current_target_revision": target["revision"], "disposition": disposition or _disposition(state, launch["target_kind"], launch["target_id"])}
 
 
-def derive_organization_operation(state: OrganizationState, request: Mapping[str, Any], binding: Mapping[str, Any] | None = None, host: bool = False) -> OrganizationChange:
+def derive_organization_operation(state: OrganizationState, request: Mapping[str, Any], binding: Mapping[str, Any] | None = None, host: bool = False, *, admitted_result: Mapping[str, Any] | None = None) -> OrganizationChange:
     """Derive one atomic owner change from the transaction's authenticated state."""
     parsed = _closed(request, {"operation_id", "operation", "input"}, "organization operation")
     _text(parsed["operation_id"], "operation_id")
@@ -721,10 +766,44 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
             _fail("mission_organization_permission_denied", "agent effect requires its actual participant binding")
         facts = authorize_participant(state, binding)
         _require_active(facts)
+        if facts["role"] == "closeout":
+            _fail("mission_organization_permission_denied", "end-stage closeout has no organizational direction authority")
         issuer = facts["participant_id"]
     writes: list[OrganizationWrite] = []
     result: dict[str, Any] = {}
-    if operation in {"bootstrap", "establish_investigation"}:
+    if admitted_result is not None:
+        if not host or operation not in {"establish_closeout", "authorize_dispatch", "bind_materialization", "report_execution", "report_launch_failure"}:
+            _fail("mission_organization_permission_denied", "canonical result permits only exact end-stage work and original execution settlement")
+        if operation == "authorize_dispatch":
+            launch = state.read("launch", value["launch_id"])["document"]
+            if launch["target_kind"] != "assignment" or launch["target_id"] != closeout_assignment_id(state.mission_id, admitted_result):
+                _fail("mission_closeout_authority_required", "canonical result cannot dispatch ordinary research")
+    elif operation == "authorize_dispatch":
+        launch = state.read("launch", value["launch_id"])["document"]
+        participant = state.read("participant", launch["participant_id"])["document"]
+        if participant["role"] == "closeout":
+            _fail("mission_closeout_authority_required", "closeout dispatch requires the current admitted result")
+    if operation == "establish_closeout":
+        digest = closeout_admitted_result_digest(admitted_result)
+        if value["admitted_result_digest"] != digest:
+            _fail("mission_organization_conflict", "admitted result differs from the selected end-stage assignment")
+        responsibility_id = role1_responsibility_id(state.mission_id)
+        responsibility = state.read("responsibility", responsibility_id)["document"]
+        if responsibility["lifecycle"] != "active":
+            _fail("mission_organization_permission_denied", "end-stage assignment cannot reactivate an ended responsibility")
+        identity = closeout_assignment_id(state.mission_id, admitted_result)
+        document = _document(state, "assignment", identity, responsibility_id=responsibility_id,
+            parent_assignment_id=None, role="closeout", formal_scope=None,
+            instructions="Record the final Mission Strategy closeout warranted by the exact canonical admitted result. No further ordinary research, delegation, Admission, public disclosure or Executive Epoch checkpoint is authorized.",
+            lifecycle="active", current_holder_participant_id=_text(value["participant_id"], "participant_id"),
+            holder_generation=1, routine_succession=False, created_by=issuer, last_direction_by=issuer,
+            reason="explicit end-stage assignment after canonical admitted result")
+        writes.append(_write(state, document, new=True))
+        writes.extend(_new_participant_and_launch(state, participant_id=value["participant_id"], launch_id=value["launch_id"],
+            kind="assignment", target_id=identity, responsibility_id=responsibility_id, role="closeout", issuer=issuer, purpose="initial"))
+        result = {"assignment_id": identity, "participant_id": value["participant_id"], "launch_id": value["launch_id"],
+                  "admitted_result_digest": digest, "execution_state": "not_started"}
+    elif operation in {"bootstrap", "establish_investigation"}:
         bootstrap = operation == "bootstrap"
         if not bootstrap and facts["role"] != "role1":
             _fail("mission_organization_permission_denied", "establishing investigation requires Role1")
@@ -748,6 +827,8 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
         if responsibility["lifecycle"] != "active":
             _fail("mission_organization_permission_denied", "assignment requires an active responsibility")
         role = _choice(value["role"], _ASSIGNMENT_ROLES, "role")
+        if role == "closeout":
+            _fail("mission_organization_permission_denied", "only the exact canonical end-stage owner establishes closeout")
         if role in _FORMAL_ROLES and facts["role"] != "role1":
             _fail("mission_organization_permission_denied", "formal assignment requires current Role1")
         parent = _optional_text(value["parent_assignment_id"], "parent_assignment_id")
@@ -774,6 +855,8 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
         record = _target(state, kind, identity)
         _expected(record, value)
         document = deep_thaw(record["document"])
+        if kind == "assignment" and document["role"] == "closeout":
+            _fail("mission_organization_permission_denied", "end-stage assignment cannot inherit ordinary direction or succession")
         if kind == "assignment" and document["role"] in _FORMAL_ROLES and facts["role"] != "role1":
             _fail("mission_organization_permission_denied", "formal assignment direction and succession require Role1")
         succession = operation in {"prepare_successor", "transfer_responsibility"}

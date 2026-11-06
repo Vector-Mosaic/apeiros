@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -73,6 +74,8 @@ PROJECT_ID = "project.riemann_hypothesis"
 RELEASE_RECORD_RELATIVE_PATH = Path(".vector-mosaic-rh-mission-release.json")
 RELEASE_RECORD_SCHEMA = "wc.rh_mission_host_release.v1"
 REBIND_REQUEST_SCHEMA = "mathematical_research.admitted_result_rebind_request.v1"
+PARTICIPANT_REBIND_REQUEST_SCHEMA = "mathematical_research.admitted_result_rebind_request.v2"
+PARTICIPANT_READBACK_SCHEMA = "wc.rh_participant_admission_readback.v1"
 FETCH_SCHEMA = "wc.rh_mission_host_fetch.v1"
 FETCH_BINDING_SCHEMA = "wc.rh_mission_host_binding.v1"
 RECONSTRUCTION_SCHEMA = "mathematical_research.direct_mission_reconstruction.v4"
@@ -80,7 +83,7 @@ RECONSTRUCTION_SCHEMA = "mathematical_research.direct_mission_reconstruction.v4"
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _FULL_GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 _IDENTITY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
-_VERBS = frozenset({"usage", "write-canonical-result", "rebind-canonical-result"})
+_VERBS = frozenset({"usage", "read-inactive", "write-canonical-result", "rebind-canonical-result"})
 _REBIND_REQUEST_KEYS = frozenset(
     {
         "schema_version",
@@ -130,6 +133,11 @@ def _usage_contract() -> dict[str, Any]:
                 "summary": "Return this usage contract.",
             },
             {
+                "name": "read-inactive",
+                "side_effects": "temporary task-owned Host runtime lease; no scientific writes",
+                "summary": "Read the exact stopped participant cut and persisted Admission chain on its installed host.",
+            },
+            {
                 "name": "write-canonical-result",
                 "side_effects": (
                     "atomically writes only the canonical RH Research State file"
@@ -152,6 +160,11 @@ def _usage_contract() -> dict[str, Any]:
         ],
         "selectors": [
             {
+                "name": "--deployment-id",
+                "required": "read-inactive; v2 rebind request field",
+                "summary": "Explicit installed RH deployment; no production default.",
+            },
+            {
                 "name": "--root",
                 "required": "write-canonical-result",
                 "summary": "Clean repository worktree containing canonical Research State.",
@@ -160,7 +173,7 @@ def _usage_contract() -> dict[str, Any]:
                 "name": "--admission-readback",
                 "required": "write-canonical-result",
                 "summary": (
-                    "Exact ignored inactive-fetch latest.json containing the persisted "
+                    "Exact private read-inactive JSON (or retained historical fetch) containing the persisted "
                     "Admission Case, Review, Decision, and Candidate readback."
                 ),
             },
@@ -214,6 +227,18 @@ def _usage_contract() -> dict[str, Any]:
             },
         ],
         "output_formats": ["text", "json"],
+        "rebind_requests": {
+            "current_participant": {
+                "schema_version": PARTICIPANT_REBIND_REQUEST_SCHEMA,
+                "keys": sorted((_REBIND_REQUEST_KEYS - {"require_latest_durable_checkpoint_predecessor"})
+                    | {"predecessor_cut", "deployment_id", "source_release_sha"}),
+                "predecessor_cut": ["project_commit", "root_digest", "canonical_authority_digest", "source_root_identity"],
+                "require_no_admitted_successor": True,
+                "source_release_sha": "Original achieved Host quiescence release; never relabel it as the new target.",
+            },
+            "historical_checkpoint": {"schema_version": REBIND_REQUEST_SCHEMA,
+                "keys": sorted(_REBIND_REQUEST_KEYS)},
+        },
         "side_effects": {
             "writes_repo": True,
             "writes_paths": [
@@ -307,7 +332,7 @@ def _emit(payload: Mapping[str, Any], output_format: str) -> None:
         return
     if payload.get("schema_version") == "tool_usage.v1":
         print(f"{TOOL_ID}: {payload['purpose']}")
-        print("verbs: usage, write-canonical-result, rebind-canonical-result")
+        print("verbs: usage, read-inactive, write-canonical-result, rebind-canonical-result")
         print("preview: add --dry-run to either effectful verb")
         print(f"safe first call: {ENTRYPOINT} usage --format json")
         return
@@ -378,6 +403,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="verb", required=True)
     subparsers.add_parser("usage")
+
+    read = subparsers.add_parser("read-inactive")
+    read.add_argument("--deployment-id", required=True)
+    read.add_argument("--project-id", required=True)
+    read.add_argument("--mission-id", required=True)
+    read.add_argument("--admission-decision-id", required=True)
+    read.add_argument("--admission-decision-digest", required=True)
 
     write = subparsers.add_parser("write-canonical-result")
     write.add_argument("--admission-readback", required=True)
@@ -648,15 +680,6 @@ def _validate_authorizing_chain(
     review_ref = AdmissionEvidenceRef(
         review.evidence.evidence_id, review.evidence.revision, review.payload_digest
     )
-    candidate_basis = {
-        "kind": "candidate",
-        "identity": case.candidate_ref.candidate_id,
-        "revision": case.candidate_ref.revision,
-        "payload_sha256": case.candidate_ref.digest_sha256,
-    }
-    authorized_basis = {
-        canonical_json_bytes(item.to_payload()) for item in case.source_closure
-    } | {canonical_json_bytes(candidate_basis)}
     if (
         case.project_id != PROJECT_ID
         or case.candidate_ref.mission_id != mission_id
@@ -665,10 +688,6 @@ def _validate_authorizing_chain(
         or review.case_ref != case_ref
         or review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
         or review.objections
-        or any(
-            canonical_json_bytes(item.to_payload()) not in authorized_basis
-            for item in review.cited_basis
-        )
         or decision.candidate_ref != case.candidate_ref
         or decision.case_ref != case_ref
         or decision.review_ref != review_ref
@@ -696,6 +715,63 @@ def _validate_authorizing_chain(
     return decision
 
 
+def _participant_cut(value: object) -> Mapping[str, Any]:
+    if (not isinstance(value, Mapping) or set(value) != {
+            "project_commit", "root_digest", "canonical_authority_digest", "source_root_identity"}
+        or type(value.get("project_commit")) is not int or value["project_commit"] < 0):
+        raise AdmissionToolError("admission_readback_invalid", "participant Admission cut is invalid")
+    for field in ("root_digest", "canonical_authority_digest", "source_root_identity"):
+        _require_digest(value[field], field)
+    return value
+
+
+def _read_participant_authorization(payload, *, decision_ref, project_id, mission_id, source_commit):
+    expected = {"schema", "deployment_id", "host_id", "binding", "systemd", "source_release_sha",
+        "quiescence_sha256", "observed_under_host_lease", "source_dependencies_settled", "participant_admission"}
+    binding, systemd, cut = payload.get("binding"), payload.get("systemd"), payload.get("participant_admission")
+    if (set(payload) != expected or payload.get("observed_under_host_lease") is not True
+        or payload.get("source_dependencies_settled") is not True
+        or not isinstance(binding, Mapping) or set(binding) != {
+            "schema", "mission_id", "release_sha", "workspace_root", "runtime_dir"}
+        or binding.get("schema") != FETCH_BINDING_SCHEMA or binding.get("mission_id") != mission_id
+        or binding.get("release_sha") != payload.get("source_release_sha")
+        or not isinstance(systemd, Mapping)
+        or systemd.get("LoadState") != "loaded" or systemd.get("UnitFileState") != "disabled"
+        or (systemd.get("ActiveState"), systemd.get("SubState")) not in {("inactive", "dead"), ("failed", "failed")}
+        or systemd.get("MainPID") != "0" or systemd.get("ControlPID") != "0"
+        or systemd.get("TasksCurrent") not in {"0", "[not set]"}
+        or not isinstance(cut, Mapping) or set(cut) != {
+            "schema_version", "project_id", "mission_id", "cut", "source_commit", "admitted_result", "selected_readback"}
+        or cut.get("schema_version") != "mathematical_research.participant_admission_cut.v1"
+        or cut.get("project_id") != project_id or cut.get("mission_id") != mission_id
+        or cut.get("source_commit") != source_commit or cut.get("admitted_result") is not None):
+        raise AdmissionToolError("admission_readback_invalid", "current participant Admission lacks its exact inactive owner boundary")
+    _require_identity(payload["deployment_id"], "deployment_id")
+    _require_identity(payload["host_id"], "host_id")
+    _require_digest(payload["quiescence_sha256"], "quiescence_sha256")
+    _require_commit(payload["source_release_sha"], "source_release_sha")
+    _participant_cut(cut["cut"])
+    selected = cut["selected_readback"]
+    decision = admission_decision_from_evidence(_readback_evidence(selected, decision_ref))
+    case = admission_case_from_evidence(_readback_evidence(selected, decision.case_ref))
+    review = admission_review_from_evidence(_readback_evidence(selected, decision.review_ref))
+    _readback_evidence(selected, case.triage_ref)
+    _require_frozen_candidate_readback(selected, case=case)
+    return _validate_authorizing_chain(case=case, review=review, decision=decision, mission_id=mission_id)
+
+
+def _read_inactive(arguments: argparse.Namespace, repo_root: Path) -> Mapping[str, Any]:
+    from systems.workstation_control.ops.rh_admission_boundary import inactive_participant_boundary
+    project_id = _require_project(arguments.project_id)
+    mission_id = _require_identity(arguments.mission_id, "mission_id")
+    reference = _decision_ref(arguments.admission_decision_id, arguments.admission_decision_digest)
+    with inactive_participant_boundary(repo_root, deployment_id=arguments.deployment_id,
+            mission_id=mission_id) as boundary:
+        store = _open_store(boundary["proof"]["binding"]["workspace_root"], project_id)
+        cut = store.read_participant_admission(mission_id=mission_id, admission_decision_ref=reference)
+        return {**boundary["assert_held"](), "participant_admission": json_compatible(cut)}
+
+
 def _read_authorizing_decision_from_readback(
     path_value: str,
     *,
@@ -717,6 +793,15 @@ def _read_authorizing_decision_from_readback(
             "admission_readback_invalid",
             "admission_readback must contain one strict fetch object",
         ) from exc
+    if (payload.get("schema_version") == "tool_result.v1"
+        and payload.get("tool_id") == TOOL_ID and payload.get("verb") == "read-inactive"
+        and payload.get("status") == "ok" and payload.get("errors") == []):
+        payload = payload.get("data")
+        if not isinstance(payload, Mapping):
+            raise AdmissionToolError("admission_readback_invalid", "inactive readback data is invalid")
+    if payload.get("schema") == PARTICIPANT_READBACK_SCHEMA:
+        return _read_participant_authorization(payload, decision_ref=decision_ref,
+            project_id=project_id, mission_id=mission_id, source_commit=source_commit)
     binding = payload.get("binding")
     systemd = payload.get("systemd")
     offline = payload.get("offline_transition")
@@ -842,15 +927,22 @@ def _load_rebind_request(path_value: str) -> Mapping[str, Any]:
         raise AdmissionToolError(
             "invalid_invocation", "request must be one strict JSON object"
         ) from exc
-    if set(payload) != _REBIND_REQUEST_KEYS:
+    participant = payload.get("schema_version") == PARTICIPANT_REBIND_REQUEST_SCHEMA
+    expected_keys = ((_REBIND_REQUEST_KEYS - {"require_latest_durable_checkpoint_predecessor"})
+        | {"predecessor_cut", "deployment_id", "source_release_sha"}) if participant else _REBIND_REQUEST_KEYS
+    if set(payload) != expected_keys:
         raise AdmissionToolError(
             "invalid_invocation", "rebind request must have the exact closed shape"
         )
-    if payload.get("schema_version") != REBIND_REQUEST_SCHEMA:
+    if payload.get("schema_version") not in {REBIND_REQUEST_SCHEMA, PARTICIPANT_REBIND_REQUEST_SCHEMA}:
         raise AdmissionToolError(
             "invalid_invocation", "rebind request schema is unsupported"
         )
-    if payload.get("require_latest_durable_checkpoint_predecessor") is not True:
+    if participant:
+        _participant_cut(payload.get("predecessor_cut"))
+        _require_commit(payload.get("source_release_sha"), "source_release_sha")
+        _require_identity(payload.get("deployment_id"), "deployment_id")
+    elif payload.get("require_latest_durable_checkpoint_predecessor") is not True:
         raise AdmissionToolError(
             "invalid_invocation",
             "rebind requires the latest durable checkpoint predecessor",
@@ -947,20 +1039,27 @@ def _rebind_canonical_result(
         raw_reference.get("id"), raw_reference.get("digest_sha256")
     )
     target_snapshot = _verify_selected_release(repo_root, selected_release_sha)
-    store = _open_store(arguments.workspace_root, project_id)
-    _read_authorizing_decision(
-        store,
-        decision_ref=reference,
-        mission_id=mission_id,
-    )
-    result = store.rebind_admitted_result(
-        mission_id=mission_id,
-        admission_decision_ref=reference,
-        source_canonical_authority_digest=source_authority_digest,
-        target_canonical_snapshot=target_snapshot,
-        selected_release_sha=selected_release_sha,
-        dry_run=dry_run,
-    )
+    def apply():
+        store = _open_store(arguments.workspace_root, project_id)
+        _read_authorizing_decision(store, decision_ref=reference, mission_id=mission_id)
+        return store.rebind_admitted_result(
+            mission_id=mission_id, admission_decision_ref=reference,
+            source_canonical_authority_digest=source_authority_digest,
+            target_canonical_snapshot=target_snapshot, selected_release_sha=selected_release_sha,
+            dry_run=dry_run,
+            **({"predecessor_cut": request["predecessor_cut"]}
+               if request["schema_version"] == PARTICIPANT_REBIND_REQUEST_SCHEMA else {}),
+        )
+    if request["schema_version"] == PARTICIPANT_REBIND_REQUEST_SCHEMA:
+        from systems.workstation_control.ops.rh_admission_boundary import inactive_participant_boundary
+        with inactive_participant_boundary(repo_root, deployment_id=request["deployment_id"],
+                mission_id=mission_id, source_release_sha=request["source_release_sha"]) as boundary:
+            if boundary["proof"]["binding"]["workspace_root"] != arguments.workspace_root:
+                raise AdmissionToolError("invalid_invocation", "request Workspace differs from the installed Mission binding")
+            result = apply()
+            boundary["assert_held"]()
+    else:
+        result = apply()
     if type(result) is not AdmittedResultRebindResult:
         raise AdmissionToolError(
             "admitted_result_rebind_failed",
@@ -1010,10 +1109,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "invalid_invocation",
                 "write-canonical-result requires an explicit clean --root worktree",
             )
-        if verb == "rebind-canonical-result" and root_selected:
+        if verb in {"read-inactive", "rebind-canonical-result"} and root_selected:
             raise AdmissionToolError(
                 "invalid_invocation",
-                "rebind-canonical-result verifies only its own executing release",
+                "installed Admission operations verify only their own executing release",
             )
         if verb == "usage":
             if dry_run:
@@ -1022,7 +1121,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             _emit(_usage_contract(), output_format)
             return 0
-        if verb == "write-canonical-result":
+        if verb == "read-inactive":
+            if dry_run:
+                raise AdmissionToolError("invalid_invocation", "read-inactive is already a scientific read")
+            data = _read_inactive(arguments, repo_root)
+            summary = "Read the exact inactive participant Admission cut and persisted chain."
+        elif verb == "write-canonical-result":
             data = _write_canonical_result(
                 arguments,
                 repo_root,
@@ -1061,6 +1165,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         CanonicalAdmissionError,
         WorkspacePathError,
         WorkspaceStoreError,
+        RuntimeError,
+        subprocess.SubprocessError,
         OSError,
         TypeError,
         ValueError,
@@ -1077,7 +1183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = _result(
             status="error",
             verb=verb,
-            summary="RH Admission operator command failed without canonical effect.",
+            summary="RH Admission operator command failed; inspect its original outcome before retrying.",
             data={
                 "canonical_effect": "none",
                 "mission_effect": "none",

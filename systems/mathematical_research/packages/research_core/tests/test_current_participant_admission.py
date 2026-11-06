@@ -23,6 +23,7 @@ class CurrentParticipantAdmissionTests(unittest.TestCase):
     def test_real_formal_chain_retains_original_actors_and_exact_evidence_after_reopen(self):
         fixture = current_participant_admission_fixture(self)
         store, interface = fixture.store, fixture.interface
+        self.assertEqual(store.project_id, fixture.harness.fixture.canonical_snapshot.state["project"]["id"])
         case = store.read_complete_claim_admission_case(fixture.case_ref)
         review = store.read_complete_claim_admission_review(fixture.review_ref)
         decision = store.read_complete_claim_admission_decision(fixture.decision_ref)

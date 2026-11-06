@@ -328,11 +328,13 @@ class NativeDescriptorTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("RH_NATIVE_INDEX_LIBRARY") and os.environ.get("RH_NATIVE_INDEX_SHA256"),
                      "requires the exact staging-admitted native library")
 class NativeStoreColdOpenTests(unittest.TestCase):
-    def fixture(self, *, commissioning_parent=None, commissioning_source_commit=None):
+    def fixture(self, *, commissioning_parent=None, commissioning_source_commit=None,
+                commissioning_project_id=None):
         from test_workspace_store_successor_writes import SuccessorWorkspaceWriterTests
         fixture = SuccessorWorkspaceWriterTests(methodName="runTest")
         fixture.commissioning_parent = commissioning_parent
         fixture.commissioning_source_commit = commissioning_source_commit
+        fixture.commissioning_project_id = commissioning_project_id
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         return fixture

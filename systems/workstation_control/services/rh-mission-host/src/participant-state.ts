@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { ManagedParticipantCommand, ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import type { JsonObject } from './mission-bridge.js'
 
-export type ParticipantRole = 'role1' | 'executive' | 'researcher' | 'helper' | 'advisory' | 'candidate_a1_reviewer' | 'admission_reviewer' | 'admitter'
+export type ParticipantRole = 'role1' | 'executive' | 'researcher' | 'helper' | 'advisory' | 'candidate_a1_reviewer' | 'admission_reviewer' | 'admitter' | 'closeout'
 export type ParticipantExecutionPhase =
   | 'dispatch_prepared' | 'dispatch_authorized' | 'starting' | 'materialized' | 'running' | 'suspending'
   | 'suspended' | 'retiring' | 'execution_custody' | 'retired' | 'completed' | 'failed' | 'unknown'

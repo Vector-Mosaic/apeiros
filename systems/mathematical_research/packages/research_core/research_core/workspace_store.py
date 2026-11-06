@@ -106,6 +106,7 @@ from .mission_owner import (
 from .workspace_paths import (
     PrincipalAttestation,
     WorkspacePaths,
+    attest_current_principal,
     normalize_logical_path,
     stable_principal_owner_binding,
 )
@@ -1705,17 +1706,20 @@ class AdmittedResultRebindResult:
     admission_decision_digest: str
     source_canonical_authority_digest: str
     target_canonical_authority_digest: str
-    predecessor_checkpoint_ref: str
+    predecessor_checkpoint_ref: str | None
     project_commit: int
     root_digest: str
     transition_digest: str
     idempotent: bool
     successor_admitted: bool = False
+    predecessor_cut: Mapping[str, Any] | None = None
 
     def to_mapping(self) -> Mapping[str, Any]:
         return MappingProxyType(
             {
                 "schema_version": (
+                    "mathematical_research.admitted_result_rebind_result.v2"
+                    if self.predecessor_cut is not None else
                     "mathematical_research.admitted_result_rebind_result.v1"
                 ),
                 "mission_id": self.mission_id,
@@ -1732,7 +1736,9 @@ class AdmittedResultRebindResult:
                 "target_canonical_authority_digest": (
                     self.target_canonical_authority_digest
                 ),
-                "predecessor_checkpoint_ref": self.predecessor_checkpoint_ref,
+                **({"predecessor_cut": deep_thaw(self.predecessor_cut)}
+                   if self.predecessor_cut is not None else
+                   {"predecessor_checkpoint_ref": self.predecessor_checkpoint_ref}),
                 "successor_admitted": self.successor_admitted,
                 "project_commit": self.project_commit,
                 "idempotent": self.idempotent,
@@ -6463,7 +6469,16 @@ def _organization_auxiliary(change: Any, *, mission_id: str, actor: str) -> tupl
 def _derive_organization_change(connection, *, project_id, mission_id, request, binding, host_action):
     from .mission_organization import derive_organization_operation, bootstrap_context_scopes, OrganizationChange
     state = _organization_state(connection, project_id=project_id, mission_id=mission_id)
-    change = derive_organization_operation(state, request, binding=binding, host=host_action)
+    admitted = _current_admitted_result_from_connection(connection, project_id=project_id, mission_id=mission_id)
+    if admitted is not None and request["operation"] in {"establish_closeout", "authorize_dispatch"}:
+        if _participant_closeout_terminal(connection, mission_id):
+            raise StaleCommandError("final Strategy closeout permits no further assignment or dispatch")
+        mission = _typed_head_from_connection(connection, TypedWorkspaceId(IdentityKind.MISSION, mission_id))
+        document = {} if mission is None else loads_strict_json_object(str(mission["payload_json"]))
+        if document.get("lifecycle") != "active" or document.get("effective") is not True:
+            raise StaleCommandError("end-stage assignment cannot reactivate a fenced or ended Mission")
+    change = derive_organization_operation(state, request, binding=binding, host=host_action,
+        admitted_result=None if admitted is None else admitted["admitted_result"])
     if request["operation"] != "bootstrap":
         return change
     mission = _typed_head_from_connection(connection, TypedWorkspaceId(IdentityKind.MISSION, mission_id))
@@ -6693,6 +6708,8 @@ def _validate_participant_scientific_authority(
         if provenance.get("bridge") == "managed_participant_observation":
             facts = authorize_participant_custody(state, authority["binding"])
         elif provenance.get("bridge") == "participant_interpret_material":
+            if _current_admitted_result_from_connection(connection, project_id=project_id, mission_id=mission_id) is not None:
+                raise StaleCommandError("canonical result does not authorize new participant interpretation")
             facts = authorize_participant(state, authority["binding"])
             if facts["work_disposition"] != "continue":
                 raise StaleCommandError("new interpreted material requires continuing investigative authority")
@@ -6703,6 +6720,9 @@ def _validate_participant_scientific_authority(
             or provenance.get("assignment_id") != facts["assignment_id"]):
             raise StaleCommandError("raw Capture differs from its continuing work attribution")
         return mission_id
+    admitted = _current_admitted_result_from_connection(connection, project_id=project_id, mission_id=mission_id)
+    if admitted is not None and _participant_closeout_terminal(connection, mission_id):
+        raise StaleCommandError("final Strategy closeout permits no further participant science")
     mission = _typed_head_from_connection(connection, TypedWorkspaceId(IdentityKind.MISSION, mission_id))
     if mission is None:
         raise StaleCommandError("participant Mission is absent")
@@ -6720,7 +6740,8 @@ def _validate_participant_scientific_authority(
             "participant_id": capture["record"].get("provenance", {}).get("participant_id"),
         }
     facts = authorize_scientific_effect(organization_state or _organization_state(connection, project_id=project_id, mission_id=mission_id),
-        authority["binding"], source.command_kind, semantic)
+        authority["binding"], source.command_kind, semantic,
+        admitted_result=None if admitted is None else admitted["admitted_result"])
     if source.command_kind == "commit_candidate_revision":
         _validate_participant_candidate_provenance(connection, project_id=project_id,
             source=source, facts=facts)
@@ -15148,6 +15169,42 @@ def _admission_lineage_authority_violation(
     return None
 
 
+def _authorizing_admission_chain_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    decision: AdmissionDecisionRecord,
+    cas: EvidenceCAS | None = None,
+    journal_index: _ValidatedJournalIndex | None = None,
+) -> tuple[AdmissionCaseRecord, AdmissionReviewRecord]:
+    """Resolve exact persisted authority, including on original rebind replay."""
+    case_evidence = _admission_evidence_from_connection(
+        connection, evidence_id=decision.case_ref.evidence_id,
+        subtype=ADMISSION_CASE_EVIDENCE_SUBTYPE, cas=cas, journal_index=journal_index,
+    )
+    review_evidence = _admission_evidence_from_connection(
+        connection, evidence_id=decision.review_ref.evidence_id,
+        subtype=ADMISSION_REVIEW_EVIDENCE_SUBTYPE, cas=cas, journal_index=journal_index,
+    )
+    if case_evidence is None or review_evidence is None:
+        raise WorkspaceIntegrityError("authorizing Admission Case or Review is absent")
+    case = admission_case_from_evidence(case_evidence)
+    review = admission_review_from_evidence(review_evidence)
+    binding = decision.canonical_result_binding
+    if (case.project_id != project_id
+        or _admission_lineage_authority_violation(
+            case=case, review=review, decision=decision,
+            candidate_ref=decision.candidate_ref) is not None
+        or decision.disposition != ADMISSION_DECISION_AUTHORIZE
+        or review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
+        or review.objections or decision.objections
+        or not isinstance(binding, Mapping)
+        or binding.get("exact_claim") != case.exact_claim
+        or binding.get("candidate_disposition") != case.candidate_disposition):
+        raise WorkspaceIntegrityError("Admission does not retain its exact role-disjoint authorizing chain")
+    return case, review
+
+
 def _candidate_a1_admission_rejection_from_connection(
     connection: sqlite3.Connection,
     *,
@@ -17996,6 +18053,22 @@ _ADMITTED_RESULT_REBIND_AUTHORIZATION_KEYS = frozenset(
 )
 
 
+_PARTICIPANT_ADMITTED_RESULT_REBIND_CONTRACT = "mathematical_research.admitted_result_rebind.v2"
+_PARTICIPANT_ADMISSION_CUT_KEYS = frozenset({
+    "project_commit", "root_digest", "canonical_authority_digest", "source_root_identity",
+})
+
+
+def _validated_participant_admission_cut(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    """An exact existing Store cut; it creates neither a checkpoint nor a source."""
+    if (not isinstance(value, Mapping) or set(value) != _PARTICIPANT_ADMISSION_CUT_KEYS
+        or type(value.get("project_commit")) is not int or value["project_commit"] < 0
+        or any(not isinstance(value[key], str) or re.fullmatch(r"[0-9a-f]{64}", value[key]) is None
+               for key in _PARTICIPANT_ADMISSION_CUT_KEYS - {"project_commit"})):
+        raise ValueError("participant Admission requires one exact authenticated Store cut")
+    return deep_freeze(dict(value))
+
+
 def _admitted_result_rebind_authorization(
     connection: sqlite3.Connection,
     *,
@@ -18037,11 +18110,13 @@ def _admitted_result_rebind_authorization(
     source_digest = authorization.get("source_canonical_authority_digest")
     target_digest = authorization.get("target_canonical_authority_digest")
     checkpoint_ref = authorization.get("predecessor_checkpoint_ref")
+    participant = authorization.get("contract") == _PARTICIPANT_ADMITTED_RESULT_REBIND_CONTRACT
+    expected_keys = (_ADMITTED_RESULT_REBIND_AUTHORIZATION_KEYS - {"predecessor_checkpoint_ref"}) | {"predecessor_cut"} if participant else _ADMITTED_RESULT_REBIND_AUTHORIZATION_KEYS
     admitted_result = authorization.get("admitted_result")
     if (
-        set(authorization) != _ADMITTED_RESULT_REBIND_AUTHORIZATION_KEYS
+        set(authorization) != expected_keys
         or authorization.get("authority_kind") != "admitted_result_rebind"
-        or authorization.get("contract") != _ADMITTED_RESULT_REBIND_CONTRACT
+        or authorization.get("contract") not in {_ADMITTED_RESULT_REBIND_CONTRACT, _PARTICIPANT_ADMITTED_RESULT_REBIND_CONTRACT}
         or authorization.get("project_id") != project_id
         or not isinstance(authorization.get("mission_id"), str)
         or not authorization["mission_id"]
@@ -18055,13 +18130,14 @@ def _admitted_result_rebind_authorization(
         or not isinstance(authorization.get("selected_release_sha"), str)
         or re.fullmatch(r"[0-9a-f]{40}", authorization["selected_release_sha"])
         is None
-        or not isinstance(checkpoint_ref, Mapping)
-        or set(checkpoint_ref) != {"checkpoint_id", "payload_sha256"}
-        or not isinstance(checkpoint_ref.get("checkpoint_id"), str)
-        or not checkpoint_ref["checkpoint_id"]
-        or not isinstance(checkpoint_ref.get("payload_sha256"), str)
-        or re.fullmatch(r"[0-9a-f]{64}", checkpoint_ref["payload_sha256"])
-        is None
+        or (not participant and (
+            not isinstance(checkpoint_ref, Mapping)
+            or set(checkpoint_ref) != {"checkpoint_id", "payload_sha256"}
+            or not isinstance(checkpoint_ref.get("checkpoint_id"), str)
+            or not checkpoint_ref["checkpoint_id"]
+            or not isinstance(checkpoint_ref.get("payload_sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", checkpoint_ref["payload_sha256"]) is None
+        ))
         or not isinstance(admitted_result, Mapping)
     ):
         raise WorkspaceIntegrityError(
@@ -18092,20 +18168,45 @@ def _admitted_result_rebind_authorization(
             "admitted-result rebind authority delta is stale"
         )
 
-    checkpoint = _read_continuation_checkpoint_from_connection(
-        connection,
-        checkpoint_id=str(checkpoint_ref["checkpoint_id"]),
-        mission_id=str(authorization["mission_id"]),
-    )
-    if (
-        checkpoint is None
-        or checkpoint["payload_digest"] != checkpoint_ref["payload_sha256"]
-        or int(checkpoint["project_commit_no"])
-        >= int(journal_row["project_commit_no"])
-    ):
-        raise WorkspaceIntegrityError(
-            "admitted-result rebind predecessor checkpoint is absent or stale"
+    if participant:
+        try:
+            cut = _validated_participant_admission_cut(authorization.get("predecessor_cut"))
+        except (TypeError, ValueError) as exc:
+            raise WorkspaceIntegrityError("participant rebind predecessor cut is invalid") from exc
+        predecessor = _exact_commit_row(connection, cut["project_commit"])
+        if (cut["project_commit"] != int(journal_row["project_commit_no"]) - 1
+            or predecessor is None or predecessor["project_id"] != project_id
+            or predecessor["root_digest"] != cut["root_digest"]
+            or predecessor["canonical_authority_digest"] != cut["canonical_authority_digest"]
+            or cut["canonical_authority_digest"] != source_digest
+            or predecessor["transition_head_digest"] != journal_row["predecessor_digest"]):
+            raise WorkspaceIntegrityError("participant rebind lost its exact immediate Store predecessor")
+        writer = _validated_exact_writer(connection, project_id=project_id,
+            epoch=int(journal_row["writer_epoch"]), error="participant rebind writer is invalid")
+        previous_writer = (None if writer["predecessor_epoch"] is None else
+            _validated_exact_writer(connection, project_id=project_id,
+                epoch=int(writer["predecessor_epoch"]), error="participant rebind predecessor writer is invalid"))
+        if (previous_writer is None or writer["lifecycle"] != "quiesced"
+            or previous_writer["lifecycle"] != "quiesced"
+            or writer["owner"] != previous_writer["owner"]
+            or re.fullmatch(r"os-principal-owner:sha256:[0-9a-f]{64}", writer["owner"]) is None
+            or writer["creation_basis"] != journal_row["command_id"]):
+            raise WorkspaceIntegrityError("participant rebind did not preserve its original service-principal custody")
+    else:
+        checkpoint = _read_continuation_checkpoint_from_connection(
+            connection,
+            checkpoint_id=str(checkpoint_ref["checkpoint_id"]),
+            mission_id=str(authorization["mission_id"]),
         )
+        if (
+            checkpoint is None
+            or checkpoint["payload_digest"] != checkpoint_ref["payload_sha256"]
+            or int(checkpoint["project_commit_no"])
+            >= int(journal_row["project_commit_no"])
+        ):
+            raise WorkspaceIntegrityError(
+                "admitted-result rebind predecessor checkpoint is absent or stale"
+            )
 
     candidate_ref = admitted_result.get("candidate_ref")
     decision_ref = admitted_result.get("admission_decision_ref")
@@ -18166,6 +18267,28 @@ def _admitted_result_rebind_authorization(
         raise WorkspaceIntegrityError(
             "admitted-result rebind differs from its exact Admission Decision"
         )
+    if participant:
+        # The original root identity remains original across authorized Store
+        # relocation. Bind it to the authenticated original request rather than
+        # incorrectly comparing it with a later physical destination identity.
+        _authorizing_admission_chain_from_connection(
+            connection, project_id=project_id, decision=decision,
+            cas=cas, journal_index=journal_index,
+        )
+        request = {"contract": _PARTICIPANT_ADMITTED_RESULT_REBIND_CONTRACT,
+            "project_id": project_id, "mission_id": authorization["mission_id"],
+            "admission_decision_ref": AdmissionEvidenceRef(decision_ref["decision_id"], 1, decision_ref["digest_sha256"]).to_payload(),
+            "source_canonical_authority_digest": source_digest,
+            "target_canonical_authority_digest": target_digest,
+            "selected_release_sha": authorization["selected_release_sha"],
+            "predecessor_cut": deep_thaw(cut)}
+        command_id = "admitted-result-rebind:" + canonical_payload(request).sha256
+        bound = {"project_id": project_id, "root_identity": cut["source_root_identity"],
+            "command_id": command_id, "command_kind": _ADMITTED_RESULT_REBIND_COMMAND_KIND,
+            "actor": _ADMITTED_RESULT_REBIND_ACTOR, "request": request,
+            "canonical_effect": "exact_authorized_delta"}
+        if journal_row["command_id"] != command_id or journal_row["request_digest"] != canonical_payload(bound).sha256:
+            raise WorkspaceIntegrityError("participant rebind differs from its original cut-bound request")
     return deep_freeze(authorization)
 
 
@@ -18197,7 +18320,7 @@ def _current_admitted_result_from_connection(
     routine_root6 = journal_index is None and (
         int(metadata["schema_version"]), int(metadata["root_digest_version"]),
         str(metadata["operating_mode"]),
-    ) in {(10, 6, "mission_runtime"), (12, 6, "mission_runtime")}
+    ) in {(10, 6, "mission_runtime"), (12, 6, "mission_runtime"), (13, 6, "mission_runtime")}
     if routine_root6:
         rows = tuple(connection.execute(
             "SELECT * FROM transition_journal WHERE command_kind = ? "
@@ -18375,6 +18498,15 @@ def _current_admitted_result_from_connection(
     return matching[0]
 
 
+def _participant_closeout_terminal(connection: sqlite3.Connection, mission_id: str) -> bool:
+    """The current Strategy is the semantic stop; no synthetic checkpoint."""
+    root = _mission_strategy_root_from_connection(connection, mission_id)
+    row = _typed_head_from_connection(connection, TypedWorkspaceId(IdentityKind.STRATEGY, str(root["identity"])))
+    if row is None:
+        raise WorkspaceIntegrityError("admitted-result Mission lost its current Strategy")
+    return loads_strict_json_object(str(row["payload_json"])).get("mission_continuation") == "closeout"
+
+
 def _require_current_strategy_continuation_authority(
     connection: sqlite3.Connection,
     *,
@@ -18403,6 +18535,9 @@ def _require_current_strategy_continuation_authority(
         cas=cas,
     )
     required_continuation = "closeout" if admitted_result is not None else "continue"
+    if (admitted_result is not None and int(connection.execute("PRAGMA user_version").fetchone()[0]) == 13
+        and _participant_closeout_terminal(connection, mission_id)):
+        raise StaleCommandError("final participant Strategy closeout is terminal; recover the original effect")
     if continuation != required_continuation:
         raise StaleCommandError(
             "Strategy continuation does not match the exact current admitted-result "
@@ -26140,6 +26275,8 @@ def _direct_recovery_facts_from_connection(
                 ("row_digest",) if spec.stored_row_digest else ()
             )
             persisted = (
+                _organization_head_at_journal(connection, journal=validated, primary_key=primary_key)
+                if table is AuxiliaryTable.MISSION_ORGANIZATION_HEAD else
                 _annotation_head_at_journal(
                     connection, journal_index=journal_index, journal=validated,
                     annotation_id=str(primary_key["annotation_id"]),
@@ -27897,6 +28034,43 @@ def _materialize_continuation_checkpoint_sections_from_connection(
             ),
         }
     )
+
+
+def _organization_head_at_journal(
+    connection: sqlite3.Connection,
+    *,
+    journal: _ValidatedTransitionJournalRow,
+    primary_key: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Project a mutable organization head from this command's exact revision."""
+    fields = ("mission_id", "record_kind", "record_id")
+    if set(primary_key) != set(fields):
+        raise WorkspaceIntegrityError("organization head origin has an invalid key")
+    revisions = [item for item in journal.auxiliary_writes
+        if item.get("table") == AuxiliaryTable.MISSION_ORGANIZATION_REVISION.value
+        and isinstance(item.get("primary_key"), Mapping)
+        and all(item["primary_key"].get(key) == primary_key[key] for key in fields)]
+    if len(revisions) != 1 or set(revisions[0]["primary_key"]) != {*fields, "revision"}:
+        raise WorkspaceIntegrityError("organization head lacks one exact journaled revision")
+    reference = revisions[0]
+    revision = reference["primary_key"]["revision"]
+    if type(revision) is not int or revision < 1:
+        raise WorkspaceIntegrityError("organization head revision identity is invalid")
+    row = connection.execute(
+        "SELECT * FROM mission_organization_revision WHERE mission_id=? AND record_kind=? AND record_id=? AND revision=?",
+        (*[primary_key[key] for key in fields], revision),
+    ).fetchone()
+    spec = _ROOT6_AUXILIARY_SPECS[AuxiliaryTable.MISSION_ORGANIZATION_REVISION]
+    if row is None:
+        raise WorkspaceIntegrityError("organization head's journaled revision is absent")
+    digest = _row_digest(AuxiliaryTable.MISSION_ORGANIZATION_REVISION.value,
+        {key: row[key] for key in spec.columns})
+    if (row["row_digest"] != digest or reference.get("row_digest") != digest
+        or row["project_commit_no"] != journal.row["project_commit_no"]
+        or row["created_actor"] != journal.row["actor"]
+        or row["payload_digest"] != canonical_payload(loads_strict_json_object(row["document_json"])).sha256):
+        raise WorkspaceIntegrityError("organization historical head differs from its authenticated revision")
+    return MappingProxyType({key: row[key] for key in _ROOT6_AUXILIARY_SPECS[AuxiliaryTable.MISSION_ORGANIZATION_HEAD].columns})
 
 
 def _annotation_head_at_journal(
@@ -33696,6 +33870,8 @@ class WorkspaceStore:
         mission_id: str,
         principal_attestation: PrincipalAttestation,
         expected_canonical_authority_digest: str,
+        closeout: bool = False,
+        admitted_result_digest: str | None = None,
     ) -> Mapping[str, Any]:
         """Admit one continuing Host through the genuine writer lifecycle.
 
@@ -33710,6 +33886,8 @@ class WorkspaceStore:
         restart claims its real successor. No process-local lease is returned.
         """
         mission_id = _require_text(mission_id, "participant runtime Mission identity")
+        if type(closeout) is not bool or (not closeout and admitted_result_digest is not None):
+            raise ValueError("closeout runtime selection must be explicit and exact")
         owner = stable_principal_owner_binding(principal_attestation)
         if (self._checkpoint_write_connection.get() is not None
                 or self._direct_recovery_read_connection.get() is not None):
@@ -33738,6 +33916,18 @@ class WorkspaceStore:
                         raise WorkspaceIntegrityError("participant runtime Mission binding differs")
                     if _operation_active_executive_epoch_chains(connection, mission_id):
                         raise StaleCommandError("participant runtime cannot overlap a legacy active Executive Epoch")
+                    admitted = _current_admitted_result_from_connection(connection, project_id=self.project_id, mission_id=mission_id)
+                    runtime_kind, result_digest = "research", None
+                    if admitted is not None:
+                        from .mission_organization import closeout_admitted_result_digest
+                        result_digest = closeout_admitted_result_digest(admitted["admitted_result"])
+                        if not closeout or admitted_result_digest != result_digest:
+                            raise StaleCommandError("canonical result requires the explicit end-stage closeout owner; ordinary participant startup is unavailable")
+                        runtime_kind = "terminal_custody" if _participant_closeout_terminal(connection, mission_id) else "closeout"
+                        if runtime_kind == "closeout" and (document.get("lifecycle") != "active" or document.get("effective") is not True):
+                            raise StaleCommandError("end-stage runtime cannot reactivate a fenced or ended Mission")
+                    elif closeout:
+                        raise StaleCommandError("end-stage runtime requires the actual canonical admitted result")
                     if metadata["current_writer_epoch"] is not None:
                         lease = self._reissue_writer_lease_from_connection(connection, owner=owner)
                     else:
@@ -33779,6 +33969,7 @@ class WorkspaceStore:
                         claimed = True
                     writer = connection.execute("SELECT creation_basis FROM writer_epoch WHERE epoch=?", (lease.epoch,)).fetchone()
                     result = deep_freeze({"status": "admitted", "mission_id": mission_id,
+                        "runtime_kind": runtime_kind, "admitted_result_digest": result_digest,
                         "writer_epoch": lease.epoch, "writer_owner": lease.owner,
                         "writer_creation_basis": str(writer["creation_basis"]),
                         "project_commit": int(metadata["current_project_commit"]),
@@ -36716,6 +36907,79 @@ class WorkspaceStore:
                 raise StaleCommandError("Admission Decision ref is stale")
             return record
 
+    def read_participant_admission(
+        self, *, mission_id: str, admission_decision_ref: AdmissionEvidenceRef,
+    ) -> Mapping[str, Any]:
+        """Read the exact inactive participant Admission chain in one snapshot.
+
+        Host process/lease/quiescence evidence belongs to the caller. This read
+        authenticates current scientific custody, creates no source or receipt,
+        and never promotes a historical checkpoint into the current cut.
+        """
+        mission_id = _require_text(mission_id, "mission_id")
+        with self.direct_recovery_read_scope():
+            with self._connection(read_only=True) as connection:
+                metadata = self._metadata(connection)
+                if (int(metadata["schema_version"]) != 13
+                    or str(metadata["lifecycle"]) != "quiesced"
+                    or metadata["current_writer_epoch"] is not None
+                    or connection.execute("SELECT 1 FROM writer_epoch WHERE lifecycle IN ('active','draining') LIMIT 1").fetchone() is not None):
+                    raise StaleWriterError("participant Admission requires a quiesced schema13 Store with no writer")
+                observed = self.read_observation_cut()
+                cut = _validated_participant_admission_cut({
+                    "project_commit": observed["project_commit"], "root_digest": observed["root_digest"],
+                    "canonical_authority_digest": observed["canonical_authority_digest"],
+                    "source_root_identity": observed["root_identity"],
+                })
+                if self.read_admitted_result(mission_id) is not None:
+                    raise StaleCommandError("participant Admission already has a canonical result")
+                decision = self.read_complete_claim_admission_decision(admission_decision_ref)
+                cas = EvidenceCAS(self.paths)
+                case, review = _authorizing_admission_chain_from_connection(
+                    connection, project_id=self.project_id, decision=decision, cas=cas,
+                )
+                if decision.candidate_ref.mission_id != mission_id:
+                    raise StaleCommandError("participant Admission lacks one exact role-disjoint authorizing chain")
+                candidate_ref = decision.candidate_ref
+                row = connection.execute("SELECT payload_json,payload_digest FROM candidate_revision WHERE object_id=? AND revision=?",
+                    (candidate_ref.candidate_id, candidate_ref.revision)).fetchone()
+                if row is None or row["payload_digest"] != candidate_ref.digest_sha256:
+                    raise StaleCommandError("participant Admission frozen Candidate is absent or stale")
+                candidate = loads_strict_json_object(str(row["payload_json"]))
+                a1 = _candidate_a1_material(self, connection, candidate=candidate,
+                    candidate_revision=candidate_ref.revision, candidate_digest=candidate_ref.digest_sha256,
+                    metadata=metadata, require_open=True, cas=cas)
+                triage = _admission_evidence_from_connection(connection, evidence_id=case.triage_ref.evidence_id,
+                    subtype=CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE, cas=cas)
+                if (triage is None or canonical_payload(triage.to_payload()).sha256 != case.triage_ref.payload_sha256
+                    or a1["triage_evidence_id"] != case.triage_ref.evidence_id
+                    or a1["triage_disposition"] != CANDIDATE_A1_TRIAGE_ADMISSION_READY
+                    or case.exact_claim != candidate.get("exact_statement")
+                    or case.source_closure != _candidate_admission_source_closure_from_connection(connection,
+                        mission_id=mission_id, candidate_ref=candidate_ref, cas=cas)):
+                    raise StaleCommandError("participant Admission differs from its exact frozen admission-ready A1")
+                selected = []
+                for evidence in (case.evidence, review.evidence, decision.evidence, triage):
+                    selected.append({"retrieval_handle": f"evidence:{evidence.evidence_id}@{evidence.revision}",
+                        "readback_kind": "current_owner_document",
+                        "current_reference": {"kind": "evidence", "identity": evidence.evidence_id,
+                            "revision": evidence.revision, "payload_sha256": canonical_payload(evidence.to_payload()).sha256},
+                        "document": evidence.to_payload()})
+                reference = {"kind": "candidate", "identity": candidate_ref.candidate_id,
+                    "revision": candidate_ref.revision, "payload_sha256": candidate_ref.digest_sha256}
+                selected.append({"retrieval_handle": f"candidate:{candidate_ref.candidate_id}@{candidate_ref.revision}",
+                    "readback_kind": "open_candidate_a1_document", "current_reference": reference, "document": candidate,
+                    "candidate_a1": {"candidate_ref": reference, "hold_lifecycle": "open", "canonical_effect": "none",
+                        "mathematical_effect": "none", "triage": {"disposition": a1["triage_disposition"],
+                            "evidence_ref": {"kind": "evidence", "identity": case.triage_ref.evidence_id,
+                                "revision": case.triage_ref.revision, "payload_sha256": case.triage_ref.payload_sha256},
+                            "retrieval_handle": f"evidence:{case.triage_ref.evidence_id}@{case.triage_ref.revision}"}}})
+                authority = _validated_current_canonical_authority_json(str(metadata["canonical_authority_json"]))
+                return deep_freeze({"schema_version": "mathematical_research.participant_admission_cut.v1",
+                    "project_id": self.project_id, "mission_id": mission_id, "cut": deep_thaw(cut),
+                    "source_commit": authority["source_commit"], "admitted_result": None,
+                    "selected_readback": selected})
+
     def rebind_admitted_result(
         self,
         *,
@@ -36725,8 +36989,12 @@ class WorkspaceStore:
         target_canonical_snapshot: CanonicalStateSnapshot,
         selected_release_sha: str,
         dry_run: bool = False,
+        predecessor_cut: Mapping[str, Any] | None = None,
     ) -> AdmittedResultRebindResult:
-        """Bind one admitted result while the Mission is inactive at checkpoint.
+        """Bind one admitted result at its exact inactive owner boundary.
+
+        Participant v2 binds the current Store cut. Historical v1 retains its
+        actual checkpoint, without promoting it to participant authority.
 
         This is the sole Mathematical-Research Store mutation used by the
         operator-owned canonical writer.  It does not decide mathematics,
@@ -36768,8 +37036,10 @@ class WorkspaceStore:
                 "selected release differs from the target canonical snapshot"
             )
 
+        participant_cut = None if predecessor_cut is None else _validated_participant_admission_cut(predecessor_cut)
+        contract = _ADMITTED_RESULT_REBIND_CONTRACT if participant_cut is None else _PARTICIPANT_ADMITTED_RESULT_REBIND_CONTRACT
         request = {
-            "contract": _ADMITTED_RESULT_REBIND_CONTRACT,
+            "contract": contract,
             "project_id": self.project_id,
             "mission_id": mission_id,
             "admission_decision_ref": admission_decision_ref.to_payload(),
@@ -36779,6 +37049,8 @@ class WorkspaceStore:
             "target_canonical_authority_digest": target_authority_payload.sha256,
             "selected_release_sha": selected_release_sha,
         }
+        if participant_cut is not None:
+            request["predecessor_cut"] = deep_thaw(participant_cut)
         command_material = canonical_payload(request)
         command_id = f"admitted-result-rebind:{command_material.sha256}"
         bound_request = canonical_payload(
@@ -36796,7 +37068,7 @@ class WorkspaceStore:
         outcome: CommandOutcome
         cas = EvidenceCAS(self.paths)
 
-        with self._connection() as connection:
+        with self._connection() as connection, ExitStack() as owner_content_scope:
             self.paths.revalidate_physical(
                 require_root=True, require_database=True
             )
@@ -36849,44 +37121,64 @@ class WorkspaceStore:
                             "canonical authority already equals the selected target without the exact rebind"
                         )
 
-                    active_epochs = _operation_active_executive_epoch_chains(
-                        connection,
-                        mission_id,
-                    )
-                    checkpoint = _operation_latest_mission_checkpoint(
-                        connection,
-                        mission_id,
-                    )
-                    latest_epoch_event = connection.execute(
-                        "SELECT executive_epoch_id, event_kind, project_commit_no "
-                        "FROM executive_epoch_event WHERE mission_id = ? "
-                        "ORDER BY project_commit_no DESC, event_ordinal DESC LIMIT 1",
-                        (mission_id,),
-                    ).fetchone()
-                    if (
-                        active_epochs
-                        or checkpoint is None
-                        or latest_epoch_event is None
-                        or str(latest_epoch_event["event_kind"]) != "checkpointed"
-                        or str(latest_epoch_event["executive_epoch_id"])
-                        != checkpoint["executive_epoch_id"]
-                        or int(latest_epoch_event["project_commit_no"])
-                        != int(checkpoint["project_commit_no"])
-                    ):
-                        raise StaleCommandError(
-                            "admitted-result rebind requires the exact natural checkpoint boundary"
+                    checkpoint = None
+                    rebind_writer_owner = _ADMITTED_RESULT_REBIND_ACTOR
+                    strategy_root = _mission_strategy_root_from_connection(connection, mission_id)
+                    if participant_cut is not None:
+                        _expected_state(metadata, expected_project_commit=participant_cut["project_commit"],
+                            expected_root_digest=participant_cut["root_digest"],
+                            expected_canonical_authority_digest=participant_cut["canonical_authority_digest"])
+                        if (int(metadata["schema_version"]) != 13
+                            or participant_cut["source_root_identity"] != self.paths.root_identity
+                            or metadata["root_identity"] != participant_cut["source_root_identity"]
+                            or _operation_active_executive_epoch_chains(connection, mission_id)
+                            or connection.execute("SELECT 1 FROM writer_epoch WHERE lifecycle IN ('active','draining') LIMIT 1").fetchone() is not None
+                            or _current_admitted_result_from_connection(connection, project_id=self.project_id,
+                                mission_id=mission_id, cas=cas) is not None):
+                            raise StaleCommandError("participant rebind requires the current unadmitted native Mission cut")
+                        rebind_writer_owner = stable_principal_owner_binding(attest_current_principal())
+                        tail = _validated_writer_epoch_tail(connection, project_id=self.project_id)
+                        if tail is None or tail["lifecycle"] != "quiesced" or tail["owner"] != rebind_writer_owner:
+                            raise StaleWriterError("participant rebind requires the same quiesced OS principal")
+                    else:
+                        active_epochs = _operation_active_executive_epoch_chains(
+                            connection,
+                            mission_id,
                         )
+                        checkpoint = _operation_latest_mission_checkpoint(
+                            connection,
+                            mission_id,
+                        )
+                        latest_epoch_event = connection.execute(
+                            "SELECT executive_epoch_id, event_kind, project_commit_no "
+                            "FROM executive_epoch_event WHERE mission_id = ? "
+                            "ORDER BY project_commit_no DESC, event_ordinal DESC LIMIT 1",
+                            (mission_id,),
+                        ).fetchone()
+                        if (
+                            active_epochs
+                            or checkpoint is None
+                            or latest_epoch_event is None
+                            or str(latest_epoch_event["event_kind"]) != "checkpointed"
+                            or str(latest_epoch_event["executive_epoch_id"])
+                            != checkpoint["executive_epoch_id"]
+                            or int(latest_epoch_event["project_commit_no"])
+                            != int(checkpoint["project_commit_no"])
+                        ):
+                            raise StaleCommandError(
+                                "admitted-result rebind requires the exact natural checkpoint boundary"
+                            )
 
-                    strategy_root = _mission_strategy_root_from_connection(
-                        connection,
-                        mission_id,
-                    )
-                    if deep_thaw(checkpoint["document"].get("strategy_root")) != (
-                        deep_thaw(strategy_root)
-                    ):
-                        raise StaleCommandError(
-                            "admitted-result rebind requires the checkpoint's exact current Strategy"
+                        strategy_root = _mission_strategy_root_from_connection(
+                            connection,
+                            mission_id,
                         )
+                        if deep_thaw(checkpoint["document"].get("strategy_root")) != (
+                            deep_thaw(strategy_root)
+                        ):
+                            raise StaleCommandError(
+                                "admitted-result rebind requires the checkpoint's exact current Strategy"
+                            )
                     strategy_row = _typed_head_from_connection(
                         connection,
                         TypedWorkspaceId(
@@ -36927,6 +37219,11 @@ class WorkspaceStore:
                     ):
                         raise StaleCommandError(
                             "admitted-result rebind requires one exact authorizing Decision"
+                        )
+
+                    if participant_cut is not None:
+                        _authorizing_admission_chain_from_connection(
+                            connection, project_id=self.project_id, decision=decision, cas=cas,
                         )
 
                     candidate_ref = decision.candidate_ref
@@ -36980,13 +37277,14 @@ class WorkspaceStore:
                             "selected release does not contain the exact admitted result"
                         )
 
-                    checkpoint_ref = {
-                        "checkpoint_id": checkpoint["checkpoint_id"],
-                        "payload_sha256": checkpoint["payload_digest"],
-                    }
+                    predecessor = ({"predecessor_cut": deep_thaw(participant_cut)}
+                        if participant_cut is not None else {"predecessor_checkpoint_ref": {
+                            "checkpoint_id": checkpoint["checkpoint_id"],
+                            "payload_sha256": checkpoint["payload_digest"],
+                        }})
                     authorization = {
                         "authority_kind": "admitted_result_rebind",
-                        "contract": _ADMITTED_RESULT_REBIND_CONTRACT,
+                        "contract": contract,
                         "project_id": self.project_id,
                         "mission_id": mission_id,
                         "admitted_result": admitted_result,
@@ -36999,7 +37297,7 @@ class WorkspaceStore:
                             target_authority_payload.sha256
                         ),
                         "selected_release_sha": selected_release_sha,
-                        "predecessor_checkpoint_ref": checkpoint_ref,
+                        **predecessor,
                     }
                     authorization_payload = canonical_payload(authorization)
                     current_commit = int(metadata["current_project_commit"])
@@ -37020,7 +37318,7 @@ class WorkspaceStore:
                     writer_values = {
                         "epoch": writer_epoch,
                         "project_id": self.project_id,
-                        "owner": _ADMITTED_RESULT_REBIND_ACTOR,
+                        "owner": rebind_writer_owner,
                         "lifecycle": "quiesced",
                         "creation_basis": command_id,
                         "predecessor_epoch": last_epoch or None,
@@ -37071,6 +37369,8 @@ class WorkspaceStore:
                         ).finish(persist=True)
                     inner_result = {
                         "schema_version": (
+                            "mathematical_research.admitted_result_rebind_result.v2"
+                            if participant_cut is not None else
                             "mathematical_research.admitted_result_rebind_result.v1"
                         ),
                         "mission_id": mission_id,
@@ -37087,7 +37387,8 @@ class WorkspaceStore:
                         "target_canonical_authority_digest": (
                             target_authority_payload.sha256
                         ),
-                        "predecessor_checkpoint_ref": checkpoint["checkpoint_id"],
+                        **({"predecessor_cut": deep_thaw(participant_cut)} if participant_cut is not None
+                           else {"predecessor_checkpoint_ref": checkpoint["checkpoint_id"]}),
                         "successor_admitted": False,
                     }
                     transition_body = {
@@ -37126,32 +37427,36 @@ class WorkspaceStore:
                         transition_body["capture_coverage_entry_count"] = (
                             coverage_commitment.entry_count
                         )
+                    # Native temporal indexing advances on every actual Store
+                    # cut, including this authority-only empty scientific delta.
+                    # Keep the same compound transaction and late finalization
+                    # owner as ordinary writes; no separate native publication.
+                    connection.execute(
+                        "INSERT INTO project_commit(commit_no,project_id,root_digest,canonical_authority_digest,"
+                        "transition_head_digest,command_id,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                        (commit_no, self.project_id, "0" * 64, target_authority_payload.sha256,
+                         "0" * 64, command_id, _ADMITTED_RESULT_REBIND_ACTOR, now),
+                    )
+                    owner_content_index = None
+                    previous_descriptor = None
                     if int(metadata["schema_version"]) in {12, 13}:
-                        transition_body["owner_content_index"] = dict(
-                            _owner_content_binding_at_cut(
-                                connection, project_id=self.project_id,
-                                source_project_commit=current_commit,
-                            )["owner_content_index"]
-                        )
+                        previous_descriptor = dict(_owner_content_binding_at_cut(
+                            connection, project_id=self.project_id,
+                            source_project_commit=current_commit)["owner_content_index"])
+                        descriptor = previous_descriptor
+                        from .native_store import is_native_descriptor
+                        if is_native_descriptor(previous_descriptor):
+                            from .owner_content_access import _index, apply_owner_content_delta, OwnerContentDelta
+                            owner_content_index = _index(connection, previous_descriptor)
+                            owner_content_scope.enter_context(owner_content_index.operation())
+                            descriptor = apply_owner_content_delta(connection, descriptor=previous_descriptor,
+                                delta=OwnerContentDelta(), update_lifetime=False, index=owner_content_index)
+                        transition_body["owner_content_index"] = dict(descriptor)
                     transition_digest = _digest(
                         canonical_json_bytes(transition_body)
                     )
-                    connection.execute(
-                        "INSERT INTO project_commit("
-                        "commit_no, project_id, root_digest, canonical_authority_digest, "
-                        "transition_head_digest, command_id, created_by, created_at"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            commit_no,
-                            self.project_id,
-                            "0" * 64,
-                            target_authority_payload.sha256,
-                            transition_digest,
-                            command_id,
-                            _ADMITTED_RESULT_REBIND_ACTOR,
-                            now,
-                        ),
-                    )
+                    connection.execute("UPDATE project_commit SET transition_head_digest=? WHERE commit_no=?",
+                        (transition_digest, commit_no))
                     root_digest = self._head_root_digest(
                         connection,
                         canonical_authority_digest=target_authority_payload.sha256,
@@ -37272,6 +37577,8 @@ class WorkspaceStore:
                         ),
                         cas=cas,
                     )
+                    if owner_content_index is not None:
+                        owner_content_index.retire_previous_root(previous_descriptor)
                     if int(metadata["root_digest_version"]) == 6:
                         self._verify_current_boundary(connection)
                     connection.execute("ROLLBACK" if dry_run else "COMMIT")
@@ -37310,15 +37617,30 @@ class WorkspaceStore:
             target_canonical_authority_digest=str(
                 stored["target_canonical_authority_digest"]
             ),
-            predecessor_checkpoint_ref=str(
-                stored["predecessor_checkpoint_ref"]
-            ),
+            predecessor_checkpoint_ref=stored.get("predecessor_checkpoint_ref"),
+            predecessor_cut=stored.get("predecessor_cut"),
             project_commit=outcome.project_commit,
             root_digest=outcome.root_digest,
             transition_digest=outcome.transition_digest,
             idempotent=outcome.replayed,
             successor_admitted=bool(stored["successor_admitted"]),
         )
+
+    def read_participant_closeout(self, mission_id: str) -> Mapping[str, Any] | None:
+        """Current end-stage identity and semantic terminal, without runtime admission."""
+        from .mission_organization import closeout_admitted_result_digest
+        mission_id = _require_text(mission_id, "mission_id")
+        with self._connection(read_only=True) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            self._verify_current_boundary(connection)
+            admitted = _current_admitted_result_from_connection(connection, project_id=self.project_id,
+                mission_id=mission_id, cas=EvidenceCAS(self.paths))
+            if admitted is None:
+                return None
+            return deep_freeze({"admitted_result": deep_thaw(admitted["admitted_result"]),
+                "admitted_result_digest": closeout_admitted_result_digest(admitted["admitted_result"]),
+                "closeout_terminal": _participant_closeout_terminal(connection, mission_id)})
 
     def read_admitted_result(self, mission_id: str) -> Mapping[str, Any] | None:
         """Read canonical RH truth only from the exact current rebind boundary."""
@@ -47021,7 +47343,11 @@ class WorkspaceStore:
                             ("row_digest",) if spec.stored_row_digest else ()
                         )
                         columns_sql = ", ".join(persisted_columns)
-                        if table is AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD:
+                        if table is AuxiliaryTable.MISSION_ORGANIZATION_HEAD:
+                            stored = _organization_head_at_journal(
+                                connection, journal=validated_journal, primary_key=primary_key,
+                            )
+                        elif table is AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD:
                             stored = _annotation_head_at_journal(
                                 connection, journal_index=journal_index, journal=validated_journal,
                                 annotation_id=str(primary_key["annotation_id"]),
@@ -47300,9 +47626,10 @@ class WorkspaceStore:
                         decision_ref = rebind_authorization[
                             "admitted_result"
                         ]["admission_decision_ref"]
-                        checkpoint_ref = rebind_authorization[
-                            "predecessor_checkpoint_ref"
-                        ]
+                        participant_rebind = rebind_authorization["contract"] == _PARTICIPANT_ADMITTED_RESULT_REBIND_CONTRACT
+                        predecessor_key = "predecessor_cut" if participant_rebind else "predecessor_checkpoint_ref"
+                        expected_predecessor = (deep_thaw(rebind_authorization[predecessor_key])
+                            if participant_rebind else rebind_authorization[predecessor_key]["checkpoint_id"])
                         if (
                             root_digest_version not in {5, 6}
                             or str(journal_row["actor"])
@@ -47318,11 +47645,12 @@ class WorkspaceStore:
                                 "admission_decision_ref",
                                 "source_canonical_authority_digest",
                                 "target_canonical_authority_digest",
-                                "predecessor_checkpoint_ref",
+                                predecessor_key,
                                 "successor_admitted",
                             }
                             or rebind_result.get("schema_version")
-                            != "mathematical_research.admitted_result_rebind_result.v1"
+                            != ("mathematical_research.admitted_result_rebind_result.v2" if participant_rebind
+                                else "mathematical_research.admitted_result_rebind_result.v1")
                             or rebind_result.get("mission_id")
                             != rebind_authorization["mission_id"]
                             or rebind_result.get("project_id") != self.project_id
@@ -47341,8 +47669,7 @@ class WorkspaceStore:
                                 "target_canonical_authority_digest"
                             )
                             != historical_authority
-                            or rebind_result.get("predecessor_checkpoint_ref")
-                            != checkpoint_ref["checkpoint_id"]
+                            or rebind_result.get(predecessor_key) != expected_predecessor
                             or rebind_result.get("successor_admitted") is not False
                         ):
                             raise WorkspaceIntegrityError(

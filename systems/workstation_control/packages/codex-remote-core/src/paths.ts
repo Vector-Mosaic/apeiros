@@ -2,11 +2,18 @@ function normalizeSeparators(value: string): string {
   return value.replace(/\//g, '\\')
 }
 
+function isWindowsPath(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('\\\\')
+}
+
 export function normalizeWorkspacePath(value: string | null | undefined): string | null {
   if (!value) {
     return null
   }
 
+  // Native thread cwd is a host path, not a Windows-shaped display string.
+  // Do not case-fold POSIX paths or turn their separators into backslashes.
+  if (!isWindowsPath(value)) return value.replace(/\/+$/, '') || '/'
   let normalized = normalizeSeparators(value.trim())
   if (normalized.startsWith('\\\\?\\')) {
     normalized = normalized.slice(4)
@@ -22,7 +29,7 @@ export function normalizeWorkspacePath(value: string | null | undefined): string
 
 export function toComparableWorkspacePath(value: string | null | undefined): string | null {
   const normalized = normalizeWorkspacePath(value)
-  return normalized ? normalized.toLowerCase() : null
+  return normalized ? (isWindowsPath(normalized) ? normalized.toLowerCase() : normalized) : null
 }
 
 export function matchesWorkspaceRoot(candidate: string | null | undefined, workspaceRoot: string): boolean {

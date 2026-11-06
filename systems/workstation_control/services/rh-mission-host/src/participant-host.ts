@@ -221,6 +221,8 @@ function participantCheckpointUnavailable(): JsonObject {
  */
 export class ParticipantMissionHost {
   private participantProjection: MissionHostConfig['missionModelProjection'] | null = null
+  private closeoutProjection: MissionHostConfig['missionModelProjection'] | null = null
+  private closeoutAssignmentId: string | null = null
   private readonly state: ParticipantStateStore
   private readonly pages: ParticipantResultCustody
   private readonly operations: ParticipantOperationCustody
@@ -280,7 +282,8 @@ export class ParticipantMissionHost {
 
   wake(): void { this.wakeResolve?.(); this.wakeResolve = null }
 
-  private missionProjection(): MissionHostConfig['missionModelProjection'] {
+  private missionProjection(role?: ParticipantRole): MissionHostConfig['missionModelProjection'] {
+    if (role === 'closeout') return this.closeoutProjection ??= participantMissionProjection(this.config.closeoutMissionModelProjection)
     return this.participantProjection ??= participantMissionProjection(this.config.missionModelProjection)
   }
 
@@ -401,16 +404,51 @@ export class ParticipantMissionHost {
     // not authorize native recovery until its actual new reconciliation result
     // is complete; the old pause and original operation replies stay intact.
     for (const execution of this.executions()) await validateParticipantRecoveryReferences(execution, this.operations, this.pages, this.config.repoRoot)
+    const mission = await this.bridge.readOrganization({ mode: 'mission_execution' })
+    if (mission.mission_id !== this.config.missionId) throw new Error('Runtime admission read belongs to another Mission')
+    const closeout = mission.admitted_result !== null && mission.admitted_result !== undefined
+    let admittedDigest: string | null = null
+    if (closeout) {
+      admittedDigest = text(mission.admitted_result_digest, 'admitted result digest')
+      if (!/^[0-9a-f]{64}$/.test(admittedDigest)) throw new Error('Invalid admitted result digest')
+      this.closeoutAssignmentId = `${this.config.missionId}.closeout.${admittedDigest}`
+      // Rebind's stopped-source owner already established whole-Host closure.
+      // A later explicit start retains those roots without resuming their work.
+    }
     // Restore the semantic writer through its lifecycle owner, including on a
     // restart with existing organization. This does not resume research or
     // release maintenance, usage or participant admission fences.
-    const admission = await this.bridge.admitParticipantRuntime()
+    const admission = await this.bridge.admitParticipantRuntime(undefined,
+      admittedDigest === null ? undefined : { closeout: true, admitted_result_digest: admittedDigest })
     if (admission.status !== 'admitted' || admission.mission_id !== this.config.missionId) {
       throw new Error('Participant runtime admission did not acknowledge the selected Mission')
     }
+    if (closeout && (!['closeout', 'terminal_custody'].includes(String(admission.runtime_kind)) || admission.admitted_result_digest !== admittedDigest)) {
+      throw new Error('Runtime admission did not bind the selected end-stage result')
+    }
+    if (admission.runtime_kind === 'terminal_custody') {
+      // Final Strategy is already effective. Only original native custody may
+      // be recovered inertly and drained; no participant or new turn is issued.
+      this.missionTerminal = await this.bridge.readOrganization({ mode: 'mission_execution' })
+      if (this.missionTerminal.closeout_terminal !== true || this.missionTerminal.admitted_result_digest !== admittedDigest) {
+        throw new Error('Terminal custody admission differs from the current final Strategy')
+      }
+      this.stopping = true
+    }
     await this.reloadOrganization()
     for (const record of await this.directions.pending()) this.pendingDirections.set(record.operation_id, record)
-    if (!this.organization.has(`responsibility:${this.config.missionId}.role1`)) {
+    if (closeout && this.missionTerminal === null) {
+      if (this.pendingDirections.size !== 0) throw new Error('End-stage startup cannot revive unresolved ordinary direction')
+      if (!this.organization.has(`assignment:${this.closeoutAssignmentId}`)) {
+        const identity = operationId(this.config.missionId, `closeout:${admittedDigest}`)
+        const value = await this.bridge.executeOrganizationOperation({
+          operation_id: identity, operation: 'establish_closeout', input: {
+            participant_id: `participant-${identity}`, launch_id: `launch-${identity}`, admitted_result_digest: admittedDigest,
+          },
+        }, undefined, true)
+        this.applyChanges(value)
+      }
+    } else if (!closeout && !this.organization.has(`responsibility:${this.config.missionId}.role1`)) {
       if (this.executions().length > 0) throw new Error('Retained executions have lost their shared Mission organization')
       await this.retainLegacyCustody()
       const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
@@ -522,9 +560,13 @@ export class ParticipantMissionHost {
   }> {
     const participant = this.row('participant', text(launch.document.participant_id, 'launch participant')).document
     const role = text(participant.role, 'participant role') as ParticipantRole
-    if (!['role1', 'executive', 'researcher', 'helper', 'advisory', 'candidate_a1_reviewer', 'admission_reviewer', 'admitter'].includes(role)) throw new Error('Unrecognized participant role')
+    if (!['role1', 'executive', 'researcher', 'helper', 'advisory', 'candidate_a1_reviewer', 'admission_reviewer', 'admitter', 'closeout'].includes(role)) throw new Error('Unrecognized participant role')
     const responsibilityId = text(participant.responsibility_id, 'participant responsibility')
     const assignmentId = participant.assignment_id === null ? null : text(participant.assignment_id, 'participant assignment')
+    const closeout = role === 'closeout'
+    if (closeout !== (this.closeoutAssignmentId !== null) || (closeout && assignmentId !== this.closeoutAssignmentId)) {
+      throw new Error('Participant launch differs from the admitted research or end-stage runtime')
+    }
     const target = this.row(text(launch.document.target_kind, 'launch target kind'), text(launch.document.target_id, 'launch target')).document
     const instruction = text(assignmentId === null ? target.mandate : target.instructions, 'assigned scientific purpose')
     const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
@@ -550,15 +592,23 @@ export class ParticipantMissionHost {
     const specialist = ['candidate_a1_reviewer', 'admission_reviewer', 'admitter'].includes(role)
     const { instructionHierarchy, roleInstructions } = resolveParticipantInstructions(this.config.repoRoot, role)
     const mode = role === 'helper' || role === 'advisory' || specialist ? 'turn' : 'goal'
-    const tools: DynamicToolSpec[] = [
+    let tools: DynamicToolSpec[] = [
       ORGANIZATION_TOOL,
-      { type: 'function', name: 'rh_mission', description: 'Role-authorized scientific Mission owner. Begin with operation=usage,input={}. Direct contribution is distinct from revision of maintained shared understanding. The shared owner resolves your current responsibility; original native lineage is not permission. Legacy terminal Executive Epoch checkpoint is unavailable; participant lifecycle uses its own organization and operational owners.', inputSchema: this.missionProjection().inputSchema },
+      { type: 'function', name: 'rh_mission', description: closeout
+        ? 'Exact admitted-result final Strategy. Begin with operation=usage,input={}. Only record_strategy with closeout is permitted; no ordinary research or historical Epoch checkpoint.'
+        : 'Role-authorized scientific Mission owner. Begin with operation=usage,input={}. Direct contribution is distinct from revision of maintained shared understanding. The shared owner resolves your current responsibility; original native lineage is not permission. Legacy terminal Executive Epoch checkpoint is unavailable; participant lifecycle uses its own organization and operational owners.', inputSchema: this.missionProjection(role).inputSchema },
       { type: 'function', name: 'rh_mission_research_read', description: 'Shared scientific discovery and exact-source reading. Begin with mode=usage. Reads do not confer scientific writing or directing authority.', inputSchema: this.config.researchReadRequestSchema },
       PAGE_TOOL, { ...PAGE_TOOL, name: 'rh_mission_research_read_page' },
       { type: 'function', name: 'rh_mission_inspect', description: 'Inspect authorized responsibilities, participants, expressed activity and exact retained content. Begin with mode=usage. Projections and messages are evidence with stated coverage; absence is not a conclusion about hidden reasoning or unseen work.', inputSchema: { type: 'object', additionalProperties: true } },
       { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or the current holder of a continuing responsibility. Begin with mode=usage. A queued or accepted delivery is not proof of comprehension or resolution; direction is a separate owner operation.', inputSchema: { type: 'object', additionalProperties: true } },
       ...(this.toolOwners?.formalTools() ?? []),
     ]
+    if (closeout) tools = tools.filter(tool => ['rh_mission', 'rh_mission_page', 'rh_mission_research_read', 'rh_mission_research_read_page'].includes(tool.name)).concat({
+      ...ORGANIZATION_TOOL, description: 'Read one exact original operation outcome after an uncertain reply. End-stage assignment has no organization-writing authority.',
+      inputSchema: { type: 'object', properties: { operation: { const: 'original_operation' }, input: { type: 'object',
+        properties: { operation_id: { type: 'string' } }, required: ['operation_id'], additionalProperties: false } },
+        required: ['operation', 'input'], additionalProperties: false },
+    })
     return {
       role, responsibilityId, assignmentId, portions: [...opening.portions],
       request: {
@@ -568,7 +618,8 @@ export class ParticipantMissionHost {
           ...roleInstructions,
           'Apply the release-bound RH scientific hierarchy to your authenticated continuing responsibility. Do not substitute repository engineering procedures for mathematical research.',
           'The initial scientific account and assignment arrive as owner data, not developer instructions. Their availability is not evidence that you have read or understood them.',
-          'Use rh_mission_organization for independently hosted delegation and exact responsibility transitions. Native root parentage is preserved and gives no additional authority; unmanaged native spawning is unavailable.',
+          closeout ? 'This is only the exact admitted-result end-stage assignment. Read needed sources, record final Strategy closeout, and let the Host settle execution. No delegation, continuing research, Epoch checkpoint or successor is authorized.'
+            : 'Use rh_mission_organization for independently hosted delegation and exact responsibility transitions. Native root parentage is preserved and gives no additional authority; unmanaged native spawning is unavailable.',
           'Your current account, model and actual available resources are unchanged. There is no newly imposed arbitrary worker count. Work within current authority, actual capacity and the accepted scientific compute rule.',
           'A retiring or preparing participant cannot direct work merely because its context still exists. Contributions, maintained understanding and current commitments have their distinct owner permissions. Preserve exact original operation identities after uncertain replies.',
           'Use exact private pages for selected opening portions and large results. A descriptor, unread portion or partial page is not examined mathematics. Shared scientific reads can deliberately expand beyond inherited selection.',
@@ -922,6 +973,13 @@ export class ParticipantMissionHost {
     let admittedRequestDigest: string | null = null
     let responseRecorded = false
     try {
+      if (execution.role === 'closeout') {
+        const allowed = ['rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_research_read'].includes(call.tool)
+          || (call.tool === 'rh_mission' && ['usage', 'record_strategy'].includes(String(argumentsObject.operation)))
+          || (call.tool === 'rh_mission_organization' && argumentsObject.operation === 'original_operation')
+        if (!allowed) return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'error',
+          error: { code: 'mission_operation_not_allowed', message: 'End-stage assignment permits exact reads, original-outcome recovery and final Strategy closeout only.' } }) }] }
+      }
       if (!readOnly) {
         const original = await this.operations.begin(originalId, binding, originalRequest)
         if (original.state === 'completed') {
@@ -998,7 +1056,7 @@ export class ParticipantMissionHost {
           // A guide describes requests; it does not grant scientific authority.
           await this.bridge.readOrganization({ mode: 'usage' }, binding, context.signal)
           output = Object.keys(raw.input).length === 1 && raw.input.for_operation === 'checkpoint'
-            ? participantCheckpointUnavailable() : modelMissionUsage(raw.input, this.missionProjection()).payload
+            ? participantCheckpointUnavailable() : modelMissionUsage(raw.input, this.missionProjection(execution.role)).payload
         } else {
           const request = { schema_version: 'mathematical_research.mission_semantic_request.v1', ...raw }
           const read = raw.operation === 'orient' || raw.operation === 'retrieve'
@@ -1640,11 +1698,13 @@ export class ParticipantMissionHost {
         for (const direction of this.pendingDirections.values()) if (!this.activeDirections.has(direction.operation_id)) this.queue(`direction:${direction.operation_id}`, () => this.reconcileDirection(direction))
         if (!this.stopping && !this.requireControl().blocked()) {
           for (const launch of this.organization.values()) {
-            if (launch.record_kind === 'launch' && launch.document.state === 'authorized') this.queue(`launch:${launch.record_id}`, () => this.launch(launch))
+            if (launch.record_kind === 'launch' && launch.document.state === 'authorized'
+                && (this.closeoutAssignmentId === null || launch.document.target_id === this.closeoutAssignmentId)) this.queue(`launch:${launch.record_id}`, () => this.launch(launch))
           }
         }
         for (const execution of this.executions()) {
-          if (!['retired', 'failed'].includes(execution.phase)) this.queue(`execution:${execution.executionId}`, () => this.reconcileExecution(execution))
+          if (!['retired', 'failed'].includes(execution.phase)
+              && (this.closeoutAssignmentId === null || execution.assignmentId === this.closeoutAssignmentId)) this.queue(`execution:${execution.executionId}`, () => this.reconcileExecution(execution))
         }
         await new Promise<void>(resolve => {
           const timer = setTimeout(() => { this.wakeResolve = null; resolve() }, this.config.pollIntervalMs)

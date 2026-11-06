@@ -318,7 +318,7 @@ class RhAdmissionCliTests(unittest.TestCase):
         no_arg = self._run()
         self.assertEqual(no_arg.returncode, 0, no_arg.stderr)
         self.assertIn(
-            "verbs: usage, write-canonical-result, rebind-canonical-result",
+            "verbs: usage, read-inactive, write-canonical-result, rebind-canonical-result",
             no_arg.stdout,
         )
 
@@ -329,7 +329,7 @@ class RhAdmissionCliTests(unittest.TestCase):
         self.assertEqual(payload["tool_id"], TOOL.TOOL_ID)
         self.assertEqual(
             [item["name"] for item in payload["verbs"]],
-            ["usage", "write-canonical-result", "rebind-canonical-result"],
+            ["usage", "read-inactive", "write-canonical-result", "rebind-canonical-result"],
         )
         self.assertFalse(payload["authority_boundary"]["decides_mathematics"])
         self.assertFalse(payload["authority_boundary"]["admits_successor"])

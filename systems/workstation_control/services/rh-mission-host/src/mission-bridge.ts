@@ -381,7 +381,7 @@ export interface ParticipantMissionOwnerBridge extends MissionOwnerBridge {
   openParticipantAdmissionCase(request: unknown, binding: ParticipantBinding, signal?: AbortSignal, operationId?: string): Promise<JsonObject>
   executeParticipantFormalAttempt(request: FormalAttemptRequest, binding: ParticipantBinding, signal?: AbortSignal, operationId?: string): Promise<JsonObject>
   /** Private Host lifecycle admission; never a participant-authored operation. */
-  admitParticipantRuntime(signal?: AbortSignal): Promise<JsonObject>
+  admitParticipantRuntime(signal?: AbortSignal, options?: { closeout: true; admitted_result_digest: string }): Promise<JsonObject>
   readOrganization(request: OrganizationReadRequest, binding?: ParticipantBinding, signal?: AbortSignal): Promise<JsonObject>
   executeOrganizationOperation(request: OrganizationOperationRequest, binding?: ParticipantBinding, hostAction?: boolean, signal?: AbortSignal): Promise<JsonObject>
   originalOrganizationInvocation(operationId: string): Promise<OriginalOrganizationInvocation>
@@ -2067,8 +2067,8 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
     }
   }
 
-  admitParticipantRuntime(signal?: AbortSignal): Promise<JsonObject> {
-    return this.invoke('admit_participant_runtime', {}, signal)
+  admitParticipantRuntime(signal?: AbortSignal, options?: { closeout: true; admitted_result_digest: string }): Promise<JsonObject> {
+    return this.invoke('admit_participant_runtime', options ?? {}, signal)
   }
 
   readOrganization(request: OrganizationReadRequest, binding?: ParticipantBinding, signal?: AbortSignal): Promise<JsonObject> {

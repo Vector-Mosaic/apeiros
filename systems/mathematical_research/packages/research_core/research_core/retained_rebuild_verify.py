@@ -1458,7 +1458,10 @@ def audit_sources(index, sources: Iterable, *, workspace_connection=None):
                 graph = RetainedGraphVerifier(db, {name: binding[name] for name in (
                     "request_sha256", "target_descriptor", "project_id", "target_cut")})
                 while not graph.progress()["complete_graph"]:
-                    graph.step(index)
+                    # Use the existing bounded row batch. The default single
+                    # unit is a caller checkpoint primitive, not a full-audit
+                    # batch: it decodes a native temporal page for every row.
+                    graph.step(index, max_units=128, limit=128)
             except GraphVerificationError as error:
                 raise VerificationError(str(error)) from None
             while not verifier.progress()["relation_done"]:

@@ -122,9 +122,10 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
         self.assertTrue(loaded.ok, loaded.failure)
         assert loaded.value is not None
         self.canonical_snapshot = loaded.value
+        project_id = getattr(self, "commissioning_project_id", None) or "project.rh"
         self.store = WorkspaceStore.initialize_direct_mission_workspace(
             WorkspacePaths.from_root(Path(self.temporary.name) / "workspace"),
-            project_id="project.rh",
+            project_id=project_id,
             canonical_snapshot=self.canonical_snapshot,
             actor="successor-writer-test",
         )
@@ -140,7 +141,7 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
             expected_canonical_authority_digest=self.authority_digest,
         )
         self.store.initialize_direct_mission_genesis(
-            _direct_genesis_fixture(mission_id=self.mission_id),
+            _direct_genesis_fixture(project_id=project_id, mission_id=self.mission_id),
             mission_id=self.mission_id,
             canonical_snapshot=self.canonical_snapshot,
             lease=self.lease,

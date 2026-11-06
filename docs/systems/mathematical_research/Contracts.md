@@ -1176,10 +1176,13 @@ The Host names that plane explicitly. Active-root-only
 existing direct children and role. The assigned child receives
 `rh_mission_admission` (`usage`, `retrieve`, `submit`) alongside the default
 shared research reader; `rh_mission_admission_page` continues only that caller's
-large formal result. The
-closeout successor omits all four Admission aliases and receives only the root
-`rh_mission` projection for `record_strategy` and `checkpoint` plus its bound
-page continuation.
+large formal result. Closeout omits all four Admission aliases. The historical
+Executive-Epoch successor receives the root `rh_mission` projection for
+`record_strategy` and `checkpoint` plus its bound page continuation. The current
+participant end-stage assignment receives only final `record_strategy`, shared
+scientific reads and their page continuations, and exact original-operation
+recovery. It receives no historical checkpoint, organization mutation,
+communication, attention, execution-input or execution-control permission.
 
 Only a role-disjoint `authorize_exact_delta` Admission Decision may authorize
 one exact atomic internal canonical delta. The exclusive mechanical writer must
@@ -1192,13 +1195,35 @@ A rejecting Decision never enters this writer path. Keeping this effect behind
 the inactive operator-mediated controller boundary is intentional.
 
 After that delta is committed into one exact release, the retained Mission may
-be rebound only while fully inactive at its latest durable checkpoint, with no
-active epoch, runtime owner, pending stop, or already-admitted successor. The
-Store verifies exact source/target canonical authority and the same Decision,
-performs one idempotent authority rebind, and admits no successor. A later
-explicit start creates one same-Mission closeout-only successor. The canonical
-result warrants final Strategy closeout and checkpoint; closeout contributes no
-evidence to Admission, and no later research successor is admitted. Canonical
+be rebound only while fully inactive, with no active epoch, runtime owner,
+pending stop or already-admitted successor. Historical Executive-Epoch Missions
+retain the v1 latest-durable-checkpoint boundary. Current participant Missions
+use the v2 authenticated Store cut `{project_commit, root_digest,
+canonical_authority_digest, source_root_identity}` under the actual Host runtime
+lease, achieved participant quiescence and settled source dependencies. This
+cut does not create or relabel a historical checkpoint. A disabled terminal
+failed service with no process or cgroup descendants is inactive; resetting its
+failure is neither required nor authority.
+
+The Store verifies exact source/target canonical authority, original cut and
+same persisted role-disjoint Decision/Case/Review, performs one idempotent
+authority rebind and admits no successor. The durable authorization and original
+request bind that cut; journal verification preserves it after reopening or an
+authorized Store relocation. Ordinary participant startup and new research
+effects are unavailable after canonical result. Reconciliation of original
+effects and retained custody keep their own authority.
+
+A later explicit start must admit one same-Mission end-stage assignment under
+that result's authority, with only final Strategy closeout and its durable
+terminal recording. The exact canonical-result digest identifies that bounded
+assignment; only the original service principal may claim the quiesced writer
+chain preserved by rebind. It does not inherit or replace Role1. The final
+Strategy is the semantic stop. An explicit exact-digest terminal-custody restart
+may drain and reconcile existing original execution observations, but cannot
+establish an assignment, dispatch, resume research or author another Strategy.
+It is not a continuing strategic role or a revived Executive Epoch. Historical v1 closeout retains its actual Strategy/checkpoint
+protocol. Closeout contributes no evidence to Admission, and no later research
+successor is admitted. Canonical
 proof status and public disclosure remain different effects. No Mission
 operation, MCP call, Candidate/A1 fact, review consensus, verification target,
 remote receipt, formal Attempt, operator checkpoint, closeout, or rebind

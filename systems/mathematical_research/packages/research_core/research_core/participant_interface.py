@@ -18,7 +18,8 @@ from .research_model import deep_thaw
 
 
 class ParticipantMissionInterfaceMixin:
-    def admit_participant_runtime(self) -> Mapping[str, Any]:
+    def admit_participant_runtime(self, *, closeout: bool = False,
+                                  admitted_result_digest: str | None = None) -> Mapping[str, Any]:
         """Admit the trusted Host's continuing runtime, not participant science.
 
         The private Host bridge calls this while holding its runtime exclusion,
@@ -32,6 +33,7 @@ class ParticipantMissionInterfaceMixin:
             mission_id=self._mission_id,
             principal_attestation=attest_current_principal(),
             expected_canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            closeout=closeout, admitted_result_digest=admitted_result_digest,
         )
 
     def issue_participant_formal_grant(self, request: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -96,13 +98,19 @@ class ParticipantMissionInterfaceMixin:
 
     def _participant_authority_in_snapshot(self, binding: Mapping[str, Any], *, custody: bool = False) -> ParticipantAuthority:
         """Resolve current authority within the caller's held read snapshot."""
-        from .mission_organization import authorize_participant, authorize_participant_custody
+        from .mission_organization import authorize_participant, authorize_participant_custody, authorize_closeout
         trusted = validated_participant_binding(binding)
         mission = self._require_mission()
         if not custody and (mission["lifecycle"] != "active" or mission["effective"] is not True):
             raise ValueError("Mission is fenced or no longer effective")
-        resolver = authorize_participant_custody if custody else authorize_participant
-        authorization = resolver(self._organization_state(), trusted)
+        closeout = None if custody else self._store.read_participant_closeout(self._mission_id)
+        if closeout is not None:
+            if closeout["closeout_terminal"]:
+                raise ValueError("Final Strategy closeout is terminal; only original custody and effect recovery remain")
+            authorization = authorize_closeout(self._organization_state(), trusted, closeout["admitted_result"])
+        else:
+            resolver = authorize_participant_custody if custody else authorize_participant
+            authorization = resolver(self._organization_state(), trusted)
         metadata = self._store.read_metadata()
         return issue_participant_authority(
             project_id=self.project_id, root_identity=str(metadata["root_identity"]),
@@ -132,7 +140,8 @@ class ParticipantMissionInterfaceMixin:
             from .mission_organization import derive_organization_operation
             with self._store.direct_recovery_read_scope():
                 self._participant_authority_in_snapshot(binding)
-                proposed = derive_organization_operation(self._organization_state(), request["request"], binding=binding)
+                proposed = derive_organization_operation(self._organization_state(), request["request"], binding=binding,
+                    admitted_result=self._store.read_admitted_result(self._mission_id))
                 return {"mission_id": self._mission_id, "state": "proposed_only",
                         "operation_id": request["request"]["operation_id"],
                         "operation": request["request"]["operation"],
@@ -152,11 +161,14 @@ class ParticipantMissionInterfaceMixin:
                 mission = self._read_recovery_owner_revision(kind="mission", identity=self._mission_id,
                                                             revision=int(mission_ref["revision"]))
                 strategy = current_strategy_in_snapshot(self, mission)
+                closeout = self._store.read_participant_closeout(self._mission_id)
                 return {"mission_id": self._mission_id, "project_commit": metadata["current_project_commit"],
                         "effective": mission["document"]["effective"], "lifecycle": mission["document"]["lifecycle"],
                         "mission_ref": deep_thaw(mission_ref), "strategy_ref": deep_thaw(strategy.to_reference()),
                         "mission_continuation": strategy.record.document["mission_continuation"],
-                        "admitted_result": deep_thaw(self._store.read_admitted_result(self._mission_id))}
+                        "admitted_result": None if closeout is None else deep_thaw(closeout["admitted_result"]),
+                        "admitted_result_digest": None if closeout is None else closeout["admitted_result_digest"],
+                        "closeout_terminal": False if closeout is None else closeout["closeout_terminal"]}
         if "request" in request:
             raise ValueError("nested operation request belongs only to operation preflight")
         if mode == "authorize_execution_control":

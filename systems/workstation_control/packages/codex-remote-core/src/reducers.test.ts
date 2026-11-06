@@ -19,6 +19,13 @@ test('matches workspace roots across normalized Windows path variants', () => {
   assert.equal(matchesWorkspaceRoot('\\\\?\\C:\\dev\\Automated_Trading_Software', 'C:/dev/Automated_Trading_Software'), true)
 })
 
+test('native POSIX thread paths retain separators, case and significant whitespace', () => {
+  assert.equal(matchesWorkspaceRoot('/data/Repo', '/data/repo'), false)
+  assert.equal(matchesWorkspaceRoot('/data/Repo ', '/data/Repo'), false)
+  assert.equal(matchesWorkspaceRoot('/', '/'), true)
+  assert.equal(toThreadSummary({ id: 'native-linux', cwd: '/data/Repo' }).cwd, '/data/Repo')
+})
+
 test('reduces completed turns into done', () => {
   const summary = toThreadSummary({
     id: 'thread-1',

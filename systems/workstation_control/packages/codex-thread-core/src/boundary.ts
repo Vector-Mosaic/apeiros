@@ -91,7 +91,7 @@ export interface CodexBoundary {
   getReadyReason(): string | null
   sanityCheck(signal?: AbortSignal): Promise<void>
   listThreads(): Promise<CodexRawThreadSummary[]>
-  readThread(threadId: string): Promise<CodexRawThreadReadResult>
+  readThread(threadId: string, includeTurns?: boolean): Promise<CodexRawThreadReadResult>
   resumeThread(threadId: string): Promise<void>
   createThread(prompt: string): Promise<CreateThreadResponse>
   submitPrompt(threadId: string, prompt: string): Promise<SubmitPromptResponse>
@@ -558,6 +558,8 @@ export interface CodexGoalEpochBoundary {
 
 export type CodexAppServerBoundaryOptions = {
   restartOnUnexpectedExit?: boolean
+  /** Process/config cwd only; never replaces a thread's selected workspace. */
+  appServerCwd?: string
   goalPolicy?: GoalProcessConfig
   dynamicToolHandler?: (
     call: DynamicToolCall,
@@ -2151,7 +2153,10 @@ export class CodexAppServerBoundary
     const normalizedGoalPolicy = this.options.goalPolicy
       ? normalizeGoalProcessConfig(this.options.goalPolicy, this.workspaceRoot)
       : null
-    const appServerCwd = normalizedGoalPolicy?.appServerCwd ?? this.workspaceRoot
+    if (this.options.appServerCwd !== undefined && (!path.isAbsolute(this.options.appServerCwd) || this.options.goalPolicy)) {
+      throw new Error('appServerCwd must be absolute and cannot override the Goal policy owner')
+    }
+    const appServerCwd = normalizedGoalPolicy?.appServerCwd ?? this.options.appServerCwd ?? this.workspaceRoot
     if (normalizedGoalPolicy) {
       assertConfigIsolatedDirectory(appServerCwd, 'goalPolicy.appServerCwd')
       assertConfigIsolatedDirectory(this.workspaceRoot, 'Goal workspace root')
@@ -6994,10 +6999,10 @@ export class CodexAppServerBoundary
     }
   }
 
-  async readThread(threadId: string): Promise<CodexRawThreadReadResult> {
+  async readThread(threadId: string, includeTurns = true): Promise<CodexRawThreadReadResult> {
     await this.ensureReady()
     return coerceThreadReadResult(
-      await this.request('thread/read', { threadId, includeTurns: true }),
+      await this.request('thread/read', { threadId, includeTurns }),
     )
   }
 

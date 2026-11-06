@@ -162,6 +162,19 @@ class ParticipantBridgeCliTests(unittest.TestCase):
         self.assertEqual(opened.call_count, 2)
         self.assertEqual(method.call_args_list, [call(), call()])
 
+    def test_explicit_end_stage_admission_preserves_exact_result_and_owner_refusal(self):
+        payload = {"closeout": True, "admitted_result_digest": "c" * 64}
+        self.assertEqual(_parse("admit_participant_runtime", payload), ("admit_participant_runtime", payload))
+        method = Mock(return_value={"runtime_kind": "terminal_custody"})
+        with patch.object(TOOL.MissionInterface, "open", return_value=SimpleNamespace(admit_participant_runtime=method)):
+            self.assertEqual(_dispatch("admit_participant_runtime", payload), {"runtime_kind": "terminal_custody"})
+        method.assert_called_once_with(**payload)
+        for invalid in ({"closeout": True}, {"closeout": "true", "admitted_result_digest": "c" * 64},
+                        {"admitted_result_digest": "c" * 64}, {"closeout": False, "admitted_result_digest": "c" * 64},
+                        {"closeout": True, "admitted_result_digest": "other"}):
+            with self.subTest(invalid=invalid), self.assertRaises(TOOL.MissionInterfaceError):
+                _parse("admit_participant_runtime", invalid)
+
     def test_every_participant_route_rejects_authored_or_old_epoch_authority(self):
         payloads = {
             "read_organization": {"request": {"mode": "list", "kind": "investigation"}},

@@ -17,7 +17,7 @@ export class ParticipantInstructionBindingError extends Error {
 
 const OWNER = ['docs', 'systems', 'mathematical_research', 'Instructions']
 const ROLES: readonly ParticipantRole[] = ['role1', 'executive', 'researcher', 'helper', 'advisory',
-  'candidate_a1_reviewer', 'admission_reviewer', 'admitter']
+  'candidate_a1_reviewer', 'admission_reviewer', 'admitter', 'closeout']
 
 /** One role layout for fresh scientific requests and retained source rebinding. */
 export function participantInstructionLayout(repoRoot: string, role: ParticipantRole): {
@@ -30,7 +30,7 @@ export function participantInstructionLayout(repoRoot: string, role: Participant
   const specialist = ['candidate_a1_reviewer', 'admission_reviewer', 'admitter'].includes(role)
   const authorityRoot = path.join(repoRoot, ...OWNER)
   const targetPath = executive ? path.join(authorityRoot, 'executive', role === 'role1' ? 'role1' : 'investigation') : authorityRoot
-  const inlineSources = executive ? [] : specialist ? ['Restricted_Review.md'] : role === 'helper' ? ['Helper.md']
+  const inlineSources = executive ? [] : role === 'closeout' ? ['Admitted_Result_Closeout.md'] : specialist ? ['Restricted_Review.md'] : role === 'helper' ? ['Helper.md']
     : role === 'advisory' ? ['Researcher.md', 'Grounding_Discovery_And_Capabilities.md'] : ['Researcher.md']
   return { instructionHierarchy: { authorityRoot, targetPath }, inlineSources }
 }

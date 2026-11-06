@@ -61,10 +61,16 @@ def _evidence_ref(value):
 
 
 def current_participant_admission_fixture(testcase, *, commissioning_parent=None,
-                                          commissioning_source_commit=None):
+                                          commissioning_source_commit=None,
+                                          commissioning_project_id="project.riemann_hypothesis"):
     h = organization_store_fixture(testcase, quiesced=True,
         commissioning_parent=commissioning_parent,
-        commissioning_source_commit=commissioning_source_commit)
+        commissioning_source_commit=commissioning_source_commit,
+        commissioning_project_id=commissioning_project_id)
+    # Admission applies an exact delta to this canonical project. Generic Store
+    # fixtures retain their historical project.rh default; this fixture must
+    # carry the canonical identity from creation through its genuine genesis.
+    testcase.assertEqual(h.store.project_id, h.fixture.canonical_snapshot.state["project"]["id"])
     interface = MissionInterface.open(h.store.paths.root, h.store.project_id, h.mission_id,
         canonical_snapshot=h.fixture.canonical_snapshot)
     interface.admit_participant_runtime()

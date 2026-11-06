@@ -22,6 +22,7 @@ const CONTENT: Readonly<Record<string, string>> = {
   'Researcher.md': '# Researcher instructions\nDistinguish evidence from conclusions.\n',
   'Grounding_Discovery_And_Capabilities.md': '# Discovery instructions\nRead the relevant sources.\n',
   'Restricted_Review.md': '# Review instructions\nPreserve the specified review exposure.\n',
+  'Admitted_Result_Closeout.md': '# Closeout instructions\nOnly the exact admitted-result final Strategy.\n',
 }
 
 function source(repoRoot: string, name: string): string {
@@ -120,6 +121,17 @@ test('helper instruction rebinding rewrites only the exact canonical inline-sour
   assert.deepEqual(request, original)
   assertPreserved(request, rebound)
   assert.equal(rebindParticipantInstructions(rebound, 'helper', selectedRoot), rebound)
+})
+
+test('end-stage assignment receives only common hierarchy and its closeout instructions', context => {
+  const { oldRoot, selectedRoot } = releases(context)
+  const original = resolveParticipantInstructions(oldRoot, 'closeout')
+  assert.equal(original.instructionHierarchy.targetPath, original.instructionHierarchy.authorityRoot)
+  assert.deepEqual(participantInstructionLayout(oldRoot, 'closeout').inlineSources, ['Admitted_Result_Closeout.md'])
+  const request = retainedRequest(oldRoot, 'closeout', original.roleInstructions.join('\n') + '\nExact end-stage assignment.')
+  const rebound = rebindParticipantInstructions(request, 'closeout', selectedRoot)
+  assert.ok(rebound.developerInstructions.startsWith(resolveParticipantInstructions(selectedRoot, 'closeout').roleInstructions[0]!))
+  assertPreserved(request, rebound)
 })
 
 test('instruction rebinding rejects changed inherited or inline content and changed inherited source layout', async context => {

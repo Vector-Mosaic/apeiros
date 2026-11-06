@@ -169,6 +169,25 @@ test('runtime writer admission is a private empty-payload Host action and preser
   } finally { await bridge.close(); fs.rmSync(local.root, { recursive: true, force: true }) }
 })
 
+test('explicit end-stage writer admission transmits the observed result without changing failures into retries', async () => {
+  const local = fixture()
+  const calls: JsonObject[] = []
+  const expected = { closeout: true as const, admitted_result_digest: 'c'.repeat(64) }
+  const reply = { status: 'admitted', mission_id: 'mission.rh', runtime_kind: 'terminal_custody', admitted_result_digest: expected.admitted_result_digest }
+  const bridge = new PythonMissionBridge(local.config, async (_executable, args) => {
+    calls.push(readRequest(args))
+    writeResponse(args, envelope(reply))
+    return SUCCESS
+  })
+  try {
+    assert.deepEqual(await bridge.admitParticipantRuntime(undefined, expected), reply)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0]!.action, 'admit_participant_runtime')
+    assert.deepEqual(calls[0]!.payload, expected)
+    assert.deepEqual(calls[0]!.binding, { project_id: 'project.rh', mission_id: 'mission.rh' })
+  } finally { await bridge.close(); fs.rmSync(local.root, { recursive: true, force: true }) }
+})
+
 test('participant bridge preserves scientific requests and sends only the authenticated execution binding', async () => {
   const local = fixture()
   const calls: JsonObject[] = []

@@ -474,10 +474,10 @@ In the current console, use `record_strategy` for one coherent Mission-wide judg
 must compare serious alternatives, explain selected/rejected bets, record
 causal learning from successes and failures, state creativity treatment,
 identify reconsideration/reversal/revival conditions, and choose `continue`.
-Only the closeout-only successor created after an exact admitted result records
-`closeout`; its projected operation guide exposes no ordinary continuation
-choice. When Context, Evidence, or another owner
-actually changes the decision, cite its exact reference through
+Only the exact admitted-result closeout assignment records `closeout`; the
+historical Executive-Epoch route uses its closeout-only successor. Neither
+projected operation guide exposes an ordinary continuation choice. When Context,
+Evidence, or another owner actually changes the decision, cite its exact reference through
 `causal_inputs`, `context_treatment`, and `owner_refs` as applicable. Empty
 collections remain valid when nothing was relied on; references are not filled
 for completeness.
@@ -659,11 +659,28 @@ or public state. `authorize_exact_delta` still requires exact
 exact symmetric project result bound to that Candidate and Decision; it does
 not itself mutate the canonical file.
 
-The exclusive controller applies that delta only while the retained Mission is
-inactive at its latest durable checkpoint. After the exact committed result is
-rebound, one same-Mission successor records the warranted final Strategy
-closeout. Admission creates the canonical result; the canonical result warrants
-closeout. Never use closeout as evidence for Admission or proof validity.
+The exclusive operator-mediated writer applies that delta only while the
+retained Mission is inactive at its authenticated predecessor. Current
+participants use achieved Host quiescence and the exact Store cut; the
+historical Executive-Epoch route retains its latest durable checkpoint. The
+[Admission contract](../Contracts.md#admission-canonical-mutation-and-disclosure-boundary) and
+[Host operator boundary](../../workstation_control/Operations/remote-host_RH_Mission_Host.md#complete-claim-admission-and-canonical-result-deployed-capability)
+own the actual readback, custody and canonical-effect checks.
+
+Rebinding the exact committed result admits no successor. A separate explicit
+start under the same service principal can establish one same-Mission end-stage
+assignment bound to that result's exact digest. It does not replace Role1 or
+revive ordinary research. The assignment may read the needed shared science,
+recover original operation outcomes and record the warranted final Strategy
+closeout; it cannot delegate, start calculations, contribute new research or
+invoke a historical checkpoint. Once that Strategy is effective, a later
+exact-purpose terminal-custody start can only drain and reconcile existing
+original execution, without another assignment, dispatch or Strategy. The
+historical route retains its actual closeout-only Epoch/checkpoint protocol.
+Source qualification and installed operator acceptance remain separate facts.
+
+Admission creates the canonical result; the canonical result warrants closeout.
+Never use closeout as evidence for Admission or proof validity.
 Canonical admission does not itself authorize public disclosure. Disclosure is
 a separate owner decision. A rejecting Decision never enters this operator-
 mediated writer route; preserving that exclusive effect boundary is

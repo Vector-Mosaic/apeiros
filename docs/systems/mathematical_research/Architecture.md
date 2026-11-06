@@ -2496,3 +2496,31 @@ exclusive canonical writer runs only against an inactive retained Mission and
 one exact authorizing Decision. Candidate-author/reviewer/admitter separation
 and an exact atomic canonical transition remain mandatory. The local stdio MCP
 and Protocol Runner gain no Strategy or proof authority from this architecture.
+
+## Current participant Admission operator boundary
+
+The current participant route uses `rh_admission.py read-inactive` on the exact
+installed selected Host, with an explicit deployment and its service principal.
+It holds the real Host runtime lease, verifies the disabled terminal service and
+empty process boundary, achieved quiescence, unchanged paired launch selection
+and settled source dependencies, then reads one authenticated native Store cut
+and its exact Case/Review/Decision/triage/frozen Candidate. It does not invent a
+current Executive Epoch or make a recovery source merely to obtain a cut. The
+recorded release of the Host quiescence proof remains its actual original
+release; rebind into a newer selected release does not relabel it. Canonical
+source identity and Host code-release identity remain distinct bindings.
+
+The private v2 rebind request carries that cut, the original Host release,
+explicit deployment, exact Decision and source authority. Current readback and
+rebind share the existing Core and command-journal owners; historical v1 remains
+limited to its real checkpoint protocol. After canonical result, ordinary
+participant startup and new research effects are fenced while original-effect
+reconciliation remains available. The explicit end-stage start carries the
+Store-derived admitted-result digest. It reuses the original service principal
+through the authenticated quiesced writer chain and establishes one deterministic
+assignment without replacing Role1. That assignment can read shared science and
+record only final Strategy closeout. Once recorded, the semantic stop forbids
+new dispatch and science; a later exact-purpose `terminal_custody` admission can
+settle retained original executions without launching or resuming research.
+Historical checkpoints remain historical, and this source contract does not
+by itself qualify live operator use.

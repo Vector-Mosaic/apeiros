@@ -52,7 +52,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
   await fs.promises.mkdir(config.goalsRoot)
   const instructionRoot = path.join(config.repoRoot, 'docs', 'systems', 'mathematical_research', 'Instructions')
   for (const name of ['AGENTS.md', 'executive/AGENTS.md', 'executive/role1/AGENTS.md', 'executive/investigation/AGENTS.md',
-    'Researcher.md', 'Helper.md', 'Restricted_Review.md', 'Grounding_Discovery_And_Capabilities.md']) {
+    'Researcher.md', 'Helper.md', 'Restricted_Review.md', 'Grounding_Discovery_And_Capabilities.md', 'Admitted_Result_Closeout.md']) {
     const filename = path.join(instructionRoot, name)
     await fs.promises.mkdir(path.dirname(filename), { recursive: true })
     await fs.promises.writeFile(filename, 'Canonical fixture source: ' + name)
@@ -300,24 +300,24 @@ test('runtime admission precedes organization recovery and repeats only for a ne
     events.push('admission-complete')
     return originalAdmission()
   }
-  h.bridge.readOrganization = async (...args) => { events.push('organization-read'); return originalRead(...args) }
+  h.bridge.readOrganization = async (...args) => { events.push(args[0].mode === 'mission_execution' ? 'mission-read' : 'organization-read'); return originalRead(...args) }
   try {
     await h.add('root', 'mission.role1', 'role1')
     const retained = h.store.snapshot()
     initializing = h.host.initialize()
-    await h.waitFor(() => events.length === 1)
-    assert.deepEqual(events, ['admission-enter'])
+    await h.waitFor(() => events.includes('admission-enter'))
+    assert.deepEqual(events, ['mission-read', 'admission-enter'])
     assert.equal(h.callbacks.size, 0)
     assert.deepEqual(h.calls, [])
     releaseAdmission()
     await initializing
     await h.host.initialize()
-    assert.deepEqual(events, ['admission-enter', 'admission-complete', 'organization-read'])
+    assert.deepEqual(events, ['mission-read', 'admission-enter', 'admission-complete', 'organization-read'])
     assert.deepEqual(h.store.snapshot(), retained)
     const successor = h.createHost()
     await successor.initialize()
-    assert.deepEqual(events, ['admission-enter', 'admission-complete', 'organization-read',
-      'admission-enter', 'admission-complete', 'organization-read'])
+    assert.deepEqual(events, ['mission-read', 'admission-enter', 'admission-complete', 'organization-read',
+      'mission-read', 'admission-enter', 'admission-complete', 'organization-read'])
     assert.deepEqual(h.store.snapshot(), retained)
     assert.deepEqual(h.calls, [])
     assert.equal(h.callbacks.size, 0)
@@ -329,8 +329,12 @@ test('failed runtime admission stops before bootstrap, recovery or native launch
   const failure = new Error('actual writer admission failed')
   let admissions = 0
   let reads = 0
+  const read = h.bridge.readOrganization.bind(h.bridge)
   h.bridge.admitParticipantRuntime = async () => { admissions++; throw failure }
-  h.bridge.readOrganization = async () => { reads++; throw new Error('must not reach organization read') }
+  h.bridge.readOrganization = async (...args) => {
+    if (args[0].mode === 'mission_execution') return read(...args)
+    reads++; throw new Error('must not reach organization read')
+  }
   try {
     const retained = h.store.snapshot()
     await assert.rejects(h.host.initialize(), error => error === failure)
@@ -344,8 +348,12 @@ test('failed runtime admission stops before bootstrap, recovery or native launch
 
 test('runtime admission must acknowledge the selected Mission before startup continues', async () => {
   const h = await harness()
+  const read = h.bridge.readOrganization.bind(h.bridge)
   h.bridge.admitParticipantRuntime = async () => ({ status: 'admitted', mission_id: 'another-mission' })
-  h.bridge.readOrganization = async () => { throw new Error('must not reach organization read') }
+  h.bridge.readOrganization = async (...args) => {
+    if (args[0].mode === 'mission_execution') return read(...args)
+    throw new Error('must not reach organization read')
+  }
   try {
     await assert.rejects(h.host.initialize(), /did not acknowledge the selected Mission/)
     assert.deepEqual(h.calls, [])
@@ -1786,4 +1794,123 @@ test('pause reconciles late materialization from an already-bound in-place resum
     await pausing?.catch(() => undefined)
     await h.cleanup()
   }
+})
+
+function closeoutProjection(): MissionHostConfig['missionModelProjection'] {
+  const operations = ['record_strategy', 'checkpoint']
+  return {
+    semanticRequestSchemaVersion: 'mathematical_research.mission_semantic_request.v1',
+    inputSchema: { type: 'object', properties: { operation: { enum: ['usage', ...operations] }, input: { type: 'object' } }, required: ['operation', 'input'], additionalProperties: false },
+    usageIndex: { status: 'ok', semantic_operation_count: 2, operations: operations.map(operation => ({ operation })) },
+    operationGuides: { record_strategy: { status: 'ok', operation: 'record_strategy', input_schema: { type: 'object', properties: { mission_continuation: { const: 'closeout' } } } },
+      checkpoint: { status: 'ok', operation: 'checkpoint' } },
+  }
+}
+
+test('explicit postrebind start establishes only the exact end-stage assignment without native creation', async () => {
+  const h = await harness()
+  const digest = 'c'.repeat(64)
+  const admitted = { target: 'riemann_hypothesis', disposition: 'proved' }
+  const read = h.bridge.readOrganization.bind(h.bridge)
+  const admissions: unknown[] = []
+  h.rows.set('responsibility:mission.role1', row('responsibility', 'mission.role1', { lifecycle: 'active', current_holder_participant_id: 'original-role1' }))
+  h.bridge.readOrganization = async (...args) => args[0].mode === 'mission_execution'
+    ? { mission_id: 'mission', effective: true, lifecycle: 'active', mission_continuation: 'continue', admitted_result: admitted, admitted_result_digest: digest, closeout_terminal: false }
+    : read(...args)
+  h.bridge.admitParticipantRuntime = async (_signal, options) => {
+    admissions.push(options)
+    return { status: 'admitted', mission_id: 'mission', runtime_kind: 'closeout', admitted_result_digest: digest }
+  }
+  const original = h.bridge.executeOrganizationOperation.bind(h.bridge)
+  h.bridge.executeOrganizationOperation = async (...args) => {
+    const request = args[0]
+    assert.equal(request.operation, 'establish_closeout')
+    assert.equal(args[1], undefined)
+    assert.equal(args[2], true)
+    assert.equal(request.input.admitted_result_digest, digest)
+    const assignment = row('assignment', `mission.closeout.${digest}`, { role: 'closeout', current_holder_participant_id: request.input.participant_id,
+      responsibility_id: 'mission.role1', parent_assignment_id: null, lifecycle: 'active', routine_succession: false })
+    h.rows.set(`assignment:${assignment.record_id}`, assignment)
+    return { ...await original(...args), changes: [assignment] }
+  }
+  try {
+    await h.host.initialize()
+    assert.deepEqual(admissions, [{ closeout: true, admitted_result_digest: digest }])
+    assert.deepEqual(h.calls.map(call => call.operation), ['establish_closeout'])
+    assert.equal(h.callbacks.size, 0)
+    await h.createHost().initialize()
+    assert.equal(h.calls.length, 1, 'restart reads the already-established assignment instead of creating a successor')
+    assert.equal(h.rows.get('responsibility:mission.role1')!.document.current_holder_participant_id, 'original-role1')
+  } finally { await h.cleanup() }
+})
+
+test('end-stage Host exposes final Strategy and refuses ordinary tools while old research stays parked', async () => {
+  const h = await harness()
+  const digest = 'd'.repeat(64)
+  let terminal = false
+  const controller = new AbortController()
+  let running: ReturnType<ParticipantMissionHost['run']> | null = null
+  h.config.closeoutMissionModelProjection = closeoutProjection()
+  const read = h.bridge.readOrganization.bind(h.bridge)
+  h.bridge.readOrganization = async (...args) => args[0].mode === 'mission_execution'
+    ? { mission_id: 'mission', effective: true, lifecycle: 'active', mission_continuation: terminal ? 'closeout' : 'continue',
+      admitted_result: { disposition: 'proved' }, admitted_result_digest: digest, closeout_terminal: terminal }
+    : read(...args)
+  h.bridge.admitParticipantRuntime = async () => ({ status: 'admitted', mission_id: 'mission', runtime_kind: 'closeout', admitted_result_digest: digest })
+  const semantic = h.bridge.executeParticipantSemanticOperation.bind(h.bridge)
+  h.bridge.executeParticipantSemanticOperation = async (...args) => { const result = await semantic(...args); terminal = true; return result }
+  try {
+    await h.add('old-research', 'mission.role1', 'role1')
+    await h.add('final', 'mission.role1', 'closeout', `mission.closeout.${digest}`)
+    running = h.host.run(controller.signal)
+    await h.waitFor(() => h.host.lookupExecution('final')?.phase === 'running')
+    assert.equal(h.calls.some(call => call.operation === 'activate' && call.execution === 'old-research'), false)
+    const callback = h.callbacks.get('final')!
+    const context = { signal: controller.signal, rootThreadId: 'thread-final', callerThreadId: 'thread-final', parentThreadId: null,
+      depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null, executionId: 'final', mode: 'goal' } as GoalEpochOperationContext
+    let sequence = 0
+    const call = (tool: string, args: JsonObject) => callback.onDynamicToolCall({ threadId: 'thread-final', turnId: 'turn',
+      callId: `closeout-${sequence++}`, tool, namespace: null, arguments: args }, context)
+    const usage = await call('rh_mission', { operation: 'usage', input: {} })
+    assert.equal(usage.success, true)
+    assert.deepEqual(JSON.parse(usage.contentItems[0]!.text).operations, [{ operation: 'record_strategy' }])
+    const guide = await call('rh_mission', { operation: 'usage', input: { for_operation: 'record_strategy' } })
+    assert.equal(JSON.parse(guide.contentItems[0]!.text).input_schema.properties.mission_continuation.const, 'closeout')
+    for (const [tool, args] of [
+      ['rh_mission', { operation: 'checkpoint', input: {} }],
+      ['rh_mission', { operation: 'record_candidate', input: {} }],
+      ['rh_mission_organization', { operation: 'assign_work', input: {} }],
+      ['rh_mission_calculation', { action: 'write' }], ['rh_mission_admission', { mode: 'submit' }],
+    ] as Array<[string, JsonObject]>) assert.equal((await call(tool, args)).success, false)
+    assert.equal(h.semanticCalls, 0)
+    assert.equal((await call('rh_mission', { operation: 'record_strategy', input: { mission_continuation: 'closeout' } })).success, true)
+    assert.equal((await running).status, 'mission_stopped')
+    running = null
+    assert.equal(h.semanticCalls, 1)
+    assert.equal(h.calls.some(call => call.operation === 'activate' && call.execution === 'old-research'), false)
+    await h.host.close()
+  } finally { controller.abort(); await running?.catch(() => undefined); await h.cleanup() }
+})
+
+test('restart after final Strategy drains original custody without another turn, assignment or Strategy', async () => {
+  const h = await harness()
+  const digest = 'e'.repeat(64)
+  const read = h.bridge.readOrganization.bind(h.bridge)
+  h.bridge.readOrganization = async (...args) => args[0].mode === 'mission_execution'
+    ? { mission_id: 'mission', effective: true, lifecycle: 'active', mission_continuation: 'closeout',
+      admitted_result: { disposition: 'disproved' }, admitted_result_digest: digest, closeout_terminal: true }
+    : read(...args)
+  h.bridge.admitParticipantRuntime = async (_signal, options) => {
+    assert.deepEqual(options, { closeout: true, admitted_result_digest: digest })
+    return { status: 'admitted', mission_id: 'mission', runtime_kind: 'terminal_custody', admitted_result_digest: digest }
+  }
+  try {
+    await h.add('final', 'mission.role1', 'closeout', `mission.closeout.${digest}`)
+    const result = await h.host.run()
+    assert.equal(result.status, 'mission_stopped')
+    assert.equal(h.semanticCalls, 0)
+    assert.equal(h.calls.some(call => ['activate', 'establish_closeout', 'authorize_dispatch', 'bootstrap'].includes(call.operation)), false)
+    assert.ok(h.calls.some(call => call.operation === 'start-native'), 'existing native root is recovered only for containment')
+    await h.host.close()
+  } finally { await h.cleanup() }
 })
