@@ -724,6 +724,12 @@ or retry rule on autonomous research or on Strategy-selected formal Attempts.
 
 ## Current participant Admission operator boundary
 
+Explicit `rh_admission.py prepare-inactive` closes the physically stopped Host's
+original Store writer under the same actual inactive boundary and fresh exact
+prestate. It refuses another principal or stale cut, preserves science/project
+journal and ordinary pause/resume, and has an inert same-principal replay. A
+physical stopping receipt alone does not release durable writer custody.
+
 The current participant route uses `rh_admission.py read-inactive` on the exact
 installed selected Host, with an explicit deployment and its service principal.
 It holds the real Host runtime lease, verifies the disabled terminal service and

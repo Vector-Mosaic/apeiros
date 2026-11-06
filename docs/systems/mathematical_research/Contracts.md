@@ -1205,6 +1205,16 @@ cut does not create or relabel a historical checkpoint. A disabled terminal
 failed service with no process or cgroup descendants is inactive; resetting its
 failure is neither required nor authority.
 
+Physical Host quiescence does not itself close the durable Store writer.
+Explicit `rh_admission.py prepare-inactive` performs that separate preparation
+under the same installed Host exclusion, achieved quiescence, paired selection
+and settled-source boundary. Core authenticates the current Mission and original
+OS principal, checks the fresh project/root/canonical prestate, and closes only
+that principal's writer through its existing lifecycle owner. Exact already-
+quiesced same-principal replay is inert. Neither preparation nor preview creates
+a project/journal commitment, science, a checkpoint or a successor. Ordinary Host
+pause/resume remains unchanged and `read-inactive` remains read-only.
+
 The Store verifies exact source/target canonical authority, original cut and
 same persisted role-disjoint Decision/Case/Review, performs one idempotent
 authority rebind and admits no successor. The durable authorization and original

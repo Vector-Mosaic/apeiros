@@ -28,6 +28,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
+# The installed Core release consumer imports its actual FormalAttempt adapter.
+# Direct operator execution must not depend on a test runner's PYTHONPATH.
+ADAPTER_PACKAGE_ROOT = REPO_ROOT / "systems" / "workstation_control" / "packages"
+if str(ADAPTER_PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(ADAPTER_PACKAGE_ROOT))
 
 from research_core.canonical_admission import (  # noqa: E402
     CanonicalAdmissionError,
@@ -83,7 +88,7 @@ RECONSTRUCTION_SCHEMA = "mathematical_research.direct_mission_reconstruction.v4"
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _FULL_GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 _IDENTITY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
-_VERBS = frozenset({"usage", "read-inactive", "write-canonical-result", "rebind-canonical-result"})
+_VERBS = frozenset({"usage", "prepare-inactive", "read-inactive", "write-canonical-result", "rebind-canonical-result"})
 _REBIND_REQUEST_KEYS = frozenset(
     {
         "schema_version",
@@ -133,6 +138,11 @@ def _usage_contract() -> dict[str, Any]:
                 "summary": "Return this usage contract.",
             },
             {
+                "name": "prepare-inactive",
+                "side_effects": "closes only the stopped service principal's active Store writer; no scientific or project-journal changes",
+                "summary": "Under achieved Host quiescence, prepare the paired participant Store for read-inactive; same-principal replay is inert.",
+            },
+            {
                 "name": "read-inactive",
                 "side_effects": "temporary task-owned Host runtime lease; no scientific writes",
                 "summary": "Read the exact stopped participant cut and persisted Admission chain on its installed host.",
@@ -161,7 +171,7 @@ def _usage_contract() -> dict[str, Any]:
         "selectors": [
             {
                 "name": "--deployment-id",
-                "required": "read-inactive; v2 rebind request field",
+                "required": "prepare-inactive and read-inactive; v2 rebind request field",
                 "summary": "Explicit installed RH deployment; no production default.",
             },
             {
@@ -184,22 +194,22 @@ def _usage_contract() -> dict[str, Any]:
             },
             {
                 "name": "--project-id",
-                "required": "both effectful verbs",
+                "required": "all verbs except usage",
                 "summary": f"Must be {PROJECT_ID}.",
             },
             {
                 "name": "--mission-id",
-                "required": "both effectful verbs",
+                "required": "all verbs except usage",
                 "summary": "Exact Mission owning the persisted Admission Decision.",
             },
             {
                 "name": "--admission-decision-id",
-                "required": "write-canonical-result",
+                "required": "read-inactive and write-canonical-result",
                 "summary": "Exact persisted authorize Admission Decision Evidence id.",
             },
             {
                 "name": "--admission-decision-digest",
-                "required": "write-canonical-result",
+                "required": "read-inactive and write-canonical-result",
                 "summary": "Exact persisted Admission Decision payload SHA-256.",
             },
             {
@@ -250,12 +260,16 @@ def _usage_contract() -> dict[str, Any]:
             "danger_level": "high",
             "supports_dry_run": True,
             "dry_run_boundary": (
-                "Both effectful verbs validate the same exact prestate and compute "
+                "Effectful verbs validate the same exact prestate and compute "
                 "their expected result; canonical rendering is pure and Workspace "
-                "rebind runs in the owning transaction then rolls it back."
+                "preparation/rebind run in their owning transaction then roll it back."
             ),
         },
         "examples": [
+            {
+                "label": "Prepare a physically stopped participant Store",
+                "cmd": f"{ENTRYPOINT} prepare-inactive --deployment-id <id> --project-id {PROJECT_ID} --mission-id <mission-id> --format json",
+            },
             {
                 "label": "Preview canonical result",
                 "cmd": (
@@ -286,6 +300,10 @@ def _usage_contract() -> dict[str, Any]:
             "public_effect": "none",
         },
         "errors": [
+            {
+                "code": "inactive_preparation_failed",
+                "meaning": "Stopped custody or its writer release was rejected; reconcile the same current writer after an uncertain reply.",
+            },
             {
                 "code": "invalid_invocation",
                 "meaning": "The command or one semantic selector is malformed.",
@@ -332,8 +350,8 @@ def _emit(payload: Mapping[str, Any], output_format: str) -> None:
         return
     if payload.get("schema_version") == "tool_usage.v1":
         print(f"{TOOL_ID}: {payload['purpose']}")
-        print("verbs: usage, read-inactive, write-canonical-result, rebind-canonical-result")
-        print("preview: add --dry-run to either effectful verb")
+        print("verbs: usage, prepare-inactive, read-inactive, write-canonical-result, rebind-canonical-result")
+        print("preview: add --dry-run to an effectful verb")
         print(f"safe first call: {ENTRYPOINT} usage --format json")
         return
     print(f"{payload['status']}: {payload['summary']}")
@@ -403,6 +421,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="verb", required=True)
     subparsers.add_parser("usage")
+
+    prepare = subparsers.add_parser("prepare-inactive")
+    prepare.add_argument("--deployment-id", required=True)
+    prepare.add_argument("--project-id", required=True)
+    prepare.add_argument("--mission-id", required=True)
 
     read = subparsers.add_parser("read-inactive")
     read.add_argument("--deployment-id", required=True)
@@ -760,6 +783,24 @@ def _read_participant_authorization(payload, *, decision_ref, project_id, missio
     return _validate_authorizing_chain(case=case, review=review, decision=decision, mission_id=mission_id)
 
 
+def _prepare_inactive(arguments: argparse.Namespace, repo_root: Path, *, dry_run: bool) -> Mapping[str, Any]:
+    from systems.workstation_control.ops.rh_admission_boundary import inactive_participant_boundary
+    from research_core.workspace_paths import attest_current_principal
+    project_id = _require_project(arguments.project_id)
+    mission_id = _require_identity(arguments.mission_id, "mission_id")
+    with inactive_participant_boundary(repo_root, deployment_id=arguments.deployment_id,
+            mission_id=mission_id) as boundary:
+        store = _open_store(boundary["proof"]["binding"]["workspace_root"], project_id)
+        metadata = store.read_metadata()
+        result = store.prepare_inactive_participant(mission_id=mission_id,
+            principal_attestation=attest_current_principal(),
+            expected_project_commit=metadata["current_project_commit"],
+            expected_root_digest=metadata["current_root_digest"],
+            expected_canonical_authority_digest=metadata["canonical_authority_digest"],
+            dry_run=dry_run)
+        return {**boundary["assert_held"](), "preparation": json_compatible(result)}
+
+
 def _read_inactive(arguments: argparse.Namespace, repo_root: Path) -> Mapping[str, Any]:
     from systems.workstation_control.ops.rh_admission_boundary import inactive_participant_boundary
     project_id = _require_project(arguments.project_id)
@@ -1109,7 +1150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "invalid_invocation",
                 "write-canonical-result requires an explicit clean --root worktree",
             )
-        if verb in {"read-inactive", "rebind-canonical-result"} and root_selected:
+        if verb in {"prepare-inactive", "read-inactive", "rebind-canonical-result"} and root_selected:
             raise AdmissionToolError(
                 "invalid_invocation",
                 "installed Admission operations verify only their own executing release",
@@ -1121,7 +1162,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             _emit(_usage_contract(), output_format)
             return 0
-        if verb == "read-inactive":
+        if verb == "prepare-inactive":
+            data = _prepare_inactive(arguments, repo_root, dry_run=dry_run)
+            summary = ("Validated stopped participant writer preparation without changing it."
+                if dry_run else "Prepared the physically stopped participant Store through its original writer owner.")
+        elif verb == "read-inactive":
             if dry_run:
                 raise AdmissionToolError("invalid_invocation", "read-inactive is already a scientific read")
             data = _read_inactive(arguments, repo_root)
@@ -1178,6 +1223,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if verb == "write-canonical-result"
                 else "admitted_result_rebind_failed"
                 if verb == "rebind-canonical-result"
+                else "inactive_preparation_failed"
+                if verb == "prepare-inactive"
                 else "invalid_invocation"
             )
         payload = _result(

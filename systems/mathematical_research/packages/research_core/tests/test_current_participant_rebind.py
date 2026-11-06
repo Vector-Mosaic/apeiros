@@ -21,12 +21,39 @@ from research_core.mission_organization import OrganizationError, closeout_assig
 from research_core.research_model import deep_thaw
 from research_core.workspace_store import WorkspaceStore, WorkspaceStoreError, StaleWriterError, _owner_content_binding_at_cut
 from research_core.owner_content_access import _index
+from research_core.workspace_paths import attest_current_principal
+from test_workspace_organization_store import organization_store_fixture
 
 
 @unittest.skipUnless(os.name == "posix" and os.environ.get("RH_NATIVE_INDEX_LIBRARY")
                      and os.environ.get("RH_NATIVE_INDEX_SHA256"),
                      "requires the Linux staging-admitted native library")
 class CurrentParticipantRebindTests(unittest.TestCase):
+    def test_inactive_preparation_refuses_other_active_and_closed_principal(self):
+        harness = organization_store_fixture(self, quiesced=True)
+        store = harness.store
+        before = dict(store.read_metadata())
+        expected = dict(expected_project_commit=before["current_project_commit"],
+            expected_root_digest=before["current_root_digest"],
+            expected_canonical_authority_digest=before["canonical_authority_digest"])
+        # Establish an actual durable writer owned by a different principal label
+        # through the normal lifecycle API, not by changing a row or attestation.
+        other = store.claim_writer(owner="inactive-preparation-fixture.other-principal",
+            creation_basis="wrong-principal refusal fixture", **expected)
+        try:
+            active = dict(store.read_metadata())
+            with self.assertRaises(StaleWriterError):
+                store.prepare_inactive_participant(mission_id=harness.mission_id,
+                    principal_attestation=attest_current_principal(), **expected)
+            self.assertEqual(dict(store.read_metadata()), active)
+        finally:
+            store.release_writer(other, **expected)
+        closed = dict(store.read_metadata())
+        with self.assertRaises(StaleWriterError):
+            store.prepare_inactive_participant(mission_id=harness.mission_id,
+                principal_attestation=attest_current_principal(), **expected)
+        self.assertEqual(dict(store.read_metadata()), closed)
+
     def test_exact_current_cut_rebind_replay_and_research_fence(self):
         fixture = current_participant_admission_fixture(self)
         store, interface = fixture.store, fixture.interface
@@ -62,11 +89,30 @@ class CurrentParticipantRebindTests(unittest.TestCase):
         self.assertTrue(loaded.ok, loaded.failure)
         target = loaded.value
         before = dict(store.read_metadata())
-        store.release_writer(fixture.lease,
+        preparation = dict(mission_id=mission, principal_attestation=attest_current_principal(),
             expected_project_commit=before["current_project_commit"],
             expected_root_digest=before["current_root_digest"],
             expected_canonical_authority_digest=before["canonical_authority_digest"])
+        for name, stale in (("expected_project_commit", before["current_project_commit"]-1),
+                ("expected_root_digest", "0"*64), ("expected_canonical_authority_digest", "0"*64),
+                ("mission_id", "mission.absent")):
+            with self.subTest(preparation=name), self.assertRaises(WorkspaceStoreError):
+                store.prepare_inactive_participant(**{**preparation, name: stale})
+            self.assertEqual(dict(store.read_metadata()), before)
+        preview = store.prepare_inactive_participant(**preparation, dry_run=True)
+        self.assertEqual(preview["status"], "validated")
+        self.assertEqual(dict(store.read_metadata()), before)
+        prepared = store.prepare_inactive_participant(**preparation)
+        self.assertEqual(prepared["status"], "quiesced")
+        self.assertFalse(prepared["idempotent"])
         stopped = dict(store.read_metadata())
+        self.assertIsNone(stopped["current_writer_epoch"])
+        self.assertEqual(stopped["current_project_commit"], before["current_project_commit"])
+        self.assertEqual(stopped["current_root_digest"], before["current_root_digest"])
+        repeated = store.prepare_inactive_participant(**preparation)
+        self.assertTrue(repeated["idempotent"])
+        self.assertEqual(repeated["writer_epoch"], prepared["writer_epoch"])
+        self.assertEqual(dict(store.read_metadata()), stopped)
         cut = store.read_participant_admission(mission_id=mission, admission_decision_ref=fixture.decision_ref)
         self.assertEqual(cut["schema_version"], "mathematical_research.participant_admission_cut.v1")
         self.assertEqual(cut["cut"]["project_commit"], stopped["current_project_commit"])

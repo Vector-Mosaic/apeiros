@@ -84,6 +84,9 @@ type PendingRequest = {
   cleanup: () => void
 }
 
+/** Native app-server project identity; desktop UI project IDs are a different namespace. */
+export type CodexNativeProject = { id: string; name: string; roots: Array<{ path: string }> }
+
 export interface CodexBoundary {
   start(signal?: AbortSignal): Promise<void>
   stop(): Promise<void>
@@ -91,6 +94,7 @@ export interface CodexBoundary {
   getReadyReason(): string | null
   sanityCheck(signal?: AbortSignal): Promise<void>
   listThreads(): Promise<CodexRawThreadSummary[]>
+  listProjects?(): Promise<CodexNativeProject[]>
   readThread(threadId: string, includeTurns?: boolean): Promise<CodexRawThreadReadResult>
   resumeThread(threadId: string): Promise<void>
   createThread(prompt: string): Promise<CreateThreadResponse>
@@ -6963,6 +6967,29 @@ export class CodexAppServerBoundary
     const result = await this.request('config/read', {}, signal, 'boundary startup')
     if (!extractResult(result)?.config) {
       throw new Error('boundary sanity check did not return config')
+    }
+  }
+
+  async listProjects(): Promise<CodexNativeProject[]> {
+    await this.ensureReady()
+    const projects: CodexNativeProject[] = []
+    const ids = new Set<string>()
+    const cursors = new Set<string>()
+    let cursor: string | null = null
+    while (true) {
+      const page = await this.request('project/list', { limit: 100, ...(cursor === null ? {} : { cursor }) })
+      if (!page || !Array.isArray(page.data) || (page.nextCursor != null && typeof page.nextCursor !== 'string')) throw new Error('project/list returned an invalid page')
+      for (const project of page.data) {
+        if (!project || typeof project.id !== 'string' || !project.id || ids.has(project.id)
+          || typeof project.name !== 'string' || !project.name || !Array.isArray(project.roots)
+          || project.roots.some((root: any) => !root || typeof root.path !== 'string' || !root.path)) throw new Error('project/list returned an invalid project')
+        ids.add(project.id)
+        projects.push({ id: project.id, name: project.name, roots: project.roots.map((root: { path: string }) => ({ path: root.path })) })
+      }
+      if (page.nextCursor == null) return projects
+      if (!page.nextCursor || cursors.has(page.nextCursor)) throw new Error('project/list pagination cursor did not advance')
+      cursors.add(page.nextCursor)
+      cursor = page.nextCursor
     }
   }
 

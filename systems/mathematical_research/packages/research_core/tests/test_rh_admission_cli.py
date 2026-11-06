@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -305,6 +306,29 @@ def _request(workspace_root: str) -> dict[str, object]:
 
 
 class RhAdmissionCliTests(unittest.TestCase):
+    def test_direct_entrypoint_supplies_its_actual_core_adapter_dependency(self) -> None:
+        program = "import runpy,sys; runpy.run_path(sys.argv[1], run_name='rh_admission_dependency_fixture'); from research_core.mission_attempt_runtime import installed_release_source_digest; print('dependency_ready')"
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, "-B", "-c", program, str(SCRIPT)],
+                cwd=directory, env={"PATH":os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE":"1"},
+                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "dependency_ready")
+
+    def test_prepare_inactive_routes_preview_and_refuses_alternate_source(self) -> None:
+        arguments = ["prepare-inactive", "--deployment-id", "research-guest",
+            "--project-id", "project.riemann_hypothesis", "--mission-id", MISSION_ID, "--format", "json"]
+        with patch.object(TOOL, "_prepare_inactive", return_value={"preparation":{"status":"validated"}}) as prepare:
+            with redirect_stdout(io.StringIO()) as stream:
+                self.assertEqual(TOOL.main([*arguments, "--dry-run"]), 0)
+            self.assertEqual(json.loads(stream.getvalue())["verb"], "prepare-inactive")
+            self.assertTrue(prepare.call_args.kwargs["dry_run"])
+            self.assertEqual(prepare.call_args.args[0].deployment_id, "research-guest")
+            prepare.reset_mock()
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(TOOL.main([*arguments, "--root", str(REPO_ROOT)]), 2)
+            prepare.assert_not_called()
+
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(SCRIPT), *args],
@@ -318,7 +342,7 @@ class RhAdmissionCliTests(unittest.TestCase):
         no_arg = self._run()
         self.assertEqual(no_arg.returncode, 0, no_arg.stderr)
         self.assertIn(
-            "verbs: usage, read-inactive, write-canonical-result, rebind-canonical-result",
+            "verbs: usage, prepare-inactive, read-inactive, write-canonical-result, rebind-canonical-result",
             no_arg.stdout,
         )
 
@@ -329,7 +353,7 @@ class RhAdmissionCliTests(unittest.TestCase):
         self.assertEqual(payload["tool_id"], TOOL.TOOL_ID)
         self.assertEqual(
             [item["name"] for item in payload["verbs"]],
-            ["usage", "read-inactive", "write-canonical-result", "rebind-canonical-result"],
+            ["usage", "prepare-inactive", "read-inactive", "write-canonical-result", "rebind-canonical-result"],
         )
         self.assertFalse(payload["authority_boundary"]["decides_mathematics"])
         self.assertFalse(payload["authority_boundary"]["admits_successor"])

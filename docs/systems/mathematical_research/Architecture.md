@@ -2502,6 +2502,14 @@ and Protocol Runner gain no Strategy or proof authority from this architecture.
 
 ## Current participant Admission operator boundary
 
+After the Host has genuinely stopped, explicit `rh_admission.py prepare-inactive`
+closes its original same-principal Store writer under the same installed inactive
+boundary. Core checks current Mission identity and fresh project/root/canonical
+CAS, then uses its existing writer reissue/release transaction owners. An already
+quiesced same-principal replay is inert; another principal or stale cut is refused.
+This is a custody lifecycle change, with no project-journal/scientific delta,
+checkpoint or successor. It does not alter ordinary Host pause/resume.
+
 The current participant route uses `rh_admission.py read-inactive` on the exact
 installed selected Host, with an explicit deployment and its service principal.
 It holds the real Host runtime lease, verifies the disabled terminal service and

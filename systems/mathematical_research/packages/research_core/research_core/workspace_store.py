@@ -36915,6 +36915,82 @@ class WorkspaceStore:
                 raise StaleCommandError("Admission Decision ref is stale")
             return record
 
+    def prepare_inactive_participant(
+        self, *, mission_id: str, principal_attestation: PrincipalAttestation,
+        expected_project_commit: int, expected_root_digest: str,
+        expected_canonical_authority_digest: str, dry_run: bool = False,
+    ) -> Mapping[str, Any]:
+        """Close only the stopped Host principal's durable writer custody.
+
+        The caller holds the real inactive Host boundary, including achieved
+        physical quiescence. Ordinary pause/resume and scientific meaning are
+        unchanged. This uses the existing writer reissue/release transaction
+        owners; it creates neither a project commitment nor a checkpoint.
+        """
+        mission_id = _require_text(mission_id, "inactive participant Mission")
+        if type(dry_run) is not bool:
+            raise ValueError("inactive preparation dry_run must be boolean")
+        owner = stable_principal_owner_binding(principal_attestation)
+        if (self._checkpoint_write_connection.get() is not None
+                or self._direct_recovery_read_connection.get() is not None):
+            raise WorkspaceIntegrityError("inactive preparation cannot overlap a held Store scope")
+        released = False
+        with self._checkpoint_source_operation():
+            with self._connection() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    self._require_no_incomplete_takeover()
+                    metadata = self._metadata(connection)
+                    self._verify_current_generation_if_required(connection, metadata)
+                    if (int(metadata["schema_version"]) != 13
+                            or int(metadata["root_digest_version"]) != 6
+                            or str(metadata["operating_mode"]) != "mission_runtime"):
+                        raise WorkspaceIntegrityError("inactive preparation requires the current participant Store")
+                    _expected_state(metadata, expected_project_commit=expected_project_commit,
+                        expected_root_digest=expected_root_digest,
+                        expected_canonical_authority_digest=expected_canonical_authority_digest)
+                    _reject_nonterminal_canonical_transaction(connection, operation="inactive participant preparation")
+                    mission = _typed_head_from_connection(connection, TypedWorkspaceId(IdentityKind.MISSION, mission_id))
+                    if mission is None:
+                        raise StaleCommandError("inactive participant Mission is absent")
+                    document = loads_strict_json_object(str(mission["payload_json"]))
+                    if document.get("mission_id") != mission_id or document.get("project_id") != self.project_id:
+                        raise WorkspaceIntegrityError("inactive participant Mission binding differs")
+                    if _operation_active_executive_epoch_chains(connection, mission_id):
+                        raise StaleCommandError("inactive preparation cannot close a legacy active Executive Epoch")
+                    idempotent = metadata["current_writer_epoch"] is None
+                    if idempotent:
+                        tail = _validated_writer_epoch_tail(connection, project_id=self.project_id)
+                        if (str(metadata["lifecycle"]) != "quiesced" or tail is None
+                                or tail["lifecycle"] != "quiesced" or tail["owner"] != owner):
+                            raise StaleWriterError("inactive preparation requires the same quiesced OS principal")
+                        writer_epoch = int(tail["epoch"])
+                    else:
+                        lease = self._reissue_writer_lease_from_connection(connection, owner=owner)
+                        writer_epoch = lease.epoch
+                        if not dry_run:
+                            self._release_writer_in_transaction(connection, lease,
+                                lifecycle="quiesced", now=self._clock())
+                            released = True
+                    result = deep_freeze({"schema_version": "mathematical_research.inactive_participant_preparation.v1",
+                        "status": "validated" if dry_run else "quiesced", "mission_id": mission_id,
+                        "writer_epoch": writer_epoch, "idempotent": idempotent, "dry_run": dry_run,
+                        "cut": {"project_commit": int(metadata["current_project_commit"]),
+                            "root_digest": str(metadata["current_root_digest"]),
+                            "canonical_authority_digest": str(metadata["canonical_authority_digest"]),
+                            "source_root_identity": self.paths.root_identity},
+                        "canonical_effect": "none", "scientific_effect": "none"})
+                    self._require_no_incomplete_takeover()
+                    connection.execute("ROLLBACK" if dry_run or idempotent else "COMMIT")
+                except BaseException:
+                    if connection.in_transaction:
+                        connection.execute("ROLLBACK")
+                    raise
+        if released:
+            self._observe_event(EventKind.WRITER_LIFECYCLE_CHANGED,
+                {"project_id": self.project_id, "writer_epoch": writer_epoch, "status": "quiesced"})
+        return result
+
     def read_participant_admission(
         self, *, mission_id: str, admission_decision_ref: AdmissionEvidenceRef,
     ) -> Mapping[str, Any]:
