@@ -1109,12 +1109,14 @@ def _rebind_canonical_result(
     return result.to_mapping()
 
 
-def _dry_run_result(data: Mapping[str, Any]) -> Mapping[str, Any]:
+def _dry_run_result(data: Mapping[str, Any], *, verb: str) -> Mapping[str, Any]:
     preview = dict(data)
     preview.update(
         {
             "dry_run": True,
-            "expected_canonical_effect": "exact_authorized_delta",
+            "expected_canonical_effect": (
+                "none" if verb == "prepare-inactive" else "exact_authorized_delta"
+            ),
             "canonical_effect": "none",
             "workspace_effect": "none",
             "mission_effect": "none",
@@ -1199,7 +1201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 else "Rebound the inactive retained Workspace to the admitted result."
             )
         if dry_run:
-            data = _dry_run_result(data)
+            data = _dry_run_result(data, verb=verb)
         _emit(
             _result(
                 status="ok",

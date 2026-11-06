@@ -321,7 +321,10 @@ class RhAdmissionCliTests(unittest.TestCase):
         with patch.object(TOOL, "_prepare_inactive", return_value={"preparation":{"status":"validated"}}) as prepare:
             with redirect_stdout(io.StringIO()) as stream:
                 self.assertEqual(TOOL.main([*arguments, "--dry-run"]), 0)
-            self.assertEqual(json.loads(stream.getvalue())["verb"], "prepare-inactive")
+            payload = json.loads(stream.getvalue())
+            self.assertEqual(payload["verb"], "prepare-inactive")
+            self.assertEqual(payload["data"]["expected_canonical_effect"], "none")
+            self.assertEqual(payload["data"]["canonical_effect"], "none")
             self.assertTrue(prepare.call_args.kwargs["dry_run"])
             self.assertEqual(prepare.call_args.args[0].deployment_id, "research-guest")
             prepare.reset_mock()
