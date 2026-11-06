@@ -5435,6 +5435,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_format = str(options["format"])
         arguments = _parser().parse_args(cleaned)
         verb = arguments.verb
+        # Existing admitted native descendants must be able to finish closure
+        # after a guest hold. The Rust owner validates that inherited binding;
+        # a fresh direct operator invocation must cross its final dispatch gate.
+        if argv is None and verb not in {"usage", "capabilities"} and not _CLI_ITEMS_BY_VERB.get(verb, {}).get("read_only", False):
+            from systems.workstation_control.ops.rh_guest_launch import admit_current_entry
+            admit_current_entry()
         if verb == "host-bridge":
             response_path = _bridge_response_path(
                 arguments.request,

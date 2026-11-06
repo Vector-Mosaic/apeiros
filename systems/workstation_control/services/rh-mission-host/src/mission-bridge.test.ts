@@ -455,7 +455,17 @@ test('Python bridge cleans a partially created request when its request write re
   )
 })
 
-test('Python bridge invokes only host-bridge through an exact shell-free JSON-file command', async () => {
+test('Python bridge preserves admitted guest closure without inheriting provider environment', async (t) => {
+  const priorContext = process.env.VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT
+  const priorInvocation = process.env.INVOCATION_ID
+  process.env.VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT = 'fixture-owned-native-context'
+  process.env.INVOCATION_ID = 'fixture-native-invocation'
+  t.after(() => {
+    if (priorContext === undefined) delete process.env.VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT
+    else process.env.VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT = priorContext
+    if (priorInvocation === undefined) delete process.env.INVOCATION_ID
+    else process.env.INVOCATION_ID = priorInvocation
+  })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-mission-bridge-'))
   const runtimeDir = path.join(root, 'runtime')
   fs.mkdirSync(runtimeDir)
@@ -477,6 +487,8 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
       PATH: '/usr/bin:/bin',
       PYTHONUTF8: '1',
       PYTHONDONTWRITEBYTECODE: '1',
+      VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT: 'fixture-owned-native-context',
+      INVOCATION_ID: 'fixture-native-invocation',
     })
     assert.equal('CODEX_HOME' in options.env, false)
     assert.equal('HOME' in options.env, false)

@@ -12,6 +12,17 @@ const TOOL_RESULT_SCHEMA_VERSION = 'tool_result.v1'
 const TOOL_ID = 'tool.mathematical_research.rh_mission'
 const BRIDGE_DIAGNOSTIC_TAIL_CHARACTERS = 32 * 1024
 const MISSION_BRIDGE_PATH = '/usr/bin:/bin'
+
+function guestLaunchEnvironment(): NodeJS.ProcessEnv {
+  // Preserve this admitted native invocation through the trusted Core bridge.
+  // No account/provider environment is inherited. Rust checks the actual guest
+  // boot/cgroup/invocation before a new descendant exec; current Host closure
+  // remains able to finish after a later guest maintenance hold.
+  const context = process.env.VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT
+  if (!context) return {}
+  return { VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT: context,
+    ...(process.env.INVOCATION_ID ? { INVOCATION_ID: process.env.INVOCATION_ID } : {}) }
+}
 const BRIDGE_WORKER_FRAME_BYTES = 256 * 1024
 const MISSION_BRIDGE_RUNTIME_FILE =
   /^mission-bridge-(?:request|response)\.[1-9]\d*\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json(?:\.finalizer)?$/
@@ -782,7 +793,7 @@ export class ForkedMissionBridgeWorker {
       '--runtime-dir', config.runtimeDir, '--parent-pid', String(process.pid), '--format', 'json',
     ], {
       cwd: config.repoRoot,
-      env: { PATH: MISSION_BRIDGE_PATH, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
+      env: { PATH: MISSION_BRIDGE_PATH, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1', ...guestLaunchEnvironment() },
       shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     })
     this.child.stdout.on('data', (chunk: Buffer) => this.readFrames(chunk))
@@ -1565,6 +1576,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
             PATH: MISSION_BRIDGE_PATH,
             PYTHONUTF8: '1',
             PYTHONDONTWRITEBYTECODE: '1',
+            ...guestLaunchEnvironment(),
           },
           shell: false,
           windowsHide: true,

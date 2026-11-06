@@ -1144,6 +1144,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         cleaned, repo_root, output_format, dry_run = _extract_global_options(raw)
         arguments = _parser().parse_args(cleaned)
         verb = arguments.verb
+        if argv is None and verb in {"write-canonical-result", "rebind-canonical-result", "prepare-inactive"}:
+            # Rebind dry-run still opens its real rollback transaction. Direct
+            # operator mutations join guest admission; read-inactive stays read-only.
+            from systems.workstation_control.ops.rh_guest_launch import admit_current_entry
+            admit_current_entry()
         root_selected = "--root" in raw
         if verb == "write-canonical-result" and not root_selected:
             raise AdmissionToolError(
