@@ -30,6 +30,10 @@
     "./browser": {
       "types": "./dist/browser.d.ts",
       "default": "./dist/browser.js"
+    },
+    "./observation-client": {
+      "types": "./dist/observation-client.d.ts",
+      "node": "./dist/observation-client.js"
     }
   },
   "scripts": {
