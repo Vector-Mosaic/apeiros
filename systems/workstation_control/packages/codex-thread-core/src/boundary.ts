@@ -6977,7 +6977,7 @@ export class CodexAppServerBoundary
     const cursors = new Set<string>()
     let cursor: string | null = null
     while (true) {
-      const page = await this.request('project/list', { limit: 100, ...(cursor === null ? {} : { cursor }) })
+      const page = extractResult(await this.request('project/list', { limit: 100, ...(cursor === null ? {} : { cursor }) }))
       if (!page || !Array.isArray(page.data) || (page.nextCursor != null && typeof page.nextCursor !== 'string')) throw new Error('project/list returned an invalid page')
       for (const project of page.data) {
         if (!project || typeof project.id !== 'string' || !project.id || ids.has(project.id)

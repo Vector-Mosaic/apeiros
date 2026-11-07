@@ -9,7 +9,9 @@ class ProjectBoundary extends CodexAppServerBoundary {
   protected override async request(method: string, params: any): Promise<any> {
     this.calls.push({ method, params })
     assert.equal(method, 'project/list')
-    return this.pages.shift()
+    // The real boundary resolves the JSON-RPC response envelope. Native project
+    // pages live inside result, just like the other App Server observations.
+    return { id: `request-${this.calls.length}`, result: this.pages.shift() }
   }
 }
 const project = { id: 'native-project', name: 'Repository', roots: [{ path: '/repo' }], metadata: { unrelated: 'not projected' } }
@@ -22,6 +24,8 @@ test('native project observation collects pages and retains only canonical selec
 
 test('native project observation refuses malformed, duplicate and stalled pages', async () => {
   for (const pages of [
+    [{ unexpected: [] }],
+    [{ data: [], nextCursor: 123 }],
     [{ data: [{ ...project, roots: [{ path: 12 }] }] }],
     [{ data: [project], nextCursor: 'next' }, { data: [project] }],
     [{ data: [], nextCursor: 'same' }, { data: [], nextCursor: 'same' }],
