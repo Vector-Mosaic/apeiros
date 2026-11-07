@@ -5,6 +5,7 @@ to prepare real source history, not to add another qualification matrix.
 """
 import hashlib
 from contextlib import closing
+from copy import deepcopy
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -23,6 +24,257 @@ from research_core.evidence_store import EvidenceCAS, cas_relative_path
 from research_core.json_support import canonical_json_bytes, loads_strict_json_object
 from research_core.workspace_paths import attest_current_principal, stable_principal_owner_binding
 from test_native_backup_lifecycle import NativeBackupLifecycleTests as _NativeFixture
+
+
+class StoppedPortableBackupTransferTests(unittest.TestCase):
+    """Genuine current native source; no inherited legacy writer admission."""
+
+    def setUp(self):
+        from research_core import release_native_runtime as runtime
+        from test_native_store import NativeStoreColdOpenTests
+        from test_workspace_recovery import WorkspaceRecoveryTests
+        from test_workspace_schema13_native_transition import _initialize_schema12_fixture
+
+        # The staging harness supplies an actual sealed installed native product.
+        # Its existing runtime owner authenticates the descriptor/library and
+        # selects the genuine reader/current-writer pair. Never manufacture a
+        # legacy grant for a newer physical native profile.
+        library = Path(os.environ["RH_NATIVE_INDEX_INSTALLED_TEST_LIBRARY"])
+        self.native_release_root = library.parent.parent
+        self.assertEqual(library, self.native_release_root / runtime.LIBRARY_NAME)
+        self.enterContext(runtime.release_native_environment(self.native_release_root))
+        self.fixture = WorkspaceRecoveryTests("runTest")
+        self.addCleanup(self.fixture.doCleanups)
+        with patch.object(store_module.WorkspaceStore, "initialize_direct_mission_workspace",
+                          side_effect=_initialize_schema12_fixture):
+            self.fixture.setUp()
+        self.case_root = self.fixture.root
+        helper = NativeStoreColdOpenTests("runTest")
+        self.addCleanup(helper.doCleanups)
+        verify = schema.verify_schema_contract
+
+        def historical_contract(connection, **kwargs):
+            kwargs.setdefault("schema_version", 12)
+            return verify(connection, **kwargs)
+
+        # The same historical-version seam as Schema13NativeTransitionTests:
+        # extraction, profile introduction, history and native roots are real.
+        with patch.object(schema, "verify_schema_contract", side_effect=historical_contract):
+            helper.introduce(self.fixture)
+        self.fixture.store = store_module.WorkspaceStore.open(self.fixture.paths)
+
+    @staticmethod
+    def _source_history(connection, cut):
+        return {table: tuple(tuple(row) for row in connection.execute(
+            f"SELECT * FROM {table} WHERE {column}<=? ORDER BY {order}", (cut,)))
+            for table, column, order in (("project_commit", "commit_no", "commit_no"),
+                ("transition_journal", "project_commit_no", "project_commit_no"),
+                ("command_result", "project_commit_no", "command_id"))}
+
+    def _consume_stopped_export_fixture(self, export):
+        """Installed-client fixtures may consume this same genuine live offer."""
+
+    @unittest.skipUnless(os.name == "posix", "actual source fixture requires Linux staging")
+    def test_active_recorded_writer_close_stopped_export_and_native_free_receive(self):
+        paths = self.fixture.paths
+        operation, received, backups, authority = (self.case_root / name for name in
+            ("operational-stopped-source", "operational-stopped-receive", "operational-stopped-backups", "stopped-authority"))
+        for directory in (operation, received, backups, authority):
+            directory.mkdir(mode=0o700)
+        store = store_module.WorkspaceStore.open(paths)
+        owner = stable_principal_owner_binding(attest_current_principal())
+        with patch.object(self.fixture, "store", store), patch.object(self.fixture, "paths", paths):
+            writer, _checkpoint = self.fixture.complete_checkpoint_and_keep_writer(writer_owner=owner)
+            self.fixture.release_writer(writer)
+        transition = store.prepare_stopped_schema13_transition(mission_id=self.fixture.mission_id,
+            operation_id="stopped-portable.schema13", attempt_id="stopped-portable.schema13.attempt")
+        store.transition_stopped_schema13(request=transition)
+        store = store_module.WorkspaceStore.open(paths)
+        metadata = store.read_metadata()
+        writer = store.claim_writer(owner=owner, creation_basis="actual stopped operational backup fixture",
+            expected_project_commit=metadata["current_project_commit"], expected_root_digest=metadata["current_root_digest"],
+            expected_canonical_authority_digest=metadata["canonical_authority_digest"])
+        before = transfer.inspect_stopped_backup_source(store=store, mission_id=self.fixture.mission_id)
+        self.assertEqual(before["current_writer_epoch"], writer.epoch)
+        self.assertEqual(before["writer_lifecycle"], "active")
+        with store.snapshot_connection() as connection:
+            history = self._source_history(connection, before["recovery_cut"]["project_commit"])
+            prior_rows = tuple(tuple(row) for row in connection.execute(
+                "SELECT * FROM writer_epoch WHERE epoch < ? ORDER BY epoch", (writer.epoch,)))
+        arguments = dict(store=store, mission_id=self.fixture.mission_id,
+            expected_recovery_cut=before["recovery_cut"], prior_writer_epoch=writer.epoch, prior_writer_owner=owner)
+        foreign_slot = store._checkpoint_source_path(claimed=True)
+        foreign_slot.write_bytes(b"foreign residue is not a source claim")
+        try:
+            with self.assertRaises(recovery.RecoveryError):
+                transfer.quiesce_stopped_backup_source(**arguments)
+            self.assertEqual(foreign_slot.read_bytes(), b"foreign residue is not a source claim")
+        finally:
+            foreign_slot.unlink()
+        with self.assertRaises(recovery.RecoveryError):
+            transfer.quiesce_stopped_backup_source(**{**arguments, "prior_writer_epoch": writer.epoch + 1})
+        self.assertEqual(store.read_metadata()["current_writer_epoch"], writer.epoch)
+        with self.assertRaises(transfer.TransferStopped):
+            transfer.quiesce_stopped_backup_source(**arguments, cancel_requested=lambda: True)
+        release = store.release_writer
+
+        def lost_release_reply(*args, **kwargs):
+            release(*args, **kwargs)
+            raise RuntimeError("actual release completed before lost reply")
+
+        with patch.object(store, "release_writer", side_effect=lost_release_reply), self.assertRaisesRegex(
+                RuntimeError, "lost reply"):
+            transfer.quiesce_stopped_backup_source(**arguments)
+        closed = transfer.quiesce_stopped_backup_source(**arguments)
+        self.assertEqual(closed["writer_disposition"], "quiesced_replay")
+        self.assertEqual(closed["source"], before["source"])
+        self.assertEqual(closed["recovery_cut"], before["recovery_cut"])
+        self.assertIsNone(closed["current_writer_epoch"])
+        self.assertTrue(closed["sidecars_absent"])
+        recovery._protect_closed_tree(paths.root, deny_delete=False)
+        operation_id = uuid.uuid4().hex
+        engine = {"source_sha": "a" * 40, "manifest_sha256": "b" * 64}
+        release_root, release_sha = self.native_release_root, self.native_release_root.name
+        admission = {"schema": transfer.STOPPED_ADMISSION_SCHEMA, "operation_id": operation_id,
+            "backup_id": "stopped-operational-fixture", "mission_id": self.fixture.mission_id,
+            "project_id": store.project_id, "source": closed["source"], "source_exclusion_verified": True,
+            "source_wal_clean_verified": True, "canonical_effect": "none",
+            "expected_recovery_cut": closed["recovery_cut"], "selected_release_sha": release_sha,
+            "backup_engine_release": engine}
+        admission_path = authority / "admission.json"
+        admission_path.write_bytes(canonical_json_bytes(admission)); admission_path.chmod(0o444)
+        admission_sha = hashlib.sha256(admission_path.read_bytes()).hexdigest()
+        prepare = dict(store=store, cas=EvidenceCAS(paths), operation_root=operation,
+            admission_path=admission_path, admission_sha256=admission_sha,
+            selected_release_root=release_root, selected_release_sha=release_sha, backup_engine_release=engine)
+        progress = []
+
+        def stop_inside_cas(phase, completed, total):
+            if phase == "source_cas_verify_bytes" and completed:
+                raise transfer.TransferStopped("actual CAS verification interrupted")
+
+        with (patch.object(transfer, "_require_root_custody", return_value=None),
+              patch.object(store_module.WorkspaceStore, "verify_integrity", side_effect=AssertionError("full audit")),
+              patch.object(store_module.WorkspaceStore, "export_verified_backup", side_effect=AssertionError("source DB copy")),
+              closing(sqlite3.connect(":memory:", isolation_level=None, factory=schema._WorkspaceConnection)) as hashes):
+            hashes._native_store_bridge = native.NativeConnection(hashes,
+                library_binding=(os.environ["RH_NATIVE_INDEX_LIBRARY"], os.environ["RH_NATIVE_INDEX_SHA256"]))
+            with self.assertRaises(transfer.TransferStopped):
+                transfer.prepare_stopped_export(**prepare, progress=stop_inside_cas)
+            self.assertFalse((operation / "prepared.json").exists())
+            failed_output = OSError(5, "fixture progress sink failed")
+            def fail_progress(phase, completed, _total):
+                if phase == "source_cas_verify_bytes" and completed:
+                    raise failed_output
+            with self.assertRaises(OSError) as captured:
+                transfer.prepare_stopped_export(**prepare, progress=fail_progress)
+            self.assertIs(captured.exception, failed_output)
+            prepared = transfer.prepare_stopped_export(**prepare, progress=lambda *event: progress.append(event))
+            self.assertEqual(prepared["schema"], transfer.STOPPED_EXPORT_SCHEMA)
+            self.assertEqual(prepared["backup_engine_release"], engine)
+            self.assertEqual(prepared["release"]["sha"], release_sha)
+            self.assertEqual(prepared["recovery_cut"], before["recovery_cut"])
+            self.assertNotIn("checkpoint_source", prepared["backup"])
+            cas_progress = [event for event in progress if event[0] == "source_cas_verify_bytes"]
+            self.assertTrue(cas_progress)
+            self.assertEqual(cas_progress[-1][1], cas_progress[-1][2])
+
+            def sender():
+                return transfer.StoppedExport(operation_root=operation, admission_path=admission_path,
+                    admission_sha256=admission_sha, hash_connection=hashes)
+
+            first = sender().step(byte_budget=4096)
+            self.assertEqual(first["completed_bytes"], 4096)
+            self.assertEqual(sender().step(byte_budget=4096)["completed_bytes"], 8192)
+            for _ in range(2 + paths.database.stat().st_size // transfer.MAX_CHUNK):
+                if sender().step()["phase"] == "complete":
+                    break
+            else:
+                self.fail("finite stopped fixture hash did not complete")
+            export = transfer._small(operation / "export.json")
+            export_sha = transfer._sha(export)
+            source = sender()
+            read = lambda name, offset, length: source.read_chunk(name, offset, length,
+                expected_export_sha256=export_sha)
+            self._consume_stopped_export_fixture(export)
+
+            # Exercise the unchanged migration-v1 source on this same genuine
+            # cold-open Store. Its envelope remains migration-only: it acquires
+            # neither an operational release binding nor portable acceptance.
+            legacy_operation = self.case_root / "legacy-stopped-source"
+            legacy_operation.mkdir(mode=0o700)
+            legacy_admission = {key: value for key, value in admission.items()
+                if key not in {"expected_recovery_cut", "selected_release_sha", "backup_engine_release"}}
+            legacy_admission.update(schema=transfer.ADMISSION_SCHEMA, operation_id=uuid.uuid4().hex,
+                backup_id="legacy-stopped-fixture")
+            legacy_path = authority / "legacy-admission.json"
+            legacy_path.write_bytes(canonical_json_bytes(legacy_admission)); legacy_path.chmod(0o444)
+            legacy_sha = hashlib.sha256(legacy_path.read_bytes()).hexdigest()
+            legacy_prepared = transfer.prepare_stopped_export(store=store, cas=EvidenceCAS(paths),
+                operation_root=legacy_operation, admission_path=legacy_path, admission_sha256=legacy_sha)
+            self.assertEqual(legacy_prepared["schema"], transfer.EXPORT_SCHEMA)
+            legacy_sender = transfer.StoppedExport(operation_root=legacy_operation,
+                admission_path=legacy_path, admission_sha256=legacy_sha, hash_connection=hashes)
+            for _ in range(2 + paths.database.stat().st_size // transfer.MAX_CHUNK):
+                if legacy_sender.step()["phase"] == "complete":
+                    break
+            else:
+                self.fail("finite legacy stopped source hash did not complete")
+            legacy_export = transfer._small(legacy_operation / "export.json")
+            self.assertNotIn("backup_engine_release", legacy_export)
+            self.assertNotIn("release", legacy_export)
+            self.assertEqual(legacy_export["files"], export["files"])
+            self.assertEqual(legacy_sender.read_chunk("workspace.sqlite3", 0, 4096,
+                expected_export_sha256=transfer._sha(legacy_export)), read("workspace.sqlite3", 0, 4096))
+            with self.assertRaises(recovery.RecoveryError):
+                transfer.PortableBackupReceiver(export=legacy_export,
+                    expected_export_sha256=transfer._sha(legacy_export),
+                    operation_root=received, backup_root=backups)
+
+            def receiver(offer=export):
+                return transfer.PortableBackupReceiver(export=offer, expected_export_sha256=transfer._sha(offer),
+                    operation_root=received, backup_root=backups)
+
+            for altered in ("legacy", "cut", "active", "engine", "claim"):
+                wrong = deepcopy(export)
+                if altered == "legacy": wrong["schema"] = transfer.EXPORT_SCHEMA
+                elif altered == "cut": wrong["recovery_cut"]["project_commit"] += 1
+                elif altered == "active": wrong["backup"]["store"]["writer_lifecycle"] = "active"
+                elif altered == "engine": wrong["backup_engine_release"]["manifest_sha256"] = "wrong"
+                else: wrong["backup"]["integrity_result"] = "checkpoint_copy_verified"
+                with self.subTest(altered=altered), self.assertRaises((recovery.RecoveryError, ValueError)):
+                    receiver(wrong)
+            # These are actual byte-copy/seal operations. A native/SQLite
+            # client dependency or fallback source audit is a fixture failure.
+            with (patch.object(sqlite3, "connect", side_effect=AssertionError("receiver opened SQLite")),
+                  patch.object(native, "NativeConnection", side_effect=AssertionError("receiver loaded native"))):
+                partial = receiver().step(read, byte_budget=4096)
+                self.assertEqual(partial["copied_bytes"], 4096)
+                resumed = receiver()
+                for _ in range(20 + sum(2 + item["length"] // transfer.MAX_CHUNK for item in resumed.files)):
+                    if resumed.step(read)["phase"] == "complete":
+                        break
+                else:
+                    self.fail("finite stopped portable receive did not complete")
+                receipt = transfer._small(received / "receipt.json")
+                manifest = transfer.complete_stopped_manifest(export, receipt)
+                self.assertEqual(manifest.integrity_result, "stopped_copy_verified")
+                self.assertIsNone(manifest.checkpoint_source)
+                self.assertEqual(manifest.restore_test.sqlite_integrity, "not_run")
+                self.assertEqual(list(backups.iterdir()), [resumed.final])
+                with self.assertRaises(recovery.RecoveryError):
+                    transfer.complete_checkpoint_manifest(export, receipt)
+                wrong = deepcopy(receipt); wrong["source_export_sha256"] = "0" * 64
+                with self.assertRaises(recovery.RecoveryError):
+                    transfer.complete_stopped_manifest(export, wrong)
+        with closing(schema.open_immutable_snapshot_connection(paths.database)) as connection:
+            self.assertEqual(self._source_history(connection, before["recovery_cut"]["project_commit"]), history)
+            self.assertEqual(tuple(tuple(row) for row in connection.execute(
+                "SELECT * FROM writer_epoch WHERE epoch < ? ORDER BY epoch", (writer.epoch,))), prior_rows)
+            self.assertEqual(connection.execute("SELECT MAX(epoch) FROM writer_epoch").fetchone()[0], writer.epoch)
+            self.assertEqual(connection.execute("SELECT lifecycle FROM writer_epoch WHERE epoch=?",
+                (writer.epoch,)).fetchone()[0], "quiesced")
+        transfer._sidecar_free(paths.database)
 
 
 class PortableReceiverFailureStageTests(unittest.TestCase):

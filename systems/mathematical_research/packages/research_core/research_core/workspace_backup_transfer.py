@@ -22,6 +22,7 @@ from contextlib import closing, contextmanager
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 from typing import Any, Callable, Mapping
@@ -39,8 +40,10 @@ from .workspace_schema import open_immutable_snapshot_connection
 from .workspace_store import WorkspaceCheckpointSource, WorkspaceCheckpointSourceAdmission, WorkspaceStore
 
 EXPORT_SCHEMA = "research_core.workspace_backup_export.v1"
+STOPPED_EXPORT_SCHEMA = "research_core.workspace_backup_export.v2"
 RECEIPT_SCHEMA = "research_core.workspace_backup_transfer.v1"
 ADMISSION_SCHEMA = "research_core.workspace_backup_export_admission.v1"
+STOPPED_ADMISSION_SCHEMA = "research_core.workspace_backup_export_admission.v2"
 CHECKPOINT_EXPORT_SCHEMA = "research_core.workspace_checkpoint_export.v1"
 PORTABLE_RECEIPT_SCHEMA = "research_core.workspace_backup_portable_receive.v1"
 CHECKPOINT_PREPARE_SCHEMA = "research_core.workspace_checkpoint_prepare.v1"
@@ -59,6 +62,138 @@ class TransferStopped(RuntimeError):
 
 def _fail(message: str) -> None:
     raise recovery.RecoveryError("workspace_backup_transfer_invalid", message)
+
+
+def _progress(progress, cancel_requested, phase: str, completed: int, total: int) -> None:
+    if cancel_requested is not None and cancel_requested():
+        raise TransferStopped("stopped backup paused at a recoverable owner boundary")
+    if progress is not None:
+        progress(phase, completed, total)
+
+
+def _engine_release(value: Any) -> dict[str, str]:
+    if (not isinstance(value, Mapping) or set(value) != {"source_sha", "manifest_sha256"}
+            or not isinstance(value["source_sha"], str) or re.fullmatch(r"[0-9a-f]{40}", value["source_sha"]) is None
+            or not isinstance(value["manifest_sha256"], str) or re.fullmatch(r"[0-9a-f]{64}", value["manifest_sha256"]) is None):
+        _fail("stopped backup engine requires its exact source and installed closure manifest")
+    return dict(value)
+
+
+def _recovery_cut(value: Any) -> dict[str, Any]:
+    from .operational_recovery_source import validate_recovery_cut
+    return validate_recovery_cut(value)
+
+
+def _require_idle_stopped_source(store: WorkspaceStore) -> None:
+    from . import checkpoint_source_snapshot as capture
+    from .operational_recovery_source import _read_state
+    from .workspace_store import _CHECKPOINT_SOURCE_STAGE
+
+    # Use the existing source owner's fixed slots and pending codec. Never
+    # reinterpret or clean another source attempt while borrowing this Store.
+    paths = (store._checkpoint_source_path(claimed=False), store._checkpoint_source_path(claimed=True),
+             *(store.paths.recovery / name for name in (_CHECKPOINT_SOURCE_STAGE,
+                 capture._INTENT_NAME, capture._INTENT_STAGE_NAME, capture._WITNESS_NAME)))
+    if any(os.path.lexists(path) for path in paths):
+        _fail("another checkpoint/recovery source dependency must be settled by its original owner")
+    state = _read_state(store)
+    if state is not None and (state["phase"] != "terminal"
+            or state["result"]["status"] == "unsafe_failure" and "reconciliation_result" not in state):
+        _fail("an unresolved recovery source operation excludes stopped backup")
+
+
+def inspect_stopped_backup_source(*, store: WorkspaceStore, mission_id: str) -> dict[str, Any]:
+    """Read the exact source before/after the caller's stopped-runtime exclusion.
+
+    This does not establish that exclusion, claim a writer, close a source or
+    change permissions. The root backup owner retains its durable intent and
+    actual runtime/start fence across every dependent effect.
+    """
+    from .workspace_store import _validated_writer_epoch_tail
+
+    if not isinstance(store, WorkspaceStore):
+        _fail("stopped backup inspection requires the actual Store")
+    store.paths.revalidate_physical(require_root=True, require_database=True)
+    _require_idle_stopped_source(store)
+    before = store.read_metadata()
+    if (int(before["schema_version"]) != 13 or int(before["root_digest_version"]) != 6
+            or before["lifecycle"] not in {"active", "quiesced"}):
+        _fail("stopped operational backup requires the current schema13/root6 Store")
+    metadata, checkpoint = recovery._installed_current_snapshot_facts(store.paths.database,
+        mission_id=mission_id, project_id=store.project_id,
+        require_quiesced_source=before["lifecycle"] == "quiesced")
+    with store.snapshot_connection() as connection:
+        tail = _validated_writer_epoch_tail(connection, project_id=store.project_id)
+        active = connection.execute("SELECT epoch FROM writer_epoch WHERE lifecycle='active'").fetchall()
+        if (tail is None or metadata != dict(store._metadata(connection)) or metadata != dict(before)
+                or [row["epoch"] for row in active] != ([] if metadata["current_writer_epoch"] is None
+                                                       else [metadata["current_writer_epoch"]])
+                or tail["lifecycle"] != metadata["lifecycle"]
+                or (metadata["current_writer_epoch"] is not None and tail["epoch"] != metadata["current_writer_epoch"])):
+            _fail("stopped backup source cut or actual writer history changed")
+    return {"recovery_cut": _recovery_cut({"project_commit": int(metadata["current_project_commit"]),
+                "root_digest": str(metadata["current_root_digest"]),
+                "canonical_authority_digest": str(metadata["canonical_authority_digest"]),
+                "source_root_identity": str(metadata["root_identity"])}),
+        "source": {"root": str(store.paths.root), "root_identity": store.paths.root_identity,
+            "directory_identity": _pair(store.paths.root, directory=True),
+            "database_identity": _pair(store.paths.database),
+            "prior_writer_epoch": tail["epoch"], "prior_writer_owner": tail["owner"]},
+        "writer_lifecycle": metadata["lifecycle"], "current_writer_epoch": metadata["current_writer_epoch"],
+        "historical_checkpoint": (None if checkpoint is None else {
+            "checkpoint_id": str(checkpoint["checkpoint_id"]), "checkpoint_sha256": str(checkpoint["payload_digest"]),
+            "checkpoint_project_commit": int(checkpoint["project_commit_no"])})}
+
+
+def quiesce_stopped_backup_source(*, store: WorkspaceStore, mission_id: str,
+        expected_recovery_cut: Mapping[str, Any], prior_writer_epoch: int, prior_writer_owner: str,
+        cancel_requested: Callable[[], bool] | None = None,
+        progress: Callable[[str, int, int], None] | None = None) -> dict[str, Any]:
+    """Release only the exact same-principal writer and close its WAL.
+
+    The caller must hold the actual runtime exclusion and durable root intent.
+    An interrupted call rechecks the same released tail; it never manufactures a
+    successor, restores an old active row or writes scientific records. Root
+    protection/restoration and its permission journal remain caller-owned.
+    """
+    from .workspace_paths import attest_current_principal
+
+    if (type(prior_writer_epoch) is not int or prior_writer_epoch < 1
+            or not isinstance(prior_writer_owner, str) or not prior_writer_owner):
+        _fail("stopped backup requires an exact prior writer epoch and owner")
+    with store._checkpoint_source_operation():
+        cut = _recovery_cut(expected_recovery_cut)
+        _progress(progress, cancel_requested, "source_metadata_records", 0, 3)
+        before = inspect_stopped_backup_source(store=store, mission_id=mission_id)
+        if (before["recovery_cut"] != cut or before["source"]["prior_writer_epoch"] != prior_writer_epoch
+                or before["source"]["prior_writer_owner"] != prior_writer_owner):
+            _fail("stopped source differs from the durable original cut/writer admission")
+        expected = {"expected_project_commit": cut["project_commit"], "expected_root_digest": cut["root_digest"],
+                    "expected_canonical_authority_digest": cut["canonical_authority_digest"]}
+        _progress(progress, cancel_requested, "source_metadata_records", 1, 3)
+        disposition = "quiesced_replay"
+        if before["current_writer_epoch"] is not None:
+            lease = store.reissue_writer_lease(attest_current_principal())
+            if lease.epoch != prior_writer_epoch or lease.owner != prior_writer_owner:
+                _fail("stopped backup cannot release another writer principal or epoch")
+            store.release_writer(lease, **expected)
+            disposition = "released"
+        after = inspect_stopped_backup_source(store=store, mission_id=mission_id)
+        if (after["recovery_cut"] != cut or after["source"] != before["source"]
+                or after["writer_lifecycle"] != "quiesced" or after["current_writer_epoch"] is not None):
+            _fail("stopped source did not retain its exact released writer and scientific cut")
+        _progress(progress, cancel_requested, "source_metadata_records", 2, 3)
+        checkpoint = store.checkpoint_wal(mode="TRUNCATE", **expected)
+        if checkpoint[0] != 0 or checkpoint[2] < checkpoint[1]:
+            _fail("stopped source checkpoint did not finish; retain the same operation")
+        # The Store owner has closed its final connection. Never remove sidecars
+        # manually or reopen a normal read connection after this physical proof.
+        _sidecar_free(store.paths.database)
+        if (_pair(store.paths.root, directory=True) != after["source"]["directory_identity"]
+                or _pair(store.paths.database) != after["source"]["database_identity"]):
+            _fail("stopped source incarnation changed at last close")
+        _progress(progress, cancel_requested, "source_metadata_records", 3, 3)
+        return {**after, "writer_disposition": disposition, "wal_checkpoint": list(checkpoint), "sidecars_absent": True}
 
 
 def _sha(value: Any) -> str:
@@ -138,10 +273,14 @@ def _root_admission(path: Path, expected_sha256: str) -> dict[str, Any]:
     value = _small(path, limit=1024 * 1024)
     if _sha(value) != expected_sha256 or _identity(_plain(path, protected=True)) != pin:
         _fail("root admission differs from its independent pin")
-    if set(value) != {"schema", "operation_id", "backup_id", "mission_id", "project_id", "source",
-                      "source_exclusion_verified", "source_wal_clean_verified", "canonical_effect"}:
+    fields = {"schema", "operation_id", "backup_id", "mission_id", "project_id", "source",
+              "source_exclusion_verified", "source_wal_clean_verified", "canonical_effect"}
+    operational = value.get("schema") == STOPPED_ADMISSION_SCHEMA
+    if operational:
+        fields |= {"expected_recovery_cut", "selected_release_sha", "backup_engine_release"}
+    if set(value) != fields:
         _fail("invalid closed export admission")
-    if (value["schema"] != ADMISSION_SCHEMA or value["source_exclusion_verified"] is not True
+    if (value["schema"] not in {ADMISSION_SCHEMA, STOPPED_ADMISSION_SCHEMA} or value["source_exclusion_verified"] is not True
             or value["source_wal_clean_verified"] is not True or value["canonical_effect"] != "none"):
         _fail("source exclusion and clean stopped boundary are required")
     validate_id(value["operation_id"])
@@ -151,10 +290,18 @@ def _root_admission(path: Path, expected_sha256: str) -> dict[str, Any]:
     if not isinstance(source, dict) or set(source) != {"root", "root_identity", "directory_identity",
             "database_identity", "prior_writer_epoch", "prior_writer_owner"}:
         _fail("invalid stopped source binding")
+    if operational:
+        cut = _recovery_cut(value["expected_recovery_cut"])
+        if (cut["source_root_identity"] != source["root_identity"]
+                or not isinstance(value["selected_release_sha"], str)
+                or re.fullmatch(r"[0-9a-f]{40}", value["selected_release_sha"]) is None):
+            _fail("stopped operational admission has another source or selected release")
+        _engine_release(value["backup_engine_release"])
     return value
 
 
-def _source_custody(source: Mapping[str, Any], files: list[dict[str, Any]] | None = None) -> None:
+def _source_custody(source: Mapping[str, Any], files: list[dict[str, Any]] | None = None,
+                    *, cancel_requested: Callable[[], bool] | None = None) -> None:
     root = _path(source["root"])
     database = root / "workspace.sqlite3"
     _plain(root, directory=True, protected=True)
@@ -166,13 +313,20 @@ def _source_custody(source: Mapping[str, Any], files: list[dict[str, Any]] | Non
     _sidecar_free(database)
     if files is not None:
         for item in files:
+            if cancel_requested is not None and cancel_requested():
+                raise TransferStopped("stopped during source custody verification")
             if _identity(_plain(_path(item["source_path"]), protected=True)) != item["identity"]:
                 _fail("borrowed source file changed")
 
 
 def prepare_stopped_export(*, store: WorkspaceStore, cas: EvidenceCAS,
                            operation_root: Path | str, admission_path: Path | str,
-                           admission_sha256: str) -> dict[str, Any]:
+                           admission_sha256: str,
+                           selected_release_root: Path | str | None = None,
+                           selected_release_sha: str | None = None,
+                           backup_engine_release: Mapping[str, str] | None = None,
+                           cancel_requested: Callable[[], bool] | None = None,
+                           progress: Callable[[str, int, int], None] | None = None) -> dict[str, Any]:
     """Persist metadata-sized source preparation; never copy the database.
 
     The returned preparation is NOT a completed BackupSet. Hash it with
@@ -183,6 +337,25 @@ def prepare_stopped_export(*, store: WorkspaceStore, cas: EvidenceCAS,
     _private_root(root)
     admission = _root_admission(_path(admission_path), admission_sha256)
     source = admission["source"]
+    operational = admission["schema"] == STOPPED_ADMISSION_SCHEMA
+    if operational:
+        if (selected_release_root is None or selected_release_sha != admission["selected_release_sha"]
+                or _engine_release(backup_engine_release) != admission["backup_engine_release"]):
+            _fail("stopped preparation differs from the admitted selected release or backup engine")
+        from .mission_attempt_runtime import installed_release_source_digest
+        release_root = _path(selected_release_root)
+        release_record = release_root / ".vector-mosaic-rh-mission-release.json"
+
+        def release_facts():
+            record_before = recovery._sha256_file(release_record)
+            bundle = installed_release_source_digest(release_root, selected_release_sha)
+            if recovery._sha256_file(release_record) != record_before:
+                _fail("selected Host provenance changed during stopped preparation")
+            return {"sha": selected_release_sha, "bundle_sha256": bundle, "record_sha256": record_before[0]}
+
+        selected_release = release_facts()
+    elif any(value is not None for value in (selected_release_root, selected_release_sha, backup_engine_release)):
+        _fail("legacy stopped admission cannot be promoted into an operational export")
     if (not isinstance(store, WorkspaceStore) or cas.root != store.paths.root
             or store.project_id != admission["project_id"] or str(store.paths.root) != source["root"]):
         _fail("export requires the exact owning Store and CAS")
@@ -192,18 +365,29 @@ def prepare_stopped_export(*, store: WorkspaceStore, cas: EvidenceCAS,
         existing = root / "prepared.json"
         if existing.exists():
             prepared = _small(existing)
-            if prepared["admission_sha256"] != admission_sha256:
+            if (prepared["admission_sha256"] != admission_sha256
+                    or prepared["schema"] != (STOPPED_EXPORT_SCHEMA if operational else EXPORT_SCHEMA)
+                    or operational and (prepared["release"] != selected_release
+                        or prepared["backup_engine_release"] != backup_engine_release
+                        or prepared["recovery_cut"] != admission["expected_recovery_cut"])):
                 _fail("existing preparation belongs to another admission")
-            _source_custody(source, prepared["files"])
+            _source_custody(source, prepared["files"], cancel_requested=cancel_requested)
             return prepared
+        _progress(progress, cancel_requested, "source_metadata_records", 0, 1)
         _source_custody(source)
+        if operational:
+            _require_idle_stopped_source(store)
         database = store.paths.database
         database_pin = _identity(_plain(database, protected=True))
-        metadata, _checkpoint = recovery._installed_current_snapshot_facts(database,
+        metadata, checkpoint = recovery._installed_current_snapshot_facts(database,
             mission_id=admission["mission_id"], project_id=store.project_id,
             require_quiesced_source=True, immutable=True)
         with closing(open_immutable_snapshot_connection(database)) as connection:
-            prior = connection.execute("SELECT epoch, owner, lifecycle FROM writer_epoch ORDER BY epoch DESC LIMIT 1").fetchone()
+            if operational:
+                from .workspace_store import _validated_writer_epoch_tail
+                prior = _validated_writer_epoch_tail(connection, project_id=store.project_id)
+            else:
+                prior = connection.execute("SELECT epoch, owner, lifecycle FROM writer_epoch ORDER BY epoch DESC LIMIT 1").fetchone()
             if (prior is None or prior["lifecycle"] == "active"
                     or prior["epoch"] != source["prior_writer_epoch"]
                     or prior["owner"] != source["prior_writer_owner"]
@@ -211,10 +395,24 @@ def prepare_stopped_export(*, store: WorkspaceStore, cas: EvidenceCAS,
                 _fail("stopped source's last writer differs or remains active")
         if metadata["root_identity"] != source["root_identity"]:
             _fail("source metadata has another physical root identity")
+        if operational:
+            cut = _recovery_cut({"project_commit": int(metadata["current_project_commit"]),
+                "root_digest": str(metadata["current_root_digest"]),
+                "canonical_authority_digest": str(metadata["canonical_authority_digest"]),
+                "source_root_identity": str(metadata["root_identity"])})
+            if (cut != admission["expected_recovery_cut"] or int(metadata["schema_version"]) != 13
+                    or int(metadata["root_digest_version"]) != 6):
+                _fail("stopped operational source differs from its admitted current native cut")
         selected = recovery._newest_journaled_closure_from_snapshot(database, immutable=True)
         canonical = recovery._canonical_binding_from_installed_snapshot(database, immutable=True)
+        if operational:
+            recovery._verify_installed_release_canonical_binding(canonical, release_root,
+                exact_source_commit=canonical.source_commit)
         persisted = recovery._load_persisted_backup_evidence(database, closure_id=selected.closure.closure_id,
-            cas=cas, cas_inventory_contract=recovery._COMMITTED_BLOB_CAS_INVENTORY, immutable=True)
+            cas=cas, cas_inventory_contract=recovery._COMMITTED_BLOB_CAS_INVENTORY, immutable=True,
+            **({"on_verification_bytes": lambda completed, total: _progress(
+                progress, cancel_requested, "source_cas_verify_bytes", completed, total)}
+               if progress is not None or cancel_requested is not None else {}))
         if persisted.closure != selected.closure:
             _fail("selected persisted closure changed")
         binding = recovery._store_binding_from_retained_snapshot(store, database, immutable=True)
@@ -224,6 +422,8 @@ def prepare_stopped_export(*, store: WorkspaceStore, cas: EvidenceCAS,
         files = [{"path": "workspace.sqlite3", "source_path": str(database), "identity": database_pin,
                   "length": database_pin[2], "sha256": None, "normalize_sqlite_header": header[18:20] == b"\x02\x02"}]
         for record in persisted.inventory:
+            if cancel_requested is not None and cancel_requested():
+                raise TransferStopped("stopped during source file declaration")
             path = cas.path_for_digest(record.sha256)
             pin = _identity(_plain(path, protected=True))
             if pin[2] != record.length:
@@ -241,11 +441,20 @@ def prepare_stopped_export(*, store: WorkspaceStore, cas: EvidenceCAS,
             "deletion_directives": [item.to_payload() for item in persisted.deletion_directives],
             "tombstones": [item.to_payload() for item in persisted.tombstones],
             "integrity_result": "stopped_copy_verified", "canonical_effect": "none"}
-        prepared = {"schema": EXPORT_SCHEMA, "operation_id": admission["operation_id"],
+        prepared = {"schema": STOPPED_EXPORT_SCHEMA if operational else EXPORT_SCHEMA,
+            "operation_id": admission["operation_id"],
             "admission_sha256": admission_sha256, "source": source, "backup": backup, "files": files,
             "source_exclusion_verified": True, "status": "prepared", "maximum_repeated_bytes": MAX_CHUNK,
             "canonical_effect": "none"}
-        _source_custody(source, files)
+        if operational:
+            prepared.update(release=selected_release, backup_engine_release=dict(backup_engine_release),
+                recovery_cut=cut, historical_checkpoint=(None if checkpoint is None else {
+                    "checkpoint_id": str(checkpoint["checkpoint_id"]), "checkpoint_sha256": str(checkpoint["payload_digest"]),
+                    "checkpoint_project_commit": int(checkpoint["project_commit_no"])}))
+            if release_facts() != selected_release:
+                _fail("selected Host provenance changed before stopped export preparation was sealed")
+        _source_custody(source, files, cancel_requested=cancel_requested)
+        _progress(progress, cancel_requested, "source_metadata_records", 1, 1)
         _write_once(existing, canonical_json_bytes(prepared))
         return prepared
 
@@ -266,12 +475,15 @@ def _export_chunk(item: Mapping[str, Any], offset: int, length: int) -> bytes:
 class StoppedExport:
     """One source hash step per call; scientific bytes never appear in readback."""
     def __init__(self, *, operation_root: Path | str, admission_path: Path | str,
-                 admission_sha256: str, hash_connection: sqlite3.Connection):
+                 admission_sha256: str, hash_connection: sqlite3.Connection,
+                 cancel_requested: Callable[[], bool] | None = None,
+                 progress: Callable[[str, int, int], None] | None = None):
         self.root = _path(operation_root)
         self.root_identity = _private_root(self.root)
         self.admission_path = _path(admission_path)
         self.admission_sha256 = admission_sha256
         self.connection = hash_connection
+        self.cancel_requested, self.progress = cancel_requested, progress
         self.prepared = prepare = _small(self.root / "prepared.json")
         admission = _root_admission(self.admission_path, admission_sha256)
         if prepare["admission_sha256"] != admission_sha256 or prepare["operation_id"] != admission["operation_id"] or prepare["source"] != admission["source"]:
@@ -280,7 +492,7 @@ class StoppedExport:
         self._export_cache: dict[str, Any] | None = None
         self._export_pin: list[int] | None = None
         self._file_index: dict[str, dict[str, Any]] = {}
-        _source_custody(prepare["source"], prepare["files"])
+        _source_custody(prepare["source"], prepare["files"], cancel_requested=cancel_requested)
 
     def step(self, *, byte_budget: int = MAX_CHUNK) -> dict[str, Any]:
         if type(byte_budget) is not int or not 1 <= byte_budget <= MAX_CHUNK:
@@ -297,6 +509,7 @@ class StoppedExport:
                 _fail("source cursor binding differs")
             item = self.prepared["files"][0]
             offset = state["offset"]
+            _progress(self.progress, self.cancel_requested, "source_hash_bytes", offset, item["length"])
             if state["digest"] is None:
                 length = min(byte_budget, item["length"] - offset)
                 raw = _export_chunk(item, offset, length)
@@ -311,12 +524,15 @@ class StoppedExport:
                 export["status"] = "complete"
                 export["files"][0]["sha256"] = state["digest"]
                 export["backup"]["sqlite_sha256"] = state["digest"]
-                _source_custody(export["source"], export["files"])
+                _source_custody(export["source"], export["files"], cancel_requested=self.cancel_requested)
+                if export["schema"] == STOPPED_EXPORT_SCHEMA:
+                    _portable_offer_manifest(export, expected_schema=STOPPED_EXPORT_SCHEMA)
                 _write_once(self.root / "export.json", canonical_json_bytes(export))
             progress = {"phase": "complete" if done else "source_hash", "completed_bytes": state["offset"],
                 "total_bytes": item["length"], "maximum_repeated_bytes": MAX_CHUNK,
                 "source_export_sha256": _sha(_small(self.root / "export.json")) if done else None}
             _save(self.root / "progress.json", progress)
+            _progress(self.progress, self.cancel_requested, "source_hash_bytes", state["offset"], item["length"])
             return progress
 
     def read_chunk(self, path: str, offset: int, length: int, *, expected_export_sha256: str) -> bytes:
@@ -333,6 +549,8 @@ class StoppedExport:
         if pin != self._export_pin or expected_export_sha256 != self._export_digest:
             _fail("cached export custody or receiver pin changed")
         export = self._export_cache
+        if self.cancel_requested is not None and self.cancel_requested():
+            raise TransferStopped("stopped before the next source range read")
         _root_admission(self.admission_path, self.admission_sha256)
         _source_custody(export["source"])
         item = self._file_index.get(path)
@@ -938,7 +1156,77 @@ def complete_checkpoint_manifest(export: Mapping[str, Any], receipt: Mapping[str
     This pure check binds its real RestoreTestRecord to the original source offer;
     it neither invents that test nor independently claims to observe remote files.
     """
-    if (export.get("schema") != CHECKPOINT_EXPORT_SCHEMA or export.get("status") != "complete"
+    return _complete_portable_manifest(export, receipt, expected_schema=CHECKPOINT_EXPORT_SCHEMA)
+
+
+def complete_stopped_manifest(export: Mapping[str, Any], receipt: Mapping[str, Any]) -> recovery.BackupManifest:
+    """Accept the genuine copy proof for a stopped offer; no claim or deletion.
+
+    Source protection and its original permissions remain root-operation-owned
+    until accepted archive custody is durable. This function cannot release that
+    exclusion or manufacture a checkpoint-source lease.
+    """
+    return _complete_portable_manifest(export, receipt, expected_schema=STOPPED_EXPORT_SCHEMA)
+
+
+def _portable_offer_manifest(export: Mapping[str, Any], *, expected_schema: str) -> recovery.BackupManifest:
+    if (export.get("schema") != expected_schema or export.get("status") != "complete"
+            or export.get("canonical_effect") != "none"):
+        _fail("portable receiver requires its exact authenticated complete offer")
+    manifest = _pending_manifest(export)
+    if expected_schema == CHECKPOINT_EXPORT_SCHEMA:
+        if manifest.checkpoint_source is None or manifest.integrity_result != "checkpoint_copy_verified":
+            _fail("portable receive requires genuine claimed checkpoint custody")
+        return manifest
+    if expected_schema != STOPPED_EXPORT_SCHEMA:
+        _fail("portable receiver does not reinterpret historical stopped transfer offers")
+    fields = {"schema", "operation_id", "admission_sha256", "source", "backup", "files",
+              "source_exclusion_verified", "status", "maximum_repeated_bytes", "canonical_effect",
+              "release", "backup_engine_release", "recovery_cut", "historical_checkpoint"}
+    if (set(export) != fields or export["source_exclusion_verified"] is not True
+            or manifest.integrity_result != "stopped_copy_verified" or manifest.checkpoint_source is not None
+            or manifest.store.schema_version != 13 or manifest.store.root_digest_version != 6
+            or manifest.store.writer_lifecycle != "quiesced" or manifest.store.current_writer_epoch is not None):
+        _fail("portable stopped offer is not a genuine quiesced native current cut")
+    _engine_release(export["backup_engine_release"])
+    release = export["release"]
+    if (not isinstance(release, dict) or set(release) != {"sha", "bundle_sha256", "record_sha256"}
+            or not isinstance(release["sha"], str) or re.fullmatch(r"[0-9a-f]{40}", release["sha"]) is None
+            or any(not isinstance(release[key], str) or re.fullmatch(r"[0-9a-f]{64}", release[key]) is None
+                   for key in ("bundle_sha256", "record_sha256"))
+            or not isinstance(export["admission_sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", export["admission_sha256"]) is None):
+        _fail("stopped offer selected Host or independent admission provenance is invalid")
+    source = export["source"]
+    if (not isinstance(source, dict) or set(source) != {"root", "root_identity", "directory_identity",
+            "database_identity", "prior_writer_epoch", "prior_writer_owner"}
+            or source["root_identity"] != manifest.store.root_identity
+            or type(source["prior_writer_epoch"]) is not int
+            or source["prior_writer_epoch"] != manifest.store.writer_epoch_high_watermark
+            or not isinstance(source["prior_writer_owner"], str) or not source["prior_writer_owner"]):
+        _fail("stopped offer no longer identifies its genuine released writer/source")
+    cut = _recovery_cut(export["recovery_cut"])
+    if cut != {"project_commit": manifest.store.project_commit_id, "root_digest": manifest.store.project_root_digest,
+               "canonical_authority_digest": manifest.store.canonical_authority_digest,
+               "source_root_identity": manifest.store.root_identity}:
+        _fail("stopped offer recovery cut differs from its manifest")
+    checkpoint = export["historical_checkpoint"]
+    if checkpoint is not None and (not isinstance(checkpoint, dict) or set(checkpoint) != {
+            "checkpoint_id", "checkpoint_sha256", "checkpoint_project_commit"}
+            or not isinstance(checkpoint["checkpoint_id"], str) or not checkpoint["checkpoint_id"]
+            or not isinstance(checkpoint["checkpoint_sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", checkpoint["checkpoint_sha256"]) is None
+            or type(checkpoint["checkpoint_project_commit"]) is not int
+            or not 0 <= checkpoint["checkpoint_project_commit"] <= cut["project_commit"]):
+        _fail("stopped offer historical checkpoint is not an earlier exact identity")
+    return manifest
+
+
+def _complete_portable_manifest(export: Mapping[str, Any], receipt: Mapping[str, Any],
+                               *, expected_schema: str) -> recovery.BackupManifest:
+    _portable_offer_manifest(export, expected_schema=expected_schema)
+    if (
+            export.get("schema") != expected_schema or export.get("status") != "complete"
             or set(receipt) != {"schema", "operation_id", "source_export_sha256", "backup_manifest_sha256",
                 "restore_test", "copied_bytes", "total_bytes", "maximum_repeated_bytes", "status", "canonical_effect"}
             or receipt["schema"] != PORTABLE_RECEIPT_SCHEMA or receipt["status"] != "complete"
@@ -948,7 +1236,8 @@ def complete_checkpoint_manifest(export: Mapping[str, Any], receipt: Mapping[str
     body = {**export["backup"], "restore_test": receipt["restore_test"], "complete": True}
     manifest = recovery._manifest_from_payload({**body, "manifest_sha256": _sha(body)})
     recovery._require_pinned_completed_backup_manifest(manifest, receipt["backup_manifest_sha256"])
-    if manifest.checkpoint_source is None or manifest.checkpoint_source.to_payload() != export["checkpoint_source"]:
+    if expected_schema == CHECKPOINT_EXPORT_SCHEMA and (manifest.checkpoint_source is None
+            or manifest.checkpoint_source.to_payload() != export["checkpoint_source"]):
         _fail("receiver changed the actual checkpoint binding")
     protected, restored_digest, fence_digest, evidence_count = recovery._expected_restored_materialization(manifest)
     expected_seal = {"format": "research-workspace-read-only-v1", "lifecycle": "verified_read_only",
@@ -991,13 +1280,11 @@ class PortableBackupReceiver:
                  cancel_requested: Callable[[], bool] | None = None,
                  progress: Callable[[str, int, int], None] | None = None):
         self.export = loads_strict_json_bytes(canonical_json_bytes(export))
-        if (self.export.get("schema") != CHECKPOINT_EXPORT_SCHEMA or self.export.get("status") != "complete"
+        if (self.export.get("schema") not in {CHECKPOINT_EXPORT_SCHEMA, STOPPED_EXPORT_SCHEMA} or self.export.get("status") != "complete"
                 or _sha(self.export) != expected_export_sha256 or self.export.get("canonical_effect") != "none"):
             _fail("portable receiver requires its authenticated checkpoint offer")
         validate_id(self.export["operation_id"])
-        self.manifest = _pending_manifest(self.export)
-        if self.manifest.checkpoint_source is None or self.manifest.integrity_result != "checkpoint_copy_verified":
-            _fail("portable receive requires genuine claimed checkpoint custody")
+        self.manifest = _portable_offer_manifest(self.export, expected_schema=self.export["schema"])
         self.root, self.backup_root = map(_path, (operation_root, backup_root))
         _disjoint(self.root, self.backup_root)
         self.root_identity = _private_root(self.root)
@@ -1407,7 +1694,7 @@ class PortableBackupReceiver:
             "source_export_sha256": self.export_sha, "backup_manifest_sha256": manifest.manifest_sha256,
             "restore_test": state["restore_test"], "copied_bytes": state["copied_bytes"], "total_bytes": self.total,
             "maximum_repeated_bytes": self.maximum_repeated, "status": "complete", "canonical_effect": "none"}
-        complete_checkpoint_manifest(self.export, receipt)
+        _complete_portable_manifest(self.export, receipt, expected_schema=self.export["schema"])
         _write_once(self.root / "receipt.json", canonical_json_bytes(receipt))
         self._emit("portable_publish_commit", 2, 3)
         state["completed_pins"] = {name: _identity(_plain(self.final / name, protected=True))

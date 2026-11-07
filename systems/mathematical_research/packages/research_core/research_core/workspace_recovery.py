@@ -4242,6 +4242,7 @@ def _load_persisted_backup_evidence(
     cas: EvidenceCAS,
     cas_inventory_contract: str,
     immutable: bool = False,
+    on_verification_bytes: Callable[[int, int], None] | None = None,
 ) -> _PersistedBackupEvidence:
     """Derive one semantic closure plus its contract-selected CAS inventory."""
 
@@ -4305,6 +4306,26 @@ def _load_persisted_backup_evidence(
                 "backup_blob_reference_schema_invalid",
                 "selected Evidence closure contains a Blob absent from durable references",
             )
+        verified_bytes = 0
+        total_bytes = 0
+        if on_verification_bytes is not None:
+            if cas_inventory_contract == _COMMITTED_BLOB_CAS_INVENTORY:
+                total_bytes = int(connection.execute("SELECT COALESCE(SUM(byte_length),0) FROM blob").fetchone()[0])
+            else:
+                for digest in inventory_digests:
+                    length = connection.execute("SELECT byte_length FROM blob WHERE sha256 = ?", (digest,)).fetchone()
+                    if length is None:
+                        raise RecoveryError("persisted_evidence_invalid", f"Blob row is absent: {digest}")
+                    total_bytes += int(length[0])
+
+        def verified(count: int) -> None:
+            nonlocal verified_bytes
+            verified_bytes += count
+            if on_verification_bytes is not None:
+                on_verification_bytes(verified_bytes, total_bytes)
+
+        if on_verification_bytes is not None:
+            verified(0)
         blobs: dict[str, BlobRecord] = {}
         for digest in inventory_digests:
             row = connection.execute(
@@ -4356,7 +4377,10 @@ def _load_persisted_backup_evidence(
                     "durably referenced Blob is not verified and available",
                 )
             try:
-                cas.verify_record(record)
+                if on_verification_bytes is None:
+                    cas.verify_record(record)
+                else:
+                    cas.verify_record(record, on_bytes=verified)
             except EvidenceStoreError as exc:
                 raise RecoveryError("backup_cas_invalid", str(exc)) from exc
             blobs[digest] = record

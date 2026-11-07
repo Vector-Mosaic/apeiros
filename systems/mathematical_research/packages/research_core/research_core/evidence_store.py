@@ -2395,19 +2395,35 @@ class EvidenceCAS:
         return self.install(self.stage_exact_file(source, **kwargs))
 
     def _verify_exact(
-        self, path: Path, expected_digest: str, expected_length: int
+        self, path: Path, expected_digest: str, expected_length: int,
+        *, on_bytes: Callable[[int], None] | None = None,
     ) -> None:
         digest = hashlib.sha256()
         length = 0
+        callback_failure = None
+
+        def report(count: int) -> None:
+            nonlocal callback_failure
+            if on_bytes is not None:
+                try:
+                    on_bytes(count)
+                except BaseException as exc:
+                    callback_failure = exc
+                    raise
+
         try:
             with path.open("rb") as stream:
                 while True:
+                    report(0)
                     chunk = stream.read(1024 * 1024)
                     if not chunk:
                         break
                     digest.update(chunk)
                     length += len(chunk)
+                    report(len(chunk))
         except OSError as exc:
+            if exc is callback_failure:
+                raise
             raise EvidenceStoreError(
                 "blob_missing", f"unable to read CAS object: {exc}"
             ) from exc
@@ -2540,7 +2556,8 @@ class EvidenceCAS:
     def ingest_bytes(self, data: bytes, **kwargs: Any) -> InstalledBlob:
         return self.install(self.stage_bytes(data, **kwargs))
 
-    def verify_record(self, record: BlobRecord, *, ordinary_use: bool = False) -> None:
+    def verify_record(self, record: BlobRecord, *, ordinary_use: bool = False,
+                      on_bytes: Callable[[int], None] | None = None) -> None:
         if ordinary_use:
             raise EvidenceStoreError(
                 "verified_handle_required",
@@ -2552,7 +2569,7 @@ class EvidenceCAS:
                 "blob_corrupt", "CAS object is a forbidden symlink"
             )
         try:
-            self._verify_exact(path, record.sha256, record.length)
+            self._verify_exact(path, record.sha256, record.length, on_bytes=on_bytes)
         except IntegrityFreeze as exc:
             raise EvidenceStoreError("blob_corrupt", str(exc)) from exc
         self._observe_event(
