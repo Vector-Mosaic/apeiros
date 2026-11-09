@@ -5475,6 +5475,92 @@ class RhMissionCliTests(unittest.TestCase):
         self.assertNotIn(key, json.dumps(transported))
         forbidden.assert_not_called()
 
+    def test_private_sealed_fixture_source_selects_only_the_sealed_operator_reader(self) -> None:
+        source = {"repo_root": str((REPO_ROOT.parent / ("b" * 40)).resolve()), "release_sha": "b" * 40}
+        key = "d7" * 32
+        for action, extra in (
+            ("host_snapshot", {}),
+            ("observe_mission", {"request": {"operation": "current_decision"}, "cursor_mac_key": key}),
+        ):
+            with self.subTest(action=action):
+                result = {"fixture": "exact retained read"}
+                method = Mock(return_value=result)
+                facade = SimpleNamespace(**{action: method})
+                payload = {**extra, "canonical_source": source, "read_source": "sealed_fixture"}
+                parsed_action, parsed = TOOL._parse_host_bridge_request(
+                    _bridge_request(action, payload), project_id="project.rh", mission_id="mission.1",
+                )
+                with patch.object(TOOL.MissionInterface, "open_sealed_read_only", return_value=facade) as sealed, \
+                     patch.object(TOOL.MissionInterface, "open", side_effect=AssertionError("sealed fixture entered live Store opening")), \
+                     patch.object(TOOL.MissionInterface, "open_read_setup", side_effect=AssertionError("sealed fixture entered WAL setup")), \
+                     patch.object(TOOL, "_validate_current_epoch_causality", side_effect=AssertionError("sealed fixture borrowed an Epoch")):
+                    actual = TOOL._dispatch_host_bridge_attempt(
+                        workspace_root="/exact/protected/fixture", project_id="project.rh", mission_id="mission.1",
+                        action=parsed_action, payload=parsed,
+                    )
+                sealed.assert_called_once_with("/exact/protected/fixture", "project.rh", "mission.1",
+                                               canonical_repo_root=source["repo_root"])
+                self.assertEqual(actual, result)
+                self.assertNotIn("read_source", json.dumps(actual))
+                if action == "observe_mission":
+                    method.assert_called_once_with({"operation": "current_decision"}, cursor_mac_key=key)
+                else:
+                    method.assert_called_once_with()
+
+        invalid = [
+            ("host_snapshot", {"read_source": "sealed_fixture"}),
+            ("host_snapshot", {"canonical_source": source, "read_source": "live"}),
+            ("host_snapshot", {"canonical_source": source, "read_source": None}),
+            ("host_snapshot", {"canonical_source": source, "read_source": {"path": "/unselected"}}),
+            ("reconstruct", {"canonical_source": source, "read_source": "sealed_fixture"}),
+            ("observe_mission", {"canonical_source": source, "cursor_mac_key": key,
+                "request": {"operation": "current_decision", "read_source": "sealed_fixture"}}),
+            ("execute_semantic_operation", {"request": _request("orient", {}),
+                "binding": {"rootThreadId": "root", "executiveEpochId": "epoch"}, "read_source": "sealed_fixture"}),
+        ]
+        for action, payload in invalid:
+            with self.subTest(action=action, payload=payload), self.assertRaises(TOOL.MissionInterfaceError) as raised:
+                TOOL._parse_host_bridge_request(_bridge_request(action, payload),
+                    project_id="project.rh", mission_id="mission.1")
+            self.assertEqual(raised.exception.code, "mission_host_bridge_request_invalid")
+
+    def test_sealed_mission_constructor_preserves_canonical_authority_and_store_reader(self) -> None:
+        from systems.mathematical_research.packages.research_core.tests import test_mission_interface_direct as fixtures
+        from research_core.research_model import deep_thaw
+
+        fixture = fixtures.DirectMissionInterfaceTests()
+        fixture.setUpClass()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        selected_root = (Path(fixture.temporary.name) / "releases" / ("b" * 40)).resolve()
+        canonical_file = selected_root / "systems/mathematical_research/projects/riemann_hypothesis/research_state.json"
+        canonical_file.parent.mkdir(parents=True)
+        canonical_file.write_bytes(fixture.canonical.authorized_path.read_bytes())
+        before = deep_thaw(fixture.store.read_metadata())
+        # NativeStoreColdOpenTests owns real protected DELETE/sidecar/takeover
+        # qualification. This test isolates the new facade seam and exercises
+        # real Mission/canonical reads against the existing small Store fixture.
+        with patch.object(TOOL.WorkspaceStore, "open_sealed_read_only", return_value=fixture.store) as sealed, \
+             patch.object(TOOL.WorkspaceStore, "open", side_effect=AssertionError("sealed constructor opened a live Store")):
+            interface = TOOL.MissionInterface.open_sealed_read_only(
+                fixture.store.paths.root, "project.rh", "mission.1", canonical_repo_root=selected_root,
+            )
+        self.assertEqual(sealed.call_count, 1)
+        self.assertEqual(sealed.call_args.args[0], fixture.store.paths)
+        self.assertEqual(sealed.call_args.kwargs["expected_project_id"], "project.rh")
+        self.assertIs(interface._store, fixture.store)
+        self.assertEqual(interface._canonical_repo_root, selected_root)
+        self.assertEqual(interface._cas.paths, fixture.store.paths)
+        snapshot = deep_thaw(interface.host_snapshot())
+        self.assertEqual(snapshot["current_state"]["canonical_authority"]["source_commit"], "a" * 40)
+        observed = interface.observe_mission({"operation": "current_decision"}, cursor_mac_key="d7" * 32)
+        self.assertEqual(observed["state"], "present")
+        self.assertEqual(observed["source_binding"]["canonical_authority_digest"], before["canonical_authority_digest"])
+        canonical_file.write_bytes(canonical_file.read_bytes() + b"\n")
+        with self.assertRaises(TOOL.WorkspaceIntegrityError):
+            interface.host_snapshot()
+        self.assertEqual(deep_thaw(fixture.store.read_metadata()), before)
+
     def test_private_mission_observation_rejects_invalid_input_before_workspace_open(self) -> None:
         key = "d7" * 32
         source = {

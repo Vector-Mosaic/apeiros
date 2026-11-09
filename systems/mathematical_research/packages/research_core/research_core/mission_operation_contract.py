@@ -2369,6 +2369,17 @@ def validate_research_read_request(value: Mapping[str, Any]) -> Mapping[str, Any
                                          code="research_read_request_invalid")
 
 
+def research_retrieval_result_schema() -> Mapping[str, Any]:
+    """Shared scientific read payload, independent of caller authority envelopes."""
+    return deep_freeze({"oneOf": [
+        *[deep_thaw(item) for item in _ROOT_RETRIEVAL_RESULT["oneOf"]
+          if item["properties"]["mode"]["const"] in {"read", "search"}],
+        _HISTORICAL_READ_RESULT,
+        _closed({"mode": {"const": "selected_context"}, "purpose": _TEXT,
+                 "items": _array(_ROOT_READ_OUTCOME), "next_cursor": {"type": "null"}}),
+    ]})
+
+
 def research_read_result_schema() -> Mapping[str, Any]:
     envelope = {"schema_version": {"const": "mathematical_research.research_read_result.v2"},
                 "project_id": _TEXT, "mission_id": _TEXT,
@@ -2380,13 +2391,8 @@ def research_read_result_schema() -> Mapping[str, Any]:
             "selection_schema": {"type": "object"},
             "source_families": _array(_enum(*RESEARCH_SOURCE_FAMILIES), nonempty=True),
         })}),
-        _closed({**envelope, "mode": {"const": "retrieve"}, "result": {"oneOf": [
-            *[deep_thaw(item) for item in _ROOT_RETRIEVAL_RESULT["oneOf"]
-              if item["properties"]["mode"]["const"] in {"read", "search"}],
-            _HISTORICAL_READ_RESULT,
-            _closed({"mode": {"const": "selected_context"}, "purpose": _TEXT,
-                     "items": _array(_ROOT_READ_OUTCOME), "next_cursor": {"type": "null"}}),
-        ]}}),
+        _closed({**envelope, "mode": {"const": "retrieve"},
+                 "result": research_retrieval_result_schema()}),
     ]})
 
 
@@ -3716,6 +3722,7 @@ __all__ = [
     "research_read_selection_schema",
     "research_read_request_schema",
     "research_read_result_schema",
+    "research_retrieval_result_schema",
     "validate_research_read_request",
     "validate_research_read_result",
     "validate_candidate_a1_review_grant_request",

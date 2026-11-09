@@ -800,6 +800,41 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         )
 
     @classmethod
+    def open_sealed_read_only(
+        cls,
+        workspace_root: str | Path,
+        expected_project_id: str,
+        expected_mission_id: str,
+        *,
+        canonical_repo_root: str | Path,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
+    ) -> "MissionInterface":
+        """Read an explicitly bound protected, inactive native fixture.
+
+        Store owns sealed-file identity, incomplete-takeover rejection and the
+        immutable DELETE reader. This constructor neither changes protection or
+        journal mode nor supplies writer/activation authority. The ordinary
+        canonical owner still checks the selected byte root against persisted
+        Workspace authority when assembling the private Host snapshot.
+        """
+        canonical_root = Path(canonical_repo_root)
+        if not canonical_root.is_absolute():
+            raise ValueError("sealed Mission reads require an absolute canonical byte source")
+        paths = WorkspacePaths.from_root(workspace_root)
+        store = WorkspaceStore.open_sealed_read_only(
+            paths,
+            expected_project_id=expected_project_id,
+            observer=observer,
+            observation_environment=observation_environment,
+        )
+        return cls(
+            store=store, cas=EvidenceCAS(store.paths),
+            expected_mission_id=expected_mission_id,
+            canonical_repo_root=canonical_root,
+        )
+
+    @classmethod
     @contextmanager
     def open_read_setup(
         cls,

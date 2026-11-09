@@ -25,10 +25,14 @@ for path in (PACKAGE_ROOT, TEST_ROOT):
 from jsonschema import Draft7Validator
 import test_mission_interface_direct as fixtures
 import test_mission_retrieval as retrieval_fixtures
+from systems.mathematical_research.packages.research_core.tests.test_research_read import CurrentParticipantReadFixture
 from research_core import mission_observation, workspace_store
 from research_core.evidence_store import DeletionDirective
 from research_core.mission_evidence import CaptureScope
-from research_core.mission_operation_contract import CHECKPOINT, INTERPRET_MATERIAL, RECORD_STRATEGY
+from research_core.mission_operation_contract import (
+    CHECKPOINT, INTERPRET_MATERIAL, RECORD_CANDIDATE, RECORD_CONTEXT, RECORD_STRATEGY,
+    research_read_selection_schema, research_retrieval_result_schema,
+)
 from research_core.research_model import deep_thaw
 from research_core.workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
 
@@ -2064,6 +2068,248 @@ class MissionObservationTests(unittest.TestCase):
             result = self._observe("current_decision")
             self.assertEqual(result["reason"], "observation_response_extent_exceeded")
             self.assertEqual(result["items"], [])
+
+
+class MissionOperatorResearchQueryTests(CurrentParticipantReadFixture, unittest.TestCase):
+    """The native operator composes science reads without a live research worker."""
+
+    _observe = MissionObservationTests._observe
+    key = "ad" * 32
+
+    def _research(self, mode, *, source_binding=None, **selection):
+        request = {"selection": {"mode": mode, "purpose": "Investigate exact retained research.", **selection}}
+        if source_binding is not None:
+            request["source_binding"] = source_binding
+        result = self._observe("research_query", **request)
+        if result["items"]:
+            self.assertEqual(result["next_cursor"], result["items"][0]["result"]["next_cursor"])
+        return result
+
+    def _candidate(self, identity):
+        result = self._execute(RECORD_CANDIDATE, {
+            "candidate_id": "candidate:" + identity, "proposal_kind": "lemma",
+            "exact_statement": "operator-query-marker: finite diagnostic " + identity,
+            "standing": {"status": "open", "basis": "An unverified finite fixture."},
+        })
+        self.assertEqual(result["status"], "completed", result)
+
+    def test_stopped_operator_reuses_current_history_search_and_trace_without_writer(self):
+        first = self._context("operator-history", "Original operator investigation fixture.")
+        self._context("operator-history", "Second operator investigation fixture.", previous=first)
+        self._stop_fixture()
+        before = deep_thaw(self.store.read_metadata())
+        selections = [
+            ("read", {"ids": ["mission:mission.1", "strategy:strategy.theta.1", "context:operator-history"]}),
+            ("search", {"query": "operator-history", "fields": ["id"], "page_size": 5}),
+            ("history_inventory", {"source_families": ["contexts"], "page_size": 5}),
+            ("history_search", {"source_families": ["contexts"], "query": "operator-history", "fields": ["id"], "page_size": 5}),
+            ("history_read", {"ids": ["context:operator-history@1"], "include_raw_bodies": False}),
+            ("history_traverse", {"ids": ["context:operator-history@2"], "relationship_kinds": ["revision_predecessor"]}),
+        ]
+        with mock.patch.object(self.store, "claim_writer", side_effect=AssertionError("operator claimed writer")), \
+             mock.patch.object(self.interface, "_writer_lease", side_effect=AssertionError("operator reissued writer")), \
+             mock.patch.object(self.interface, "_direct_epoch_authority", side_effect=AssertionError("operator borrowed Epoch")), \
+             mock.patch.object(self.interface, "_participant_authority", side_effect=AssertionError("operator borrowed participant")), \
+             mock.patch.object(self.interface, "_participant_authority_in_snapshot", side_effect=AssertionError("operator borrowed participant snapshot")), \
+             mock.patch.object(self.interface, "execute_participant_research_read", side_effect=AssertionError("operator impersonated participant reader")), \
+             mock.patch.object(self.interface, "execute_participant_semantic_operation", side_effect=AssertionError("operator impersonated participant writer")), \
+             mock.patch.object(self.interface, "execute_research_read", side_effect=AssertionError("operator impersonated worker")), \
+             mock.patch.object(self.interface, "execute_semantic_operation", side_effect=AssertionError("operator entered root console")), \
+             mock.patch.object(self.store, "read_direct_recovery_facts", side_effect=AssertionError("operator reconstructed all history")), \
+             mock.patch.object(self.store, "read_retained_history_index", side_effect=AssertionError("operator scanned all history")):
+            for mode, selection in selections:
+                with self.subTest(mode=mode):
+                    response = self._research(mode, **selection)
+                    self.assertEqual(response["state"], "present")
+                    result = response["items"][0]["result"]
+                    self.assertEqual(result["mode"], mode)
+                    self.assertTrue(result["items"])
+                    if mode == "history_traverse":
+                        self.assertEqual(result["items"][0]["id"], "context:operator-history@1")
+                        self.assertEqual(result["items"][0]["edge_provenance"][0]["source_id"], "context:operator-history@2")
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before)
+
+    def test_query_and_exact_reads_keep_selected_cut_across_later_writes(self):
+        context = self._context("operator-cut", "Original fixed-cut account.")
+        self._candidate("operator-a")
+        self._candidate("operator-b")
+        first = self._research("search", query="operator-query-marker", page_size=1)
+        binding, cursor = first["source_binding"], first["next_cursor"]
+        self.assertIsNotNone(cursor)
+        original = self._research("read", ids=["context:operator-cut"], source_binding=binding)
+        selected = self._research("selected_context", id="context:operator-cut@1",
+            selection={"mode": "treatments", "treatment_ids": ["retained"]}, source_binding=binding)
+        history_first = self._research("history_inventory", source_families=["candidates"], page_size=1,
+                                       source_binding=binding)
+        self.assertIsNotNone(history_first["next_cursor"])
+        self._candidate("operator-c")
+        self._context("operator-cut", "Later Context is outside the selected operator cut.", previous=context)
+        self._context("operator-future", "This owner did not exist at the selected cut.")
+        self._stop_fixture()
+        before = deep_thaw(self.store.read_metadata())
+        second = self._research("search", query="operator-query-marker", page_size=50,
+                                source_binding=binding, cursor=cursor)
+        self.assertEqual(second["source_binding"], binding)
+        self.assertIsNone(second["next_cursor"])
+        ids = [item["id"] for response in (first, second) for item in response["items"][0]["result"]["items"]]
+        self.assertEqual(ids, ["candidate:operator-a@1", "candidate:operator-b@1"])
+        old = self._research("read", ids=["context:operator-cut"], source_binding=binding)
+        self.assertEqual(old["items"], original["items"])
+        old_selected = self._research("selected_context", id="context:operator-cut@1",
+            selection={"mode": "treatments", "treatment_ids": ["retained"]}, source_binding=binding)
+        self.assertEqual(old_selected["items"], selected["items"])
+        future = self._research("read", ids=["context:operator-cut@2", "context:operator-future",
+            "context:operator-future@1", "candidate:operator-c", "candidate:operator-c@1"], source_binding=binding)
+        self.assertTrue(all(item["status"] == "not_found" for item in future["items"][0]["result"]["items"]))
+        from research_core.mission_interface import MissionInterfaceError
+        with self.assertRaisesRegex(MissionInterfaceError, "not available.*read cut"):
+            self._research("selected_context", id="context:operator-cut@2",
+                selection={"mode": "treatments", "treatment_ids": ["retained"]}, source_binding=binding)
+        current = self._research("read", ids=["context:operator-cut"])
+        self.assertEqual(current["items"][0]["result"]["items"][0]["id"], "context:operator-cut@2")
+        current_selected = self._research("selected_context", id="context:operator-cut@2",
+            selection={"mode": "treatments", "treatment_ids": ["retained"]})
+        self.assertIn("Later Context", current_selected["items"][0]["result"]["items"][0]["readable_content"])
+        historical = self._research("history_inventory", source_families=["candidates"], page_size=50,
+                                    source_binding=binding, cursor=history_first["next_cursor"])
+        self.assertEqual(historical["source_binding"], binding)
+        self.assertEqual([item["id"] for item in historical["items"][0]["result"]["items"]], ["candidate:operator-b@1"])
+        fresh = self._research("search", query="operator-query-marker", page_size=50)
+        self.assertGreater(fresh["source_binding"]["project_commit"], binding["project_commit"])
+        self.assertEqual(len(fresh["items"][0]["result"]["items"]), 3)
+        for changes in ({"query": "different query", "source_binding": binding},
+                        {"query": "operator-query-marker", "source_binding": fresh["source_binding"]},
+                        {"query": "operator-query-marker", "source_binding": {**binding, "root_identity": "different-root"}}):
+            with self.subTest(changes=changes):
+                expired = self._research("search", page_size=1, cursor=cursor, **changes)
+                self.assertEqual(expired["state"], "expired")
+                self.assertEqual(expired["items"], [])
+        changed_key = self.interface.observe_mission({"operation": "research_query", "source_binding": binding,
+            "selection": {"mode": "search", "purpose": "Continue", "query": "operator-query-marker", "cursor": cursor}},
+            cursor_mac_key="bc" * 32)
+        self.assertEqual(changed_key["state"], "expired")
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before)
+
+    def test_exact_capture_and_annotation_reads_respect_cut_and_current_availability(self):
+        def capture(identity):
+            return self.interface.capture_participant_material_observation({
+                "observation_id": identity, "material_kind": "output", "content": "Exact finite source " + identity,
+            }, binding=self.role1)["material_id"]
+
+        original = capture("operator-original")
+        request = {"judgment": "reviewed_no_current_semantic_delta",
+            "annotation_id": "capture-annotation:operator-cut", "captured_material_id": original,
+            "artifact_ordinal": 0, "exact_scope": "The exact complete artifact.",
+            "coverage": "complete_artifact", "lifecycle": "active"}
+        annotated = self._execute(INTERPRET_MATERIAL, request)
+        self.assertEqual(annotated["status"], "completed", annotated)
+        artifact = "capture-artifact:" + original.removeprefix("capture:") + "#0"
+        first = self._research("read", ids=[original, artifact, "capture-annotation:operator-cut"])
+        self.assertTrue(all(item["status"] == "readable" for item in first["items"][0]["result"]["items"]))
+        binding = first["source_binding"]
+        removed = self._execute(INTERPRET_MATERIAL, {**request, "lifecycle": "removed"})
+        self.assertEqual(removed["status"], "completed", removed)
+        later = capture("operator-after-cut")
+        later_artifact = "capture-artifact:" + later.removeprefix("capture:") + "#0"
+        self._stop_fixture()
+        before = deep_thaw(self.store.read_metadata())
+        old = self._research("read", ids=[original, artifact, "capture-annotation:operator-cut"], source_binding=binding)
+        self.assertEqual(old["items"], first["items"])
+        absent = self._research("read", ids=[later, later_artifact, "capture-annotation:operator-cut@2"], source_binding=binding)
+        self.assertTrue(all(item["status"] == "not_found" for item in absent["items"][0]["result"]["items"]))
+        current = self._research("read", ids=[later, later_artifact, "capture-annotation:operator-cut"])
+        self.assertTrue(all(item["status"] == "readable" for item in current["items"][0]["result"]["items"]))
+        self.assertEqual(current["items"][0]["result"]["items"][-1]["id"], "capture-annotation:operator-cut@2")
+        with mock.patch.object(self.store, "_raw_capture_artifact_read_authority",
+                side_effect=RawCaptureArtifactUnavailableError(capture_id=original.removeprefix("capture:"),
+                    artifact_ordinal=0, disposition="quarantined")):
+            denied = self._research("read", ids=[artifact], source_binding=binding)
+        self.assertEqual(denied["items"][0]["result"]["items"][0]["status"], "unavailable")
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before)
+
+    def test_cut_selected_evidence_and_session_keep_exact_domain_validation(self):
+        from types import SimpleNamespace
+        from research_core import mission_retrieval
+
+        for kind in ("evidence", "session"):
+            reference = {"kind": kind, "identity": "selected", "revision": 1, "payload_sha256": "a" * 64}
+            source = {"source_ordinal": 0, "capture_id": "source", "artifact_ordinal": 2,
+                      "exact_scope": {"description": "The entire qualified finite source."}}
+            owner = {"mission_id": "mission.1", "reference": reference, "document": {"account": "Exact meaning."}}
+            domain = {**owner, **({"evidence_sources": [source]} if kind == "evidence" else {})}
+            service = SimpleNamespace(_mission_id="mission.1", _parse_retrieval_id=lambda value: (kind, "selected", None),
+                _store=SimpleNamespace(read_indexed_observation_owner=mock.Mock(return_value={"owner": owner}),
+                    get_head=mock.Mock(side_effect=AssertionError("cut read selected current head"))),
+                _read_recovery_owner_revision=mock.Mock(return_value=domain))
+            with self.subTest(kind=kind), mock.patch.object(mission_retrieval, "_semantic_document",
+                    return_value={"account": "Exact meaning."}):
+                result = mission_retrieval._exact_read(service, kind + ":selected", source_project_commit=7)
+                self.assertEqual(result["id"], kind + ":selected@1")
+                service._store.read_indexed_observation_owner.assert_called_once_with(
+                    mission_id="mission.1", kind=kind, identity="selected", revision=None, source_project_commit=7)
+                service._read_recovery_owner_revision.assert_called_once_with(
+                    kind=kind, identity="selected", revision=1,
+                    **({"include_evidence_sources": True} if kind == "evidence" else {}))
+                if kind == "evidence":
+                    content = json.loads(result["readable_content"])
+                    self.assertEqual(content["source_navigation"]["items"][0]["exact_scope"], source["exact_scope"])
+                service._read_recovery_owner_revision.return_value = {
+                    **domain, "reference": {**reference, "payload_sha256": "b" * 64}}
+                with self.assertRaises(WorkspaceIntegrityError):
+                    mission_retrieval._exact_read(service, kind + ":selected", source_project_commit=7)
+
+    def test_selected_context_keeps_scoped_meaning_and_enclosing_qualifications(self):
+        document = {
+            "schema_version": 3, "kind": "first_class_context", "project_id": "project.rh", "mission_id": "mission.1",
+            "context_id": "operator-context", "purpose": "Qualified finite result.", "question": "What transfers?",
+            "treatments": {identity: {"question": "Does this transfer?", "account": account,
+                "qualifications": ["Finite support only."], "sources": []}
+                for identity, account in (("selected", "The exact retained result."), ("other", "UNSELECTED-TREATMENT"))},
+            "exposed_treatments": [], "known_omissions": ["Uniform control is missing."], "restricted_uses": [],
+            "restrictions": ["Assume n >= N."], "independence_treatment": {"treatment": "ordinary integrated judgment"},
+        }
+        saved = self._execute(RECORD_CONTEXT, {"mode": "scientific", "updates": [{
+            "context_id": "context:operator-context", "expected_head": None, "create": document, "patch": None,
+        }], "exposure_required": []})
+        self.assertEqual(saved["status"], "completed", saved)
+        self._stop_fixture()
+        response = self._research("selected_context", id="context:operator-context@1",
+                                  selection={"mode": "treatments", "treatment_ids": ["selected"]})
+        content = json.loads(response["items"][0]["result"]["items"][0]["readable_content"])
+        self.assertEqual(content["treatments"], {"selected": document["treatments"]["selected"]})
+        self.assertEqual(content["context_qualifications"]["restrictions"], ["Assume n >= N."])
+        self.assertNotIn("UNSELECTED-TREATMENT", json.dumps(content))
+
+    def test_invalid_selection_is_rejected_and_exported_schema_matches_scientific_owner(self):
+        for selection in (None, {}, {"mode": "record_strategy"},
+                          {"mode": "read", "purpose": "Exact", "ids": ["strategy:strategy.theta.1"], "writer": True},
+                          {"mode": "search", "purpose": "Search", "query": "fixture", "cursor": "without-source"}):
+            with self.subTest(selection=selection), self.assertRaises(ValueError):
+                mission_observation.validate_observation_request({"operation": "research_query", "selection": selection})
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        for name, owned in (("researchSelection", research_read_selection_schema()),
+                            ("researchResult", research_retrieval_result_schema())):
+            derived = dict(schema["definitions"][name])
+            derived.pop("$comment")
+            self.assertEqual(derived, deep_thaw(owned))
+        request_validator = Draft7Validator({**schema, "$ref": "#/definitions/request"})
+        request_validator.validate({"operation": "research_query",
+            "selection": {"mode": "read", "purpose": "Exact", "ids": ["strategy:strategy.theta.1"]}})
+        self.assertFalse(request_validator.is_valid({"operation": "research_query",
+            "selection": {"mode": "search", "purpose": "Search", "query": "fixture", "cursor": "without-source"}}))
+
+    def test_large_exact_research_result_is_complete_for_native_transport_paging(self):
+        self._stop_fixture()
+        response = self._research("read", ids=["strategy:strategy.theta.1"])
+        complete = response["items"][0]["result"]
+        exact_content = json.dumps({"exact_meaning": "x" * (1024 * 1024), "last_qualification": "Retain this ending."})
+        complete["items"][0]["readable_content"] = exact_content
+        with mock.patch.object(mission_observation, "research_retrieve",
+                return_value=(complete, response["source_binding"]["project_commit"])):
+            large = self._research("read", ids=["strategy:strategy.theta.1"], source_binding=response["source_binding"])
+        self.assertEqual(large["state"], "present")
+        self.assertEqual(large["items"][0]["result"]["items"][0]["readable_content"], exact_content)
+        self.assertIsNone(large["next_cursor"])
 
 
 class MissionObservationMigrationTests(unittest.TestCase):

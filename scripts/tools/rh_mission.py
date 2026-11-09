@@ -459,12 +459,12 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
     "host_snapshot": {
         "owner_method": "host_snapshot",
         "payload_keys": set(),
-        "optional_payload_keys": {"canonical_source"},
+        "optional_payload_keys": {"canonical_source", "read_source"},
     },
     "observe_mission": {
         "owner_method": "observe_mission",
         "payload_keys": {"request", "cursor_mac_key"},
-        "optional_payload_keys": {"canonical_source"},
+        "optional_payload_keys": {"canonical_source", "read_source"},
     },
     "capture_native_material_observation": {
         "owner_method": "capture_native_material_observation",
@@ -4641,6 +4641,12 @@ def _parse_host_bridge_request(
                 f"payload.{action}.context must be an object.",
             )
         payload["binding"] = deep_thaw(causal)
+    if action in {"host_snapshot", "observe_mission"} and "read_source" in payload:
+        if payload["read_source"] != "sealed_fixture" or "canonical_source" not in payload:
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "Private sealed fixture reads require the fixed read source and exact canonical byte source.",
+            )
     if action in {"host_snapshot", "observe_mission"} and "canonical_source" in payload:
         source = payload["canonical_source"]
         if (
@@ -4702,7 +4708,13 @@ def _dispatch_host_bridge_attempt(
             failure_stage["stage"] = "owner_open"
         if action in {"host_snapshot", "observe_mission"} and "canonical_source" in attempt_payload:
             source = attempt_payload["canonical_source"]
-            interface = MissionInterface.open(
+            # Only the validated private operator payload selects this mode.
+            # The transport binds its root-owned fixture record; the model has
+            # no path/mode selector and Store retains sealed-image safeguards.
+            opener = (MissionInterface.open_sealed_read_only
+                      if attempt_payload.get("read_source") == "sealed_fixture"
+                      else MissionInterface.open)
+            interface = opener(
                 workspace_root, project_id, mission_id,
                 canonical_repo_root=source["repo_root"],
             )

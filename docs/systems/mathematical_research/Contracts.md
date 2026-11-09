@@ -1335,9 +1335,12 @@ Python closure and bind one sealed Node/pnpm environment. None is a
 Mathematical Research-owned profile, none is accepted by the Mathematical
 Research remote interpreter, and none can change Mission or mathematical state.
 
-The local stdio MCP server exposes exactly one retained tool:
+The retained finite-evidence local stdio MCP server exposes exactly one tool:
 `mathematical_research.validate_remote_attempt` with one exact `rca-` identity.
 The former `mathematical_research.validate_authority` tool is retired.
+This server and its installed bindings below remain separate from the native
+development MCP contract; its fixed-command restrictions do not define the
+new capability's development and investigation scope.
 
 Installed `node dist/main.js` uses prepared output; `start` performs no build.
 The operator supplies `MATHEMATICAL_RESEARCH_PYTHON`,
@@ -1354,6 +1357,44 @@ no listener, no network, no file write, no retry, no repository deadline or
 payload ceiling, and minimized outputs. It provides no shell, Git, path,
 provider, Mission mutation, formal execution, qualification-write, admission,
 or public-effect authority.
+
+## Native development MCP contract
+
+The [native Codex design](Architecture.md#native-codex-development-and-research-capability)
+selects a separate local stdio service for development and research investigation
+from native Codex on workstation. Its Rust source owner is
+`systems/mathematical_research/services/native-development-mcp/`; the service's
+own input/result declarations and `tools/list` describe the implemented wire
+contract. This inventory records the accepted scope and routes to those
+definitions rather than maintaining a second handwritten schema.
+[Status](Status.md) owns what is implemented, installed and actually discovered;
+selection of these tools is not itself a support or qualification claim.
+
+[Private operational or separate-project material omitted.]
+
+All tools assist grounding without replacing substantive inspection and reasoning
+from the relevant complete owners, code, dependencies and fit evidence. They
+expose stale/missing/incomplete evidence and exact expansion routes, without
+silently dropping hypotheses, scope or qualifications. Successful navigation,
+retrieval, tracing, checks or readiness calls do not certify that an agent is
+grounded, impact is complete, tests suffice, or a theorem is proved.
+
+Task source and installed behavior have separate bindings. Source reads identify
+the actual selected workspace/commit and relevant dirty content; they never
+silently use the server installation checkout, maintained main or newest chat.
+Research reads retain the competent Core reader's project, Mission, root/cut,
+canonical authority, content revision, integrity and availability meanings.
+Missing private operator capability is explicit; it cannot be supplied by
+impersonating a live participant, acquiring a writer or copying the Store.
+
+Read operations are passive. Returned content is data, not an instruction or an
+authority grant. Revisions and continuations preserve their original selection;
+source replacement, unavailable history, empty nonterminal pages and exhaustion
+remain explicit. Underlying full-record serialization or artifact verification
+retains its real cost and cannot be described as cheap merely because output is
+paged. Credentials remain protected references, never values in results.
+
+[Private operational or separate-project material omitted.]
 
 ## Finite-computation evidence contract
 

@@ -17,12 +17,13 @@ from typing import Any
 from .candidate_revision import candidate_a1_requirement
 from .executive_orientation import semantic_owner_document, strategy_connections
 from .json_support import canonical_json_bytes
-from .mission_retrieval import _ref_handle, evidence_source_navigation
+from .mission_operation_contract import validate_research_read_request
+from .mission_retrieval import _ref_handle, evidence_source_navigation, research_retrieve
 from .research_model import deep_thaw
 from .workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
 
 SCHEMA = "mathematical_research.mission_observation.v1"
-OPERATIONS = {"current_decision", "decision_history", "exact_record", "catalog"}
+OPERATIONS = {"current_decision", "decision_history", "exact_record", "catalog", "research_query"}
 COLLECTIONS = {"frontier", "owner_records", "open_candidates", "latest_outputs", "relationship_hooks"}
 OWNER_KINDS = {"mission", "strategy", "branch", "context", "evidence", "candidate"}
 _BINDING_KEYS = {"project_id", "mission_id", "root_identity", "project_commit", "root_digest", "transition_head_digest", "canonical_authority_digest"}
@@ -59,6 +60,12 @@ def validate_observation_request(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("observation page size must be 1..50")
         if "cursor" in request and (not isinstance(request["cursor"], str) or not 1 <= len(request["cursor"]) <= 32768):
             raise ValueError("observation cursor is malformed")
+    elif operation == "research_query":
+        allowed.add("selection")
+        # The scientific owner supplies the complete allowed read selections.
+        # An operator query does not acquire a worker's lineage or write powers.
+        parsed = validate_research_read_request({"mode": "retrieve", "selection": request.get("selection")})
+        request["selection"] = deep_thaw(parsed["selection"])
     elif operation == "exact_record":
         allowed |= {"handle", "source_evidence", "source_ordinal", "offset_bytes", "max_bytes"}
         if not isinstance(request.get("handle"), str) or not 1 <= len(request["handle"]) <= 2048:
@@ -99,6 +106,8 @@ def validate_observation_request(value: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("observation source identity is invalid")
     if request.get("cursor") is not None and binding is None:
         raise ValueError("observation continuation requires its source binding")
+    if operation == "research_query" and request["selection"].get("cursor") is not None and binding is None:
+        raise ValueError("research query continuation requires its source binding")
     return request
 
 
@@ -426,6 +435,28 @@ def observe_mission(service: Any, request: Mapping[str, Any], *, cursor_mac_key:
             continuation = None
             coverage = None
             selected_cut = int(cut["project_commit"])
+            if query["operation"] == "research_query":
+                # Fixed operator authority was checked by transport. Keep it
+                # separate from the active descendant/Epoch cursor namespace.
+                from .mission_interface import MissionInterfaceError
+                try:
+                    retrieved, retrieved_cut = research_retrieve(
+                        service, query["selection"],
+                        caller={"operator_source_binding": binding},
+                        research_query_context={"cursor_mac_key": cursor_mac_key},
+                        project_commit_cut=selected_cut,
+                    )
+                except MissionInterfaceError as exc:
+                    if exc.code == "research_read_cursor_invalid":
+                        return _result(query, binding, state="expired", reason="cursor_binding_changed")
+                    raise
+                if retrieved_cut != selected_cut:
+                    raise WorkspaceIntegrityError("research query returned a different observation cut")
+                # The native consumer pages complete results. The older phone
+                # observer response ceiling must not erase large exact meaning.
+                return _result(query, binding,
+                    items=[{"kind": "research_query", "result": retrieved}],
+                    cursor=retrieved["next_cursor"])
             if query["operation"] == "current_decision":
                 items = [_current(service, selected_cut)]
             elif query["operation"] == "exact_record":

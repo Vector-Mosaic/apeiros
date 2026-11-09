@@ -2266,17 +2266,114 @@ material through the Mathematical Research Evidence owner, and the executive
 promotes only consequential interpretations and research decisions into the
 semantic Mission frontier.
 
-Mathematical Research owns one logical local-operator MCP contract. Its current
-partition exposes only `mathematical_research.validate_remote_attempt`, the
-already-collected finite-evidence interpreter through its fixed isolated CLI
-adapter. The former authority-validation tool is retired. It acquires no
-Attempt, provider, transport, fetch, collection, artifact-write, retry,
-Admission, or proof authority. The MCP boundary is another adapter over the
-existing Mathematical Research semantics, not a parallel research runtime.
+Mathematical Research owns its local-operator MCP meaning. The retained
+finite-evidence server exposes `mathematical_research.validate_remote_attempt`,
+the already-collected finite-evidence interpreter through its fixed isolated CLI
+adapter. The former authority-validation tool is retired. That retained consumer
+acquires no Attempt, provider, transport, fetch, collection, artifact-write,
+retry, Admission, or proof authority. The separately selected native development
+capability below serves engineering and research investigation through the
+existing owners; it does not turn either MCP into a parallel research runtime.
 
 Git owns code/canonical history and replication. The Evidence CAS owns immutable
 bytes but not their mathematical meaning. Public disclosure remains an
 owner-governed boundary and is never an Admission side effect.
+
+## Native Codex development and research capability
+
+The native Mathematics Research MCP is selected to make Codex agents on workstation more
+capable and faster at building, grounding, iterating, investigating and
+discovering across this system, including RH Mission work. The intended gain is
+better complete-task elapsed time and usage-limit efficiency while preserving
+correct reasoning and useful qualified results. Response size alone is not that
+gain. The older phone/ordinary-ChatGPT observer serves a different learning and
+discussion audience; its scope, presentation and assumptions do not define this
+capability. Mission status is supporting context within development and research
+work, not the organizing product purpose.
+
+### Grounding remains substantive work
+
+The tools assist actual grounding; they must not replace it or create false
+confidence. Navigation, snippets, summaries, search hits, traces, comparisons,
+checks and readiness views retain their actual evidentiary scopes. Codex still
+inspects and reasons from the relevant complete accepted owners, actual code,
+real dependencies and evidence fitting the intended reliance. A route or cached
+response does not prove that this work occurred. The interface supplies no
+tool-generated verdict that a task is grounded, impact analysis is complete,
+tests are sufficient, a system is ready for every purpose, or mathematics is
+proved.
+
+Selected material remains expandable at its exact source and revision. Useful
+compression preserves enclosing hypotheses, scope and qualifications, with
+stale, missing and incomplete evidence visible. Search and recorded relations
+are leads for investigation, not new causal explanations or proof dependencies.
+Canonical mathematical truth, research interpretation, Strategy attention and
+execution evidence remain distinct under the existing information-authority
+and proof-constitution owners.
+
+### Connected capability and owner boundaries
+
+Ten independently usable tools connect through exact evidence handles:
+`ground`, `find`, `read`, `trace`, `compare`, `checks`, `run_start`,
+`run_status`, `run_control` and `readiness`. The
+[native development contract](Contracts.md#native-development-mcp-contract)
+owns their interface inventory and definition route. Together they support:
+
+1. A failed operation through its actual error, owner, code and contract to a
+   staging reproduction, native-worktree fix, exact candidate, focused check and
+   inspected comparison.
+2. Accepted behavior through implementation and consumers to meaningful checks,
+   development and exact-source qualification, preserving the distinction between
+   native execution and mocked evidence.
+3. Stopped research investigation through scoped search, complete qualified
+   records, original provenance and exact revision/cut comparison.
+
+The first delivered capability must complete a real engineering iteration and a
+stopped-Mission research investigation. A status panel alone does not satisfy
+the accepted scope. Tool availability is not a requirement to run every tool in
+sequence; direct Codex editing, Git and source inspection remain available.
+
+The agent's actual native task/worktree and selected source, including relevant
+dirty bytes, are distinct from the MCP installation checkout and maintained main.
+The capability must not guess a latest chat or substitute those checkouts for
+task source. Explicit deployment/Mission bindings identify installed behavior
+separately. Source preparation and publication retain Concurrent Development's
+identities and consumer holds. Local staging retains its jobs, fixtures,
+unprivileged execution, recovery and immutable artifacts. Scientific records,
+read cuts, mathematical roles, writer custody, accounts, capacity and backups
+retain their competent owners.
+
+The new separable service uses Rust under
+`systems/mathematical_research/services/native-development-mcp/`. It composes
+fitting owned capabilities; it introduces no parallel scheduler, source
+registry, retired administration controller, generic remote-shell dispatcher,
+scientific writer, copied research Store or replacement documentation store.
+Account, backup and capacity operations stay at their existing interfaces.
+Reusing an old observer implementation is appropriate only where it serves this
+purpose and performance design; hiding its output is not a remedy for expensive
+or inadequate underlying work.
+
+### Efficient access and meaningful qualification
+
+Source/cut-bound indices, unchanged build inputs and applicable evidence may be
+reused. Small pages must not conceal repeated whole-history work. Reads remain
+passive and preserve revision, freshness and coverage; empty, exhausted and
+unavailable are different outcomes. Continuations cannot silently mix revisions.
+Change comparison does not infer mathematical equivalence or stronger proof;
+check discovery does not decide sufficient evidence; action-specific readiness
+does not confer permission. Original operation identity survives client loss,
+and recovery follows the actual owner rather than a universal resume or retry.
+
+Evaluate representative complete tasks for correct grounding and decisions,
+useful qualified results, avoidable corrections, elapsed time, repeated
+discovery, tool calls and actual usage when observable. Label estimates and
+exercise stale source, mismatched artifacts, missing evidence and interrupted
+staging work. Unmeasured token savings and general superiority are not acceptance
+claims. [Testing](Testing.md) owns applicable verification and
+[Status](Status.md) distinguishes source support, qualification, installation and
+actual native-client adoption.
+
+[Private operational or separate-project material omitted.]
 
 ## Implemented successor design
 

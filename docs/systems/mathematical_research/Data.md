@@ -1100,6 +1100,47 @@ Remote exact/numerical execution receipts are finite-computation evidence.
 Their process telemetry and collection records are operational facts, not
 Mission Strategy, proof status, or autonomous-research limits.
 
+## Native development MCP data
+
+The native developer source under
+`systems/mathematical_research/services/native-development-mcp/` composes existing
+source, research and staging evidence. This section describes that source's data
+handling; [Status](Status.md) owns installation and demonstrated behavior.
+The [contract](Contracts.md#native-development-mcp-contract) and
+[operating owner](Operations/Native_Development_MCP.md) retain the distinction
+between navigation, substantive grounding and evidence for a particular claim.
+
+`src/source.rs` returns source-file handles binding the explicit Git worktree,
+resolved commit or `worktree` selection, checkout HEAD, relative path, content
+SHA256, source kind and tracked status. Current file hashes describe the selected
+dirty bytes; HEAD alone does not. Mutable search continuation binds its query,
+inventory metadata and pending-file hash, but is not an atomic multi-file cut.
+Use an immutable commit when that consistency is needed. Default inventory is
+tracked source; an explicitly selected eligible new file can be read, while
+ignored/private/generated data retains its separate evidence owner. Missing or
+excluded files are not evidence of absence from the whole system.
+
+`src/research.rs` uses the private Core operator reader, not a second database.
+Research handles/cursors retain the original project, Mission, root incarnation,
+project commit, root, transition-head and canonical-authority bindings. The
+`research_query` branch in `mission_observation.py` reuses `mission_retrieval.py`
+at that fixed cut. Its process-private signing context is separate from live
+participant/Epoch identity and creates no Store row or cursor ledger.
+
+Large selected research results have one transient presentation slot in the MCP
+process. Its handle binds the complete serialized result digest; pages retain
+that digest, original source bindings, byte extent, page digest and continuation.
+The slot expires when another large research result replaces it or the process
+ends. Expiry is explicit, not an empty or exhausted result; reissue the exact
+bound selection when still available. This slot is not a research Store, durable
+checkpoint or replacement documentation cache. Content already returned to the
+native conversation keeps that conversation's existing custody. Core reads and
+serializes the complete selected result before presentation paging, and existing
+selected-artifact integrity work retains its full cost; small output is not a
+claim of cheap source execution.
+
+[Private operational or separate-project material omitted.]
+
 ## Documentation and generated data
 
 Current durable intent lives under `docs/systems/mathematical_research/**`.

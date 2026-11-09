@@ -96,7 +96,26 @@ def _owner(
     revision: int | None,
     *,
     include_evidence_sources: bool = False,
+    source_project_commit: int | None = None,
 ) -> Mapping[str, Any] | None:
+    if source_project_commit is not None:
+        indexed = service._store.read_indexed_observation_owner(
+            mission_id=service._mission_id, kind=kind, identity=identity,
+            revision=revision, source_project_commit=source_project_commit,
+        )
+        if indexed is None:
+            return None
+        selected = indexed["owner"]
+        if kind == "session" or (kind == "evidence" and include_evidence_sources):
+            # Keep the formal Session owner and separately journaled Evidence
+            # source relations. Their exact revision was selected at the cut;
+            # neither read may substitute today's head or another payload.
+            owner = _owner(service, kind, identity, int(selected["reference"]["revision"]),
+                           include_evidence_sources=include_evidence_sources)
+            if owner is None or owner["reference"] != selected["reference"]:
+                raise WorkspaceIntegrityError("cut-selected owner differs from its exact domain read")
+            return owner
+        return selected
     if kind == "capture-annotation":
         row = service._store.read_capture_scope_annotation(identity, revision=revision)
         capture = service._store.read_raw_capture(str(row["capture_id"]))
@@ -153,7 +172,7 @@ def _exact_read(
     try:
         if kind in OWNER_KINDS or kind == "capture-annotation":
             if kind == "strategy":
-                if revision is not None and source_project_commit is not None:
+                if source_project_commit is not None:
                     # The held schema12 cut authenticates the indexed origin,
                     # including retained root5 history. Do not rediscover that
                     # history through the generic Store revision proof or fall
@@ -189,6 +208,7 @@ def _exact_read(
                     identity,
                     revision,
                     include_evidence_sources=kind == "evidence",
+                    source_project_commit=source_project_commit,
                 )
                 document = (
                     None
@@ -204,7 +224,14 @@ def _exact_read(
                 "completeness": "complete_declared_semantic_projection", "trust_class": "semantic_owner_projection",
             }
         else:
-            item = service._direct_readable_item(requested)
+            # Immutable Capture bytes retain current availability/security,
+            # but their descriptor must already exist at the selected cut.
+            source_family = {"capture": "captures", "capture-artifact": "capture_artifacts"}.get(kind)
+            retained = (service._store.read_retained_history_record(
+                source_family=source_family, identity=identity, revision=revision,
+                cut_project_commit=source_project_commit,
+            ) if source_project_commit is not None and source_family is not None else True)
+            item = None if retained is None else service._direct_readable_item(requested)
             if item is not None:
                 item = {**deep_thaw(item), "completeness": "complete" if kind == "capture-artifact" else "structured_view", "trust_class": "untrusted_raw_material" if kind == "capture-artifact" else "custody_descriptor"}
         if item is None:
@@ -1458,12 +1485,14 @@ def _research_selected_context(service: Any, selection: Mapping[str, Any], *, cu
 def research_retrieve(
     service: Any, selection: Mapping[str, Any], *, caller: Mapping[str, Any],
     research_query_context: Mapping[str, Any],
+    project_commit_cut: int | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Read within the caller's held snapshot; never enter the root console.
 
-    The separate public family boundary checks live authority first. Shared
-    readers keep their ordinary custody/index semantics; the private outer MAC
-    binds current-query continuation to this child, Executive Epoch and cut.
+    The public family boundary supplies its actual caller authority. Shared
+    workers bind their lineage; the fixed operator reader binds its authenticated
+    source incarnation. Both retain ordinary custody/index semantics. An explicit
+    cut must agree with any continuation, rather than relabeling older results.
     """
     from .mission_operation_contract import HISTORICAL_RETRIEVE_MODES, HISTORICAL_SOURCE_FAMILIES, RETRIEVE
 
@@ -1475,6 +1504,11 @@ def research_retrieve(
     signing_id = "research-query:" + research_query_context["cursor_mac_key"]
     current = service._store.read_root_retrieval_cut()
     cut = int(current["project_commit"])
+    if project_commit_cut is not None:
+        if type(project_commit_cut) is not int or not 0 <= project_commit_cut <= cut:
+            _error("research_read_cut_invalid", "Research read cut is outside the held source snapshot.")
+        cut = project_commit_cut
+        service._store.read_root_retrieval_cut(cut_project_commit=cut)
     query = {key: deep_thaw(value) for key, value in selection.items() if key != "cursor"}
     mode = str(query["mode"])
     if mode == "search":
@@ -1490,7 +1524,8 @@ def research_retrieve(
                 str(selection["cursor"]), grant_id=signing_id, scope=scope,
             ))
             if (not isinstance(decoded, dict) or set(decoded) != {"cut", "cut_binding", "position"}
-                or type(decoded["cut"]) is not int or not 0 <= decoded["cut"] <= cut):
+                or type(decoded["cut"]) is not int or not 0 <= decoded["cut"] <= cut
+                or (project_commit_cut is not None and decoded["cut"] != project_commit_cut)):
                 raise ValueError("invalid research continuation")
             cut = decoded["cut"]
             fixed = service._store.read_root_retrieval_cut(cut_project_commit=cut)

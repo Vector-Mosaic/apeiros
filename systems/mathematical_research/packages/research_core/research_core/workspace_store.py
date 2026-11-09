@@ -31264,7 +31264,7 @@ class WorkspaceStore:
         from .owner_content_access import _index, current_inventory_posting_at_cut, read_authenticated_source
         from .owner_content_index import inventory_directory_key
 
-        if kind not in {"mission", "strategy", "branch", "candidate", "context", "evidence"}:
+        if kind not in {"mission", "strategy", "branch", "candidate", "context", "evidence", "session", "capture-annotation"}:
             raise ValueError("observation owner kind is not allowed")
         if revision is not None and (type(revision) is not int or revision < 1):
             raise ValueError("observation owner revision must be positive")
@@ -31305,7 +31305,7 @@ class WorkspaceStore:
         if source.project_id != self.project_id or source.mission_id != mission_id or source.reference != expected_reference or source.origin_commit != origin:
             raise WorkspaceIntegrityError("observation index differs from exact source custody")
         provenance = None
-        if kind != "evidence":
+        if kind not in {"evidence", "capture-annotation"}:
             table, _head_table = _REVISION_TABLES[IdentityKind(kind)]
             row = connection.execute(f"SELECT predecessor_revision,created_actor,created_at FROM {table} WHERE object_id=? AND revision=?",
                                      (identity, selected_revision)).fetchone()
