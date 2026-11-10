@@ -174,6 +174,7 @@ class ParticipantInterfaceTests(unittest.TestCase):
 
     def test_preflight_reports_proposed_change_without_committing_authority(self):
         facade = Facade()
+        facade._store.read_admitted_result.return_value = None
         state = SimpleNamespace()
         facade._organization_state = Mock(return_value=state)
         request = {"operation_id": "direction.1", "operation": "revise_assignment", "input": {}}
@@ -182,11 +183,12 @@ class ParticipantInterfaceTests(unittest.TestCase):
                                     expected_payload_digest="e" * 64, document={"instructions": "revised"}),))
         with patch("research_core.mission_organization.derive_organization_operation", return_value=proposed) as derive:
             result = facade.read_organization({"mode": "prepare_operation", "request": request}, binding=BINDING)
-        derive.assert_called_once_with(state, request, binding=BINDING)
+        derive.assert_called_once_with(state, request, binding=BINDING, admitted_result=None)
         self.assertEqual(result["state"], "proposed_only")
         self.assertEqual(result["permission_effect"], "none")
         self.assertTrue(result["commit_requires_fresh_authority"])
         facade._store.commit_mission_organization_operation.assert_not_called()
+        facade._store.read_admitted_result.assert_called_once_with("mission")
 
     def test_host_execution_read_uses_exact_current_owners_without_orientation(self):
         facade = Facade()
@@ -194,6 +196,7 @@ class ParticipantInterfaceTests(unittest.TestCase):
         facade._read_recovery_owner_revision = Mock(return_value={"document": {"effective": True, "lifecycle": "active"}})
         facade.executive_orientation = Mock(side_effect=AssertionError("a control poll must not reconstruct scientific inheritance"))
         facade._store.read_admitted_result.return_value = None
+        facade._store.read_participant_closeout.return_value = None
         strategy = SimpleNamespace(record=SimpleNamespace(document={"mission_continuation": "continue"}),
                                    to_reference=lambda: {"identity": "strategy", "revision": 4})
         with patch("research_core.executive_orientation.current_strategy_in_snapshot", return_value=strategy):
@@ -201,6 +204,9 @@ class ParticipantInterfaceTests(unittest.TestCase):
         self.assertEqual(result["mission_continuation"], "continue")
         self.assertEqual(result["lifecycle"], "active")
         self.assertIsNone(result["admitted_result"])
+        self.assertIsNone(result["admitted_result_digest"])
+        self.assertFalse(result["closeout_terminal"])
+        facade._store.read_participant_closeout.assert_called_once_with("mission")
         facade._participant_authority.assert_not_called()
 
     def test_material_binding_uses_actual_artifact_identity_not_declared_support(self):
@@ -258,6 +264,36 @@ class ParticipantInterfaceTests(unittest.TestCase):
         self.assertNotIn("parent_thread_id", payload["provenance"])
         self.assertEqual(result["material_id"], "capture:retained")
         self.assertEqual(commit.call_args.kwargs["participant_authority"].binding, BINDING)
+
+    def test_native_helper_capture_keeps_parent_custody_and_distinct_lineage(self):
+        facade = Facade()
+        lineage = {"root_thread_id": "native.2", "parent_thread_id": "native.helper.1",
+                   "child_thread_id": "native.helper.2"}
+        with patch("research_core.mission_evidence.prepare_raw_capture",
+                   return_value=SimpleNamespace(capture_id="helper-output")) as prepare, \
+             patch("research_core.mission_evidence.commit_raw_capture") as commit:
+            facade.capture_participant_material_observation({
+                "observation_id": "native-helper-output.1", "material_kind": "output",
+                "content": "Conditional partial result", "native_lineage": lineage}, binding=BINDING)
+        payload = prepare.call_args.kwargs
+        self.assertEqual(payload["provenance"]["native_lineage"], lineage)
+        self.assertEqual(payload["provenance"]["native_thread_id"], BINDING["native_thread_id"])
+        self.assertEqual(payload["assignment_id"], BINDING["native_thread_id"])
+        self.assertEqual(commit.call_args.kwargs["participant_authority"].binding, BINDING)
+
+    def test_native_capture_rejects_invalid_lineage_before_capture_preparation(self):
+        for lineage in [None, {},
+                {"root_thread_id": "different-root", "parent_thread_id": "native.2", "child_thread_id": "child"},
+                {"root_thread_id": "native.2", "parent_thread_id": "child", "child_thread_id": "child"},
+                {"root_thread_id": "native.2", "parent_thread_id": "child", "child_thread_id": "native.2"},
+                {"root_thread_id": "native.2", "parent_thread_id": "native.2", "child_thread_id": " child"},
+                {"root_thread_id": "native.2", "parent_thread_id": "native.2", "child_thread_id": "child", "role": "role1"}]:
+            with self.subTest(lineage=lineage), patch("research_core.mission_evidence.prepare_raw_capture") as prepare:
+                with self.assertRaisesRegex(ValueError, "native lineage"):
+                    Facade().capture_participant_material_observation({
+                        "observation_id": "invalid-lineage", "material_kind": "output", "content": "text",
+                        "native_lineage": lineage}, binding=BINDING)
+                prepare.assert_not_called()
 
     def test_participant_cannot_request_global_epoch_checkpoint(self):
         facade = Facade()

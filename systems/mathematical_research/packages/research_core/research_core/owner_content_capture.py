@@ -56,7 +56,7 @@ def build_capture_descriptor(
     pending = any(item["pending"] for item in artifacts)
     lineage = MissionInterface._native_capture_lineage(record)
     root_thread = record.get("provenance", {}).get("root_thread_id")
-    if isinstance(root_thread, str) and root_thread:
+    if (lineage is None or "root_thread_id" not in lineage) and isinstance(root_thread, str) and root_thread:
         lineage = {**(lineage or {}), "root_thread_id": root_thread}
     return {
         "id": f"capture:{capture_id}", "kind": "capture",

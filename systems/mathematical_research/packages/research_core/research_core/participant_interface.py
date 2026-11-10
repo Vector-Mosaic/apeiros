@@ -457,7 +457,9 @@ class ParticipantMissionInterfaceMixin:
     def capture_participant_material_observation(self, observation: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
         from .mission_evidence import RawCaptureArtifactInput, prepare_raw_capture, commit_raw_capture
         authority = self._participant_authority(binding, custody=True)
-        if not isinstance(observation, Mapping) or set(observation) != {"observation_id", "material_kind", "content"}:
+        required = {"observation_id", "material_kind", "content"}
+        if (not isinstance(observation, Mapping)
+                or set(observation) not in (required, required | {"native_lineage"})):
             raise ValueError("participant material observation has the wrong closed shape")
         material_kind, content = observation["material_kind"], observation["content"]
         if material_kind not in {"assignment", "output"} or not isinstance(content, str):
@@ -465,13 +467,28 @@ class ParticipantMissionInterfaceMixin:
         identity = observation["observation_id"]
         if not isinstance(identity, str) or not identity:
             raise ValueError("participant observation identity is absent")
+        lineage = observation.get("native_lineage")
+        if "native_lineage" in observation:
+            # The trusted Host supplies observed native topology. It is capture
+            # provenance, not a child participant binding or scientific grant.
+            if (not isinstance(lineage, Mapping)
+                    or set(lineage) != {"root_thread_id", "parent_thread_id", "child_thread_id"}
+                    or any(not isinstance(value, str) or not value or value.strip() != value
+                           for value in lineage.values())
+                    or lineage["root_thread_id"] != authority.native_thread_id
+                    or (lineage["child_thread_id"] == lineage["root_thread_id"]
+                        and lineage["parent_thread_id"] != lineage["root_thread_id"])
+                    or (lineage["child_thread_id"] != lineage["root_thread_id"]
+                        and lineage["parent_thread_id"] == lineage["child_thread_id"])):
+                raise ValueError("participant observation native lineage differs from its custody root")
         record = prepare_raw_capture(
             self._store, mission_id=self._mission_id, executive_epoch_id=None,
             capture_kind=material_kind, observation_id=identity,
             assignment_id=authority.assignment_id or authority.native_thread_id,
             provenance={"bridge": "managed_participant_observation", **deep_thaw(authority.binding),
                         "responsibility_id": authority.responsibility_id, "assignment_id": authority.assignment_id,
-                        "observation_id": identity, "material_kind": material_kind},
+                        "observation_id": identity, "material_kind": material_kind,
+                        **({"native_lineage": deep_thaw(lineage)} if lineage is not None else {})},
             artifacts=(RawCaptureArtifactInput(role="native_" + material_kind,
                        logical_name=hashlib.sha256(identity.encode()).hexdigest() + ".txt",
                        content_bytes=content.encode("utf-8"), media_type="text/plain", encoding="utf-8"),),

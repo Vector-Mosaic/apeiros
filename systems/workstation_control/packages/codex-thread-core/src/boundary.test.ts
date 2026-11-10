@@ -32,7 +32,6 @@ const WORKSPACE = path.resolve('..', 'bounded-goal-workspace')
 const READ_ROOT = path.resolve('.')
 const APP_SERVER_CWD = path.resolve('..', 'bounded-goal-app-server')
 const PROTECTED_ROOT = path.resolve('..', 'bounded-goal-codex-home')
-const SELECTED_CAPABILITY_ROOT = path.join(READ_ROOT, 'src')
 const MODEL_CATALOG_PATH = path.join(READ_ROOT, 'codex-model-catalog.0.144.1.json')
 const ROOT_THREAD_ID = 'root-thread'
 const ROOT_TURN_ID = 'root-turn'
@@ -54,6 +53,14 @@ const GOAL_POLICY: GoalProcessConfig = {
   appServerCwd: APP_SERVER_CWD,
   protectedRoot: PROTECTED_ROOT,
   readOnlyRoots: [READ_ROOT],
+}
+
+function selectedCapabilityFixtureRoot(t: test.TestContext): string {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-selected-capability-')))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const selected = path.join(root, 'selected')
+  fs.mkdirSync(selected)
+  return selected
 }
 
 const DYNAMIC_TOOL = {
@@ -185,11 +192,14 @@ function createVersionCanaryCodexCli(
   root: string,
   userAgent: string,
   stderrText = '',
+  ultraPolicy: unknown = 'explicit_catalog_mapping_no_fallback_v1',
+  honorReasoningPolicy = true,
 ): string {
   const serverPath = path.join(root, 'version-canary-app-server.mjs')
   const source = [
     "import readline from 'node:readline'",
     `const userAgent = ${JSON.stringify(userAgent)}`,
+    `const ultraPolicy = ${JSON.stringify(ultraPolicy)}`,
     ...(stderrText ? [`process.stderr.write(${JSON.stringify(stderrText)})`] : []),
     "const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })",
     "lines.on('line', (line) => {",
@@ -201,6 +211,10 @@ function createVersionCanaryCodexCli(
     "    result: request.method === 'initialize'",
     '      ? {',
     '          userAgent,',
+    '          rhUltraEffortPolicy: ultraPolicy,',
+    `          rhReasoningPolicy: ${honorReasoningPolicy} && process.env.CODEX_RH_ROOT_REASONING_EFFORT && process.env.CODEX_RH_HELPER_REASONING_EFFORT`,
+    '            ? { rootEffort: process.env.CODEX_RH_ROOT_REASONING_EFFORT, helperEffort: process.env.CODEX_RH_HELPER_REASONING_EFFORT } : null,',
+    '          rhNativeHelperPolicy: "parent_owned_family_custody_v1",',
     '          codexHome: process.cwd(),',
     `          platformFamily: ${JSON.stringify(process.platform)},`,
     `          platformOs: ${JSON.stringify(process.platform)},`,
@@ -546,11 +560,16 @@ class RpcLifecycleBoundary extends CodexAppServerBoundary {
     const internals = this as unknown as {
       child: FakeAppServerProcess
       childClosed: boolean
+      processReasoningPolicy: { rootEffort: string; helperEffort: string } | null
       markProcessExited: (code: number | null) => void
       onProcessClose: (code: number | null) => Promise<void>
     }
     internals.child = fakeProcess
     internals.childClosed = false
+    internals.processReasoningPolicy = options.goalPolicy ? {
+      rootEffort: options.goalPolicy.reasoningEffort.trim(),
+      helperEffort: (options.goalPolicy.organicHelperReasoningEffort ?? options.goalPolicy.reasoningEffort).trim(),
+    } : null
     fakeProcess.once('exit', (code: number | null) => internals.markProcessExited(code))
     fakeProcess.once('close', (code: number | null) => {
       void internals.onProcessClose(code)
@@ -948,13 +967,14 @@ test('Goal resume requires exact requested network access before reactivating it
   }
 })
 
-test('offline Goal rejects every selected capability family before model work', async () => {
+test('offline Goal rejects every selected capability family before model work', async t => {
+  const capabilityRoot = selectedCapabilityFixtureRoot(t)
   const selections = [
     ...(['skill', 'plugin'] as const).map((kind) => selectedCapabilities({
       localRoots: [{
         kind,
         id: 'selected-local-root',
-        location: { type: 'environment', environmentId: 'local', path: SELECTED_CAPABILITY_ROOT },
+        location: { type: 'environment', environmentId: 'local', path: capabilityRoot },
       }],
     })),
     selectedCapabilities({ mcpServers: [{ id: 'trusted-mcp', enabledTools: ['read'] }] }),
@@ -963,7 +983,7 @@ test('offline Goal rejects every selected capability family before model work', 
   ]
   for (const selection of selections) {
     const boundary = new FakeGoalBoundary({
-      goalPolicy: { ...GOAL_POLICY, networkAccess: false },
+      goalPolicy: { ...GOAL_POLICY, networkAccess: false, readOnlyRoots: [READ_ROOT, capabilityRoot] },
       trustedMcpServerIds: ['trusted-mcp'],
       trustedAppIds: ['trusted-app'],
     })
@@ -1186,10 +1206,51 @@ test('boundary accepts the pinned version from CLI and Desktop App Server user a
 
     await boundary.start()
     assert.equal(boundary.isReady(), true)
+    const nativePolicy = boundary as unknown as { nativeUltraPolicy: unknown; nativeReasoningPolicy: unknown }
+    assert.equal(nativePolicy.nativeUltraPolicy, 'explicit_catalog_mapping_no_fallback_v1')
+    assert.deepEqual(nativePolicy.nativeReasoningPolicy, { rootEffort: 'ultra', helperEffort: 'ultra' })
     assert.deepEqual(observations.filter((event) => event.source_facts).map((event) => event.source_facts), [
       { codex_version: '0.144.1' },
     ])
     await boundary.stop()
+  }
+})
+
+test('root/helper reasoning is normalized per launch and unrelated boundaries do not inherit its environment', async (t) => {
+  const priorRoot = process.env.CODEX_RH_ROOT_REASONING_EFFORT
+  const priorHelper = process.env.CODEX_RH_HELPER_REASONING_EFFORT
+  process.env.CODEX_RH_ROOT_REASONING_EFFORT = 'ultra'
+  process.env.CODEX_RH_HELPER_REASONING_EFFORT = 'ultra'
+  t.after(() => {
+    if (priorRoot === undefined) delete process.env.CODEX_RH_ROOT_REASONING_EFFORT
+    else process.env.CODEX_RH_ROOT_REASONING_EFFORT = priorRoot
+    if (priorHelper === undefined) delete process.env.CODEX_RH_HELPER_REASONING_EFFORT
+    else process.env.CODEX_RH_HELPER_REASONING_EFFORT = priorHelper
+  })
+  for (const [rootEffort, helperEffort] of [[' ultra ', ' ultra '], ['max', 'ultra'], ['ultra', 'max'], [null, null]]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-ultra-launch-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const workspaceRoot = path.join(root, 'workspace')
+    const readOnlyRoot = path.join(root, 'release')
+    const appServerCwd = path.join(root, 'runtime')
+    const protectedRoot = path.join(root, 'codex-home')
+    for (const directory of [workspaceRoot, readOnlyRoot, appServerCwd, protectedRoot]) fs.mkdirSync(directory)
+    const cliPath = createVersionCanaryCodexCli(root, 'workstation-control-bridge/0.144.1 (test; x86_64)')
+    const boundary = new CodexAppServerBoundary(cliPath, workspaceRoot, {
+      restartOnUnexpectedExit: false,
+      ...(rootEffort === null ? {} : { goalPolicy: {
+        ...GOAL_POLICY, reasoningEffort: rootEffort!, organicHelperReasoningEffort: helperEffort!,
+        modelCatalogPath: path.join(readOnlyRoot, 'catalog.json'), appServerCwd,
+        protectedRoot, readOnlyRoots: [readOnlyRoot],
+      } }),
+    })
+    try {
+      await boundary.start()
+      const expected = rootEffort === null ? null : { rootEffort: rootEffort!.trim(), helperEffort: helperEffort!.trim() }
+      const native = boundary as unknown as { processReasoningPolicy: unknown; nativeReasoningPolicy: unknown }
+      assert.deepEqual(native.processReasoningPolicy, expected)
+      assert.deepEqual(native.nativeReasoningPolicy, expected)
+    } finally { await boundary.stop() }
   }
 })
 
@@ -1591,8 +1652,9 @@ test('Goal state reads propagate explicit cancellation instead of accepting stal
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
-test('explicit environment capability roots are passed through without enabling ambient MCP', async () => {
-  const boundary = new FakeGoalBoundary()
+test('explicit environment capability roots are passed through without enabling ambient MCP', async t => {
+  const capabilityRoot = selectedCapabilityFixtureRoot(t)
+  const boundary = new FakeGoalBoundary({ goalPolicy: { ...GOAL_POLICY, readOnlyRoots: [READ_ROOT, capabilityRoot] } })
   const environments = [{ environmentId: 'local', cwd: WORKSPACE }]
   const localRoots = [
     {
@@ -1601,7 +1663,7 @@ test('explicit environment capability roots are passed through without enabling 
       location: {
         type: 'environment' as const,
         environmentId: 'local',
-        path: SELECTED_CAPABILITY_ROOT,
+        path: capabilityRoot,
       },
     },
   ]
@@ -1628,8 +1690,10 @@ test('explicit environment capability roots are passed through without enabling 
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
-test('deliberate optional families expose only exact roots, ids, and tools', async () => {
+test('deliberate optional families expose only exact roots, ids, and tools', async t => {
+  const capabilityRoot = selectedCapabilityFixtureRoot(t)
   const boundary = new FakeGoalBoundary({
+    goalPolicy: { ...GOAL_POLICY, readOnlyRoots: [READ_ROOT, capabilityRoot] },
     trustedMcpServerIds: ['trusted.alpha', 'trusted.beta'],
     trustedAppIds: ['app-one', 'app-two'],
   })
@@ -1643,7 +1707,7 @@ test('deliberate optional families expose only exact roots, ids, and tools', asy
             location: {
               type: 'environment',
               environmentId: 'local',
-              path: SELECTED_CAPABILITY_ROOT,
+              path: capabilityRoot,
             },
           },
         ],
@@ -1668,7 +1732,7 @@ test('deliberate optional families expose only exact roots, ids, and tools', asy
       location: {
         type: 'environment',
         environmentId: 'local',
-        path: SELECTED_CAPABILITY_ROOT,
+        path: capabilityRoot,
       },
     },
   ])
@@ -6179,6 +6243,32 @@ test('failed native-material drain releases usage suspension for terminal contai
   )
 })
 
+test('legacy resume holds persisted automatic Goal scheduling before loading context', async () => {
+  const boundary = new FakeGoalBoundary()
+  boundary.goals.set(ROOT_THREAD_ID, goal(ROOT_THREAD_ID, 'blocked', { objective: request().objective }))
+  await boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, request())
+  const resumeIndex = boundary.requests.findIndex(({ method }) => method === 'thread/resume')
+  const holdIndex = boundary.requests.findIndex(({ method, params }) => method === 'thread/goal/set' && params.status === 'paused')
+  assert.ok(holdIndex >= 0 && holdIndex < resumeIndex)
+  assert.equal(boundary.requests[holdIndex]!.params.threadId, ROOT_THREAD_ID)
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('dead-runner suspension holds persisted Goal before recovery resume and rejects a different objective', async () => {
+  const boundary = new FakeGoalBoundary()
+  boundary.goals.set(ROOT_THREAD_ID, goal(ROOT_THREAD_ID, 'active', { objective: request().objective }))
+  await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID,
+    { phase: 'registered', expectedObjective: request().objective }, 'operator_stop')
+  const resumeIndex = boundary.requests.findIndex(({ method }) => method === 'thread/resume')
+  const holdIndex = boundary.requests.findIndex(({ method, params }) => method === 'thread/goal/set' && params.status === 'paused')
+  assert.ok(holdIndex >= 0 && holdIndex < resumeIndex)
+  const mismatched = new FakeGoalBoundary()
+  mismatched.goals.set(ROOT_THREAD_ID, goal(ROOT_THREAD_ID, 'active', { objective: 'A different objective.' }))
+  await assert.rejects(mismatched.suspendBoundedGoalEpoch(ROOT_THREAD_ID,
+    { phase: 'registered', expectedObjective: request().objective }, 'operator_stop'), /differs from its durable objective/)
+  assert.equal(mismatched.requests.some(({ method }) => method === 'thread/resume' || method === 'thread/goal/set'), false)
+})
+
 test('explicit resume reuses the exact usage-limited thread under current containment', async () => {
   let toolCalls = 0
   const boundary = new FakeGoalBoundary({
@@ -6648,6 +6738,82 @@ test('generic thread mutation APIs stay disabled inside the dedicated Goal bound
     /disabled inside a bounded Goal boundary/,
   )
   assert.equal(boundary.requests.length, 0)
+})
+
+test('reasoning policy refuses cognition without exact current-process enforcement while preserving recovery RPCs', async () => {
+  for (const [policy, reasoningPolicy, helperPolicy] of [
+    [null, null, 'parent_owned_family_custody_v1'],
+    ['unqualified', { rootEffort: 'ultra', helperEffort: 'ultra' }, 'parent_owned_family_custody_v1'],
+    ['explicit_catalog_mapping_no_fallback_v1', null, 'parent_owned_family_custody_v1'],
+    ['explicit_catalog_mapping_no_fallback_v1', { rootEffort: 'ultra', helperEffort: 'ultra' }, null],
+    ['explicit_catalog_mapping_no_fallback_v1', { rootEffort: 'medium', helperEffort: 'ultra' }, 'parent_owned_family_custody_v1'],
+    ['explicit_catalog_mapping_no_fallback_v1', { rootEffort: 'ultra', helperEffort: 'max' }, 'parent_owned_family_custody_v1'],
+  ]) {
+    const fakeProcess = new FakeAppServerProcess()
+    const boundary = new RpcLifecycleBoundary(fakeProcess, { goalPolicy: GOAL_POLICY })
+    Object.assign(boundary, { nativeUltraPolicy: policy, nativeReasoningPolicy: reasoningPolicy,
+      nativeHelperPolicy: helperPolicy })
+    for (const [method, params] of [
+      ['thread/start', {}], ['turn/start', {}], ['turn/steer', {}],
+      ['thread/goal/set', { status: 'active' }], ['thread/goal/set', { status: 'blocked' }],
+      ['thread/managed/control', { action: 'release' }],
+    ] as const) {
+      await assert.rejects(boundary.rpc(method, params), /RH inference requires.*no fallback/)
+    }
+    assert.equal(fakeProcess.writes.length, 0)
+    for (const [method, params] of [
+      ['thread/read', {}], ['thread/items/list', {}], ['turn/interrupt', {}],
+      ['thread/goal/set', { status: 'paused' }], ['thread/managed/control', { action: 'hold' }],
+    ] as const) {
+      const pending = boundary.rpc(method, params)
+      const dispatched = JSON.parse(fakeProcess.writes.at(-1)!)
+      assert.equal(dispatched.method, method)
+      boundary.deliverResponse(dispatched.id, { recovered: true })
+      await pending
+    }
+    fakeProcess.close(0)
+    await boundary.stop()
+  }
+})
+
+test('Ultra rejects an unsubmitted start without recording uncertain custody or consulting mutable launch options', async () => {
+  const fakeProcess = new FakeAppServerProcess()
+  const policy = { ...GOAL_POLICY, reasoningEffort: ' ultra ' }
+  const boundary = new RpcLifecycleBoundary(fakeProcess, {
+    goalPolicy: policy, restartOnUnexpectedExit: false,
+    onGoalTermination: async () => undefined, onMissionFence: async () => undefined,
+  })
+  boundary.markReadyForGoalRequest()
+  await assert.rejects(boundary.startBoundedGoalEpoch(request()), /RH inference requires.*no fallback/)
+  assert.equal((boundary as unknown as { participantThreadSubmitted: boolean }).participantThreadSubmitted, false)
+  assert.equal(fakeProcess.writes.length, 0)
+  policy.reasoningEffort = 'medium'
+  await assert.rejects(boundary.rpc('turn/start', {}), /RH inference requires.*no fallback/)
+  assert.equal(fakeProcess.writes.length, 0)
+  fakeProcess.close(0)
+  await boundary.stop()
+})
+
+test('configured reasoning admits cognition only with matching root/helper process policy', async () => {
+  for (const [rootEffort, helperEffort] of [['ultra', 'ultra'], ['max', 'ultra'], ['max', 'max']] as const) {
+    const fakeProcess = new FakeAppServerProcess()
+    const boundary = new RpcLifecycleBoundary(fakeProcess, { goalPolicy: {
+      ...GOAL_POLICY, reasoningEffort: rootEffort, organicHelperReasoningEffort: helperEffort,
+    } })
+    Object.assign(boundary, { nativeUltraPolicy: 'explicit_catalog_mapping_no_fallback_v1',
+      nativeReasoningPolicy: { rootEffort: 'medium', helperEffort },
+      nativeHelperPolicy: 'parent_owned_family_custody_v1' })
+    await assert.rejects(boundary.rpc('turn/start', {}), /RH inference requires.*no fallback/)
+    assert.equal(fakeProcess.writes.length, 0)
+    Object.assign(boundary, { nativeReasoningPolicy: { rootEffort, helperEffort } })
+    const pending = boundary.rpc('turn/start', { threadId: 'root' })
+    const dispatched = JSON.parse(fakeProcess.writes[0]!)
+    assert.equal(dispatched.method, 'turn/start')
+    boundary.deliverResponse(dispatched.id, { turn: { id: 'qualified-turn' } })
+    await pending
+    fakeProcess.close(0)
+    await boundary.stop()
+  }
 })
 
 test('lifecycle cancellation drains a late mutation reply before rejecting requests left at close', async () => {

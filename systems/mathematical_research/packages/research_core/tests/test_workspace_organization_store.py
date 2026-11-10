@@ -359,6 +359,44 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
         self.assertEqual(participant["document"]["execution_id"], h.role1["execution_id"])
         self.assertIsNone(h.store.read_active_executive_epoch(h.mission_id))
 
+    def test_parent_owned_native_helper_capture_preserves_real_store_lineage_and_replay(self):
+        h = organization_store_fixture(self, quiesced=True)
+        interface = self._interface(h)
+        # Facade capture reissues the writer to the real Host principal; use
+        # runtime admission rather than the direct Store fixture's test owner.
+        interface.admit_participant_runtime()
+        h.lease = h.store.reissue_writer_lease(attest_current_principal())
+        h.role1 = h.bootstrap()
+        before = self._writer_state(h)
+        organization = h.store.read_mission_organization_records(h.mission_id)
+        lineage = {"root_thread_id": h.role1["native_thread_id"],
+            "parent_thread_id": h.role1["native_thread_id"], "child_thread_id": "native.internal-helper"}
+        observation = {"observation_id": "native-helper.retained-output", "material_kind": "output",
+            "content": "An attributed helper result, conditional on its stated assumptions.\n",
+            "native_lineage": lineage}
+        receipt = interface.capture_participant_material_observation(observation, binding=h.role1)
+        capture_id = receipt["material_id"].removeprefix("capture:")
+        capture = read_raw_capture(h.store, capture_id=capture_id)
+        artifact = read_raw_capture_artifact(h.store, cas=interface._cas,
+            mission_id=h.mission_id, capture_id=capture_id, artifact_ordinal=0)
+        self.assertEqual(artifact.content_bytes, observation["content"].encode("utf-8"))
+        self.assertEqual(deep_thaw(capture.provenance)["native_lineage"], lineage)
+        self.assertEqual(capture.provenance["native_thread_id"], h.role1["native_thread_id"])
+        self.assertEqual(capture.assignment_id, h.role1["native_thread_id"])
+        self.assertEqual(h.store.read_mission_organization_records(h.mission_id), organization)
+        captured = self._writer_state(h)
+        self.assertEqual(captured[1], before[1])
+        self.assertEqual(captured[0]["current_project_commit"], before[0]["current_project_commit"] + 1)
+        self.assertEqual(interface.capture_participant_material_observation(observation, binding=h.role1), receipt)
+        self.assertEqual(self._writer_state(h), captured)
+        for invalid in [
+                {**lineage, "root_thread_id": "other.native.root"},
+                {**lineage, "parent_thread_id": lineage["child_thread_id"]}]:
+            with self.assertRaisesRegex(ValueError, "native lineage"):
+                interface.capture_participant_material_observation({**observation,
+                    "observation_id": "native-helper.invalid-output", "native_lineage": invalid}, binding=h.role1)
+            self.assertEqual(self._writer_state(h), captured)
+
     def test_invalid_admission_and_ordinary_participant_operation_do_not_claim_writer(self):
         h = organization_store_fixture(self, quiesced=True)
         before = self._writer_state(h)

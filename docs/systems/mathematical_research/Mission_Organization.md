@@ -175,6 +175,23 @@ execution boundaries within the existing Host ownership. Researchers and
 helpers remain addressable through their continuing assignments and current
 supervision. A bounded helper need not become an indefinitely active Goal.
 
+[Private operational or separate-project material omitted.]
+
+Ultra and native subagents remain selected for all RH roles, including the
+admitted-result closeout assignment. Closeout helpers may read, check, draft and
+help complete that assignment within the parent's existing permissions. The
+parent remains responsible for the integrated result; the existing orchestration
+settles the full family. No independent assignment, new research, succession or
+public disclosure is authorized by that helper availability. Closeout is scoped
+by its actual assignment and instructions, not by disabling native subagents.
+
+The parent owns its internal assistants' execution and useful material. Holding,
+stopping or retiring that parent includes their actual tools, inference,
+commands and pending output. Preserved native lineage is distinct from the
+parent participant's scientific principal. A current process census cannot
+attest that an older helper's custody closed; unresolved original operations
+remain unresolved through interruption and recovery.
+
 Native root status is technical topology, not unrestricted Mission authority.
 Original native creation lineage remains truthful; current supervision can
 change through the proper owner without rewriting that lineage. A Role1

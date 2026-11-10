@@ -34,7 +34,41 @@ test('current model clarification preserves the retained opening and every nonin
   assert.ok(effective.developerInstructions.startsWith(original.developerInstructions + '\n\n'))
   assert.match(effective.developerInstructions, /earlier opening and do not override this current selection/)
   assert.match(effective.developerInstructions, /does not authorize resumption or any new effect/)
-  assert.ok(effective.developerInstructions.includes(JSON.stringify({ provider: 'openai', model: 'gpt-6-astra', reasoning_effort: 'ultra' })))
+  assert.ok(effective.developerInstructions.includes(JSON.stringify({ provider: 'openai', model: 'gpt-6-astra',
+    reasoning_effort: 'ultra', helper_reasoning_effort: 'ultra' })))
+})
+
+test('an explicit helper-only selection is described without rewriting the original research request', () => {
+  const original = originalRequest()
+  const before = JSON.stringify(original)
+  const same = effectiveParticipantModelRequest(original, { ...POLICY, helperReasoningEffort: 'ultra' })
+  assert.deepEqual(same, effectiveParticipantModelRequest(original, POLICY))
+  const mixed = effectiveParticipantModelRequest(original, { ...POLICY, helperReasoningEffort: 'max' })
+  assert.ok(mixed.developerInstructions.includes(JSON.stringify({ provider: 'openai', model: 'gpt-6-astra',
+    reasoning_effort: 'ultra', helper_reasoning_effort: 'max' })))
+  assert.match(mixed.developerInstructions, /Continuing research delegates are independently hosted participants/)
+  assert.deepEqual({ ...mixed, developerInstructions: original.developerInstructions }, original)
+  assert.equal(JSON.stringify(original), before)
+  assert.notEqual(mixed.developerInstructions, same.developerInstructions)
+})
+
+test('current inherited configuration clarifies helper authority without rewriting historical instructions', () => {
+  const original = originalRequest()
+  original.developerInstructions += '\nUnmanaged native spawning is unavailable.'
+  const before = JSON.stringify(original)
+  const allowed = effectiveParticipantModelRequest(original, POLICY)
+  assert.ok(allowed.developerInstructions.startsWith(original.developerInstructions + '\n\n'))
+  assert.match(allowed.developerInstructions, /Organic native helpers are available within their parent participant/)
+  assert.match(allowed.developerInstructions, /ordinary scoped research, analysis, computation and contributions/)
+  assert.match(allowed.developerInstructions, /do not acquire an independent scientific identity or grant/)
+  assert.match(allowed.developerInstructions, /supersedes any earlier blanket statement that unmanaged native spawning is unavailable/)
+  assert.equal(JSON.stringify(original), before)
+
+  const restricted = { ...original, allowInternalHelpers: false }
+  const denied = effectiveParticipantModelRequest(restricted, POLICY)
+  assert.match(denied.developerInstructions, /existing role does not permit organic native helpers/)
+  assert.doesNotMatch(denied.developerInstructions, /Organic native helpers are available/)
+  assert.deepEqual({ ...denied, developerInstructions: original.developerInstructions }, restricted)
 })
 
 test('effective continuation is deterministic and reflects an explicit different model without changing the original', () => {
@@ -47,8 +81,21 @@ test('effective continuation is deterministic and reflects an explicit different
   assert.equal(original.developerInstructions, originalRequest().developerInstructions)
 })
 
+test('current assignment travels in inherited developer configuration without replacing the retained opening', () => {
+  const original = originalRequest()
+  const bytes = JSON.stringify(original)
+  const assignment = 'Read the exact admitted result, check its causal basis, and complete only its final Strategy closeout.'
+  const effective = effectiveParticipantModelRequest({ ...original, allowInternalHelpers: true }, POLICY, assignment)
+  assert.ok(effective.developerInstructions.includes(JSON.stringify({ instructions: assignment })))
+  assert.match(effective.developerInstructions, /Native helpers remain available for every RH role, including admitted-result closeout/)
+  assert.match(effective.developerInstructions, /read, check, draft and help complete its exact finalization/)
+  assert.equal(effective.allowInternalHelpers, true)
+  assert.equal(JSON.stringify(original), bytes)
+  assert.equal(effective.initialContextText, original.initialContextText)
+})
+
 test('empty or padded policy fields cannot manufacture a current selection', () => {
-  for (const field of ['expectedModelProvider', 'expectedModel', 'reasoningEffort'] as const) {
+  for (const field of ['expectedModelProvider', 'expectedModel', 'reasoningEffort', 'helperReasoningEffort'] as const) {
     for (const value of ['', ' padded ']) {
       assert.throws(() => effectiveParticipantModelRequest(originalRequest(), { ...POLICY, [field]: value }),
         /exact nonempty selections/)

@@ -226,22 +226,15 @@ class CodexExecProviderTests(unittest.TestCase):
     def _write_real_worker_state(
         self, app_server_argv: list[str], *,
         model_binding: CodexReleaseModelBinding | None = None,
+        state_name: str = "attempt-1",
     ) -> Path:
-        state = self.state / "attempt-1"
+        state = self.state / state_name
         state.mkdir(parents=True)
-        thread_params = {
-            "cwd": str(self.scratch),
-            "approvalPolicy": "never",
-            "model": self.spec.model_profile,
-            "modelProvider": "openai",
-            "allowProviderModelFallback": False,
-            "config": {"agents.max_depth": 2},
-            "environments": [{"environmentId": "local", "cwd": str(self.scratch)}],
-            "selectedCapabilityRoots": [],
-            "runtimeWorkspaceRoots": [str(self.scratch), str(self.output)],
-            "permissions": "wc_formal_attempt",
-            "ephemeral": True,
-        }
+        provider = self._provider(
+            model_catalog_path=self.model_catalog if model_binding is None else model_binding.catalog_path,
+            model_binding=model_binding,
+        )
+        thread_params = provider._thread_start_params(self.spec, ())
         worker_request = {
             "schema": "wc.codex_attempt_worker_request.v1",
             "attempt_id": "attempt-1",
@@ -256,12 +249,8 @@ class CodexExecProviderTests(unittest.TestCase):
             "polling_cadence_seconds": 0.01,
         }
         if model_binding is not None:
-            provider = self._provider(
-                model_catalog_path=model_binding.catalog_path, model_binding=model_binding
-            )
             worker_request["schema"] = "wc.codex_attempt_worker_request.v2"
             worker_request["model_binding"] = model_binding.as_dict()
-            worker_request["thread_start_params"] = provider._thread_start_params(self.spec, ())
         (state / "worker-request.json").write_bytes(canonical_json_bytes(worker_request))
         launch = {
             "schema": "wc.codex_attempt_launch.v3",
@@ -279,16 +268,19 @@ class CodexExecProviderTests(unittest.TestCase):
 
     def _release_model_fixture(
         self, *, commit_character: str = "a", model: str = "fixture-future-model",
+        reasoning_effort: str = "ultra", helper_reasoning_effort: str | None = None,
     ) -> CodexReleaseModelBinding:
         release = self.root / (commit_character * 40)
         assets = release / "systems/workstation_control/services/rh-mission-host/assets"
         assets.mkdir(parents=True)
         catalog = assets / "fixture-selected-catalog.json"
         catalog.write_bytes(canonical_json_bytes({"models": [{"slug": model}]}))
-        profile = assets / "model-runtime-profile.v1.json"
+        version = "v1" if helper_reasoning_effort is None else "v2"
+        profile = assets / f"model-runtime-profile.{version}.json"
         profile.write_bytes(canonical_json_bytes({
-            "schema_version": "workstation_control.rh_model_runtime_profile.v1",
-            "provider": "openai", "model": model, "reasoning_effort": "ultra",
+            "schema_version": f"workstation_control.rh_model_runtime_profile.{version}",
+            "provider": "openai", "model": model, "reasoning_effort": reasoning_effort,
+            **({"helper_reasoning_effort": helper_reasoning_effort} if helper_reasoning_effort is not None else {}),
             "native_cli_version": "0.153.4",
             "catalog_relative_path": str(catalog.relative_to(release)),
             "catalog_sha256": sha256_bytes(catalog.read_bytes()),
@@ -296,14 +288,16 @@ class CodexExecProviderTests(unittest.TestCase):
         return CodexReleaseModelBinding(
             release_root=str(release), release_commit=release.name,
             profile_path=str(profile), profile_sha256=sha256_bytes(profile.read_bytes()),
-            model=model, reasoning_effort="ultra",
+            model=model, reasoning_effort=reasoning_effort,
             catalog_path=str(catalog), catalog_sha256=sha256_bytes(catalog.read_bytes()),
+            helper_reasoning_effort=helper_reasoning_effort,
         )
 
     def _release_spec(self, binding: CodexReleaseModelBinding) -> ProviderExecutionSpec:
         return replace(
             self.spec, provider_profile="codex-provider.v3", model_profile=binding.model,
             reasoning_effort=binding.reasoning_effort, source_working_directory=binding.release_root,
+            helper_reasoning_effort=binding.helper_reasoning_effort,
         )
 
     @staticmethod
@@ -327,6 +321,10 @@ class CodexExecProviderTests(unittest.TestCase):
         kwargs = {
             "args": command,
             "cwd": str(Path(__file__).resolve().parents[5]),
+            # The owned native launch must enforce its frozen role selections
+            # even when the worker inherits conflicting controller settings.
+            "env": {**os.environ, "CODEX_RH_ROOT_REASONING_EFFORT": "low",
+                    "CODEX_RH_HELPER_REASONING_EFFORT": "low"},
             "capture_output": True,
             "text": True,
             "check": False,
@@ -347,6 +345,7 @@ class CodexExecProviderTests(unittest.TestCase):
         self.assertIn('model="gpt-5.6-sol"', joined)
         self.assertIn('model_provider="openai"', joined)
         self.assertIn('model_reasoning_effort="ultra"', joined)
+        self.assertIn("tool_output_token_limit=9223372036854775807", argv)
         self.assertIn(
             "model_catalog_json="
             + json.dumps(str(self.model_catalog.resolve()).replace("\\", "/")),
@@ -360,6 +359,7 @@ class CodexExecProviderTests(unittest.TestCase):
         self.assertIn("features.skill_mcp_dependency_install=false", joined)
         self.assertIn("features.plugins=false", joined)
         self.assertIn("features.multi_agent_v2.enabled=false", joined)
+        self.assertIn("agents.enabled=true", argv)
         self.assertIn("agents.max_depth=2", joined)
         self.assertIn("agents.max_threads=9223372036854775807", joined)
         self.assertNotIn("max_concurrent_threads_per_session", joined)
@@ -485,6 +485,7 @@ class CodexExecProviderTests(unittest.TestCase):
         argv = provider.build_argv(self._launch_request(spec))
         self.assertIn('model="fixture-future-model"', argv)
         self.assertIn('model_reasoning_effort="ultra"', argv)
+        self.assertIn("tool_output_token_limit=9223372036854775807", argv)
         self.assertIn("model_catalog_json=" + json.dumps(binding.catalog_path.replace("\\", "/")), argv)
         for change in ({"model_profile": "gpt-6-astra"}, {"reasoning_effort": "high"},
                        {"source_working_directory": str(self.source)}):
@@ -500,6 +501,44 @@ class CodexExecProviderTests(unittest.TestCase):
             ))))
         self.assertEqual(self.launch_calls, [])
         self.assertFalse((self.state / "attempt-1").exists())
+
+    def test_versioned_binding_freezes_independent_root_and_helper_efforts(self) -> None:
+        binding = self._release_model_fixture(reasoning_effort="max", helper_reasoning_effort="ultra")
+        payload = binding.as_dict()
+        self.assertEqual(payload["schema_version"], "wc.codex_release_model_binding.v2")
+        self.assertEqual(CodexReleaseModelBinding.from_dict(payload), binding)
+        for change in ({"helper_reasoning_effort": None}, {"helper_reasoning_effort": "adaptive"},
+                       {"reasoning_effort": "persistent"}, {"schema_version": "wc.codex_release_model_binding.v1"}):
+            with self.subTest(change=change), self.assertRaises(ContractError):
+                CodexReleaseModelBinding.from_dict({**payload, **change})
+        spec = self._release_spec(binding)
+        provider = self._provider(model_catalog_path=binding.catalog_path, model_binding=binding)
+        argv = provider.build_argv(self._launch_request(spec))
+        self.assertIn('model_reasoning_effort="max"', argv)
+        self.assertIn('agents.default_subagent_reasoning_effort="ultra"', argv)
+        self.assertEqual(provider._thread_start_params(spec, ())["config"]["agents.default_subagent_reasoning_effort"], "ultra")
+        for change in ({"reasoning_effort": "ultra"}, {"helper_reasoning_effort": "max"},
+                       {"helper_reasoning_effort": None}):
+            with self.subTest(change=change), self.assertRaises(ProviderRejectedError):
+                provider.launch(self._launch_request(replace(spec, **change)))
+        self.assertEqual(self.launch_calls, [])
+
+    def test_settings_readback_resolves_root_and_helper_efforts_by_actual_parentage(self) -> None:
+        facts = _TopLevelFacts(2, model="fixture-model", reasoning_effort="max", helper_reasoning_effort="ultra")
+        for thread_id, effort in (("root", "max"), ("helper", "ultra")):
+            facts.observe({"method": "thread/settings/updated", "params": {
+                "threadId": thread_id, "threadSettings": {"reasoningEffort": effort},
+            }})
+        facts.register_root_thread("root")
+        facts.observe({"method": "thread/started", "params": {
+            "thread": {"id": "helper", "parentThreadId": "root"},
+        }})
+        facts.finalize_parentage()
+        self.assertIsNone(facts.failure_detail)
+        facts.observe({"method": "thread/settings/updated", "params": {
+            "threadId": "helper", "threadSettings": {"reasoningEffort": "max"},
+        }})
+        self.assertEqual(facts.failure_detail, "codex_model_reroute_forbidden")
 
     def test_v3_rehashes_both_owner_files_before_dispatch(self) -> None:
         binding = self._release_model_fixture()
@@ -677,6 +716,129 @@ class CodexExecProviderTests(unittest.TestCase):
             run_worker(state)
         app_server.assert_not_called()
         self.assertFalse((state / "app-server-owner.json").exists())
+
+    def test_fresh_v2_and_v3_workers_require_actual_reasoning_policy_before_thread_start(self) -> None:
+        binding = self._release_model_fixture(helper_reasoning_effort="ultra")
+        old_spec = self.spec
+        worker_module = "systems.workstation_control.packages.research_attempt_adapter.codex_attempt_worker"
+        identity = {"platform": "test", "pid": os.getpid(), "process_group": os.getpid()}
+        invalid_results = (
+            None, {},
+            {"rhUltraEffortPolicy": "explicit_catalog_mapping_no_fallback_v1"},
+            {"rhUltraEffortPolicy": "explicit_catalog_mapping_no_fallback_v1", "rhReasoningPolicy": None},
+            {"rhUltraEffortPolicy": "explicit_catalog_mapping_no_fallback_v1", "rhReasoningPolicy": {"rootEffort": "ultra"}},
+            {"rhUltraEffortPolicy": "explicit_catalog_mapping_no_fallback_v1", "rhReasoningPolicy": {"rootEffort": "max", "helperEffort": "ultra"}},
+            {"rhUltraEffortPolicy": "explicit_catalog_mapping_no_fallback_v1", "rhReasoningPolicy": {"rootEffort": "ultra", "helperEffort": "high"}},
+            {"rhUltraEffortPolicy": "fallback_allowed", "rhReasoningPolicy": {"rootEffort": "ultra", "helperEffort": "ultra"}},
+        )
+        for profile in ("v2", "v3"):
+            self.spec = old_spec if profile == "v2" else self._release_spec(binding)
+            selected_binding = None if profile == "v2" else binding
+            provider = self._provider(
+                model_catalog_path=self.model_catalog if selected_binding is None else binding.catalog_path,
+                model_binding=selected_binding,
+            )
+            for index, initialized in enumerate(invalid_results):
+                state = self._write_real_worker_state(
+                    provider.build_argv(self._launch_request(self.spec)),
+                    model_binding=selected_binding, state_name=f"{profile}-missing-ultra-{index}",
+                )
+                with (self.subTest(profile=profile, initialized=initialized),
+                      patch(f"{worker_module}.process_identity", return_value=identity),
+                      patch(f"{worker_module}._AppServer") as server_type):
+                    server = server_type.return_value
+                    server.facts = _TopLevelFacts(2, model=self.spec.model_profile, reasoning_effort="ultra")
+                    server.request.return_value = initialized
+                    server.close_after_exit.return_value = 0
+                    run_worker(state)
+                    self.assertEqual([call.args[0] for call in server.request.call_args_list], ["initialize"])
+                    server.force_tree.assert_called_once()
+                    observation = json.loads((state / "completion.json").read_bytes())["observation"]
+                    self.assertEqual(observation["state"], "failed")
+                    self.assertEqual(observation["detail_code"], "codex_reasoning_runtime_unqualified")
+
+    def test_v2_worker_rejects_effort_and_child_overrides_before_app_server(self) -> None:
+        provider = self._provider()
+        state = self._write_real_worker_state(provider.build_argv(self.launch_request))
+        original = json.loads((state / "worker-request.json").read_bytes())
+        worker_module = "systems.workstation_control.packages.research_attempt_adapter.codex_attempt_worker"
+        identity = {"platform": "test", "pid": os.getpid(), "process_group": os.getpid()}
+        cases = (
+            ("argv", "model_reasoning_effort", "high"),
+            ("argv", "agents.enabled", False),
+            ("argv", "features.multi_agent_v2.enabled", True),
+            ("argv", "tool_output_token_limit", 10000),
+            ("argv", "agents.default_subagent_reasoning_effort", "medium"),
+            ("argv", "agents.default_subagent_model", "another-model"),
+            ("argv", "profile", "competing-profile"),
+            ("thread", "model_reasoning_effort", "max"),
+            ("thread", "agents.enabled", False),
+            ("thread", "features.multi_agent_v2.enabled", True),
+            ("thread", "tool_output_token_limit", 10000),
+            ("thread", "agents.default_subagent_reasoning_effort", "high"),
+            ("thread", "agents.default_subagent_model", "another-model"),
+        )
+        for target, key, value in cases:
+            request = json.loads(json.dumps(original))
+            if target == "argv":
+                request["app_server_argv"] = [
+                    key + "=" + json.dumps(value) if arg.startswith(key + "=") else arg
+                    for arg in request["app_server_argv"]
+                ]
+                if key == "profile":
+                    request["app_server_argv"].extend(["--config", key + "=" + json.dumps(value)])
+            else:
+                request["thread_start_params"]["config"][key] = value
+            self._rewrite_worker_request(state, request)
+            (state / "worker-owner.json").unlink(missing_ok=True)
+            with (self.subTest(target=target, key=key),
+                  patch(f"{worker_module}.process_identity", return_value=identity),
+                  patch(f"{worker_module}._AppServer") as server_type,
+                  self.assertRaises(_RpcFailure)):
+                run_worker(state)
+            server_type.assert_not_called()
+
+    def test_absent_native_delegation_disables_catalog_agents_and_rejects_reenable(self) -> None:
+        binding = self._release_model_fixture(helper_reasoning_effort="ultra")
+        old_spec = replace(self.spec, baseline_capabilities=("shell", "web_search"))
+        worker_module = "systems.workstation_control.packages.research_attempt_adapter.codex_attempt_worker"
+        identity = {"platform": "test", "pid": os.getpid(), "process_group": os.getpid()}
+        for profile in ("v2", "v3"):
+            self.spec = old_spec
+            selected_binding = None if profile == "v2" else binding
+            if selected_binding is not None:
+                self.spec = self._release_spec(binding)
+            provider = self._provider(
+                model_catalog_path=self.model_catalog if selected_binding is None else binding.catalog_path,
+                model_binding=selected_binding,
+            )
+            argv = provider.build_argv(self._launch_request(self.spec))
+            self.assertIn("agents.enabled=false", argv)
+            self.assertIn("features.multi_agent=false", argv)
+            self.assertIn("features.multi_agent_v2.enabled=false", argv)
+            state = self._write_real_worker_state(argv, model_binding=selected_binding, state_name=f"{profile}-no-delegation")
+            original = json.loads((state / "worker-request.json").read_bytes())
+            self.assertIs(original["thread_start_params"]["config"]["agents.enabled"], False)
+            for target, key in (("argv", "agents.enabled"), ("thread", "agents.enabled"),
+                                ("argv", "features.multi_agent_v2.enabled"), ("thread", "features.multi_agent_v2.enabled"),
+                                ("argv", "features.multi_agent_v2"), ("thread", "features.multi_agent_v2")):
+                request = json.loads(json.dumps(original))
+                if target == "argv":
+                    if key == "features.multi_agent_v2":
+                        request["app_server_argv"].extend(["--config", key + "={ enabled = true }"])
+                    else:
+                        request["app_server_argv"] = [key + "=true" if arg.startswith(key + "=") else arg
+                                                      for arg in request["app_server_argv"]]
+                else:
+                    request["thread_start_params"]["config"][key] = {"enabled": True} if key == "features.multi_agent_v2" else True
+                self._rewrite_worker_request(state, request)
+                (state / "worker-owner.json").unlink(missing_ok=True)
+                with (self.subTest(profile=profile, target=target, key=key),
+                      patch(f"{worker_module}.process_identity", return_value=identity),
+                      patch(f"{worker_module}._AppServer") as server_type,
+                      self.assertRaises(_RpcFailure)):
+                    run_worker(state)
+                server_type.assert_not_called()
 
     def test_model_catalog_constructor_rejects_non_absolute_or_unsafe_files(
         self,
@@ -1164,6 +1326,93 @@ class CodexExecProviderTests(unittest.TestCase):
             "codex_delegation_parentage_conflict",
         )
 
+    def test_formal_v2_activity_preserves_unphased_terminal_result_once(self) -> None:
+        facts = _TopLevelFacts(2, model="gpt-6-astra", reasoning_effort="ultra")
+        facts.register_root_thread("formal-root")
+        activity = {"method": "item/completed", "params": {
+            "threadId": "formal-root", "turnId": "root-turn", "item": {
+                "type": "subAgentActivity", "id": "spawn-child", "kind": "started",
+                "agentThreadId": "child", "agentPath": "/root/formal_child",
+            }}}
+        item = {"type": "agentMessage", "id": "child-final", "phase": None,
+                "text": "native child result"}
+        facts.observe(activity)
+        facts.observe({"method": "item/completed", "params": {
+            "threadId": "child", "turnId": "child-turn", "item": item}})
+        self.assertEqual(facts.descendant_final_messages, [])
+        terminal = {"method": "turn/completed", "params": {
+            "threadId": "child", "turn": {"id": "child-turn", "status": "completed",
+                "itemsView": "summary", "items": [item]}}}
+        facts.observe(terminal)
+        facts.observe(activity)
+        facts.observe(terminal)
+        facts.observe({"method": "item/completed", "params": {
+            "threadId": "child", "turnId": "child-turn",
+            "item": {**item, "phase": "final_answer"}}})
+        facts.finalize_parentage()
+        self.assertIsNone(facts.failure_detail)
+        self.assertIsNone(facts.turn_status)
+        self.assertEqual(facts.descendant_final_messages,
+                         [("child", "formal-root", "native child result")])
+
+    def test_formal_v2_failed_or_interrupted_turn_does_not_promote_partial_result(self) -> None:
+        for status in ("failed", "interrupted"):
+            with self.subTest(status=status):
+                facts = _TopLevelFacts(2, model="gpt-6-astra", reasoning_effort="ultra")
+                facts.register_root_thread("formal-root")
+                facts.observe({"method": "item/completed", "params": {
+                    "threadId": "formal-root", "item": {"type": "subAgentActivity",
+                        "kind": "started", "agentThreadId": "child"}}})
+                facts.observe({"method": "turn/completed", "params": {
+                    "threadId": "child", "turn": {"id": "child-turn", "status": status,
+                        "items": [{"type": "agentMessage", "phase": None,
+                                   "text": "partial output"}]}}})
+                facts.finalize_parentage()
+                self.assertIsNone(facts.failure_detail)
+                self.assertIsNone(facts.turn_status)
+                self.assertEqual(facts.descendant_final_messages, [])
+
+    def test_formal_v2_terminal_result_requires_resolved_native_parentage(self) -> None:
+        for late_parentage in (False, True):
+            with self.subTest(late_parentage=late_parentage):
+                facts = _TopLevelFacts(2, model="gpt-6-astra", reasoning_effort="ultra")
+                facts.register_root_thread("formal-root")
+                facts.observe({"method": "turn/completed", "params": {
+                    "threadId": "child", "turn": {"id": "child-turn", "status": "completed",
+                        "items": [{"type": "agentMessage", "phase": None,
+                                   "text": "result awaiting native parentage"}]}}})
+                self.assertEqual(facts.descendant_final_messages, [])
+                if late_parentage:
+                    facts.observe({"method": "item/completed", "params": {
+                        "threadId": "formal-root", "item": {"type": "subAgentActivity",
+                            "kind": "started", "agentThreadId": "child"}}})
+                facts.finalize_parentage()
+                if late_parentage:
+                    self.assertIsNone(facts.failure_detail)
+                    self.assertEqual(facts.descendant_final_messages,
+                                     [("child", "formal-root", "result awaiting native parentage")])
+                else:
+                    self.assertEqual(facts.failure_detail, "codex_delegation_parentage_unresolved")
+                    self.assertEqual(facts.descendant_final_messages, [])
+
+    def test_formal_v2_activity_retains_parentage_and_depth_failures(self) -> None:
+        cases = (
+            (("formal-root", None), "codex_delegation_parentage_malformed"),
+            (("other-parent", "child"), "codex_delegation_parentage_conflict"),
+            (("leaf", "too-deep"), "codex_delegation_depth_exceeded"),
+        )
+        for (parent, child), failure in cases:
+            with self.subTest(failure=failure):
+                facts = _TopLevelFacts(2, model="gpt-6-astra", reasoning_effort="ultra")
+                facts.register_root_thread("formal-root")
+                for parent_id, child_id in (("formal-root", "child"), ("child", "leaf"), (parent, child)):
+                    facts.observe({"method": "item/completed", "params": {
+                        "threadId": parent_id, "item": {"type": "subAgentActivity",
+                            "kind": "started", "agentThreadId": child_id,
+                            "agentPath": "/root/display-path-does-not-establish-parentage"}}})
+                facts.finalize_parentage()
+                self.assertEqual(facts.failure_detail, failure)
+
     def test_formal_delegation_defers_final_until_late_parentage_resolves(self) -> None:
         facts = _TopLevelFacts(2, model="gpt-5.6-sol", reasoning_effort="ultra")
         facts.register_root_thread("formal-root")
@@ -1251,6 +1500,11 @@ class CodexExecProviderTests(unittest.TestCase):
         self.spec = self._release_spec(binding)
         self._assert_real_worker_model(binding.model, model_binding=binding)
 
+    def test_real_release_bound_worker_preserves_distinct_configured_efforts(self) -> None:
+        binding = self._release_model_fixture(reasoning_effort="max", helper_reasoning_effort="ultra")
+        self.spec = self._release_spec(binding)
+        self._assert_real_worker_model(binding.model, model_binding=binding)
+
     def _assert_real_worker_model(
         self, model: str, *, model_binding: CodexReleaseModelBinding | None = None,
     ) -> None:
@@ -1259,22 +1513,29 @@ class CodexExecProviderTests(unittest.TestCase):
         fake_server.write_text(
             """
 import json
+import os
 import pathlib
 import sys
 
+model = json.loads(next(value.split("=", 1)[1] for value in sys.argv[1:] if value.startswith("model=")))
+root_effort = json.loads(next(value.split("=", 1)[1] for value in sys.argv[1:] if value.startswith("model_reasoning_effort=")))
+helper_effort = json.loads(next(value.split("=", 1)[1] for value in sys.argv[1:] if value.startswith("agents.default_subagent_reasoning_effort=")))
+assert os.environ.get("CODEX_RH_ROOT_REASONING_EFFORT") == root_effort
+assert os.environ.get("CODEX_RH_HELPER_REASONING_EFFORT") == helper_effort
 for line in sys.stdin:
     request = json.loads(line)
     method = request.get("method")
     if method == "initialize":
-        result = {"codexHome": "protected", "platformFamily": "test", "platformOs": "test", "userAgent": "fake"}
+        result = {"codexHome": "protected", "platformFamily": "test", "platformOs": "test", "userAgent": "fake", "rhUltraEffortPolicy": "explicit_catalog_mapping_no_fallback_v1", "rhReasoningPolicy": {"rootEffort": root_effort, "helperEffort": helper_effort}}
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
     elif method == "thread/start":
-        assert request["params"]["model"] == sys.argv[1]
+        assert request["params"]["model"] == model
         assert request["params"]["allowProviderModelFallback"] is False
+        assert request["params"]["config"]["agents.default_subagent_reasoning_effort"] == helper_effort
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"thread": {"id": "thread-1"}}}), flush=True)
     elif method == "turn/start":
-        assert request["params"]["model"] == sys.argv[1]
-        assert request["params"]["effort"] == "ultra"
+        assert request["params"]["model"] == model
+        assert request["params"]["effort"] == root_effort
         bootstrap = json.loads(request["params"]["input"][0]["text"])
         output = pathlib.Path(bootstrap["output_root"]) / "worker" / "result.txt"
         scratch = pathlib.Path(bootstrap["scratch_root"]) / "worker" / "trace.txt"
@@ -1296,27 +1557,18 @@ for line in sys.stdin:
 """.lstrip(),
             encoding="utf-8",
         )
-        if model_binding is None:
-            state = self._write_real_worker_state([sys.executable, str(fake_server), model])
-        else:
-            # The executable is a fake App Server, but the v3 argv and immutable
-            # request are exactly those built by the real provider boundary.
-            original = fake_server.read_text(encoding="utf-8")
-            fake_server.write_text(
-                "#!" + sys.executable + "\n" + original.replace(
-                    "for line in sys.stdin:",
-                    'model = json.loads(next(value.split("=", 1)[1] for value in sys.argv[1:] if value.startswith("model=")))\n'
-                    "for line in sys.stdin:",
-                ).replace('== sys.argv[1]', '== model'), encoding="utf-8",
-            )
-            fake_server.chmod(0o700)
-            provider = self._provider(
-                executable=str(fake_server), model_catalog_path=model_binding.catalog_path,
-                model_binding=model_binding,
-            )
-            state = self._write_real_worker_state(
-                provider.build_argv(self._launch_request(self.spec)), model_binding=model_binding,
-            )
+        # This fake verifies the worker's native process contract; actual native
+        # mapping and HTTP behavior require separate installed-runtime evidence.
+        fake_server.write_text("#!" + sys.executable + "\n" + fake_server.read_text(), encoding="utf-8")
+        fake_server.chmod(0o700)
+        provider = self._provider(
+            executable=str(fake_server),
+            model_catalog_path=self.model_catalog if model_binding is None else model_binding.catalog_path,
+            model_binding=model_binding,
+        )
+        state = self._write_real_worker_state(
+            provider.build_argv(self._launch_request(self.spec)), model_binding=model_binding,
+        )
         completed = self._run_real_worker(state)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         terminal = json.loads((state / "completion.json").read_text(encoding="utf-8"))
@@ -1362,7 +1614,10 @@ for line in sys.stdin:
 """.lstrip(),
             encoding="utf-8",
         )
-        state = self._write_real_worker_state([sys.executable, str(fake_server)])
+        fake_server.write_text("#!" + sys.executable + "\n" + fake_server.read_text(), encoding="utf-8")
+        fake_server.chmod(0o700)
+        provider = self._provider(executable=str(fake_server))
+        state = self._write_real_worker_state(provider.build_argv(self.launch_request))
         completed = self._run_real_worker(state)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertFalse((state / "worker-error.json").exists())

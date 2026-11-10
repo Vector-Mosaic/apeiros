@@ -794,7 +794,7 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
         identity = closeout_assignment_id(state.mission_id, admitted_result)
         document = _document(state, "assignment", identity, responsibility_id=responsibility_id,
             parent_assignment_id=None, role="closeout", formal_scope=None,
-            instructions="Record the final Mission Strategy closeout warranted by the exact canonical admitted result. No further ordinary research, delegation, Admission, public disclosure or Executive Epoch checkpoint is authorized.",
+            instructions="Record the final Mission Strategy closeout warranted by the exact canonical admitted result. Native subagents remain available within this assignment and the parent's existing permissions to read, check, draft and help complete that finalization, with actual child attribution. The parent retains responsibility for the integrated result; the Host settles the whole execution family. No further ordinary research, independent assignments, succession, Admission, public disclosure or Executive Epoch checkpoint is authorized.",
             lifecycle="active", current_holder_participant_id=_text(value["participant_id"], "participant_id"),
             holder_generation=1, routine_succession=False, created_by=issuer, last_direction_by=issuer,
             reason="explicit end-stage assignment after canonical admitted result")

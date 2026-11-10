@@ -3291,6 +3291,7 @@ _FORBIDDEN_OWNER_KEYS = frozenset(
         "provider_id",
         "model",
         "reasoning_effort",
+        "helper_reasoning_effort",
         "resource_limits",
         "measured_resources",
         "opened_at",

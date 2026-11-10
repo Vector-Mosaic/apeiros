@@ -333,6 +333,72 @@ class ModelPolicySelectionTests(unittest.TestCase):
                 source["execution_policy"]["reasoning_effort"] = effort
                 direct_mission_astra_successor(source)
 
+    def test_v3_preserves_explicit_root_and_helper_without_catalog_reinterpretation(self):
+        contract = deep_thaw(successor_mission_contract())
+        contract["execution_policy"].update(schema_version=3, model="fixture-model",
+            reasoning_effort="fixture-root-effort", helper_reasoning_effort="fixture-helper-effort")
+        self.assertEqual(deep_thaw(successor_mission_contract(contract)), contract)
+        for invalid in (None, "", " padded", "bad\nname"):
+            with self.subTest(helper=invalid), self.assertRaises(MissionOwnerError):
+                wrong = deep_thaw(contract)
+                wrong["execution_policy"]["helper_reasoning_effort"] = invalid
+                successor_mission_contract(wrong)
+        for version in (None, 2):
+            with self.subTest(version=version), self.assertRaises(MissionOwnerError):
+                wrong = deep_thaw(contract)
+                if version is None:
+                    del wrong["execution_policy"]["schema_version"]
+                else:
+                    wrong["execution_policy"]["schema_version"] = version
+                successor_mission_contract(wrong)
+
+    def test_explicit_reasoning_tuple_changes_only_selected_policy_and_control(self):
+        for root_effort, helper_effort in (("ultra", "max"), ("max", "ultra"), ("max", "max")):
+            with self.subTest(root=root_effort, helper=helper_effort):
+                mission = self._mission()
+                before = deep_thaw(mission)
+                target = {"model": mission["execution_policy"]["model"],
+                          "reasoning_effort": root_effort, "helper_reasoning_effort": helper_effort}
+                selected = direct_mission_model_policy_successor(mission, target_selection=target)
+                expected = deep_thaw(before)
+                expected["execution_policy"].update(schema_version=3, **target)
+                expected["control_revision"] += 1
+                self.assertEqual(deep_thaw(selected), expected)
+                self.assertEqual(mission, before)
+                successor_mission_contract({"purpose": selected["purpose"],
+                                            "execution_policy": selected["execution_policy"]})
+
+    def test_explicit_reasoning_selection_rejects_format_only_and_injected_authority(self):
+        target = {"model": "gpt-6-astra", "reasoning_effort": "ultra", "helper_reasoning_effort": "ultra"}
+        for version in (None, 2, 3):
+            mission = self._mission()
+            if version is not None:
+                mission["execution_policy"]["schema_version"] = version
+            if version == 3:
+                mission["execution_policy"]["helper_reasoning_effort"] = "ultra"
+            with self.subTest(version=version), self.assertRaisesRegex(MissionOwnerError, "different selection"):
+                direct_mission_model_policy_successor(mission, target_selection=target)
+        for extra in ({"provider": "another"}, {"model_fallback": True}, {"schema_version": 3}):
+            with self.subTest(extra=extra), self.assertRaises(MissionOwnerError):
+                direct_mission_model_policy_successor(self._mission(), target_selection={**target,
+                    "helper_reasoning_effort": "max", **extra})
+
+    def test_model_only_switch_preserves_v3_helper_and_cannot_lower_root(self):
+        mission = self._mission()
+        mission["execution_policy"].update(schema_version=3, helper_reasoning_effort="max")
+        selected = direct_mission_model_policy_successor(mission, target_selection={
+            "model": "fixture-next-model", "reasoning_effort": "ultra"})
+        expected = deep_thaw(mission)
+        expected["execution_policy"]["model"] = "fixture-next-model"
+        expected["control_revision"] += 1
+        self.assertEqual(deep_thaw(selected), expected)
+        with self.assertRaisesRegex(MissionOwnerError, "preserve.*reasoning effort"):
+            direct_mission_model_policy_successor(mission, target_selection={
+                "model": "fixture-next-model", "reasoning_effort": "medium"})
+        fenced = direct_mission_fence_successor(mission, fenced_at="2026-11-10T00:00:00Z")
+        reauthorized = direct_mission_reauthorization_successor(fenced)
+        self.assertEqual(deep_thaw(reauthorized["execution_policy"]), mission["execution_policy"])
+
 
 class ScientificContextMissionBindingTests(unittest.TestCase):
     @staticmethod

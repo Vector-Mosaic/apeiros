@@ -179,9 +179,31 @@ class TestSourceBindingError(RuntimeError):
 
 
 def resolve_verified_test_source_commit(repo_root: Path | str) -> tuple[str, bool]:
-    """Return source identity, not execution authority, for a checkout or archive."""
+    """Return source identity, not authority; True means verified without Git."""
 
     root = Path(repo_root).resolve()
+    # Installed staging products retain the admitted source identity separately
+    # from their reusable native compiler provenance. Existing metadata must
+    # verify through its actual owner, never fall through to Git or a bundle.
+    if os.path.lexists(root / "built-artifact.json"):
+        from systems.workstation_control.ops import rh_built_artifact
+
+        try:
+            installed = rh_built_artifact.read_installation(root)
+            if installed is None:
+                raise TestSourceBindingError("installed Host source metadata disappeared")
+            manifest = installed["manifest"]
+            rh_built_artifact.verify_product(
+                root,
+                manifest,
+                require_installed_manifest=True,
+                expected_archive_sha256=installed["archive_sha256"],
+                expected_archive_size=installed["archive_size"],
+            )
+        except (OSError, ValueError) as exc:
+            raise TestSourceBindingError("installed Host source verification failed") from exc
+        return manifest["release_sha"], True
+
     result = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "HEAD"],
         check=False,

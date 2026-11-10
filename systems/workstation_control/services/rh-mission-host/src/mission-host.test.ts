@@ -9902,6 +9902,41 @@ test('versioned model policy must match the installed profile without widening l
   } finally { await cleanup(harness) }
 })
 
+test('versioned root and helper reasoning must both match the installed profile before admission', async () => {
+  const harness = await createHarness([])
+  try {
+    const policy = harness.bridge.missionExecutionPolicy
+    const current = async () => (await harness.bridge.hostSnapshot()).current_state as JsonObject
+    const mixed = { ...harness.config, helperReasoningEffort: 'max' }
+    // The historical shape means helper=root; a different helper may not be
+    // silently supplied by changing only the installed launch configuration.
+    let reconstruction = await current()
+    assert.throws(() => missionLaunchContract(reconstruction, mixed), /execution policy is incompatible/)
+    policy.schema_version = 2
+    reconstruction = await current()
+    assert.throws(() => missionLaunchContract(reconstruction, mixed), /execution policy is incompatible/)
+    policy.schema_version = 3
+    policy.helper_reasoning_effort = 'max'
+    reconstruction = await current()
+    assert.equal(typeof missionLaunchContract(reconstruction, mixed).objective, 'string')
+    assert.throws(() => missionLaunchContract(reconstruction, harness.config), /execution policy is incompatible/)
+    assert.throws(() => missionLaunchContract(reconstruction, { ...mixed, reasoningEffort: 'max' }), /execution policy is incompatible/)
+    policy.reasoning_effort = 'max'
+    reconstruction = await current()
+    assert.equal(typeof missionLaunchContract(reconstruction, { ...mixed, reasoningEffort: 'max' }).objective, 'string')
+    for (const version of [undefined, 2, 4]) {
+      if (version === undefined) delete policy.schema_version
+      else policy.schema_version = version
+      reconstruction = await current()
+      assert.throws(() => missionLaunchContract(reconstruction, { ...mixed, reasoningEffort: 'max' }), /execution policy is incompatible/)
+    }
+    policy.schema_version = 3
+    delete policy.helper_reasoning_effort
+    reconstruction = await current()
+    assert.throws(() => missionLaunchContract(reconstruction, { ...mixed, reasoningEffort: 'max' }), /execution policy is incompatible/)
+  } finally { await cleanup(harness) }
+})
+
 test('Mission selections are closed and roots cannot escape the immutable release', async () => {
   const harness = await createHarness([{ kind: 'semantic_stop' }])
   try {

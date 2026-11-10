@@ -516,6 +516,7 @@ export async function runMissionHostProcess(
           expectedModelProvider: config.expectedModelProvider,
           expectedModel: config.expectedModel,
           reasoningEffort: config.reasoningEffort,
+          organicHelperReasoningEffort: config.helperReasoningEffort,
           modelCatalogPath: config.modelCatalogPath,
           appServerCwd: config.runtimeDir,
           protectedRoot: config.codexHome,
@@ -622,6 +623,7 @@ export async function runMissionHostProcess(
             permissionProfileId: config.permissionProfileId, expectedCliVersion: config.expectedCliVersion,
             expectedModelProvider: config.expectedModelProvider, expectedModel: config.expectedModel,
             reasoningEffort: config.reasoningEffort, modelCatalogPath: config.modelCatalogPath,
+            organicHelperReasoningEffort: config.helperReasoningEffort,
             appServerCwd: config.runtimeDir, protectedRoot: config.codexHome, readOnlyRoots: [config.repoRoot],
           },
           trustedMcpServerIds: config.trustedMcpServerIds, trustedAppIds: config.trustedAppIds,
@@ -632,6 +634,7 @@ export async function runMissionHostProcess(
           onNativeMaterialObserved: callbacks.onNativeMaterialObserved,
           onGoalTermination: callbacks.onGoalTermination, onMissionFence: callbacks.onMissionFence,
           onManagedParticipantIdentityMaterialized: callbacks.onManagedParticipantIdentityMaterialized,
+          onManagedParticipantBeforeRelease: callbacks.onManagedParticipantBeforeRelease,
           onParticipantInputOpportunity: callbacks.onParticipantInputOpportunity,
         })
       },

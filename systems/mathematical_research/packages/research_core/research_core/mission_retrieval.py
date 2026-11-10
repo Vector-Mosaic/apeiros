@@ -369,7 +369,7 @@ def _captures(service: Any, facts: Mapping[str, Any], cut: int, checkpoint: Mapp
         pending = any(item["pending"] for item in artifacts)
         lineage = service._native_capture_lineage(record)
         root_thread = record.get("provenance", {}).get("root_thread_id")
-        if isinstance(root_thread, str) and root_thread:
+        if (lineage is None or "root_thread_id" not in lineage) and isinstance(root_thread, str) and root_thread:
             lineage = {**(lineage or {}), "root_thread_id": root_thread}
         yield {"id": _handle("capture", capture_id), "kind": "capture", "title": str(record["assignment_id"]),
                "capture_kind": str(origin["capture_kind"]), "origin_epoch_id": epoch,

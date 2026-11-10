@@ -26,6 +26,7 @@ from systems.workstation_control.packages.research_attempt_adapter import (
     OutputArtifact,
     ProviderEffectCertainty,
     ProviderObservation,
+    ProviderExecutionSpec,
     ProviderState,
     ResearchAttemptAdapter,
     ResourceRequest,
@@ -333,6 +334,42 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         dispatched = self.adapter.dispatch(record.attempt_id)
         self.assertEqual(seen, [AttemptState.LAUNCH_REQUESTED])
         self.assertEqual(dispatched.state, AttemptState.RUNNING)
+
+    def test_explicit_helper_policy_survives_journal_launch_and_result_without_rewriting_legacy(self) -> None:
+        original = self._intent("attempt-helper")
+        original_bytes = json.dumps(original.as_dict(), sort_keys=True)
+        self.assertNotIn("helper_reasoning_effort", original.as_dict())
+        self.assertEqual(AttemptIntent.from_dict(original.as_dict()).as_dict(), original.as_dict())
+        intent = replace(original, helper_reasoning_effort="max")
+        self.assertEqual(intent.as_dict()["schema"], "wc.formal_research_attempt_intent.v3")
+        self.assertNotEqual(intent.digest, original.digest)
+        captured = []
+        self.backend.on_launch = captured.append
+        record = self.adapter.prepare(self.session, intent, fence_id=self.fence.fence_id)
+        recovered = self.journal.get_attempt(record.attempt_id)
+        self.assertEqual(recovered.intent.helper_reasoning_effort, "max")
+        self.provider.set_observation(record.attempt_id, ProviderObservation(
+            provider_id="fake_provider", provider_ref=f"fake:{record.attempt_id}",
+            state=ProviderState.SUCCEEDED, detail_code="completed",
+        ))
+        self.adapter.dispatch(record.attempt_id)
+        spec = captured[0].execution_spec
+        self.assertEqual(spec.helper_reasoning_effort, "max")
+        self.assertEqual(spec.as_dict()["schema"], "wc.formal_provider_execution.v3")
+        self.assertEqual(ProviderExecutionSpec.from_dict(spec.as_dict()).as_dict(), spec.as_dict())
+        result = self.adapter.verify_result(record.attempt_id)
+        self.assertEqual(result.helper_reasoning_effort, "max")
+        self.assertEqual(result.as_dict()["schema"], "wc.formal_research_attempt_result.v3")
+        self.assertEqual(json.dumps(original.as_dict(), sort_keys=True), original_bytes)
+
+        for cls, document in ((AttemptIntent, intent.as_dict()), (ProviderExecutionSpec, spec.as_dict())):
+            for malformed in (
+                {**document, "schema": document["schema"].replace(".v3", ".v2")},
+                {key: value for key, value in document.items() if key != "helper_reasoning_effort"},
+                {**document, "helper_reasoning_effort": None},
+            ):
+                with self.assertRaisesRegex(ContractError, "explicit helper effort"):
+                    cls.from_dict(malformed)
 
     def test_mutation_after_launch_journal_blocks_before_provider_call(self) -> None:
         attachment = self._attachment("context.txt", b"original")

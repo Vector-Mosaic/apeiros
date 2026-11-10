@@ -2639,7 +2639,8 @@ export function missionLaunchContract(
   requiredText(purpose.closeout_conditions.semantic_effect, 'Mission closeout semantic_effect')
   if (
     !exactKeys(policy, [
-      ...(policy.schema_version === 2 ? ['schema_version'] : []),
+      ...(policy.schema_version === 2 || policy.schema_version === 3 ? ['schema_version'] : []),
+      ...(policy.schema_version === 3 ? ['helper_reasoning_effort'] : []),
       'provider',
       'model',
       'reasoning_effort',
@@ -2654,6 +2655,8 @@ export function missionLaunchContract(
     policy.provider !== config.expectedModelProvider ||
     policy.model !== config.expectedModel ||
     policy.reasoning_effort !== config.reasoningEffort ||
+    (policy.schema_version === 3 ? policy.helper_reasoning_effort : policy.reasoning_effort)
+      !== (config.helperReasoningEffort ?? config.reasoningEffort) ||
     policy.model_fallback !== false ||
     policy.automatic_installation !== false ||
     !Array.isArray(policy.baseline_capabilities) ||

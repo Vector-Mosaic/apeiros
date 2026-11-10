@@ -30,6 +30,7 @@ import {
 } from './boundary.js'
 import type {
   ManagedParticipantMaterializedIdentity,
+  ManagedParticipantClosedCustody,
   ManagedParticipantCommandOutcome,
   ManagedParticipantCommandScope,
   ManagedParticipantCodeModeOutcome,
@@ -232,7 +233,7 @@ function message(id: string): WireObject {
 }
 
 function custom(callId: string, input: string): WireObject {
-  return { type: 'custom_tool_call', call_id: callId, name: 'exec', input }
+  return { type: 'custom_tool_call', call_id: callId, namespace: 'functions', name: 'exec', input }
 }
 
 function commandCall(participant: Participant): WireObject {
@@ -285,8 +286,9 @@ class ObservedNativeBoundary extends CodexAppServerBoundary {
     if (method === 'thread/resume') this.resumes.push({ model: input.model,
       modelProvider: input.modelProvider, developerInstructions: input.developerInstructions })
     if (method === 'thread/start') {
-      assert.equal(object(input.config)['features.multi_agent'], false)
-      assert.equal(object(input.config)['features.multi_agent_v2.enabled'], false)
+      assert.equal(object(input.config)['agents.enabled'], true)
+      assert.equal(object(input.config)['features.multi_agent'], true)
+      assert.equal(object(input.config)['features.multi_agent_v2.enabled'], true)
       assert.equal(input.historyMode, 'paginated')
       assert.equal(input.ephemeral, false)
       assert.ok(input.dynamicTools.some((tool: WireObject) => tool.name === PROBE_TOOL))
@@ -328,6 +330,7 @@ type Participant = {
     originalRequestBytes: string
     developerClarification: string
     payloadVerified: boolean
+    runtimePolicyText: string
   } | null
   probeCalls: number
   registrationAdmissionVerified: boolean
@@ -449,19 +452,21 @@ test('native managed roots retain commands while another Goal continues and pers
     // the pinned model's native wire settings; it proves no new model capability.
     const { effectiveParticipantModelRequest } = await import(pathToFileURL(path.join(repo,
       'systems/workstation_control/services/rh-mission-host/dist/participant-model-policy.js')).href)
+    const { deliverParticipantRuntimePolicy, participantRuntimePolicyText } = await import(pathToFileURL(path.join(repo,
+      'systems/workstation_control/services/rh-mission-host/dist/participant-runtime-policy.js')).href)
+    const { ParticipantOperationCustody } = await import(pathToFileURL(path.join(repo,
+      'systems/workstation_control/services/rh-mission-host/dist/participant-results.js')).href)
+    const runtimePolicyOperations = new ParticipantOperationCustody(path.join(root, 'runtime-policy-operations'))
     const catalogBytes = fs.readFileSync(catalog)
-    // Inspect only these string fields; never serialize this JS parse back to a
-    // catalog. Pinned upstream 3d2ee51ca2d5db578f328aa75e20aa22c0197c9a
-    // core/src/client.rs::reasoning_effort_for_request maps selected Ultra to
-    // Medium when this catalog offers no supported non-Ultra effort. Preserve
-    // and expose that existing limitation; this test must not silently repair it.
+    // The immutable observed catalog supplies Ultra's explicit supported mapping.
+    // Inspect these fields without inventing provider capability metadata.
     const pinnedModel = JSON.parse(catalogBytes.toString('utf8')).models
       .find((model: WireObject) => model.slug === MODEL) as WireObject
     assert.ok(pinnedModel)
-    assert.equal(pinnedModel.default_reasoning_level, 'ultra')
     assert.equal(pinnedModel.multi_agent_reasoning_effort, 'xhigh')
-    assert.deepEqual(pinnedModel.supported_reasoning_levels.map((level: WireObject) => level.effort), ['ultra'])
-    const expectedPinnedWireEffort = 'medium'
+    assert.ok(pinnedModel.supported_reasoning_levels.some((level: WireObject) => level.effort === 'ultra'))
+    assert.ok(pinnedModel.supported_reasoning_levels.some((level: WireObject) => level.effort === 'xhigh'))
+    const expectedPinnedWireEffort = 'xhigh'
     const catalogSha256 = createHash('sha256').update(catalogBytes).digest('hex')
     // Pinned get_model_instructions returns this entire template: there are no
     // personality variables, and supplying model_catalog_json preserves optional
@@ -469,7 +474,7 @@ test('native managed roots retain commands while another Goal continues and pers
     // verbatim; configuration overrides alone do not establish retained-history
     // delivery of our custom clarification.
     const modelMessages = object(pinnedModel.model_messages)
-    assert.deepEqual(modelMessages.instructions_variables, {})
+    assert.equal(modelMessages.instructions_variables == null || Object.keys(modelMessages.instructions_variables).length === 0, true)
     assert.equal(typeof modelMessages.instructions_template, 'string')
     assert.equal(modelMessages.instructions_template.includes('{{ personality }}'), false)
     const expectedModelSwitch = '<model_switch>\nThe user was previously using a different model. '
@@ -502,6 +507,7 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
 
     phase = 'loopback_provider'
     server = http.createServer(async (request, response) => {
+      let runtimePolicyEvidence: WireObject | null = null
       try {
         assert.equal(request.method, 'POST')
         assert.equal(request.url, '/v1/responses')
@@ -530,7 +536,7 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
           t.diagnostic(JSON.stringify({ phase: 'original_provider_policy', model: body.model,
             configuredNativeEffort: participant.boundaryOptions.goalPolicy!.reasoningEffort,
             providerWireEffort: wireEffort, catalogSha256,
-            limitation: 'Pinned source/catalog expects native ultra to map to provider medium; this is not provider ultra.' }))
+            interpretation: 'Selected Ultra maps explicitly to catalog-supported xhigh; the native guard forbids fallback. This is loopback evidence, not account acceptance.' }))
           assert.equal(wireEffort, expectedPinnedWireEffort, 'pinned catalog/native effort mapping changed')
           participant.originalProviderEffort = wireEffort
         }
@@ -552,10 +558,17 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
           // Astra's pinned Responses Lite catalog is input additional_tools.
           const catalogTools: WireObject[] = body.input.filter((item: WireObject) => item.type === 'additional_tools')
             .flatMap((item: WireObject) => item.tools ?? [])
+          fs.writeFileSync(path.join(root!, `provider-tools.${participant.label}.json`), JSON.stringify(catalogTools, null, 2) + '\n',
+            { flag: 'wx', mode: 0o600 })
           const functions = catalogTools.find(tool => tool.type === 'namespace' && tool.name === 'functions')
           assert.equal(functions?.tools?.find((tool: WireObject) => tool.name === 'exec')?.type, 'custom')
-          const names = catalogTools.flatMap(tool => [tool.name, ...(tool.tools ?? []).map((item: WireObject) => item.name)])
-          assert.equal(names.some(name => ['collaboration', 'spawn_agent', 'spawnAgent'].includes(name)), false)
+          const collaboration = catalogTools.find(tool => tool.type === 'namespace' && tool.name === 'collaboration')
+          const spawn = collaboration?.tools?.find((tool: WireObject) => tool.name === 'spawn_agent')
+          assert.equal(spawn?.type, 'function', 'managed native assistants require the actual V2 collaboration namespace')
+          assert.equal(spawn.parameters?.properties?.task_name?.type, 'string')
+          assert.equal(spawn.parameters?.properties?.message?.type, 'string')
+          assert.ok(spawn.parameters?.required?.includes('task_name'))
+          assert.ok(spawn.parameters?.required?.includes('message'))
           writeResponse(response, custom(`${participant.label}-owner-probe`,
             (participant.label === 'role1' ? '// @exec: {"yield_time_ms": 120000}\n' : '') +
             `text(await tools.${PROBE_TOOL}({participant:${JSON.stringify(participant.label)}}));`), `${participant.label}-${sequence}`)
@@ -612,7 +625,7 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
             writeResponse(response, message('investigation-parked-final'), `${participant.label}-${sequence}`)
             return
           }
-          assert.equal(sequence, 5)
+          assert.ok([5, 6, 7].includes(sequence), 'unexpected continued fixture request')
           assert.ok(serialized.includes(HELD_INPUT.text), 'released inference used a stale prompt without the held owner input')
           const continuation = participant.modelContinuation
           assert.ok(continuation, 'continued inference did not use the selected fixture policy')
@@ -633,6 +646,17 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
             .map((item: WireObject) => (Array.isArray(item.content)
               ? item.content.map((content: WireObject) => content.text ?? '') : [item.content ?? '']).join('\n'))
           const developerText = developerMessages.join('\n')
+          runtimePolicyEvidence = { sequence,
+            expectedPolicySha256: createHash('sha256').update(continuation.runtimePolicyText).digest('hex'),
+            policies: developerMessages.flatMap((text: string, index: number) => text.startsWith('<rh_current_runtime_policy>')
+              ? [{ index, nativeItemId: developerItems[index].id ?? null,
+                sha256: createHash('sha256').update(text).digest('hex'), isCurrent: text === continuation.runtimePolicyText }] : []),
+          }
+          assert.equal(developerMessages.filter((text: string) => text === continuation.runtimePolicyText).length, 1,
+            'first resumed provider payload must contain exactly the current policy at developer authority')
+          const currentPolicyIndex = developerMessages.indexOf(continuation.runtimePolicyText)
+          assert.equal(developerMessages.slice(currentPolicyIndex + 1).some((text: string) => text.startsWith('<rh_current_runtime_policy>')), false,
+            'an older policy follows the current policy in resumed context')
           const modelSwitchMessages = developerMessages.filter((text: string) =>
             text.trim().startsWith('<model_switch>') && text.trim().endsWith('</model_switch>'))
           const completeModelSwitchItems = developerItems.filter((item: WireObject) =>
@@ -640,15 +664,19 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
             item.content[0].type === 'input_text' && item.content[0].text === expectedModelSwitch)
           t.diagnostic(JSON.stringify({ phase: 'resumed_developer_policy',
             customClarificationPresent: developerText.includes(continuation.developerClarification),
+            currentRuntimePolicyDelivered: developerMessages.includes(continuation.runtimePolicyText),
+            resumedSequence: sequence,
             developerMessageCount: developerMessages.length,
             separateDeveloperModelSwitchPresent: modelSwitchMessages.length > 0,
             separateDeveloperModelSwitchCount: modelSwitchMessages.length,
             completeCurrentModelInstructionsPresent: completeModelSwitchItems.length === 1,
             completeCurrentModelInstructionsCount: completeModelSwitchItems.length,
             expectedModelSwitchBytes: Buffer.byteLength(expectedModelSwitch), expectedModelSwitchSha256 }))
-          assert.equal(modelSwitchMessages.length, 1, 'model change did not produce one separate native developer message')
-          assert.equal(completeModelSwitchItems.length, 1,
-            'first resumed provider payload omitted the complete current model instructions at developer authority')
+          if (sequence === 5) {
+            assert.equal(modelSwitchMessages.length, 1, 'model change did not produce one separate native developer message')
+            assert.equal(completeModelSwitchItems.length, 1,
+              'first resumed provider payload omitted the complete current model instructions at developer authority')
+          } else assert.ok(modelSwitchMessages.length <= 1, 'helper-only selection duplicated the native model-switch message')
           assert.equal(JSON.stringify(participant.request), continuation.originalRequestBytes,
             'model continuation mutated the original saved request')
           continuation.payloadVerified = true
@@ -659,6 +687,10 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
         }
         assert.fail('held role1 cognition admitted another provider request')
       } catch (error) {
+        fs.writeFileSync(path.join(root!, 'provider-failure.json'), JSON.stringify({ phase,
+          name: error instanceof Error ? error.name : null,
+          message: error instanceof Error ? error.message : String(error),
+          stack: error instanceof Error ? error.stack : null, runtimePolicyEvidence }, null, 2) + '\n', { mode: 0o600 })
         providerFailure = closedFailure('provider_protocol', error)
         for (const participant of participants) {
           participant.providerGate.release()
@@ -1128,7 +1160,7 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     // This proof is derived only after actual successful physical closure of
     // the exact prior Session, with its final native registration cut. Recovery
     // starts with partial historical command coverage until that proof is used.
-    const closedCustody = {
+    const closedCustody: ManagedParticipantClosedCustody = {
       custodyId: beforePhysicalClose.control!.custodyId,
       executionId: originalIdentity.executionId,
       nativeThreadId: originalIdentity.threadId,
@@ -1150,7 +1182,10 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     assert.ok(developerClarification.includes('ultra'))
     assert.deepEqual({ ...effectiveRequest, developerInstructions: investigation.request.developerInstructions }, investigation.request)
     investigation.expectedModel = CONTINUATION_MODEL
-    investigation.modelContinuation = { originalRequestBytes, developerClarification, payloadVerified: false }
+    const selectedRuntimePolicy = { expectedModelProvider: 'openai', expectedModel: CONTINUATION_MODEL,
+      reasoningEffort: 'ultra', helperReasoningEffort: 'ultra', policyRevision: 'fixture-policy-model-switch', allowInternalHelpers: true }
+    investigation.modelContinuation = { originalRequestBytes, developerClarification, payloadVerified: false,
+      runtimePolicyText: participantRuntimePolicyText(selectedRuntimePolicy) }
     const continuationOptions: CodexAppServerBoundaryOptions = { ...investigation.boundaryOptions,
       goalPolicy: { ...investigation.boundaryOptions.goalPolicy!, expectedModel: CONTINUATION_MODEL,
         modelCatalogPath: continuationCatalog,
@@ -1242,6 +1277,11 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     assert.equal(investigation.requests, inputRequests, 'canonical reconciliation admitted cognition')
     assert.equal(investigation.boundary.controlActions.filter(action => action === 'release').length, inputReleases,
       'canonical owner input temporarily released cognition admission')
+    const runtimePolicyBinding = { participantId: 'fixture-investigation', executionId: originalIdentity.executionId,
+      nativeThreadId: originalIdentity.threadId }
+    await deliverParticipantRuntimePolicy({ boundary: investigation.boundary, operations: runtimePolicyOperations,
+      binding: runtimePolicyBinding, policy: selectedRuntimePolicy })
+    assert.equal(investigation.requests, inputRequests, 'developer policy delivery admitted inference while held')
     await investigation.boundary.resumeManagedParticipant(investigation.identity!.threadId, effectiveRequest, t.signal)
     await until(async () => investigation.requests === 5 && safelyHeld(await state(investigation)))
     assert.equal(investigation.modelContinuation.payloadVerified, true)
@@ -1250,6 +1290,54 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     assert.equal(JSON.stringify(investigation.request), originalRequestBytes)
     assert.equal(investigation.boundary.resumes.every(resume => resume.model === CONTINUATION_MODEL &&
       resume.modelProvider === 'openai' && resume.developerInstructions === effectiveDeveloperInstructions), true)
+    const continuationClosedCustodies: ManagedParticipantClosedCustody[] = [closedCustody]
+    const mixedRuntimePolicy = { ...selectedRuntimePolicy, helperReasoningEffort: 'max', policyRevision: 'fixture-policy-helper-only' }
+    for (const nextSequence of [6, 7]) {
+      phase = nextSequence === 6 ? 'same_model_helper_policy_change' : 'cold_runtime_policy_reconciliation'
+      assert.equal((await investigation.boundary.parkManagedParticipant(investigation.identity!.threadId, 'operator_stop')).state, 'parked')
+      const priorIdentity = structuredClone(investigation.identity!)
+      const priorState = await state(investigation)
+      assert.equal(safelyHeld(priorState), true)
+      assert.equal(priorState.goal!.status, 'paused')
+      const priorHistory = await pages(investigation)
+      investigation.expectedNativeCloses++
+      await investigation.boundary.stop()
+      await until(() => investigation.expectedNativeCloses === 0)
+      continuationClosedCustodies.push({ custodyId: priorIdentity.custodyId, executionId: priorIdentity.executionId,
+        nativeThreadId: priorIdentity.threadId, closedAt: new Date().toISOString(),
+        finalCommandSequence: priorState.control!.commandSequence, commands: priorState.commands })
+      const mixedRequest = effectiveParticipantModelRequest(investigation.request, mixedRuntimePolicy) as ManagedParticipantRequest
+      const mixedOptions: CodexAppServerBoundaryOptions = { ...continuationOptions,
+        goalPolicy: { ...continuationOptions.goalPolicy!, organicHelperReasoningEffort: 'max' } }
+      investigation.bindingRelease = gate()
+      investigation.modelContinuation = { originalRequestBytes,
+        developerClarification: mixedRequest.developerInstructions.slice(investigation.request.developerInstructions.length).trim(),
+        payloadVerified: false, runtimePolicyText: participantRuntimePolicyText(mixedRuntimePolicy) }
+      investigation.boundary = new ObservedNativeBoundary(native, investigation.workspace, mixedOptions)
+      const pendingRecovery = investigation.boundary.recoverManagedParticipant(priorIdentity.threadId, mixedRequest, t.signal)
+      let pendingRecoveryError: unknown
+      void pendingRecovery.catch(error => { pendingRecoveryError = error })
+      await until(() => {
+        if (pendingRecoveryError) throw pendingRecoveryError
+        return investigation.identity!.custodyId !== priorIdentity.custodyId
+      })
+      investigation.boundary.restoreClosedManagedCustody(priorIdentity.threadId, continuationClosedCustodies, priorIdentity.custodyId)
+      investigation.bindingRelease.release()
+      const held = await pendingRecovery
+      assert.equal(safelyHeld(held), true)
+      assert.equal(investigation.requests, nextSequence - 1)
+      assert.deepEqual(await pages(investigation), priorHistory)
+      const policyMethods = investigation.boundary.methods.length
+      await deliverParticipantRuntimePolicy({ boundary: investigation.boundary, operations: runtimePolicyOperations,
+        binding: runtimePolicyBinding, policy: mixedRuntimePolicy })
+      assert.equal(investigation.requests, nextSequence - 1)
+      assert.equal(investigation.boundary.methods.slice(policyMethods).some(method => ['turn/start', 'turn/steer'].includes(method)), false)
+      assert.equal(investigation.boundary.controlActions.includes('release'), false)
+      await investigation.boundary.resumeManagedParticipant(priorIdentity.threadId, mixedRequest, t.signal)
+      await until(async () => investigation.requests === nextSequence && safelyHeld(await state(investigation)))
+      assert.equal(investigation.modelContinuation.payloadVerified, true)
+      assert.equal(JSON.stringify(investigation.request), originalRequestBytes)
+    }
     assert.equal((await investigation.boundary.parkManagedParticipant(investigation.identity!.threadId, 'operator_stop')).state, 'parked')
     assert.equal((await investigation.boundary.retireManagedParticipant(investigation.identity!.threadId)).state, 'retired')
     assert.equal(investigation.boundary.methods.includes('thread/inject_items'), false,
@@ -1257,7 +1345,7 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     assert.deepEqual((await pages(investigation)).slice(0, originalHistory.length), originalHistory)
     assert.equal(fs.readFileSync(catalog).equals(catalogBytes), true, 'fixture changed the original pinned model catalog')
     await investigation.boundary.assertRetainedUnarchived(originalIdentity.threadId)
-    t.diagnostic('The first resumed loopback payload selected the synthetic model with unchanged observed provider medium effort, while native configuration/readback remained ultra, and carried the native developer model-switch message with complete current catalog instructions. The custom clarification remains a configuration/full-context input; ordinary retained-history delivery is not claimed. Original request bytes, history prefix, thread/execution identity and paused-to-held custody were retained. This is protocol evidence, not provider ultra or actual future-model/effort acceptance.')
+    t.diagnostic('The first resumed loopback payload selected the synthetic model with explicit catalog-mapped xhigh effort for selected Ultra, and carried the native developer model-switch message with complete current catalog instructions. The Host current runtime policy was delivered as an exact developer message before release. A subsequent helper-only Ultra-to-Max selection kept the same synthetic model, and another cold resume reconciled the original developer-policy locator without duplicate delivery; both actual first resumed provider payloads carried the current pair at developer authority. Original request bytes, history prefix, thread/execution identity and paused-to-held custody were retained. This is protocol evidence, not actual provider-account or future-model acceptance.')
 
     phase = 'bounded_helper'
     const helper = create('helper')
@@ -1417,7 +1505,7 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     assert.equal(safelyHeld(await state(role1)), true)
     assert.equal(safelyHeld(await state(investigation)), true)
     assert.equal(role1.requests, 3)
-    assert.equal(investigation.requests, 5)
+    assert.equal(investigation.requests, 7)
     phase = 'native_saved_calculation_delivery'
     // Exercise the real Host calculation owner at its native process/file boundary.
     // Optional installed Core composition replaces permission callbacks only.
@@ -1687,6 +1775,11 @@ RH_NATIVE_SAVED_WORK
     passed = true
     t.diagnostic('Real native 0.153.4: code-mode/Host registration lineage and original command source comparison during the admitted callback, independent continuing Goals, held cognition with live command heartbeat/custody, current owner polls, natural descendant settlement before retirement, paginated attributed input, bounded helper retaining a yielded pure-runtime cell through turn completion and durable receipt acknowledgement. Abrupt supervisor loss belongs to the separate native verifier; compaction and model understanding were not evaluated.')
   } catch (error) {
+    if (root) fs.writeFileSync(path.join(root, 'failure.json'), JSON.stringify({ phase, startupStep,
+      name: error instanceof Error ? error.name : null,
+      message: error instanceof Error ? error.message : String(error),
+      stack: error instanceof Error ? error.stack : null,
+      providerFailure: (providerFailure as Error | null)?.message ?? null }, null, 2) + '\n', { mode: 0o600 })
     // The selected run retains this closed diagnostic in its original TAP log.
     // Native error bodies remain private; counts and hashes identify read failure
     // without exporting provider payloads or scientific instructions/history.
@@ -1718,7 +1811,16 @@ RH_NATIVE_SAVED_WORK
       }
       try { await participant.boundary.stop() }
       catch (error) { cleanupErrors.push(error) }
-      if (cleanupErrors.length) throw new AggregateError(cleanupErrors, 'fixture participant cleanup failed')
+      if (cleanupErrors.length) {
+        if (root) fs.writeFileSync(path.join(root, `cleanup-failure.${participant.label}.json`), JSON.stringify({
+          participant: participant.label, errors: cleanupErrors.map(error => ({
+            name: error instanceof Error ? error.name : null,
+            message: error instanceof Error ? error.message : String(error),
+            stack: error instanceof Error ? error.stack : null,
+          })),
+        }, null, 2) + '\n', { mode: 0o600 })
+        throw new AggregateError(cleanupErrors, 'fixture participant cleanup failed')
+      }
     }))
     if (homeChanged) {
       if (priorHome === undefined) delete process.env.CODEX_HOME
@@ -1735,6 +1837,11 @@ RH_NATIVE_SAVED_WORK
     // Failed fixture state remains in its selected run owner for diagnosis.
     // Never remove the supplied parent, donor, candidate tree or unrelated state.
     if (passed && stopped.every(result => result.status === 'fulfilled') && root && !coreFixture) fs.rmSync(root, { recursive: true })
-    if (stopped.some(result => result.status === 'rejected')) throw closedFailure('cleanup', new Error())
+    const rejected = stopped.find(result => result.status === 'rejected')
+    if (rejected?.status === 'rejected') {
+      const cleanupFailure = closedFailure('cleanup', rejected.reason)
+      if (passed) throw cleanupFailure
+      t.diagnostic(cleanupFailure.message) // Preserve the original failed assertion/RPC.
+    }
   }
 })

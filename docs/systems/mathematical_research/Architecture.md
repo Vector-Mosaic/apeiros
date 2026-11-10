@@ -476,11 +476,15 @@ different installed runtime does not change that policy, and reading an older
 revision must not require that its model remain in the current catalog. The
 [execution-policy contract](Contracts.md#execution-policy-contract) therefore
 keeps exact historical unversioned Sol/Astra contracts and adds an explicitly
-versioned same-Mission successor for a separately selected model. Current
-creation and release defaults remain OpenAI Astra/ultra. The supported
-transition preserves provider and exact reasoning effort; it adds no model
-router, automatic upgrade, fallback or authority to change account, budget,
-concurrency, scientific purpose or proof standards.
+versioned same-Mission successor for separately selected model and reasoning
+settings. Current creation and release defaults remain OpenAI Astra with Ultra
+for dedicated roles and organic helpers. Historical two-field model-only
+transitions retain their original effort-preserving meaning. An explicit
+three-field target selects model, dedicated-role effort and organic-helper effort
+under execution policy v3; it may change effort without changing the model.
+This is configuration support, not selection of a different effort. It adds no
+model router, automatic upgrade, fallback or authority to change provider,
+account, budget, concurrency, scientific purpose or proof standards.
 
 The transition uses the existing immutable Mission revision and command
 journal. Exact source head, Store cut, canonical authority and stable-principal
@@ -495,14 +499,25 @@ organization. The earlier exact Sol-to-Astra migration retains its historical
 scope through its own owner.
 
 Workstation Control supplies one immutable release-owned model/runtime profile
-and authenticates its actual native runtime and complete catalog record. The
-Host must agree with the actual current Mission policy before admitting a
-retained organization or recovering native participants. The operator couples
+with separate root and organic-helper efforts, and authenticates its actual
+native runtime and complete catalog record. Each independently hosted continuing
+RH role is a root for this purpose, regardless of its organization depth. A
+native organic helper remains within its parent's responsibility and permissions;
+its native parentage determines the helper setting. Current selection is
+Ultra/Ultra; the possible Ultra-role/Max-helper combination remains unselected.
+The settings are explicit configuration so supported future changes do not
+require another implementation change. The Host must agree with the actual
+current Mission policy before admitting a retained organization or recovering
+native participants. The operator couples
 the Core transition to the existing real runtime lease, durable systemd start
 fence and paired launch selection. A partial selection converges from exact
 original state; it cannot invoke the domain mutation again merely because a
 launch file has already changed. These controls coordinate application and
 physical ownership without making the profile an authority over mathematics.
+Known-supported setting changes reuse unchanged compiled runtime components and
+focused qualification of the selected configuration. Changes to native code,
+model metadata or provider compatibility retain their actual qualification
+needs; configurability does not establish support for an unknown future model.
 
 Native continuation preserves the original requests, conversation, Goal,
 assignment, uncertain effects and independent pauses. The Host derives a current
@@ -517,27 +532,37 @@ The native model-switch owner supplies the retained-path announcement: a changed
 model identity produces a separate developer `<model_switch>` message stating
 that the earlier model differs and carrying the complete current catalog model
 instructions. Actual model/provider/effort bindings remain separately checked;
-the message does not itself enumerate those selectors. Qualification must verify
+the message does not itself enumerate those selectors, and an effort-only change
+does not trigger a model-switch message. Qualification must verify
 the complete first-resumed payload and preserved history and custody, rather than
-equating a configured Host clarification with model-visible delivery. This uses
-the existing native owner without a new notice ledger, history rewrite or native
-patch. Held recovery and explicit research resume remain separate effects.
+equating a configured Host clarification with model-visible delivery. That
+model-identity announcement remains the native model-switch owner's behavior.
+
+[Private operational or separate-project material omitted.]
 
 Mission effort policy, native configuration/readback and provider request effort
-are distinct observations. With the current pinned catalog/runtime, configured
-and reported `ultra` maps to provider `medium`; the observed original and resumed
-requests have the same mapping. This neither redefines `ultra` as `medium` nor
-establishes overall cognition, the intended effort meaning or contract compliance.
-The exact selected model's mapping and desired meaning remain matters for its
-qualification before deployment. The provider-free native continuation case
-passed on local staging, including the complete delivered message and retained
-history and custody; [Testing](History/Testing.md#model-switch-support-qualification--november-9)
-owns its exact evidence and limits. It does not establish future provider
-acceptance or scientific effectiveness.
+are distinct observations. A configured label alone cannot establish the intended
+request, and provider-wire spelling alone cannot identify the native mode. The
+runtime requires supported selected efforts, an explicit supported mapping
+when Ultra is selected, and rejection before inference of missing/incompatible
+metadata or a root/helper mismatch. The observed complete Astra record supports
+Ultra and its explicit `xhigh` mapping. The process receives the selected pair
+from the immutable profile; actual native source lineage distinguishes roots
+and helpers, including resumed and nested executions. A role file, model-only
+override or turn request cannot silently select a different effort. Host and
+formal launch admission check the actual initialized process, while native
+request construction checks the final effective settings. Reads, holding,
+cancellation and original-result recovery keep their own meanings and do not
+require permission to begin new inference. Qualify actual requests and helper
+lifecycle for the selected installed configuration. The on-demand
+[model-switch record](History/Testing.md#model-switch-support-qualification--november-9)
+preserves the earlier effort-mapping defect and the separate held-continuation
+evidence. Neither establishes historical production request bodies, future
+provider acceptance or scientific effectiveness.
 
 Fresh formal Attempts also consume the checked installed model binding. A
-policy-v2 Mission selects the versioned provider/worker contract that preserves
-the exact release, profile, catalog and model/effort in its immutable intent and
+policy-v2 or policy-v3 Mission selects the versioned provider/worker contract that preserves
+the exact release, profile, catalog and selected reasoning settings in its immutable intent and
 worker request. This trusted runtime input comes from the existing Host profile
 reader, not a scientific agent's model override or a parallel catalog authority.
 The historical provider contract remains readable, and recovery of an existing

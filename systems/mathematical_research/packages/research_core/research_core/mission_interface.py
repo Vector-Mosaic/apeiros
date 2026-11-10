@@ -2673,7 +2673,9 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
     ) -> Mapping[str, Any]:
         attestation = attest_current_principal()
         basis = {
-            "schema_version": "mathematical_research.mission_model_policy_transition_request.v1",
+            "schema_version": "mathematical_research.mission_model_policy_transition_request."
+                              + ("v2" if isinstance(target_selection, Mapping)
+                                 and "helper_reasoning_effort" in target_selection else "v1"),
             "project_id": self._store.project_id, "mission_id": self._mission_id,
             "expected_mission_revision": expected_mission_revision,
             "expected_mission_payload_sha256": expected_mission_payload_sha256,
@@ -2698,9 +2700,16 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         if (source is None or target is None or outcome.changed_heads != (target.reference,)
             or source.payload_digest != arguments["expected_head_payload_digest"]):
             raise WorkspaceIntegrityError("model policy transition lost its exact source or committed target")
-        select = lambda record: {name: record.payload["execution_policy"][name] for name in ("model", "reasoning_effort")}
+        explicit_helper = "helper_reasoning_effort" in arguments["target_selection"]
+        def select(record: Any) -> Mapping[str, Any]:
+            policy = record.payload["execution_policy"]
+            selected = {name: policy[name] for name in ("model", "reasoning_effort")}
+            if explicit_helper:
+                selected["helper_reasoning_effort"] = policy.get("helper_reasoning_effort", policy["reasoning_effort"])
+            return selected
         return {
-            "schema_version": "mathematical_research.mission_model_policy_transition_result.v1",
+            "schema_version": "mathematical_research.mission_model_policy_transition_result."
+                              + ("v2" if explicit_helper else "v1"),
             "project_id": self._store.project_id, "mission_id": self._mission_id,
             "command_id": outcome.command_id, "replayed": outcome.replayed,
             "source_mission_ref": {"revision": source.reference.revision, "payload_sha256": source.payload_digest},
@@ -2735,7 +2744,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         expected_canonical_authority_digest: str, expected_store_cut: Mapping[str, Any],
         target_selection: Mapping[str, Any],
     ) -> Mapping[str, Any]:
-        """Commit one explicit model switch; never start execution or claim twice.
+        """Commit one explicit model/reasoning selection; never start execution or claim twice.
 
         The executing facade must bind the requested model to its exact qualified
         release profile and Host exclusion. Root/process absence is not supplied
@@ -2764,7 +2773,8 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         outcome = self._store.verify_mission_model_policy_transition(
             **arguments, actor="rh-mission-owner-model-policy-transition")
         return {**self._model_policy_transition_result(outcome, arguments),
-                "schema_version": "mathematical_research.mission_model_policy_transition_verification.v1",
+                "schema_version": "mathematical_research.mission_model_policy_transition_verification."
+                                  + ("v2" if "helper_reasoning_effort" in target_selection else "v1"),
                 "status": "verified", "current_target_verified": True, "writes": False}
 
     def migrate_model_policy_from_owner(
@@ -3526,6 +3536,19 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         provenance = record.get("provenance")
         if not isinstance(provenance, Mapping):
             return None
+        if "native_lineage" in provenance:
+            lineage = provenance["native_lineage"]
+            if (not isinstance(lineage, Mapping)
+                    or set(lineage) != {"root_thread_id", "parent_thread_id", "child_thread_id"}
+                    or any(not isinstance(value, str) or not value or value.strip() != value
+                           for value in lineage.values())
+                    or lineage["root_thread_id"] != provenance.get("native_thread_id")
+                    or (lineage["child_thread_id"] == lineage["root_thread_id"]
+                        and lineage["parent_thread_id"] != lineage["root_thread_id"])
+                    or (lineage["child_thread_id"] != lineage["root_thread_id"]
+                        and lineage["parent_thread_id"] == lineage["child_thread_id"])):
+                raise WorkspaceIntegrityError("Capture native lineage differs from its custody root")
+            return dict(lineage)
         parent_thread_id = provenance.get("parent_thread_id")
         child_thread_id = provenance.get("child_thread_id")
         if not isinstance(parent_thread_id, str) or not parent_thread_id:

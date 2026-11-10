@@ -7300,6 +7300,58 @@ class StagingSchema9ImportTests(unittest.TestCase):
 
 
 class SourceBundleBindingTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "requires the POSIX installed Host artifact owner")
+    def test_installed_product_source_binding_verifies_bytes_and_never_falls_back(self) -> None:
+        from systems.workstation_control.ops import rh_built_artifact as artifact
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            product = root / "product"
+            product.mkdir()
+            lock = b"lockfileVersion: '9.0'\n"
+            (product / "pnpm-lock.yaml").write_bytes(lock)
+            (product / "source.py").write_bytes(b"admitted source\n")
+            commit = "b" * 40
+            try:
+                manifest = artifact.seal_manifest(
+                    product, release_sha=commit, source_archive_sha256="2" * 64,
+                    source_archive_size=123, lockfile_sha256=digest(lock),
+                    toolchain={"platform": "linux", "architecture": "x86_64",
+                               "node_version": "20.19.6", "pnpm_version": "10.14.0",
+                               "typescript_version": "5.8.3"},
+                    build_recipe_sha256="3" * 64,
+                )
+                archive = root / "built.tar.gz"
+                transport = artifact.write_archive(product, manifest, archive)
+                installed = root / "installed"
+                artifact.extract_archive(
+                    archive, installed,
+                    expected_archive_sha256=transport["archive_sha256"],
+                    expected_archive_size=transport["archive_size"],
+                )
+                with patch("research_core_test_support.subprocess.run") as git:
+                    self.assertEqual(resolve_verified_test_source_commit(installed), (commit, True))
+                    source = installed / "source.py"
+                    source.chmod(0o644)
+                    source.write_bytes(b"changed source\n")
+                    source.chmod(0o444)
+                    with self.assertRaisesRegex(TestSourceBindingError, "installed Host source verification failed"):
+                        resolve_verified_test_source_commit(installed)
+                    metadata = installed / artifact.MANIFEST_NAME
+                    metadata.chmod(0o644)
+                    metadata.write_bytes(b"{}")
+                    metadata.chmod(0o444)
+                    with self.assertRaisesRegex(TestSourceBindingError, "installed Host source verification failed"):
+                        resolve_verified_test_source_commit(installed)
+                    git.assert_not_called()
+            finally:
+                for directory, children, files in os.walk(root, followlinks=False):
+                    Path(directory).chmod(0o700)
+                    for name in [*children, *files]:
+                        path = Path(directory) / name
+                        if not path.is_symlink():
+                            path.chmod(0o700 if path.is_dir() else 0o600)
+
     def test_build_outputs_do_not_exempt_committed_or_unknown_source(self) -> None:
         from remote_compute.models import canonical_json_bytes as source_json_bytes
         from remote_compute.source import SOURCE_MANIFEST_SCHEMA_VERSION

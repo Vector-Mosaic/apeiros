@@ -1,0 +1,425 @@
+diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
+--- a/codex-rs/app-server/src/request_processors/thread_processor.rs
++++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
+@@ -802,7 +802,8 @@
+         let (_, thread) = self.load_thread(&params.thread_id).await?;
+         let value = thread.managed_participant_input(
+             &params.execution_id, &params.custody_id, &params.delivery_id,
+-            &params.action, &params.text, params.locator, params.cursor, params.limit,
++            &params.action, &params.text, params.input_kind.as_ref().map(|kind| kind.as_str()),
++            params.locator, params.cursor, params.limit,
+         ).await.map_err(invalid_request)?;
+         let response: ThreadManagedInputResponse = serde_json::from_value(value)
+             .map_err(|err| internal_error(format!("managed input response: {err}")))?;
+diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+--- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+@@ -1266,6 +1266,23 @@
+ 
+ /// Original canonical owner-input operation. It does not start or steer a turn.
+ #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
++#[serde(rename_all = "snake_case")]
++#[ts(export_to = "v2/")]
++pub enum ThreadManagedInputKind {
++    RuntimePolicy,
++}
++
++impl ThreadManagedInputKind {
++    pub fn as_str(&self) -> &'static str {
++        match self {
++            Self::RuntimePolicy => "runtime_policy",
++        }
++    }
++}
++
++/// Omitted inputKind retains the original user-input contract. Runtime policy
++/// is a distinct, trusted owner input recorded at developer authority.
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+ #[serde(rename_all = "camelCase", deny_unknown_fields)]
+ #[ts(export_to = "v2/")]
+ pub struct ThreadManagedInputParams {
+@@ -1277,6 +1294,8 @@
+     pub action: String,
+     pub text: String,
+     #[ts(optional = nullable)]
++    pub input_kind: Option<ThreadManagedInputKind>,
++    #[ts(optional = nullable)]
+     pub locator: Option<JsonValue>,
+     #[ts(optional = nullable)]
+     pub cursor: Option<JsonValue>,
+@@ -1289,6 +1308,9 @@
+ #[ts(export_to = "v2/")]
+ pub struct ThreadManagedInputResponse {
+     pub state: String,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    #[ts(optional = nullable)]
++    pub input_kind: Option<ThreadManagedInputKind>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     #[ts(optional = nullable)]
+     pub locator: Option<JsonValue>,
+diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
+--- a/codex-rs/core/src/codex_thread.rs
++++ b/codex-rs/core/src/codex_thread.rs
+@@ -609,21 +609,21 @@
+     #[allow(clippy::too_many_arguments)]
+     pub async fn managed_participant_input(
+         &self, execution_id: &str, custody_id: &str, delivery_id: &str,
+-        action: &str, text: &str, locator: Option<serde_json::Value>,
++        action: &str, text: &str, input_kind: Option<&str>, locator: Option<serde_json::Value>,
+         cursor: Option<serde_json::Value>, limit: Option<usize>,
+     ) -> Result<serde_json::Value, String> {
+         match action {
+             "prepare" if locator.is_none() && cursor.is_none() => {
+-                self.session.prepare_managed_input(execution_id, custody_id, delivery_id, text).await
++                self.session.prepare_managed_input(execution_id, custody_id, delivery_id, text, input_kind).await
+             }
+             "append" if cursor.is_none() => {
+                 self.session.append_managed_input(execution_id, custody_id, delivery_id,
+-                    locator.ok_or_else(|| "append requires its prepared locator".to_string())?, text).await
++                    locator.ok_or_else(|| "append requires its prepared locator".to_string())?, text, input_kind).await
+             }
+             "read" | "reconcile" => {
+                 self.session.read_managed_input(execution_id, custody_id, delivery_id,
+                     locator.ok_or_else(|| "input read requires its original locator".to_string())?,
+-                    text, cursor, limit.unwrap_or(64), action == "reconcile").await
++                    text, input_kind, cursor, limit.unwrap_or(64), action == "reconcile").await
+             }
+             _ => Err("unsupported managed input action or operands".to_string()),
+         }
+diff --git a/codex-rs/core/src/managed_input.rs b/codex-rs/core/src/managed_input.rs
+--- a/codex-rs/core/src/managed_input.rs
++++ b/codex-rs/core/src/managed_input.rs
+@@ -30,10 +30,34 @@
+ 
+ use crate::session::session::Session;
+ 
++#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
++#[serde(rename_all = "snake_case")]
++enum InputKind {
++    RuntimePolicy,
++}
++
++impl InputKind {
++    fn as_str(self) -> &'static str {
++        match self {
++            Self::RuntimePolicy => "runtime_policy",
++        }
++    }
++}
++
++fn parse_input_kind(value: Option<&str>) -> Result<Option<InputKind>, String> {
++    match value {
++        None => Ok(None),
++        Some("runtime_policy") => Ok(Some(InputKind::RuntimePolicy)),
++        Some(_) => Err("unsupported managed input kind".to_string()),
++    }
++}
++
+ #[derive(Clone, Deserialize, Serialize)]
+ #[serde(rename_all = "camelCase", deny_unknown_fields)]
+ struct InputLocator {
+     version: u8,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    input_kind: Option<InputKind>,
+     thread_id: String,
+     execution_id: String,
+     custody_id: String,
+@@ -48,6 +72,8 @@
+ #[serde(rename_all = "camelCase", deny_unknown_fields)]
+ struct InputCursor {
+     version: u8,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    input_kind: Option<InputKind>,
+     native_item_id: String,
+     source_name: String,
+     byte_offset: u64,
+@@ -70,29 +96,40 @@
+         custody_id: &str,
+         delivery_id: &str,
+         text: &str,
++        input_kind: Option<&str>,
+     ) -> Result<Value, String> {
++        let input_kind = parse_input_kind(input_kind)?;
+         validate_nonempty(delivery_id, "deliveryId")?;
+         validate_nonempty(text, "text")?;
+         self.validate_managed_input_custody(execution_id, custody_id)?;
+         let _owner = self.managed_participant.admit_input_owner(execution_id)?;
+         let _serial = self.managed_input_serial.lock().await;
+         let (path, position) = self.managed_input_source().await?;
+-        let native_item = UserMessageItem::new(&[UserInput::Text {
+-            text: text.to_string(),
+-            text_elements: Vec::new(),
+-        }]);
++        let native_item_id = if input_kind == Some(InputKind::RuntimePolicy) {
++            uuid::Uuid::new_v4().to_string()
++        } else {
++            UserMessageItem::new(&[UserInput::Text {
++                text: text.to_string(),
++                text_elements: Vec::new(),
++            }]).id
++        };
+         let locator = InputLocator {
+             version: 1,
++            input_kind,
+             thread_id: self.thread_id.to_string(),
+             execution_id: execution_id.to_string(),
+             custody_id: custody_id.to_string(),
+             delivery_id: delivery_id.to_string(),
+-            native_item_id: native_item.id,
++            native_item_id,
+             source_name: source_name(&path)?,
+             byte_offset: position.byte_offset,
+             next_ordinal: paginated_ordinal(&position)?,
+         };
+-        Ok(json!({ "state": "prepared", "locator": locator }))
++        let mut response = json!({ "state": "prepared", "locator": locator });
++        if let Some(kind) = input_kind {
++            response["inputKind"] = json!(kind);
++        }
++        Ok(response)
+     }
+ 
+     pub(crate) async fn append_managed_input(
+@@ -102,9 +139,10 @@
+         delivery_id: &str,
+         locator: Value,
+         text: &str,
++        input_kind: Option<&str>,
+     ) -> Result<Value, String> {
+         let locator = self.validate_managed_input_locator(
+-            execution_id, custody_id, delivery_id, locator, text,
++            execution_id, custody_id, delivery_id, locator, text, input_kind,
+         )?;
+         if locator.custody_id != custody_id {
+             return Err("input append requires its original native custody".to_string());
+@@ -132,6 +170,7 @@
+         delivery_id: &str,
+         locator: Value,
+         text: &str,
++        input_kind: Option<&str>,
+         cursor: Option<Value>,
+         limit: usize,
+         reconcile: bool,
+@@ -140,7 +179,7 @@
+             return Err("input read limit must be positive".to_string());
+         }
+         let locator = self.validate_managed_input_locator(
+-            execution_id, custody_id, delivery_id, locator, text,
++            execution_id, custody_id, delivery_id, locator, text, input_kind,
+         )?;
+         let _owner = if reconcile {
+             Some(self.managed_participant.admit_input_owner(execution_id)?)
+@@ -168,9 +207,9 @@
+         if found {
+             let envelope = self.managed_input_envelope(&locator, text);
+             if reconcile {
+-                self.record_managed_input_for_model(&envelope).await;
++                self.record_managed_input_for_model(&envelope).await?;
+             }
+-            response["contextApplied"] = json!(self.managed_input_is_in_model(&envelope).await);
++            response["contextApplied"] = json!(self.managed_input_is_in_model(&envelope).await?);
+         }
+         Ok(response)
+     }
+@@ -192,13 +231,16 @@
+         delivery_id: &str,
+         value: Value,
+         text: &str,
++        input_kind: Option<&str>,
+     ) -> Result<InputLocator, String> {
++        let input_kind = parse_input_kind(input_kind)?;
+         self.validate_managed_input_custody(execution_id, custody_id)?;
+         validate_nonempty(delivery_id, "deliveryId")?;
+         validate_nonempty(text, "text")?;
+         let locator: InputLocator = serde_json::from_value(value)
+             .map_err(|err| format!("invalid managed input locator: {err}"))?;
+         if locator.version != 1
++            || locator.input_kind != input_kind
+             || locator.thread_id != self.thread_id.to_string()
+             || locator.execution_id != execution_id
+             || locator.delivery_id != delivery_id
+@@ -239,7 +281,7 @@
+                     // A previous checked append may have reached canonical history before a
+                     // later metadata or flush error. The hold remains until this exact original
+                     // operation is resolved; apply by native item identity without writing again.
+-                    self.record_managed_input_for_model(&self.managed_input_envelope(locator, text)).await;
++                    self.record_managed_input_for_model(&self.managed_input_envelope(locator, text)).await?;
+                     let mut response = scan_response(locator, found);
+                     response["contextApplied"] = json!(true);
+                     return Ok(response);
+@@ -260,7 +302,7 @@
+                 "canonical flush outcome requires reconciliation: {err}"
+             ))));
+         }
+-        self.record_managed_input_for_model(&envelope).await;
++        self.record_managed_input_for_model(&envelope).await?;
+         let (path, after) = self.managed_input_source().await?;
+         validate_source(locator, &path, &after)?;
+         let mut cursor = InputCursor {
+@@ -284,19 +326,31 @@
+     }
+ 
+     fn managed_input_envelope(&self, locator: &InputLocator, text: &str) -> ResponseItemEnvelope {
+-        let mut item = self.response_item_from_user_input(vec![UserInput::Text {
+-            text: text.to_string(),
+-            text_elements: Vec::new(),
+-        }]);
++        let mut item = if locator.input_kind == Some(InputKind::RuntimePolicy) {
++            ResponseItem::Message {
++                id: None,
++                role: "developer".to_string(),
++                content: vec![ContentItem::InputText { text: text.to_string() }],
++                phase: None,
++                internal_chat_message_metadata_passthrough: None,
++            }
++        } else {
++            self.response_item_from_user_input(vec![UserInput::Text {
++                text: text.to_string(),
++                text_elements: Vec::new(),
++            }])
++        };
+         item.set_id(Some(ResponseItemId::with_suffix("msg", &locator.native_item_id)));
+         ResponseItemEnvelope {
+             item,
+             metadata: Some(CodexHarnessMetadata {
++                client_authored: locator.input_kind == Some(InputKind::RuntimePolicy),
+                 managed_input: Some(ManagedInputMetadata {
+                     execution_id: locator.execution_id.clone(),
+                     custody_id: locator.custody_id.clone(),
+                     delivery_id: locator.delivery_id.clone(),
+                     native_item_id: locator.native_item_id.clone(),
++                    input_kind: locator.input_kind.map(|kind| kind.as_str().to_string()),
+                 }),
+                 ..Default::default()
+             }),
+@@ -334,6 +388,7 @@
+ fn initial_cursor(locator: &InputLocator, end: &CanonicalRolloutPosition) -> Result<InputCursor, String> {
+     Ok(InputCursor {
+         version: 1,
++        input_kind: locator.input_kind,
+         native_item_id: locator.native_item_id.clone(),
+         source_name: locator.source_name.clone(),
+         byte_offset: locator.byte_offset,
+@@ -345,6 +400,7 @@
+ 
+ fn validate_cursor(locator: &InputLocator, cursor: &InputCursor, current: &CanonicalRolloutPosition) -> Result<(), String> {
+     if cursor.version != 1
++        || cursor.input_kind != locator.input_kind
+         || cursor.native_item_id != locator.native_item_id
+         || cursor.source_name != locator.source_name
+         || cursor.byte_offset < locator.byte_offset
+@@ -405,10 +461,11 @@
+             let exact_identity = binding.execution_id == locator.execution_id
+                 && binding.custody_id == locator.custody_id
+                 && binding.delivery_id == locator.delivery_id
+-                && binding.native_item_id == locator.native_item_id;
++                && binding.native_item_id == locator.native_item_id
++                && binding.input_kind.as_deref() == locator.input_kind.map(InputKind::as_str);
+             let exact_text = matches!(&envelope.item, ResponseItem::Message { id: Some(id), role, content, .. }
+                 if id == &ResponseItemId::with_suffix("msg", &locator.native_item_id)
+-                    && role == "user"
++                    && role == (if locator.input_kind.is_some() { "developer" } else { "user" })
+                     && matches!(content.as_slice(), [ContentItem::InputText { text: actual }] if actual == text));
+             if !exact_identity || !exact_text {
+                 return Ok(InputScan::Unknown("canonical delivery identity or text conflicts with the request".to_string()));
+@@ -432,6 +489,9 @@
+         // A read proves canonical receipt, not application to the current model context.
+         "contextApplied": null,
+     });
++    if let Some(kind) = locator.input_kind {
++        response["inputKind"] = json!(kind);
++    }
+     match scan {
+         InputScan::Found { byte_offset, end_byte_offset, ordinal } => {
+             response["state"] = json!("accepted");
+diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
+--- a/codex-rs/core/src/session/mod.rs
++++ b/codex-rs/core/src/session/mod.rs
+@@ -3402,26 +3402,63 @@
+ 
+     /// Apply an already persisted, exactly attributed owner item to model context only once.
+     /// The caller holds input admission; canonical history was established separately.
+-    pub(crate) async fn record_managed_input_for_model(&self, envelope: &ResponseItemEnvelope) {
++    pub(crate) async fn record_managed_input_for_model(
++        &self,
++        envelope: &ResponseItemEnvelope,
++    ) -> Result<(), String> {
+         let mut state = self.state.lock().await;
+-        if state.history.annotated_items().iter().any(|item| item == envelope) {
+-            return;
+-        }
+-        // This path admits only the exact plain-text user item. ContextManager's
+-        // fallback policy applies to tool output, never truncates this user text.
++        if Self::managed_input_in_history(state.history.annotated_items(), envelope)? {
++            return Ok(());
++        }
++        // This path admits only attributed plain-text owner input. Runtime policy
++        // retains developer authority; ordinary owner input retains user role.
++        // ContextManager's fallback policy applies to tool output, not this text.
+         let text_bytes = match &envelope.item {
+-            ResponseItem::Message { role, content, .. } if role == "user" => content.iter()
++            ResponseItem::Message { role, content, .. } if role == "user" || role == "developer" => content.iter()
+                 .map(|item| match item { ContentItem::InputText { text } => text.len(), _ => 0 })
+                 .sum(),
+-            _ => unreachable!("managed input is a user message"),
++            _ => unreachable!("managed input is an attributed owner message"),
+         };
+         let policy = codex_utils_output_truncation::TruncationPolicy::Bytes(text_bytes);
+         state.current_time_reminder.note_recorded_items(std::slice::from_ref(&envelope.item));
+         state.history.record_annotated_items(std::slice::from_ref(envelope), policy);
+-    }
+-
+-    pub(crate) async fn managed_input_is_in_model(&self, envelope: &ResponseItemEnvelope) -> bool {
+-        self.state.lock().await.history.annotated_items().iter().any(|item| item == envelope)
++        Ok(())
++    }
++
++    pub(crate) async fn managed_input_is_in_model(
++        &self,
++        envelope: &ResponseItemEnvelope,
++    ) -> Result<bool, String> {
++        Self::managed_input_in_history(self.state.lock().await.history.annotated_items(), envelope)
++    }
++
++    fn managed_input_in_history(
++        history: &[ResponseItemEnvelope],
++        envelope: &ResponseItemEnvelope,
++    ) -> Result<bool, String> {
++        let ResponseItem::Message { id: Some(expected_id), role: expected_role,
++            content: expected_content, phase: expected_phase, .. } = &envelope.item else {
++            return Err("managed input has no original message identity".to_string());
++        };
++        // The canonical scan already authenticates custody, kind and exact text.
++        // Model-context presence is the original native ID and authoritative
++        // message payload, not equality of incidental harness annotations.
++        let mut found = false;
++        for item in history {
++            if item.item.id() != Some(expected_id) {
++                continue;
++            }
++            if !matches!(&item.item, ResponseItem::Message { role, content, phase, .. }
++                if role == expected_role && content == expected_content && phase == expected_phase)
++            {
++                return Err("managed input native identity conflicts with its model-context payload".to_string());
++            }
++            if found {
++                return Err("managed input native identity is duplicated in model context".to_string());
++            }
++            found = true;
++        }
++        Ok(found)
+     }
+ 
+     async fn record_prepared_conversation_items(
+diff --git a/codex-rs/history/src/lib.rs b/codex-rs/history/src/lib.rs
+--- a/codex-rs/history/src/lib.rs
++++ b/codex-rs/history/src/lib.rs
+@@ -67,6 +67,8 @@
+     pub custody_id: String,
+     pub delivery_id: String,
+     pub native_item_id: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub input_kind: Option<String>,
+ }
+ 
+ impl ResponseItemEnvelope {

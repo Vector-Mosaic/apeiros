@@ -305,14 +305,234 @@ test('managed roots preserve confinement and are independent of another particip
   assert.equal(start.params.permissions, POLICY.permissionProfileId)
   assert.equal(start.params.historyMode, 'paginated')
   assert.deepEqual(start.params.runtimeWorkspaceRoots, [first.workspace])
-  assert.equal(record(start.params.config)['features.multi_agent'], false)
-  assert.equal(record(start.params.config)['features.multi_agent_v2.enabled'], false)
+  assert.equal(record(start.params.config)['features.multi_agent'], true)
+  assert.equal(record(start.params.config)['features.multi_agent_v2.enabled'], true)
   assert.equal('agents.max_threads' in record(start.params.config), false)
   const secondCallCount = second.calls.length
   await first.suspendManagedParticipant(firstIdentity.threadId, 'operator_stop')
   assert.equal(second.calls.length, secondCallCount)
   assert.equal(second.goal?.status, 'active')
   assert.ok(second.activeTurnId)
+})
+
+test('a constrained managed role disables internal native helpers explicitly', async () => {
+  const boundary = new ManagedWireBoundary('constrained-role')
+  await boundary.startManagedParticipant(managedRequest('constrained-execution', { allowInternalHelpers: false }))
+  const config = record(boundary.calls.find(call => call.method === 'thread/start')!.params.config)
+  assert.equal(config['agents.enabled'], false)
+  assert.equal(config['features.multi_agent_v2.enabled'], false)
+})
+
+test('current runtime policy callback follows initial context and precedes the first managed release', async () => {
+  let observed = 0
+  const boundary: ManagedWireBoundary = new ManagedWireBoundary('runtime-policy-order', {
+    onManagedParticipantBeforeRelease: async (identity): Promise<void> => {
+      observed++
+      assert.equal(identity.threadId, boundary.threadId)
+      assert.equal(identity.custodyId, boundary.custodyId)
+      assert.equal(boundary.nativeHeld, true)
+      assert.ok(boundary.calls.some(call => call.method === 'thread/inject_items'))
+      assert.equal(boundary.calls.some(call => call.method === 'thread/managed/control' && call.params.action === 'release'), false)
+    },
+  })
+  await boundary.startManagedParticipant(managedRequest('runtime-policy-order-execution', { initialContextText: 'Preserve this original scientific account.' }))
+  assert.equal(observed, 1)
+  await boundary.holdManagedParticipant(boundary.threadId)
+  await boundary.releaseManagedParticipant(boundary.threadId)
+  assert.equal(observed, 1, 'ordinary tool-owner admission release does not inject while that tool is admitted')
+})
+
+test('failed current runtime policy delivery retains held materialization without first inference', async () => {
+  const boundary = new ManagedWireBoundary('runtime-policy-denied', {
+    onManagedParticipantBeforeRelease: async () => { throw new Error('current developer policy unconfirmed') },
+  })
+  await assert.rejects(boundary.startManagedParticipant(managedRequest('runtime-policy-denied-execution')), /current developer policy unconfirmed/)
+  assert.equal(boundary.calls.some(call => call.method === 'thread/managed/control' && call.params.action === 'release'), false)
+  assert.equal(boundary.calls.some(call => call.method === 'thread/goal/set' && call.params.status === 'active'), false)
+  assert.equal(boundary.calls.some(call => call.method === 'turn/start'), false)
+})
+
+test('managed helper family custody prevents a false park and preserves each native member', async () => {
+  const boundary = new ManagedWireBoundary('family-root')
+  await boundary.startManagedParticipant(managedRequest('family-execution'))
+  Object.assign(boundary, { nativeHelperPolicy: 'parent_owned_family_custody_v1' })
+  let activeInference = 1
+  let present = true
+  const helper = { threadId: 'internal-helper', parentThreadId: boundary.threadId, custodyId: 'helper-original-custody' }
+  boundary.handlers.set('thread/managed/control', async params => {
+    if (params.action === 'recover_helpers') throw new Error('cold recovery cannot run over this retained active helper')
+    if (params.action === 'hold') boundary.nativeHeld = true
+    if (params.action === 'release') boundary.nativeHeld = false
+    const root = params.threadId === boundary.threadId
+    return { result: { executionId: 'family-execution', custodyId: root ? boundary.custodyId : helper.custodyId,
+      held: boundary.nativeHeld, commandSequence: 0, admittedTools: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: [],
+      activeInference: root ? 0 : activeInference, activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0,
+      ...(root ? { helpersCoverage: 'current_family_incarnation', helperGeneration: 1,
+        helperMembers: present ? [helper] : [], familyAdmittedTools: 0, familyActiveInference: activeInference,
+        familyWaitingInference: 0, familyActiveOwnerOperations: 0 } : {}) } }
+  })
+  boundary.handlers.set('thread/read', async params => ({ result: { thread: { id: params.threadId,
+    parentThreadId: params.threadId === boundary.threadId ? null : boundary.threadId,
+    cwd: boundary.workspace, ephemeral: false, status: { type: 'idle' } } } }))
+  boundary.handlers.set('thread/turns/list', async params => ({ result: { data: params.threadId === boundary.threadId
+    ? [] : [{ id: 'helper-original-turn', status: 'completed' }] } }))
+  boundary.handlers.set('thread/goal/get', async params => ({ result: { goal: params.threadId === boundary.threadId ? boundary.goal : null } }))
+  boundary.handlers.set('thread/managed/commands', async params => ({ result: { executionId: 'family-execution',
+    custodyId: params.custodyId, afterCommandSequence: 0, throughCommandSequence: 0, nextAfterCommandSequence: 0, hasMore: false, commands: [] } }))
+  const blocked = await boundary.parkManagedParticipant(boundary.threadId, 'operator_stop')
+  assert.equal(blocked.state, 'retained_execution')
+  assert.equal(blocked.participant.internalHelpers?.[0]?.threadId, helper.threadId)
+  assert.equal(blocked.participant.internalHelpers?.[0]?.control?.custodyId, helper.custodyId)
+  assert.equal(blocked.participant.internalHelpers?.[0]?.internalHelperParentThreadId, boundary.threadId)
+  await boundary.resumeManagedParticipant(boundary.threadId, managedRequest('family-execution'))
+  assert.equal(boundary.calls.some(call => call.method === 'thread/managed/control' && call.params.action === 'recover_helpers'), false)
+  assert.equal((await boundary.readManagedParticipantState(boundary.threadId)).internalHelpers?.[0]?.control?.custodyId, helper.custodyId)
+  activeInference = 0
+  assert.equal((await boundary.parkManagedParticipant(boundary.threadId, 'operator_stop')).state, 'parked')
+  present = false
+  const missing = await boundary.readManagedParticipantState(boundary.threadId)
+  assert.notEqual(missing.freshness, 'fresh')
+  assert.ok(missing.readErrors.some(error => /disappeared/.test(error.reason)))
+})
+
+test('cold helper restoration completes once and survives a failed original recovery', async () => {
+  for (const failFirst of [false, true]) {
+    const boundary = new ManagedWireBoundary('cold-helper-root-' + String(failFirst))
+    const request = managedRequest('cold-helper-execution')
+    Object.assign(boundary, { nativeHelperPolicy: 'parent_owned_family_custody_v1' })
+    let restorations = 0
+    boundary.goal = { threadId: boundary.threadId, objective: request.objective, status: 'paused',
+      tokensUsed: 1, timeUsedSeconds: 1, createdAt: 1, updatedAt: 1 }
+    boundary.handlers.set('thread/managed/control', async params => {
+      assert.equal(params.executionId, request.executionId)
+      if (params.action === 'bind') boundary.nativeExecutionId = request.executionId
+      if (params.action === 'hold') boundary.nativeHeld = true
+      if (params.action === 'release') boundary.nativeHeld = false
+      if (params.action === 'recover_helpers') {
+        assert.equal(boundary.nativeHeld, true)
+        restorations++
+        if (failFirst && restorations === 1) throw new Error('original helper restoration interrupted')
+      }
+      return { result: { executionId: request.executionId, custodyId: boundary.custodyId,
+        held: boundary.nativeHeld, commandSequence: 0, admittedTools: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: [],
+        activeInference: 0, activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0,
+        helpersCoverage: 'current_family_incarnation', helperGeneration: 0, helperMembers: [],
+        familyAdmittedTools: 0, familyActiveInference: 0, familyWaitingInference: 0, familyActiveOwnerOperations: 0 } }
+    })
+    if (failFirst) {
+      await assert.rejects(boundary.recoverManagedParticipant(boundary.threadId, request), /original helper restoration interrupted/)
+      assert.equal(boundary.nativeHeld, true)
+      assert.equal(boundary.calls.some(call => call.method === 'thread/managed/control' && call.params.action === 'release'), false)
+    }
+    const recovered = await boundary.recoverManagedParticipant(boundary.threadId, request)
+    assert.equal(recovered.control?.custodyId, boundary.custodyId)
+    assert.equal(restorations, failFirst ? 2 : 1)
+    await boundary.resumeManagedParticipant(boundary.threadId, request)
+    assert.equal(restorations, failFirst ? 2 : 1, 'exact retained Session repeated cold helper restoration')
+    assert.equal(boundary.calls.filter(call => call.method === 'thread/resume').length, 1)
+  }
+})
+
+test('retired native family keeps exact custody through final hold read and physical close without reopening research', async () => {
+  let effects = 0
+  const tool = { type: 'function' as const, name: 'rh_formal_attempt', description: 'Scoped fixture computation.', inputSchema: { type: 'object' } }
+  const boundary = new ManagedWireBoundary('retired-family-root', { dynamicToolHandler: async () => {
+    effects++; return { success: true, contentItems: [] }
+  } })
+  const request = managedRequest('retired-family-execution', { dynamicTools: [tool] })
+  await boundary.startManagedParticipant(request)
+  const rootTurn = boundary.activeTurnId!
+  Object.assign(boundary, { nativeHelperPolicy: 'parent_owned_family_custody_v1' })
+  const helper = { threadId: 'retired-family-helper', parentThreadId: boundary.threadId, custodyId: 'retired-family-helper-custody' }
+  let activeInference = 0
+  boundary.handlers.set('thread/managed/control', async params => {
+    if (params.action === 'hold') boundary.nativeHeld = true
+    if (params.action === 'release') boundary.nativeHeld = false
+    const root = params.threadId === boundary.threadId
+    return { result: { executionId: request.executionId, custodyId: root ? boundary.custodyId : helper.custodyId,
+      held: boundary.nativeHeld, commandSequence: 0, admittedTools: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: [],
+      activeInference: root ? 0 : activeInference, activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0,
+      ...(root ? { helpersCoverage: 'current_family_incarnation', helperGeneration: 1, helperMembers: [helper],
+        familyAdmittedTools: 0, familyActiveInference: activeInference, familyWaitingInference: 0, familyActiveOwnerOperations: 0 } : {}) } }
+  })
+  boundary.handlers.set('thread/read', async params => ({ result: { thread: { id: params.threadId,
+    parentThreadId: params.threadId === boundary.threadId ? null : boundary.threadId,
+    cwd: boundary.workspace, ephemeral: false, status: { type: 'active' } } } }))
+  boundary.handlers.set('thread/turns/list', async params => ({ result: { data: [{
+    id: params.threadId === boundary.threadId ? rootTurn : 'retired-family-helper-turn', status: 'inProgress',
+  }] } }))
+  boundary.handlers.set('thread/goal/get', async params => ({ result: { goal: params.threadId === boundary.threadId ? boundary.goal : null } }))
+  boundary.handlers.set('thread/managed/commands', async params => ({ result: { executionId: request.executionId,
+    custodyId: params.custodyId, afterCommandSequence: 0, throughCommandSequence: 0, nextAfterCommandSequence: 0, hasMore: false, commands: [] } }))
+  await boundary.holdManagedParticipant(boundary.threadId)
+  await boundary.deliver({ method: 'turn/started', params: { threadId: helper.threadId,
+    turn: { id: 'retired-family-helper-turn', status: 'inProgress' } } })
+  assert.equal((await boundary.retireManagedParticipant(boundary.threadId)).state, 'retired')
+  assert.equal((await boundary.holdManagedParticipant(boundary.threadId)).custodyId, boundary.custodyId)
+  const retired = await boundary.readManagedParticipantState(boundary.threadId)
+  assert.equal(retired.freshness, 'fresh')
+  assert.equal(retired.lifecycle, 'retired')
+  assert.equal(retired.internalHelpers?.[0]?.control?.custodyId, helper.custodyId)
+  await assert.rejects(boundary.releaseManagedParticipant(boundary.threadId), /inactive managed participant/)
+  await assert.rejects(boundary.resumeManagedParticipant(boundary.threadId, request), /only a retained parked execution/)
+  assert.equal((await boundary.presentParticipantInput(boundary.threadId, { deliveryId: 'retired-input', text: 'Do not resume.' })).state, 'unavailable')
+  for (const [threadId, turnId] of [[boundary.threadId, rootTurn], [helper.threadId, 'retired-family-helper-turn']]) {
+    await boundary.deliver({ id: 'retired-call-' + threadId, method: 'item/tool/call', params: {
+      threadId, turnId, callId: 'retired-call-' + threadId, tool: tool.name, arguments: {},
+    } })
+    assert.equal(boundary.responses.at(-1)?.result.success, false)
+  }
+  assert.equal(effects, 0)
+  const custody = boundary as unknown as { activeGoals: Map<string, unknown> }
+  activeInference = 1
+  await assert.rejects(boundary.stop(), /physical close requires fresh held quiescent custody/)
+  assert.equal(custody.activeGoals.has(boundary.threadId), true, 'failed physical close discarded retained family custody')
+  activeInference = 0
+  await boundary.stop()
+  assert.equal(custody.activeGoals.has(boundary.threadId), false)
+  assert.equal(boundary.calls.some(call => ['thread/archive', 'thread/goal/clear', 'turn/interrupt'].includes(call.method)), false)
+})
+
+test('native helper retirement retains closure and rejects reopen before original Host custody acknowledgement', async () => {
+  const boundary = new ManagedWireBoundary('retirement-root')
+  await boundary.startManagedParticipant(managedRequest('retirement-execution'))
+  Object.assign(boundary, { nativeHelperPolicy: 'parent_owned_family_custody_v1' })
+  let helper = { threadId: 'retirement-helper', parentThreadId: boundary.threadId, custodyId: 'retirement-custody', closed: false }
+  const operation = { helperThreadId: helper.threadId, expectedCustodyId: helper.custodyId, operationId: 'retire-original-helper' }
+  const receipt = { operationId: operation.operationId, threadId: helper.threadId, parentThreadId: boundary.threadId,
+    custodyId: helper.custodyId, finalCommandSequence: 0, closed: true, state: 'closed' }
+  boundary.handlers.set('thread/managed/control', async params => {
+    if (params.action === 'hold') boundary.nativeHeld = true
+    if (params.action === 'retire_helper') { helper = { ...helper, closed: true }; return { result: { helperRetirement: receipt } } }
+    if (params.action === 'read_helper_retirement') return { result: { helperRetirement: receipt } }
+    const root = params.threadId === boundary.threadId
+    assert.ok(root || !helper.closed, 'closed helpers must not poll an unloaded native Session')
+    return { result: { executionId: 'retirement-execution', custodyId: root ? boundary.custodyId : helper.custodyId,
+      held: boundary.nativeHeld, commandSequence: 0, admittedTools: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: [],
+      activeInference: 0, activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0,
+      ...(root ? { helpersCoverage: 'current_family_incarnation', helperGeneration: helper.closed ? 2 : 1,
+        helperMembers: [{ ...helper, ...(helper.closed ? { retirementOperationId: operation.operationId, finalCommandSequence: 0 } : {}) }],
+        familyAdmittedTools: 0, familyActiveInference: 0, familyWaitingInference: 0, familyActiveOwnerOperations: 0 } : {}) } }
+  })
+  boundary.handlers.set('thread/read', async params => ({ result: { thread: { id: params.threadId,
+    parentThreadId: params.threadId === boundary.threadId ? null : boundary.threadId,
+    cwd: boundary.workspace, ephemeral: false, status: { type: 'idle' } } } }))
+  boundary.handlers.set('thread/turns/list', async () => ({ result: { data: [{ id: 'retired-helper-turn', status: 'completed' }] } }))
+  boundary.handlers.set('thread/goal/get', async params => ({ result: { goal: params.threadId === boundary.threadId ? boundary.goal : null } }))
+  boundary.handlers.set('thread/managed/commands', async params => ({ result: { executionId: 'retirement-execution', custodyId: params.custodyId,
+    afterCommandSequence: 0, throughCommandSequence: 0, nextAfterCommandSequence: 0, hasMore: false, commands: [] } }))
+  await boundary.holdManagedParticipant(boundary.threadId)
+  assert.deepEqual(await boundary.retireManagedHelper(boundary.threadId, operation), receipt)
+  assert.equal((await boundary.readManagedParticipantState(helper.threadId)).internalHelperClosed, true)
+  helper = { ...helper, custodyId: 'reopened-helper-custody', closed: false }
+  assert.notEqual((await boundary.readManagedParticipantState(boundary.threadId)).freshness, 'fresh')
+  boundary.restoreClosedManagedCustody(helper.threadId, [{ custodyId: operation.expectedCustodyId, executionId: 'retirement-execution',
+    nativeThreadId: helper.threadId, finalCommandSequence: 0, commands: [], closedAt: '2026-11-10T00:00:00.000Z' }])
+  const reopened = await boundary.readManagedParticipantState(boundary.threadId)
+  assert.equal(reopened.freshness, 'fresh')
+  assert.equal(reopened.internalHelpers?.[0]?.control?.custodyId, 'reopened-helper-custody')
+  assert.equal(reopened.internalHelpers?.[0]?.internalHelperClosed, undefined)
+  assert.deepEqual(await boundary.readManagedHelperRetirement(boundary.threadId, operation), receipt)
 })
 
 test('bounded helpers use one ordinary turn and do not create a continuing Goal', async () => {
@@ -368,7 +588,7 @@ test('resumption preserves the same managed execution and the pinned model and p
   assert.equal(call.params.modelProvider, 'openai')
   assert.equal(call.params.permissions, POLICY.permissionProfileId)
   assert.equal(call.params.excludeTurns, true)
-  assert.equal(record(call.params.config)['features.multi_agent'], false)
+  assert.equal(record(call.params.config)['features.multi_agent'], true)
   assert.equal(boundary.goal?.status, 'active')
   assert.equal((await boundary.readManagedParticipantState(identity.threadId)).commandCoverage, 'connection_lifetime')
 })
@@ -589,6 +809,32 @@ test('managed root power comes from the Host tool catalog and carries its execut
   assert.equal(contexts.length, 1)
   assert.equal(boundary.responses.at(-2)?.result.success, false)
   assert.equal(boundary.responses.at(-1)?.result.success, false)
+})
+
+test('an organic helper retains parent-scoped tool access between parent turns until the parent is held', async () => {
+  const contexts: GoalEpochOperationContext[] = []
+  const tool = { type: 'function' as const, name: 'rh_formal_attempt', description: 'Scoped computation.', inputSchema: { type: 'object' } }
+  const boundary = new ManagedWireBoundary('parent-between-turns', { dynamicToolHandler: async (_call, context) => {
+    contexts.push(context); return { success: true, contentItems: [{ type: 'inputText', text: 'parent-authorized child act' }] }
+  } })
+  await boundary.startManagedParticipant(managedRequest('parent-between-turns-execution', { dynamicTools: [tool] }))
+  Object.assign(boundary, { nativeHelperPolicy: 'parent_owned_family_custody_v1' })
+  await boundary.completeTurn()
+  await boundary.deliver({ method: 'thread/started', params: { thread: { id: 'scoped-child', parentThreadId: boundary.threadId,
+    source: { subAgent: { thread_spawn: { parent_thread_id: boundary.threadId, agent_role: null } } } } } })
+  await boundary.deliver({ method: 'turn/started', params: { threadId: 'scoped-child', turn: { id: 'child-turn', status: 'inProgress' } } })
+  await boundary.deliver({ id: 'child-call', method: 'item/tool/call', params: { threadId: 'scoped-child', turnId: 'child-turn',
+    callId: 'child-call', tool: tool.name, arguments: {} } })
+  assert.equal(boundary.responses.at(-1)?.result.success, true)
+  assert.equal(contexts[0]?.internalHelper, true)
+  assert.equal(contexts[0]?.callerThreadId, 'scoped-child')
+  assert.equal(contexts[0]?.rootThreadId, boundary.threadId)
+  const owner = boundary as unknown as { managedParticipants: Map<string, { lifecycle: string }> }
+  owner.managedParticipants.get(boundary.threadId)!.lifecycle = 'parking'
+  await boundary.deliver({ id: 'held-child-call', method: 'item/tool/call', params: { threadId: 'scoped-child', turnId: 'child-turn',
+    callId: 'held-child-call', tool: tool.name, arguments: {} } })
+  assert.equal(boundary.responses.at(-1)?.result.success, false)
+  assert.equal(contexts.length, 1)
 })
 
 test('active delivery uses pinned steer identity without interrupting the current turn', async () => {
@@ -1830,4 +2076,162 @@ test('physical close also preserves a parked bounded-turn participant without in
   assert.deepEqual(boundary.items, originalItems)
   assert.equal(boundary.calls.slice(beforeClose).some(call => ['thread/goal/set', 'thread/goal/clear',
     'thread/archive', 'turn/interrupt', 'thread/start', 'thread/resume', 'thread/inject_items', 'turn/start'].includes(call.method)), false)
+})
+
+test('runtime policy input retains its kind-bound original locator before held append and reconciliation', async () => {
+  const boundary = new ManagedWireBoundary('runtime-policy-held')
+  await boundary.startManagedParticipant(managedRequest('runtime-policy-execution'))
+  await boundary.holdManagedParticipant(boundary.threadId)
+  const input = { deliveryId: 'current-runtime-policy', text: 'Current policy: independent roots Ultra; organic helpers Ultra.',
+    inputKind: 'runtime_policy' as const }
+  const locator = { version: 1 as const, threadId: boundary.threadId, executionId: 'runtime-policy-execution',
+    custodyId: boundary.custodyId, deliveryId: input.deliveryId, nativeItemId: 'runtime-policy-native-item',
+    sourceName: 'original.jsonl', byteOffset: 4096, nextOrdinal: 40, inputKind: 'runtime_policy' as const }
+  let retained = false
+  let appended = 0
+  let reconciled = 0
+  boundary.handlers.set('thread/managed/input', async params => {
+    assert.equal(boundary.nativeHeld, true)
+    assert.equal(params.inputKind, 'runtime_policy')
+    assert.equal(params.text, input.text)
+    assert.equal(params.deliveryId, input.deliveryId)
+    assert.equal(params.threadId, locator.threadId)
+    assert.equal(params.executionId, locator.executionId)
+    assert.equal(params.custodyId, locator.custodyId)
+    if (params.action === 'prepare') return { result: { state: 'prepared', inputKind: 'runtime_policy', locator } }
+    assert.equal(retained, true, 'native append must follow durable original locator retention')
+    assert.deepEqual(params.locator, locator)
+    if (params.action === 'append') appended++
+    else { assert.equal(params.action, 'reconcile'); reconciled++ }
+    return { result: { ...locator, state: 'accepted', clientId: input.deliveryId, turnId: null,
+      source: 'canonical_history', contextApplied: true,
+      record: { byteOffset: 4096, endByteOffset: 4600, ordinal: 40 } } }
+  })
+  const before = boundary.calls.length
+  const accepted = await boundary.presentParticipantInput(boundary.threadId, input, {
+    onPrepared: async prepared => { assert.deepEqual(prepared, locator); retained = true },
+  })
+  assert.equal(accepted.state, 'accepted')
+  assert.equal(accepted.nativeInputId, locator.nativeItemId)
+  assert.equal(accepted.nativeTurnId, null)
+  const read = await boundary.reconcileParticipantInput(boundary.threadId, input.deliveryId, null,
+    { text: input.text, inputKind: input.inputKind, locator })
+  assert.deepEqual(read, { result: accepted, nextCursor: null })
+  assert.equal(appended, 1)
+  assert.equal(reconciled, 1)
+  assert.equal(boundary.nativeHeld, true)
+  assert.equal(boundary.calls.slice(before).some(call => ['turn/start', 'turn/steer', 'turn/interrupt'].includes(call.method)), false)
+  assert.equal(boundary.calls.slice(before).some(call => call.method === 'thread/managed/control' && call.params.action === 'release'), false)
+})
+
+test('runtime policy input cannot enter the unheld user turn or steer route', async () => {
+  const boundary = new ManagedWireBoundary('runtime-policy-unheld')
+  await boundary.startManagedParticipant(managedRequest('runtime-policy-unheld-execution'))
+  assert.equal(boundary.nativeHeld, false)
+  const before = boundary.calls.length
+  const result = await boundary.presentParticipantInput(boundary.threadId, {
+    deliveryId: 'unheld-runtime-policy', text: 'Do not present this as a user instruction.', inputKind: 'runtime_policy',
+  }, { onPrepared: async () => { assert.fail('unheld policy prepared a canonical operation') } })
+  assert.equal(result.state, 'unavailable')
+  assert.match(result.reason!, /held canonical input admission/)
+  assert.equal(boundary.calls.slice(before).some(call =>
+    ['thread/managed/input', 'turn/start', 'turn/steer'].includes(call.method)), false)
+})
+
+test('runtime policy input rejects a user locator and does not accept a user-kind acknowledgement', async () => {
+  const boundary = new ManagedWireBoundary('runtime-policy-wrong-kind')
+  await boundary.startManagedParticipant(managedRequest('runtime-policy-wrong-kind-execution'))
+  await boundary.holdManagedParticipant(boundary.threadId)
+  const input = { deliveryId: 'runtime-policy-kind-bound', text: 'This policy requires developer authority.',
+    inputKind: 'runtime_policy' as const }
+  const userLocator = { version: 1 as const, threadId: boundary.threadId, executionId: 'runtime-policy-wrong-kind-execution',
+    custodyId: boundary.custodyId, deliveryId: input.deliveryId, nativeItemId: 'kind-bound-native-item',
+    sourceName: 'original.jsonl', byteOffset: 1024, nextOrdinal: 12 }
+  let appends = 0
+  boundary.handlers.set('thread/managed/input', async params => {
+    if (params.action === 'prepare') return { result: { state: 'prepared', inputKind: 'runtime_policy', locator: userLocator } }
+    assert.equal(params.action, 'append')
+    appends++
+    return { result: { ...userLocator, state: 'accepted', clientId: input.deliveryId, turnId: null,
+      source: 'canonical_history', contextApplied: true,
+      record: { byteOffset: 1024, endByteOffset: 1400, ordinal: 12 } } }
+  })
+  await assert.rejects(boundary.presentParticipantInput(boundary.threadId, input,
+    { onPrepared: async () => { assert.fail('wrong-kind locator reached durable custody') } }), /original locator is invalid/)
+  assert.equal(appends, 0)
+  const locator = { ...userLocator, inputKind: 'runtime_policy' as const }
+  const result = await boundary.presentParticipantInput(boundary.threadId, input, { prepared: locator })
+  assert.equal(appends, 1)
+  assert.equal(result.state, 'uncertain')
+  assert.equal(result.nativeInputId, null)
+  assert.match(result.reason!, /different original identity/)
+  assert.equal(boundary.nativeHeld, true)
+})
+
+test('a retained runtime policy delivery identity cannot be reused for user input or untyped history reconciliation', async () => {
+  const boundary = new ManagedWireBoundary('runtime-policy-identity')
+  await boundary.startManagedParticipant(managedRequest('runtime-policy-identity-execution'))
+  await boundary.holdManagedParticipant(boundary.threadId)
+  const input = { deliveryId: 'runtime-policy-original-identity', text: 'The exact policy text.', inputKind: 'runtime_policy' as const }
+  const locator = { version: 1 as const, threadId: boundary.threadId, executionId: 'runtime-policy-identity-execution',
+    custodyId: boundary.custodyId, deliveryId: input.deliveryId, nativeItemId: 'runtime-policy-identity-item',
+    sourceName: 'original.jsonl', byteOffset: 2048, nextOrdinal: 25, inputKind: 'runtime_policy' as const }
+  boundary.handlers.set('thread/managed/input', async params => {
+    if (params.action === 'prepare') return { result: { state: 'prepared', inputKind: 'runtime_policy', locator } }
+    return { result: { ...locator, state: 'accepted', clientId: input.deliveryId, turnId: null,
+      source: 'canonical_history', contextApplied: true,
+      record: { byteOffset: 2048, endByteOffset: 2500, ordinal: 25 } } }
+  })
+  assert.equal((await boundary.presentParticipantInput(boundary.threadId, input,
+    { onPrepared: async () => undefined })).state, 'accepted')
+  const before = boundary.calls.length
+  await assert.rejects(boundary.presentParticipantInput(boundary.threadId,
+    { deliveryId: input.deliveryId, text: input.text }), /changed its input kind/)
+  await assert.rejects(boundary.reconcileParticipantInput(boundary.threadId, input.deliveryId), /requires its original canonical locator/)
+  await assert.rejects(boundary.reconcileParticipantInput(boundary.threadId, input.deliveryId, null,
+    { text: input.text, locator }), /changed its retained original kind/)
+  assert.equal(boundary.calls.length, before)
+})
+
+test('runtime policy reconciliation reapplies the exact prior custody item without appending or releasing', async () => {
+  const boundary = new ManagedWireBoundary('runtime-policy-cold')
+  await boundary.startManagedParticipant(managedRequest('runtime-policy-cold-execution'))
+  await boundary.holdManagedParticipant(boundary.threadId)
+  const input = { deliveryId: 'runtime-policy-cold-original', text: 'Current roots Ultra and helpers Max; preserve parent-owned authority.',
+    inputKind: 'runtime_policy' as const }
+  const locator = { version: 1 as const, threadId: boundary.threadId, executionId: 'runtime-policy-cold-execution',
+    custodyId: 'original-closed-native-custody', deliveryId: input.deliveryId, nativeItemId: 'original-policy-native-item',
+    sourceName: 'original.jsonl', byteOffset: 8192, nextOrdinal: 75, inputKind: 'runtime_policy' as const }
+  const next = { version: 1, sourceName: locator.sourceName, byteOffset: 9000, nextOrdinal: 80, inputKind: 'runtime_policy' }
+  let scanned = 0
+  boundary.handlers.set('thread/managed/input', async params => {
+    assert.equal(params.action, 'reconcile')
+    assert.equal(params.inputKind, input.inputKind)
+    assert.equal(params.text, input.text)
+    assert.equal(params.threadId, locator.threadId)
+    assert.equal(params.executionId, locator.executionId)
+    assert.equal(params.custodyId, boundary.custodyId, 'application belongs to the current Session')
+    assert.notEqual(params.custodyId, locator.custodyId, 'the original receipt keeps its old custody')
+    assert.deepEqual(params.locator, locator)
+    scanned++
+    const common = { ...locator, clientId: input.deliveryId, turnId: null, source: 'canonical_history' }
+    if (scanned === 1) return { result: { ...common, state: 'more', cursor: next, contextApplied: null } }
+    assert.deepEqual(params.cursor, next)
+    return { result: { ...common, state: 'accepted', contextApplied: true,
+      record: { byteOffset: 9000, endByteOffset: 9500, ordinal: 80 } } }
+  })
+  const before = boundary.calls.length
+  const prepared = { text: input.text, inputKind: input.inputKind, locator }
+  const first = await boundary.reconcileParticipantInput(boundary.threadId, input.deliveryId, null, prepared)
+  assert.equal(first.result.state, 'uncertain')
+  assert.equal(first.nextCursor, JSON.stringify(next))
+  const final = await boundary.reconcileParticipantInput(boundary.threadId, input.deliveryId, first.nextCursor, prepared)
+  assert.equal(final.result.state, 'accepted')
+  assert.equal(final.result.nativeInputId, locator.nativeItemId)
+  assert.equal(final.result.nativeTurnId, null)
+  assert.equal(final.nextCursor, null)
+  assert.equal(scanned, 2)
+  assert.equal(boundary.nativeHeld, true)
+  assert.equal(boundary.calls.slice(before).some(call => ['turn/start', 'turn/steer', 'turn/interrupt', 'thread/items/list'].includes(call.method)), false)
+  assert.equal(boundary.calls.slice(before).some(call => call.method === 'thread/managed/control' && call.params.action === 'release'), false)
 })

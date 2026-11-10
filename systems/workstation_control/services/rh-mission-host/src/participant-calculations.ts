@@ -788,9 +788,11 @@ export class ParticipantCalculations {
         && (!['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled'))
       const outcomes: JsonObject[] = []
       for (const record of await this.listForExecution(caller.executionId)) {
+        // A parent-owned family retains distinct original native Sessions.
+        // Its stop adapter checks every member; one member cannot attest another.
+        if (!sameBinding(record.registeredBy, caller)) continue
         let outcome = pending('closed_calculation_material_not_reconciled', record.target)
-        if (!sameBinding(record.registeredBy, caller)) outcome = pending('closed_calculation_execution_changed', record.target)
-        else if (record.target === null && record.stop === null && record.launchScope.custodyId === current.custodyId
+        if (record.target === null && record.stop === null && record.launchScope.custodyId === current.custodyId
             && current.finalCommandSequence !== null && current.finalCommandSequence === record.launchScope.afterCommandSequence) {
           // This is a complete held prelaunch interval, not an inference from
           // target absence or from a later Session's empty command inventory.

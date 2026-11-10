@@ -739,7 +739,7 @@ def _mission_policy_and_capabilities(
     *,
     authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     runtime: FormalAttemptRuntimeFacts,
-) -> tuple[str, str, tuple[str, ...], SelectedCapabilities, str]:
+) -> tuple[str, str, tuple[str, ...], SelectedCapabilities, str, str | None]:
     mission_ref = (
         _assert_active_authority(store, authority)
         if type(authority) is ParticipantAuthority else authority.mission_root
@@ -761,13 +761,20 @@ def _mission_policy_and_capabilities(
     )
     policy = contract["execution_policy"]
     binding = runtime.model_binding
-    if policy.get("schema_version") == 2 and binding is None:
+    if policy.get("schema_version") in (2, 3) and binding is None:
         raise FormalAttemptBridgeError(
             "formal_model_profile_missing",
             "A versioned Mission model requires its installed Host release binding.",
         )
-    if binding is not None and (policy["model"], policy["reasoning_effort"]) != (
+    if policy.get("schema_version") == 3 and binding.helper_reasoning_effort is None:
+        raise FormalAttemptBridgeError(
+            "formal_model_profile_mismatch",
+            "An explicit Mission helper effort requires an explicit installed Host helper binding.",
+        )
+    helper_effort = str(policy.get("helper_reasoning_effort", policy["reasoning_effort"]))
+    if binding is not None and (policy["model"], policy["reasoning_effort"], helper_effort) != (
         binding.model, binding.reasoning_effort,
+        binding.helper_reasoning_effort if binding.helper_reasoning_effort is not None else binding.reasoning_effort,
     ):
         raise FormalAttemptBridgeError(
             "formal_model_profile_mismatch",
@@ -820,9 +827,13 @@ def _mission_policy_and_capabilities(
             else BrowserCapabilityMode.ISOLATED_EPHEMERAL_UNAUTHENTICATED
         ),
     )
-    provider_profile = (_FORMAL_BOUND_PROVIDER_PROFILE if policy.get("schema_version") == 2
+    provider_profile = (_FORMAL_BOUND_PROVIDER_PROFILE if policy.get("schema_version") in (2, 3)
+                        or (binding is not None and binding.helper_reasoning_effort is not None)
                         else _FORMAL_PROVIDER_PROFILE)
-    return str(policy["model"]), str(policy["reasoning_effort"]), baseline, capabilities, provider_profile
+    # Only an explicit release binding creates the new intent shape. Old intents
+    # and their replay retain their exact original bytes and implicit inheritance.
+    selected_helper = binding.helper_reasoning_effort if binding is not None else None
+    return str(policy["model"]), str(policy["reasoning_effort"]), baseline, capabilities, provider_profile, selected_helper
 
 
 def build_formal_attempt_adapter(
@@ -1005,12 +1016,17 @@ def _attempt_intent(
     previous_attempt_id: str | None,
     correction_basis: str | None,
     provider_profile: str = _FORMAL_PROVIDER_PROFILE,
+    helper_reasoning_effort: str | None = None,
 ) -> AttemptIntent:
     if provider_profile not in {_FORMAL_PROVIDER_PROFILE, _FORMAL_BOUND_PROVIDER_PROFILE}:
         raise ValueError("formal Attempt requires one supported versioned provider profile")
+    if provider_profile == _FORMAL_PROVIDER_PROFILE and helper_reasoning_effort is not None:
+        raise FormalAttemptBridgeError("formal_model_profile_mismatch",
+                                       "Legacy formal intents cannot select an explicit helper policy.")
     if provider_profile == _FORMAL_BOUND_PROVIDER_PROFILE and (
-        runtime.model_binding is None or (model_profile, reasoning_effort) != (
+        runtime.model_binding is None or (model_profile, reasoning_effort, helper_reasoning_effort) != (
             runtime.model_binding.model, runtime.model_binding.reasoning_effort,
+            runtime.model_binding.helper_reasoning_effort,
         )
     ):
         raise FormalAttemptBridgeError("formal_model_profile_mismatch",
@@ -1058,6 +1074,7 @@ def _attempt_intent(
         provider_profile=provider_profile,
         model_profile=model_profile,
         reasoning_effort=reasoning_effort,
+        helper_reasoning_effort=helper_reasoning_effort,
         resource_request=ResourceRequest(),
         baseline_capabilities=baseline_capabilities,
         network_policy=NetworkPolicy.PUBLIC,
@@ -1223,7 +1240,7 @@ def execute_formal_attempt_operation(
             session=genesis,
             package_root=package_root,
         )
-        model_profile, reasoning_effort, baseline, selected_capabilities, provider_profile = (
+        model_profile, reasoning_effort, baseline, selected_capabilities, provider_profile, helper_reasoning_effort = (
             _mission_policy_and_capabilities(
                 store,
                 authority=authority,
@@ -1241,6 +1258,7 @@ def execute_formal_attempt_operation(
             attachments=attachments,
             model_profile=model_profile,
             reasoning_effort=reasoning_effort,
+            helper_reasoning_effort=helper_reasoning_effort,
             provider_profile=provider_profile,
             baseline_capabilities=baseline,
             selected_capabilities=selected_capabilities,

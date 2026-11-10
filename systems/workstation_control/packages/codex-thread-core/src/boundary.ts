@@ -30,6 +30,8 @@ import {
   type ManagedParticipantActivationContent,
   type ManagedParticipantMaterializedIdentity,
   type ManagedParticipantIdentity,
+  type ManagedParticipantHelperRetirement,
+  type ManagedParticipantHelperRetirementRequest,
   type ManagedParticipantInput,
   type ManagedParticipantInputLocator,
   type ManagedParticipantInputOptions,
@@ -189,6 +191,8 @@ export type GoalProcessConfig = {
   expectedModelProvider: 'openai'
   expectedModel: string
   reasoningEffort: string
+  /** Internal native helpers only; independent RH participants use reasoningEffort. */
+  organicHelperReasoningEffort?: string
   modelCatalogPath: string
   appServerCwd: string
   protectedRoot: string
@@ -296,6 +300,8 @@ export type GoalEpochOperationContext = Readonly<{
   /** Host-owned execution identity; native parentage remains unchanged. */
   executionId?: string
   mode?: 'goal' | 'turn'
+  /** Authenticated native lineage inside one managed execution, never a model-supplied role. */
+  internalHelper?: true
 }>
 
 export class GoalEpochCancelledError extends Error {
@@ -587,6 +593,8 @@ export type CodexAppServerBoundaryOptions = {
   onManagedParticipantIdentityMaterialized?: (
     identity: ManagedParticipantMaterializedIdentity,
   ) => Promise<void | ManagedParticipantActivationContent>
+  /** Held canonical history is ready; retain current developer policy before release. */
+  onManagedParticipantBeforeRelease?: (identity: ManagedParticipantIdentity & { custodyId: string }) => Promise<void>
   /** An opportunity, not an assertion that queued input has been read. */
   onParticipantInputOpportunity?: (identity: ManagedParticipantIdentity) => void | Promise<void>
   onGoalEpochDiagnostic?: (event: GoalEpochDiagnosticEvent) => void
@@ -614,6 +622,7 @@ type ValidatedBoundedGoalEpochRequest = {
   expectedModelProvider: 'openai'
   expectedModel: string
   reasoningEffort: string
+  organicHelperReasoningEffort: string
   networkAccess: boolean
   dynamicTools: readonly DynamicToolSpec[]
   environments: readonly GoalEpochEnvironmentSelection[]
@@ -666,6 +675,7 @@ type GoalRuntime = {
   expectedModelProvider: 'openai'
   expectedModel: string
   reasoningEffort: string
+  organicHelperReasoningEffort: string
   goal: ThreadGoal | null
   threadStatus: unknown
   activeTurnId: string | null
@@ -698,9 +708,17 @@ type GoalRuntime = {
 }
 
 type ManagedParticipantRecord = {
+  /** Native execution lineage; no independent scientific assignment. */
+  internalHelperParentThreadId?: string
+  internalHelperClosed?: boolean
+  helperRetirementOperationId?: string
+  helperFinalCommandSequence?: number
+  retainedClosedState?: ManagedParticipantState
+  acknowledgedClosedCustodies?: Set<string>
   policyDigest: string
   custodyId: string | null
   initialBindingPending: boolean
+  helperRecoveryPending: boolean
   identity: ManagedParticipantIdentity
   objective: string
   lifecycle: ManagedParticipantState['lifecycle']
@@ -712,7 +730,7 @@ type ManagedParticipantRecord = {
   inputQueue: Promise<void>
   inactive: Promise<void>
   signalInactive: () => void
-  inputs: Map<string, { text: string | null; result: ManagedParticipantInputResult; preparationNotSubmitted?: true }>
+  inputs: Map<string, { text: string | null; inputKind?: 'runtime_policy'; result: ManagedParticipantInputResult; preparationNotSubmitted?: true }>
 }
 
 type GoalEpochDiagnosticEventInput = Readonly<
@@ -1496,6 +1514,7 @@ function goalDelegationThreadConfig(): Record<string, boolean | number> {
 }
 
 function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: string): GoalProcessConfig & {
+  organicHelperReasoningEffort: string
   appServerCwd: string
   modelCatalogPath: string
   protectedRoot: string
@@ -1522,6 +1541,11 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
   }
   const expectedModel = requireNonEmpty(config.expectedModel, 'goalPolicy.expectedModel')
   const reasoningEffort = requireNonEmpty(config.reasoningEffort, 'goalPolicy.reasoningEffort')
+  const organicHelperReasoningEffort = config.organicHelperReasoningEffort === undefined ? reasoningEffort
+    : requireNonEmpty(config.organicHelperReasoningEffort, 'goalPolicy.organicHelperReasoningEffort')
+  if ([reasoningEffort, organicHelperReasoningEffort].some(effort => !['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(effort))) {
+    throw new Error('Goal reasoning policy must select supported concrete root and organic helper efforts')
+  }
   const modelCatalogPathInput = requireNonEmpty(
     config.modelCatalogPath,
     'goalPolicy.modelCatalogPath',
@@ -1579,6 +1603,7 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
     expectedModelProvider: 'openai',
     expectedModel,
     reasoningEffort,
+    organicHelperReasoningEffort,
     modelCatalogPath,
     appServerCwd,
     protectedRoot,
@@ -1619,8 +1644,9 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'model_provider="openai"',
     'model_reasoning_effort=' + JSON.stringify(policy.reasoningEffort),
     'agents.default_subagent_model=' + JSON.stringify(policy.expectedModel),
-    'agents.default_subagent_reasoning_effort=' + JSON.stringify(policy.reasoningEffort),
+    'agents.default_subagent_reasoning_effort=' + JSON.stringify(policy.organicHelperReasoningEffort),
     'model_catalog_json=' + JSON.stringify(policy.modelCatalogPath),
+    'tool_output_token_limit=' + CODEX_V1_THREAD_CAPACITY_TOML,
     'web_search=' + JSON.stringify(policy.networkAccess ? 'live' : 'disabled'),
     'apps._default.enabled=false',
     'apps._default.destructive_enabled=false',
@@ -1716,6 +1742,23 @@ function assertInitializedCodexVersion(response: any, expectedVersion: string): 
   if (version !== expectedVersion) {
     throw new Error(`Codex App Server must be the pinned ${expectedVersion} runtime`)
   }
+}
+
+const RH_ULTRA_EFFORT_POLICY = 'explicit_catalog_mapping_no_fallback_v1'
+const RH_NATIVE_HELPER_POLICY = 'parent_owned_family_custody_v1'
+
+class ReasoningPolicyNotSubmittedError extends Error {
+  constructor() {
+    super('RH inference requires the initialized native fail-closed policy, exact root/helper reasoning policy and native helper family custody; no fallback is allowed')
+    this.name = 'ReasoningPolicyNotSubmittedError'
+  }
+}
+
+function mayStartInference(method: string, params: unknown): boolean {
+  const input = params as { status?: unknown; action?: unknown } | null
+  return method === 'thread/start' || method === 'turn/start' || method === 'turn/steer'
+    || (method === 'thread/goal/set' && (input?.status === 'active' || input?.status === 'blocked'))
+    || (method === 'thread/managed/control' && input?.action === 'release')
 }
 
 function directValueDrift(value: unknown, expected: string): boolean {
@@ -2096,6 +2139,10 @@ export class CodexAppServerBoundary
   private readonly dynamicToolCalls = new Map<string, CachedDynamicToolCall>()
   private child: ReturnType<typeof spawn> | null = null
   private childClosed = true
+  private nativeUltraPolicy: unknown = null
+  private nativeReasoningPolicy: unknown = null
+  private nativeHelperPolicy: unknown = null
+  private processReasoningPolicy: Readonly<{ rootEffort: string; helperEffort: string }> | null = null
   private lineReader: readline.Interface | null = null
   private nextId = 1
   private ready = false
@@ -2144,6 +2191,9 @@ export class CodexAppServerBoundary
   }
 
   private async doStart(signal?: AbortSignal): Promise<void> {
+    this.nativeUltraPolicy = null
+    this.nativeReasoningPolicy = null
+    this.nativeHelperPolicy = null
     this.observationNativeProcessSequence += 1
     if (this.observationNativeProcessSequence > 1) {
       for (const record of this.managedParticipants.values()) record.commandCoverage = 'recovered_partial'
@@ -2157,6 +2207,10 @@ export class CodexAppServerBoundary
     const normalizedGoalPolicy = this.options.goalPolicy
       ? normalizeGoalProcessConfig(this.options.goalPolicy, this.workspaceRoot)
       : null
+    this.processReasoningPolicy = normalizedGoalPolicy === null ? null : {
+      rootEffort: normalizedGoalPolicy.reasoningEffort,
+      helperEffort: normalizedGoalPolicy.organicHelperReasoningEffort,
+    }
     if (this.options.appServerCwd !== undefined && (!path.isAbsolute(this.options.appServerCwd) || this.options.goalPolicy)) {
       throw new Error('appServerCwd must be absolute and cannot override the Goal policy owner')
     }
@@ -2167,10 +2221,18 @@ export class CodexAppServerBoundary
     }
     const invocation = codexCliInvocation(this.cliPath)
     const args = goalConfigArgs(this.options.goalPolicy, this.workspaceRoot)
+    const childEnvironment = { ...process.env }
+    // This policy belongs to this launch, not an unrelated parent process.
+    delete childEnvironment.CODEX_RH_ROOT_REASONING_EFFORT
+    delete childEnvironment.CODEX_RH_HELPER_REASONING_EFFORT
+    if (this.processReasoningPolicy) {
+      childEnvironment.CODEX_RH_ROOT_REASONING_EFFORT = this.processReasoningPolicy.rootEffort
+      childEnvironment.CODEX_RH_HELPER_REASONING_EFFORT = this.processReasoningPolicy.helperEffort
+    }
     const child = spawn(invocation.executable, [...invocation.prefixArgs, 'app-server', ...args], {
       cwd: appServerCwd,
       env: {
-        ...process.env,
+        ...childEnvironment,
         ...(this.options.goalPolicy ? { [REMOTE_CONTROL_DISABLED_ENV_VAR]: '1' } : {}),
       },
       shell: invocation.shell,
@@ -2216,6 +2278,10 @@ export class CodexAppServerBoundary
         'boundary startup',
       )
       const observedVersion = initializedCodexVersion(initialized)
+      const nativeCapabilities = extractResult(initialized)
+      this.nativeUltraPolicy = nativeCapabilities?.rhUltraEffortPolicy
+      this.nativeReasoningPolicy = nativeCapabilities?.rhReasoningPolicy
+      this.nativeHelperPolicy = nativeCapabilities?.rhNativeHelperPolicy
       if (observedVersion) this.emitExecutionObservation({
         identity: { root_thread_id: null, thread_id: null, parent_thread_id: null, turn_id: null, item_id: null, operation_id: null },
         received_at: new Date().toISOString(), source_time: null, source_method: 'initialize', phase: 'processed', caused_by: null,
@@ -2674,6 +2740,17 @@ export class CodexAppServerBoundary
     throwIfCancelled(signal, 'boundary readiness')
   }
 
+  private assertInferenceAllowed(method: string, params: unknown): void {
+    const observed = this.nativeReasoningPolicy as { rootEffort?: unknown; helperEffort?: unknown } | null
+    if (this.processReasoningPolicy && mayStartInference(method, params)
+        && (this.nativeUltraPolicy !== RH_ULTRA_EFFORT_POLICY
+          || observed?.rootEffort !== this.processReasoningPolicy.rootEffort
+          || observed?.helperEffort !== this.processReasoningPolicy.helperEffort
+          || this.nativeHelperPolicy !== RH_NATIVE_HELPER_POLICY)) {
+      throw new ReasoningPolicyNotSubmittedError()
+    }
+  }
+
   protected request(
     method: string,
     params: unknown,
@@ -2683,6 +2760,15 @@ export class CodexAppServerBoundary
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
         reject(cancellationError(signal, cancellationPhase))
+        return
+      }
+      // Check the initialized process, not merely the binary's disk receipt.
+      // Historical reads, holding, cancellation and collection remain available;
+      // they must not require permission to start new cognition.
+      try {
+        this.assertInferenceAllowed(method, params)
+      } catch (error) {
+        reject(error)
         return
       }
       const stdin = this.child?.stdin
@@ -2787,7 +2873,7 @@ export class CodexAppServerBoundary
     if (!parent) {
       return null
     }
-    if (parent.runtime.managed) {
+    if (parent.runtime.managed && this.nativeHelperPolicy !== RH_NATIVE_HELPER_POLICY) {
       throw new GoalEpochMissionConsistencyError('managed participant spawned an unmanaged native child')
     }
     const depth = (parent.descendant?.depth ?? 0) + 1
@@ -3025,6 +3111,7 @@ export class CodexAppServerBoundary
       ...(binding.runtime.managed ? {
         executionId: binding.runtime.managed.identity.executionId,
         mode: binding.runtime.managed.identity.mode,
+        ...(descendant ? { internalHelper: true as const } : {}),
       } : {}),
     }
   }
@@ -3194,7 +3281,10 @@ export class CodexAppServerBoundary
       : Promise.resolve(undefined)
     runtime.pendingMaterials.set(observationId, delivery)
     void delivery.then(
-      () => runtime.pendingMaterials.delete(observationId),
+      () => {
+        runtime.pendingMaterials.delete(observationId)
+        if (runtime.managed) this.notifyManagedInputOpportunity(runtime)
+      },
       () => runtime.pendingMaterials.delete(observationId),
     )
     return delivery
@@ -3729,7 +3819,7 @@ export class CodexAppServerBoundary
           settings,
           runtime.expectedModelProvider,
           runtime.expectedModel,
-          runtime.reasoningEffort,
+          binding.descendant ? runtime.organicHelperReasoningEffort : runtime.reasoningEffort,
         )
       ) {
         this.scheduleStop(binding.rootThreadId, 'model_contract_violation')
@@ -3803,6 +3893,7 @@ export class CodexAppServerBoundary
               ? 'child_turn_interrupted'
               : 'child_turn_completed',
         )
+        if (binding.runtime.managed) this.notifyManagedInputOpportunity(binding.runtime)
       } else {
         binding.runtime.activeTurnId = null
         binding.runtime.acceptingTools = false
@@ -3962,9 +4053,10 @@ export class CodexAppServerBoundary
     const dynamicToolHandler = this.options.dynamicToolHandler
     const descendant = binding?.descendant ?? null
     const sharedResearchRead = SHARED_RESEARCH_READ_TOOL_NAME_SET.has(call.tool)
+    const internalHelper = Boolean(binding?.runtime.managed && descendant && this.nativeHelperPolicy === RH_NATIVE_HELPER_POLICY)
     // Shared research is a worker capability, not an assignment permission.
     // A specialist's independent submission grant must not bind or revoke reads.
-    const delegatedGrant = sharedResearchRead ? null : descendant?.toolGrant ?? null
+    const delegatedGrant = sharedResearchRead || internalHelper ? null : descendant?.toolGrant ?? null
     const rootAuthorized = Boolean(
       binding &&
       !descendant &&
@@ -3978,14 +4070,14 @@ export class CodexAppServerBoundary
     const descendantAuthorized = Boolean(
       binding &&
       descendant &&
-      !binding.runtime.managed &&
+      (!binding.runtime.managed || (internalHelper && binding.runtime.managed.lifecycle === 'active')) &&
       !binding.runtime.stopping &&
       descendant.depth >= 1 &&
       descendant.depth <= GOAL_DELEGATION_MAX_DEPTH &&
       descendant.status === 'active' &&
       descendant.activeTurnId === call.turnId &&
       (
-        sharedResearchRead ||
+        sharedResearchRead || internalHelper ||
         (
           delegatedGrant &&
           descendant.depth === 1 &&
@@ -4022,7 +4114,7 @@ export class CodexAppServerBoundary
       this.rejectRuntimeObservation(observation, new Error('dynamic tool call id changed on replay'), {
         code: 'dynamic_tool_replay_identity', actual: call.callId, containment: !descendant,
       })
-      if (!descendant) {
+      if (!descendant || internalHelper) {
         this.triggerFatalContainment(
           'unknown_effect',
           new Error('dynamic tool call id changed after an effect may have occurred'),
@@ -4035,7 +4127,7 @@ export class CodexAppServerBoundary
       })
       return
     }
-    const operationSignal = sharedResearchRead && descendant
+    const operationSignal = (sharedResearchRead || internalHelper) && descendant
       ? AbortSignal.any([
           descendant.dynamicOperationController.signal,
           binding.runtime.dynamicOperationController.signal,
@@ -4052,12 +4144,13 @@ export class CodexAppServerBoundary
       this.activeGoals.get(admittedBinding.rootThreadId) !== admittedBinding.runtime ||
       (descendant !== null
         ? descendant.status !== 'active' || descendant.activeTurnId !== call.turnId ||
-          (!sharedResearchRead && descendant.toolGrant !== delegatedGrant)
+          (!sharedResearchRead && !internalHelper && descendant.toolGrant !== delegatedGrant)
         : !admittedBinding.runtime.acceptingTools || admittedBinding.runtime.activeTurnId !== call.turnId)
     const inactiveResult = (): DynamicToolCallResult => ({
       success: false,
       contentItems: [{ type: 'inputText', text: sharedResearchRead
         ? 'descendant shared research read caller is no longer active'
+        : internalHelper ? 'parent-owned native helper is no longer active'
         : descendant ? `descendant ${descendantToolGrantLabel(delegatedGrant!.family)} grant is no longer active`
           : 'dynamic tool caller is no longer active' }],
     })
@@ -4075,7 +4168,7 @@ export class CodexAppServerBoundary
           this.rejectRuntimeObservation(observation, error, { code: 'dynamic_tool_handler_failed', containment: true })
           this.triggerFatalContainment(error instanceof GoalEpochSharedAuthorityLossError
             ? 'shared_authority_loss' : 'mission_consistency_failure', error, observation)
-        } else if (!descendant && !independentRead && !operationSignal.aborted) {
+        } else if ((!descendant || internalHelper) && !independentRead && !operationSignal.aborted) {
           this.rejectRuntimeObservation(observation, error, { code: 'dynamic_tool_handler_failed', containment: true })
           this.triggerFatalContainment('unknown_effect', error, observation)
         }
@@ -4360,6 +4453,7 @@ export class CodexAppServerBoundary
       expectedModelProvider: normalizedPolicy.expectedModelProvider,
       expectedModel: normalizedPolicy.expectedModel,
       reasoningEffort: normalizedPolicy.reasoningEffort,
+      organicHelperReasoningEffort: normalizedPolicy.organicHelperReasoningEffort,
       networkAccess: normalizedPolicy.networkAccess,
       nativeAgentRoles,
       initialContextText,
@@ -4390,7 +4484,7 @@ export class CodexAppServerBoundary
       }
       managed = retained ?? {
         policyDigest: this.managedPolicyDigest(request),
-        custodyId: null, initialBindingPending: false,
+        custodyId: null, initialBindingPending: false, helperRecoveryPending: false,
         identity: { threadId, executionId: request.managed.executionId, mode: request.managed.mode },
         objective: request.objective, lifecycle: 'active', commandCoverage: 'connection_lifetime',
         commands: new Map(), commandSequence: 0, closedCommands: new Map(), pendingOwnerCalls: new Set(), inputQueue: Promise.resolve(), inputs: new Map(),
@@ -4409,6 +4503,7 @@ export class CodexAppServerBoundary
       expectedModelProvider: request.expectedModelProvider,
       expectedModel: request.expectedModel,
       reasoningEffort: request.reasoningEffort,
+      organicHelperReasoningEffort: request.organicHelperReasoningEffort,
       goal,
       threadStatus,
       activeTurnId: null,
@@ -4513,6 +4608,7 @@ export class CodexAppServerBoundary
   private validateManagedRequest(request: ManagedParticipantRequest): void {
     requireNonEmpty(request.executionId, 'executionId')
     if (request.mode !== 'goal' && request.mode !== 'turn') throw new Error('invalid managed participant mode')
+    if (request.allowInternalHelpers !== undefined && typeof request.allowInternalHelpers !== 'boolean') throw new Error('managed internal helper selection must be boolean')
     if (!this.options.onManagedParticipantIdentityMaterialized && !this.options.onGoalEpochIdentityMaterialized) {
       throw new Error('managed participant requires a Host identity-binding callback before activation')
     }
@@ -4534,7 +4630,8 @@ export class CodexAppServerBoundary
 
   private managedPolicyDigest(request: ValidatedBoundedGoalEpochRequest): string {
     const { managed: _managed, objective: _objective, initialContextText: _initialContextText, ...policy } = request
-    return createHash('sha256').update(JSON.stringify(policy)).digest('hex')
+    return createHash('sha256').update(JSON.stringify({ ...policy,
+      allowInternalHelpers: request.managed?.allowInternalHelpers !== false })).digest('hex')
   }
 
   async startManagedParticipant(request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantIdentity> {
@@ -4578,6 +4675,7 @@ export class CodexAppServerBoundary
         managed.objective !== request.objective || runtime.workspaceRoot !== request.workspaceRoot ||
         runtime.expectedModel !== request.expectedModel || runtime.expectedModelProvider !== request.expectedModelProvider ||
         runtime.reasoningEffort !== request.reasoningEffort ||
+        runtime.organicHelperReasoningEffort !== request.organicHelperReasoningEffort ||
         runtime.toolNames.size !== request.dynamicTools.length || request.dynamicTools.some(tool => !runtime.toolNames.has(tool.name))) {
       throw new Error('retained managed execution differs from its original binding')
     }
@@ -4596,9 +4694,12 @@ export class CodexAppServerBoundary
       if (!activate) return true
       runtime.acceptingTools = true
       if (input.mode === 'goal') await this.activateManagedParticipant(runtime, refreshed, current === null)
-      else await this.serializeManagedControl(managed, async () => {
+      else {
+        await this.beforeManagedParticipantRelease(managed)
+        await this.serializeManagedControl(managed, async () => {
         if (managed.lifecycle === 'active') await this.nativeManagedControl(managed, 'release')
-      })
+        })
+      }
       throwIfCancelled(signal, 'retained managed activation reconciliation')
     } catch (error) { return this.retainFailedManagedActivation(runtime, error) }
     // The original native turn and command manager were never replaced. New
@@ -4627,6 +4728,7 @@ export class CodexAppServerBoundary
   private async activateManagedTurn(runtime: GoalRuntime, input: ManagedParticipantInput): Promise<void> {
     const record = runtime.managed!
     if (record.inputs.has(input.deliveryId)) throw new Error('initial managed input already has a retained outcome; reconcile rather than replay')
+    this.assertInferenceAllowed('turn/start', {})
     const pending: ManagedParticipantInputResult = {
       state: 'uncertain', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: null,
       reason: 'native turn/start acknowledgement pending',
@@ -4652,8 +4754,19 @@ export class CodexAppServerBoundary
   private async bindManagedParticipant(runtime: GoalRuntime, request: ValidatedBoundedGoalEpochRequest, activation: 'initial' | 'resume' | 'recover'): Promise<ManagedParticipantRequest> {
     const original = request.managed!
     await this.serializeManagedControl(runtime.managed!, async () => {
+      // A bound record retains its exact Session: nativeManagedControl rejects
+      // a different non-null custody. Remember cold restoration before binding
+      // so a failed bind or restoration cannot make a retry look already complete.
+      if (activation !== 'initial' && runtime.managed!.custodyId === null) runtime.managed!.helperRecoveryPending = true
       await this.nativeManagedControl(runtime.managed!, 'bind')
       await this.nativeManagedControl(runtime.managed!, 'hold')
+      if (runtime.managed!.helperRecoveryPending && this.nativeHelperPolicy === RH_NATIVE_HELPER_POLICY) {
+        // Restore original helper histories under the already-held family gate.
+        // In-place resumption keeps its existing family, including admitted work.
+        // New Session custody never proves that prior custody closed.
+        await this.nativeManagedControl(runtime.managed!, 'recover_helpers')
+        runtime.managed!.helperRecoveryPending = false
+      }
     })
     // A materialized thread can have no Goal when its original goal/set was
     // rejected. Only this fresh native read under held admission permits the
@@ -4714,7 +4827,17 @@ export class CodexAppServerBoundary
     return refreshed
   }
 
-  private activateManagedParticipant(runtime: GoalRuntime, request: ManagedParticipantRequest, newGoal: boolean): Promise<boolean> {
+  private async beforeManagedParticipantRelease(managed: ManagedParticipantRecord): Promise<void> {
+    if (managed.internalHelperParentThreadId) throw new Error('Only the parent execution can release native helper admission')
+    if (managed.lifecycle !== 'active') return
+    if (!managed.custodyId) throw new Error('Managed policy delivery has no exact native custody')
+    await this.options.onManagedParticipantBeforeRelease?.({ ...managed.identity, custodyId: managed.custodyId })
+  }
+
+  private async activateManagedParticipant(runtime: GoalRuntime, request: ManagedParticipantRequest, newGoal: boolean): Promise<boolean> {
+    // The callback uses canonical input's own queue. Do not invoke it from inside
+    // that queue, or a retained policy append would deadlock its own release.
+    await this.beforeManagedParticipantRelease(runtime.managed!)
     return this.serializeManagedControl(runtime.managed!, async () => {
       // Parking may win after identity binding or context injection. A materialized
       // execution is still returned to its owner, without starting cognition.
@@ -4777,7 +4900,7 @@ export class CodexAppServerBoundary
     const additions = new Map<string, { custodyId: string; command: ManagedParticipantCommand }>()
     for (const proof of proofs) {
       if (proof.executionId !== managed.identity.executionId || proof.nativeThreadId !== threadId ||
-          typeof proof.custodyId !== 'string' || !proof.custodyId || proof.custodyId === managed.custodyId ||
+          typeof proof.custodyId !== 'string' || !proof.custodyId || (proof.custodyId === managed.custodyId && !managed.internalHelperClosed) ||
           typeof proof.closedAt !== 'string' || !Number.isFinite(Date.parse(proof.closedAt)) || !Array.isArray(proof.commands) ||
           !(proof.finalCommandSequence === null || (Number.isSafeInteger(proof.finalCommandSequence) && proof.finalCommandSequence >= 0))) {
         throw new Error('closed command custody has an invalid original execution or Session binding')
@@ -4804,6 +4927,14 @@ export class CodexAppServerBoundary
         }
         additions.set(command.itemId, { custodyId: proof.custodyId, command: structuredClone(command) })
       }
+      ;(managed.acknowledgedClosedCustodies ??= new Set()).add(proof.custodyId)
+      if (proof.custodyId === managed.custodyId && proof.finalCommandSequence !== null) {
+        if (managed.helperFinalCommandSequence !== undefined && proof.finalCommandSequence !== managed.helperFinalCommandSequence) {
+          throw new Error('Retired helper original commands differ from the native final cut')
+        }
+        managed.commandSequence = proof.finalCommandSequence
+        managed.commandCoverage = 'closed_custody'
+      }
     }
     for (const [id, value] of additions) {
       managed.closedCommands.set(id, value)
@@ -4818,6 +4949,32 @@ export class CodexAppServerBoundary
   }
 
   async listRetainedParticipantItems(threadId: string, request: ManagedParticipantRequest, input: ManagedParticipantItemPageRequest = {}, signal?: AbortSignal): Promise<ManagedParticipantItemPage> {
+    await this.assertRetainedParticipantIdentity(threadId, request, signal)
+    return this.readManagedItemPage(threadId, input, signal)
+  }
+
+  async listRetainedInternalHelperItems(rootThreadId: string, threadId: string, request: ManagedParticipantRequest,
+    input: ManagedParticipantItemPageRequest = {}, signal?: AbortSignal): Promise<ManagedParticipantItemPage> {
+    await this.assertRetainedParticipantIdentity(rootThreadId, request, signal)
+    const seen = new Set<string>()
+    let current = requireNonEmpty(threadId, 'helper threadId')
+    for (let depth = 0; depth < GOAL_DELEGATION_MAX_DEPTH; depth += 1) {
+      if (current === rootThreadId || seen.has(current)) throw new Error('retained helper lineage is cyclic or not a child')
+      seen.add(current)
+      const thread = extractThreadResult(await this.request('thread/read', { threadId: current, includeTurns: false }, signal, 'retained helper identity')).thread
+      const originalParent = thread?.source?.subAgent?.thread_spawn?.parent_thread_id
+      if (thread?.id !== current || typeof thread.parentThreadId !== 'string' || !thread.parentThreadId
+          || (originalParent !== undefined && originalParent !== thread.parentThreadId)
+          || typeof thread.cwd !== 'string' || path.resolve(thread.cwd) !== path.resolve(this.workspaceRoot)) {
+        throw new Error('retained helper differs from its original native lineage or execution workspace')
+      }
+      if (thread.parentThreadId === rootThreadId) return this.readManagedItemPage(threadId, input, signal)
+      current = thread.parentThreadId
+    }
+    throw new Error('retained helper does not belong to this parent execution')
+  }
+
+  private async assertRetainedParticipantIdentity(threadId: string, request: ManagedParticipantRequest, signal?: AbortSignal): Promise<void> {
     requireNonEmpty(threadId, 'threadId')
     requireNonEmpty(request.executionId, 'executionId')
     if (request.mode !== 'goal' && request.mode !== 'turn') throw new Error('invalid retained participant mode')
@@ -4834,7 +4991,6 @@ export class CodexAppServerBoundary
         throw new Error('retained participant Goal differs from its execution binding')
       }
     }
-    return this.readManagedItemPage(threadId, input, signal)
   }
 
   private async readManagedItemPage(threadId: string, input: ManagedParticipantItemPageRequest, signal?: AbortSignal, record?: ManagedParticipantRecord): Promise<ManagedParticipantItemPage> {
@@ -4866,7 +5022,7 @@ export class CodexAppServerBoundary
     return projectManagedCapacity(extractResult(reply), new Date().toISOString())
   }
 
-  private async nativeManagedControl(managed: ManagedParticipantRecord, action: 'bind' | 'hold' | 'release' | 'read', signal?: AbortSignal): Promise<ManagedParticipantControl> {
+  private async nativeManagedControl(managed: ManagedParticipantRecord, action: 'bind' | 'hold' | 'release' | 'read' | 'recover_helpers', signal?: AbortSignal): Promise<ManagedParticipantControl> {
     const result = extractResult(await this.request('thread/managed/control', {
       threadId: managed.identity.threadId, executionId: managed.identity.executionId, action,
     }, signal, 'managed participant control'))
@@ -4895,7 +5051,86 @@ export class CodexAppServerBoundary
     if (action === 'bind') managed.custodyId = result.custodyId
     else if (managed.custodyId === null) throw new Error('native managed Session has not been bound')
     if ((action === 'hold' && !result.held) || (action === 'release' && result.held)) throw new Error('native managed control did not apply its requested state')
+    if (!managed.internalHelperParentThreadId && this.nativeHelperPolicy === RH_NATIVE_HELPER_POLICY) {
+      if (result.helpersCoverage !== 'current_family_incarnation' || !Number.isSafeInteger(result.helperGeneration)
+          || result.helperGeneration < 0 || !Array.isArray(result.helperMembers)
+          || ['familyAdmittedTools', 'familyActiveInference', 'familyWaitingInference', 'familyActiveOwnerOperations']
+            .some(field => !Number.isSafeInteger(result[field]) || result[field] < 0)) {
+        throw new Error('native managed helper family custody is incomplete')
+      }
+      this.reconcileManagedHelperMembers(managed, result.helperMembers)
+    }
     return result as ManagedParticipantControl
+  }
+
+  private reconcileManagedHelperMembers(root: ManagedParticipantRecord, members: ManagedParticipantControl['helperMembers']): void {
+    const runtime = this.activeGoals.get(root.identity.threadId)
+    if (!runtime || runtime.managed !== root || !members) throw new Error('native helper family has no exact root custody')
+    const pending = new Map<string, NonNullable<ManagedParticipantControl['helperMembers']>[number]>()
+    for (const member of members) {
+      if (!member || [member.threadId, member.parentThreadId, member.custodyId].some(value => typeof value !== 'string' || !value)
+          || member.threadId === root.identity.threadId || member.threadId === member.parentThreadId || pending.has(member.threadId)
+          || (member.closed !== undefined && typeof member.closed !== 'boolean')
+          || (member.retirementOperationId !== undefined && (typeof member.retirementOperationId !== 'string' || !member.retirementOperationId || member.closed !== true))
+          || (member.finalCommandSequence !== undefined && (!Number.isSafeInteger(member.finalCommandSequence) || member.finalCommandSequence < 0 || member.closed !== true))) {
+        throw new Error('native helper family has invalid or duplicate member identity')
+      }
+      pending.set(member.threadId, member)
+    }
+    const known = new Set([root.identity.threadId])
+    while (pending.size > 0) {
+      let advanced = false
+      for (const [threadId, member] of pending) {
+        if (!known.has(member.parentThreadId)) continue
+        const child = this.registerDescendant(threadId, member.parentThreadId)
+        if (!child?.descendant || child.rootThreadId !== root.identity.threadId) throw new Error('native helper changed its owning execution')
+        const retained = this.managedParticipants.get(threadId)
+        if (retained && (retained.internalHelperParentThreadId !== member.parentThreadId
+            || retained.identity.executionId !== root.identity.executionId)) throw new Error('native helper changed original Session custody')
+        if (retained && retained.custodyId !== member.custodyId) {
+          if (!retained.internalHelperClosed || !retained.custodyId || !retained.acknowledgedClosedCustodies?.has(retained.custodyId)) {
+            throw new Error('native helper reopened before its original custody was retained closed')
+          }
+          retained.custodyId = member.custodyId
+          retained.commandSequence = 0
+          retained.commandCoverage = 'closed_custody'
+          retained.inputs.clear()
+          retained.retainedClosedState = undefined
+          retained.helperRetirementOperationId = undefined
+          retained.helperFinalCommandSequence = undefined
+        }
+        if (!retained) this.managedParticipants.set(threadId, {
+          internalHelperParentThreadId: member.parentThreadId, policyDigest: root.policyDigest,
+          custodyId: member.custodyId, initialBindingPending: false, helperRecoveryPending: false,
+          identity: { threadId, executionId: root.identity.executionId, mode: 'turn' },
+          objective: '', lifecycle: member.closed ? 'retired' : root.lifecycle,
+          internalHelperClosed: member.closed === true, helperRetirementOperationId: member.retirementOperationId,
+          commandCoverage: member.closed ? 'recovered_partial' : 'connection_lifetime',
+          commands: new Map(), commandSequence: 0, closedCommands: new Map(), pendingOwnerCalls: new Set(),
+          inputQueue: Promise.resolve(), inputs: new Map(), inactive: root.inactive, signalInactive: () => {},
+        })
+        else {
+          retained.internalHelperClosed = member.closed === true
+          retained.helperRetirementOperationId = member.retirementOperationId
+          retained.lifecycle = member.closed ? 'retired' : root.lifecycle
+        }
+        if (member.closed) {
+          this.managedParticipants.get(threadId)!.helperFinalCommandSequence = member.finalCommandSequence
+          this.managedParticipants.get(threadId)!.commandSequence = member.finalCommandSequence ?? this.managedParticipants.get(threadId)!.commandSequence
+          child.descendant.status = 'complete'
+          child.descendant.activeTurnId = null
+        }
+        known.add(threadId)
+        pending.delete(threadId)
+        advanced = true
+      }
+      if (!advanced) throw new Error('native helper family has an unresolved parent or lineage cycle')
+    }
+    for (const [threadId, member] of this.managedParticipants) {
+      if (member.internalHelperParentThreadId && member.identity.executionId === root.identity.executionId && !known.has(threadId)) {
+        throw new Error('native helper disappeared from its original family custody')
+      }
+    }
   }
 
   holdManagedParticipant(threadId: string): Promise<ManagedParticipantControl> {
@@ -4909,6 +5144,68 @@ export class CodexAppServerBoundary
       if (managed.lifecycle !== 'active') throw new Error('inactive managed participant cannot be released by a direction-only control')
       return this.nativeManagedControl(managed, 'release')
     })
+  }
+
+  private async helperRetirement(threadId: string, input: ManagedParticipantHelperRetirementRequest,
+    action: 'retire_helper' | 'read_helper_retirement'): Promise<ManagedParticipantHelperRetirement | null> {
+    const root = this.managedParticipant(threadId)
+    if (root.internalHelperParentThreadId) throw new Error('Native helper retirement belongs to its root execution')
+    for (const value of Object.values(input)) requireNonEmpty(value, 'helper retirement identity')
+    return this.serializeManagedControl(root, async () => {
+      const control = await this.nativeManagedControl(root, 'read')
+      if (!control.held) throw new Error('Native helper retirement requires held family admission')
+      const member = control.helperMembers?.find(value => value.threadId === input.helperThreadId)
+      if (!member || member.custodyId !== input.expectedCustodyId) {
+        // A historical operation can still be read after the same helper reopens.
+        if (action !== 'read_helper_retirement') throw new Error('Native helper retirement changed its exact custody')
+      }
+      const helper = this.managedParticipants.get(input.helperThreadId)
+      if (action === 'retire_helper' && helper && !helper.internalHelperClosed) {
+        const runtime = this.activeGoals.get(threadId)!
+        await Promise.all([...runtime.pendingMaterials].filter(([id]) => runtime.materials.get(id)?.childThreadId === input.helperThreadId)
+          .map(([, delivery]) => delivery))
+        const before = await this.readManagedParticipantState(input.helperThreadId)
+        if (before.freshness !== 'fresh' || before.activeTurnId !== null || before.pendingOwnerOperations !== 0 || before.uncertainInputs.length !== 0
+            || before.control === null || !before.control.held || before.control.admittedTools !== 0 || before.control.activeInference !== 0
+            || before.control.activeOwnerOperations !== 0 || before.control.unresolvedCodeModeExecutions.length !== 0
+            || before.commandCoverage === 'recovered_partial'
+            || before.commands.some(command => !(command.status === 'declined' && command.processId === null)
+              && (!['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled'))) {
+          throw new Error('Native helper retirement has no settled original custody')
+        }
+        helper.retainedClosedState = before
+      }
+      const result = extractResult(await this.request('thread/managed/control', {
+        threadId, executionId: root.identity.executionId, action, ...input,
+      }, undefined, 'native helper retirement'))
+      const receipt = result?.helperRetirement
+      if (receipt == null && action === 'read_helper_retirement') return null
+      if (!receipt || receipt.operationId !== input.operationId || receipt.threadId !== input.helperThreadId
+          || receipt.custodyId !== input.expectedCustodyId || typeof receipt.parentThreadId !== 'string' || !receipt.parentThreadId
+          || !Number.isSafeInteger(receipt.finalCommandSequence) || receipt.finalCommandSequence < 0
+          || receipt.closed !== true || receipt.state !== 'closed') throw new Error('Native helper retirement returned no exact closed receipt')
+      if (helper && helper.custodyId === receipt.custodyId) {
+        if (helper.internalHelperParentThreadId !== receipt.parentThreadId) throw new Error('Native helper retirement changed its original lineage')
+        helper.internalHelperClosed = true
+        helper.helperRetirementOperationId = receipt.operationId
+        helper.helperFinalCommandSequence = receipt.finalCommandSequence
+        if ((action === 'retire_helper' || helper.commandCoverage !== 'recovered_partial') && helper.commandSequence !== receipt.finalCommandSequence) {
+          throw new Error('Native helper retirement changed its final original command cut')
+        }
+        helper.lifecycle = 'retired'
+      }
+      return receipt as ManagedParticipantHelperRetirement
+    })
+  }
+
+  async retireManagedHelper(threadId: string, input: ManagedParticipantHelperRetirementRequest): Promise<ManagedParticipantHelperRetirement> {
+    const result = await this.helperRetirement(threadId, input, 'retire_helper')
+    if (!result) throw new Error('Native helper retirement is unresolved')
+    return result
+  }
+
+  readManagedHelperRetirement(threadId: string, input: ManagedParticipantHelperRetirementRequest): Promise<ManagedParticipantHelperRetirement | null> {
+    return this.helperRetirement(threadId, input, 'read_helper_retirement')
   }
 
   async captureManagedCommandScope(threadId: string): Promise<ManagedParticipantCommandScope> {
@@ -5147,14 +5444,32 @@ export class CodexAppServerBoundary
 
   async readManagedParticipantState(threadId: string, signal?: AbortSignal): Promise<ManagedParticipantState> {
     const managed = this.managedParticipant(threadId)
+    if (managed.internalHelperClosed) {
+      const prior = managed.retainedClosedState
+      const known = managed.commandCoverage !== 'recovered_partial'
+      const control: ManagedParticipantControl = { executionId: managed.identity.executionId, custodyId: managed.custodyId!,
+        commandSequence: prior?.control?.commandSequence ?? managed.commandSequence, held: true,
+        admittedTools: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: [], activeInference: 0,
+        activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0, unsupportedReason: null }
+      return { goal: null, threadStatus: 'idle', activeTurnId: null, descendants: [], nativeMaterialObservations: [],
+        ...managed.identity, internalHelperParentThreadId: managed.internalHelperParentThreadId, internalHelperClosed: true,
+        freshness: known ? 'fresh' : 'partial', observedAt: new Date().toISOString(),
+        readErrors: known ? [] : [{ source: 'commands', reason: 'Original retired helper custody has not been restored' }],
+        lifecycle: 'retired', commands: [...managed.commands.values()], commandCoverage: managed.commandCoverage,
+        latestTurn: prior?.latestTurn ?? null, control, pendingOwnerOperations: 0, uncertainInputs: [] }
+    }
     const runtime = this.activeGoals.get(threadId)
+    const helper = managed.internalHelperParentThreadId ? this.findBinding(threadId) : null
     const retained = this.suspendedStates.get(threadId) ?? this.terminalStates.get(threadId)
-    if (!runtime && !retained) throw new Error('managed participant has no retained execution state')
-    const state = structuredClone(runtime ? this.stateFromRuntime(runtime) : retained!)
+    if (!runtime && !retained && !helper?.descendant) throw new Error('managed participant has no retained execution state')
+    const state = structuredClone(runtime ? this.stateFromRuntime(runtime) : retained ?? {
+      goal: null, threadStatus: helper!.descendant!.status, activeTurnId: helper!.descendant!.activeTurnId,
+      descendants: [], nativeMaterialObservations: [...helper!.runtime.materials.values()].filter(item => item.childThreadId === threadId),
+    })
     const readErrors: { source: 'thread' | 'goal' | 'control' | 'commands'; reason: string }[] = []
     let successes = 0
     let latestTurn: ManagedParticipantState['latestTurn'] = null
-    let control: ManagedParticipantControl | null = null
+    const controlReadback: { current: ManagedParticipantControl | null } = { current: null }
     const initialBindingAtRead = managed.initialBindingPending
     const unmaterializedInitialHistory: { value: { status: unknown; error: JsonRpcResponseError } | null } = { value: null }
     const read = async (source: 'thread' | 'goal' | 'control' | 'commands', work: () => Promise<void | boolean>): Promise<void> => {
@@ -5211,9 +5526,10 @@ export class CodexAppServerBoundary
           (managed.identity.mode === 'turn' && goal !== null)) throw new Error('managed Goal identity changed')
         state.goal = goal
       }),
-      read('control', async () => { control = await this.nativeManagedControl(managed, 'read', signal) }),
+      read('control', async () => { controlReadback.current = await this.nativeManagedControl(managed, 'read', signal) }),
       read('commands', () => this.readManagedCommandMetadata(managed, signal)),
     ])
+    let control = controlReadback.current
     const initialHistory = unmaterializedInitialHistory.value
     if (initialHistory !== null) {
       const freshControl = control as ManagedParticipantControl | null
@@ -5233,20 +5549,37 @@ export class CodexAppServerBoundary
         readErrors.push({ source: 'thread', reason: initialHistory.error.message })
       }
     }
+    const internalHelpers: ManagedParticipantState[] | undefined = !managed.internalHelperParentThreadId
+      && control?.helpersCoverage === 'current_family_incarnation' ? [] : undefined
+    if (internalHelpers && control) {
+      const family = control
+      for (const member of family.helperMembers!) internalHelpers.push(await this.readManagedParticipantState(member.threadId, signal))
+      try {
+        const after = await this.nativeManagedControl(managed, 'read', signal)
+        if (after.helperGeneration !== family.helperGeneration || stableJson(after.helperMembers) !== stableJson(family.helperMembers)) {
+          throw new Error('native helper family changed during the member census')
+        }
+        control = after
+      } catch (error) { readErrors.push({ source: 'control', reason: error instanceof Error ? error.message : String(error) }) }
+    }
     return {
       ...state, ...managed.identity,
+      ...(managed.internalHelperParentThreadId ? { internalHelperParentThreadId: managed.internalHelperParentThreadId } : {}),
+      ...(internalHelpers ? { internalHelpers } : {}),
       freshness: readErrors.length === 0 ? 'fresh' : successes === 0 ? 'cached' : 'partial',
       observedAt: new Date().toISOString(), readErrors, lifecycle: managed.lifecycle,
       commands: [...managed.commands.values()], commandCoverage: managed.commandCoverage,
       latestTurn, control,
-      pendingOwnerOperations: managed.pendingOwnerCalls.size,
+      pendingOwnerOperations: managed.pendingOwnerCalls.size + (runtime ? runtime.pendingMaterials.size
+        : helper ? [...helper.runtime.pendingMaterials.keys()].filter(id => helper.runtime.materials.get(id)?.childThreadId === threadId).length : 0),
       uncertainInputs: [...managed.inputs.entries()].filter(([, input]) => input.result.state === 'uncertain').map(([id]) => id),
     }
   }
 
-  private managedInputLocator(managed: ManagedParticipantRecord, deliveryId: string, value: unknown): ManagedParticipantInputLocator {
+  private managedInputLocator(managed: ManagedParticipantRecord, deliveryId: string, value: unknown, inputKind?: 'runtime_policy'): ManagedParticipantInputLocator {
     const locator = value as ManagedParticipantInputLocator
-    if (!locator || Object.keys(locator).sort().join(',') !== 'byteOffset,custodyId,deliveryId,executionId,nativeItemId,nextOrdinal,sourceName,threadId,version' ||
+    const keys = ['byteOffset', 'custodyId', 'deliveryId', 'executionId', 'nativeItemId', 'nextOrdinal', 'sourceName', 'threadId', 'version', ...(inputKind ? ['inputKind'] : [])]
+    if (!locator || Object.keys(locator).sort().join(',') !== keys.sort().join(',') || locator.inputKind !== inputKind ||
         locator.version !== 1 || locator.threadId !== managed.identity.threadId || locator.executionId !== managed.identity.executionId ||
         locator.deliveryId !== deliveryId || typeof locator.custodyId !== 'string' || !locator.custodyId ||
         typeof locator.nativeItemId !== 'string' || !locator.nativeItemId || typeof locator.sourceName !== 'string' || !locator.sourceName ||
@@ -5267,11 +5600,12 @@ export class CodexAppServerBoundary
     const output = extractResult(await this.request('thread/managed/input', {
       threadId: managed.identity.threadId, executionId: managed.identity.executionId, custodyId: managed.custodyId,
       deliveryId: input.deliveryId, text: input.text, locator, action,
+      ...(input.inputKind ? { inputKind: input.inputKind } : {}),
       ...(action === 'reconcile' ? { limit: 64, ...(cursor ? { cursor: JSON.parse(cursor) } : {}) } : {}),
     }, undefined, 'managed canonical owner input'))
     if (!output || output.threadId !== locator.threadId || output.executionId !== locator.executionId ||
         output.custodyId !== locator.custodyId || output.deliveryId !== locator.deliveryId || output.nativeItemId !== locator.nativeItemId ||
-        output.clientId !== locator.deliveryId || output.turnId !== null || output.source !== 'canonical_history' ||
+        output.inputKind !== input.inputKind || output.clientId !== locator.deliveryId || output.turnId !== null || output.source !== 'canonical_history' ||
         !['accepted', 'absent', 'more', 'unknown'].includes(output.state)) throw new Error('managed canonical input returned a different original identity')
     let result = unknown(typeof output.reason === 'string' ? output.reason : 'original canonical input is not established')
     let nextCursor: string | null = null
@@ -5293,7 +5627,7 @@ export class CodexAppServerBoundary
       // a reconstructed Session's absence never authorizes another append.
       return this.managedCanonicalInput(managed, input, locator, 'append')
     }
-    managed.inputs.set(input.deliveryId, { text: input.text, result })
+    managed.inputs.set(input.deliveryId, { text: input.text, ...(input.inputKind ? { inputKind: input.inputKind } : {}), result })
     return { result, nextCursor }
   }
 
@@ -5301,9 +5635,11 @@ export class CodexAppServerBoundary
     const managed = this.managedParticipant(threadId)
     requireNonEmpty(input.deliveryId, 'deliveryId')
     requireNonEmpty(input.text, 'text')
+    if (input.inputKind !== undefined && input.inputKind !== 'runtime_policy') throw new Error('unknown managed input kind')
     const execute = async (): Promise<ManagedParticipantInputResult> => {
       const retained = managed.inputs.get(input.deliveryId)
       if (retained) {
+        if (retained.inputKind !== input.inputKind) throw new Error('managed delivery ID changed its input kind')
         if (retained.text !== null && retained.text !== input.text) throw new Error('managed delivery ID changed its text')
         if (retained.result.state !== 'unavailable') return retained.result
       }
@@ -5311,16 +5647,19 @@ export class CodexAppServerBoundary
         state: 'unavailable', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: null,
         reason: 'managed execution is not accepting new input',
       }
-      const runtime = this.activeGoals.get(threadId)
+      const runtime = this.findBinding(threadId)?.runtime
       if (!runtime || runtime.stopping || ['retired', 'retiring'].includes(managed.lifecycle)) return result
       const control = await this.nativeManagedControl(managed, 'read')
+      if (managed.internalHelperParentThreadId && !control.held) return { ...result,
+        reason: 'internal helper owner input requires held canonical admission' }
+      if (input.inputKind === 'runtime_policy' && !control.held) return { ...result, reason: 'runtime policy requires held canonical input admission' }
       if (control.held || options.prepared) {
         // Held owner input is durable history, never a temporary admission release
         // or a fresh cognitive turn. Its original locator belongs to Host custody.
         if (!control.held || (!options.prepared && !options.onPrepared)) return { ...result,
           reason: 'held input needs its durable original locator owner' }
         let locator: ManagedParticipantInputLocator
-        if (options.prepared) locator = this.managedInputLocator(managed, input.deliveryId, options.prepared)
+        if (options.prepared) locator = this.managedInputLocator(managed, input.deliveryId, options.prepared, input.inputKind)
         else {
           let response: unknown
           try {
@@ -5330,6 +5669,7 @@ export class CodexAppServerBoundary
             response = await this.request('thread/managed/input', {
               threadId, executionId: managed.identity.executionId, custodyId: control.custodyId,
               deliveryId: input.deliveryId, text: input.text, action: 'prepare',
+              ...(input.inputKind ? { inputKind: input.inputKind } : {}),
             }, undefined, 'prepare managed canonical owner input')
           } catch (error) {
             // This pinned refusal precedes locator creation and any append.
@@ -5338,30 +5678,32 @@ export class CodexAppServerBoundary
                 || error.jsonRpcCode !== -32600
                 || error.message !== 'managed input requires held, settled tool and inference admission') throw error
             const unavailable = { ...result, reason: 'native managed input preparation was not submitted' }
-            managed.inputs.set(input.deliveryId, { text: input.text, result: unavailable, preparationNotSubmitted: true })
+            managed.inputs.set(input.deliveryId, { text: input.text, ...(input.inputKind ? { inputKind: input.inputKind } : {}), result: unavailable, preparationNotSubmitted: true })
             return unavailable
           }
           const prepared = extractResult(response)
-          if (prepared?.state !== 'prepared') throw new Error('native input preparation did not return an original locator')
-          locator = this.managedInputLocator(managed, input.deliveryId, prepared.locator)
+          if (prepared?.state !== 'prepared' || prepared.inputKind !== input.inputKind) throw new Error('native input preparation did not return an original locator')
+          locator = this.managedInputLocator(managed, input.deliveryId, prepared.locator, input.inputKind)
           if (locator.custodyId !== control.custodyId) throw new Error('native input prepared a different Session custody')
           await options.onPrepared!(locator)
         }
-        managed.inputs.set(input.deliveryId, { text: input.text, result: { ...result, state: 'uncertain', reason: 'original canonical append acknowledgement pending' } })
+        managed.inputs.set(input.deliveryId, { text: input.text, ...(input.inputKind ? { inputKind: input.inputKind } : {}), result: { ...result, state: 'uncertain', reason: 'original canonical append acknowledgement pending' } })
         try { return (await this.managedCanonicalInput(managed, input, locator, 'append')).result }
         catch (error) {
           const uncertain = { ...result, state: 'uncertain' as const, reason: error instanceof Error ? error.message : String(error) }
-          managed.inputs.set(input.deliveryId, { text: input.text, result: uncertain })
+          managed.inputs.set(input.deliveryId, { text: input.text, ...(input.inputKind ? { inputKind: input.inputKind } : {}), result: uncertain })
           return uncertain
         }
       }
       if (managed.lifecycle !== 'active' || (managed.identity.mode === 'goal' && !['active', 'blocked'].includes(runtime.goal?.status ?? ''))) return result
+      const turnId = runtime.activeTurnId
+      const method = turnId ? 'turn/steer' : 'turn/start'
+      // Capability rejection is known before dispatch, not uncertain delivery.
+      this.assertInferenceAllowed(method, {})
       // Identity is recorded before dispatch. clientUserMessageId is a correlation
       // identity, not a native deduplication guarantee.
       const pending = { ...result, state: 'uncertain' as const, reason: 'native input acknowledgement pending' }
-      managed.inputs.set(input.deliveryId, { text: input.text, result: pending })
-      const turnId = runtime.activeTurnId
-      const method = turnId ? 'turn/steer' : 'turn/start'
+      managed.inputs.set(input.deliveryId, { text: input.text, ...(input.inputKind ? { inputKind: input.inputKind } : {}), result: pending })
       try {
         const response = extractThreadResult(await this.request(method, {
           threadId, clientUserMessageId: input.deliveryId,
@@ -5371,17 +5713,18 @@ export class CodexAppServerBoundary
         const nativeTurnId = extractTurnId(response)
         if (!nativeTurnId) throw new Error('native input acknowledgement has no turn ID')
         const accepted: ManagedParticipantInputResult = { ...pending, state: 'accepted', nativeTurnId, reason: null }
-        managed.inputs.set(input.deliveryId, { text: input.text, result: accepted })
+        managed.inputs.set(input.deliveryId, { text: input.text, ...(input.inputKind ? { inputKind: input.inputKind } : {}), result: accepted })
         return accepted
       } catch (error) {
         // Pinned turn/steer returns -32600 for NotSubmitted, including turn
         // mismatch and non-steerable compaction. Other errors can follow effect.
-        const rejected = method === 'turn/steer' && error instanceof JsonRpcResponseError && error.jsonRpcCode === -32600
+        const rejected = error instanceof ReasoningPolicyNotSubmittedError ||
+          (method === 'turn/steer' && error instanceof JsonRpcResponseError && error.jsonRpcCode === -32600)
         const outcome: ManagedParticipantInputResult = {
           ...pending, state: rejected ? 'unavailable' : 'uncertain',
           reason: error instanceof Error ? error.message : String(error),
         }
-        managed.inputs.set(input.deliveryId, { text: input.text, result: outcome })
+        managed.inputs.set(input.deliveryId, { text: input.text, ...(input.inputKind ? { inputKind: input.inputKind } : {}), result: outcome })
         return outcome
       }
     }
@@ -5395,22 +5738,25 @@ export class CodexAppServerBoundary
     if (!prepared && retained?.preparationNotSubmitted) return { result: retained.result, nextCursor: null }
     if (prepared) {
       requireNonEmpty(prepared.text, 'prepared text')
+      if (prepared.inputKind !== undefined && prepared.inputKind !== 'runtime_policy') throw new Error('unknown prepared input kind')
+      if (retained && retained.inputKind !== prepared.inputKind) throw new Error('managed input changed its retained original kind')
       if (retained?.text != null && retained.text !== prepared.text) throw new Error('managed input changed its retained original text')
-      const locator = this.managedInputLocator(managed, deliveryId, prepared.locator)
+      const locator = this.managedInputLocator(managed, deliveryId, prepared.locator, prepared.inputKind)
       return this.serializeManagedControl(managed, async () => {
         if (managed.inputs.get(deliveryId)?.preparationNotSubmitted) {
           // A supplied original locator can reconcile/apply an input. The old
           // rejected preparation cannot settle that operation if its reply is lost.
-          managed.inputs.set(deliveryId, { text: prepared.text, result: {
+          managed.inputs.set(deliveryId, { text: prepared.text, ...(prepared.inputKind ? { inputKind: prepared.inputKind } : {}), result: {
             state: 'uncertain', deliveryId, nativeTurnId: null, nativeInputId: null,
             reason: 'original prepared input reconciliation pending',
           } })
         }
-        try { return await this.managedCanonicalInput(managed, { deliveryId, text: prepared.text }, locator, 'reconcile', cursor) }
+        try { return await this.managedCanonicalInput(managed, { deliveryId, text: prepared.text, ...(prepared.inputKind ? { inputKind: prepared.inputKind } : {}) }, locator, 'reconcile', cursor) }
         catch (error) { return { result: { state: 'uncertain', deliveryId, nativeTurnId: null, nativeInputId: null,
           reason: error instanceof Error ? error.message : String(error) }, nextCursor: cursor ?? null } }
       })
     }
+    if (retained?.inputKind === 'runtime_policy') throw new Error('runtime policy reconciliation requires its original canonical locator')
     const page = await this.listManagedParticipantItems(threadId, { cursor, sortDirection: 'asc' })
     // Native 0.153.4 ThreadItem::UserMessage exposes clientId independently of id.
     const matches = page.data.filter(({ item }) => item.type === 'userMessage' && item.clientId === deliveryId)
@@ -5462,6 +5808,8 @@ export class CodexAppServerBoundary
     // admission. Actual admitted work and original output/process custody decide
     // whether it is safe to park; the turn identifier is not a completion claim.
     return state.freshness !== 'fresh' || !state.control?.held || state.control.admittedTools !== 0 || state.control.unresolvedCodeModeExecutions.length !== 0 || state.control.activeInference !== 0 || state.control.activeOwnerOperations !== 0 ||
+      (state.control.familyAdmittedTools ?? 0) !== 0 || (state.control.familyActiveInference ?? 0) !== 0 || (state.control.familyActiveOwnerOperations ?? 0) !== 0 ||
+      (state.internalHelpers?.some(helper => this.managedExecutionRemains(helper)) ?? false) ||
       state.commands.some((command) => !(command.status === 'declined' && command.processId === null) &&
         (!['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled')) ||
       state.commandCoverage === 'recovered_partial' || state.pendingOwnerOperations > 0 || state.uncertainInputs.length > 0
@@ -5514,7 +5862,12 @@ export class CodexAppServerBoundary
     if (runtime && this.activeGoals.get(threadId) === runtime) {
       await this.drainRuntimeMessagesAndMaterials(runtime)
       this.terminalStates.set(threadId, structuredClone(this.stateFromRuntime(runtime)))
-      await this.removeRuntime(threadId)
+      // Retirement closes research admission, not the still-live native Session.
+      // Keep its exact family/command owner available for the Host's final held
+      // readback; stop() validates current custody and removes it after closure.
+      runtime.acceptingTools = false
+      runtime.stopping = true
+      await this.retireAllDescendantOperations(runtime, 'goal_stopped')
     }
     // No native archive or process termination. Host closes the container only
     // after command/result custody and its scientific retirement obligations end.
@@ -5542,6 +5895,7 @@ export class CodexAppServerBoundary
     }
     await this.ensureReady(signal)
     throwIfCancelled(signal, 'before thread/start')
+    this.assertInferenceAllowed('thread/start', {})
     const selectedCapabilityRoots = request.selectedCapabilities.localRoots.map(
       ({ id, location }) => ({ id, location }),
     )
@@ -5565,7 +5919,8 @@ export class CodexAppServerBoundary
               enabled,
             ]),
           ),
-          ...(managed ? { 'features.multi_agent': false, 'features.multi_agent_v2.enabled': false, 'features.goals': managed.mode === 'goal' }
+          ...(managed ? { 'agents.enabled': managed.allowInternalHelpers !== false, 'features.multi_agent': managed.allowInternalHelpers !== false,
+            'features.multi_agent_v2.enabled': managed.allowInternalHelpers !== false, 'features.goals': managed.mode === 'goal' }
             : { ...goalDelegationThreadConfig(), ...nativeAgentRoleThreadConfig(request.nativeAgentRoles) }),
           ...goalCapabilityThreadConfig(
             request.selectedCapabilities,
@@ -5780,6 +6135,8 @@ export class CodexAppServerBoundary
           if (held.threadId !== threadId || held.objective !== request.objective || held.status !== 'paused') throw new Error('managed resume could not hold exact Goal scheduling')
         }
         throwIfCancelled(signal, 'managed resume preflight reconciliation')
+      } else {
+        await this.holdPersistedGoalBeforeResume(threadId, request.objective, signal)
       }
     } catch (error) {
       // Only a fresh, inert recovery before the actual resume submission earns
@@ -5811,7 +6168,8 @@ export class CodexAppServerBoundary
               enabled,
             ]),
           ),
-          ...(managed ? { 'features.multi_agent': false, 'features.multi_agent_v2.enabled': false, 'features.goals': managed.mode === 'goal' }
+          ...(managed ? { 'agents.enabled': managed.allowInternalHelpers !== false, 'features.multi_agent': managed.allowInternalHelpers !== false,
+            'features.multi_agent_v2.enabled': managed.allowInternalHelpers !== false, 'features.goals': managed.mode === 'goal' }
             : { ...goalDelegationThreadConfig(), ...nativeAgentRoleThreadConfig(request.nativeAgentRoles) }),
           ...goalCapabilityThreadConfig(
             request.selectedCapabilities,
@@ -5917,6 +6275,7 @@ export class CodexAppServerBoundary
       // assignment. The Host reconciles its actual last turn and, when warranted,
       // submits a separately identified continuation through presentParticipantInput.
       if (managed?.mode === 'turn') {
+        await this.beforeManagedParticipantRelease(runtime.managed!)
         await this.serializeManagedControl(runtime.managed!, async () => {
           if (runtime.managed!.lifecycle === 'active') {
             await this.nativeManagedControl(runtime.managed!, 'release')
@@ -6295,6 +6654,32 @@ export class CodexAppServerBoundary
     }
   }
 
+  private async holdPersistedGoalBeforeResume(
+    threadId: string,
+    expectedObjective: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    // A native resume can restore automatic Goal scheduling. Read the persisted
+    // Goal directly and hold it before loading any context, including recovery
+    // through an older process that cannot admit new Ultra inference.
+    const response = extractThreadResult(await this.request('thread/goal/get', { threadId }, signal, 'Goal recovery preflight'))
+    if (!Object.prototype.hasOwnProperty.call(response, 'goal') || response.goal === undefined) {
+      throw new Error('Goal recovery could not establish persisted scheduling state')
+    }
+    if (response.goal === null) return
+    const previous = coerceThreadGoal(response.goal)
+    if (previous.threadId !== threadId || previous.objective !== expectedObjective) {
+      throw new Error('recovered Goal differs from its durable objective')
+    }
+    if (!['active', 'blocked'].includes(previous.status)) return
+    const held = coerceThreadGoal(extractThreadResult(await this.request('thread/goal/set', {
+      threadId, status: 'paused',
+    }, signal, 'hold Goal before recovery')).goal)
+    if (held.threadId !== threadId || held.objective !== expectedObjective || held.status !== 'paused') {
+      throw new Error('Goal recovery could not hold exact persisted scheduling')
+    }
+  }
+
   private async reconstructRecoveryRuntime(
     threadId: string,
     recovery: DeadRunnerRecoveryRequest,
@@ -6306,6 +6691,7 @@ export class CodexAppServerBoundary
       this.options.goalPolicy,
       this.workspaceRoot,
     )
+    await this.holdPersistedGoalBeforeResume(threadId, recovery.expectedObjective)
     try {
       this.participantThreadSubmitted = true
       await this.request('thread/resume', { threadId, cwd: path.resolve(this.workspaceRoot) })
@@ -6329,6 +6715,7 @@ export class CodexAppServerBoundary
       expectedModelProvider: normalizedPolicy.expectedModelProvider,
       expectedModel: normalizedPolicy.expectedModel,
       reasoningEffort: normalizedPolicy.reasoningEffort,
+      organicHelperReasoningEffort: normalizedPolicy.organicHelperReasoningEffort,
       goal,
       threadStatus: null,
       activeTurnId: null,

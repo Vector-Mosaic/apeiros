@@ -55,6 +55,10 @@ class CloseoutAssignmentTests(unittest.TestCase):
         assignment = self.h.state.read("assignment", result["assignment_id"])["document"]
         self.assertFalse(assignment["routine_succession"])
         self.assertIsNone(assignment["parent_assignment_id"])
+        self.assertIn("Native subagents remain available within this assignment", assignment["instructions"])
+        self.assertIn("the parent's existing permissions", assignment["instructions"])
+        self.assertIn("The parent retains responsibility for the integrated result", assignment["instructions"])
+        self.assertIn("No further ordinary research, independent assignments, succession", assignment["instructions"])
         self.assertEqual(result["execution_state"], "not_started")
         self.assertEqual(self.h.state.read("participant", "p.closeout")["document"]["status"], "pending")
         with self.assertRaises(OrganizationError):

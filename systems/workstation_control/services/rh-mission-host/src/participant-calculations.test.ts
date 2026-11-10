@@ -166,6 +166,28 @@ test('actual runtime closed-custody reconciliation requires an exact complete un
   assert.deepEqual(f.calls, [])
 })
 
+test('closed parent custody does not attest a helper calculation; both exact members must reconcile', async t => {
+  const f = await fixture(t)
+  const helper = { ...caller, nativeThreadId: 'internal-helper' }
+  const helperRunToken = randomUUID()
+  await f.store.register('register-root', caller, f.plan)
+  await f.store.register('register-helper', helper, { ...f.plan, calculationId: 'helper-calculation', runToken: helperRunToken,
+    command: f.plan.command.replace(f.plan.runToken, helperRunToken),
+    stateReceiptPath: path.join(f.workspace, 'helper-receipt.json') })
+  const c = closedStop(f, 0)
+  assert.equal((await c.stop(caller.executionId, 'pause', c.closed.custodyId)).status, 'pending')
+  const childClosed = { ...c.closed, nativeThreadId: helper.nativeThreadId }
+  c.execution.nativeHelpers = { [helper.nativeThreadId]: { nativeThreadId: helper.nativeThreadId, parentThreadId: caller.nativeThreadId,
+    nativeCustodyId: childClosed.custodyId, nativeCodeModeCollections: {}, closedNativeCustodies: { [childClosed.custodyId]: childClosed } } }
+  const complete = await c.stop(caller.executionId, 'pause', c.closed.custodyId)
+  assert.equal(complete.status, 'ready')
+  assert.deepEqual((complete.calculations as Array<{ calculation_id: string; state: string }>).map(row => [row.calculation_id, row.state]),
+    [['calculation-one', 'not_launched'], ['helper-calculation', 'not_launched']])
+  childClosed.finalCommandSequence = 1
+  assert.equal((await c.stop(caller.executionId, 'pause', c.closed.custodyId)).status, 'pending')
+  assert.deepEqual(f.calls, [], 'closed reconciliation does not replay helper execution')
+})
+
 test('actual runtime preserves saved closed-custody work and rejects changed material without native replay', async t => {
   const f = await fixture(t)
   await f.store.register('register-original', caller, f.plan)

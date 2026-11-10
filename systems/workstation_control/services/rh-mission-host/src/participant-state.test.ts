@@ -65,6 +65,56 @@ test('bootstrap and cursor identities survive reload without rewriting the index
   assert.equal(store.snapshot().queryCursorKey, first.queryCursorKey)
 })
 
+test('native helper custody preserves lineage, old Session closure and immutable command storage', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = { ...execution('one'), nativeThreadId: 'root-one', nativeCustodyId: 'root-custody' } })
+  const root = { executionId: 'one', rootNativeThreadId: 'root-one', rootCustodyId: 'root-custody' }
+  const helper = { threadId: 'helper-one', parentThreadId: 'root-one', custodyId: 'helper-custody' }
+  await store.reconcileNativeHelpers({ ...root, members: [helper] })
+  await assert.rejects(store.reconcileNativeHelpers({ ...root, members: [{ ...helper, custodyId: 'replacement-custody' }] }), /remains unresolved/)
+  await store.reconcileNativeHelpers({ ...root, members: [] })
+  assert.equal(store.snapshot().executions.one!.nativeHelpers!['helper-one']!.nativeCustodyId, 'helper-custody',
+    'an empty current incarnation does not erase historical custody')
+  await assert.rejects(store.update(state => { state.executions.one!.nativeHelpers = {} }), /cannot discard or rewrite/)
+  const closed: ParticipantClosedNativeCustody = { executionId: 'one', nativeThreadId: 'helper-one', custodyId: 'helper-custody',
+    closedAt: '2026-11-10T12:00:00Z', finalCommandSequence: 0, commands: [] }
+  await store.recordClosedNativeHelpers({ ...root, closed: [closed] })
+  const before = await filesFor(filename, 'one')
+  const diskControl = JSON.parse(await fs.promises.readFile(before.controlPath, 'utf8'))
+  assert.equal(diskControl.control.nativeHelpers['helper-one'].closedNativeCustodies, undefined)
+  assert.deepEqual(JSON.parse(before.payloadText).payload.nativeHelperClosedCustodies['helper-one'], { 'helper-custody': closed })
+  await store.update(state => { state.executions.one!.phase = 'suspended' })
+  assert.equal((await filesFor(filename, 'one')).control.immutablePayloadSha256, before.control.immutablePayloadSha256)
+  await store.reconcileNativeHelpers({ ...root, members: [{ ...helper, custodyId: 'replacement-custody' }] })
+  const reloaded = await new ParticipantStateStore(filename, 'mission-rh').load()
+  assert.equal(reloaded.executions.one!.nativeHelpers!['helper-one']!.nativeCustodyId, 'replacement-custody')
+  assert.deepEqual(reloaded.executions.one!.nativeHelpers!['helper-one']!.closedNativeCustodies['helper-custody'], closed)
+  await assert.rejects(store.update(state => {
+    state.executions.one!.nativeHelpers!['helper-one']!.closedNativeCustodies = {}
+  }), /cannot discard or change closed helper custody/)
+})
+
+test('native helper census rejects cycles and a different parent while preserving the original inventory', async context => {
+  const { store } = await fixture(context)
+  await store.update(state => { state.executions.one = { ...execution('one'), nativeThreadId: 'root-one', nativeCustodyId: 'root-custody' } })
+  const root = { executionId: 'one', rootNativeThreadId: 'root-one', rootCustodyId: 'root-custody' }
+  await assert.rejects(store.reconcileNativeHelpers({ ...root, members: [
+    { threadId: 'helper-one', parentThreadId: 'helper-two', custodyId: 'helper-one-custody' },
+    { threadId: 'helper-two', parentThreadId: 'helper-one', custodyId: 'helper-two-custody' },
+  ] }), /Invalid native helper lineage/)
+  assert.equal(store.snapshot().executions.one!.nativeHelpers, undefined)
+  await store.reconcileNativeHelpers({ ...root, members: [{ threadId: 'helper-one', parentThreadId: 'root-one', custodyId: 'helper-one-custody' }] })
+  await assert.rejects(store.reconcileNativeHelpers({ ...root, members: [{ threadId: 'helper-one', parentThreadId: 'other-root', custodyId: 'helper-one-custody' }] }), /original parent changed/)
+})
+
+test('an observed empty native helper inventory survives immutable payload publication and reload', async context => {
+  const { filename, store } = await fixture(context)
+  await store.update(state => { state.executions.one = { ...execution('one'), nativeThreadId: 'root-one', nativeCustodyId: 'root-custody' } })
+  await store.reconcileNativeHelpers({ executionId: 'one', rootNativeThreadId: 'root-one', rootCustodyId: 'root-custody', members: [] })
+  const reloaded = await new ParticipantStateStore(filename, 'mission-rh').load()
+  assert.deepEqual(reloaded.executions.one!.nativeHelpers, {})
+})
+
 test('status changes reuse exact large input bytes and leave unrelated control records untouched', async context => {
   const { filename, store } = await fixture(context)
   const large = 'ζ(s): conditional argument; retain the exact assumptions.\n'.repeat(24000)

@@ -19,6 +19,8 @@ from typing import Mapping
 
 from .codex_exec_provider import (
     CodexReleaseModelBinding,
+    _UNBOUNDED_TOOL_OUTPUT_TOKEN_LIMIT,
+    _helper_reasoning_effort,
     _require_execution_spec_cognitive_policy,
 )
 from .durable_supervisor import (
@@ -41,6 +43,7 @@ from .models import (
 
 
 _PERMISSION_ID = "wc_formal_attempt"
+_ULTRA_EFFORT_POLICY = "explicit_catalog_mapping_no_fallback_v1"
 
 
 class _RpcFailure(RuntimeError):
@@ -49,7 +52,8 @@ class _RpcFailure(RuntimeError):
 
 class _TopLevelFacts:
     def __init__(
-        self, delegation_max_depth: int, *, model: str, reasoning_effort: str
+        self, delegation_max_depth: int, *, model: str, reasoning_effort: str,
+        helper_reasoning_effort: str | None = None,
     ) -> None:
         if (
             not isinstance(delegation_max_depth, int)
@@ -60,6 +64,8 @@ class _TopLevelFacts:
         self.delegation_max_depth = delegation_max_depth
         self.model = model
         self.reasoning_effort = reasoning_effort
+        self.helper_reasoning_effort = reasoning_effort if helper_reasoning_effort is None else helper_reasoning_effort
+        self._pending_thread_efforts: dict[str, str] = {}
         self.thread_id: str | None = None
         self.turn_id: str | None = None
         self.turn_status: str | None = None
@@ -79,6 +85,23 @@ class _TopLevelFacts:
     def _mark_failure(self, detail: str) -> None:
         if self.failure_detail is None:
             self.failure_detail = detail
+
+    def _observe_thread_effort(self, thread_id: str, effort: str) -> None:
+        expected = (self.reasoning_effort if thread_id == self.thread_id else
+                    self.helper_reasoning_effort if thread_id in self._parent_thread_ids else None)
+        if expected is None:
+            previous = self._pending_thread_efforts.get(thread_id)
+            if previous is not None and previous != effort:
+                self._mark_failure("codex_model_reroute_forbidden")
+            self._pending_thread_efforts[thread_id] = effort
+        elif effort != expected:
+            self._mark_failure("codex_model_reroute_forbidden")
+
+    def _resolve_pending_thread_efforts(self) -> None:
+        for thread_id, effort in tuple(self._pending_thread_efforts.items()):
+            if thread_id == self.thread_id or thread_id in self._parent_thread_ids:
+                self._pending_thread_efforts.pop(thread_id)
+                self._observe_thread_effort(thread_id, effort)
 
     def _thread_depth(self, thread_id: str) -> int | None:
         if self.thread_id is None:
@@ -204,6 +227,7 @@ class _TopLevelFacts:
                 self._parent_thread_ids[child_thread_id] = parent_thread_id
                 self._validate_parent_assertions(child_thread_id, parent_thread_id)
                 self._drain_descendant_finals(child_thread_id, parent_thread_id)
+        self._resolve_pending_thread_efforts()
 
     def _register_descendant(self, child_thread_id: str, parent_thread_id: str) -> None:
         if (
@@ -308,6 +332,8 @@ class _TopLevelFacts:
         """Resolve delayed events and classify only genuinely unresolved custody."""
 
         self._resolve_pending_parentage()
+        if self._pending_thread_efforts:
+            self._mark_failure("codex_delegation_parentage_unresolved")
         for child_thread_id, assertions in tuple(
             self._pending_parent_assertions.items()
         ):
@@ -392,9 +418,14 @@ class _TopLevelFacts:
                 if (
                     (model is not None and model != self.model)
                     or (provider is not None and provider != "openai")
-                    or (effort is not None and effort != self.reasoning_effort)
                 ):
                     self._mark_failure("codex_model_reroute_forbidden")
+                if effort is not None:
+                    thread_id = params.get("threadId")
+                    if not self._valid_thread_id(thread_id) or not isinstance(effort, str):
+                        self._mark_failure("codex_model_reroute_forbidden")
+                    else:
+                        self._observe_thread_effort(thread_id, effort)
             return
         if method == "error":
             self._mark_failure("codex_top_level_error")
@@ -432,6 +463,17 @@ class _TopLevelFacts:
             if self.thread_id is None and isinstance(thread_id, str):
                 self.register_root_thread(thread_id)
             if thread_id != self.thread_id:
+                # V2 can return final plaintext without a message phase. Its
+                # successful terminal turn supplies that missing distinction;
+                # failed/interrupted partial messages are not final results.
+                if isinstance(turn, dict) and turn.get("status") == "completed":
+                    items = turn.get("items")
+                    for item in reversed(items if isinstance(items, list) else []):
+                        if (isinstance(item, dict) and item.get("type") == "agentMessage"
+                                and item.get("phase") in {None, "final_answer"}
+                                and isinstance(item.get("text"), str)):
+                            self._queue_or_record_descendant_final(thread_id, item["text"])
+                            break
                 return
             if isinstance(turn, dict):
                 turn_id = turn.get("id")
@@ -445,6 +487,12 @@ class _TopLevelFacts:
             item = params.get("item")
             if not isinstance(item, dict):
                 return
+            if item.get("type") == "subAgentActivity" and item.get("kind") == "started":
+                # Native V2 reports the direct parent in this notification's
+                # envelope, and the child's thread ID in the activity item.
+                # The display path is not an identity or custody assertion.
+                self.multi_agent_events += 1
+                self._register_descendant(item.get("agentThreadId"), params.get("threadId"))
             if item.get("type") == "collabAgentToolCall":
                 self.multi_agent_events += 1
                 self._observe_collaboration_item(params, item)
@@ -472,6 +520,7 @@ class _AppServer:
         delegation_max_depth: int,
         model: str,
         reasoning_effort: str,
+        helper_reasoning_effort: str,
         state_directory: Path,
         launch_binding_sha256: str,
         attempt_id: str,
@@ -483,7 +532,8 @@ class _AppServer:
         self.messages: queue.Queue[dict[str, object] | None] = queue.Queue()
         self.stdin_lock = threading.Lock()
         self.facts = _TopLevelFacts(
-            delegation_max_depth, model=model, reasoning_effort=reasoning_effort
+            delegation_max_depth, model=model, reasoning_effort=reasoning_effort,
+            helper_reasoning_effort=helper_reasoning_effort,
         )
         self.next_request_id = 1
         self.force_requested = threading.Event()
@@ -495,7 +545,11 @@ class _AppServer:
         kwargs: dict[str, object] = {
             "args": argv,
             "cwd": cwd,
-            "env": dict(os.environ),
+            # These immutable role selections are worker-owned requirements,
+            # not preferences an inherited environment or native child can lower.
+            "env": {**os.environ,
+                    "CODEX_RH_ROOT_REASONING_EFFORT": reasoning_effort,
+                    "CODEX_RH_HELPER_REASONING_EFFORT": helper_reasoning_effort},
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
@@ -985,14 +1039,14 @@ def _write_failed_completion(
     )
 
 
-def _verify_release_model_request(
+def _verify_model_request(
     argv: list[str], thread_params: Mapping[str, object],
-    spec: ProviderExecutionSpec, binding: CodexReleaseModelBinding,
+    spec: ProviderExecutionSpec, binding: CodexReleaseModelBinding | None,
 ) -> None:
-    """Check the new worker's exact generated policy, without parsing a catalog."""
+    """Admit fresh v2/v3 requests, without duplicating native catalog semantics."""
     if (argv[1:4] != ["app-server", "--stdio", "--strict-config"]
             or (len(argv) - 4) % 2):
-        raise _RpcFailure("Worker release model argv is not the canonical App Server invocation")
+        raise _RpcFailure("Worker model argv is not the canonical App Server invocation")
     overrides: dict[str, str] = {}
     for index in range(4, len(argv), 2):
         entry = argv[index + 1]
@@ -1000,39 +1054,55 @@ def _verify_release_model_request(
         if (argv[index] != "--config" or not separator
                 or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*", key) is None
                 or key in overrides):
-            raise _RpcFailure("Worker release model argv has ambiguous configuration overrides")
+            raise _RpcFailure("Worker model argv has ambiguous configuration overrides")
         overrides[key] = value
     required = {
         "model": spec.model_profile,
         "model_provider": "openai",
         "model_reasoning_effort": spec.reasoning_effort,
-        "model_catalog_json": binding.catalog_path.replace("\\", "/"),
+        "tool_output_token_limit": _UNBOUNDED_TOOL_OUTPUT_TOKEN_LIMIT,
+        "agents.enabled": "native_delegation" in spec.baseline_capabilities,
+        "features.multi_agent": "native_delegation" in spec.baseline_capabilities,
+        "features.multi_agent_v2.enabled": False,
         "agents.default_subagent_model": spec.model_profile,
-        "agents.default_subagent_reasoning_effort": spec.reasoning_effort,
+        "agents.default_subagent_reasoning_effort": _helper_reasoning_effort(spec),
         "features.remote_models": False,
     }
+    if binding is not None:
+        required["model_catalog_json"] = binding.catalog_path.replace("\\", "/")
+    else:
+        try:
+            catalog_path = json.loads(overrides.get("model_catalog_json", ""))
+        except ValueError as exc:
+            raise _RpcFailure("Worker model catalog selector is absent or invalid") from exc
+        if not isinstance(catalog_path, str) or not Path(catalog_path).is_absolute():
+            raise _RpcFailure("Worker model catalog selector is absent or invalid")
     if any(overrides.get(key) != json.dumps(value) for key, value in required.items()):
-        raise _RpcFailure("Worker release model argv differs from its immutable binding")
+        raise _RpcFailure("Worker model argv differs from its immutable execution policy")
     # A parent table override or named profile must not replace the exact dotted
     # settings above. The provider emits only their unambiguous scalar form.
     forbidden = {"agents", "features", "profile", "profiles", "model_providers"}
     if any(key.split(".")[0] in forbidden - {"agents", "features"}
-           or key in {"agents", "features"} for key in overrides):
-        raise _RpcFailure("Worker release model argv contains a competing policy override")
+           or key in {"agents", "features", "features.multi_agent_v2"} for key in overrides):
+        raise _RpcFailure("Worker model argv contains a competing policy override")
     config = thread_params.get("config")
     if not isinstance(config, dict) or (
         config.get("agents.default_subagent_model") != spec.model_profile
-        or config.get("agents.default_subagent_reasoning_effort") != spec.reasoning_effort
+        or config.get("agents.default_subagent_reasoning_effort") != _helper_reasoning_effort(spec)
+        or config.get("agents.enabled") is not ("native_delegation" in spec.baseline_capabilities)
+        or config.get("features.multi_agent") is not ("native_delegation" in spec.baseline_capabilities)
+        or config.get("features.multi_agent_v2.enabled") is not False
         or config.get("features.remote_models") is not False
     ):
-        raise _RpcFailure("Worker release model thread configuration differs from its immutable binding")
+        raise _RpcFailure("Worker model thread configuration differs from its immutable execution policy")
     root_overrides = {
         "model", "model_provider", "model_reasoning_effort", "model_catalog_json",
+        "tool_output_token_limit",
         "profile", "profiles", "model_providers",
     }
-    if any(key.split(".")[0] in root_overrides or key in {"agents", "features"}
+    if any(key.split(".")[0] in root_overrides or key in {"agents", "features", "features.multi_agent_v2"}
            for key in config):
-        raise _RpcFailure("Worker release model thread configuration contains a competing policy override")
+        raise _RpcFailure("Worker model thread configuration contains a competing policy override")
 
 
 def run_worker(state_directory: Path) -> None:
@@ -1117,8 +1187,7 @@ def run_worker(state_directory: Path) -> None:
         raise _RpcFailure(
             "Worker model request differs from its immutable execution specification"
         )
-    if model_binding is not None:
-        _verify_release_model_request(argv, thread_params, spec, model_binding)
+    _verify_model_request(argv, thread_params, spec, model_binding)
     config = thread_params.get("config")
     delegation_max_depth = (
         config.get("agents.max_depth") if isinstance(config, dict) else None
@@ -1140,6 +1209,7 @@ def run_worker(state_directory: Path) -> None:
             delegation_max_depth=delegation_max_depth,
             model=spec.model_profile,
             reasoning_effort=spec.reasoning_effort,
+            helper_reasoning_effort=_helper_reasoning_effort(spec),
             state_directory=state_directory,
             launch_binding_sha256=launch_sha256,
             attempt_id=attempt_id,
@@ -1170,7 +1240,7 @@ def run_worker(state_directory: Path) -> None:
             raise
         return
     try:
-        app_server.request(
+        initialized = app_server.request(
             "initialize",
             {
                 "clientInfo": {
@@ -1181,6 +1251,16 @@ def run_worker(state_directory: Path) -> None:
                 "capabilities": {"experimentalApi": True},
             },
         )
+        # On-disk receipts cannot attest an already running executable. Admit
+        # the actual process before creating any thread or requesting inference.
+        if (not isinstance(initialized, Mapping)
+                or initialized.get("rhUltraEffortPolicy") != _ULTRA_EFFORT_POLICY
+                or initialized.get("rhReasoningPolicy") != {
+                    "rootEffort": spec.reasoning_effort,
+                    "helperEffort": _helper_reasoning_effort(spec),
+                }):
+            app_server.facts._mark_failure("codex_reasoning_runtime_unqualified")
+            raise _RpcFailure("App Server cannot enforce the selected root/helper reasoning without fallback")
         started = _result_object(
             app_server.request("thread/start", thread_params), "thread"
         )

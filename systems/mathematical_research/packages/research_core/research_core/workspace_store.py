@@ -39549,7 +39549,8 @@ class WorkspaceStore:
                 _validate_model_policy_transition_source(connection, project_id=self.project_id, source=source,
                     commit_no=int(semantic["expected_store_cut"]["project_commit"]) + 1, require_current=True)
                 return {
-                    "schema_version": "mathematical_research.mission_model_policy_transition_validation.v1",
+                    "schema_version": "mathematical_research.mission_model_policy_transition_validation."
+                                      + ("v2" if "helper_reasoning_effort" in target_selection else "v1"),
                     "status": "eligible", "command_id": command_id, "writes": False,
                     "source_mission_ref": deep_thaw(semantic["source_mission_ref"]),
                     "target_mission_ref": {"revision": expected_head_revision + 1,
@@ -39567,7 +39568,7 @@ class WorkspaceStore:
         expected_store_cut: Mapping[str, Any], target_selection: Mapping[str, Any],
         principal_attestation: PrincipalAttestation, command_id: str, actor: str,
     ) -> CommandOutcome:
-        """One stopped model-only successor and temporary writer, committed together.
+        """One stopped model/reasoning successor and temporary writer, committed together.
 
         Physical exclusion and qualified release/profile admission belong to the
         caller's Host owner. This never starts an Epoch or a participant. Exact

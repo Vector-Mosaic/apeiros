@@ -546,6 +546,7 @@ class ResearchAttemptAdapter:
             provider_profile=record.intent.provider_profile,
             model_profile=record.intent.model_profile,
             reasoning_effort=record.intent.reasoning_effort,
+            helper_reasoning_effort=record.intent.helper_reasoning_effort,
             fence_id=record.fence_id,
             attempt_state=record.state,
             provider_effect_certainty=certainty,
@@ -720,6 +721,7 @@ class ResearchAttemptAdapter:
             provider_profile=record.intent.provider_profile,
             model_profile=record.intent.model_profile,
             reasoning_effort=record.intent.reasoning_effort,
+            helper_reasoning_effort=record.intent.helper_reasoning_effort,
             sandbox_policy=SandboxPolicy.FORMAL_WORKSPACE,
             network_policy=record.intent.network_policy,
             outer_containment=(

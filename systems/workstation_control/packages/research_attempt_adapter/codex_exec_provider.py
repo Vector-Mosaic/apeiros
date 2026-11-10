@@ -70,6 +70,7 @@ _CODEX_RELEASE_PROVIDER_PROFILE = "codex-provider.v3"
 _CODEX_MODEL_PROVIDER = "openai"
 _CODEX_MODELS = frozenset({"gpt-5.6-sol", "gpt-6-astra"})
 _CODEX_REASONING_EFFORT = "ultra"
+_CODEX_CONFIGURABLE_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 _BASELINE_CAPABILITIES = frozenset({"shell", "web_search", "native_delegation"})
 _PERMISSION_ID = "wc_formal_attempt"
 _LOCAL_ENVIRONMENT_ID = "local"
@@ -78,6 +79,10 @@ _LOCAL_ENVIRONMENT_ID = "local"
 # actual provider and machine capacity remain observed facts. Depth remains a
 # structural parentage boundary rather than a worker-count quota.
 _UNBOUNDED_V1_THREAD_CAPACITY = "9223372036854775807"
+# Native Codex represents this setting as a signed integer. Preserve the
+# accepted absence of an internal tool-output ceiling independently of the
+# authentic model catalog's product default.
+_UNBOUNDED_TOOL_OUTPUT_TOKEN_LIMIT = 9223372036854775807
 _FORMAL_DELEGATION_MAX_DEPTH = 2
 
 
@@ -98,6 +103,7 @@ class CodexReleaseModelBinding:
     reasoning_effort: str
     catalog_path: str
     catalog_sha256: str
+    helper_reasoning_effort: str | None = None
 
     def __post_init__(self) -> None:
         values = self.as_dict()
@@ -106,7 +112,10 @@ class CodexReleaseModelBinding:
         if (
             re.fullmatch(r"[0-9a-f]{40}", self.release_commit) is None
             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", self.model) is None
-            or self.reasoning_effort != _CODEX_REASONING_EFFORT
+            or self.reasoning_effort not in _CODEX_CONFIGURABLE_REASONING_EFFORTS
+            or (self.helper_reasoning_effort is not None
+                and self.helper_reasoning_effort not in _CODEX_CONFIGURABLE_REASONING_EFFORTS)
+            or (self.helper_reasoning_effort is None and self.reasoning_effort != _CODEX_REASONING_EFFORT)
             or any(re.fullmatch(r"[0-9a-f]{64}", digest) is None
                    for digest in (self.profile_sha256, self.catalog_sha256))
         ):
@@ -130,14 +139,20 @@ class CodexReleaseModelBinding:
             "release_root", "release_commit", "profile_path", "profile_sha256",
             "model", "reasoning_effort", "catalog_path", "catalog_sha256",
         }
+        if isinstance(value, Mapping) and value.get("schema_version") == "wc.codex_release_model_binding.v2":
+            fields.add("helper_reasoning_effort")
+        schema = ("wc.codex_release_model_binding.v2" if "helper_reasoning_effort" in fields
+                  else "wc.codex_release_model_binding.v1")
         if (not isinstance(value, Mapping) or set(value) != fields | {"schema_version"}
-                or value.get("schema_version") != "wc.codex_release_model_binding.v1"):
+                or value.get("schema_version") != schema
+                or (schema.endswith(".v2") and type(value.get("helper_reasoning_effort")) is not str)):
             raise ContractError("invalid_model_binding", "Release model binding must have its exact closed schema.")
         return cls(**{key: value[key] for key in fields})
 
     def as_dict(self) -> dict[str, str]:
-        return {
-            "schema_version": "wc.codex_release_model_binding.v1",
+        result = {
+            "schema_version": ("wc.codex_release_model_binding.v1" if self.helper_reasoning_effort is None
+                               else "wc.codex_release_model_binding.v2"),
             "release_root": self.release_root,
             "release_commit": self.release_commit,
             "profile_path": self.profile_path,
@@ -147,6 +162,9 @@ class CodexReleaseModelBinding:
             "catalog_path": self.catalog_path,
             "catalog_sha256": self.catalog_sha256,
         }
+        if self.helper_reasoning_effort is not None:
+            result["helper_reasoning_effort"] = self.helper_reasoning_effort
+        return result
 
     def verify_files(self) -> None:
         try:
@@ -171,6 +189,7 @@ def _require_execution_spec_cognitive_policy(
         if (type(model_binding) is not CodexReleaseModelBinding
                 or spec.model_profile != model_binding.model
                 or spec.reasoning_effort != model_binding.reasoning_effort
+                or spec.helper_reasoning_effort != model_binding.helper_reasoning_effort
                 or spec.source_working_directory != model_binding.release_root):
             raise ProviderRejectedError(
                 "codex_cognitive_policy_mismatch",
@@ -186,11 +205,17 @@ def _require_execution_spec_cognitive_policy(
         or spec.provider_profile != _CODEX_PROVIDER_PROFILE
         or spec.model_profile not in _CODEX_MODELS
         or spec.reasoning_effort != _CODEX_REASONING_EFFORT
+        or spec.helper_reasoning_effort is not None
     ):
         raise ProviderRejectedError(
             "codex_cognitive_policy_mismatch",
             "Codex requires the exact bound Sol or Astra model with ultra and no fallback.",
         )
+
+
+def _helper_reasoning_effort(spec: ProviderExecutionSpec) -> str:
+    # Absence retains the historical immutable v2 policy: helper == root.
+    return spec.reasoning_effort if spec.helper_reasoning_effort is None else spec.helper_reasoning_effort
 
 
 class CodexExecProvider:
@@ -296,6 +321,7 @@ class CodexExecProvider:
             f"model={json.dumps(spec.model_profile)}",
             f"model_provider={json.dumps(_CODEX_MODEL_PROVIDER)}",
             f"model_reasoning_effort={json.dumps(spec.reasoning_effort)}",
+            f"tool_output_token_limit={_UNBOUNDED_TOOL_OUTPUT_TOKEN_LIMIT}",
             (
                 "model_catalog_json="
                 + json.dumps(self._forward(self.model_catalog_path))
@@ -319,10 +345,11 @@ class CodexExecProvider:
             "features.browser_use_full_cdp_access=false",
             "features.goals=false",
             "features.in_app_browser=false",
-            "features.multi_agent=true",
+            f"features.multi_agent={json.dumps('native_delegation' in spec.baseline_capabilities)}",
             "features.multi_agent_v2.enabled=false",
+            f"agents.enabled={json.dumps('native_delegation' in spec.baseline_capabilities)}",
             f"agents.default_subagent_model={json.dumps(spec.model_profile)}",
-            f"agents.default_subagent_reasoning_effort={json.dumps(spec.reasoning_effort)}",
+            f"agents.default_subagent_reasoning_effort={json.dumps(_helper_reasoning_effort(spec))}",
             f"agents.max_depth={_FORMAL_DELEGATION_MAX_DEPTH}",
             "agents.max_threads=" + _UNBOUNDED_V1_THREAD_CAPACITY,
             "features.plugin_sharing=false",
@@ -580,8 +607,9 @@ class CodexExecProvider:
             "features.in_app_browser": False,
             "features.multi_agent": "native_delegation" in spec.baseline_capabilities,
             "features.multi_agent_v2.enabled": False,
+            "agents.enabled": "native_delegation" in spec.baseline_capabilities,
             "agents.default_subagent_model": spec.model_profile,
-            "agents.default_subagent_reasoning_effort": spec.reasoning_effort,
+            "agents.default_subagent_reasoning_effort": _helper_reasoning_effort(spec),
             "agents.max_depth": _FORMAL_DELEGATION_MAX_DEPTH,
             "features.plugin_sharing": False,
             "features.remote_plugin": False,

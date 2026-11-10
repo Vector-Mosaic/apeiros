@@ -33,9 +33,10 @@ def profile_read(root: Path) -> dict:
     return {
         "schema_version": "workstation_control.rh_model_runtime_profile_read.v1",
         "release_root": str(root), "release_sha": RELEASE,
-        "profile_path": str(host / "assets/model-runtime-profile.v1.json"), "profile_sha256": PROFILE_DIGEST,
-        "profile": {"schema_version": "workstation_control.rh_model_runtime_profile.v1", "provider": "openai",
-            "model": "fixture-next-model", "reasoning_effort": "ultra", "native_cli_version": "0.153.4",
+        "profile_path": str(host / "assets/model-runtime-profile.v2.json"), "profile_sha256": PROFILE_DIGEST,
+        "profile": {"schema_version": "workstation_control.rh_model_runtime_profile.v2", "provider": "openai",
+            "model": "fixture-next-model", "reasoning_effort": "ultra", "helper_reasoning_effort": "ultra",
+            "native_cli_version": "0.153.4",
             "catalog_relative_path": catalog_relative, "catalog_sha256": "e" * 64},
         "catalog": {"path": str(root / catalog_relative), "sha256": "e" * 64},
         "native_runtime": {"cli_path": str(host / "runtime/codex"), "version": "0.153.4",
@@ -69,7 +70,9 @@ class ModelPolicyTransitionCliTests(unittest.TestCase):
         self.request = {"schema_version": OWNER_SCHEMA, "mode": "validate", "target_release_sha": RELEASE,
             "runtime_lease": {"path": "/run/fixture-runtime.lock", "identity": [1, 2], "sha256": "2" * 64,
                 "pid": 1234, "start_ticks": 5678, "uid": 997}, "transition_request": self.transition}
-        self.store = SimpleNamespace(paths=object())
+        self.source_policy = {"model": "fixture-original-model", "reasoning_effort": "ultra"}
+        self.source = SimpleNamespace(payload={"execution_policy": self.source_policy}, payload_digest="1" * 64)
+        self.store = SimpleNamespace(paths=object(), get_revision=Mock(return_value=self.source))
         self.lease = SimpleNamespace(uid=997, assert_held=Mock(name="assert_held"))
         self.interface = Mock()
         self.interface.validate_model_policy_transition_from_owner.return_value = {"status": "eligible", "writes": False}
@@ -196,6 +199,44 @@ class ModelPolicyTransitionCliTests(unittest.TestCase):
         self.stopped.assert_not_called()
         self.opened.assert_not_called()
 
+    def test_explicit_helper_policy_is_bound_and_forwarded_without_inheritance(self) -> None:
+        self.profile["profile"]["helper_reasoning_effort"] = "max"
+        self.transition["target_selection"]["helper_reasoning_effort"] = "max"
+        self.request["mode"] = "apply_or_verify"
+        self.verification["schema_version"] = "mathematical_research.mission_model_policy_transition_verification.v2"
+        result = self.invoke()
+        self.interface.transition_model_policy_from_owner.assert_called_once_with(**self.inputs())
+        self.interface.verify_model_policy_transition_from_owner.assert_called_once_with(**self.inputs())
+        self.assertEqual(result["model_runtime_profile"]["profile"]["helper_reasoning_effort"], "max")
+        self.store.get_revision.assert_not_called()
+
+    def test_explicit_wrong_helper_policy_is_rejected_before_opening_store(self) -> None:
+        self.transition["target_selection"]["helper_reasoning_effort"] = "max"
+        with self.assertRaisesRegex(ValueError, "exact installed release profile"):
+            self.invoke()
+        self.stopped.assert_not_called()
+        self.opened.assert_not_called()
+
+    def test_legacy_model_only_request_preserves_actual_v3_source_helper(self) -> None:
+        self.source_policy.update(schema_version=3, helper_reasoning_effort="max")
+        self.profile["profile"]["helper_reasoning_effort"] = "max"
+        self.invoke()
+        self.store.get_revision.assert_called_once_with(TOOL.RevisionRef(
+            TOOL.TypedWorkspaceId(TOOL.IdentityKind.MISSION, TOOL.DOT6_MISSION_ID), 8))
+        self.interface.validate_model_policy_transition_from_owner.assert_called_once_with(**self.inputs())
+        self.assertNotIn("helper_reasoning_effort", self.inputs()["target_selection"])
+
+    def test_legacy_model_only_cannot_silently_change_helper_or_use_wrong_preimage(self) -> None:
+        self.source_policy.update(schema_version=3, helper_reasoning_effort="max")
+        with self.assertRaisesRegex(ValueError, "release profile helper effort"):
+            self.invoke()
+        self.opened.assert_not_called()
+        self.profile["profile"]["helper_reasoning_effort"] = "max"
+        self.source.payload_digest = "0" * 64
+        with self.assertRaisesRegex(ValueError, "preimage is absent or changed"):
+            self.invoke()
+        self.opened.assert_not_called()
+
     def test_wrong_principal_and_changed_lease_do_not_report_success(self) -> None:
         self.lease.uid = 998
         with self.assertRaisesRegex(ValueError, "actual Host lease principal"):
@@ -223,7 +264,9 @@ class ModelPolicyTransitionCliTests(unittest.TestCase):
         entries = [item for item in usage["verbs"] if item["name"] == VERB]
         self.assertEqual(len(entries), 1)
         self.assertIn("--request FILE|-", entries[0]["request"])
-        self.assertIn("same-provider/same-effort", entries[0]["side_effects"])
+        self.assertIn("same-provider", entries[0]["side_effects"])
+        self.assertIn("same-effort model-only", entries[0]["side_effects"])
+        self.assertIn("organic-helper effort", entries[0]["side_effects"])
         self.assertIn("paired-selection start fence", entries[0]["side_effects"])
         self.assertNotIn(VERB, TOOL._HOST_BRIDGE_ACTIONS)
         self.assertFalse(any(item["owner_method"] in {
@@ -269,6 +312,7 @@ class FormalModelBindingCliTests(unittest.TestCase):
             profile_path=self.profile["profile_path"], profile_sha256=self.profile["profile_sha256"],
             model=self.profile["profile"]["model"], reasoning_effort=self.profile["profile"]["reasoning_effort"],
             catalog_path=self.profile["catalog"]["path"], catalog_sha256=self.profile["catalog"]["sha256"],
+            helper_reasoning_effort=self.profile["profile"]["helper_reasoning_effort"],
         )
         self.assertEqual(self.runtime, original_runtime)
         self.assertEqual(self.profile, original_profile)
@@ -307,6 +351,43 @@ class FormalModelBindingCliTests(unittest.TestCase):
 
 
 class ModelProfileReaderCliTests(unittest.TestCase):
+    def test_profile_reader_preserves_explicit_root_and_helper_settings(self) -> None:
+        value = profile_read(REPO_ROOT)
+        value["profile"]["reasoning_effort"] = "max"
+        value["profile"]["helper_reasoning_effort"] = "ultra"
+        completed = SimpleNamespace(returncode=0, stdout=json.dumps(value).encode(), stderr=b"")
+        with patch.object(TOOL, "_read_owner_release_commit", return_value=RELEASE), \
+             patch.object(TOOL.subprocess, "run", return_value=completed):
+            self.assertEqual(TOOL._read_owner_model_profile(), value)
+
+    def test_profile_reader_keeps_historical_v1_shape_without_inserting_helper_policy(self) -> None:
+        value = profile_read(REPO_ROOT)
+        value["profile"]["schema_version"] = "workstation_control.rh_model_runtime_profile.v1"
+        del value["profile"]["helper_reasoning_effort"]
+        value["profile_path"] = str(REPO_ROOT / "systems/workstation_control/services/rh-mission-host/assets/model-runtime-profile.v1.json")
+        completed = SimpleNamespace(returncode=0, stdout=json.dumps(value).encode(), stderr=b"")
+        with patch.object(TOOL, "_read_owner_release_commit", return_value=RELEASE), \
+             patch.object(TOOL.subprocess, "run", return_value=completed):
+            self.assertEqual(TOOL._read_owner_model_profile(), value)
+
+    def test_v2_requires_explicit_supported_helper_and_matching_profile_version_path(self) -> None:
+        for defect in ("missing_helper", "unknown_helper", "wrong_profile_path", "unknown_root"):
+            value = profile_read(REPO_ROOT)
+            if defect == "missing_helper":
+                del value["profile"]["helper_reasoning_effort"]
+            elif defect == "unknown_helper":
+                value["profile"]["helper_reasoning_effort"] = "future-unknown"
+            elif defect == "unknown_root":
+                value["profile"]["reasoning_effort"] = "future-unknown"
+            else:
+                value["profile_path"] = str(REPO_ROOT / "systems/workstation_control/services/rh-mission-host/assets/model-runtime-profile.v1.json")
+            completed = SimpleNamespace(returncode=0, stdout=json.dumps(value).encode(), stderr=b"")
+            with self.subTest(defect=defect), \
+                 patch.object(TOOL, "_read_owner_release_commit", return_value=RELEASE), \
+                 patch.object(TOOL.subprocess, "run", return_value=completed), \
+                 self.assertRaises((ValueError, TOOL.MissionInterfaceError)):
+                TOOL._read_owner_model_profile()
+
     def test_profile_reader_invokes_only_its_own_installed_node_wrapper(self) -> None:
         value = profile_read(REPO_ROOT)
         completed = SimpleNamespace(returncode=0, stdout=json.dumps(value).encode(), stderr=b"")

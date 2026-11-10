@@ -770,6 +770,12 @@ Later terminal state is allowed for authentic late output. Write, semantic
 no-op, replay, selected read/discovery/change/reconstruction, and full audit all
 fail closed if that exact Capture/Epoch/artifact custody is absent or corrupt.
 
+Continuing participant captures retain observed native root/parent/child lineage
+inside the parent participant's provenance. Search, exact reads and recovery
+project that same lineage without giving an organic helper participant authority.
+Malformed current lineage rejects rather than borrowing unrelated legacy fields;
+historical flat parent/child metadata keeps its original projection.
+
 `interpret_material` either creates an Evidence meaning revision over explicit
 capture scopes or records `reviewed_no_current_semantic_delta` for one complete
 artifact. A scope may reference an existing raw capture or carry exact root
@@ -1183,6 +1189,11 @@ participant end-stage assignment receives only final `record_strategy`, shared
 scientific reads and their page continuations, and exact original-operation
 recovery. It receives no historical checkpoint, organization mutation,
 communication, attention, execution-input or execution-control permission.
+Native subagents remain available under that same closeout assignment and the
+parent's existing permissions, with true child attribution. They can read,
+check, draft and help complete its finalization; their availability grants no
+independent assignment, research, succession or public disclosure. The existing
+orchestrator retains parent responsibility and settles the full family.
 
 Only a role-disjoint `authorize_exact_delta` Admission Decision may authorize
 one exact atomic internal canonical delta. The exclusive mechanical writer must
@@ -1290,23 +1301,35 @@ remain distinct effects.
 
 ## Execution-policy contract
 
-The current creation default remains OpenAI `gpt-6-astra` with reasoning effort
-`ultra` and no fallback. Exact unversioned Sol/ultra and Astra/ultra contracts
-retain their historical meaning and bytes. The older operator-only
-Sol-to-Astra migration retains that exact scope; it does not become a generic
-transition or admit a versioned predecessor. New genesis still uses the
-unversioned Astra contract and rejects a supplied versioned policy.
+[Private operational or separate-project material omitted.]
 
 The separate owner-only model transition derives one immutable revision of the
-same Mission. Its policy explicitly carries `schema_version: 2`; persisted v2
-model and effort selectors remain readable independently of the currently
-installed model catalog. This is historical interpretation, not launch
-admission. The new target must be a different model with the **same provider
-and exact reasoning effort** as its source. Provider remains OpenAI. The
-operator supplies a selection, not a replacement policy, and cannot use this
-operation to change purpose, capabilities, authorization, containment, fallback,
-scientific state, account, budget or concurrency semantics, or to un-fence the
-Mission. The successor changes model, policy-format marker and control revision;
+same Mission. Historical two-field target selections (`model`,
+`reasoning_effort`) keep their exact model-only meaning: the target must name a
+different model with the same root effort, and any explicit helper effort is
+preserved. The resulting policy carries `schema_version: 2` unless its source
+already has v3 helper policy. An explicit three-field selection also includes
+`helper_reasoning_effort`; it may change the model, dedicated-participant effort
+or organic-helper effort while preserving the other policies. It writes
+`schema_version: 3`. The target must differ in at least one effective selected
+value; adding a format marker alone is not a transition.
+
+Persisted v2/v3 selectors remain readable independently of the installed model
+catalog. A historical policy without a helper field means its helper selection
+follows its root effort; this interpretation does not rewrite original bytes
+or certify the old runtime's behavior. Current catalog/native support and exact
+request enforcement belong to runtime admission. The settings are exact
+requirements, not preferences: unsupported selection or a mismatch must fail
+before inference, with no lower-effort or model fallback.
+
+Provider remains OpenAI. The operator supplies a selection, not a replacement
+policy, and cannot use this operation to change purpose, capabilities,
+authorization, containment, fallback, scientific state, account, budget or
+concurrency semantics, or to un-fence the Mission. Dedicated RH roles—including
+continuing delegates—use the root setting; their organic internal assistants use
+the helper setting. Neither setting confers a different role or permission.
+The successor changes only selected model/reasoning fields, policy-format marker
+and control revision;
 under the existing Mission successor convention, a historical absent
 `scientific_context_id` also becomes explicit `null`, preserving its unbound
 meaning rather than creating a Context binding. A model choice is not
@@ -1319,7 +1342,7 @@ and the existing
 [`WorkspaceStore`](../../../systems/mathematical_research/packages/research_core/research_core/workspace_store.py).
 The owner interface separates read-only validation, transition and read-only
 verification. Each binds the exact source Mission revision and payload digest,
-canonical-authority digest, complete Store cut and target model/effort. The
+canonical-authority digest, complete Store cut and exact target selection. The
 first effect requires an effective unfenced Mission, no authorized or bound
 legacy Epoch, and a quiesced root6 Store with no current writer and the same
 principal as its last closed writer. The existing transaction atomically claims
@@ -1336,10 +1359,10 @@ start fence. Read-only validation establishes current eligibility without
 reserving the cut; verification reconciles the exact committed operation.
 
 Workstation Control owns the immutable release profile at
-[`rh-mission-host/assets/model-runtime-profile.v1.json`](../../../systems/workstation_control/services/rh-mission-host/assets/model-runtime-profile.v1.json)
+[`rh-mission-host/assets/model-runtime-profile.v2.json`](../../../systems/workstation_control/services/rh-mission-host/assets/model-runtime-profile.v2.json)
 and its shared
 [`config.ts` validator](../../../systems/workstation_control/services/rh-mission-host/src/config.ts).
-The profile binds provider, model, effort, native CLI version and exact
+The v2 profile binds provider, model, root and helper efforts, native CLI version and exact
 release-local catalog path/digest. Its supported read-only wrapper authenticates
 those release inputs and native runtime receipt; it is not a model-acceptance or
 general readiness verdict. The Mission facade binds an effectful target to that
@@ -1349,6 +1372,10 @@ lease and crash-convergent paired launch selection remain Workstation Control
 responsibilities. The [Host operating owner](../workstation_control/Operations/remote-host_RH_Mission_Host.md)
 owns the fenced apply-or-verify and verify-only recovery procedure; no provider
 call, service start or research resume is part of the semantic transition.
+Historical two-field request/result/verification v1 shapes remain unchanged.
+Explicit helper selections use v2 request/result/verification shapes and retain
+both effective source and target settings. Exact replay and current-target
+verification remain different operations in both versions.
 
 The Host checks the actual current Mission policy against its release before
 retained participant admission or native recovery. Continued native requests
@@ -1365,36 +1392,53 @@ instructions and its explicit statement that the previous model differs.
 Qualification checks that complete message in the first resumed provider input,
 alongside exact model/provider/effort selection, original history and held
 custody. A matching substring, successful configuration reply or inferred
-comprehension does not replace those observations. No new notice ledger,
-history rewrite or native patch is introduced. Neither effective configuration
-nor the native announcement supplies research-resume authority or overrides an
-independent pause. Existing formal Attempt intents/results keep their original
-model on replay.
+comprehension does not replace those observations. This model-identity announcement
+retains its existing native owner; it does not deliver effort-only policy changes.
 
-The exact Mission effort selector remains `ultra` for the current default.
-Configured/reported native effort and serialized provider effort must be
-reported separately. The current pinned catalog/runtime maps native `ultra` to
-provider `medium`, observed unchanged across original and resumed fixture
-requests. Preserving that existing mapping is not a redefinition of the accepted
-policy, proof of its intended meaning or contract compliance, or a statement
-about overall cognition. Exact model/runtime qualification must address the
-mapping and desired meaning before production use. The combined provider-free
-native continuation case passed in its documented staging scope;
-[Testing](History/Testing.md#model-switch-support-qualification--november-9) records the
-exact source, observations and remaining selected-model limits.
+The Host separately delivers the current checked runtime policy and actual
+assigned purpose to the held parent and retained organic helpers through the
+existing canonical managed-input prepare/append/reconcile owner. The native
+`runtime_policy` input kind preserves developer authority and is bound into the
+original locator and reconciliation. The complete current Mission reference
+distinguishes later reselection from an earlier identical policy. Canonical
+receipt and application to the current model context remain different facts:
+reconciliation recognizes the original native item and its exact authoritative
+message payload without appending it again; a conflicting or duplicate identity
+rejects. Unconfirmed application holds admission. This introduces no separate
+policy ledger or history rewrite. Neither effective configuration, canonical
+delivery nor the native model announcement supplies research-resume authority
+or overrides an independent pause. Existing formal Attempt intents/results keep
+their original model and effort on replay.
 
-Fresh formal Attempts from a policy-v2 Mission use the separately versioned
-`codex-provider.v3` contract. The installed Mission facade derives the typed
+The current selection remains native `ultra` for dedicated roles and their
+organic helpers. Configured/reported native effort and serialized provider
+effort must be reported separately. The authentic selected Astra record supports
+Ultra and its explicit `xhigh` backend mapping; unsupported metadata or a
+root/helper effort mismatch fails before inference without fallback. Actual
+initialized-process, native-parentage and outgoing-request observations establish
+those different boundaries. The earlier `medium` fallback is retained as a
+defect in the on-demand
+[qualification record](History/Testing.md#model-switch-support-qualification--november-9),
+not as the accepted current contract or evidence of historical production wire
+behavior. Exact model/runtime qualification remains separate from provider
+acceptance and scientific effectiveness.
+
+Fresh formal Attempts from a policy-v2 or policy-v3 Mission use the separately
+versioned `codex-provider.v3` contract. The installed Mission facade derives the typed
 `CodexReleaseModelBinding` from the same Host profile reader and supplies it as
 trusted `FormalAttemptRuntimeFacts`, never as a model-supplied request field.
 [`mission_attempt_runtime.py`](../../../systems/mathematical_research/packages/research_core/research_core/mission_attempt_runtime.py)
-requires that binding to match the current Mission model/effort and binds it into
-the new immutable Attempt intent. The
+requires that binding to match the current Mission model and effective root/helper
+efforts and binds it into the new immutable Attempt intent. The
 [`Codex provider`](../../../systems/workstation_control/packages/research_attempt_adapter/codex_exec_provider.py)
 uses its exact selected catalog and carries the binding into
 `wc.codex_attempt_worker_request.v2`, under the existing request digest. The
-worker rechecks the exact release/profile/catalog and model/ultra selection;
+worker rechecks the exact release/profile/catalog and selected root/helper settings;
 it does not introduce a second catalog parser or accept a caller model override.
+An explicit helper selection uses v3 Attempt intent, provider execution
+specification and result shapes. Their historical v2 forms retain original
+bytes and implicit helper-equals-root meaning; reading those records does not
+qualify an old runtime for fresh inference.
 Historical `codex-provider.v2` and worker-request-v1 semantics remain exact.
 Recovering an already-issued Attempt retains its original intent/result and
 does not derive a replacement from the new Mission policy or relaunch it.

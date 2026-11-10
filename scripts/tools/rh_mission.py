@@ -113,6 +113,7 @@ from research_core.workspace_paths import (  # noqa: E402
 )
 from research_core.workspace_schema import (  # noqa: E402
     IdentityKind,
+    RevisionRef,
     TypedWorkspaceId,
     open_immutable_snapshot_connection,
     open_snapshot_connection,
@@ -545,9 +546,11 @@ def _usage_contract() -> dict[str, Any]:
             {
                 "name": "owner-transition-model-policy",
                 "side_effects": (
-                    "validate read-only, apply_or_verify one exact stopped same-provider/same-effort "
-                    "model successor with atomic writer claim/release, or verify the current original "
+                    "validate read-only, apply_or_verify one exact stopped same-provider model/reasoning "
+                    "successor with atomic writer claim/release, or verify the current original "
                     "result read-only; requires installed release profile and actual Host lease; "
+                    "legacy two-field selections preserve same-effort model-only semantics; explicit "
+                    "three-field selections bind dedicated-role and organic-helper effort; "
                     "effectful use belongs behind the paired-selection start fence; no provider, "
                     "research, account, budget, concurrency, service or schedule effects"
                 ),
@@ -3166,19 +3169,26 @@ def _read_owner_model_profile() -> Mapping[str, Any]:
             or value.get("release_root") != str(REPO_ROOT)
             or value.get("release_sha") != _read_owner_release_commit()):
         raise ValueError("model profile reader returned another installed release")
+    profile_version = value["profile"].get("schema_version") if isinstance(value["profile"], Mapping) else None
+    explicit_helper = profile_version == "workstation_control.rh_model_runtime_profile.v2"
     profile = _require_closed_mapping(value["profile"], {"schema_version", "provider", "model", "reasoning_effort",
-        "native_cli_version", "catalog_relative_path", "catalog_sha256"}, location="Host profile read.profile")
+        "native_cli_version", "catalog_relative_path", "catalog_sha256"}
+        | ({"helper_reasoning_effort"} if explicit_helper else set()), location="Host profile read.profile")
     catalog = _require_closed_mapping(value["catalog"], {"path", "sha256"}, location="Host profile read.catalog")
     native = _require_closed_mapping(value["native_runtime"], {"cli_path", "version", "receipt_path", "receipt_sha256"},
                                      location="Host profile read.native_runtime")
-    for key in ("provider", "model", "reasoning_effort", "native_cli_version", "catalog_relative_path"):
+    for key in ("provider", "model", "reasoning_effort", "native_cli_version", "catalog_relative_path",
+                *(("helper_reasoning_effort",) if explicit_helper else ())):
         _require_exact_text(profile[key], location="Host profile read.profile." + key)
     for digest in (value["profile_sha256"], profile["catalog_sha256"], catalog["sha256"], native["receipt_sha256"]):
         _require_store_root6_digest(digest, location="Host profile read digest")
     host_root = REPO_ROOT / "systems/workstation_control/services/rh-mission-host"
-    if (profile["schema_version"] != "workstation_control.rh_model_runtime_profile.v1"
+    supported_efforts = {"low", "medium", "high", "xhigh", "max", "ultra"}
+    if (profile["schema_version"] not in {"workstation_control.rh_model_runtime_profile.v1", "workstation_control.rh_model_runtime_profile.v2"}
+            or profile["reasoning_effort"] not in supported_efforts
+            or (explicit_helper and profile["helper_reasoning_effort"] not in supported_efforts)
             or value["scope"] != "immutable_release_inputs_and_runtime_receipt_not_model_acceptance"
-            or value["profile_path"] != str(host_root / "assets/model-runtime-profile.v1.json")
+            or value["profile_path"] != str(host_root / f"assets/model-runtime-profile.v{2 if explicit_helper else 1}.json")
             or catalog["path"] != str(REPO_ROOT / profile["catalog_relative_path"])
             or catalog["sha256"] != profile["catalog_sha256"]
             or native["cli_path"] != str(host_root / "runtime/codex")
@@ -3241,17 +3251,33 @@ def _run_owner_model_transition(
         if (any(type(value[name]) is not int or value[name] < 0 for name in ("device", "inode"))
                 or value != {"device": actual.st_dev, "inode": actual.st_ino}):
             raise ValueError("model policy transition differs from its exact " + key)
-    target = _require_closed_mapping(transition["target_selection"], {"model", "reasoning_effort"},
+    selection_keys = {"model", "reasoning_effort"}
+    if isinstance(transition["target_selection"], Mapping) and "helper_reasoning_effort" in transition["target_selection"]:
+        selection_keys.add("helper_reasoning_effort")
+    target = _require_closed_mapping(transition["target_selection"], selection_keys,
                                      location="transition.target_selection")
     profile_read = _read_owner_model_profile()
     profile = profile_read["profile"]
     if (profile_read["profile_sha256"] != transition["target_profile_sha256"]
             or profile["provider"] != "openai"
-            or target != {key: profile[key] for key in ("model", "reasoning_effort")}):
+            or any(target[key] != profile[key] for key in ("model", "reasoning_effort"))
+            or ("helper_reasoning_effort" in target
+                and target["helper_reasoning_effort"] != profile.get("helper_reasoning_effort", profile["reasoning_effort"]))):
         raise ValueError("model policy target differs from the exact installed release profile")
     store, lease = _stopped_owner_store(options, request, label="model policy transition")
     if lease.uid != os.geteuid():
         raise ValueError("model policy owner must execute as the actual Host lease principal")
+    if "helper_reasoning_effort" not in target:
+        # The legacy model-only shape preserves the original helper policy. In
+        # v3 that can differ from root effort; never infer it from the new model
+        # or quietly select the installed profile's helper setting instead.
+        source = store.get_revision(RevisionRef(TypedWorkspaceId(IdentityKind.MISSION, mission_id), revision))
+        if source is None or source.payload_digest != transition["expected_mission_payload_sha256"]:
+            raise ValueError("model policy transition original Mission preimage is absent or changed")
+        source_policy = source.payload["execution_policy"]
+        preserved_helper = source_policy.get("helper_reasoning_effort", source_policy["reasoning_effort"])
+        if preserved_helper != profile.get("helper_reasoning_effort", profile["reasoning_effort"]):
+            raise ValueError("model policy target differs from the exact installed release profile helper effort")
     interface = MissionInterface(store=store, cas=EvidenceCAS(store.paths), expected_mission_id=mission_id)
     inputs = {key: transition[key] for key in ("expected_mission_revision", "expected_mission_payload_sha256",
         "expected_canonical_authority_digest", "expected_store_cut", "target_selection")}
@@ -3286,6 +3312,8 @@ def _formal_model_binding(runtime_payload: Mapping[str, Any]) -> CodexReleaseMod
         profile_path=read["profile_path"], profile_sha256=read["profile_sha256"],
         model=read["profile"]["model"], reasoning_effort=read["profile"]["reasoning_effort"],
         catalog_path=read["catalog"]["path"], catalog_sha256=read["catalog"]["sha256"],
+        **({"helper_reasoning_effort": read["profile"]["helper_reasoning_effort"]}
+           if "helper_reasoning_effort" in read["profile"] else {}),
     )
 
 

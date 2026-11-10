@@ -65,6 +65,34 @@ class RootCaptureDescriptorTests(unittest.TestCase):
         self.assertEqual(after["origin_epoch_state"], "failed_before_checkpoint")
         self.assertEqual(after["cut_relation"], before["cut_relation"])
 
+    def test_current_participant_lineage_keeps_exact_nested_root_in_search_fields(self) -> None:
+        selected = material()
+        lineage = {"root_thread_id": "native.participant", "parent_thread_id": "native.helper.parent",
+                   "child_thread_id": "native.helper.child"}
+        selected["record"]["provenance"].update({
+            "native_thread_id": lineage["root_thread_id"], "native_lineage": lineage,
+        })
+        rendered = projection.build_capture_descriptor(selected, checkpoint=None)
+        self.assertEqual(rendered["native_lineage"], lineage)
+        self.assertEqual(project_root_capture_fields(rendered)["relationships"],
+                         canonical_json_bytes(lineage).decode("utf-8"))
+
+    def test_malformed_current_lineage_rejects_instead_of_using_flat_legacy_fields(self) -> None:
+        lineage = {"root_thread_id": "native.participant", "parent_thread_id": "native.helper.parent",
+                   "child_thread_id": "native.helper.child"}
+        for invalid in (None, {}, {**lineage, "extra": "not accepted"},
+                        {**lineage, "root_thread_id": "other.participant"},
+                        {**lineage, "parent_thread_id": lineage["child_thread_id"]},
+                        {**lineage, "child_thread_id": lineage["root_thread_id"]},
+                        {**lineage, "child_thread_id": " child "}):
+            with self.subTest(lineage=invalid):
+                selected = material()
+                selected["record"]["provenance"].update({
+                    "native_thread_id": lineage["root_thread_id"], "native_lineage": invalid,
+                })
+                with self.assertRaisesRegex(store.WorkspaceIntegrityError, "native lineage"):
+                    projection.build_capture_descriptor(selected, checkpoint=None)
+
 
 class CaptureAffectedBoundaryTests(unittest.TestCase):
     def test_checkpoint_affected_set_includes_origin_and_failed_terminal_crossings(self) -> None:

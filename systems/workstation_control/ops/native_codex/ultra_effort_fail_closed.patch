@@ -1,0 +1,586 @@
+diff --git a/codex-rs/app-server/src/request_processors/initialize_processor.rs b/codex-rs/app-server/src/request_processors/initialize_processor.rs
+--- a/codex-rs/app-server/src/request_processors/initialize_processor.rs
++++ b/codex-rs/app-server/src/request_processors/initialize_processor.rs
+@@ -59,6 +59,9 @@
+         if session.initialized() {
+             return Err(invalid_request("Already initialized"));
+         }
++
++        let rh_reasoning_policy = codex_protocol::rh_reasoning_policy::required_reasoning_policy()
++            .map_err(|error| invalid_request(error.to_string()))?;
+ 
+         // TODO(maxj): Revisit capability scoping for `experimental_api_enabled`.
+         // Current behavior is per-connection. Reviewer feedback notes this can
+@@ -140,6 +143,8 @@
+ 
+         let user_agent = get_codex_user_agent();
+         let response = InitializeResponse {
++            rh_ultra_effort_policy: "explicit_catalog_mapping_no_fallback_v1".to_string(),
++            rh_reasoning_policy,
+             user_agent,
+             codex_home,
+             platform_family: std::env::consts::FAMILY.to_string(),
+diff --git a/codex-rs/app-server/tests/suite/v2/initialize.rs b/codex-rs/app-server/tests/suite/v2/initialize.rs
+--- a/codex-rs/app-server/tests/suite/v2/initialize.rs
++++ b/codex-rs/app-server/tests/suite/v2/initialize.rs
+@@ -59,6 +59,7 @@
+         codex_home: response_codex_home,
+         platform_family,
+         platform_os,
++        ..
+     } = to_response::<InitializeResponse>(response)?;
+ 
+     assert!(user_agent.starts_with("codex_vscode/"));
+@@ -171,6 +172,7 @@
+         codex_home: response_codex_home,
+         platform_family,
+         platform_os,
++        ..
+     } = to_response::<InitializeResponse>(response)?;
+ 
+     assert!(user_agent.starts_with("codex_originator_via_env_var/"));
+diff --git a/codex-rs/app-server-protocol/src/protocol/v1.rs b/codex-rs/app-server-protocol/src/protocol/v1.rs
+--- a/codex-rs/app-server-protocol/src/protocol/v1.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v1.rs
+@@ -68,6 +68,12 @@
+ #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+ #[serde(rename_all = "camelCase")]
+ pub struct InitializeResponse {
++    /// Actual native request-mapping policy, not a claim about a provider reply.
++    #[serde(default)]
++    pub rh_ultra_effort_policy: String,
++    /// Immutable configured root/helper selections; roles use native provenance.
++    #[serde(default)]
++    pub rh_reasoning_policy: Option<codex_protocol::rh_reasoning_policy::RhReasoningPolicy>,
+     pub user_agent: String,
+     /// Absolute path to the server's $CODEX_HOME directory.
+     pub codex_home: AbsolutePathBuf,
+diff --git a/codex-rs/app-server-transport/src/transport/mod.rs b/codex-rs/app-server-transport/src/transport/mod.rs
+--- a/codex-rs/app-server-transport/src/transport/mod.rs
++++ b/codex-rs/app-server-transport/src/transport/mod.rs
+@@ -370,6 +370,8 @@
+             id: RequestId::Integer(7),
+             result: Box::new(ClientResponsePayload::Initialize(
+                 codex_app_server_protocol::InitializeResponse {
++                    rh_ultra_effort_policy: "explicit_catalog_mapping_no_fallback_v1".to_string(),
++                    rh_reasoning_policy: None,
+                     user_agent: "codex-test-agent".to_string(),
+                     codex_home,
+                     platform_family: "unix".to_string(),
+diff --git a/codex-rs/app-server-transport/src/transport/remote_control/segment_tests.rs b/codex-rs/app-server-transport/src/transport/remote_control/segment_tests.rs
+--- a/codex-rs/app-server-transport/src/transport/remote_control/segment_tests.rs
++++ b/codex-rs/app-server-transport/src/transport/remote_control/segment_tests.rs
+@@ -136,6 +136,8 @@
+             message: Box::new(OutgoingMessage::Response(OutgoingResponse {
+                 id: RequestId::Integer(7),
+                 result: Box::new(ClientResponsePayload::Initialize(InitializeResponse {
++                    rh_ultra_effort_policy: "explicit_catalog_mapping_no_fallback_v1".to_string(),
++                    rh_reasoning_policy: None,
+                     user_agent: "codex-test-agent".to_string(),
+                     codex_home,
+                     platform_family: "unix".to_string(),
+diff --git a/codex-rs/app-server-transport/src/transport/remote_control/tests.rs b/codex-rs/app-server-transport/src/transport/remote_control/tests.rs
+--- a/codex-rs/app-server-transport/src/transport/remote_control/tests.rs
++++ b/codex-rs/app-server-transport/src/transport/remote_control/tests.rs
+@@ -1623,6 +1623,8 @@
+                 result: Box::new(
+                     codex_app_server_protocol::ClientResponsePayload::Initialize(
+                         codex_app_server_protocol::InitializeResponse {
++                            rh_ultra_effort_policy: "explicit_catalog_mapping_no_fallback_v1".to_string(),
++                            rh_reasoning_policy: None,
+                             user_agent: "codex-test-agent".to_string(),
+                             codex_home: codex_home.path().abs(),
+                             platform_family: "test-family".to_string(),
+diff --git a/codex-rs/core/src/client.rs b/codex-rs/core/src/client.rs
+--- a/codex-rs/core/src/client.rs
++++ b/codex-rs/core/src/client.rs
+@@ -183,39 +183,67 @@
+     pub(crate) service_tier: Option<String>,
+ }
+ 
++/// The native SessionSource determines the role. Turn/role/model overrides cannot
++/// change the immutable root/helper effort selected by the RH launcher.
++fn validate_required_reasoning(
++    model_info: &ModelInfo,
++    effort: Option<&ReasoningEffortConfig>,
++    source: &SessionSource,
++) -> Result<()> {
++    if let Some(expected) = codex_protocol::rh_reasoning_policy::required_reasoning_effort_for_source(source)? {
++        if effort != Some(&expected) {
++            return Err(CodexErr::InvalidRequest(format!(
++                "RH required reasoning policy expects {expected} for this native session; missing or different effort is forbidden"
++            )));
++        }
++        if model_info.used_fallback_model_metadata || !model_info.supported_reasoning_levels.iter()
++            .any(|preset| preset.effort == expected) {
++            return Err(CodexErr::InvalidRequest(format!(
++                "RH required reasoning policy requires explicit model metadata supporting {expected}: {}", model_info.slug
++            )));
++        }
++    }
++    Ok(())
++}
++
++fn validate_realtime_reasoning_policy() -> Result<()> {
++    if codex_protocol::rh_reasoning_policy::required_reasoning_policy()?.is_some() {
++        return Err(CodexErr::InvalidRequest(
++            "RH required reasoning policy cannot be honored by realtime".to_string(),
++        ));
++    }
++    Ok(())
++}
++
+ fn reasoning_effort_for_request(
+     model_info: &ModelInfo,
+     effort: ReasoningEffortConfig,
+-) -> ReasoningEffortConfig {
++) -> Result<ReasoningEffortConfig> {
+     match effort {
+-        ReasoningEffortConfig::Ultra => model_info
+-            .multi_agent_reasoning_effort
+-            .as_ref()
+-            .filter(|effort| {
+-                *effort != &ReasoningEffortConfig::Ultra
+-                    && model_info
+-                        .supported_reasoning_levels
+-                        .iter()
+-                        .any(|preset| &preset.effort == *effort)
+-            })
+-            .cloned()
+-            .or_else(|| {
+-                let supported_reasoning_levels = &model_info.supported_reasoning_levels;
+-                supported_reasoning_levels
+-                    .iter()
+-                    .find(|preset| preset.effort == ReasoningEffortConfig::Max)
+-                    .or_else(|| {
+-                        supported_reasoning_levels
+-                            .iter()
+-                            .rev()
+-                            .find(|preset| preset.effort != ReasoningEffortConfig::Ultra)
+-                    })
+-                    .map(|preset| preset.effort.clone())
+-            })
+-            .unwrap_or(ReasoningEffortConfig::Medium),
++        ReasoningEffortConfig::Ultra => {
++            let supported = |effort: &ReasoningEffortConfig| {
++                model_info.supported_reasoning_levels.iter().any(|preset| &preset.effort == effort)
++            };
++            let mapped = model_info.multi_agent_reasoning_effort.as_ref().filter(|effort| {
++                matches!(effort,
++                    ReasoningEffortConfig::Low | ReasoningEffortConfig::Medium |
++                    ReasoningEffortConfig::High | ReasoningEffortConfig::XHigh |
++                    ReasoningEffortConfig::Max)
++                    && supported(effort)
++            });
++            if model_info.used_fallback_model_metadata || !supported(&ReasoningEffortConfig::Ultra) {
++                return Err(CodexErr::InvalidRequest(format!(
++                    "Ultra requires explicit model metadata advertising Ultra: {}", model_info.slug
++                )));
++            }
++            mapped.cloned().ok_or_else(|| CodexErr::InvalidRequest(format!(
++                "Ultra requires an explicit supported concrete multi_agent_reasoning_effort; no fallback is permitted: {}",
++                model_info.slug
++            )))
++        }
+         // Keep "persistent" in local settings; the Responses API calls it "disabled".
+-        ReasoningEffortConfig::Persistent => ReasoningEffortConfig::Custom("disabled".to_string()),
+-        effort => effort,
++        ReasoningEffortConfig::Persistent => Ok(ReasoningEffortConfig::Custom("disabled".to_string())),
++        effort => Ok(effort),
+     }
+ }
+ 
+@@ -730,6 +758,9 @@
+         mut extra_headers: ApiHeaderMap,
+         api_provider_override: Option<ApiProvider>,
+     ) -> Result<RealtimeWebrtcCallStart> {
++        // Realtime has no qualified effort mapping. Required-reasoning processes
++        // reject this route before auth, HTTP or a sideband connection.
++        validate_realtime_reasoning_policy()?;
+         // Create the media call over HTTP first, then retain matching auth so realtime can attach
+         // the server-side control WebSocket to the call id from that HTTP response.
+         let client_setup = self.current_client_setup().await?;
+@@ -757,6 +788,7 @@
+         &self,
+         mut extra_headers: ApiHeaderMap,
+     ) -> Result<ApiHeaderMap> {
++        validate_realtime_reasoning_policy()?;
+         let client_setup = self.current_client_setup().await?;
+         if let Some(header_value) = self.generate_attestation_header_for().await {
+             extra_headers.insert(X_OAI_ATTESTATION_HEADER, header_value);
+@@ -784,6 +816,10 @@
+             return Ok(Vec::new());
+         }
+ 
++        validate_required_reasoning(model_info, effort.as_ref(), &self.state.session_source)?;
++        let reasoning_effort = effort
++            .map(|effort| reasoning_effort_for_request(model_info, effort))
++            .transpose()?;
+         let client_setup = self.current_client_setup().await?;
+         let transport =
+             self.build_api_transport(&client_setup.api_provider, MEMORIES_SUMMARIZE_ENDPOINT)?;
+@@ -805,13 +841,11 @@
+         let payload = ApiMemorySummarizeInput {
+             model: model_info.slug.clone(),
+             raw_memories,
+-            reasoning: effort
+-                .map(|effort| reasoning_effort_for_request(model_info, effort))
+-                .map(|effort| Reasoning {
+-                    effort: Some(effort),
+-                    summary: None,
+-                    context: None,
+-                }),
++            reasoning: reasoning_effort.map(|effort| Reasoning {
++                effort: Some(effort),
++                summary: None,
++                context: None,
++            }),
+         };
+ 
+         client
+@@ -908,11 +942,13 @@
+         model_info: &ModelInfo,
+         effort: Option<ReasoningEffortConfig>,
+         summary: ReasoningSummaryConfig,
+-    ) -> Reasoning {
+-        Reasoning {
++    ) -> Result<Reasoning> {
++        let effort = effort.or_else(|| model_info.default_reasoning_level.clone());
++        validate_required_reasoning(model_info, effort.as_ref(), &self.state.session_source)?;
++        Ok(Reasoning {
+             effort: effort
+-                .or_else(|| model_info.default_reasoning_level.clone())
+-                .map(|effort| reasoning_effort_for_request(model_info, effort)),
++                .map(|effort| reasoning_effort_for_request(model_info, effort))
++                .transpose()?,
+             summary: (model_info.supports_reasoning_summary_parameter
+                 && summary != ReasoningSummaryConfig::None)
+                 .then_some(summary),
+@@ -921,7 +957,7 @@
+             context: model_info
+                 .use_responses_lite
+                 .then_some(ReasoningContext::AllTurns),
+-        }
++        })
+     }
+ 
+     fn build_responses_request(
+@@ -985,7 +1021,7 @@
+                 }
+             }
+         }
+-        let reasoning = self.build_reasoning(model_info, effort, summary);
++        let reasoning = self.build_reasoning(model_info, effort, summary)?;
+         let stream_options = (self.state.concurrent_reasoning_summaries_enabled
+             && is_openai
+             && reasoning.summary.is_some())
+diff --git a/codex-rs/core/src/client_tests.rs b/codex-rs/core/src/client_tests.rs
+--- a/codex-rs/core/src/client_tests.rs
++++ b/codex-rs/core/src/client_tests.rs
+@@ -408,6 +408,10 @@
+ fn reasoning_effort_for_requests_uses_multi_agent_override_for_ultra() {
+     let mut model_info = test_model_info();
+     model_info.multi_agent_reasoning_effort = Some(ReasoningEffort::High);
++    model_info.supported_reasoning_levels.push(ReasoningEffortPreset {
++        effort: ReasoningEffort::Ultra,
++        description: "ultra".to_string(),
++    });
+     model_info
+         .supported_reasoning_levels
+         .push(ReasoningEffortPreset {
+@@ -423,60 +427,32 @@
+ }
+ 
+ #[test]
+-fn reasoning_effort_for_requests_falls_back_for_missing_or_invalid_override() {
++fn reasoning_effort_for_requests_rejects_missing_or_invalid_ultra_mapping() {
+     let mut model_info = test_model_info();
+-    model_info.supported_reasoning_levels = vec![
+-        ReasoningEffortPreset {
+-            effort: ReasoningEffort::Low,
+-            description: "low".to_string(),
+-        },
+-        ReasoningEffortPreset {
+-            effort: ReasoningEffort::XHigh,
+-            description: "xhigh".to_string(),
+-        },
+-        ReasoningEffortPreset {
+-            effort: ReasoningEffort::Ultra,
+-            description: "ultra".to_string(),
+-        },
+-    ];
+-
+-    let actual = [
+-        None,
+-        Some(ReasoningEffort::Ultra),
+-        Some(ReasoningEffort::High),
+-    ]
+-    .map(|multi_agent_reasoning_effort| {
+-        model_info.multi_agent_reasoning_effort = multi_agent_reasoning_effort;
+-        reasoning_effort_in_request(&model_info, SessionSource::Cli, ReasoningEffort::Ultra)
+-    });
+-
+-    assert_eq!(
+-        actual,
+-        [
+-            ReasoningEffort::XHigh,
+-            ReasoningEffort::XHigh,
+-            ReasoningEffort::XHigh,
+-        ]
+-    );
+-
+-    model_info.multi_agent_reasoning_effort = None;
+-    model_info.supported_reasoning_levels.insert(
+-        1,
+-        ReasoningEffortPreset {
+-            effort: ReasoningEffort::Max,
+-            description: "max".to_string(),
+-        },
+-    );
+-    assert_eq!(
+-        reasoning_effort_in_request(&model_info, SessionSource::Cli, ReasoningEffort::Ultra),
+-        ReasoningEffort::Max
+-    );
+-
++    model_info.supported_reasoning_levels = [
++        ReasoningEffort::None, ReasoningEffort::Minimal, ReasoningEffort::Low,
++        ReasoningEffort::Medium, ReasoningEffort::XHigh, ReasoningEffort::Max,
++        ReasoningEffort::Ultra, ReasoningEffort::Persistent,
++        ReasoningEffort::Custom("unknown".to_string()),
++    ].into_iter().map(|effort| ReasoningEffortPreset {
++        description: effort.to_string(), effort,
++    }).collect();
++    for mapping in [None, Some(ReasoningEffort::None), Some(ReasoningEffort::Minimal),
++        Some(ReasoningEffort::Ultra), Some(ReasoningEffort::Persistent),
++        Some(ReasoningEffort::High), Some(ReasoningEffort::Custom("unknown".to_string()))] {
++        model_info.multi_agent_reasoning_effort = mapping;
++        let error = super::reasoning_effort_for_request(&model_info, ReasoningEffort::Ultra)
++            .expect_err("invalid Ultra mapping must fail");
++        assert!(matches!(&error, codex_protocol::error::CodexErr::InvalidRequest(_)));
++        assert!(!error.is_retryable());
++    }
++    model_info.multi_agent_reasoning_effort = Some(ReasoningEffort::XHigh);
++    model_info.supported_reasoning_levels.retain(|preset| preset.effort != ReasoningEffort::Ultra);
++    assert!(matches!(super::reasoning_effort_for_request(&model_info, ReasoningEffort::Ultra),
++        Err(codex_protocol::error::CodexErr::InvalidRequest(_))));
+     model_info.supported_reasoning_levels.clear();
+-    assert_eq!(
+-        reasoning_effort_in_request(&model_info, SessionSource::Cli, ReasoningEffort::Ultra),
+-        ReasoningEffort::Medium
+-    );
++    assert!(matches!(super::reasoning_effort_for_request(&model_info, ReasoningEffort::Ultra),
++        Err(codex_protocol::error::CodexErr::InvalidRequest(_))));
+ }
+ 
+ #[test]
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents/spawn.rs b/codex-rs/core/src/tools/handlers/multi_agents/spawn.rs
+--- a/codex-rs/core/src/tools/handlers/multi_agents/spawn.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents/spawn.rs
+@@ -91,6 +91,11 @@
+         .await;
+     let mut config =
+         build_agent_spawn_config(&session.get_base_instructions().await, turn.as_ref())?;
++    let rh_reasoning_policy = codex_protocol::rh_reasoning_policy::required_reasoning_policy()
++        .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
++    if let Some(policy) = &rh_reasoning_policy {
++        config.model_reasoning_effort = Some(policy.helper_effort.clone());
++    }
+     if args.fork_context {
+         reject_full_fork_agent_type_override(role_name)?;
+     }
+@@ -107,6 +112,14 @@
+     }
+     apply_spawn_agent_service_tier(&session, &mut config).await?;
+     apply_spawn_agent_runtime_overrides(&mut config, turn.as_ref())?;
++    if let Some(policy) = &rh_reasoning_policy
++        && config.model_reasoning_effort.as_ref() != Some(&policy.helper_effort)
++    {
++        return Err(FunctionCallError::RespondToModel(format!(
++            "RH required reasoning policy expects {} for native helpers; explicit or role overrides cannot change it",
++            policy.helper_effort
++        )));
++    }
+ 
+     let result = Box::pin(session.services.agent_control.spawn_agent_with_metadata(
+         config,
+diff --git a/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs b/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs
+--- a/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs
++++ b/codex-rs/core/src/tools/handlers/multi_agents_v2/spawn.rs
+@@ -124,6 +124,11 @@
+     let child_depth = next_thread_spawn_depth(&session_source);
+     let mut config =
+         build_agent_spawn_config(&session.get_base_instructions().await, turn.as_ref())?;
++    let rh_reasoning_policy = codex_protocol::rh_reasoning_policy::required_reasoning_policy()
++        .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
++    if let Some(policy) = &rh_reasoning_policy {
++        config.model_reasoning_effort = Some(policy.helper_effort.clone());
++    }
+     let is_full_history_fork = matches!(fork_mode, Some(SpawnAgentForkMode::FullHistory));
+     apply_requested_spawn_agent_model_overrides(
+         &session,
+@@ -143,6 +148,14 @@
+     }
+     apply_spawn_agent_service_tier(&session, &mut config).await?;
+     apply_spawn_agent_runtime_overrides(&mut config, turn.as_ref())?;
++    if let Some(policy) = &rh_reasoning_policy
++        && config.model_reasoning_effort.as_ref() != Some(&policy.helper_effort)
++    {
++        return Err(FunctionCallError::RespondToModel(format!(
++            "RH required reasoning policy expects {} for native helpers; explicit or role overrides cannot change it",
++            policy.helper_effort
++        )));
++    }
+ 
+     // Remember an applied configured default so cold reload reapplies its restrictions.
+     let persisted_role_name = role_name.or_else(|| {
+diff --git a/codex-rs/protocol/src/lib.rs b/codex-rs/protocol/src/lib.rs
+--- a/codex-rs/protocol/src/lib.rs
++++ b/codex-rs/protocol/src/lib.rs
+@@ -42,6 +42,7 @@
+ pub mod permissions;
+ pub mod plan_tool;
+ pub mod protocol;
++pub mod rh_reasoning_policy;
+ pub mod realtime;
+ pub mod request_permissions;
+ pub mod request_user_input;
+diff --git a/codex-rs/protocol/src/rh_reasoning_policy.rs b/codex-rs/protocol/src/rh_reasoning_policy.rs
+new file mode 100644
+--- /dev/null
++++ b/codex-rs/protocol/src/rh_reasoning_policy.rs
+@@ -0,0 +1,55 @@
++//! Optional immutable RH process policy. Roles come from native session provenance,
++//! never from mutable turn configuration or a model-supplied role label.
++use crate::error::CodexErr;
++use crate::error::Result;
++use crate::openai_models::ReasoningEffort;
++use crate::protocol::SessionSource;
++use crate::protocol::SubAgentSource;
++use schemars::JsonSchema;
++use serde::Deserialize;
++use serde::Serialize;
++use ts_rs::TS;
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
++#[serde(rename_all = "camelCase")]
++pub struct RhReasoningPolicy {
++    pub root_effort: ReasoningEffort,
++    pub helper_effort: ReasoningEffort,
++}
++
++fn parse_effort(value: std::ffi::OsString) -> Result<ReasoningEffort> {
++    match value.to_str() {
++        Some("low") => Ok(ReasoningEffort::Low),
++        Some("medium") => Ok(ReasoningEffort::Medium),
++        Some("high") => Ok(ReasoningEffort::High),
++        Some("xhigh") => Ok(ReasoningEffort::XHigh),
++        Some("max") => Ok(ReasoningEffort::Max),
++        Some("ultra") => Ok(ReasoningEffort::Ultra),
++        _ => Err(CodexErr::InvalidRequest(
++            "RH required reasoning policy accepts low, medium, high, xhigh, max or ultra".to_string(),
++        )),
++    }
++}
++
++pub fn required_reasoning_policy() -> Result<Option<RhReasoningPolicy>> {
++    match (std::env::var_os("CODEX_RH_ROOT_REASONING_EFFORT"),
++           std::env::var_os("CODEX_RH_HELPER_REASONING_EFFORT")) {
++        (None, None) => Ok(None),
++        (Some(root), Some(helper)) => Ok(Some(RhReasoningPolicy {
++            root_effort: parse_effort(root)?, helper_effort: parse_effort(helper)?,
++        })),
++        _ => Err(CodexErr::InvalidRequest(
++            "RH required reasoning policy must set both root and helper effort".to_string(),
++        )),
++    }
++}
++
++pub fn required_reasoning_effort_for_source(source: &SessionSource) -> Result<Option<ReasoningEffort>> {
++    Ok(required_reasoning_policy()?.map(|policy| {
++        if matches!(source, SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })) {
++            policy.helper_effort
++        } else {
++            policy.root_effort
++        }
++    }))
++}
+diff --git a/codex-rs/core/src/tasks/mod.rs b/codex-rs/core/src/tasks/mod.rs
+--- a/codex-rs/core/src/tasks/mod.rs
++++ b/codex-rs/core/src/tasks/mod.rs
+@@ -47,7 +47,10 @@
+ use codex_otel::TURN_TOKEN_USAGE_METRIC;
+ use codex_otel::TURN_TOOL_CALL_METRIC;
+ use codex_otel::TURN_UNIFIED_EXEC_RUNNING_PROCESSES_METRIC;
++use codex_protocol::config_types::MultiAgentMode;
++use codex_protocol::error::CodexErr;
+ use codex_protocol::models::ResponseItem;
++use codex_protocol::openai_models::ReasoningEffort;
+ use codex_protocol::protocol::EventMsg;
+ use codex_protocol::protocol::MultiAgentVersion;
+ use codex_protocol::protocol::TokenUsage;
+@@ -166,6 +169,37 @@
+ 
+ fn bool_tag(value: bool) -> &'static str {
+     if value { "true" } else { "false" }
++}
++
++/// Validate actual native turn configuration at its existing execution boundary.
++/// Depth, occupied slots and whether the model chooses to spawn are not mode
++/// contradictions. The request builder separately checks effort and its mapping.
++fn validate_required_ultra_configuration(ctx: &TurnContext) -> CodexResult<()> {
++    if codex_protocol::rh_reasoning_policy::required_reasoning_effort_for_source(
++        &ctx.session_source,
++    )? != Some(ReasoningEffort::Ultra)
++    {
++        return Ok(());
++    }
++    let expected_mode = ctx
++        .model_info()
++        .model_messages
++        .as_ref()
++        .and_then(|messages| messages.multi_agent.as_ref())
++        .and_then(|messages| messages.mode.as_ref())
++        .and_then(|mode| mode.proactive.clone())
++        .map(MultiAgentMode::Custom)
++        .unwrap_or(MultiAgentMode::Proactive);
++    if !ctx.config.agents_enabled
++        || ctx.multi_agent_version != MultiAgentVersion::V2
++        || crate::session::multi_agents::effective_multi_agent_mode(ctx) != Some(expected_mode)
++    {
++        return Err(CodexErr::InvalidRequest(
++            "RH required reasoning policy: Ultra requires enabled native V2 proactive delegation; no fallback is permitted"
++                .to_string(),
++        ));
++    }
++    Ok(())
+ }
+ 
+ /// Async task that drives a [`Session`] turn.
+@@ -362,15 +396,18 @@
+         let handle = tokio::spawn(
+             async move {
+                 let ctx_for_finish = Arc::clone(&ctx);
+-                let task_result = task_for_run
+-                    .run(
+-                        Arc::clone(&session),
+-                        ctx,
+-                        task_input,
+-                        task_cancellation_token.child_token(),
+-                    )
+-                    .instrument(trace_span!("session_task.run"))
+-                    .await;
++                let task_result = match validate_required_ultra_configuration(&ctx) {
++                    Ok(()) => task_for_run
++                        .run(
++                            Arc::clone(&session),
++                            ctx,
++                            task_input,
++                            task_cancellation_token.child_token(),
++                        )
++                        .instrument(trace_span!("session_task.run"))
++                        .await,
++                    Err(error) => Err(error),
++                };
+                 let sess = Arc::clone(&session);
+                 if let Err(err) = sess.flush_rollout().await {
+                     warn!("failed to flush rollout before completing turn: {err}");

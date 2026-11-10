@@ -149,6 +149,90 @@ function assertPending(value: JsonObject): void {
   assert.ok(Array.isArray(value.pending) && value.pending.length > 0)
 }
 
+async function helperFixture(context: test.TestContext) {
+  const h = await fixture(context)
+  h.native.cells = []
+  const threadId = 'organic-helper-thread', helperCustody = 'organic-helper-custody'
+  let cells: ManagedParticipantCodeModeExecution[] = [cell]
+  let visible = true, losePoll = false
+  const calls: ManagedParticipantCodeModeOperation[] = []
+  const originals = new Map<string, ManagedParticipantCodeModeOutcome>()
+  const helperState = (): ManagedParticipantState => {
+    const root = h.native.read()
+    return { ...root, threadId, mode: 'turn', goal: null, internalHelperParentThreadId: binding.nativeThreadId,
+      control: { ...root.control!, custodyId: helperCustody, unresolvedCodeModeExecutions: cells } }
+  }
+  const boundary = {
+    readManagedParticipantState: async (id: string) => {
+      if (id === threadId) {
+        if (!visible) throw new Error('Original helper Session is absent')
+        return helperState()
+      }
+      assert.equal(id, binding.nativeThreadId)
+      const root = h.native.read()
+      return { ...root, internalHelpers: visible ? [helperState()] : [], control: { ...root.control!,
+        helpersCoverage: 'current_family_incarnation', helperGeneration: visible ? 1 : 0,
+        helperMembers: visible ? [{ threadId, parentThreadId: binding.nativeThreadId, custodyId: helperCustody }] : [],
+        familyAdmittedTools: 0, familyActiveInference: 0, familyWaitingInference: 0, familyActiveOwnerOperations: 0 } }
+    },
+    controlManagedCodeMode: async (id: string, operation: ManagedParticipantCodeModeOperation) => {
+      assert.equal(id, threadId)
+      assert.equal(operation.custodyId, helperCustody)
+      calls.push({ ...operation })
+      if (operation.action === 'poll') {
+        if (losePoll) throw new Error('Reply lost after dispatch; original effect unknown')
+        const result = { ...nativeOutcome(operation, true), custodyId: helperCustody }
+        originals.set(operation.operationId, result)
+        return result
+      }
+      const original = originals.get(operation.operationId)
+      if (!original) return { executionId: binding.executionId, custodyId: helperCustody,
+        operationId: operation.operationId, state: 'absent', reason: 'Original outcome unavailable', result: null }
+      if (operation.action === 'readOperation') return original
+      const acknowledged = { ...original, result: { ...original.result!, acknowledged: true } }
+      originals.set(operation.operationId, acknowledged)
+      cells = []
+      return acknowledged
+    },
+  } as unknown as ParticipantNativeExecution
+  return { ...h, threadId, helperCustody, calls, boundary,
+    output: new ParticipantNativeOutputCustody(h.state, h.operations, () => boundary),
+    setVisible(value: boolean) { visible = value }, setLosePoll(value: boolean) { losePoll = value } }
+}
+
+test('organic helper output retains its own native source and custody under the parent execution', async context => {
+  const h = await helperFixture(context)
+  const outcome = await h.output.collect(binding.executionId)
+  assert.equal(outcome.status, 'ready')
+  assert.deepEqual(h.calls.map(call => call.action), ['poll', 'acknowledge'])
+  const helper = h.state.snapshot().executions[binding.executionId]!.nativeHelpers![h.threadId]!
+  const key = hash(JSON.stringify([h.helperCustody, cell.turnId, cell.callId, cell.cellId]))
+  assert.equal(helper.nativeCodeModeCollections[key]!.collected, true)
+  assert.deepEqual(h.state.snapshot().executions[binding.executionId]!.nativeCodeModeCollections, {})
+  const original = await h.operations.read(h.calls[0]!.operationId, { ...binding, nativeThreadId: h.threadId })
+  assert.deepEqual(object(original.request).source, { kind: 'host_native_execution_observation',
+    execution_id: binding.executionId, native_thread_id: h.threadId, custody_id: h.helperCustody,
+    root_native_thread_id: binding.nativeThreadId, parent_native_thread_id: binding.nativeThreadId })
+  const restarted = await h.restart()
+  assert.deepEqual(restarted.state.snapshot().executions[binding.executionId]!.nativeHelpers![h.threadId], helper)
+})
+
+test('missing helper or lost original poll never becomes a fresh root-labelled collection', async context => {
+  const h = await helperFixture(context)
+  h.setLosePoll(true)
+  assertPending(await h.output.collect(binding.executionId))
+  const restarted = await h.restart()
+  const collector = new ParticipantNativeOutputCustody(restarted.state, restarted.operations, () => h.boundary)
+  assertPending(await collector.collect(binding.executionId))
+  assert.deepEqual(h.calls.map(call => call.action), ['poll', 'readOperation'])
+  h.setVisible(false)
+  assertPending(await collector.collect(binding.executionId))
+  assert.equal(h.calls.length, 2)
+  const helper = restarted.state.snapshot().executions[binding.executionId]!.nativeHelpers![h.threadId]!
+  assert.equal(Object.values(helper.nativeCodeModeCollections)[0]!.pendingOperationId, h.calls[0]!.operationId)
+  assert.deepEqual(helper.closedNativeCustodies, {})
+})
+
 test('collection waits for held and drained native admission before retaining a cell head', async context => {
   const h = await fixture(context)
   for (const admission of [

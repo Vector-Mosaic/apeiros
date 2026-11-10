@@ -6,7 +6,7 @@ import unittest
 from unittest import mock
 
 from systems.mathematical_research.packages.research_core.tests import test_mission_interface_direct as fixtures
-from research_core.mission_interface import MissionInterfaceError
+from research_core.mission_interface import MissionInterface, MissionInterfaceError
 from research_core.mission_operation_contract import (
     MissionOperationContractError, RECORD_CANDIDATE, RECORD_CONTEXT,
     validate_participant_research_read_result,
@@ -168,6 +168,46 @@ class ResearchReadTests(CurrentParticipantReadFixture, unittest.TestCase):
             history = self._read("history_inventory", source_families=["branches"], page_size=1)
             self.assertEqual(history["result"]["project_commit_cut"], history["project_commit_cut"])
         self.assertEqual(before, deep_thaw(self.store.read_metadata()))
+
+    def test_native_helper_lineage_survives_capture_retrieval_and_recovery(self):
+        researcher = self._assignment("assignment.read.native-helper-owner")
+        lineage = {
+            "root_thread_id": researcher["native_thread_id"],
+            "parent_thread_id": researcher["native_thread_id"],
+            "child_thread_id": "native.organic-helper.lineage",
+        }
+        organization = self.store.read_mission_organization_records("mission.1")
+        captured = self.interface.capture_participant_material_observation({
+            "observation_id": "observation.helper.lineage", "material_kind": "output",
+            "content": "The helper isolates one unique obstruction.", "native_lineage": lineage,
+        }, binding=researcher)
+        capture_id = captured["material_id"].removeprefix("capture:")
+        stored = self.store.read_raw_capture(capture_id)
+        self.assertEqual(deep_thaw(stored["record"]["provenance"]["native_lineage"]), lineage)
+        self.assertEqual(stored["record"]["provenance"]["native_thread_id"], researcher["native_thread_id"])
+        self.assertIsNone(stored["record"]["executive_epoch_id"])
+        self.assertEqual(self.store.read_mission_organization_records("mission.1"), organization)
+
+        # Both the responsible participant and another current worker resolve
+        # the child's provenance without creating a participant for the child.
+        for binding in (researcher, self.role1):
+            with self.subTest(reader=binding["participant_id"]):
+                searched = self._read("search", binding=binding, query=lineage["child_thread_id"])
+                capture_items = [item for item in searched["result"]["items"]
+                                 if item["id"] == captured["material_id"]]
+                self.assertEqual(len(capture_items), 1, capture_items)
+                self.assertEqual(capture_items[0]["native_lineage"], lineage)
+                exact = self._read("read", binding=binding, ids=[captured["material_id"]])
+                self.assertEqual(exact["result"]["items"][0]["status"], "readable")
+                document = json.loads(exact["result"]["items"][0]["readable_content"])
+                self.assertEqual(document["native_lineage"], lineage)
+
+        reopened = MissionInterface.open(self.store.paths.root,
+            expected_project_id="project.rh", expected_mission_id="mission.1")
+        reconstruction = reopened.reconstruct()
+        descriptor = next(item for item in reconstruction["recovery_opening"]["raw_captures"]
+                          if item["capture_id"] == capture_id)
+        self.assertEqual(descriptor["native_lineage"], lineage)
 
     def test_new_queries_advance_but_search_continuation_keeps_original_cut(self):
         sibling = self._assignment("assignment.read.sibling")

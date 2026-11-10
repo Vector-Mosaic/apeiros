@@ -1,4 +1,4 @@
-"""Model-only stopped ownership on a real native schema13 research fixture.
+"""Stopped model/reasoning ownership on a real native schema13 research fixture.
 
 The model names are authored fixture data, not available/qualified providers.
 No Host, model call, production Store or future model selection is exercised.
@@ -175,6 +175,78 @@ class StoppedModelPolicyTransitionTests(unittest.TestCase):
         with self.assertRaises((StaleCommandError, MissionHostStoreCutStaleError)):
             self.interface.verify_model_policy_transition_from_owner(**self.arguments)
         self.assertEqual(self._tables(), before)
+        self.store.verify_integrity()
+
+    def test_explicit_helper_then_root_policy_preserves_science_and_original_replay(self):
+        original = self._tables()
+        first_args = self._arguments(self.mission.payload["execution_policy"]["model"])
+        first_args["target_selection"]["helper_reasoning_effort"] = "max"
+        validation = self.interface.validate_model_policy_transition_from_owner(**first_args)
+        self.assertEqual(validation["schema_version"],
+                         "mathematical_research.mission_model_policy_transition_validation.v2")
+        self.assertEqual(self._tables(), original)
+        with mock.patch.object(self.store, "_after_commit", side_effect=RuntimeError("lost reasoning acknowledgement")):
+            with self.assertRaises(CommittedCommandAcknowledgementError):
+                self.interface.transition_model_policy_from_owner(**first_args)
+        committed = self._tables()
+        cold = self._interface()
+        first = cold.transition_model_policy_from_owner(**first_args)
+        self.assertTrue(first["replayed"])
+        self.assertEqual(first["schema_version"],
+                         "mathematical_research.mission_model_policy_transition_result.v2")
+        self.assertEqual(first["source_selection"], {"model": self.mission.payload["execution_policy"]["model"],
+            "reasoning_effort": "ultra", "helper_reasoning_effort": "ultra"})
+        self.assertEqual(first["target_selection"], first_args["target_selection"])
+        self.assertEqual(self._tables(), committed)
+        self.assertIsNone(self.store.read_metadata()["current_writer_epoch"])
+        verified = cold.verify_model_policy_transition_from_owner(**first_args)
+        self.assertEqual(verified["schema_version"],
+                         "mathematical_research.mission_model_policy_transition_verification.v2")
+        self.assertTrue(verified["current_target_verified"])
+        self.assertEqual(self._tables(), committed)
+
+        later = self._arguments(self.mission.payload["execution_policy"]["model"])
+        later["target_selection"].update(reasoning_effort="max", helper_reasoning_effort="max")
+        second = cold.transition_model_policy_from_owner(**later)
+        target = self.store.get_head(self.mission.reference.object_id)
+        expected = deep_thaw(self.mission.payload)
+        expected["execution_policy"].update(schema_version=3, **later["target_selection"])
+        expected["control_revision"] += 2
+        expected.setdefault("scientific_context_id", None)
+        self.assertEqual(deep_thaw(target.payload), expected)
+        self.assertNotEqual(second["command_id"], first["command_id"])
+        after = self._tables()
+        self.assertEqual(cold.transition_model_policy_from_owner(**first_args), first)
+        with self.assertRaises((StaleCommandError, MissionHostStoreCutStaleError)):
+            cold.verify_model_policy_transition_from_owner(**first_args)
+        self.assertEqual(self._tables(), after)
+        for name, rows in original.items():
+            if name.startswith(("context_", "strategy_", "branch_", "candidate_", "evidence_", "raw_capture",
+                                "capture_", "session_", "executive_epoch", "mission_organization")):
+                self.assertEqual(after[name], rows, name)
+        self.assertEqual(len(after["writer_epoch"]), len(original["writer_epoch"]) + 2)
+        self.assertEqual(self.store.get_revision(self.mission.reference), self.mission)
+        self.assertIsNone(self.store.read_active_executive_epoch(self.h.mission_id))
+        self.assertIsNone(self.store.read_metadata()["current_writer_epoch"])
+        raw = read_raw_capture_artifact(self.store, cas=cold._cas, mission_id=self.h.mission_id,
+                                        capture_id=self.capture_id, artifact_ordinal=0)
+        self.assertEqual(raw.content_bytes, b"An exact retained calculation and its unresolved qualification.\n")
+        self.store.verify_integrity()
+
+    def test_model_only_request_after_explicit_helpers_keeps_helper_policy_and_v1_reply(self):
+        selected = self._arguments(self.mission.payload["execution_policy"]["model"])
+        selected["target_selection"]["helper_reasoning_effort"] = "max"
+        self.interface.transition_model_policy_from_owner(**selected)
+        later = self._arguments("fixture-next-model-preserving-helpers")
+        result = self.interface.transition_model_policy_from_owner(**later)
+        self.assertEqual(result["schema_version"],
+                         "mathematical_research.mission_model_policy_transition_result.v1")
+        policy = self.store.get_head(self.mission.reference.object_id).payload["execution_policy"]
+        self.assertEqual(policy["schema_version"], 3)
+        self.assertEqual(policy["helper_reasoning_effort"], "max")
+        self.assertEqual(policy["reasoning_effort"], "ultra")
+        self.assertEqual(policy["model"], later["target_selection"]["model"])
+        self.assertTrue(self.interface.verify_model_policy_transition_from_owner(**later)["current_target_verified"])
         self.store.verify_integrity()
 
     def test_verify_is_read_only_and_rejects_missing_or_later_writer(self):

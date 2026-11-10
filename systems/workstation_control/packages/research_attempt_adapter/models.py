@@ -93,6 +93,17 @@ def require_text(value: object, field_name: str) -> str:
     return value
 
 
+def _require_helper_policy_schema(payload: Mapping[str, Any], explicit_schema: str) -> None:
+    """Keep historical bytes distinct from an explicitly selected helper policy."""
+    explicit = payload.get("schema") == explicit_schema
+    has_helper = "helper_reasoning_effort" in payload
+    if explicit != has_helper or (explicit and payload["helper_reasoning_effort"] is None):
+        raise ContractError(
+            "invalid_reasoning_policy_schema",
+            "An explicit helper effort requires its versioned schema and a non-null selection.",
+        )
+
+
 def require_capability_identifier(value: object, field_name: str) -> str:
     """Match the Mission/Host exact capability-identifier contract."""
 
@@ -749,6 +760,7 @@ class AttemptIntent:
     source_attachments: tuple[SourceAttachment, ...]
     working_directory: str
     selected_capabilities: SelectedCapabilities = field(default_factory=SelectedCapabilities)
+    helper_reasoning_effort: str | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -777,6 +789,8 @@ class AttemptIntent:
         require_commit(self.source_commit)
         for name in ("provider_profile", "model_profile", "reasoning_effort"):
             require_text(getattr(self, name), name)
+        if self.helper_reasoning_effort is not None:
+            require_text(self.helper_reasoning_effort, "helper_reasoning_effort")
         if type(self.resource_request) is not ResourceRequest:
             raise ContractError("invalid_resource_request", "resource_request is not validated.")
         if type(self.selected_capabilities) is not SelectedCapabilities:
@@ -828,7 +842,7 @@ class AttemptIntent:
         )
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "schema": "wc.formal_research_attempt_intent.v2",
             "attempt_id": self.attempt_id,
             "session_id": self.session_id,
@@ -855,6 +869,10 @@ class AttemptIntent:
             "working_directory": self.working_directory,
             "selected_capabilities": self.selected_capabilities.as_dict(),
         }
+        if self.helper_reasoning_effort is not None:
+            result.update(schema="wc.formal_research_attempt_intent.v3",
+                          helper_reasoning_effort=self.helper_reasoning_effort)
+        return result
 
     @property
     def digest(self) -> str:
@@ -870,6 +888,7 @@ class AttemptIntent:
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "AttemptIntent":
         payload = dict(value)
+        _require_helper_policy_schema(payload, "wc.formal_research_attempt_intent.v3")
         payload.pop("schema", None)
         payload["resource_request"] = ResourceRequest.from_dict(payload["resource_request"])
         payload["source_attachments"] = tuple(
@@ -1050,6 +1069,7 @@ class ProviderExecutionSpec:
     staged_attachments: tuple[StagedInputAttachment, ...]
     protected_root: str | None
     selected_capabilities: SelectedCapabilities = field(default_factory=SelectedCapabilities)
+    helper_reasoning_effort: str | None = None
 
     def __post_init__(self) -> None:
         for name in ("attempt_id", "session_id", "fence_id", "provider_id"):
@@ -1057,6 +1077,8 @@ class ProviderExecutionSpec:
         require_digest(self.session_digest, "session_digest")
         for name in ("provider_profile", "model_profile", "reasoning_effort"):
             require_text(getattr(self, name), name)
+        if self.helper_reasoning_effort is not None:
+            require_text(self.helper_reasoning_effort, "helper_reasoning_effort")
         try:
             object.__setattr__(self, "sandbox_policy", SandboxPolicy(self.sandbox_policy))
             object.__setattr__(self, "network_policy", NetworkPolicy(self.network_policy))
@@ -1134,7 +1156,7 @@ class ProviderExecutionSpec:
             )
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "schema": "wc.formal_provider_execution.v2",
             "attempt_id": self.attempt_id,
             "session_id": self.session_id,
@@ -1161,10 +1183,15 @@ class ProviderExecutionSpec:
             "protected_root": self.protected_root,
             "selected_capabilities": self.selected_capabilities.as_dict(),
         }
+        if self.helper_reasoning_effort is not None:
+            result.update(schema="wc.formal_provider_execution.v3",
+                          helper_reasoning_effort=self.helper_reasoning_effort)
+        return result
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "ProviderExecutionSpec":
         payload = dict(value)
+        _require_helper_policy_schema(payload, "wc.formal_provider_execution.v3")
         payload.pop("schema", None)
         payload["sandbox_policy"] = SandboxPolicy(payload["sandbox_policy"])
         payload["network_policy"] = NetworkPolicy(payload["network_policy"])
@@ -1337,6 +1364,7 @@ class AttemptResult:
     artifacts: tuple[ResultArtifact, ...]
     event_history_sha256: str
     public_secretless_containment: VerifiedOuterContainment | None
+    helper_reasoning_effort: str | None = None
 
     def as_dict(self, *, include_digest: bool = True) -> dict[str, Any]:
         result = {
@@ -1368,6 +1396,9 @@ class AttemptResult:
                 else self.public_secretless_containment.as_dict()
             ),
         }
+        if self.helper_reasoning_effort is not None:
+            result.update(schema="wc.formal_research_attempt_result.v3",
+                          helper_reasoning_effort=self.helper_reasoning_effort)
         if include_digest:
             result["result_digest"] = self.result_digest
         return result

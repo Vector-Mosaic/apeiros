@@ -58,6 +58,7 @@ _EXECUTION_POLICY_KEYS = {
     "automatic_installation",
 }
 _MODEL_SELECTION_KEYS = {"model", "reasoning_effort"}
+_REASONING_SELECTION_KEYS = _MODEL_SELECTION_KEYS | {"helper_reasoning_effort"}
 _NETWORK_KEYS = {
     "public_egress",
     "secretless",
@@ -189,12 +190,13 @@ def successor_mission_contract(
     """Build the unchanged default or validate an exact persisted contract.
 
     Unversioned policies retain their historical closed selections. Version 2
-    records explicit model and effort data; validation is not model availability
-    or installed-runtime admission.
+    records explicit model and root effort; version 3 also records the organic
+    helper effort. Validation is not model availability or runtime admission.
     """
 
     policy_version = None
     reasoning_effort = "ultra"
+    helper_reasoning_effort = None
     if contract is None:
         model = _CURRENT_MODEL
         selections_input: Any = (
@@ -233,15 +235,16 @@ def successor_mission_contract(
             "successor_mission_contract.execution_policy",
         )
         if "schema_version" in policy:
-            _exact(policy, _EXECUTION_POLICY_KEYS | {"schema_version"},
-                   "successor_mission_contract.execution_policy")
-            if type(policy["schema_version"]) is not int or policy["schema_version"] != 2:
+            if type(policy["schema_version"]) is not int or policy["schema_version"] not in {2, 3}:
                 raise _error(
                     "successor_mission_contract_invalid",
                     "successor_mission_contract.execution_policy.schema_version",
-                    "explicit execution policy schema_version must be 2",
+                    "explicit execution policy schema_version must be 2 or 3",
                 )
-            policy_version = 2
+            policy_version = policy["schema_version"]
+            _exact(policy, _EXECUTION_POLICY_KEYS | {"schema_version"}
+                   | ({"helper_reasoning_effort"} if policy_version == 3 else set()),
+                   "successor_mission_contract.execution_policy")
             model = _model_selection_text(
                 policy["model"], "successor_mission_contract.execution_policy.model"
             )
@@ -249,6 +252,11 @@ def successor_mission_contract(
                 policy["reasoning_effort"],
                 "successor_mission_contract.execution_policy.reasoning_effort",
             )
+            if policy_version == 3:
+                helper_reasoning_effort = _model_selection_text(
+                    policy["helper_reasoning_effort"],
+                    "successor_mission_contract.execution_policy.helper_reasoning_effort",
+                )
         else:
             _exact(policy, _EXECUTION_POLICY_KEYS,
                    "successor_mission_contract.execution_policy")
@@ -495,6 +503,8 @@ def successor_mission_contract(
     }
     if policy_version is not None:
         expected["execution_policy"]["schema_version"] = policy_version
+    if policy_version == 3:
+        expected["execution_policy"]["helper_reasoning_effort"] = helper_reasoning_effort
     if persisted is not None and canonical_json_bytes(
         persisted
     ) != canonical_json_bytes(expected):
@@ -633,11 +643,12 @@ def direct_mission_astra_successor(
 def direct_mission_model_policy_successor(
     mission: Mapping[str, Any], *, target_selection: Mapping[str, Any],
 ) -> Mapping[str, Any]:
-    """Derive one explicit model switch while preserving all other policy.
+    """Derive an explicitly selected model/root/helper reasoning successor.
 
     The stopped-owner transaction owns custody, exact preimages and replay;
     the installed-runtime boundary owns admission of the supplied selection.
-    This derivation neither selects a default nor changes reasoning effort.
+    The historical two-field request remains model-only. A three-field request
+    deliberately selects both efforts; neither form selects an implicit default.
     """
     record = _direct_mission_lifecycle_source(mission)
     if (
@@ -652,19 +663,25 @@ def direct_mission_model_policy_successor(
             "model switch requires one current effective unfenced Mission",
         )
     selection = _mapping(target_selection, "target_selection")
-    _exact(selection, _MODEL_SELECTION_KEYS, "target_selection")
+    explicit_helper = "helper_reasoning_effort" in selection
+    _exact(selection, _REASONING_SELECTION_KEYS if explicit_helper else _MODEL_SELECTION_KEYS,
+           "target_selection")
     model = _model_selection_text(selection["model"], "target_selection.model")
     effort = _model_selection_text(
         selection["reasoning_effort"], "target_selection.reasoning_effort"
     )
     policy = record["execution_policy"]
-    if effort != policy["reasoning_effort"]:
+    previous_helper = policy.get("helper_reasoning_effort", policy["reasoning_effort"])
+    helper_effort = (_model_selection_text(selection["helper_reasoning_effort"],
+                     "target_selection.helper_reasoning_effort") if explicit_helper else previous_helper)
+    if not explicit_helper and effort != policy["reasoning_effort"]:
         raise _error(
             "mission_model_policy_selection_invalid",
             "target_selection.reasoning_effort",
             "model switch must preserve the exact existing reasoning effort",
         )
-    if model == policy["model"]:
+    if (model == policy["model"] and effort == policy["reasoning_effort"]
+            and helper_effort == previous_helper):
         raise _error(
             "mission_model_policy_selection_invalid",
             "target_selection",
@@ -672,8 +689,11 @@ def direct_mission_model_policy_successor(
         )
     successor = _mission_successor_document(record, preserve_historical_shape=False)
     successor["execution_policy"].update(
-        {"schema_version": 2, "model": model, "reasoning_effort": effort}
+        {"schema_version": 3 if explicit_helper or policy.get("schema_version") == 3 else 2,
+         "model": model, "reasoning_effort": effort}
     )
+    if explicit_helper:
+        successor["execution_policy"]["helper_reasoning_effort"] = helper_effort
     successor["control_revision"] = _positive_int(
         record["control_revision"], "mission.control_revision"
     ) + 1

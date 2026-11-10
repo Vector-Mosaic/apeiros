@@ -18,10 +18,12 @@ import { missionLaunchContract, modelMissionCall, modelMissionUsage, requireMiss
 import { planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantInstructionBindingError, rebindParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
+import { deliverParticipantRuntimePolicy } from './participant-runtime-policy.js'
 import type { ParticipantNotifications } from './participant-notifications.js'
 import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './participant-directions.js'
 import { ParticipantOperationCustody, ParticipantResultCustody, type ParticipantOperationState } from './participant-results.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
+import { ParticipantHelperRetirement } from './participant-helper-retirement.js'
 import { validateParticipantRecoveryReferences } from './participant-stopped-recovery.js'
 import {
   ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled, type ParticipantExecutionRecord, type ParticipantRole, type ParticipantClosedNativeCustody,
@@ -45,6 +47,7 @@ export interface ParticipantBoundaryCallbacks {
   onGoalTermination(context: GoalEpochStopContext): Promise<void>
   onMissionFence(context: GoalEpochStopContext): Promise<void>
   onManagedParticipantIdentityMaterialized(identity: ManagedParticipantMaterializedIdentity): Promise<ManagedParticipantActivationContent | void>
+  onManagedParticipantBeforeRelease(identity: ManagedParticipantIdentity & { custodyId: string }): Promise<void>
   onParticipantInputOpportunity(identity: ManagedParticipantIdentity): void
 }
 
@@ -141,7 +144,42 @@ function wireError(error: unknown): JsonObject {
       recovery_stage: error.stage, native_submission_started: error.nativeSubmissionStarted } : {}) }
 }
 
+function nativeOutputCollections(execution: ParticipantExecutionRecord) {
+  return [...Object.values(execution.nativeCodeModeCollections),
+    ...Object.values(execution.nativeHelpers ?? {}).flatMap(helper => Object.values(helper.nativeCodeModeCollections))]
+}
+
+function retainedHelperCustodyClosed(execution: ParticipantExecutionRecord): boolean {
+  return Object.values(execution.nativeHelpers ?? {}).every(helper => {
+    const closed = helper.closedNativeCustodies[helper.nativeCustodyId]
+    return closed?.executionId === execution.executionId && closed.nativeThreadId === helper.nativeThreadId
+      && closed.custodyId === helper.nativeCustodyId
+  })
+}
+
+function nativeCompletionHasWork(actual: ManagedParticipantState): boolean {
+  const control = actual.control
+  if (actual.freshness !== 'fresh' || actual.activeTurnId !== null || actual.pendingOwnerOperations !== 0
+      || (actual.internalHelperParentThreadId !== undefined && ['active', 'blocked'].includes(actual.goal?.status ?? ''))
+      || actual.uncertainInputs.length !== 0 || actual.commandCoverage === 'recovered_partial'
+      || control === null || control.unsupportedReason || control.admittedTools !== 0 || control.activeInference !== 0
+      || control.waitingInference !== 0 || control.activeOwnerOperations !== 0 || control.unresolvedCodeModeExecutions.length !== 0
+      || (control.familyAdmittedTools ?? 0) !== 0 || (control.familyActiveInference ?? 0) !== 0
+      || (control.familyWaitingInference ?? 0) !== 0 || (control.familyActiveOwnerOperations ?? 0) !== 0
+      || actual.commands.some(command => !(command.status === 'declined' && command.processId === null)
+        && (!['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled'))) return true
+  const helpers = actual.internalHelpers ?? []
+  if (!actual.internalHelperParentThreadId && control.helpersCoverage !== undefined) {
+    if (control.helpersCoverage !== 'current_family_incarnation' || !control.helperMembers || !actual.internalHelpers
+        || control.helperMembers.length !== helpers.length || control.helperMembers.some(member => !helpers.some(helper =>
+          helper.threadId === member.threadId && helper.internalHelperParentThreadId === member.parentThreadId
+          && helper.executionId === actual.executionId && helper.control?.custodyId === member.custodyId))) return true
+  }
+  return helpers.some(nativeCompletionHasWork)
+}
+
 function retainedClosedParkedCustody(execution: ParticipantExecutionRecord): boolean {
+  if (!retainedHelperCustodyClosed(execution) || nativeOutputCollections(execution).some(collection => !isCollectionSettled(collection))) return false
   const record = (value: unknown): JsonObject | null => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : null
   const closed = execution.nativeCustodyId === null ? undefined : execution.closedNativeCustodies[execution.nativeCustodyId]
   const stopped = execution.lastNativeState
@@ -181,7 +219,9 @@ function operationalNativeReadback(value: ManagedParticipantState): JsonObject {
     lifecycle: value.lifecycle, threadStatus: value.threadStatus, activeTurnId: value.activeTurnId,
     latestTurn: value.latestTurn, goalStatus: value.goal?.status ?? null,
     pendingOwnerOperations: value.pendingOwnerOperations, uncertainInputs: value.uncertainInputs,
-    commands: value.commands, commandCoverage: value.commandCoverage, control: value.control }
+    commands: value.commands, commandCoverage: value.commandCoverage, control: value.control,
+    ...(value.internalHelperParentThreadId ? { internalHelperParentThreadId: value.internalHelperParentThreadId } : {}),
+    ...(value.internalHelpers ? { internalHelpers: value.internalHelpers.map(operationalNativeReadback) } : {}) }
 }
 
 const ORGANIZATION_TOOL: DynamicToolSpec = {
@@ -229,6 +269,7 @@ export class ParticipantMissionHost {
   private readonly operations: ParticipantOperationCustody
   private readonly directions: ParticipantDirectionCustody
   private readonly nativeOutputs: ParticipantNativeOutputCustody
+  private readonly helperRetirement: ParticipantHelperRetirement
   private readonly pendingDirections = new Map<string, ParticipantDirectionRecord>()
   private readonly activeDirections = new Set<string>()
   private readonly directionsNotDispatchedHere = new Set<string>()
@@ -253,9 +294,12 @@ export class ParticipantMissionHost {
     boundaryClosed: boolean; originalCustodyParked: boolean;
   }>()
   private readonly nativeChanged = new Set<string>()
-  private readonly nativeCloseProofs = new Map<string, { basis: Omit<ParticipantClosedNativeCustody, 'closedAt'>; completed: ParticipantClosedNativeCustody | null }>()
+  /** Only holds this Host introduced for original helper retirement reconciliation. */
+  private readonly helperRetirementHolds = new Set<string>()
+  private readonly nativeCloseProofs = new Map<string, { basis: Omit<ParticipantClosedNativeCustody, 'closedAt'>;
+    helpers: Array<Omit<ParticipantClosedNativeCustody, 'closedAt'>>; completed: ParticipantClosedNativeCustody | null }>()
   private readonly calculationRegistrationHolds = new Map<string, Set<string>>()
-  private readonly activeToolCalls = new Map<string, { executionId: string; turnId: string; callId: string }>()
+  private readonly activeToolCalls = new Map<string, { executionId: string; nativeThreadId: string; turnId: string; callId: string }>()
   private wakeResolve: (() => void) | null = null
   private stopping = false
   private closing = false
@@ -276,6 +320,7 @@ export class ParticipantMissionHost {
     this.pages = new ParticipantResultCustody(path.join(config.runtimeDir, 'participant-results'))
     this.operations = new ParticipantOperationCustody(path.join(config.runtimeDir, 'participant-operations'), this.pages)
     this.nativeOutputs = new ParticipantNativeOutputCustody(this.state, this.operations, id => this.boundaries.get(id))
+    this.helperRetirement = new ParticipantHelperRetirement(this.state, this.operations, this.nativeOutputs, id => this.boundaries.get(id))
     this.directions = new ParticipantDirectionCustody(path.join(config.runtimeDir, 'participant-directions'), config.missionId)
   }
 
@@ -304,16 +349,20 @@ export class ParticipantMissionHost {
   nativeCodeModeCollections(executionId: string, after: string | null = null, pageSize = 64): JsonObject {
     const execution = this.lookupExecution(executionId)
     if (!execution || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 200) throw new Error('Invalid native output collection selection')
-    const keys = Object.keys(execution.nativeCodeModeCollections).sort().filter(key => after === null || key > after)
+    const all = Object.fromEntries([execution, ...Object.values(execution.nativeHelpers ?? {})].flatMap(member =>
+      Object.entries(member.nativeCodeModeCollections).map(([key, collection]) => [key, { ...collection, native_thread_id: member.nativeThreadId }])))
+    const keys = Object.keys(all).sort().filter(key => after === null || key > after)
     const selected = keys.slice(0, pageSize)
-    return { execution_id: executionId, collections: selected.map(key => ({ collection_key: key, ...execution.nativeCodeModeCollections[key] })),
+    return { execution_id: executionId, collections: selected.map(key => ({ collection_key: key, ...all[key] })),
       next_after: keys.length > selected.length ? selected.at(-1) : null, coverage: 'current retained collection heads',
       original_receipt_identity: 'sha256(execution_id + NUL + host-code-mode:collection_key:ordinal)',
       read_original: { tool: 'rh_mission_organization', operation: 'original_operation', source_execution_id: executionId } }
   }
 
   async readNativeCodeModeReceipt(executionId: string, collectionKey: string, ordinal: number, caller: ParticipantBinding): Promise<JsonObject> {
-    const collection = this.lookupExecution(executionId)?.nativeCodeModeCollections[collectionKey]
+    const execution = this.lookupExecution(executionId)
+    const collection = execution && [execution, ...Object.values(execution.nativeHelpers ?? {})]
+      .map(member => member.nativeCodeModeCollections[collectionKey]).find(Boolean)
     if (!collection || !Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal > collection.ordinal) throw new Error('Unknown original native output selection')
     const id = operationId(executionId, `host-code-mode:${collectionKey}:${ordinal}`)
     const original = await this.readCalculationDemonstration(executionId, id, caller)
@@ -325,14 +374,23 @@ export class ParticipantMissionHost {
     const original = this.lookupExecution(executionId)
     if (!original?.nativeThreadId) throw new Error('Calculation demonstration has no retained original execution')
     await this.bridge.readOrganization({ mode: 'inspect', kind: 'participant', id: original.participantId }, caller)
-    return this.operations.readAuthorized(originalId, this.binding(original), caller)
+    const sources = [this.binding(original), ...Object.values(original.nativeHelpers ?? {}).map(helper => ({
+      participantId: original.participantId, executionId, nativeThreadId: helper.nativeThreadId }))]
+    for (const source of sources) {
+      try { return await this.operations.readAuthorized(originalId, source, caller) }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    }
+    const absent = new Error('Original participant operation is not retained in this execution') as NodeJS.ErrnoException
+    absent.code = 'ENOENT'
+    throw absent
   }
 
   async withCalculationRegistration(caller: ParticipantBinding, originalId: string, register: () => Promise<JsonObject>): Promise<JsonObject> {
     const execution = this.lookupExecution(caller.executionId)
     const call = this.activeToolCalls.get(originalId)
-    if (!execution || execution.participantId !== caller.participantId || execution.nativeThreadId !== caller.nativeThreadId
-        || !call || call.executionId !== caller.executionId) throw new Error('Calculation registration has no actual current native call')
+    if (!execution?.nativeThreadId || execution.participantId !== caller.participantId
+        || (execution.nativeThreadId !== caller.nativeThreadId && !execution.nativeHelpers?.[caller.nativeThreadId])
+        || !call || call.executionId !== caller.executionId || call.nativeThreadId !== caller.nativeThreadId) throw new Error('Calculation registration has no actual current native call')
     const boundary = this.boundaries.get(execution.executionId)
     if (!boundary) throw new Error('Calculation registration native owner is unavailable')
     const holds = this.calculationRegistrationHolds.get(execution.executionId) ?? new Set<string>()
@@ -342,12 +400,17 @@ export class ParticipantMissionHost {
       const ready = await this.requireControl().admit(async () => {
         holds.add(originalId)
         this.calculationRegistrationHolds.set(execution.executionId, holds)
-        const before = await boundary.readManagedParticipantState(caller.nativeThreadId)
+        const before = await boundary.readManagedParticipantState(execution.nativeThreadId!)
         if (before.freshness !== 'fresh' || before.control === null) throw new Error('Calculation admission state is unavailable')
         previouslyHeld = before.control.held
-        const held = await boundary.holdManagedParticipant(caller.nativeThreadId)
+        const held = await boundary.holdManagedParticipant(execution.nativeThreadId!)
         acquired = true
-        return managedRegistrationAdmissionReady(held, call)
+        const member = caller.nativeThreadId === execution.nativeThreadId ? held
+          : (await boundary.readManagedParticipantState(caller.nativeThreadId)).control
+        return member !== null && managedRegistrationAdmissionReady(member, call)
+          && (held.familyAdmittedTools ?? member.admittedTools) === member.admittedTools
+          && (held.familyActiveInference ?? member.activeInference) === member.activeInference
+          && (held.familyActiveOwnerOperations ?? member.activeOwnerOperations) === member.activeOwnerOperations
       })
       if (!ready) return { state: 'pending', operation_id: originalId,
         reason: 'another_admitted_native_action_prevents_registration', registration_effect: 'none' }
@@ -359,11 +422,11 @@ export class ParticipantMissionHost {
       if (holds.size === 0) this.calculationRegistrationHolds.delete(execution.executionId)
       if (acquired && !previouslyHeld) {
         await this.refreshExecutionAuthority(execution)
-        const native = await boundary.readManagedParticipantState(caller.nativeThreadId)
+        const native = await boundary.readManagedParticipantState(execution.nativeThreadId!)
         if (native.freshness === 'fresh' && native.lifecycle === 'active'
             && !this.requireControl().blocked() && !this.stopping && ['continue', 'prepare'].includes(this.disposition(execution))
             && !this.directionBlocks(execution) && !this.calculationRegistrationHolds.has(execution.executionId)) {
-          await boundary.releaseManagedParticipant(caller.nativeThreadId)
+          await boundary.releaseManagedParticipant(execution.nativeThreadId!)
         }
       }
     }
@@ -372,7 +435,7 @@ export class ParticipantMissionHost {
   calculationRegistrationCurrent(caller: ParticipantBinding): boolean {
     const execution = this.lookupExecution(caller.executionId)
     return execution !== null && execution.participantId === caller.participantId
-      && execution.nativeThreadId === caller.nativeThreadId
+      && (execution.nativeThreadId === caller.nativeThreadId || execution.nativeHelpers?.[caller.nativeThreadId] !== undefined)
       && this.calculationRegistrationHolds.has(caller.executionId)
       && !this.stopping && !this.closing && !this.requireControl().blocked()
       && !this.directionBlocks(execution) && ['continue', 'prepare'].includes(this.disposition(execution))
@@ -383,7 +446,7 @@ export class ParticipantMissionHost {
   calculationDeliveryMayProceed(caller: ParticipantBinding): boolean {
     const execution = this.lookupExecution(caller.executionId)
     return execution !== null && execution.participantId === caller.participantId
-      && execution.nativeThreadId === caller.nativeThreadId
+      && (execution.nativeThreadId === caller.nativeThreadId || execution.nativeHelpers?.[caller.nativeThreadId] !== undefined)
       && !this.stopping && !this.closing && !this.requireControl().blocked()
       && !this.directionBlocks(execution) && ['continue', 'prepare'].includes(this.disposition(execution))
   }
@@ -543,6 +606,11 @@ export class ParticipantMissionHost {
     return { participantId: execution.participantId, executionId: execution.executionId, nativeThreadId: text(execution.nativeThreadId, 'native participant identity') }
   }
 
+  private currentAssignmentInstructions(execution: Pick<ParticipantExecutionRecord, 'responsibilityId' | 'assignmentId'>): string {
+    const source = this.row(execution.assignmentId === null ? 'responsibility' : 'assignment', execution.assignmentId ?? execution.responsibilityId)
+    return text(execution.assignmentId === null ? source.document.mandate : source.document.instructions, 'current assigned purpose')
+  }
+
   private async updateExecution(id: string, update: Partial<ParticipantExecutionRecord>): Promise<void> {
     await this.state.update(state => {
       const existing = state.executions[id]
@@ -618,15 +686,15 @@ export class ParticipantMissionHost {
     })
     return {
       role, responsibilityId, assignmentId, portions: [...opening.portions],
-      request: {
-        executionId, mode, objective: mode === 'goal'
+      request: effectiveParticipantModelRequest({
+        executionId, mode, allowInternalHelpers: true, objective: mode === 'goal'
           ? participantGoalObjective(instruction, this.config.missionId, responsibilityId, assignmentId) : instruction,
         developerInstructions: [
           ...roleInstructions,
           'Apply the release-bound RH scientific hierarchy to your authenticated continuing responsibility. Do not substitute repository engineering procedures for mathematical research.',
           'The initial scientific account and assignment arrive as owner data, not developer instructions. Their availability is not evidence that you have read or understood them.',
-          closeout ? 'This is only the exact admitted-result end-stage assignment. Read needed sources, record final Strategy closeout, and let the Host settle execution. No delegation, continuing research, Epoch checkpoint or successor is authorized.'
-            : 'Use rh_mission_organization for independently hosted delegation and exact responsibility transitions. Native root parentage is preserved and gives no additional authority; unmanaged native spawning is unavailable.',
+          closeout ? 'This is only the exact admitted-result end-stage assignment. Native helpers remain available within that assignment to read, check and draft toward its finalization under your existing permissions, with actual child provenance. Retain responsibility for the integrated final Strategy and let the Host settle the entire family. No independently assigned work, continuing research, Epoch checkpoint, successor or public disclosure is authorized.'
+            : 'Use rh_mission_organization for independently hosted continuing research delegates and exact responsibility transitions. Native organic helpers are internal assistants within your current responsibility and permissions. Their ordinary contributions and scoped computations are your authorized acts, with their actual native authorship retained. They acquire no independent continuing assignment, organization-changing authority or independent formal-review/Admission role. Use the continuing organization when work needs its own lifetime or authority.',
           'Your current account, model and actual available resources are unchanged. There is no newly imposed arbitrary worker count. Work within current authority, actual capacity and the accepted scientific compute rule.',
           'A retiring or preparing participant cannot direct work merely because its context still exists. Contributions, maintained understanding and current commitments have their distinct owner permissions. Preserve exact original operation identities after uncertain replies.',
           'Use exact private pages for selected opening portions and large results. A descriptor, unread portion or partial page is not examined mathematics. Shared scientific reads can deliberately expand beyond inherited selection.',
@@ -635,7 +703,7 @@ export class ParticipantMissionHost {
         initialContextText: `${opening.initialContextText}\nActual assigned purpose:\n${JSON.stringify({ instructions: instruction })}`,
         ...(mode === 'turn' ? { initialInput: { deliveryId: `initial-${executionId}`, text: instruction } } : {}),
         dynamicTools: tools, environments: [{ environmentId: 'local', cwd: workspaceRoot }], selectedCapabilities: contract.selectedCapabilities,
-      },
+      }, this.config, instruction),
     }
   }
 
@@ -714,6 +782,21 @@ export class ParticipantMissionHost {
       Object.values(execution.closedNativeCustodies), execution.nativeCustodyId === identity.custodyId ? null : execution.nativeCustodyId)
     await this.updateExecution(executionId, { nativeThreadId: threadId, phase: 'materialized',
       nativeCustodyId: 'custodyId' in identity ? text(identity.custodyId, 'physical native custody') : execution.nativeCustodyId })
+    if ('custodyId' in identity) {
+      const boundary = this.boundaries.get(executionId)
+      if (!boundary) throw new Error('Materialized execution has no native owner')
+      let actual = await boundary.readManagedParticipantState(threadId)
+      for (const helper of actual.internalHelpers ?? []) {
+        const previous = execution.nativeHelpers?.[helper.threadId]
+        if (previous) boundary.restoreClosedManagedCustody(helper.threadId, Object.values(previous.closedNativeCustodies),
+          previous.nativeCustodyId === helper.control?.custodyId ? null : previous.nativeCustodyId)
+      }
+      if (actual.control?.helpersCoverage === 'current_family_incarnation' && boundary.retireManagedHelper) {
+        await this.helperRetirement.reconcile(executionId)
+        actual = await boundary.readManagedParticipantState(threadId)
+      }
+      await this.reconcileHelperCustody(executionId, actual)
+    }
     await this.requireControl().settle(async () => {
       const committed = await this.retainedOrganizationOperation({ operation_id: operationId(executionId, 'bind-materialization'), operation: 'bind_materialization', input: {
         launch_id: execution.launchId, dispatch_id: execution.dispatchId, execution_id: executionId, native_thread_id: threadId,
@@ -769,7 +852,32 @@ export class ParticipantMissionHost {
       onGoalTermination: context => this.terminated(executionId, context),
       onMissionFence: async context => { await this.updateExecution(executionId, { phase: 'unknown', failure: { reason: context.reason } }); this.fail(new Error('Participant boundary reported a shared Mission fence')) },
       onManagedParticipantIdentityMaterialized: identity => this.materialized(executionId, identity),
+      onManagedParticipantBeforeRelease: identity => this.deliverCurrentRuntimePolicy(executionId, identity),
       onParticipantInputOpportunity: () => { this.nativeChanged.add(executionId); void this.toolOwners?.inputOpportunity(executionId).catch(error => this.fail(error)); this.wake() },
+    }
+  }
+
+  private async deliverCurrentRuntimePolicy(executionId: string, identity: ManagedParticipantIdentity & { custodyId: string }): Promise<void> {
+    const execution = this.lookupExecution(executionId)
+    const boundary = this.boundaries.get(executionId)
+    if (!execution || !boundary || execution.nativeThreadId !== identity.threadId || execution.nativeCustodyId !== identity.custodyId
+        || identity.executionId !== executionId) throw new Error('Runtime policy delivery has no exact held parent custody')
+    const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
+    const mission = object(snapshot.current_state.mission, 'current runtime policy Mission')
+    missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
+    const reference = object(mission.reference, 'current runtime policy reference')
+    const policy = { ...this.config, policyRevision: `${text(reference.identity, 'Mission identity')}@${String(reference.revision)}:${text(reference.payload_sha256, 'Mission payload digest')}`,
+      allowInternalHelpers: true, assignmentInstructions: this.currentAssignmentInstructions(execution) }
+    const actual = await boundary.readManagedParticipantState(identity.threadId)
+    if (actual.freshness !== 'fresh' || actual.control?.custodyId !== identity.custodyId || !actual.control.held) {
+      throw new Error('Runtime policy delivery requires the current held native family')
+    }
+    await this.reconcileHelperCustody(executionId, actual)
+    for (const recipient of [actual, ...(actual.internalHelpers ?? [])]) {
+      if (recipient.lifecycle === 'retired') continue
+      if (recipient.freshness !== 'fresh' || !recipient.control?.held) throw new Error('Runtime policy helper admission is not held')
+      await deliverParticipantRuntimePolicy({ boundary, operations: this.operations,
+        binding: { ...this.binding(execution), nativeThreadId: recipient.threadId }, policy })
     }
   }
 
@@ -819,6 +927,7 @@ export class ParticipantMissionHost {
       },
     })
     this.boundaries.set(execution.executionId, boundary)
+    this.helperRetirementHolds.delete(execution.executionId)
     this.modelPolicyRebindings.delete(execution.executionId)
     let boundaryStarted = false
     let preparationStage = 'request_binding'
@@ -850,8 +959,10 @@ export class ParticipantMissionHost {
           if (actual !== null) await this.materialized(execution.executionId, actual)
         }
         const current = this.lookupExecution(execution.executionId)!
+        // Retained dispatches need current inherited developer configuration
+        // even when the original native creation is confirmed absent.
+        this.modelPolicyRebindings.add(execution.executionId)
         if (current.nativeThreadId !== null) {
-          this.modelPolicyRebindings.add(execution.executionId)
           const recovered = await boundary.recoverManagedParticipant(current.nativeThreadId, this.nativeRequest(current))
           if (await this.recordNativeCompletion(this.lookupExecution(execution.executionId)!, recovered)) return
           if (inert || this.control?.blocked() || this.stopping || ['stop', 'suspend'].includes(this.disposition(this.lookupExecution(execution.executionId)!))) {
@@ -869,11 +980,11 @@ export class ParticipantMissionHost {
             return
           }
           await this.updateExecution(execution.executionId, { phase: 'starting' })
-          await boundary.startManagedParticipant(current.request)
+          await boundary.startManagedParticipant(this.nativeRequest(current))
         }
       } else {
         await this.updateExecution(execution.executionId, { phase: 'starting' })
-        await boundary.startManagedParticipant(execution.request)
+        await boundary.startManagedParticipant(this.nativeRequest(execution))
       }
       const current = this.lookupExecution(execution.executionId)!
       const actual = await boundary.readManagedParticipantState(text(current.nativeThreadId, 'started execution'))
@@ -923,7 +1034,7 @@ export class ParticipantMissionHost {
         const previouslyClosed = marker.originalCustodyParked && closed?.executionId === retained.executionId
           && closed.nativeThreadId === retained.nativeThreadId
           && retained.nativeThreadId === marker.nativeThreadId && retained.nativeCustodyId === marker.nativeCustodyId
-          && Object.values(retained.nativeCodeModeCollections).every(isCollectionSettled)
+          && retainedHelperCustodyClosed(retained) && nativeOutputCollections(retained).every(isCollectionSettled)
         await this.updateExecution(execution.executionId, { phase: previouslyClosed ? 'suspended' : 'unknown',
           failure: { ...failure, native_boundary_closed: true } })
         if (this.control?.blocked() || this.stopping || inert || ['stop', 'suspend'].includes(current.disposition)) return
@@ -938,8 +1049,10 @@ export class ParticipantMissionHost {
   }
 
   private nativeRequest(execution: ParticipantExecutionRecord): ManagedParticipantRequest {
-    return this.modelPolicyRebindings.has(execution.executionId)
-      ? effectiveParticipantModelRequest(execution.request, this.config) : execution.request
+    if (!this.modelPolicyRebindings.has(execution.executionId) && execution.request.allowInternalHelpers !== false) return execution.request
+    // All roles retain native helpers within their actual assignment. Derive the
+    // current native configuration without rewriting the saved request or opening.
+    return effectiveParticipantModelRequest({ ...execution.request, allowInternalHelpers: true }, this.config, this.currentAssignmentInstructions(execution))
   }
 
   private resumeExistingExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void> {
@@ -964,9 +1077,11 @@ export class ParticipantMissionHost {
 
   private authenticated(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): ParticipantExecutionRecord {
     const execution = this.lookupExecution(executionId)
-    if (!execution || execution.nativeThreadId === null || call.threadId !== execution.nativeThreadId ||
+    const internalHelper = context.internalHelper === true && context.depth > 0
+      && context.parentThreadId !== null && context.callerThreadId !== context.rootThreadId
+    if (!execution || execution.nativeThreadId === null || (!internalHelper && call.threadId !== execution.nativeThreadId) ||
         context.rootThreadId !== execution.nativeThreadId || context.callerThreadId !== call.threadId ||
-        context.turnId !== call.turnId || context.parentThreadId !== null || context.depth !== 0 ||
+        context.turnId !== call.turnId || (!internalHelper && (context.parentThreadId !== null || context.depth !== 0)) ||
         (context as GoalEpochOperationContext & { executionId?: string }).executionId !== executionId) {
       throw new Error('Dynamic caller is not the exact Host-authenticated participant execution')
     }
@@ -976,10 +1091,24 @@ export class ParticipantMissionHost {
   private async tool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> {
     const execution = this.authenticated(executionId, call, context)
     const binding = this.binding(execution)
-    const originalId = operationId(executionId, call.callId)
-    const originalRequest = { tool: call.tool, arguments: call.arguments }
+    const helper = context.internalHelper === true
+    const recipient = helper ? { ...binding, nativeThreadId: call.threadId } : binding
+    const originalId = operationId(executionId, helper ? `${call.threadId}\0${call.callId}` : call.callId)
+    const originalRequest = { tool: call.tool, arguments: call.arguments,
+      ...(helper ? { native_actor: { root_thread_id: context.rootThreadId, parent_thread_id: context.parentThreadId,
+        thread_id: call.threadId, turn_id: call.turnId, call_id: call.callId } } : {}) }
     const argumentsObject = call.arguments !== null && typeof call.arguments === 'object' && !Array.isArray(call.arguments)
       ? call.arguments as JsonObject : {}
+    if (helper) {
+      const parentOnly = ['rh_mission_formal_grant', 'rh_mission_admission_open'].includes(call.tool)
+        || (['rh_mission_a1_review', 'rh_mission_admission'].includes(call.tool) && !['usage', 'retrieve'].includes(String(argumentsObject.mode)))
+        || (call.tool === 'rh_mission_organization' && !['usage', 'read', 'list', 'original_operation'].includes(String(argumentsObject.operation)))
+      if (parentOnly) return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'error',
+        error: { code: 'parent_participant_action_required', message: 'Continuing organization changes and independent formal review or Admission remain with the authenticated parent participant. Native helpers can contribute ordinary work within its current permissions.' } }) }] }
+      if (!execution.nativeHelpers?.[call.threadId]) await this.reconcileHelperCustody(executionId)
+      const member = this.lookupExecution(executionId)?.nativeHelpers?.[call.threadId]
+      if (!member || member.parentThreadId !== context.parentThreadId) throw new Error('Native helper has no retained exact parent custody')
+    }
     const readOnly = ['rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_research_read', 'rh_mission_inspect'].includes(call.tool)
       || (call.tool === 'rh_mission' && ['usage', 'orient', 'retrieve'].includes(String(argumentsObject.operation)))
       || (call.tool === 'rh_mission_organization' && ['usage', 'read', 'list', 'original_operation'].includes(String(argumentsObject.operation)))
@@ -999,7 +1128,7 @@ export class ParticipantMissionHost {
       if (!readOnly) {
         const original = await this.operations.begin(originalId, binding, originalRequest)
         if (original.state === 'completed') {
-          return { success: original.success ?? true, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(object(original.response, 'original participant response'), binding, originalId)) }] }
+          return { success: original.success ?? true, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(object(original.response, 'original participant response'), recipient, originalId)) }] }
         }
         if (original.state === 'pending') {
           return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'outcome_unresolved', operation_id: originalId,
@@ -1009,7 +1138,7 @@ export class ParticipantMissionHost {
         admittedRequestDigest = original.requestDigest
       }
       if (call.tool === 'rh_mission_page' || call.tool === 'rh_mission_research_read_page') {
-        output = await this.pages.read(call.arguments as { handle: string; offset: number }, binding)
+        output = await this.pages.read(call.arguments as { handle: string; offset: number }, recipient)
       } else if (call.tool === 'rh_mission_research_read') {
         output = await this.bridge.executeParticipantResearchRead(call.arguments, binding, context.signal, { cursor_mac_key: this.state.snapshot().queryCursorKey })
       } else if (call.tool === 'rh_mission_inspect') {
@@ -1018,8 +1147,8 @@ export class ParticipantMissionHost {
         output = await this.requireTools().communicate(call.arguments, binding)
       } else if (call.tool === 'rh_mission_calculation') {
         const action = object(call.arguments, 'calculation request').action
-        const dispatch = () => this.requireTools().calculation(call.arguments, binding, originalId)
-        this.activeToolCalls.set(originalId, { executionId, turnId: text(call.turnId, 'native registration turn'), callId: call.callId })
+        const dispatch = () => this.requireTools().calculation(call.arguments, recipient, originalId)
+        this.activeToolCalls.set(originalId, { executionId, nativeThreadId: call.threadId, turnId: text(call.turnId, 'native registration turn'), callId: call.callId })
         try {
           output = ['write', 'interrupt', 'terminate'].includes(String(action))
             ? await this.requireControl().admit(dispatch) : await dispatch()
@@ -1087,7 +1216,7 @@ export class ParticipantMissionHost {
       const success = output.error === null || output.error === undefined
       if (!readOnly) { await this.operations.complete(originalId, binding, originalRequest, output, success); responseRecorded = true }
       if (call.tool === 'rh_mission') this.notifications?.observeSemanticResult(output)
-      return { success, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(output, binding, originalId)) }] }
+      return { success, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(output, recipient, originalId)) }] }
     } catch (error) {
       // A read has no mutating original outcome to recover. An admitted effect
       // still requires its original owner result; a caught error proves neither
@@ -1103,6 +1232,35 @@ export class ParticipantMissionHost {
         catch { response.response_custody = 'unconfirmed' }
       }
       return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify(response) }] }
+    }
+  }
+
+  private async reconcileHelperCustody(executionId: string, observed?: ManagedParticipantState): Promise<void> {
+    const execution = this.lookupExecution(executionId)
+    const boundary = this.boundaries.get(executionId)
+    if (!execution?.nativeThreadId || !execution.nativeCustodyId || !boundary) throw new Error('Native helper family has no retained parent custody')
+    const actual = observed ?? await boundary.readManagedParticipantState(execution.nativeThreadId)
+    if (actual.control?.helpersCoverage === undefined) return // Historical roots make no new family-completeness claim.
+    if (actual.freshness !== 'fresh' || actual.threadId !== execution.nativeThreadId || actual.executionId !== executionId
+        || actual.control.custodyId !== execution.nativeCustodyId || !actual.control.helperMembers || !actual.internalHelpers) {
+      throw new Error('Native helper family has no current exact member census')
+    }
+    const currentMembers = new Set(actual.control.helperMembers.map(member => member.threadId))
+    if (Object.values(execution.nativeHelpers ?? {}).some(helper => !currentMembers.has(helper.nativeThreadId)
+        && !helper.closedNativeCustodies[helper.nativeCustodyId])) {
+      throw new Error('An original native helper has unresolved custody outside the current family')
+    }
+    await this.state.reconcileNativeHelpers({ executionId, rootNativeThreadId: execution.nativeThreadId,
+      rootCustodyId: execution.nativeCustodyId, members: actual.control.helperMembers })
+    for (const helper of actual.internalHelpers) {
+      const retained = this.lookupExecution(executionId)?.nativeHelpers?.[helper.threadId]
+      if (!retained || retained.parentThreadId !== helper.internalHelperParentThreadId || retained.nativeCustodyId !== helper.control?.custodyId) {
+        throw new Error('Native helper readback differs from retained member custody')
+      }
+      if (helper.internalHelperClosed && (!retained.closedNativeCustodies[retained.nativeCustodyId]
+          || Object.values(retained.nativeCodeModeCollections).some(collection => !isCollectionSettled(collection)))) {
+        throw new Error('Retired native helper has unresolved original custody')
+      }
     }
   }
 
@@ -1316,10 +1474,30 @@ export class ParticipantMissionHost {
 
   private async capture(executionId: string, observation: GoalEpochNativeMaterialObservation, context: GoalEpochOperationContext): Promise<GoalEpochNativeMaterialCustodyOutcome | void> {
     const execution = this.lookupExecution(executionId)
-    if (!execution || execution.nativeThreadId !== context.rootThreadId) throw new Error('Material observation has no exact execution custody')
+    const rootObservation = observation.childThreadId === observation.rootThreadId
+    if (!execution || execution.nativeThreadId === null || execution.nativeThreadId !== context.rootThreadId
+        || observation.rootThreadId !== execution.nativeThreadId || context.callerThreadId !== observation.childThreadId
+        || (context as GoalEpochOperationContext & { executionId?: string }).executionId !== executionId
+        || (rootObservation ? context.depth !== 0 || context.parentThreadId !== null || observation.parentThreadId !== observation.rootThreadId
+          : context.depth < 1 || context.parentThreadId !== observation.parentThreadId || observation.parentThreadId === observation.childThreadId)) {
+      throw new Error('Material observation has no exact execution custody or native lineage')
+    }
     try {
-      const output = await this.requireControl().settle(() => this.bridge.captureParticipantMaterialObservation(observation, this.binding(execution)))
-      return output as unknown as GoalEpochNativeMaterialCustodyOutcome
+      // Core authenticates custody through the independently managed parent.
+      // Native authorship remains distinct; neither a child thread nor its text
+      // acquires the parent's scientific mutation authority.
+      const output = await this.requireControl().settle(() => this.bridge.captureParticipantMaterialObservation({
+        observation_id: observation.observationId, material_kind: observation.materialKind, content: observation.content,
+        native_lineage: { root_thread_id: observation.rootThreadId, parent_thread_id: observation.parentThreadId,
+          child_thread_id: observation.childThreadId },
+      }, this.binding(execution)))
+      if (typeof output.material_id !== 'string' || !output.material_id.startsWith('capture:') || output.material_id.length === 8
+          || !Number.isSafeInteger(output.revision) || Number(output.revision) < 1
+          || output.custody_status !== 'store_cas_verified' || output.canonical_effect !== 'none') {
+        throw new Error('Participant native material capture returned no verified custody receipt')
+      }
+      return { status: 'captured', observationId: observation.observationId,
+        captureRef: { materialId: output.material_id, revision: Number(output.revision) } }
     } catch (error) {
       await this.state.update(state => { state.materialCustodyFailures.push({ execution_id: executionId, participant_id: execution.participantId, observation_id: observation.observationId, material_kind: observation.materialKind, error: wireError(error) }) })
       throw error
@@ -1368,12 +1546,11 @@ export class ParticipantMissionHost {
 
   private async recordNativeCompletion(execution: ParticipantExecutionRecord, actual: ManagedParticipantState): Promise<boolean> {
     const terminal = actual.mode === 'turn' ? actual.latestTurn?.status === 'completed' : actual.goal?.status === 'complete'
-    if (!terminal || actual.freshness !== 'fresh' || actual.activeTurnId !== null || actual.pendingOwnerOperations !== 0
-        || actual.uncertainInputs.length !== 0
-        || actual.control === null || actual.control.admittedTools !== 0 || actual.control.activeInference !== 0
-        || actual.control.activeOwnerOperations !== 0 || actual.control.unresolvedCodeModeExecutions.length !== 0
-        || Object.values(execution.nativeCodeModeCollections).some(collection => !isCollectionSettled(collection))
-        || actual.commands.some(command => command.status === 'inProgress' || command.descendantStatus !== 'settled')) return false
+    const currentHelpers = new Set(actual.internalHelpers?.map(helper => helper.threadId) ?? [])
+    if (!terminal || nativeCompletionHasWork(actual)
+        || nativeOutputCollections(execution).some(collection => !isCollectionSettled(collection))
+        || Object.values(execution.nativeHelpers ?? {}).some(helper => !currentHelpers.has(helper.nativeThreadId)
+          && !helper.closedNativeCustodies[helper.nativeCustodyId])) return false
     if (execution.phase !== 'completed') {
       await this.updateExecution(execution.executionId, { phase: 'completed', lastNativeState: operationalNativeReadback(actual) })
       await this.reportExecution(execution, 'stopped')
@@ -1388,6 +1565,9 @@ export class ParticipantMissionHost {
     if (!execution) throw new Error('Native close has no retained execution')
     if (execution.nativeThreadId === null) { await boundary.stop(); return }
     if (execution.nativeCustodyId !== null && execution.closedNativeCustodies[execution.nativeCustodyId]) {
+      if (!retainedHelperCustodyClosed(execution) || nativeOutputCollections(execution).some(collection => !isCollectionSettled(collection))) {
+        throw new Error('Closed parent custody does not establish closure of its native helpers')
+      }
       await boundary.stop()
       return
     }
@@ -1396,6 +1576,8 @@ export class ParticipantMissionHost {
       await boundary.holdManagedParticipant(execution.nativeThreadId)
       const actual = await boundary.readManagedParticipantState(execution.nativeThreadId)
       const control = actual.control
+      await this.reconcileHelperCustody(executionId, actual)
+      const helpers = actual.internalHelpers ?? []
       if (actual.freshness !== 'fresh' || actual.threadId !== execution.nativeThreadId || actual.executionId !== executionId
           || control === null || control.custodyId !== execution.nativeCustodyId || !control.held
           || actual.commandCoverage === 'recovered_partial' || control.unsupportedReason
@@ -1404,7 +1586,15 @@ export class ParticipantMissionHost {
           || control.unresolvedCodeModeExecutions.length !== 0
           || actual.commands.some(command => !(command.status === 'declined' && command.processId === null)
             && (!['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled'))
-          || Object.values(execution.nativeCodeModeCollections).some(collection => !isCollectionSettled(collection))) {
+          || (control.familyAdmittedTools ?? 0) !== 0 || (control.familyActiveInference ?? 0) !== 0 || (control.familyActiveOwnerOperations ?? 0) !== 0
+          || helpers.some(helper => helper.freshness !== 'fresh' || helper.control === null || !helper.control.held
+            || helper.commandCoverage === 'recovered_partial' || helper.control.unsupportedReason
+            || helper.pendingOwnerOperations !== 0 || helper.uncertainInputs.length !== 0
+            || helper.control.admittedTools !== 0 || helper.control.activeInference !== 0 || helper.control.activeOwnerOperations !== 0
+            || helper.control.unresolvedCodeModeExecutions.length !== 0
+            || helper.commands.some(command => !(command.status === 'declined' && command.processId === null)
+              && (!['completed', 'failed'].includes(command.status) || command.descendantStatus !== 'settled')))
+          || nativeOutputCollections(this.lookupExecution(executionId)!).some(collection => !isCollectionSettled(collection))) {
         throw new Error('Native close has no current quiescent custody readback')
       }
       // A held RegularTask can retain its unfinished turn while waiting at the
@@ -1412,7 +1602,15 @@ export class ParticipantMissionHost {
       // does not assert that the turn finished or discard its retained history.
       const prior = new Set(Object.values(execution.closedNativeCustodies).flatMap(custody => custody.commands.map(command => JSON.stringify([command.turnId, command.itemId]))))
       retained = { basis: { custodyId: control.custodyId, executionId, nativeThreadId: execution.nativeThreadId, finalCommandSequence: control.commandSequence,
-        commands: actual.commands.filter(command => !prior.has(JSON.stringify([command.turnId, command.itemId]))).map(command => structuredClone(command)) }, completed: null }
+        commands: actual.commands.filter(command => !prior.has(JSON.stringify([command.turnId, command.itemId]))).map(command => structuredClone(command)) },
+        helpers: helpers.filter(helper => !this.lookupExecution(executionId)!.nativeHelpers?.[helper.threadId]?.closedNativeCustodies[helper.control!.custodyId])
+          .map(helper => {
+            const old = new Set(Object.values(this.lookupExecution(executionId)!.nativeHelpers?.[helper.threadId]?.closedNativeCustodies ?? {})
+              .flatMap(custody => custody.commands.map(command => JSON.stringify([command.turnId, command.itemId]))))
+            return { custodyId: helper.control!.custodyId, executionId, nativeThreadId: helper.threadId,
+              finalCommandSequence: helper.control!.commandSequence,
+              commands: helper.commands.filter(command => !old.has(JSON.stringify([command.turnId, command.itemId]))).map(command => structuredClone(command)) }
+          }), completed: null }
       this.nativeCloseProofs.set(executionId, retained)
     }
     // The held readback is retained before close. Only successful physical close
@@ -1420,6 +1618,9 @@ export class ParticipantMissionHost {
     await boundary.stop()
     retained.completed ??= { ...retained.basis, closedAt: new Date().toISOString() }
     const completed = retained.completed
+    if (retained.helpers.length > 0) await this.state.recordClosedNativeHelpers({ executionId,
+      rootNativeThreadId: completed.nativeThreadId, rootCustodyId: completed.custodyId,
+      closed: retained.helpers.map(helper => ({ ...helper, closedAt: completed.closedAt })) })
     await this.state.update(state => {
       const current = state.executions[executionId]
       if (!current || current.nativeThreadId !== completed.nativeThreadId || current.nativeCustodyId !== completed.custodyId) {
@@ -1537,12 +1738,14 @@ export class ParticipantMissionHost {
     await this.requireTools().reconcileInput(execution.executionId)
     const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId, closed.custodyId)
     const current = this.lookupExecution(execution.executionId)!
-    const outputSettled = Object.values(current.nativeCodeModeCollections).every(isCollectionSettled)
-    const outputCollected = Object.values(current.nativeCodeModeCollections).every(collection => collection.collected)
-    const settled = calculations.status === 'ready' && outputSettled
+    const outputSettled = nativeOutputCollections(current).every(isCollectionSettled)
+    const outputCollected = nativeOutputCollections(current).every(collection => collection.collected)
+    const helpersClosed = retainedHelperCustodyClosed(current)
+    const settled = calculations.status === 'ready' && outputSettled && helpersClosed
     await this.updateExecution(execution.executionId, { phase: settled ? 'suspended' : 'unknown' })
     return { execution_id: execution.executionId, status: settled ? 'suspended' : 'pending', calculations,
       native_boundary_closed: true, original_native_custody_closed: true,
+      original_native_helper_custody_closed: helpersClosed,
       native_output_collected: outputCollected, native_output_settled: outputSettled,
       recovery_required: true, pause_operation_id: pauseId }
   }
@@ -1657,11 +1860,40 @@ export class ParticipantMissionHost {
     } else if (execution.phase === 'suspended' || execution.phase === 'suspending') {
       await this.resumeExistingExecution(execution, boundary)
     } else if (this.nativeChanged.delete(execution.executionId)) {
-      const actual = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'native state identity'))
+      let actual = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'native state identity'))
+      if (boundary.retireManagedHelper && actual.control?.helpersCoverage === 'current_family_incarnation'
+          && actual.internalHelpers?.some(helper => helper.internalHelperClosed || (helper.activeTurnId === null && helper.latestTurn?.status === 'completed'))
+          && (actual.control.familyAdmittedTools ?? 0) === 0 && (actual.control.familyActiveInference ?? 0) === 0
+          && (actual.control.familyActiveOwnerOperations ?? 0) === 0) {
+        const wasHeld = actual.control.held
+        if (!wasHeld) this.helperRetirementHolds.add(execution.executionId)
+        const retirement = await this.helperRetirement.reconcile(execution.executionId)
+        if (retirement.releaseBlocked === true) this.nativeChanged.add(execution.executionId)
+        const current = this.lookupExecution(execution.executionId)!
+        if (retirement.releaseBlocked !== true && this.helperRetirementHolds.has(execution.executionId)
+            && !this.stopping && !this.requireControl().blocked() && !this.directionBlocks(current)
+            && !this.calculationRegistrationHolds.has(current.executionId) && this.disposition(current) === 'continue') {
+          const held = await boundary.readManagedParticipantState(text(current.nativeThreadId, 'retirement parent identity'))
+          if (held.freshness === 'fresh' && held.lifecycle === 'active') {
+            await boundary.releaseManagedParticipant(held.threadId)
+            this.helperRetirementHolds.delete(execution.executionId)
+          }
+        }
+        actual = await boundary.readManagedParticipantState(text(current.nativeThreadId, 'retirement parent identity'))
+        if (retirement.releaseBlocked === true) {
+          await this.updateExecution(execution.executionId, { lastNativeState: { ...operationalNativeReadback(actual), helper_retirement: retirement } })
+          return
+        }
+      }
       if (await this.recordNativeCompletion(execution, actual)) return
-      if (actual.freshness === 'fresh' && actual.activeTurnId !== null && execution.phase === 'completed') {
+      if (actual.freshness === 'fresh' && nativeCompletionHasWork(actual) && execution.phase === 'completed') {
         await this.updateExecution(execution.executionId, { phase: 'running', lastNativeState: operationalNativeReadback(actual) })
         await this.reportExecution(execution, 'running')
+      } else if (actual.freshness === 'fresh' && execution.phase === 'completed'
+          && nativeOutputCollections(execution).some(collection => !isCollectionSettled(collection))) {
+        await this.updateExecution(execution.executionId, { phase: 'execution_custody', lastNativeState: operationalNativeReadback(actual) })
+      } else if (actual.freshness !== 'fresh' && execution.phase === 'completed') {
+        await this.updateExecution(execution.executionId, { phase: 'unknown', lastNativeState: operationalNativeReadback(actual) })
       }
     }
   }
@@ -1670,12 +1902,19 @@ export class ParticipantMissionHost {
     return { schema_version: 'workstation_control.rh_participant_host_status.v1', mission_id: this.config.missionId,
       restriction_active: this.control?.blocked() ?? true, stopping: this.stopping,
       executions: this.executions().map(({ request: _request, openingPortions: _portions,
-        closedNativeCustodies, nativeCodeModeCollections, ...record }) => ({ ...record,
+        closedNativeCustodies, nativeCodeModeCollections, nativeHelpers, ...record }) => ({ ...record,
         requestBindingMetadata: participantRequestBindingMetadata(_request),
         closed_native_sessions: Object.keys(closedNativeCustodies).length,
         historical_closed_commands: Object.values(closedNativeCustodies).reduce((count, custody) => count + custody.commands.length, 0),
         retained_native_output_collections: Object.keys(nativeCodeModeCollections).length,
         pending_native_output_collections: Object.entries(nativeCodeModeCollections).filter(([, collection]) => !isCollectionSettled(collection)).map(([key]) => key),
+        native_helpers: nativeHelpers === undefined ? null : Object.values(nativeHelpers).map(helper => ({
+          nativeThreadId: helper.nativeThreadId, parentThreadId: helper.parentThreadId, nativeCustodyId: helper.nativeCustodyId,
+          closed_native_sessions: Object.keys(helper.closedNativeCustodies).length,
+          historical_closed_commands: Object.values(helper.closedNativeCustodies).reduce((count, custody) => count + custody.commands.length, 0),
+          retained_native_output_collections: Object.keys(helper.nativeCodeModeCollections).length,
+          pending_native_output_collections: Object.entries(helper.nativeCodeModeCollections).filter(([, collection]) => !isCollectionSettled(collection)).map(([key]) => key),
+        })),
       })),
       unresolved_material_custody: this.state.snapshot().materialCustodyFailures,
       pending_direction_operations: [...this.pendingDirections.keys()],

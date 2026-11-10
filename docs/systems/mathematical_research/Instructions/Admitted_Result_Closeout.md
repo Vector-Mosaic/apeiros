@@ -13,11 +13,19 @@ final Strategy. The shared scientific reader remains available. Use
 do not invent new scientific work, obligations, proof confidence or disclosure
 authority merely to populate the Strategy.
 
+Ultra and native subagents remain available in this assignment. Use internal
+helpers to read, check, draft and help complete the exact finalization within
+your existing permissions. Give each helper the actual closeout scope and
+preserve its true authorship. You retain responsibility for the integrated
+result. These helpers do not receive independent assignments, research or
+disclosure authority. The existing orchestration settles the entire family;
+closeout's scope comes from this assignment and its instructions.
+
 This final Strategy is the semantic research stop. The Host separately settles
 and stops actual execution. Do not call the historical Executive Epoch
-checkpoint, delegate, appoint a successor, run calculations, contribute new
-research, open Admission or resume ordinary investigation. Operational
-interruption is not closeout and does not erase the assignment or original
+checkpoint, create independent assignments, appoint a successor, run research
+calculations, contribute new research, open Admission or resume ordinary
+investigation. Operational interruption is not closeout and does not erase the assignment or original
 operation outcomes. Reconcile an uncertain save through its exact original
 operation read before another effect. Canonical admission and final Strategy
 do not authorize public disclosure.

@@ -390,6 +390,15 @@ class OwnerContentProjectionTests(unittest.TestCase):
         self.assertNotIn("current_pending", result["content"])
         self.assertEqual(metadata, capture())
 
+    def test_delegated_capture_metadata_preserves_current_participant_lineage(self):
+        metadata = capture()
+        lineage = {"root_thread_id": "native.participant", "parent_thread_id": "native.helper.parent",
+                   "child_thread_id": "native.helper.child"}
+        metadata["provenance"] = {"native_thread_id": lineage["root_thread_id"], "native_lineage": lineage}
+        result = project_delegated_capture_fields(metadata)
+        self.assertEqual(result["content"], _readable_content({**metadata, "native_lineage": lineage}))
+        self.assertEqual(result["id"], "capture:fixture-capture")
+
     def test_delegated_artifact_is_metadata_only_even_for_raw_allowed_caller(self):
         result = project_delegated_artifact_fields("fixture-capture", artifact())
         self.assertEqual(result["id"], "capture-artifact:fixture-capture#0")

@@ -55,6 +55,21 @@ export interface ParticipantClosedNativeCustody {
   commands: ManagedParticipantCommand[]
 }
 
+/** Native execution within its parent's responsibility, never another scientific participant. */
+export interface ParticipantNativeHelperCustody {
+  nativeThreadId: string
+  parentThreadId: string
+  nativeCustodyId: string
+  nativeCodeModeCollections: Record<string, ParticipantCodeModeCollection>
+  closedNativeCustodies: Record<string, ParticipantClosedNativeCustody>
+}
+
+export interface ParticipantNativeHelperMember {
+  threadId: string
+  parentThreadId: string
+  custodyId: string
+}
+
 /** Physical custody, not the scientific authority or current responsibility. */
 export interface ParticipantExecutionRecord {
   participantId: string
@@ -64,6 +79,8 @@ export interface ParticipantExecutionRecord {
   nativeCustodyId: string | null
   nativeCodeModeCollections: Record<string, ParticipantCodeModeCollection>
   closedNativeCustodies: Record<string, ParticipantClosedNativeCustody>
+  /** Omission is historical absence of this inventory, not proof of tree closure. */
+  nativeHelpers?: Record<string, ParticipantNativeHelperCustody>
   /** External containment provenance; ordinary Host-close originals have no such entry. */
   closedNativeCustodyRecovery?: Record<string, ParticipantClosedCustodyRecovery>
   /** Cross-owner recovery admission fences native startup until its exact operation is reconciled. */
@@ -123,6 +140,8 @@ export interface StoppedParticipantCustodySnapshot {
     closedNativeCustodyRecovery: ParticipantClosedCustodyRecovery | null
     pendingStoppedRecovery: ParticipantRecoveryReference | null
     pendingNativeOutputCollections: number
+    nativeHelpers: Array<{ nativeThreadId: string; parentThreadId: string; nativeCustodyId: string;
+      closedNativeCustody: ParticipantClosedNativeCustody | null; pendingNativeOutputCollections: number }>
   }>
 }
 
@@ -168,8 +187,12 @@ export function isCollectionSettled(head: ParticipantCodeModeCollection): boolea
   return head.collected
 }
 
-type ExecutionPayload = Pick<ParticipantExecutionRecord, 'request' | 'openingPortions' | 'dispatchRequest' | 'formalGrant' | 'closedNativeCustodies'>
-type ExecutionControl = Omit<ParticipantExecutionRecord, keyof ExecutionPayload>
+type ExecutionPayload = Pick<ParticipantExecutionRecord, 'request' | 'openingPortions' | 'dispatchRequest' | 'formalGrant' | 'closedNativeCustodies'> & {
+  nativeHelperClosedCustodies?: Record<string, Record<string, ParticipantClosedNativeCustody>>
+}
+type ExecutionControl = Omit<ParticipantExecutionRecord, keyof ExecutionPayload | 'nativeHelpers'> & {
+  nativeHelpers?: Record<string, Omit<ParticipantNativeHelperCustody, 'closedNativeCustodies'>>
+}
 interface DiskIndex extends Omit<ParticipantHostState, 'schemaVersion' | 'executions'> {
   schemaVersion: 'workstation_control.rh_participant_host_index.v2'
   executions: Record<string, { controlSha256: string }>
@@ -214,12 +237,43 @@ function freeze<T>(value: T): T {
 
 function payloadOf(value: ParticipantExecutionRecord): ExecutionPayload {
   return { request: value.request, openingPortions: value.openingPortions, dispatchRequest: value.dispatchRequest, formalGrant: value.formalGrant,
-    closedNativeCustodies: value.closedNativeCustodies }
+    closedNativeCustodies: value.closedNativeCustodies,
+    ...(value.nativeHelpers === undefined ? {} : { nativeHelperClosedCustodies: Object.fromEntries(
+      Object.entries(value.nativeHelpers).map(([id, helper]) => [id, helper.closedNativeCustodies])) }) }
 }
 
 function controlOf(value: ParticipantExecutionRecord): ExecutionControl {
-  const { request: _request, openingPortions: _portions, dispatchRequest: _dispatch, formalGrant: _grant, closedNativeCustodies: _closed, ...control } = value
-  return control
+  const { request: _request, openingPortions: _portions, dispatchRequest: _dispatch, formalGrant: _grant,
+    closedNativeCustodies: _closed, nativeHelpers, ...control } = value
+  return { ...control, ...(nativeHelpers === undefined ? {} : { nativeHelpers: Object.fromEntries(
+    Object.entries(nativeHelpers).map(([id, helper]) => {
+      const { closedNativeCustodies: _helperClosed, ...mutable } = helper
+      return [id, mutable]
+    })) }) }
+}
+
+function composeExecution(control: ExecutionControl, payload: ExecutionPayload): ParticipantExecutionRecord {
+  const { nativeHelperClosedCustodies, ...originalPayload } = payload
+  const { nativeHelpers, ...mutable } = control
+  if (nativeHelpers === undefined && nativeHelperClosedCustodies !== undefined) {
+    throw new Error('Native helper immutable custody has no control inventory')
+  }
+  if (nativeHelpers !== undefined && (!record(nativeHelperClosedCustodies)
+      || Object.keys(nativeHelpers).length !== Object.keys(nativeHelperClosedCustodies).length
+      || Object.keys(nativeHelpers).some(id => !Object.hasOwn(nativeHelperClosedCustodies, id)))) {
+    throw new Error('Native helper control and immutable custody payload differ')
+  }
+  return { ...mutable, ...originalPayload, ...(nativeHelpers === undefined ? {} : {
+    nativeHelpers: Object.fromEntries(Object.entries(nativeHelpers).map(([id, helper]) => [id,
+      { ...helper, closedNativeCustodies: nativeHelperClosedCustodies?.[id] ?? {} }])) }) }
+}
+
+function samePayloadIdentity(execution: ParticipantExecutionRecord, payload: ExecutionPayload): boolean {
+  if (payloadKeys.some(key => execution[key] !== payload[key])) return false
+  if ((execution.nativeHelpers === undefined) !== (payload.nativeHelperClosedCustodies === undefined)) return false
+  const helpers = execution.nativeHelpers ?? {}, retained = payload.nativeHelperClosedCustodies ?? {}
+  return Object.keys(helpers).length === Object.keys(retained).length
+    && Object.entries(helpers).every(([id, helper]) => helper.closedNativeCustodies === retained[id])
 }
 
 function hydrateClosedNativeCustodies(value: unknown): unknown {
@@ -248,6 +302,12 @@ function hydrateRetainedCustody(value: unknown): void {
       // payload revision. Keep them safe to share without claiming that the old
       // payload digest already covers them; the first update publishes that fact.
       freeze(execution.closedNativeCustodies)
+      if (record(execution.nativeHelpers)) for (const helper of Object.values(execution.nativeHelpers)) {
+        if (record(helper)) {
+          helper.closedNativeCustodies = hydrateClosedNativeCustodies(helper.closedNativeCustodies)
+          freeze(helper.closedNativeCustodies)
+        }
+      }
     }
   }
 }
@@ -318,6 +378,32 @@ function validateClosedNativeCustodies(value: unknown, executionId: string, nati
   }
 }
 
+function validateNativeHelpers(value: unknown, executionId: string, rootThreadId: unknown, rootCustodyId: unknown): void {
+  if (value === undefined) return
+  if (!record(value) || typeof rootThreadId !== 'string') throw new Error('Invalid native helper inventory')
+  const custodies = new Set<unknown>([rootCustodyId])
+  for (const [id, helper] of Object.entries(value)) {
+    if (!record(helper) || !exact(helper, ['nativeThreadId', 'parentThreadId', 'nativeCustodyId',
+      'nativeCodeModeCollections', 'closedNativeCustodies'])) throw new Error('Invalid native helper custody')
+    for (const field of ['nativeThreadId', 'parentThreadId', 'nativeCustodyId']) required(helper[field], `native helper ${field}`)
+    if (id !== helper.nativeThreadId || id === rootThreadId || id === helper.parentThreadId || custodies.has(helper.nativeCustodyId)) {
+      throw new Error('Invalid native helper identity or duplicate custody')
+    }
+    custodies.add(helper.nativeCustodyId)
+    validateCodeModeCollections(helper.nativeCodeModeCollections)
+    validateClosedNativeCustodies(helper.closedNativeCustodies, executionId, id)
+    const seen = new Set<string>([id])
+    let parent = helper.parentThreadId as string
+    while (parent !== rootThreadId) {
+      const ancestor = value[parent]
+      if (seen.has(parent) || !record(ancestor)) throw new Error('Invalid native helper lineage')
+      seen.add(parent)
+      parent = ancestor.parentThreadId as string
+      required(parent, 'native helper ancestor')
+    }
+  }
+}
+
 function validateState(value: unknown, missionId: string): asserts value is ParticipantHostState {
   if (!record(value) || value.schemaVersion !== 'workstation_control.rh_participant_host_state.v1' ||
       value.missionId !== missionId || typeof value.queryCursorKey !== 'string' ||
@@ -340,6 +426,7 @@ function validateState(value: unknown, missionId: string): asserts value is Part
     // Closure is supplied by the actual Host boundary. Storage checks retained
     // facts; it does not infer closure from a phase, thread ID or current session.
     validateClosedNativeCustodies(execution.closedNativeCustodies, id, execution.nativeThreadId)
+    validateNativeHelpers(execution.nativeHelpers, id, execution.nativeThreadId, execution.nativeCustodyId)
     if (execution.closedNativeCustodyRecovery !== undefined) {
       if (!record(execution.closedNativeCustodyRecovery)) throw new Error('Invalid closed native custody recovery')
       for (const [custodyId, provenance] of Object.entries(execution.closedNativeCustodyRecovery)) {
@@ -409,7 +496,14 @@ export class ParticipantStateStore {
         closedNativeCustodyRecovery: execution.nativeCustodyId === null ? null
           : structuredClone(execution.closedNativeCustodyRecovery?.[execution.nativeCustodyId] ?? null),
         pendingStoppedRecovery: structuredClone(execution.pendingStoppedRecovery ?? null),
-        pendingNativeOutputCollections: Object.values(execution.nativeCodeModeCollections).filter(value => !isCollectionSettled(value)).length,
+        pendingNativeOutputCollections: Object.values(execution.nativeCodeModeCollections).filter(value => !isCollectionSettled(value)).length
+          + Object.values(execution.nativeHelpers ?? {}).reduce((total, helper) => total
+            + Object.values(helper.nativeCodeModeCollections).filter(value => !isCollectionSettled(value)).length, 0),
+        nativeHelpers: Object.values(execution.nativeHelpers ?? {}).map(helper => ({
+          nativeThreadId: helper.nativeThreadId, parentThreadId: helper.parentThreadId, nativeCustodyId: helper.nativeCustodyId,
+          closedNativeCustody: structuredClone(helper.closedNativeCustodies[helper.nativeCustodyId] ?? null),
+          pendingNativeOutputCollections: Object.values(helper.nativeCodeModeCollections).filter(value => !isCollectionSettled(value)).length,
+        })),
       }
     })
     return {
@@ -474,7 +568,7 @@ export class ParticipantStateStore {
           }
         }
         const payload = freeze(stored.payload as unknown as ExecutionPayload)
-        Object.defineProperty(executions, id, { value: { ...envelope.control, ...payload }, enumerable: true, configurable: true, writable: true })
+        Object.defineProperty(executions, id, { value: composeExecution(envelope.control as unknown as ExecutionControl, payload), enumerable: true, configurable: true, writable: true })
         payloads.set(id, { payload, sha256: envelope.immutablePayloadSha256 })
         controls.set(id, { sha256: reference.controlSha256, text: controlText })
       }
@@ -555,6 +649,26 @@ export class ParticipantStateStore {
             throw new Error('Participant state cannot discard or change terminal preservation originals')
           }
         }
+        for (const [threadId, helper] of Object.entries(this.state.executions[id]!.nativeHelpers ?? {})) {
+          const retained = candidate.executions[id]!.nativeHelpers?.[threadId]
+          if (!retained || retained.nativeThreadId !== helper.nativeThreadId || retained.parentThreadId !== helper.parentThreadId) {
+            throw new Error('Participant state cannot discard or rewrite native helper lineage')
+          }
+          if (retained.nativeCustodyId !== helper.nativeCustodyId && (!helper.closedNativeCustodies[helper.nativeCustodyId]
+              || Object.values(helper.nativeCodeModeCollections).some(head => !isCollectionSettled(head)))) {
+            throw new Error('Native helper custody changed before original closure and output settlement')
+          }
+          for (const [custodyId, closed] of Object.entries(helper.closedNativeCustodies)) {
+            if (!retained.closedNativeCustodies[custodyId] || !sameClosedNativeCustody(closed, retained.closedNativeCustodies[custodyId]!)) {
+              throw new Error('Participant state cannot discard or change closed helper custody originals')
+            }
+          }
+          for (const [key, original] of Object.entries(helper.nativeCodeModeCollections)) {
+            if (original.resolution !== undefined && !isDeepStrictEqual(original, retained.nativeCodeModeCollections[key])) {
+              throw new Error('Participant state cannot discard or change helper terminal preservation originals')
+            }
+          }
+        }
       }
       // A newly supplied execution can be caller-owned. Detach its shell before
       // persist installs the privately cloned immutable payload. Existing payload
@@ -576,6 +690,77 @@ export class ParticipantStateStore {
   }
 
   async drain(): Promise<void> { await this.tail }
+
+  /** A current native family census can add members, never erase old custody or prove it closed. */
+  async reconcileNativeHelpers(input: { executionId: string; rootNativeThreadId: string; rootCustodyId: string;
+    members: readonly ParticipantNativeHelperMember[] }): Promise<void> {
+    input = structuredClone(input)
+    const seen = new Set<string>()
+    for (const member of input.members) {
+      required(member.threadId, 'native helper member thread')
+      required(member.parentThreadId, 'native helper member parent')
+      required(member.custodyId, 'native helper member custody')
+      if (seen.has(member.threadId)) throw new Error('Duplicate native helper census member')
+      seen.add(member.threadId)
+    }
+    await this.drain()
+    const current = this.snapshot().executions[input.executionId]
+    if (current?.nativeThreadId !== input.rootNativeThreadId || current.nativeCustodyId !== input.rootCustodyId) {
+      throw new Error('Native helper census root custody changed')
+    }
+    if (current.nativeHelpers !== undefined && input.members.every(member => {
+      const helper = current.nativeHelpers?.[member.threadId]
+      return helper?.parentThreadId === member.parentThreadId && helper.nativeCustodyId === member.custodyId
+    })) return
+    await this.update(state => {
+      const execution = state.executions[input.executionId]
+      if (!execution || execution.nativeThreadId !== input.rootNativeThreadId || execution.nativeCustodyId !== input.rootCustodyId) {
+        throw new Error('Native helper census root custody changed')
+      }
+      const helpers = execution.nativeHelpers ??= {}
+      for (const member of input.members) {
+        const retained = helpers[member.threadId]
+        if (retained) {
+          if (retained.parentThreadId !== member.parentThreadId) throw new Error('Native helper original parent changed')
+          if (retained.nativeCustodyId !== member.custodyId) {
+            if (!retained.closedNativeCustodies[retained.nativeCustodyId]
+                || Object.values(retained.nativeCodeModeCollections).some(head => !isCollectionSettled(head))) {
+              throw new Error('Original native helper custody remains unresolved')
+            }
+            retained.nativeCustodyId = member.custodyId
+          }
+        } else {
+          helpers[member.threadId] = { nativeThreadId: member.threadId, parentThreadId: member.parentThreadId,
+            nativeCustodyId: member.custodyId, nativeCodeModeCollections: {}, closedNativeCustodies: {} }
+        }
+      }
+      execution.updatedAt = new Date().toISOString()
+    })
+  }
+
+  /** The caller retains the exact held proof before stop and calls this only after successful physical close. */
+  async recordClosedNativeHelpers(input: { executionId: string; rootNativeThreadId: string; rootCustodyId: string;
+    closed: readonly ParticipantClosedNativeCustody[] }): Promise<void> {
+    input = structuredClone(input)
+    for (const closed of input.closed) validateClosedNativeCustodies({ [closed.custodyId]: closed }, input.executionId, closed.nativeThreadId)
+    await this.update(state => {
+      const execution = state.executions[input.executionId]
+      if (!execution || execution.nativeThreadId !== input.rootNativeThreadId || execution.nativeCustodyId !== input.rootCustodyId) {
+        throw new Error('Native helper close root custody changed')
+      }
+      for (const closed of input.closed) {
+        const helper = execution.nativeHelpers?.[closed.nativeThreadId]
+        if (!helper || helper.nativeCustodyId !== closed.custodyId
+            || Object.values(helper.nativeCodeModeCollections).some(head => !isCollectionSettled(head))) {
+          throw new Error('Native helper close has unresolved original custody or output')
+        }
+        const previous = helper.closedNativeCustodies[closed.custodyId]
+        if (previous && !sameClosedNativeCustody(previous, closed)) throw new Error('Native helper close proof changed')
+        helper.closedNativeCustodies = { ...helper.closedNativeCustodies, [closed.custodyId]: closed }
+      }
+      execution.updatedAt = new Date().toISOString()
+    })
+  }
 
   async markStoppedRecoveryPending(executionId: string, recovery: ParticipantRecoveryReference): Promise<void> {
     validateParticipantRecoveryReference(recovery)
@@ -658,7 +843,7 @@ export class ParticipantStateStore {
     for (const [id, execution] of Object.entries(state.executions)) {
       // Mutable control snapshots remain isolated. Immutable payload objects
       // are shared and frozen; a revised request is supplied by replacement.
-      Object.defineProperty(executions, id, { value: { ...structuredClone(controlOf(execution)), ...payloadOf(execution) }, enumerable: true, configurable: true, writable: true })
+      Object.defineProperty(executions, id, { value: composeExecution(structuredClone(controlOf(execution)), payloadOf(execution)), enumerable: true, configurable: true, writable: true })
     }
     return { ...state, executions, materialCustodyFailures: structuredClone(state.materialCustodyFailures) }
   }
@@ -670,14 +855,14 @@ export class ParticipantStateStore {
     for (const [id, execution] of Object.entries(value.executions)) {
       const prior = this.payloads.get(id)
       let payload = prior
-      if (!prior || payloadKeys.some(key => execution[key] !== prior.payload[key])) {
+      if (!prior || !samePayloadIdentity(execution, prior.payload)) {
         const immutable = freeze(structuredClone(payloadOf(execution)))
         const text = json({ schemaVersion: 'workstation_control.rh_participant_payload.v1', missionId: this.missionId, executionId: id, payload: immutable })
         payload = { payload: immutable, sha256: digest(text) }
         await this.writeContent(id, 'payload', payload.sha256, text)
       }
       const selected = payload!
-      Object.assign(execution, selected.payload)
+      Object.assign(execution, composeExecution(controlOf(execution), selected.payload))
       const controlText = json({ schemaVersion: 'workstation_control.rh_participant_control.v1', missionId: this.missionId, executionId: id,
         immutablePayloadSha256: selected.sha256, control: controlOf(execution) })
       const priorControl = this.controls.get(id)

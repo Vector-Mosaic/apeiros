@@ -561,22 +561,25 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             ).resolve(),
         )
 
-    def _versioned_runtime(self, model="fixture-qualified-next-model"):
+    def _versioned_runtime(self, model="fixture-qualified-next-model", helper_reasoning_effort=None):
         facts = self._controller_runtime()
         assets = facts.release_root / "systems/workstation_control/services/rh-mission-host/assets"
         catalog = assets / "fixture-selected-catalog.json"
         catalog.write_bytes(canonical_json_bytes({"models": [{"slug": model,
             "supported_reasoning_levels": [{"effort": "ultra", "description": "Fixture"}]}]}))
-        profile = assets / "model-runtime-profile.v1.json"
+        profile_version = 1 if helper_reasoning_effort is None else 2
+        profile = assets / f"model-runtime-profile.v{profile_version}.json"
         profile.write_bytes(canonical_json_bytes({
-            "schema_version": "workstation_control.rh_model_runtime_profile.v1", "provider": "openai",
+            "schema_version": f"workstation_control.rh_model_runtime_profile.v{profile_version}", "provider": "openai",
             "model": model, "reasoning_effort": "ultra", "native_cli_version": "0.153.4",
             "catalog_relative_path": catalog.relative_to(facts.release_root).as_posix(),
             "catalog_sha256": sha256_file(catalog),
+            **({"helper_reasoning_effort": helper_reasoning_effort} if helper_reasoning_effort is not None else {}),
         }))
         binding = CodexReleaseModelBinding(release_root=str(facts.release_root),
             release_commit=facts.release_commit, profile_path=str(profile), profile_sha256=sha256_file(profile),
-            model=model, reasoning_effort="ultra", catalog_path=str(catalog), catalog_sha256=sha256_file(catalog))
+            model=model, reasoning_effort="ultra", helper_reasoning_effort=helper_reasoning_effort,
+            catalog_path=str(catalog), catalog_sha256=sha256_file(catalog))
         return replace(facts, model_binding=binding)
 
     def test_versioned_formal_runtime_binds_selected_catalog_and_exact_release(self):
@@ -613,7 +616,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             selected = runtime._mission_policy_and_capabilities(store, authority=authority, runtime=facts)
             resolve.assert_called_once_with(store, authority)
             self.assertEqual(selected, (facts.model_binding.model, "ultra",
-                ("shell", "web_search", "native_delegation"), SelectedCapabilities(), "codex-provider.v3"))
+                ("shell", "web_search", "native_delegation"), SelectedCapabilities(), "codex-provider.v3", None))
             self.assertEqual(references[0].revision, 2)
             with self.assertRaisesRegex(FormalAttemptBridgeError, "requires its installed Host"):
                 runtime._mission_policy_and_capabilities(store, authority=authority,
@@ -641,6 +644,41 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         legacy = {**arguments, "model_profile": "gpt-5.6-sol", "provider_profile": "codex-provider.v2"}
         without_binding = runtime._attempt_intent(**{**legacy, "runtime": replace(facts, model_binding=None)})
         self.assertEqual(runtime._attempt_intent(**legacy).as_dict(), without_binding.as_dict())
+
+    def test_explicit_helper_policy_is_selected_from_mission_and_bound_into_new_intent(self):
+        facts = self._versioned_runtime(helper_reasoning_effort="max")
+        mission = deep_thaw(runtime.successor_mission_contract())
+        mission["execution_policy"].update(schema_version=3, model=facts.model_binding.model,
+                                          helper_reasoning_effort="max")
+        digest = _digest(mission)
+        mission_ref = {"kind": "mission", "identity": MISSION_ID, "revision": 3, "payload_sha256": digest}
+        authority = issue_participant_authority(project_id="project.rh", root_identity="fixture-root",
+            canonical_authority_digest="c" * 64, mission_id=MISSION_ID,
+            binding={"participant_id": "participant.retained", "execution_id": "execution.retained",
+                     "native_thread_id": "thread.retained"},
+            authorization={"role": "role1", "responsibility_id": "responsibility.retained", "assignment_id": None})
+        store = SimpleNamespace(get_revision=lambda _: SimpleNamespace(payload_digest=digest, payload=mission))
+        with patch.object(runtime, "_assert_active_authority", return_value=mission_ref):
+            selected = runtime._mission_policy_and_capabilities(store, authority=authority, runtime=facts)
+            self.assertEqual(selected[-2:], ("codex-provider.v3", "max"))
+            for helper in (None, "ultra"):
+                other = self._versioned_runtime(helper_reasoning_effort=helper)
+                with self.assertRaises(FormalAttemptBridgeError):
+                    runtime._mission_policy_and_capabilities(store, authority=authority, runtime=other)
+        # Restore the explicit profile after the mismatch fixture writes above.
+        facts = self._versioned_runtime(helper_reasoning_effort="max")
+        arguments = {"binding": self.binding, "authority": self.authority, "runtime": facts,
+            "source_digest": "7" * 64, "attachments": (), "model_profile": facts.model_binding.model,
+            "reasoning_effort": "ultra", "helper_reasoning_effort": "max", "baseline_capabilities": (),
+            "selected_capabilities": SelectedCapabilities(), "attempt_id": "attempt.explicit-helper",
+            "previous_attempt_id": None, "correction_basis": None, "provider_profile": "codex-provider.v3"}
+        intent = runtime._attempt_intent(**arguments)
+        self.assertEqual(intent.helper_reasoning_effort, "max")
+        self.assertEqual(intent.as_dict()["schema"], "wc.formal_research_attempt_intent.v3")
+        for changes in ({"helper_reasoning_effort": None}, {"helper_reasoning_effort": "ultra"},
+                        {"provider_profile": "codex-provider.v2"}):
+            with self.assertRaises(FormalAttemptBridgeError):
+                runtime._attempt_intent(**{**arguments, **changes})
 
     def test_installed_release_source_identity_allows_runtime_symlinks(self) -> None:
         facts = self._controller_runtime()
@@ -739,7 +777,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             patch.object(
                 runtime,
                 "_mission_policy_and_capabilities",
-                return_value=("gpt-5.6-sol", "ultra", (), SelectedCapabilities(), "codex-provider.v2"),
+                return_value=("gpt-5.6-sol", "ultra", (), SelectedCapabilities(), "codex-provider.v2", None),
             ),
         ):
             return execute_formal_attempt_operation(
@@ -876,6 +914,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                     ("shell", "web_search", "native_delegation"),
                     SelectedCapabilities(),
                     "codex-provider.v2",
+                    None,
                 ),
             ),
             patch.object(runtime, "prepare_formal_attempt", side_effect=prepare_attempt),
@@ -970,11 +1009,12 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                     return SimpleNamespace(payload_digest=digest, payload=mission)
 
                 store = SimpleNamespace(get_revision=read_exact)
-                selected_model, effort, baseline, capabilities, profile = runtime._mission_policy_and_capabilities(
+                selected_model, effort, baseline, capabilities, profile, helper_effort = runtime._mission_policy_and_capabilities(
                     store, authority=authority, runtime=facts,
                 )
                 self.assertEqual((selected_model, effort), (model, "ultra"))
                 self.assertEqual(profile, "codex-provider.v2")
+                self.assertIsNone(helper_effort)
                 self.assertEqual(baseline, ("shell", "web_search", "native_delegation"))
                 self.assertEqual(capabilities, SelectedCapabilities())
                 self.assertEqual(len(read_refs), 1)
@@ -1027,7 +1067,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                 patch.object(
                     runtime,
                     "_mission_policy_and_capabilities",
-                    return_value=("gpt-5.6-sol", "ultra", (), SelectedCapabilities(), "codex-provider.v2"),
+                    return_value=("gpt-5.6-sol", "ultra", (), SelectedCapabilities(), "codex-provider.v2", None),
                 ),
                 patch.object(
                     runtime,
@@ -2051,7 +2091,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             patch.object(self.adapter, "verify_result", side_effect=wrong_result),
             self.assertRaisesRegex(
                 FormalAttemptBridgeError,
-                "original Session binding",
+                "original Session or Attempt intent",
             ),
         ):
             self._reconcile(intent.attempt_id)

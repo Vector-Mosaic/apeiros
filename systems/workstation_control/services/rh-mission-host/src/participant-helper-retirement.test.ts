@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+
+import type { ManagedParticipantHelperRetirement, ManagedParticipantHelperRetirementRequest, ManagedParticipantState } from '../../../packages/codex-thread-core/dist/index.js'
+import type { ParticipantNativeExecution } from './participant-host.js'
+import type { ParticipantNativeOutputCustody } from './participant-native-output.js'
+import { ParticipantHelperRetirement } from './participant-helper-retirement.js'
+import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
+import { ParticipantStateStore, type ParticipantExecutionRecord } from './participant-state.js'
+
+async function fixture(context: test.TestContext) {
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-helper-retirement-'))
+  context.after(() => fs.promises.rm(directory, { recursive: true, force: true }))
+  const state = new ParticipantStateStore(path.join(directory, 'participants.json'), 'mission-rh')
+  await state.load()
+  const execution: ParticipantExecutionRecord = { participantId: 'participant', executionId: 'execution',
+    nativeThreadId: 'root', nativeCustodyId: 'root-custody', nativeCodeModeCollections: {}, closedNativeCustodies: {},
+    launchId: 'launch', dispatchId: 'dispatch', responsibilityId: 'responsibility', assignmentId: 'assignment',
+    role: 'researcher', workspaceRoot: directory, phase: 'running',
+    request: { executionId: 'execution', mode: 'goal', objective: 'Actual continuing responsibility',
+      developerInstructions: 'Fixture only', dynamicTools: [] }, originalOperationId: 'dispatch-operation', dispatchRequest: {},
+    formalGrant: null, observationIncarnations: [], openingPortions: [], disposition: 'continue', failure: null,
+    lastNativeState: null, createdAt: '2026-11-10T12:00:00Z', updatedAt: '2026-11-10T12:00:00Z' }
+  await state.update(next => { next.executions.execution = execution })
+  const binding = { participantId: 'participant', executionId: 'execution', nativeThreadId: 'root' }
+  const operations = new ParticipantOperationCustody(path.join(directory, 'operations'), new ParticipantResultCustody(path.join(directory, 'results')))
+  let held = false, nativeClosed = false, restored = false, loseReply = false, rejectBeforeClose = false
+  let rootPending = 0
+  let receipt: ManagedParticipantHelperRetirement | null = null
+  const effects: string[] = [], reads: string[] = [], restorations: string[] = []
+  const member = () => ({ threadId: 'helper', parentThreadId: 'root', custodyId: 'helper-custody',
+    closed: nativeClosed, ...(receipt ? { retirementOperationId: receipt.operationId, finalCommandSequence: receipt.finalCommandSequence } : {}) })
+  const helperState = (): ManagedParticipantState => ({ executionId: 'execution', threadId: 'helper', mode: 'turn', goal: null,
+    internalHelperParentThreadId: 'root', internalHelperClosed: nativeClosed, threadStatus: 'idle', activeTurnId: null,
+    descendants: [], nativeMaterialObservations: [], freshness: nativeClosed && !restored ? 'partial' : 'fresh',
+    observedAt: new Date().toISOString(), readErrors: [], lifecycle: nativeClosed ? 'retired' : 'active',
+    commands: [], commandCoverage: nativeClosed && !restored ? 'recovered_partial' : 'connection_lifetime',
+    latestTurn: { id: 'helper-turn', status: 'completed' }, pendingOwnerOperations: 0, uncertainInputs: [],
+    control: { executionId: 'execution', custodyId: 'helper-custody', commandSequence: 0, held,
+      admittedTools: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: [], activeInference: 0,
+      activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0 } })
+  const rootState = (): ManagedParticipantState => ({ ...helperState(), threadId: 'root', mode: 'goal',
+    internalHelperParentThreadId: undefined, internalHelperClosed: undefined,
+    goal: { threadId: 'root', objective: execution.request.objective, status: 'active', tokensUsed: 0,
+      timeUsedSeconds: 0, createdAt: 1, updatedAt: 1 }, lifecycle: 'active',
+    internalHelpers: [helperState()], commandCoverage: 'connection_lifetime', pendingOwnerOperations: rootPending,
+    control: { ...helperState().control!, custodyId: 'root-custody', helpersCoverage: 'current_family_incarnation',
+      helperGeneration: nativeClosed ? 2 : 1, helperMembers: [member()], familyAdmittedTools: 0,
+      familyActiveInference: 0, familyWaitingInference: 0, familyActiveOwnerOperations: 0 } })
+  const native = {
+    readManagedParticipantState: async (threadId: string) => threadId === 'root' ? rootState() : helperState(),
+    holdManagedParticipant: async () => { held = true; return rootState().control! },
+    restoreClosedManagedCustody: (threadId: string) => { assert.equal(threadId, 'helper'); restored = true; restorations.push(threadId) },
+    retireManagedHelper: async (threadId: string, input: ManagedParticipantHelperRetirementRequest) => {
+      assert.equal(threadId, 'root'); assert.equal(held, true)
+      const retained = await operations.read(input.operationId, binding)
+      assert.equal(retained.state, 'pending', 'original close basis must be durable before the native effect')
+      effects.push(input.operationId)
+      if (rejectBeforeClose) throw new Error('Original effect unestablished')
+      nativeClosed = true
+      receipt = { operationId: input.operationId, threadId: input.helperThreadId, parentThreadId: 'root',
+        custodyId: input.expectedCustodyId, finalCommandSequence: 0, closed: true, state: 'closed' }
+      if (loseReply) throw new Error('Original native close reply lost')
+      return receipt
+    },
+    readManagedHelperRetirement: async (_threadId: string, input: ManagedParticipantHelperRetirementRequest) => {
+      reads.push(input.operationId); return receipt
+    },
+  } as unknown as ParticipantNativeExecution
+  const output = { collect: async () => ({ status: 'ready', execution_id: 'execution', receipts: [], pending: [] }) } as unknown as ParticipantNativeOutputCustody
+  const make = () => new ParticipantHelperRetirement(state, operations, output, () => native)
+  return { state, operations, binding, effects, reads, restorations, make, retirement: make(),
+    setLoseReply(value: boolean) { loseReply = value }, setRejectBeforeClose(value: boolean) { rejectBeforeClose = value },
+    setRootPending(value: number) { rootPending = value } }
+}
+
+test('helper retirement retains its exact pre-effect basis and restores only the completed native custody', async context => {
+  const h = await fixture(context)
+  const outcome = await h.retirement.reconcile('execution')
+  assert.equal(outcome.status, 'ready'); assert.equal(outcome.releaseBlocked, false)
+  assert.equal(h.effects.length, 1)
+  const helper = h.state.snapshot().executions.execution!.nativeHelpers!.helper!
+  assert.equal(helper.closedNativeCustodies['helper-custody']!.nativeThreadId, 'helper')
+  assert.equal((await h.operations.read(h.effects[0]!, h.binding)).state, 'completed')
+  assert.deepEqual(h.restorations, ['helper'])
+  assert.equal((await h.make().reconcile('execution')).status, 'ready')
+  assert.equal(h.effects.length, 1, 'already reconciled native closure never retires twice')
+})
+
+test('cold helper closure joins the native receipt to the original retained basis after a lost reply', async context => {
+  const h = await fixture(context)
+  h.setLoseReply(true)
+  const first = await h.retirement.reconcile('execution')
+  assert.equal(first.status, 'pending'); assert.equal(first.releaseBlocked, true)
+  assert.equal((await h.operations.read(h.effects[0]!, h.binding)).state, 'pending')
+  assert.deepEqual(h.state.snapshot().executions.execution!.nativeHelpers!.helper!.closedNativeCustodies, {})
+  const recovered = await h.make().reconcile('execution')
+  assert.equal(recovered.status, 'ready')
+  assert.equal(h.effects.length, 1)
+  assert.deepEqual(h.reads, [h.effects[0]])
+  assert.deepEqual(h.restorations, ['helper'])
+  assert.equal((await h.operations.read(h.effects[0]!, h.binding)).state, 'completed')
+})
+
+test('an absent original retirement result preserves the hold without repeating the effect', async context => {
+  const h = await fixture(context)
+  h.setRejectBeforeClose(true)
+  assert.equal((await h.retirement.reconcile('execution')).releaseBlocked, true)
+  assert.equal((await h.make().reconcile('execution')).releaseBlocked, true)
+  assert.equal(h.effects.length, 1)
+  assert.deepEqual(h.reads, [h.effects[0]])
+  assert.deepEqual(h.state.snapshot().executions.execution!.nativeHelpers!.helper!.closedNativeCustodies, {})
+})
+
+test('pending parent-owned material prevents a new helper retirement effect', async context => {
+  const h = await fixture(context)
+  h.setRootPending(1)
+  assert.equal((await h.retirement.reconcile('execution')).releaseBlocked, true)
+  assert.deepEqual(h.effects, [])
+})

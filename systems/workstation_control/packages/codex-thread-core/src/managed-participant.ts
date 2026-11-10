@@ -2,7 +2,12 @@ import type { BoundedGoalEpochRequest, GoalEpochState, GoalEpochStopResult } fro
 
 /** Native roots are execution containers; the Host/Core owns their scientific roles. */
 export type ManagedParticipantMode = 'goal' | 'turn'
-export type ManagedParticipantInput = Readonly<{ deliveryId: string; text: string }>
+export type ManagedParticipantInput = Readonly<{
+  deliveryId: string
+  text: string
+  /** Host-authored developer policy; omission preserves historical user input. */
+  inputKind?: 'runtime_policy'
+}>
 /** Original canonical-history boundary retained by the Host before native append. */
 export type ManagedParticipantInputLocator = Readonly<{
   version: 1
@@ -14,8 +19,13 @@ export type ManagedParticipantInputLocator = Readonly<{
   sourceName: string
   byteOffset: number
   nextOrdinal: number
+  inputKind?: 'runtime_policy'
 }>
-export type ManagedParticipantPreparedInput = Readonly<{ text: string; locator: ManagedParticipantInputLocator }>
+export type ManagedParticipantPreparedInput = Readonly<{
+  text: string
+  locator: ManagedParticipantInputLocator
+  inputKind?: 'runtime_policy'
+}>
 export type ManagedParticipantInputOptions = Readonly<{
   prepared?: ManagedParticipantInputLocator
   /** Must return only after the actual delivery owner durably retains this locator. */
@@ -24,6 +34,8 @@ export type ManagedParticipantInputOptions = Readonly<{
 export type ManagedParticipantRequest = BoundedGoalEpochRequest & Readonly<{
   executionId: string
   mode: ManagedParticipantMode
+  /** A specifically constrained role may prohibit native helper work. */
+  allowInternalHelpers?: boolean
   /** Required for turn mode. Goal mode starts from its objective and initial context. */
   initialInput?: ManagedParticipantInput
 }>
@@ -133,6 +145,14 @@ export type ManagedParticipantControl = Readonly<{
   waitingInference: number
   /** Configured unsupported side effects latch the native hold and forbid release. */
   unsupportedReason?: string | null
+  /** Qualified native family inventory covers this process incarnation only. */
+  helpersCoverage?: 'current_family_incarnation'
+  helperGeneration?: number
+  helperMembers?: readonly Readonly<{ threadId: string; parentThreadId: string; custodyId: string; closed?: boolean; retirementOperationId?: string; finalCommandSequence?: number }>[]
+  familyAdmittedTools?: number
+  familyActiveInference?: number
+  familyWaitingInference?: number
+  familyActiveOwnerOperations?: number
 }>
 export type ManagedParticipantCodeModeExecution = Readonly<{
   turnId: string
@@ -233,6 +253,11 @@ export type ManagedParticipantCommandOutcome = Readonly<{
   }> | null
 }>
 export type ManagedParticipantState = GoalEpochState & ManagedParticipantIdentity & Readonly<{
+  /** Custody members of this execution, not independent scientific participants. */
+  internalHelpers?: readonly ManagedParticipantState[]
+  internalHelperParentThreadId?: string
+  /** Actual native retirement, distinct from scientific completion. */
+  internalHelperClosed?: boolean
   freshness: 'fresh' | 'partial' | 'cached'
   observedAt: string
   readErrors: readonly Readonly<{ source: 'thread' | 'goal' | 'control' | 'commands'; reason: string }>[]
@@ -246,6 +271,20 @@ export type ManagedParticipantState = GoalEpochState & ManagedParticipantIdentit
   latestTurn: Readonly<{ id: string; status: string }> | null
   /** Fresh native action admission state; null means it could not be established. */
   control: ManagedParticipantControl | null
+}>
+export type ManagedParticipantHelperRetirementRequest = Readonly<{
+  helperThreadId: string
+  expectedCustodyId: string
+  operationId: string
+}>
+export type ManagedParticipantHelperRetirement = Readonly<{
+  operationId: string
+  threadId: string
+  parentThreadId: string
+  custodyId: string
+  finalCommandSequence: number
+  closed: true
+  state: 'closed'
 }>
 export type ManagedParticipantRetirement = Readonly<{
   state: 'retired' | 'retained_execution'
@@ -288,11 +327,14 @@ export interface CodexManagedParticipantBoundary {
   restoreClosedManagedCustody(threadId: string, records: readonly ManagedParticipantClosedCustody[], priorCustodyId?: string | null): void
   listManagedParticipantItems(threadId: string, request?: ManagedParticipantItemPageRequest, signal?: AbortSignal): Promise<ManagedParticipantItemPage>
   listRetainedParticipantItems(threadId: string, request: ManagedParticipantRequest, page?: ManagedParticipantItemPageRequest, signal?: AbortSignal): Promise<ManagedParticipantItemPage>
+  listRetainedInternalHelperItems?(rootThreadId: string, threadId: string, request: ManagedParticipantRequest, page?: ManagedParticipantItemPageRequest, signal?: AbortSignal): Promise<ManagedParticipantItemPage>
   presentParticipantInput(threadId: string, input: ManagedParticipantInput, options?: ManagedParticipantInputOptions): Promise<ManagedParticipantInputResult>
   reconcileParticipantInput(threadId: string, deliveryId: string, cursor?: string | null, prepared?: ManagedParticipantPreparedInput): Promise<ManagedParticipantInputReconciliation>
   readCapacity(signal?: AbortSignal): Promise<ManagedCapacityObservation>
   holdManagedParticipant(threadId: string): Promise<ManagedParticipantControl>
   releaseManagedParticipant(threadId: string): Promise<ManagedParticipantControl>
+  retireManagedHelper?(threadId: string, request: ManagedParticipantHelperRetirementRequest): Promise<ManagedParticipantHelperRetirement>
+  readManagedHelperRetirement?(threadId: string, request: ManagedParticipantHelperRetirementRequest): Promise<ManagedParticipantHelperRetirement | null>
   captureManagedCommandScope(threadId: string): Promise<ManagedParticipantCommandScope>
   listManagedCommands(threadId: string, request: ManagedParticipantCommandPageRequest, signal?: AbortSignal): Promise<ManagedParticipantCommandPage>
   controlManagedCommand(threadId: string, operation: ManagedParticipantCommandOperation): Promise<ManagedParticipantCommandOutcome>

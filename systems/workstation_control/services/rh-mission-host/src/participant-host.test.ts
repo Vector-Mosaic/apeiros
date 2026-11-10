@@ -5,7 +5,8 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { ManagedParticipantRecoveryPreflightError } from '../../../packages/codex-thread-core/dist/index.js'
-import type { ManagedParticipantRequest, ManagedParticipantState, GoalEpochOperationContext } from '../../../packages/codex-thread-core/dist/index.js'
+import type { ManagedParticipantRequest, ManagedParticipantState, GoalEpochOperationContext,
+  GoalEpochNativeMaterialObservation, GoalEpochNativeMaterialCustodyOutcome, DynamicToolCall, DynamicToolCallResult } from '../../../packages/codex-thread-core/dist/index.js'
 import type { MissionHostConfig } from './config.js'
 import type { JsonObject, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
@@ -240,10 +241,10 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     await fs.promises.mkdir(workspaceRoot)
     const participantId = `participant-${id}`
     if (!rows.has(`responsibility:${responsibility}`)) rows.set(`responsibility:${responsibility}`, row('responsibility', responsibility, {
-      role: role === 'role1' ? 'role1' : 'investigation', parent_responsibility_id: null, lifecycle: 'active', current_holder_participant_id: participantId,
+      role: role === 'role1' ? 'role1' : 'investigation', mandate: 'Exact continuing fixture purpose', parent_responsibility_id: null, lifecycle: 'active', current_holder_participant_id: participantId,
     }))
-    if (assignmentId) rows.set(`assignment:${assignmentId}`, row('assignment', assignmentId, { lifecycle: 'active', parent_assignment_id: null, current_holder_participant_id: participantId, responsibility_id: responsibility }))
-    rows.set(`participant:${participantId}`, row('participant', participantId, { status: 'active', responsibility_id: responsibility, assignment_id: assignmentId }))
+    if (assignmentId) rows.set(`assignment:${assignmentId}`, row('assignment', assignmentId, { instructions: 'Exact continuing fixture purpose', lifecycle: 'active', parent_assignment_id: null, current_holder_participant_id: participantId, responsibility_id: responsibility }))
+    rows.set(`participant:${participantId}`, row('participant', participantId, { role, status: 'active', responsibility_id: responsibility, assignment_id: assignmentId }))
     const request: ManagedParticipantRequest = { executionId: id, mode: 'goal', objective: 'Exact continuing fixture purpose', developerInstructions: 'Fixture only',
       instructionHierarchy: participantInstructionLayout(config.repoRoot, role).instructionHierarchy,
       dynamicTools: [], environments: [{ environmentId: 'local', cwd: workspaceRoot }] }
@@ -261,6 +262,189 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     get semanticCalls() { return semanticCalls }, loseSemanticReply() { semanticFailure = true },
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
+
+test('organic helper contributions use current parent authority and retain the actual native actor', async () => {
+  const h = await harness()
+  try {
+    await h.add('root', 'mission.role1', 'role1')
+    await h.store.update(state => { state.executions.root!.nativeCustodyId = 'root-custody' })
+    await h.store.reconcileNativeHelpers({ executionId: 'root', rootNativeThreadId: 'thread-root', rootCustodyId: 'root-custody',
+      members: [{ threadId: 'native-helper', parentThreadId: 'thread-root', custodyId: 'helper-custody' }] })
+    const calls: unknown[][] = []
+    h.bridge.executeParticipantSemanticOperation = async (...args) => { calls.push(args); return { status: 'recorded', operation_id: args[6] } }
+    const owner = h.host as unknown as { tool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult>;
+      operations: { read(operationId: string, caller: unknown): Promise<{ request: JsonObject }> } }
+    const context = { signal: new AbortController().signal, rootThreadId: 'thread-root', callerThreadId: 'native-helper',
+      parentThreadId: 'thread-root', depth: 1, turnId: 'helper-turn', status: 'active', grantId: null,
+      assignmentId: null, executionId: 'root', mode: 'goal', internalHelper: true } as GoalEpochOperationContext
+    const call = { threadId: 'native-helper', turnId: 'helper-turn', callId: 'contribute', tool: 'rh_mission', namespace: null,
+      arguments: { operation: 'record_context', input: { fixture: 'parent-owned contribution' } } }
+    const saved = await owner.tool('root', call, context)
+    assert.equal(saved.success, true)
+    assert.deepEqual(calls[0]![1], { participantId: 'participant-root', executionId: 'root', nativeThreadId: 'thread-root' })
+    const operationId = String(JSON.parse(saved.contentItems[0]!.text).operation_id)
+    const retained = await owner.operations.read(operationId, calls[0]![1])
+    assert.deepEqual(retained.request.native_actor, { root_thread_id: 'thread-root', parent_thread_id: 'thread-root',
+      thread_id: 'native-helper', turn_id: 'helper-turn', call_id: 'contribute' })
+    const blocked = await owner.tool('root', { ...call, callId: 'appoint', tool: 'rh_mission_organization',
+      arguments: { operation: 'appoint_successor', input: {} } }, context)
+    assert.equal(blocked.success, false)
+    assert.match(blocked.contentItems[0]!.text, /parent_participant_action_required/)
+    assert.equal(calls.length, 1)
+    await assert.rejects(owner.tool('root', call, { ...context, internalHelper: undefined }), /authenticated/)
+  } finally { await h.cleanup() }
+})
+
+test('participant capture translates native lineage and returns the actual verified Core custody reference', async () => {
+  const h = await harness()
+  try {
+    await h.add('root', 'mission.role1', 'role1')
+    const owner = h.host as unknown as { capture(executionId: string, observation: GoalEpochNativeMaterialObservation,
+      context: GoalEpochOperationContext): Promise<GoalEpochNativeMaterialCustodyOutcome> }
+    const calls: unknown[][] = []
+    let receipt: JsonObject = { material_id: 'capture:retained-native', revision: 1,
+      custody_status: 'store_cas_verified', canonical_effect: 'none' }
+    h.bridge.captureParticipantMaterialObservation = async (...args) => { calls.push(args); return receipt }
+    const context = { signal: new AbortController().signal, rootThreadId: 'thread-root',
+      callerThreadId: 'thread-helper', parentThreadId: 'thread-root', depth: 1,
+      turnId: 'helper-turn', status: 'active', grantId: null, assignmentId: null,
+      executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+    const observation: GoalEpochNativeMaterialObservation = { observationId: 'helper-output',
+      materialKind: 'output', content: 'Conditional helper result', rootThreadId: 'thread-root',
+      parentThreadId: 'thread-root', childThreadId: 'thread-helper' }
+    assert.deepEqual(await owner.capture('root', observation, context), {
+      status: 'captured', observationId: 'helper-output', captureRef: { materialId: 'capture:retained-native', revision: 1 },
+    })
+    assert.deepEqual(calls, [[{
+      observation_id: 'helper-output', material_kind: 'output', content: 'Conditional helper result',
+      native_lineage: { root_thread_id: 'thread-root', parent_thread_id: 'thread-root', child_thread_id: 'thread-helper' },
+    }, { participantId: 'participant-root', executionId: 'root', nativeThreadId: 'thread-root' }]])
+    for (const changed of [
+      { ...observation, rootThreadId: 'foreign-root' },
+      { ...observation, childThreadId: 'foreign-child' },
+      { ...observation, parentThreadId: 'foreign-parent' },
+    ]) await assert.rejects(owner.capture('root', changed, context), /exact execution custody or native lineage/)
+    assert.equal(calls.length, 1)
+    const rootObservation = { ...observation, observationId: 'root-output', childThreadId: 'thread-root' }
+    assert.equal((await owner.capture('root', rootObservation, { ...context, callerThreadId: 'thread-root',
+      parentThreadId: null, depth: 0, status: 'root' })).observationId, 'root-output')
+    receipt = { ...receipt, custody_status: 'unverified' }
+    await assert.rejects(owner.capture('root', observation, context), /no verified custody receipt/)
+    assert.equal(h.store.snapshot().materialCustodyFailures.length, 1)
+  } finally { await h.cleanup() }
+})
+
+test('completed parent cognition does not mark its live or uncollected native helper family completed', async () => {
+  const h = await harness()
+  try {
+    await h.add('root', 'mission.role1', 'role1')
+    await h.host.initialize()
+    const owner = h.host as unknown as { recordNativeCompletion(execution: ParticipantExecutionRecord,
+      actual: ManagedParticipantState): Promise<boolean> }
+    const original = h.live.get('root')!
+    const helper: ManagedParticipantState = { ...structuredClone(original), threadId: 'thread-helper', mode: 'turn', goal: null,
+      internalHelperParentThreadId: 'thread-root', latestTurn: { id: 'helper-turn', status: 'completed' },
+      control: { ...original.control!, custodyId: 'custody-helper' } }
+    const completed: ManagedParticipantState = { ...structuredClone(original), goal: { ...original.goal!, status: 'complete' },
+      internalHelpers: [helper], control: { ...original.control!, helpersCoverage: 'current_family_incarnation', helperGeneration: 1,
+        helperMembers: [{ threadId: helper.threadId, parentThreadId: 'thread-root', custodyId: 'custody-helper' }],
+        familyAdmittedTools: 0, familyActiveInference: 0, familyWaitingInference: 0, familyActiveOwnerOperations: 0 } }
+    const variants: ManagedParticipantState[] = [
+      { ...completed, control: { ...completed.control!, familyActiveInference: 1 } },
+      { ...completed, control: { ...completed.control!, familyWaitingInference: 1 } },
+      { ...completed, internalHelpers: undefined },
+      { ...completed, internalHelpers: [{ ...helper, pendingOwnerOperations: 1 }] },
+      { ...completed, internalHelpers: [{ ...helper, activeTurnId: 'helper-live-turn' }] },
+      { ...completed, internalHelpers: [{ ...helper, commandCoverage: 'recovered_partial' }] },
+      { ...completed, internalHelpers: [{ ...helper, commands: [{ itemId: 'helper-command', turnId: 'helper-turn',
+        processId: 'helper-process', status: 'inProgress', exitCode: null, descendantStatus: 'unestablished' }] }] },
+    ]
+    for (const actual of variants) {
+      assert.equal(await owner.recordNativeCompletion(h.host.lookupExecution('root')!, actual), false)
+      assert.notEqual(h.host.lookupExecution('root')!.phase, 'completed')
+    }
+    const pending: ParticipantExecutionRecord = { ...h.host.lookupExecution('root')!, nativeHelpers: {
+      'thread-helper': { nativeThreadId: 'thread-helper', parentThreadId: 'thread-root', nativeCustodyId: 'custody-helper',
+        closedNativeCustodies: {}, nativeCodeModeCollections: { retained: { custodyId: 'custody-helper',
+          turnId: 'helper-turn', callId: 'helper-cell-call', cellId: 'helper-cell', ordinal: 0,
+          pendingOperationId: null, lastRetainedOperationId: null, collected: false } } },
+    } }
+    assert.equal(await owner.recordNativeCompletion(pending, completed), false)
+    assert.equal(await owner.recordNativeCompletion(h.host.lookupExecution('root')!, completed), true)
+    assert.equal(h.host.lookupExecution('root')!.phase, 'completed')
+  } finally { await h.cleanup() }
+})
+
+test('Host release policy reaches the actual held parent and helper with the current Mission reference', async () => {
+  const h = await harness()
+  try {
+    await h.add('root', 'mission.role1', 'role1')
+    await h.host.initialize()
+    const recovery = h.host as unknown as {
+      startExecution(execution: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+    }
+    await recovery.startExecution(h.store.snapshot().executions.root!, true, true)
+    const original = h.live.get('root')!
+    const helper: ManagedParticipantState = { ...structuredClone(original), threadId: 'thread-helper', mode: 'turn', goal: null,
+      internalHelperParentThreadId: 'thread-root', control: { ...original.control!, custodyId: 'custody-helper', held: true } }
+    h.live.set('root', { ...original, internalHelpers: [helper], control: { ...original.control!, held: true,
+      helpersCoverage: 'current_family_incarnation', helperGeneration: 1,
+      helperMembers: [{ threadId: helper.threadId, parentThreadId: 'thread-root', custodyId: 'custody-helper' }],
+      familyAdmittedTools: 0, familyActiveInference: 0, familyWaitingInference: 0, familyActiveOwnerOperations: 0 } })
+    const delivered: Array<{ threadId: string; text: string; kind: string | undefined }> = []
+    const native = h.host.boundaryForExecution('root')!
+    native.presentParticipantInput = async (threadId, input, options) => {
+      assert.equal(h.live.get('root')!.control!.held, true)
+      delivered.push({ threadId, text: input.text, kind: input.inputKind })
+      await options!.onPrepared!({ version: 1, threadId, executionId: 'root', custodyId: threadId === 'thread-root' ? 'custody-root' : 'custody-helper',
+        deliveryId: input.deliveryId, nativeItemId: `policy-${threadId}`, sourceName: `${threadId}.jsonl`, byteOffset: 1,
+        nextOrdinal: 1, inputKind: 'runtime_policy' })
+      return { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: `policy-${threadId}`, reason: null }
+    }
+    await h.callbacks.get('root')!.onManagedParticipantBeforeRelease({ threadId: 'thread-root', executionId: 'root', mode: 'goal', custodyId: 'custody-root' })
+    assert.deepEqual(delivered.map(value => [value.threadId, value.kind]), [['thread-root', 'runtime_policy'], ['thread-helper', 'runtime_policy']])
+    for (const value of delivered) {
+      assert.ok(value.text.includes(`mission@1:${'a'.repeat(64)}`))
+      assert.ok(value.text.includes('"helper_reasoning_effort":"ultra"'))
+      assert.ok(value.text.includes(JSON.stringify({ instructions: 'Exact continuing fixture purpose' })))
+      assert.match(value.text, /within their responsible parent's assignment and permissions/)
+    }
+    assert.equal(h.calls.some(call => call.operation === 'release-native'), false)
+  } finally { await h.cleanup() }
+})
+
+test('failed recovery and status retain native helper output and closure responsibilities', async () => {
+  const h = await harness()
+  try {
+    const root = await retainClosedSuspendedExecution(h, 'root')
+    await h.store.reconcileNativeHelpers({ executionId: 'root', rootNativeThreadId: root.nativeThreadId!,
+      rootCustodyId: root.nativeCustodyId!, members: [{ threadId: 'thread-helper', parentThreadId: root.nativeThreadId!, custodyId: 'custody-helper' }] })
+    const pending: ParticipantCodeModeCollection = { custodyId: 'custody-helper', turnId: 'helper-turn',
+      callId: 'helper-cell-call', cellId: 'helper-cell', ordinal: 0, pendingOperationId: null,
+      lastRetainedOperationId: null, collected: false }
+    const key = createHash('sha256').update(JSON.stringify([pending.custodyId, pending.turnId, pending.callId, pending.cellId])).digest('hex')
+    await h.store.update(state => { state.executions.root!.nativeHelpers!['thread-helper']!.nativeCodeModeCollections[key] = pending })
+    const owner = h.host as unknown as { recoveryPreflightFailures: Map<string, {
+      nativeThreadId: string | null; nativeCustodyId: string | null; boundaryClosed: boolean; originalCustodyParked: boolean }>
+      pauseFailedRecovery(execution: ParticipantExecutionRecord, pauseId: string): Promise<JsonObject> }
+    owner.recoveryPreflightFailures.set('root', { nativeThreadId: root.nativeThreadId, nativeCustodyId: root.nativeCustodyId,
+      boundaryClosed: true, originalCustodyParked: true })
+    const paused = await owner.pauseFailedRecovery(h.host.lookupExecution('root')!, 'original-pause')
+    assert.equal(paused.status, 'pending')
+    assert.equal(paused.native_output_settled, false)
+    assert.equal(paused.native_output_collected, false)
+    assert.equal(paused.original_native_helper_custody_closed, false)
+    assert.equal(h.host.lookupExecution('root')!.phase, 'unknown')
+    const status = await h.host.readStatus()
+    const execution = (status.executions as JsonObject[]).find(row => row.executionId === 'root')!
+    assert.equal(execution.nativeHelpers, undefined, 'status must not spill full nested custody payloads')
+    assert.deepEqual(execution.pending_native_output_collections, [])
+    assert.deepEqual(execution.native_helpers, [{ nativeThreadId: 'thread-helper', parentThreadId: root.nativeThreadId,
+      nativeCustodyId: 'custody-helper', closed_native_sessions: 0, historical_closed_commands: 0,
+      retained_native_output_collections: 1, pending_native_output_collections: [key] }])
+    assert.equal(h.calls.some(call => call.operation === 'stop-calculations'), true)
+  } finally { await h.cleanup() }
+})
 
 test('native Goal carrier preserves short Unicode purposes and names the full oversized scientific assignment', () => {
   const atLimit = '𝜁'.repeat(4000)
@@ -416,7 +600,7 @@ test('cold recovery and later same-boundary resume use one current-policy clarif
     await h.host.initialize()
     await privateHost.startExecution(h.store.snapshot().executions.root!, true, true)
     assert.deepEqual(h.nativeRequests.map(item => item.operation), ['recover'])
-    assert.deepEqual(h.nativeRequests[0]!.request, effectiveParticipantModelRequest(original, h.config))
+    assert.deepEqual(h.nativeRequests[0]!.request, effectiveParticipantModelRequest({ ...original, allowInternalHelpers: true }, h.config, original.objective))
     assert.deepEqual(h.store.snapshot().executions.root!.request, original)
     blocked = false
     await privateHost.resumeExistingExecution(h.store.snapshot().executions.root!, privateHost.boundaries.get('root')!)
@@ -426,8 +610,8 @@ test('cold recovery and later same-boundary resume use one current-policy clarif
   } finally { await h.cleanup() }
 })
 
-test('fresh starts, uncertain initial lookup and their retained resumes preserve the exact original native request', async () => {
-  for (const recoverUncertain of [false, true]) {
+test('fresh starts and uncertain lookup retain original history while applying the current helper selection', async () => {
+  for (const recoverUncertain of [false, true]) for (const historicalHelpersDisabled of [false, true]) {
     const h = await harness()
     const privateHost = h.host as unknown as {
       boundaries: Map<string, ParticipantNativeExecution>
@@ -436,17 +620,29 @@ test('fresh starts, uncertain initial lookup and their retained resumes preserve
     }
     try {
       await h.add('root', 'mission.role1', 'role1')
-      await h.store.update(state => { state.executions.root = { ...state.executions.root!, nativeThreadId: null, phase: 'dispatch_authorized' } })
+      await h.store.update(state => {
+        state.executions.root = { ...state.executions.root!, nativeThreadId: null, phase: 'dispatch_authorized',
+          request: { ...state.executions.root!.request, ...(historicalHelpersDisabled ? { allowInternalHelpers: false } : {}),
+            developerInstructions: 'Historical opening: unmanaged native spawning is unavailable.' } }
+      })
       const original = structuredClone(h.store.snapshot().executions.root!.request)
+      const current = recoverUncertain || historicalHelpersDisabled
+        ? effectiveParticipantModelRequest({ ...original, allowInternalHelpers: true }, h.config, original.objective) : original
       h.rows.get('responsibility:mission.role1')!.document.mandate = original.objective
       await h.host.initialize()
       await privateHost.startExecution(h.store.snapshot().executions.root!, recoverUncertain, false)
       assert.deepEqual(h.nativeRequests.map(item => item.operation), recoverUncertain ? ['find', 'start'] : ['start'])
-      assert.ok(h.nativeRequests.every(item => JSON.stringify(item.request) === JSON.stringify(original)))
+      assert.ok(h.nativeRequests.every(item => JSON.stringify(item.request) === JSON.stringify(item.operation === 'find' ? original : current)))
+      if (recoverUncertain) {
+        const started = h.nativeRequests.find(item => item.operation === 'start')!.request
+        assert.equal(started.allowInternalHelpers, true)
+        assert.match(started.developerInstructions, /Organic native helpers are available/)
+        assert.ok(started.developerInstructions.includes(JSON.stringify({ instructions: original.objective })))
+      }
       const previous = h.live.get('root')!
       h.live.set('root', { ...previous, lifecycle: 'parking', goal: { ...previous.goal!, status: 'paused' }, control: { ...previous.control!, held: true } })
       await privateHost.resumeExistingExecution(h.store.snapshot().executions.root!, privateHost.boundaries.get('root')!)
-      assert.ok(h.nativeRequests.every(item => JSON.stringify(item.request) === JSON.stringify(original)))
+      assert.ok(h.nativeRequests.every(item => JSON.stringify(item.request) === JSON.stringify(item.operation === 'find' ? original : current)))
       assert.deepEqual(h.store.snapshot().executions.root!.request, original)
     } finally { await h.cleanup() }
   }
@@ -1990,9 +2186,32 @@ test('end-stage Host exposes final Strategy and refuses ordinary tools while old
   try {
     await h.add('old-research', 'mission.role1', 'role1')
     await h.add('final', 'mission.role1', 'closeout', `mission.closeout.${digest}`)
+    const assignment = h.rows.get(`assignment:mission.closeout.${digest}`)!
+    assignment.document.instructions = 'Read and check the exact admitted result, then complete only its final Strategy closeout.'
+    await h.store.update(state => {
+      state.executions.final!.request = { ...state.executions.final!.request, allowInternalHelpers: false,
+        developerInstructions: 'Historical closeout opening: no delegation.' }
+    })
+    const original = structuredClone(h.store.snapshot().executions.final!.request)
     running = h.host.run(controller.signal)
     await h.waitFor(() => h.host.lookupExecution('final')?.phase === 'running')
     assert.equal(h.calls.some(call => call.operation === 'activate' && call.execution === 'old-research'), false)
+    const continued = h.nativeRequests.filter(item => item.request.executionId === 'final')
+    assert.deepEqual(continued.map(item => item.operation), ['recover', 'resume'])
+    for (const { request } of continued) {
+      assert.equal(request.allowInternalHelpers, true)
+      assert.ok(request.developerInstructions.includes(JSON.stringify({ instructions: assignment.document.instructions })))
+      assert.match(request.developerInstructions, /Native helpers remain available for every RH role, including admitted-result closeout/)
+      assert.match(request.developerInstructions, /No new research, succession or public disclosure follows/)
+    }
+    assert.deepEqual(h.store.snapshot().executions.final!.request, original)
+    const requestOwner = h.host as unknown as { constructRequest(launch: Row, executionId: string, workspaceRoot: string): Promise<{ request: ManagedParticipantRequest }> }
+    const fresh = await requestOwner.constructRequest(row('launch', 'fresh-closeout-launch', {
+      participant_id: 'participant-final', target_kind: 'assignment', target_id: assignment.record_id, purpose: 'initial',
+    }), 'fresh-closeout', h.store.snapshot().executions.final!.workspaceRoot)
+    assert.equal(fresh.request.allowInternalHelpers, true)
+    assert.ok(fresh.request.developerInstructions.includes(JSON.stringify({ instructions: assignment.document.instructions })))
+    assert.match(fresh.request.developerInstructions, /No independently assigned work, continuing research, Epoch checkpoint, successor or public disclosure is authorized/)
     const callback = h.callbacks.get('final')!
     const context = { signal: controller.signal, rootThreadId: 'thread-final', callerThreadId: 'thread-final', parentThreadId: null,
       depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null, executionId: 'final', mode: 'goal' } as GoalEpochOperationContext
