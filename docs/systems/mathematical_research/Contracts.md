@@ -1378,9 +1378,10 @@ provider `medium`, observed unchanged across original and resumed fixture
 requests. Preserving that existing mapping is not a redefinition of the accepted
 policy, proof of its intended meaning or contract compliance, or a statement
 about overall cognition. Exact model/runtime qualification must address the
-mapping and desired meaning before production use. The combined native
-continuation case remains under qualification; these source contracts do not
-claim that the complete case has passed.
+mapping and desired meaning before production use. The combined provider-free
+native continuation case passed in its documented staging scope;
+[Testing](Testing.md#model-switch-support-qualification--november-9) records the
+exact source, observations and remaining selected-model limits.
 
 Fresh formal Attempts from a policy-v2 Mission use the separately versioned
 `codex-provider.v3` contract. The installed Mission facade derives the typed

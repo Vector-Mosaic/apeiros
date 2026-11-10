@@ -529,10 +529,11 @@ and reported `ultra` maps to provider `medium`; the observed original and resume
 requests have the same mapping. This neither redefines `ultra` as `medium` nor
 establishes overall cognition, the intended effort meaning or contract compliance.
 The exact selected model's mapping and desired meaning remain matters for its
-qualification before deployment. Combined native continuation qualification is
-still pending; profile validation and provider-free fixtures establish only
-their bounded properties, not future provider acceptance or scientific
-effectiveness.
+qualification before deployment. The provider-free native continuation case
+passed on local staging, including the complete delivered message and retained
+history and custody; [Testing](Testing.md#model-switch-support-qualification--november-9)
+owns its exact evidence and limits. It does not establish future provider
+acceptance or scientific effectiveness.
 
 Fresh formal Attempts also consume the checked installed model binding. A
 policy-v2 Mission selects the versioned provider/worker contract that preserves
