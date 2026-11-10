@@ -60,7 +60,7 @@ authorize public disclosure. No green check or other surface establishes RH.
 Context v3, Candidate v4, independent Mission binding, orientation, narrow
 publication and schema12/root6 compact content access are the existing cumulative
 research substrate. The RH framework change reuses those stores and qualified
-source routes. [Status](Status.md#cumulative-research-restoration) owns the exact
+source routes. [Status](Status.md) owns the exact
 completed restoration and installed-release evidence; new source behavior must
 not be mistaken for an already-installed framework release.
 

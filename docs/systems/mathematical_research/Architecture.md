@@ -531,7 +531,7 @@ establishes overall cognition, the intended effort meaning or contract complianc
 The exact selected model's mapping and desired meaning remain matters for its
 qualification before deployment. The provider-free native continuation case
 passed on local staging, including the complete delivered message and retained
-history and custody; [Testing](Testing.md#model-switch-support-qualification--november-9)
+history and custody; [Testing](History/Testing.md#model-switch-support-qualification--november-9)
 owns its exact evidence and limits. It does not establish future provider
 acceptance or scientific effectiveness.
 
@@ -2503,14 +2503,9 @@ available by default to every Mission worker, including nested helpers and
 formal reviewers, independently of role-specific submission authority. Current repository source expresses the stronger materiality-
 triggered direct-retrieval-or-dispatch obligation above in every ordinary root
 developer contract and preserves the advisory-free canonical closeout branch.
-The selected/bound release `0000000000000000000000000000000000000000`,
-through ancestor `0000000000000000000000000000000000000000`, expresses
-that same stronger materiality-triggered direct-retrieval-or-dispatch
-obligation. Its presence does not establish actual advisory use or universal
-private executive compliance. Current source and that release also contain the
-separate exact-child A1 triage projection described above; no inspected
-evidence establishes actual A1-review use or a dedicated live canary there,
-and neither adds a semantic Mission operation.
+Source presence does not establish actual advisory use or universal private
+executive compliance. The separate A1 triage projection adds no semantic Mission
+operation; [Status](Status.md) owns current support and qualification limits.
 Formal execution is one separate narrow Host action selected only by current
 Strategy. The formal controller persists the deterministic Session and concrete
 Workstation Attempt before effect, stages exact Context/CAS files, preserves
@@ -2681,36 +2676,12 @@ and Protocol Runner gain no Strategy or proof authority from this architecture.
 
 ## Current participant Admission operator boundary
 
-After the Host has genuinely stopped, explicit `rh_admission.py prepare-inactive`
-closes its original same-principal Store writer under the same installed inactive
-boundary. Core checks current Mission identity and fresh project/root/canonical
-CAS, then uses its existing writer reissue/release transaction owners. An already
-quiesced same-principal replay is inert; another principal or stale cut is refused.
-This is a custody lifecycle change, with no project-journal/scientific delta,
-checkpoint or successor. It does not alter ordinary Host pause/resume.
-
-The current participant route uses `rh_admission.py read-inactive` on the exact
-installed selected Host, with an explicit deployment and its service principal.
-It holds the real Host runtime lease, verifies the disabled terminal service and
-empty process boundary, achieved quiescence, unchanged paired launch selection
-and settled source dependencies, then reads one authenticated native Store cut
-and its exact Case/Review/Decision/triage/frozen Candidate. It does not invent a
-current Executive Epoch or make a recovery source merely to obtain a cut. The
-recorded release of the Host quiescence proof remains its actual original
-release; rebind into a newer selected release does not relabel it. Canonical
-source identity and Host code-release identity remain distinct bindings.
-
-The private v2 rebind request carries that cut, the original Host release,
-explicit deployment, exact Decision and source authority. Current readback and
-rebind share the existing Core and command-journal owners; historical v1 remains
-limited to its real checkpoint protocol. After canonical result, ordinary
-participant startup and new research effects are fenced while original-effect
-reconciliation remains available. The explicit end-stage start carries the
-Store-derived admitted-result digest. It reuses the original service principal
-through the authenticated quiesced writer chain and establishes one deterministic
-assignment without replacing Role1. That assignment can read shared science and
-record only final Strategy closeout. Once recorded, the semantic stop forbids
-new dispatch and science; a later exact-purpose `terminal_custody` admission can
-settle retained original executions without launching or resuming research.
-Historical checkpoints remain historical, and this source contract does not
-by itself qualify live operator use.
+The participant design separates physical Host stopping, durable Store writer
+custody, exact inactive readback, canonical authority and terminal closeout.
+Original-effect reconciliation remains available after new scientific effects
+are fenced; a historical checkpoint is not invented to join these boundaries.
+[Behavior](Behavior.md#current-participant-admission-operator-boundary) owns the
+complete current operator sequence, identities, refusal cases and final custody
+behavior. [Contracts](Contracts.md#admission-canonical-mutation-and-disclosure-boundary)
+owns its authoritative interface relationship, and [Testing](Testing.md#current-participant-admission-rebind-qualification-boundary)
+distinguishes source coverage from installed/operator qualification.

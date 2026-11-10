@@ -345,7 +345,7 @@ ambiguous rather than silently ignored.
 
 The [compact-index decision](../../adr/20260917_rh_compact_owner_content_index.md)
 selects the compact page design implemented in the ordinary Store. This section
-specifies its data contract; [Status](Status.md#cumulative-research-restoration)
+specifies its data contract; [Status](Status.md)
 owns retained preparation, deployment and remaining acceptance facts. The prior
 schema11
 AVL target is displaced; no schema11 source compatibility engine is retained.

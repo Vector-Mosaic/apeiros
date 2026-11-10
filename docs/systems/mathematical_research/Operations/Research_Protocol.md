@@ -130,7 +130,7 @@ permission to infer a Context or reconstruct every retained owner. Successful
 owner-write results already expose the exact changed meaning; a material
 result does not require a full `orient` after every operation. The
 [Context constitution](../Architecture.md#purpose-shaped-context-and-derived-execution-views) owns the full behavior;
-[Status](../Status.md#cumulative-research-restoration) distinguishes source
+[Status](../Status.md) distinguishes source
 support from verified or deployed behavior.
 
 The opportunity portfolio is a disposable comparison view, not a queue. It may

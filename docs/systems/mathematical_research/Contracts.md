@@ -321,7 +321,7 @@ schema9/root5 support. The accepted cumulative-research physical design now
 selects schema12/profile2 content-access commitments under root6, replacing the
 schema11 AVL target without retaining its unused ordinary engine. Integration
 and verification remain distinct from that selection, as recorded in
-[Status](Status.md#cumulative-research-restoration).
+[Status](Status.md).
 Semantic writes are
 immutable revisions plus compare-and-swap heads and project commits. The Store derives
 record IDs, revisions, digests, timestamps, command identity, source bindings,
@@ -1380,7 +1380,7 @@ policy, proof of its intended meaning or contract compliance, or a statement
 about overall cognition. Exact model/runtime qualification must address the
 mapping and desired meaning before production use. The combined provider-free
 native continuation case passed in its documented staging scope;
-[Testing](Testing.md#model-switch-support-qualification--november-9) records the
+[Testing](History/Testing.md#model-switch-support-qualification--november-9) records the
 exact source, observations and remaining selected-model limits.
 
 Fresh formal Attempts from a policy-v2 Mission use the separately versioned
