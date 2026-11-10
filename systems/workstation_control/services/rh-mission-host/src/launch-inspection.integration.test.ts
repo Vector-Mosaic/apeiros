@@ -8,7 +8,7 @@ import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
 
-import { PINNED_MODEL_CATALOG_RELATIVE_PATH, readMissionHostConfig } from './config.js'
+import { MODEL_RUNTIME_PROFILE_RELATIVE_PATH, PINNED_MODEL_CATALOG_RELATIVE_PATH, readMissionHostConfig } from './config.js'
 import { inspectMissionGoalLaunch, requireMissionHostSnapshot } from './mission-host.js'
 
 const SOURCE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
@@ -58,7 +58,7 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
       await fs.promises.cp(path.join(SOURCE_ROOT, packagePath, 'dist'), path.join(releaseRoot, packagePath, 'dist'), { recursive: true })
       await fs.promises.copyFile(path.join(SOURCE_ROOT, packagePath, 'package.json'), path.join(releaseRoot, packagePath, 'package.json'))
     }
-    for (const relative of [PINNED_MODEL_CATALOG_RELATIVE_PATH, 'systems/workstation_control/ops/rh_launch_context_inspection.mjs',
+    for (const relative of [MODEL_RUNTIME_PROFILE_RELATIVE_PATH, PINNED_MODEL_CATALOG_RELATIVE_PATH, 'systems/workstation_control/ops/rh_launch_context_inspection.mjs',
       'systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json', 'scripts/tools/rh_mission.py']) {
       const destination = path.join(releaseRoot, relative)
       await fs.promises.mkdir(path.dirname(destination), { recursive: true })

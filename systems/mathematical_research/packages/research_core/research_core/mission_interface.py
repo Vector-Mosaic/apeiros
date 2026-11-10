@@ -2666,6 +2666,107 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
     def _writer_lease(self) -> Any:
         return self._store.reissue_writer_lease(attest_current_principal())
 
+    def _model_policy_transition_arguments(
+        self, *, expected_mission_revision: int, expected_mission_payload_sha256: str,
+        expected_canonical_authority_digest: str, expected_store_cut: Mapping[str, Any],
+        target_selection: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        attestation = attest_current_principal()
+        basis = {
+            "schema_version": "mathematical_research.mission_model_policy_transition_request.v1",
+            "project_id": self._store.project_id, "mission_id": self._mission_id,
+            "expected_mission_revision": expected_mission_revision,
+            "expected_mission_payload_sha256": expected_mission_payload_sha256,
+            "expected_canonical_authority_digest": expected_canonical_authority_digest,
+            "expected_store_cut": deep_thaw(expected_store_cut),
+            "target_selection": deep_thaw(target_selection),
+            "writer_owner": stable_principal_owner_binding(attestation),
+        }
+        command_id = "owner-model-policy-transition:" + hashlib.sha256(canonical_json_bytes(basis)).hexdigest()
+        return {
+            "mission_id": self._mission_id, "expected_head_revision": expected_mission_revision,
+            "expected_head_payload_digest": expected_mission_payload_sha256,
+            "expected_canonical_authority_digest": expected_canonical_authority_digest,
+            "expected_store_cut": expected_store_cut, "target_selection": target_selection,
+            "principal_attestation": attestation, "command_id": command_id,
+        }
+
+    def _model_policy_transition_result(self, outcome: Any, arguments: Mapping[str, Any]) -> Mapping[str, Any]:
+        identity = TypedWorkspaceId(IdentityKind.MISSION, self._mission_id)
+        source = self._store.get_revision(RevisionRef(identity, arguments["expected_head_revision"]))
+        target = self._store.get_revision(RevisionRef(identity, arguments["expected_head_revision"] + 1))
+        if (source is None or target is None or outcome.changed_heads != (target.reference,)
+            or source.payload_digest != arguments["expected_head_payload_digest"]):
+            raise WorkspaceIntegrityError("model policy transition lost its exact source or committed target")
+        select = lambda record: {name: record.payload["execution_policy"][name] for name in ("model", "reasoning_effort")}
+        return {
+            "schema_version": "mathematical_research.mission_model_policy_transition_result.v1",
+            "project_id": self._store.project_id, "mission_id": self._mission_id,
+            "command_id": outcome.command_id, "replayed": outcome.replayed,
+            "source_mission_ref": {"revision": source.reference.revision, "payload_sha256": source.payload_digest},
+            "source_selection": select(source),
+            "target_mission_ref": {"revision": target.reference.revision, "payload_sha256": target.payload_digest},
+            "target_selection": select(target), "provider": target.payload["execution_policy"]["provider"],
+            "committed_store_cut": {
+                "project_commit": outcome.project_commit, "current_root_digest": outcome.root_digest,
+                "transition_head_digest": outcome.transition_digest,
+                "canonical_authority_digest": arguments["expected_canonical_authority_digest"],
+            },
+            "writer_epoch": outcome.writer_epoch, "writer_lifecycle": "quiesced",
+            "writer_owner": stable_principal_owner_binding(arguments["principal_attestation"]),
+            "canonical_effect": "none", "mathematical_effect": "none", "strategy_effect": "none", "provider_effect": "none",
+        }
+
+    def validate_model_policy_transition_from_owner(
+        self, *, expected_mission_revision: int, expected_mission_payload_sha256: str,
+        expected_canonical_authority_digest: str, expected_store_cut: Mapping[str, Any],
+        target_selection: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Read current Core eligibility; Host/profile checks remain separate."""
+        arguments = self._model_policy_transition_arguments(
+            expected_mission_revision=expected_mission_revision,
+            expected_mission_payload_sha256=expected_mission_payload_sha256,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            expected_store_cut=expected_store_cut, target_selection=target_selection)
+        return self._store.validate_mission_model_policy_transition(**arguments)
+
+    def transition_model_policy_from_owner(
+        self, *, expected_mission_revision: int, expected_mission_payload_sha256: str,
+        expected_canonical_authority_digest: str, expected_store_cut: Mapping[str, Any],
+        target_selection: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Commit one explicit model switch; never start execution or claim twice.
+
+        The executing facade must bind the requested model to its exact qualified
+        release profile and Host exclusion. Root/process absence is not supplied
+        by this semantic application boundary.
+        """
+        arguments = self._model_policy_transition_arguments(
+            expected_mission_revision=expected_mission_revision,
+            expected_mission_payload_sha256=expected_mission_payload_sha256,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            expected_store_cut=expected_store_cut, target_selection=target_selection)
+        outcome = self._store.transition_mission_model_policy(
+            **arguments, actor="rh-mission-owner-model-policy-transition")
+        return self._model_policy_transition_result(outcome, arguments)
+
+    def verify_model_policy_transition_from_owner(
+        self, *, expected_mission_revision: int, expected_mission_payload_sha256: str,
+        expected_canonical_authority_digest: str, expected_store_cut: Mapping[str, Any],
+        target_selection: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Verify exact committed/current target without invoking a writer path."""
+        arguments = self._model_policy_transition_arguments(
+            expected_mission_revision=expected_mission_revision,
+            expected_mission_payload_sha256=expected_mission_payload_sha256,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            expected_store_cut=expected_store_cut, target_selection=target_selection)
+        outcome = self._store.verify_mission_model_policy_transition(
+            **arguments, actor="rh-mission-owner-model-policy-transition")
+        return {**self._model_policy_transition_result(outcome, arguments),
+                "schema_version": "mathematical_research.mission_model_policy_transition_verification.v1",
+                "status": "verified", "current_target_verified": True, "writes": False}
+
     def migrate_model_policy_from_owner(
         self,
         *,

@@ -1,7 +1,7 @@
 """Workstation-owned concrete formal research Attempt execution adapter."""
 
 from .adapter import ResearchAttemptAdapter
-from .codex_exec_provider import CodexExecProvider
+from .codex_exec_provider import CodexExecProvider, CodexReleaseModelBinding
 from .errors import (
     AttemptBlockedError,
     ContractError,
@@ -67,6 +67,7 @@ __all__ = [
     "AppSelection",
     "BrowserCapabilityMode",
     "CodexExecProvider",
+    "CodexReleaseModelBinding",
     "ContractError",
     "ExecutionFence",
     "FakeAttemptProvider",

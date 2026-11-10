@@ -14,6 +14,7 @@ from systems.workstation_control.packages.research_attempt_adapter import (
     AppSelection,
     BrowserCapabilityMode,
     CodexExecProvider,
+    CodexReleaseModelBinding,
     LocalCapabilityRoot,
     McpServerSelection,
     NetworkPolicy,
@@ -222,7 +223,10 @@ class CodexExecProviderTests(unittest.TestCase):
             canonical_json_bytes(payload)
         )
 
-    def _write_real_worker_state(self, app_server_argv: list[str]) -> Path:
+    def _write_real_worker_state(
+        self, app_server_argv: list[str], *,
+        model_binding: CodexReleaseModelBinding | None = None,
+    ) -> Path:
         state = self.state / "attempt-1"
         state.mkdir(parents=True)
         thread_params = {
@@ -251,6 +255,13 @@ class CodexExecProviderTests(unittest.TestCase):
             "thread_start_params": thread_params,
             "polling_cadence_seconds": 0.01,
         }
+        if model_binding is not None:
+            provider = self._provider(
+                model_catalog_path=model_binding.catalog_path, model_binding=model_binding
+            )
+            worker_request["schema"] = "wc.codex_attempt_worker_request.v2"
+            worker_request["model_binding"] = model_binding.as_dict()
+            worker_request["thread_start_params"] = provider._thread_start_params(self.spec, ())
         (state / "worker-request.json").write_bytes(canonical_json_bytes(worker_request))
         launch = {
             "schema": "wc.codex_attempt_launch.v3",
@@ -265,6 +276,44 @@ class CodexExecProviderTests(unittest.TestCase):
         }
         (state / "launch.json").write_bytes(canonical_json_bytes(launch))
         return state
+
+    def _release_model_fixture(
+        self, *, commit_character: str = "a", model: str = "fixture-future-model",
+    ) -> CodexReleaseModelBinding:
+        release = self.root / (commit_character * 40)
+        assets = release / "systems/workstation_control/services/rh-mission-host/assets"
+        assets.mkdir(parents=True)
+        catalog = assets / "fixture-selected-catalog.json"
+        catalog.write_bytes(canonical_json_bytes({"models": [{"slug": model}]}))
+        profile = assets / "model-runtime-profile.v1.json"
+        profile.write_bytes(canonical_json_bytes({
+            "schema_version": "workstation_control.rh_model_runtime_profile.v1",
+            "provider": "openai", "model": model, "reasoning_effort": "ultra",
+            "native_cli_version": "0.153.4",
+            "catalog_relative_path": str(catalog.relative_to(release)),
+            "catalog_sha256": sha256_bytes(catalog.read_bytes()),
+        }))
+        return CodexReleaseModelBinding(
+            release_root=str(release), release_commit=release.name,
+            profile_path=str(profile), profile_sha256=sha256_bytes(profile.read_bytes()),
+            model=model, reasoning_effort="ultra",
+            catalog_path=str(catalog), catalog_sha256=sha256_bytes(catalog.read_bytes()),
+        )
+
+    def _release_spec(self, binding: CodexReleaseModelBinding) -> ProviderExecutionSpec:
+        return replace(
+            self.spec, provider_profile="codex-provider.v3", model_profile=binding.model,
+            reasoning_effort=binding.reasoning_effort, source_working_directory=binding.release_root,
+        )
+
+    @staticmethod
+    def _rewrite_worker_request(state: Path, request: dict[str, object]) -> None:
+        request_path = state / "worker-request.json"
+        request_path.write_bytes(canonical_json_bytes(request))
+        launch_path = state / "launch.json"
+        launch = json.loads(launch_path.read_text(encoding="utf-8"))
+        launch["worker_request_sha256"] = sha256_bytes(request_path.read_bytes())
+        launch_path.write_bytes(canonical_json_bytes(launch))
 
     @staticmethod
     def _run_real_worker(state: Path) -> subprocess.CompletedProcess[str]:
@@ -387,6 +436,226 @@ class CodexExecProviderTests(unittest.TestCase):
                 self.assertEqual(rejected.exception.code, "codex_cognitive_policy_mismatch")
         self.assertEqual(self.launch_calls, [])
         self.assertFalse((self.state / "attempt-1").exists())
+
+    def test_release_model_binding_is_closed_and_checks_exact_file_custody(self) -> None:
+        binding = self._release_model_fixture()
+        self.assertEqual(CodexReleaseModelBinding.from_dict(binding.as_dict()), binding)
+        invalid = [
+            {**binding.as_dict(), "extra": "not-owned"},
+            {**binding.as_dict(), "schema_version": "wc.codex_release_model_binding.v2"},
+            {key: value for key, value in binding.as_dict().items() if key != "catalog_sha256"},
+        ]
+        for payload in invalid:
+            with self.subTest(payload=payload), self.assertRaises(ContractError):
+                CodexReleaseModelBinding.from_dict(payload)
+        changes = (
+            {"release_commit": "b" * 40}, {"release_commit": 12},
+            {"release_root": "relative"}, {"profile_path": str(self.model_catalog)},
+            {"catalog_path": str(Path(binding.release_root) / "absent.json")},
+            {"profile_sha256": "0" * 64}, {"catalog_sha256": "0" * 64},
+            {"model": "fixture future"}, {"model": " fixture-future-model"},
+            {"model": "fixture\x85model"}, {"reasoning_effort": "high"},
+        )
+        for change in changes:
+            with self.subTest(change=change), self.assertRaises(ContractError):
+                replace(binding, **change)
+        with self.assertRaises(ContractError):
+            self._provider(model_binding=binding.as_dict())
+        for name in ("profile_path", "catalog_path"):
+            original = Path(getattr(binding, name))
+            hardlink = original.with_name(name + "-hardlink.json")
+            os.link(original, hardlink)
+            try:
+                with self.assertRaises(ContractError):
+                    binding.verify_files()
+            finally:
+                hardlink.unlink()
+            symlink = original.with_name(name + "-symlink.json")
+            try:
+                symlink.symlink_to(original)
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+            with self.assertRaises(ContractError):
+                replace(binding, **{name: str(symlink)})
+
+    def test_v3_requires_exact_release_binding_before_dispatch(self) -> None:
+        binding = self._release_model_fixture()
+        spec = self._release_spec(binding)
+        provider = self._provider(model_catalog_path=binding.catalog_path, model_binding=binding)
+        argv = provider.build_argv(self._launch_request(spec))
+        self.assertIn('model="fixture-future-model"', argv)
+        self.assertIn('model_reasoning_effort="ultra"', argv)
+        self.assertIn("model_catalog_json=" + json.dumps(binding.catalog_path.replace("\\", "/")), argv)
+        for change in ({"model_profile": "gpt-6-astra"}, {"reasoning_effort": "high"},
+                       {"source_working_directory": str(self.source)}):
+            with self.subTest(change=change), self.assertRaises(ProviderRejectedError):
+                provider.launch(self._launch_request(replace(spec, **change)))
+        with self.assertRaises(ProviderRejectedError):
+            self._provider(model_catalog_path=binding.catalog_path).launch(self._launch_request(spec))
+        with self.assertRaises(ProviderRejectedError):
+            self._provider(model_binding=binding).launch(self._launch_request(spec))
+        with self.assertRaises(ProviderRejectedError):
+            provider.launch(self._launch_request(replace(spec, resource_request=ResourceRequest(
+                vcpu=4, memory_mb=8192, provider_parameters={"model_binding": json.dumps(binding.as_dict())},
+            ))))
+        self.assertEqual(self.launch_calls, [])
+        self.assertFalse((self.state / "attempt-1").exists())
+
+    def test_v3_rehashes_both_owner_files_before_dispatch(self) -> None:
+        binding = self._release_model_fixture()
+        provider = self._provider(model_catalog_path=binding.catalog_path, model_binding=binding)
+        request = self._launch_request(self._release_spec(binding))
+        for name in ("profile_path", "catalog_path"):
+            path = Path(getattr(binding, name))
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            try:
+                with self.subTest(name=name), self.assertRaises(ProviderRejectedError):
+                    provider.launch(request)
+            finally:
+                path.write_bytes(original)
+        self.assertEqual(self.launch_calls, [])
+        self.assertFalse((self.state / "attempt-1").exists())
+
+    def test_v3_request_carries_binding_under_original_launch_digest_and_replays(self) -> None:
+        binding = self._release_model_fixture()
+        spec = self._release_spec(binding)
+        provider = self._provider(model_catalog_path=binding.catalog_path, model_binding=binding)
+        provider.launch(self._launch_request(spec))
+        state = self.state / "attempt-1"
+        original = (state / "worker-request.json").read_bytes()
+        request = json.loads(original)
+        self.assertEqual(request["schema"], "wc.codex_attempt_worker_request.v2")
+        self.assertEqual(request["model_binding"], binding.as_dict())
+        self.assertEqual(request["execution_spec"], spec.as_dict())
+        self.assertEqual(json.loads((state / "launch.json").read_bytes())["worker_request_sha256"],
+                         sha256_bytes(original))
+        self.assertEqual(provider.launch(self._launch_request(spec)).state, ProviderState.RUNNING)
+        self.assertEqual(len(self.launch_calls), 1)
+        self.assertEqual((state / "worker-request.json").read_bytes(), original)
+        # Observation of an existing job does not select or re-launch its model.
+        next_owner = self._provider()
+        self.assertEqual(next_owner.reconcile(self._provider_request(spec)).state, ProviderState.RUNNING)
+        self.assertEqual((state / "worker-request.json").read_bytes(), original)
+
+    def test_replacement_provider_recovers_v3_without_old_release_files_or_model_selection(self) -> None:
+        original_binding = self._release_model_fixture()
+        spec = self._release_spec(original_binding)
+        provider = self._provider(model_catalog_path=original_binding.catalog_path, model_binding=original_binding)
+        provider.launch(self._launch_request(spec))
+        state = self.state / "attempt-1"
+        original_request = (state / "worker-request.json").read_bytes()
+        original_launch = (state / "launch.json").read_bytes()
+        replacement = self._release_model_fixture(commit_character="b", model="fixture-next-model")
+        next_owner = self._provider(model_catalog_path=replacement.catalog_path, model_binding=replacement)
+        Path(original_binding.profile_path).unlink()
+        Path(original_binding.catalog_path).unlink()
+        self.assertEqual(next_owner.launch(self._launch_request(spec)).state, ProviderState.RUNNING)
+        self.assertEqual(next_owner.reconcile(self._provider_request(spec)).state, ProviderState.RUNNING)
+        self.assertEqual(next_owner.request_cancel(self._provider_request(spec)).detail_code, "codex_cancel_requested")
+        self.assertEqual(next_owner.force_stop(self._provider_request(spec)).detail_code, "codex_force_stop_requested")
+        observation = ProviderObservation(
+            provider_id="codex_exec", provider_ref="codex:attempt-1",
+            state=ProviderState.SUCCEEDED, detail_code="fixture_completed",
+        )
+        self._write_completion(observation, spec)
+        self.assertEqual(next_owner.launch(self._launch_request(spec)), observation)
+        self.assertEqual(next_owner.reconcile(self._provider_request(spec)), observation)
+        self.assertEqual(len(self.launch_calls), 1)
+        self.assertEqual((state / "worker-request.json").read_bytes(), original_request)
+        self.assertEqual((state / "launch.json").read_bytes(), original_launch)
+
+    def test_optional_release_binding_keeps_v2_worker_request_bytes_unchanged(self) -> None:
+        binding = self._release_model_fixture()
+        self._provider().launch(self.launch_request)
+        old = (self.state / "attempt-1" / "worker-request.json").read_bytes()
+        other_state = self.root / "other-state"
+        self._provider(state_root=other_state, model_binding=binding).launch(self.launch_request)
+        new = (other_state / "attempt-1" / "worker-request.json").read_bytes()
+        self.assertEqual(old, new)
+        self.assertEqual(json.loads(new)["schema"], "wc.codex_attempt_worker_request.v1")
+        self.assertNotIn("model_binding", json.loads(new))
+
+    def test_v3_worker_rejects_malformed_binding_and_policy_before_app_server(self) -> None:
+        binding = self._release_model_fixture()
+        self.spec = self._release_spec(binding)
+        provider = self._provider(model_catalog_path=binding.catalog_path, model_binding=binding)
+        state = self._write_real_worker_state(provider.build_argv(self._launch_request(self.spec)), model_binding=binding)
+        original = json.loads((state / "worker-request.json").read_bytes())
+        cases = ["missing_binding", "legacy_schema", "unknown_binding_field", "wrong_model", "wrong_effort",
+                 "wrong_catalog_digest", "wrong_profile_digest", "wrong_source", "argv_model", "argv_effort",
+                 "argv_catalog", "argv_duplicate", "argv_profile", "thread_model", "thread_subagent_model",
+                 "thread_subagent_effort", "thread_override"]
+        worker_module = "systems.workstation_control.packages.research_attempt_adapter.codex_attempt_worker"
+        identity = {"platform": "test", "pid": os.getpid(), "process_group": os.getpid()}
+        for case in cases:
+            request = json.loads(json.dumps(original))
+            if case == "missing_binding":
+                del request["model_binding"]
+            elif case == "legacy_schema":
+                request["schema"] = "wc.codex_attempt_worker_request.v1"
+            elif case == "unknown_binding_field":
+                request["model_binding"]["extra"] = "unowned"
+            elif case.startswith("wrong_"):
+                key, value = {
+                    "wrong_model": ("model", "another-fixture-model"),
+                    "wrong_effort": ("reasoning_effort", "high"),
+                    "wrong_catalog_digest": ("catalog_sha256", "0" * 64),
+                    "wrong_profile_digest": ("profile_sha256", "0" * 64),
+                    "wrong_source": ("release_root", str(self.source)),
+                }[case]
+                request["model_binding"][key] = value
+            elif case in {"argv_model", "argv_effort", "argv_catalog"}:
+                key, value = {"argv_model": ("model", "another-fixture-model"),
+                              "argv_effort": ("model_reasoning_effort", "high"),
+                              "argv_catalog": ("model_catalog_json", str(self.model_catalog))}[case]
+                request["app_server_argv"] = [key + "=" + json.dumps(value) if arg.startswith(key + "=") else arg
+                                               for arg in request["app_server_argv"]]
+            elif case == "argv_duplicate":
+                request["app_server_argv"].extend(["--config", 'model="another-fixture-model"'])
+            elif case == "argv_profile":
+                request["app_server_argv"].extend(["--config", 'profile="unowned"'])
+            elif case == "thread_model":
+                request["thread_start_params"]["model"] = "another-fixture-model"
+            else:
+                key, value = {
+                    "thread_subagent_model": ("agents.default_subagent_model", "another-fixture-model"),
+                    "thread_subagent_effort": ("agents.default_subagent_reasoning_effort", "high"),
+                    "thread_override": ("model_reasoning_effort", "high"),
+                }[case]
+                request["thread_start_params"]["config"][key] = value
+            self._rewrite_worker_request(state, request)
+            # A fresh worker can inspect each independently malformed immutable
+            # fixture. No worker or App Server has run for any of these requests.
+            (state / "worker-owner.json").unlink(missing_ok=True)
+            with (self.subTest(case=case),
+                  patch(f"{worker_module}.process_identity", return_value=identity),
+                  patch(f"{worker_module}._AppServer") as app_server,
+                  self.assertRaises((_RpcFailure, ContractError, ProviderRejectedError))):
+                run_worker(state)
+            app_server.assert_not_called()
+            self.assertFalse((state / "app-server-owner.json").exists())
+
+    def test_v3_worker_rehashes_binding_after_provider_preparation(self) -> None:
+        binding = self._release_model_fixture()
+        self.spec = self._release_spec(binding)
+        provider = self._provider(model_catalog_path=binding.catalog_path, model_binding=binding)
+        state = self._write_real_worker_state(provider.build_argv(self._launch_request(self.spec)), model_binding=binding)
+        worker_module = "systems.workstation_control.packages.research_attempt_adapter.codex_attempt_worker"
+        identity = {"platform": "test", "pid": os.getpid(), "process_group": os.getpid()}
+        for name in ("profile_path", "catalog_path"):
+            path = Path(getattr(binding, name))
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            try:
+                with (self.subTest(name=name),
+                      patch(f"{worker_module}.process_identity", return_value=identity),
+                      patch(f"{worker_module}._AppServer") as app_server,
+                      self.assertRaises(ContractError)):
+                    run_worker(state)
+                app_server.assert_not_called()
+            finally:
+                path.write_bytes(original)
 
     def test_worker_rejects_model_request_differing_from_bound_spec_before_process(self) -> None:
         state = self._write_real_worker_state([sys.executable, "unused.py"])
@@ -977,7 +1246,14 @@ class CodexExecProviderTests(unittest.TestCase):
     def test_real_astra_worker_uses_bound_model_for_thread_and_turn(self) -> None:
         self._assert_real_worker_model("gpt-6-astra")
 
-    def _assert_real_worker_model(self, model: str) -> None:
+    def test_real_release_bound_worker_uses_synthetic_future_model(self) -> None:
+        binding = self._release_model_fixture()
+        self.spec = self._release_spec(binding)
+        self._assert_real_worker_model(binding.model, model_binding=binding)
+
+    def _assert_real_worker_model(
+        self, model: str, *, model_binding: CodexReleaseModelBinding | None = None,
+    ) -> None:
         self.spec = replace(self.spec, model_profile=model)
         fake_server = self.root / "fake_app_server.py"
         fake_server.write_text(
@@ -1020,7 +1296,27 @@ for line in sys.stdin:
 """.lstrip(),
             encoding="utf-8",
         )
-        state = self._write_real_worker_state([sys.executable, str(fake_server), model])
+        if model_binding is None:
+            state = self._write_real_worker_state([sys.executable, str(fake_server), model])
+        else:
+            # The executable is a fake App Server, but the v3 argv and immutable
+            # request are exactly those built by the real provider boundary.
+            original = fake_server.read_text(encoding="utf-8")
+            fake_server.write_text(
+                "#!" + sys.executable + "\n" + original.replace(
+                    "for line in sys.stdin:",
+                    'model = json.loads(next(value.split("=", 1)[1] for value in sys.argv[1:] if value.startswith("model=")))\n'
+                    "for line in sys.stdin:",
+                ).replace('== sys.argv[1]', '== model'), encoding="utf-8",
+            )
+            fake_server.chmod(0o700)
+            provider = self._provider(
+                executable=str(fake_server), model_catalog_path=model_binding.catalog_path,
+                model_binding=model_binding,
+            )
+            state = self._write_real_worker_state(
+                provider.build_argv(self._launch_request(self.spec)), model_binding=model_binding,
+            )
         completed = self._run_real_worker(state)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         terminal = json.loads((state / "completion.json").read_text(encoding="utf-8"))

@@ -12,14 +12,17 @@ import base64
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 from .durable_supervisor import (
+    _stable_file,
     identity_matches,
     process_identity,
     read_json_object,
@@ -63,6 +66,7 @@ _ENV_ALLOWLIST = {
     "WINDIR",
 }
 _CODEX_PROVIDER_PROFILE = "codex-provider.v2"
+_CODEX_RELEASE_PROVIDER_PROFILE = "codex-provider.v3"
 _CODEX_MODEL_PROVIDER = "openai"
 _CODEX_MODELS = frozenset({"gpt-5.6-sol", "gpt-6-astra"})
 _CODEX_REASONING_EFFORT = "ultra"
@@ -77,7 +81,106 @@ _UNBOUNDED_V1_THREAD_CAPACITY = "9223372036854775807"
 _FORMAL_DELEGATION_MAX_DEPTH = 2
 
 
-def _require_execution_spec_cognitive_policy(spec: ProviderExecutionSpec) -> None:
+@dataclass(frozen=True)
+class CodexReleaseModelBinding:
+    """Installed-owner input, never a model-selected provider parameter.
+
+    The canonical Host profile reader owns catalog semantics and native runtime
+    admission. This value retains only its exact identities and rechecks file
+    custody before the independent Attempt worker uses them.
+    """
+
+    release_root: str
+    release_commit: str
+    profile_path: str
+    profile_sha256: str
+    model: str
+    reasoning_effort: str
+    catalog_path: str
+    catalog_sha256: str
+
+    def __post_init__(self) -> None:
+        values = self.as_dict()
+        if any(type(value) is not str for value in values.values()):
+            raise ContractError("invalid_model_binding", "Release model binding fields must be strings.")
+        if (
+            re.fullmatch(r"[0-9a-f]{40}", self.release_commit) is None
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", self.model) is None
+            or self.reasoning_effort != _CODEX_REASONING_EFFORT
+            or any(re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                   for digest in (self.profile_sha256, self.catalog_sha256))
+        ):
+            raise ContractError("invalid_model_binding", "Release model binding has an invalid identity or policy.")
+        for field_name in ("release_root", "profile_path", "catalog_path"):
+            value = getattr(self, field_name)
+            path = Path(value)
+            if (not path.is_absolute() or str(path) != value
+                    or ".." in path.parts or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+                raise ContractError("invalid_model_binding", "Release model binding requires exact absolute paths.")
+        root = Path(self.release_root)
+        if root.name != self.release_commit or any(
+            root not in Path(value).parents for value in (self.profile_path, self.catalog_path)
+        ):
+            raise ContractError("invalid_model_binding", "Profile and catalog must belong to the exact release commit root.")
+        self.verify_files()
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, object]) -> CodexReleaseModelBinding:
+        fields = {
+            "release_root", "release_commit", "profile_path", "profile_sha256",
+            "model", "reasoning_effort", "catalog_path", "catalog_sha256",
+        }
+        if (not isinstance(value, Mapping) or set(value) != fields | {"schema_version"}
+                or value.get("schema_version") != "wc.codex_release_model_binding.v1"):
+            raise ContractError("invalid_model_binding", "Release model binding must have its exact closed schema.")
+        return cls(**{key: value[key] for key in fields})
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "schema_version": "wc.codex_release_model_binding.v1",
+            "release_root": self.release_root,
+            "release_commit": self.release_commit,
+            "profile_path": self.profile_path,
+            "profile_sha256": self.profile_sha256,
+            "model": self.model,
+            "reasoning_effort": self.reasoning_effort,
+            "catalog_path": self.catalog_path,
+            "catalog_sha256": self.catalog_sha256,
+        }
+
+    def verify_files(self) -> None:
+        try:
+            root = Path(self.release_root)
+            require_no_link_components(root, "model_binding_release_root")
+            if not root.is_dir() or root.resolve(strict=True) != root:
+                raise ContractError("invalid_model_binding", "Release model root is unavailable or redirected.")
+            for path, expected in ((self.profile_path, self.profile_sha256),
+                                   (self.catalog_path, self.catalog_sha256)):
+                _, digest, _ = _stable_file(Path(path), "model_binding_file")
+                if digest != expected:
+                    raise ContractError("invalid_model_binding", "Release model profile or catalog digest drifted.")
+        except (OSError, ProviderEffectUnknownError) as exc:
+            raise ContractError("invalid_model_binding", "Release model profile or catalog is not a safe exact file.") from exc
+
+
+def _require_execution_spec_cognitive_policy(
+    spec: ProviderExecutionSpec,
+    model_binding: CodexReleaseModelBinding | None = None,
+) -> None:
+    if spec.provider_id == "codex_exec" and spec.provider_profile == _CODEX_RELEASE_PROVIDER_PROFILE:
+        if (type(model_binding) is not CodexReleaseModelBinding
+                or spec.model_profile != model_binding.model
+                or spec.reasoning_effort != model_binding.reasoning_effort
+                or spec.source_working_directory != model_binding.release_root):
+            raise ProviderRejectedError(
+                "codex_cognitive_policy_mismatch",
+                "Codex v3 requires its exact installed-release source and model binding.",
+            )
+        try:
+            model_binding.verify_files()
+        except ContractError as exc:
+            raise ProviderRejectedError("codex_model_binding_invalid", str(exc)) from exc
+        return
     if (
         spec.provider_id != "codex_exec"
         or spec.provider_profile != _CODEX_PROVIDER_PROFILE
@@ -100,6 +203,7 @@ class CodexExecProvider:
         *,
         state_root: str | Path,
         model_catalog_path: str | Path,
+        model_binding: CodexReleaseModelBinding | None = None,
         executable: str = "codex",
         environment: Mapping[str, str] | None = None,
         outer_containment: VerifiedOuterContainment | None = None,
@@ -112,6 +216,9 @@ class CodexExecProvider:
     ) -> None:
         self.executable = self._resolve_executable(executable)
         self.model_catalog_path = self._require_model_catalog_path(model_catalog_path)
+        if model_binding is not None and type(model_binding) is not CodexReleaseModelBinding:
+            raise ContractError("invalid_model_binding", "Provider model binding must be the typed installed-owner input.")
+        self._model_binding = model_binding
         base_environment = dict(os.environ if environment is None else environment)
         self._environment = {
             key: value
@@ -237,6 +344,22 @@ class CodexExecProvider:
 
     def launch(self, request: LaunchRequest) -> ProviderObservation:
         spec = request.execution_spec
+        if spec.provider_profile == _CODEX_RELEASE_PROVIDER_PROFILE:
+            # Re-observing an already committed dispatch is not fresh model
+            # admission. Authenticate its original bytes without requiring an
+            # old release to remain selected or its files to remain installed.
+            launch_path = self._launch_path(request.attempt_id)
+            if launch_path.exists():
+                launch = read_json_object(launch_path)
+                self._validate_launch_binding(launch, request)
+                original = read_json_object(self._worker_request_path(request.attempt_id))
+                if (original.get("schema") != "wc.codex_attempt_worker_request.v2"
+                        or original.get("execution_spec") != spec.as_dict()):
+                    raise ProviderRejectedError(
+                        "codex_worker_request_binding_mismatch",
+                        "Recorded worker request does not bind the original v3 specification.",
+                    )
+                return self._observe_recorded_launch(request.attempt_id, launch)
         selected_roots = self._require_execution_spec_policy(spec)
         self._validate_bootstrap(request)
         self._verify_staged_inputs(request)
@@ -267,6 +390,10 @@ class CodexExecProvider:
             "thread_start_params": self._thread_start_params(spec, selected_roots),
             "polling_cadence_seconds": self.polling_cadence_seconds,
         }
+        if spec.provider_profile == _CODEX_RELEASE_PROVIDER_PROFILE:
+            assert self._model_binding is not None
+            worker_request["schema"] = "wc.codex_attempt_worker_request.v2"
+            worker_request["model_binding"] = self._model_binding.as_dict()
         worker_request_sha256 = sha256_bytes(canonical_json_bytes(worker_request))
         worker_request_path = self._worker_request_path(request.attempt_id)
         write_json_once(worker_request_path, worker_request)
@@ -573,7 +700,13 @@ class CodexExecProvider:
     def _require_execution_spec_policy(
         self, spec: ProviderExecutionSpec
     ) -> tuple[str, ...]:
-        _require_execution_spec_cognitive_policy(spec)
+        _require_execution_spec_cognitive_policy(spec, self._model_binding)
+        if (spec.provider_profile == _CODEX_RELEASE_PROVIDER_PROFILE
+                and str(self.model_catalog_path) != self._model_binding.catalog_path):
+            raise ProviderRejectedError(
+                "codex_model_catalog_binding_mismatch",
+                "Codex v3 catalog must be the exact installed-owner bound file.",
+            )
         if not set(spec.baseline_capabilities).issubset(_BASELINE_CAPABILITIES):
             raise ProviderRejectedError(
                 "codex_baseline_capability_unsupported",

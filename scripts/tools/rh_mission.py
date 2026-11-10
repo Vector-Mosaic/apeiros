@@ -11,6 +11,7 @@ import os
 import re
 import signal
 import sqlite3
+import subprocess
 import sys
 import time
 from contextlib import ExitStack, closing, contextmanager, nullcontext
@@ -150,7 +151,7 @@ from research_core.workspace_store import (  # noqa: E402
     mission_fence_diagnostic_stage,
 )
 from research_core.mission_owner import MissionOwnerError  # noqa: E402
-from research_attempt_adapter import ResearchAttemptAdapterError  # noqa: E402
+from research_attempt_adapter import CodexReleaseModelBinding, ResearchAttemptAdapterError  # noqa: E402
 
 
 TOOL_ID = "tool.mathematical_research.rh_mission"
@@ -542,6 +543,17 @@ def _usage_contract() -> dict[str, Any]:
                 ),
             },
             {
+                "name": "owner-transition-model-policy",
+                "side_effects": (
+                    "validate read-only, apply_or_verify one exact stopped same-provider/same-effort "
+                    "model successor with atomic writer claim/release, or verify the current original "
+                    "result read-only; requires installed release profile and actual Host lease; "
+                    "effectful use belongs behind the paired-selection start fence; no provider, "
+                    "research, account, budget, concurrency, service or schedule effects"
+                ),
+                "request": "--request FILE|-; bounded strict owner JSON (stdin only for this verb)",
+            },
+            {
                 "name": "owner-bind-scientific-context",
                 "side_effects": (
                     "append only one inactive Mission scientific Context binding "
@@ -867,6 +879,8 @@ def _parser() -> argparse.ArgumentParser:
     genesis.add_argument("--request", required=True)
     migration = subparsers.add_parser("owner-migrate-model-policy")
     migration.add_argument("--request", required=True)
+    model_transition = subparsers.add_parser("owner-transition-model-policy")
+    model_transition.add_argument("--request", required=True)
     scientific_binding = subparsers.add_parser("owner-bind-scientific-context")
     scientific_binding.add_argument("--request", required=True)
     scientific_initialization = subparsers.add_parser("owner-initialize-scientific-context")
@@ -2757,8 +2771,8 @@ def _run_owner_open_store_root6_runtime(
     }
 
 
-def _stopped_schema13_store_owner(
-    options: Mapping[str, str | None], request: Mapping[str, Any],
+def _stopped_owner_store(
+    options: Mapping[str, str | None], request: Mapping[str, Any], *, label: str,
 ) -> tuple[WorkspaceStore, Any]:
     """Use the selector's actual Host lock witness, without another lock owner.
 
@@ -2775,7 +2789,7 @@ def _stopped_schema13_store_owner(
         _require_exact_text(value, location=key)
     release = _require_store_root6_release(request["target_release_sha"], location="request.target_release_sha")
     if release != _read_owner_release_commit():
-        raise ValueError("stopped schema13 target differs from the executing installed release")
+        raise ValueError(f"{label} target differs from the executing installed release")
     witness = _require_closed_mapping(request["runtime_lease"],
         {"path", "identity", "sha256", "pid", "start_ticks", "uid"}, location="request.runtime_lease")
     _require_exact_text(witness["path"], location="request.runtime_lease.path")
@@ -2784,13 +2798,13 @@ def _stopped_schema13_store_owner(
         or any(type(value) is not int or value < 0 for value in witness["identity"])
         or any(type(witness[key]) is not int or witness[key] <= 0 for key in ("pid", "start_ticks"))
         or type(witness["uid"]) is not int or witness["uid"] < 0):
-        raise ValueError("stopped schema13 requires the exact live Host lease witness")
+        raise ValueError(f"{label} requires the exact live Host lease witness")
     lease = RuntimeLease(path=witness["path"], identity=tuple(witness["identity"]),
         sha256=witness["sha256"], pid=witness["pid"], start_ticks=witness["start_ticks"], uid=witness["uid"])
     try:
         lease.assert_held()
     except SelectionError as exc:
-        raise ValueError("stopped schema13 Host lease is no longer held") from exc
+        raise ValueError(f"{label} Host lease is no longer held") from exc
     paths = WorkspacePaths.from_root(workspace_root)
     paths.revalidate_physical(require_root=True, require_database=True)
     store = WorkspaceStore(paths, project_id)
@@ -2805,7 +2819,7 @@ def _stopped_schema13_store_owner(
     try:
         lease.assert_held()
     except SelectionError as exc:
-        raise ValueError("stopped schema13 Host lease changed during native admission") from exc
+        raise ValueError(f"{label} Host lease changed during native admission") from exc
     return store, lease
 
 
@@ -2833,7 +2847,7 @@ def _run_owner_stopped_schema13(
         if (not isinstance(transition, Mapping) or transition.get("schema") != "research-workspace-stopped-schema13.v1"
             or transition.get("project_id") != project_id or transition.get("mission_id") != mission_id):
             raise ValueError("stopped schema13 transition differs from its selected owner")
-    store, lease = _stopped_schema13_store_owner(options, request)
+    store, lease = _stopped_owner_store(options, request, label="stopped schema13")
     if prepare:
         result = store.prepare_stopped_schema13_transition(mission_id=mission_id,
             operation_id=request["operation_id"], attempt_id=request["attempt_id"])
@@ -3125,6 +3139,153 @@ def _run_owner_model_migration(
         expected_mission_revision=revision,
         expected_mission_payload_sha256=request["expected_mission_payload_sha256"],
         expected_canonical_authority_digest=request["expected_canonical_authority_digest"],
+    )
+
+
+def _read_owner_model_profile() -> Mapping[str, Any]:
+    """Reuse the installed Host's actual profile/native/catalog validator.
+
+    This local read does not execute Codex or contact a provider. A profile is
+    release intent and mechanical input evidence, never model acceptance.
+    """
+    wrapper = REPO_ROOT / "systems/workstation_control/services/rh-mission-host/dist/model-runtime-profile.js"
+    try:
+        completed = subprocess.run(
+            ["/usr/bin/node", str(wrapper), "--release-root", str(REPO_ROOT)],
+            capture_output=True, check=False, timeout=30,
+            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("installed Host model profile read timed out without a Store or provider effect") from exc
+    if completed.returncode or len(completed.stdout) > (1 << 20):
+        raise ValueError("installed Host model profile validation failed; inspect its release-owned profile/catalog/native receipt")
+    value = loads_strict_json_object(completed.stdout)
+    _require_closed_mapping(value, {"schema_version", "release_root", "release_sha", "profile_path",
+        "profile_sha256", "profile", "catalog", "native_runtime", "scope"}, location="Host profile read")
+    if (value.get("schema_version") != "workstation_control.rh_model_runtime_profile_read.v1"
+            or value.get("release_root") != str(REPO_ROOT)
+            or value.get("release_sha") != _read_owner_release_commit()):
+        raise ValueError("model profile reader returned another installed release")
+    profile = _require_closed_mapping(value["profile"], {"schema_version", "provider", "model", "reasoning_effort",
+        "native_cli_version", "catalog_relative_path", "catalog_sha256"}, location="Host profile read.profile")
+    catalog = _require_closed_mapping(value["catalog"], {"path", "sha256"}, location="Host profile read.catalog")
+    native = _require_closed_mapping(value["native_runtime"], {"cli_path", "version", "receipt_path", "receipt_sha256"},
+                                     location="Host profile read.native_runtime")
+    for key in ("provider", "model", "reasoning_effort", "native_cli_version", "catalog_relative_path"):
+        _require_exact_text(profile[key], location="Host profile read.profile." + key)
+    for digest in (value["profile_sha256"], profile["catalog_sha256"], catalog["sha256"], native["receipt_sha256"]):
+        _require_store_root6_digest(digest, location="Host profile read digest")
+    host_root = REPO_ROOT / "systems/workstation_control/services/rh-mission-host"
+    if (profile["schema_version"] != "workstation_control.rh_model_runtime_profile.v1"
+            or value["scope"] != "immutable_release_inputs_and_runtime_receipt_not_model_acceptance"
+            or value["profile_path"] != str(host_root / "assets/model-runtime-profile.v1.json")
+            or catalog["path"] != str(REPO_ROOT / profile["catalog_relative_path"])
+            or catalog["sha256"] != profile["catalog_sha256"]
+            or native["cli_path"] != str(host_root / "runtime/codex")
+            or native["receipt_path"] != str(host_root / "runtime/runtime-identity.json")
+            or native["version"] != profile["native_cli_version"]):
+        raise ValueError("model profile reader returned inconsistent release-owned input identities")
+    return value
+
+
+def _run_owner_model_transition(
+    arguments: argparse.Namespace, options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    """Stopped owner domain boundary; selection owns the loaded start fence.
+
+    Only this verb accepts bounded strict stdin, for delivery from the existing
+    root selection owner without sharing its protected plan directory. Runtime
+    witness and immutable release validation do not replace that caller's native
+    service exclusion, loaded fence, authority and dependency checks.
+    """
+    from systems.workstation_control.ops.rh_mission_selection import MODEL_POLICY_TRANSITION, SelectionError
+
+    if arguments.request == "-":
+        raw = sys.stdin.buffer.read((1 << 20) + 1)
+        if len(raw) > (1 << 20):
+            raise ValueError("model policy request exceeds its bounded stdin size")
+        request = loads_strict_json_object(raw)
+    else:
+        request = _read_request(arguments.request)
+    _require_closed_mapping(request, {"schema_version", "mode", "target_release_sha", "runtime_lease",
+                                      "transition_request"}, location="request")
+    if request["schema_version"] != "mathematical_research.mission_model_policy_transition_owner_request.v1":
+        raise ValueError("model policy owner request has another schema")
+    mode = request["mode"]
+    if mode not in {"validate", "apply_or_verify", "verify"}:
+        raise ValueError("model policy mode must be validate, apply_or_verify or verify")
+    transition = _require_closed_mapping(request["transition_request"], {
+        "schema", "project_id", "mission_id", "workspace_root", "target_release_sha",
+        "workspace_identity", "database_identity", "expected_mission_revision",
+        "expected_mission_payload_sha256", "expected_canonical_authority_digest",
+        "expected_store_cut", "target_selection", "target_profile_sha256",
+    }, location="request.transition_request")
+    root, project_id, mission_id = _require_workspace_options(options)
+    selected_root = Path(root)
+    if (transition["schema"] != MODEL_POLICY_TRANSITION
+            or transition["project_id"] != project_id or transition["mission_id"] != mission_id
+            or transition["workspace_root"] != str(selected_root)
+            or not selected_root.is_absolute() or selected_root.resolve(strict=True) != selected_root
+            or transition["target_release_sha"] != request["target_release_sha"]
+            or request["target_release_sha"] != _read_owner_release_commit()):
+        raise ValueError("model policy transition differs from its selected owner, physical root or installed release")
+    revision = transition["expected_mission_revision"]
+    if type(revision) is not int or revision < 1:
+        raise ValueError("model policy transition requires an exact positive Mission revision")
+    for key in ("expected_mission_payload_sha256", "expected_canonical_authority_digest", "target_profile_sha256"):
+        _require_store_root6_digest(transition[key], location="transition." + key)
+    for key, path in (("workspace_identity", selected_root),
+                      ("database_identity", selected_root / "workspace.sqlite3")):
+        value = _require_closed_mapping(transition[key], {"device", "inode"}, location="transition." + key)
+        actual = path.stat()
+        if (any(type(value[name]) is not int or value[name] < 0 for name in ("device", "inode"))
+                or value != {"device": actual.st_dev, "inode": actual.st_ino}):
+            raise ValueError("model policy transition differs from its exact " + key)
+    target = _require_closed_mapping(transition["target_selection"], {"model", "reasoning_effort"},
+                                     location="transition.target_selection")
+    profile_read = _read_owner_model_profile()
+    profile = profile_read["profile"]
+    if (profile_read["profile_sha256"] != transition["target_profile_sha256"]
+            or profile["provider"] != "openai"
+            or target != {key: profile[key] for key in ("model", "reasoning_effort")}):
+        raise ValueError("model policy target differs from the exact installed release profile")
+    store, lease = _stopped_owner_store(options, request, label="model policy transition")
+    if lease.uid != os.geteuid():
+        raise ValueError("model policy owner must execute as the actual Host lease principal")
+    interface = MissionInterface(store=store, cas=EvidenceCAS(store.paths), expected_mission_id=mission_id)
+    inputs = {key: transition[key] for key in ("expected_mission_revision", "expected_mission_payload_sha256",
+        "expected_canonical_authority_digest", "expected_store_cut", "target_selection")}
+    if mode == "validate":
+        result = deep_thaw(interface.validate_model_policy_transition_from_owner(**inputs))
+    else:
+        applied = None
+        if mode == "apply_or_verify":
+            applied = interface.transition_model_policy_from_owner(**inputs)
+        # An old successful command receipt is not proof of current selection.
+        # This read also rejects any intervening writer, even one with no write.
+        result = deep_thaw(interface.verify_model_policy_transition_from_owner(**inputs))
+        if applied is not None:
+            result["transition_replayed"] = applied["replayed"]
+    try:
+        lease.assert_held()
+    except SelectionError as exc:
+        raise ValueError("model policy owner lost its Host lease; preserve the fence and reconcile the exact original operation") from exc
+    result["model_runtime_profile"] = deep_thaw(profile_read)
+    return result
+
+
+def _formal_model_binding(runtime_payload: Mapping[str, Any]) -> CodexReleaseModelBinding:
+    """Derive formal execution inputs from the installed owner, never a model."""
+    read = _read_owner_model_profile()
+    if (runtime_payload["release_root"] != read["release_root"]
+            or runtime_payload["release_commit"] != read["release_sha"]
+            or runtime_payload["codex_executable"] != read["native_runtime"]["cli_path"]):
+        raise ValueError("formal Attempt runtime differs from the executing release model profile")
+    return CodexReleaseModelBinding(
+        release_root=read["release_root"], release_commit=read["release_sha"],
+        profile_path=read["profile_path"], profile_sha256=read["profile_sha256"],
+        model=read["profile"]["model"], reasoning_effort=read["profile"]["reasoning_effort"],
+        catalog_path=read["catalog"]["path"], catalog_sha256=read["catalog"]["sha256"],
     )
 
 
@@ -4779,6 +4940,7 @@ def _dispatch_host_bridge_attempt(
                 )
             runtime_payload = attempt_payload["runtime"]
             runtime = FormalAttemptRuntimeFacts(
+                model_binding=_formal_model_binding(runtime_payload),
                 release_root=Path(runtime_payload["release_root"]),
                 release_commit=str(runtime_payload["release_commit"]),
                 state_root=Path(runtime_payload["state_root"]),
@@ -5486,6 +5648,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_genesis(arguments, options)
         elif verb == "owner-migrate-model-policy":
             data = _run_owner_model_migration(arguments, options)
+        elif verb == "owner-transition-model-policy":
+            data = _run_owner_model_transition(arguments, options)
         elif verb == "owner-initialize-scientific-context":
             data = _run_owner_scientific_context_initialization(arguments, options)
         elif verb == "owner-revise-scientific-context":

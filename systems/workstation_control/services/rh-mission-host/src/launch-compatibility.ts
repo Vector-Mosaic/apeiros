@@ -17,7 +17,9 @@ export function measureMissionLaunchCompatibility(
   request: BoundedGoalEpochRequest,
   launchMode: string,
 ) {
-  const policy = loadPinnedCodexModelCatalog(config.modelCatalogPath)
+  const policy = loadPinnedCodexModelCatalog(config.modelCatalogPath, config.modelRuntimeProfile ?? {
+    model: config.expectedModel, reasoning_effort: config.reasoningEffort, native_cli_version: config.expectedCliVersion,
+  })
   const requestJson = JSON.stringify(request)
   const instructions = resolveGoalEpochInstructions(request, [config.repoRoot])
   const resolvedRequestJson = JSON.stringify({ ...request, developerInstructions: instructions.developerInstructions })

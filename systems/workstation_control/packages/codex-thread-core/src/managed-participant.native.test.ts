@@ -6,6 +6,8 @@
  * RH_MANAGED_NATIVE_FIXTURE_ROOT (an existing empty disposable parent).
  * The staging runner owns the credentialless, loopback-only network namespace.
  * This establishes neither model understanding nor actual context compaction.
+ * Its second model is a synthetic catalog alias for provider-free protocol
+ * qualification; it is not an available model or production selection.
  * Optional RH_MANAGED_NATIVE_CORE_SOURCE_COMMIT + RH_MANAGED_NATIVE_CORE_PYTHON
  * select the installed real Core permission join and retain its original state.
  * The separate verify_managed_participant_control.py native verifier covers
@@ -14,6 +16,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import http from 'node:http'
 import path from 'node:path'
@@ -21,6 +24,7 @@ import test from 'node:test'
 
 import {
   CodexAppServerBoundary,
+  resolveGoalEpochInstructions,
   type CodexAppServerBoundaryOptions,
   type GoalEpochOperationContext,
 } from './boundary.js'
@@ -38,6 +42,8 @@ import { managedRegistrationAdmissionReady } from './managed-participant.js'
 import { prepareNativeCoreFixture, type NativeCoreFixture } from './managed-participant-core-fixture.js'
 
 const MODEL = 'gpt-6-astra'
+const CONTINUATION_MODEL = 'rh-fixture-synthetic-continuation-model'
+const HISTORICAL_MODEL_POLICY = 'Your current account, model and actual available resources are unchanged.'
 const CLI_VERSION = '0.153.4'
 const CATALOG = 'systems/workstation_control/services/rh-mission-host/assets/codex-model-catalog.0.153.4.json'
 const PROBE_TOOL = 'managed_fixture_probe'
@@ -254,6 +260,8 @@ function writeResponse(response: http.ServerResponse, item: WireObject, id: stri
 class ObservedNativeBoundary extends CodexAppServerBoundary {
   readonly methods: string[] = []
   readonly controlActions: string[] = []
+  readonly resumes: Array<{ model: string; modelProvider: string; developerInstructions: string }> = []
+  readonly resumedReasoningEfforts: string[] = []
   bindingFinished = false
   async assertRetainedUnarchived(threadId: string): Promise<void> {
     // The fixture owns this empty-origin Codex home. Both complete native lists
@@ -274,6 +282,8 @@ class ObservedNativeBoundary extends CodexAppServerBoundary {
     this.methods.push(method)
     const input = object(params)
     if (method === 'thread/managed/control') this.controlActions.push(String(input.action))
+    if (method === 'thread/resume') this.resumes.push({ model: input.model,
+      modelProvider: input.modelProvider, developerInstructions: input.developerInstructions })
     if (method === 'thread/start') {
       assert.equal(object(input.config)['features.multi_agent'], false)
       assert.equal(object(input.config)['features.multi_agent_v2.enabled'], false)
@@ -286,7 +296,14 @@ class ObservedNativeBoundary extends CodexAppServerBoundary {
         (method === 'thread/goal/set' && input.status === 'active')) {
       assert.equal(this.bindingFinished, true, 'native activation preceded durable identity binding')
     }
-    return super.request(method, params, signal, phase)
+    return super.request(method, params, signal, phase).then(response => {
+      if (method === 'thread/resume') {
+        const result = object(object(response).result ?? response)
+        assert.equal(result.reasoningEffort, 'ultra', 'native resume changed the selected reasoning policy')
+        this.resumedReasoningEfforts.push(result.reasoningEffort)
+      }
+      return response
+    })
   }
 }
 
@@ -305,6 +322,13 @@ type Participant = {
   finalReplyGate: Gate
   commandProbeRelease: Gate
   requests: number
+  expectedModel: string
+  originalProviderEffort: string | null
+  modelContinuation: {
+    originalRequestBytes: string
+    developerClarification: string
+    payloadVerified: boolean
+  } | null
   probeCalls: number
   registrationAdmissionVerified: boolean
   commandSourceVerified: boolean
@@ -420,6 +444,61 @@ test('native managed roots retain commands while another Goal continues and pers
     const codexHome = path.join(root, 'codex-home')
     fs.mkdirSync(codexHome, { mode: 0o700 })
     assert.equal(fs.existsSync(path.join(codexHome, 'auth.json')), false)
+    // Use the production Host transformation, while keeping the thread package
+    // independent of Host at compile time. The private synthetic catalog retains
+    // the pinned model's native wire settings; it proves no new model capability.
+    const { effectiveParticipantModelRequest } = await import(pathToFileURL(path.join(repo,
+      'systems/workstation_control/services/rh-mission-host/dist/participant-model-policy.js')).href)
+    const catalogBytes = fs.readFileSync(catalog)
+    // Inspect only these string fields; never serialize this JS parse back to a
+    // catalog. Pinned upstream 3d2ee51ca2d5db578f328aa75e20aa22c0197c9a
+    // core/src/client.rs::reasoning_effort_for_request maps selected Ultra to
+    // Medium when this catalog offers no supported non-Ultra effort. Preserve
+    // and expose that existing limitation; this test must not silently repair it.
+    const pinnedModel = JSON.parse(catalogBytes.toString('utf8')).models
+      .find((model: WireObject) => model.slug === MODEL) as WireObject
+    assert.ok(pinnedModel)
+    assert.equal(pinnedModel.default_reasoning_level, 'ultra')
+    assert.equal(pinnedModel.multi_agent_reasoning_effort, 'xhigh')
+    assert.deepEqual(pinnedModel.supported_reasoning_levels.map((level: WireObject) => level.effort), ['ultra'])
+    const expectedPinnedWireEffort = 'medium'
+    const catalogSha256 = createHash('sha256').update(catalogBytes).digest('hex')
+    // Pinned get_model_instructions returns this entire template: there are no
+    // personality variables, and supplying model_catalog_json preserves optional
+    // update-plan instructions. ModelSwitchMessage renders one developer input_text
+    // verbatim; configuration overrides alone do not establish retained-history
+    // delivery of our custom clarification.
+    const modelMessages = object(pinnedModel.model_messages)
+    assert.deepEqual(modelMessages.instructions_variables, {})
+    assert.equal(typeof modelMessages.instructions_template, 'string')
+    assert.equal(modelMessages.instructions_template.includes('{{ personality }}'), false)
+    const expectedModelSwitch = '<model_switch>\nThe user was previously using a different model. '
+      + 'Please continue the conversation according to the following instructions:\n\n'
+      + modelMessages.instructions_template + '\n</model_switch>'
+    const expectedModelSwitchSha256 = createHash('sha256').update(expectedModelSwitch).digest('hex')
+    // Native catalogs contain exact i64 values beyond JavaScript's integer
+    // precision. Use this fixture's existing Python boundary to preserve all
+    // numeric values while adding only the synthetic alias; never round-trip
+    // the catalog through JSON.parse/JSON.stringify.
+    const fixtureCatalog = execFileSync('/usr/bin/python3', ['-B', '-c', `
+import copy, json, sys
+with open(sys.argv[1], encoding='utf-8') as source:
+    catalog = json.load(source)
+model, alias = sys.argv[2:]
+assert model != alias and isinstance(catalog['models'], list)
+original = [item for item in catalog['models'] if item['slug'] == model]
+assert len(original) == 1 and not any(item['slug'] == alias for item in catalog['models'])
+continuation = copy.deepcopy(original[0])
+continuation.update(slug=alias, display_name='Synthetic native continuation fixture',
+    description='Private loopback protocol fixture; not an available provider model.')
+catalog['models'].append(continuation)
+sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
+    separators=(',', ':')).encode('utf-8'))
+`, catalog, MODEL, CONTINUATION_MODEL], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const continuationCatalogRoot = path.join(root, 'synthetic-continuation-model')
+    fs.mkdirSync(continuationCatalogRoot, { mode: 0o700 })
+    const continuationCatalog = path.join(continuationCatalogRoot, 'model-catalog.json')
+    fs.writeFileSync(continuationCatalog, fixtureCatalog, { flag: 'wx', mode: 0o400 })
 
     phase = 'loopback_provider'
     server = http.createServer(async (request, response) => {
@@ -436,15 +515,25 @@ test('native managed roots retain commands while another Goal continues and pers
           chunks.push(Buffer.from(chunk))
         }
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as WireObject
-        assert.equal(body.model, MODEL)
         assert.ok(Array.isArray(body.input))
         const serialized = JSON.stringify(body.input)
         const matches = participants.filter(participant => serialized.includes(participant.marker))
         assert.equal(matches.length, 1, 'provider request did not identify one isolated participant')
         const participant = matches[0]!
+        assert.equal(body.model, participant.expectedModel)
         assert.equal(participant.boundary.bindingFinished, true)
         const sequence = ++participant.requests
         assert.ok(sequence <= 32, 'unexpected native continuation count')
+        if (participant.label === 'investigation' && sequence === 1) {
+          const wireEffort = object(body.reasoning).effort
+          assert.ok(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(wireEffort))
+          t.diagnostic(JSON.stringify({ phase: 'original_provider_policy', model: body.model,
+            configuredNativeEffort: participant.boundaryOptions.goalPolicy!.reasoningEffort,
+            providerWireEffort: wireEffort, catalogSha256,
+            limitation: 'Pinned source/catalog expects native ultra to map to provider medium; this is not provider ultra.' }))
+          assert.equal(wireEffort, expectedPinnedWireEffort, 'pinned catalog/native effort mapping changed')
+          participant.originalProviderEffort = wireEffort
+        }
         if (participant.label === 'calculation' || participant.label === 'successor') {
           const plan = calculationPlans.get(participant.label)
           assert.ok(plan, 'calculation source was not registered before native launch')
@@ -525,6 +614,44 @@ test('native managed roots retain commands while another Goal continues and pers
           }
           assert.equal(sequence, 5)
           assert.ok(serialized.includes(HELD_INPUT.text), 'released inference used a stale prompt without the held owner input')
+          const continuation = participant.modelContinuation
+          assert.ok(continuation, 'continued inference did not use the selected fixture policy')
+          assert.equal(body.model, CONTINUATION_MODEL)
+          assert.equal(participant.originalProviderEffort, expectedPinnedWireEffort)
+          const resumedWireEffort = object(body.reasoning).effort
+          assert.ok(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(resumedWireEffort))
+          t.diagnostic(JSON.stringify({ phase: 'resumed_provider_policy', model: body.model,
+            configuredNativeEffort: participant.boundaryOptions.goalPolicy!.reasoningEffort,
+            reportedNativeEfforts: participant.boundary.resumedReasoningEfforts,
+            originalProviderWireEffort: participant.originalProviderEffort,
+            providerWireEffort: resumedWireEffort, catalogSha256,
+            limitation: 'Comparing wire mapping only; actual future-model effort semantics remain unqualified.' }))
+          assert.equal(resumedWireEffort, participant.originalProviderEffort,
+            'model continuation changed the actual provider wire effort')
+          const developerItems = body.input.filter((item: WireObject) => item.role === 'developer')
+          const developerMessages = developerItems
+            .map((item: WireObject) => (Array.isArray(item.content)
+              ? item.content.map((content: WireObject) => content.text ?? '') : [item.content ?? '']).join('\n'))
+          const developerText = developerMessages.join('\n')
+          const modelSwitchMessages = developerMessages.filter((text: string) =>
+            text.trim().startsWith('<model_switch>') && text.trim().endsWith('</model_switch>'))
+          const completeModelSwitchItems = developerItems.filter((item: WireObject) =>
+            Array.isArray(item.content) && item.content.length === 1 &&
+            item.content[0].type === 'input_text' && item.content[0].text === expectedModelSwitch)
+          t.diagnostic(JSON.stringify({ phase: 'resumed_developer_policy',
+            customClarificationPresent: developerText.includes(continuation.developerClarification),
+            developerMessageCount: developerMessages.length,
+            separateDeveloperModelSwitchPresent: modelSwitchMessages.length > 0,
+            separateDeveloperModelSwitchCount: modelSwitchMessages.length,
+            completeCurrentModelInstructionsPresent: completeModelSwitchItems.length === 1,
+            completeCurrentModelInstructionsCount: completeModelSwitchItems.length,
+            expectedModelSwitchBytes: Buffer.byteLength(expectedModelSwitch), expectedModelSwitchSha256 }))
+          assert.equal(modelSwitchMessages.length, 1, 'model change did not produce one separate native developer message')
+          assert.equal(completeModelSwitchItems.length, 1,
+            'first resumed provider payload omitted the complete current model instructions at developer authority')
+          assert.equal(JSON.stringify(participant.request), continuation.originalRequestBytes,
+            'model continuation mutated the original saved request')
+          continuation.payloadVerified = true
           // Fence the next continuation before returning this bounded response.
           assert.equal((await participant.boundary.holdManagedParticipant(participant.identity!.threadId)).held, true)
           writeResponse(response, message('investigation-held-input-consumed-final'), `${participant.label}-${sequence}`)
@@ -572,6 +699,7 @@ test('native managed roots retain commands while another Goal continues and pers
       const marker = `MANAGED_NATIVE_PARTICIPANT_${label.toUpperCase()}`
       const participant = { label, marker, workspace, identity: null, commandScope: null, bindingRelease: gate(),
         providerGate: gate(), finalReplyGate: gate(), commandProbeRelease: gate(), requests: 0, probeCalls: 0,
+        expectedModel: MODEL, originalProviderEffort: null, modelContinuation: null,
         registrationAdmissionVerified: false, commandSourceVerified: false,
         codeModeCellId: null, codeModeInitialOutput: '',
         activeTurns: new Set<string>(), completedTurns: new Set<string>(), terminalTurns: [], nativeVersion: null,
@@ -728,7 +856,7 @@ test('native managed roots retain commands while another Goal continues and pers
       participant.request = {
         executionId: `native-fixture-${label}`, mode: boundedParticipant(label) ? 'turn' : 'goal',
         objective: `${marker}: exercise the exact fixture assignment until it is explicitly parked.`,
-        developerInstructions: `${marker}. Credentialless native transport qualification only; no mathematical or production effect is requested.`,
+        developerInstructions: `${marker}. Credentialless native transport qualification only; no mathematical or production effect is requested. ${HISTORICAL_MODEL_POLICY}`,
         // These are the current exact hierarchy carriers, not old native role TOMLs.
         instructionHierarchy: { authorityRoot,
           targetPath: boundedParticipant(label) ? authorityRoot : path.join(authorityRoot, 'executive', label) },
@@ -982,6 +1110,7 @@ test('native managed roots retain commands while another Goal continues and pers
     assert.equal(beforePhysicalClose.commandCoverage, 'connection_lifetime')
     assert.deepEqual(beforePhysicalClose.commands, [])
     const originalGoal = structuredClone(beforePhysicalClose.goal)
+    const originalRequestBytes = JSON.stringify(investigation.request)
     const originalHistory = await pages(investigation)
     assert.ok(originalHistory.length > 0)
     await investigation.boundary.assertRetainedUnarchived(originalIdentity.threadId)
@@ -1008,8 +1137,29 @@ test('native managed roots retain commands while another Goal continues and pers
       commands: beforePhysicalClose.commands,
     }
     investigation.bindingRelease = gate()
-    investigation.boundary = new ObservedNativeBoundary(native, investigation.workspace, investigation.boundaryOptions)
-    const recovered = investigation.boundary.recoverManagedParticipant(originalIdentity.threadId, investigation.request, t.signal)
+    const effectiveRequest = effectiveParticipantModelRequest(investigation.request, {
+      expectedModelProvider: 'openai', expectedModel: CONTINUATION_MODEL, reasoningEffort: 'ultra',
+    }) as ManagedParticipantRequest
+    assert.notEqual(effectiveRequest, investigation.request)
+    assert.equal(JSON.stringify(investigation.request), originalRequestBytes)
+    assert.equal(effectiveRequest.developerInstructions.startsWith(investigation.request.developerInstructions), true)
+    const developerClarification = effectiveRequest.developerInstructions
+      .slice(investigation.request.developerInstructions.length).trim()
+    assert.ok(developerClarification.includes(CONTINUATION_MODEL))
+    assert.ok(developerClarification.includes('openai'))
+    assert.ok(developerClarification.includes('ultra'))
+    assert.deepEqual({ ...effectiveRequest, developerInstructions: investigation.request.developerInstructions }, investigation.request)
+    investigation.expectedModel = CONTINUATION_MODEL
+    investigation.modelContinuation = { originalRequestBytes, developerClarification, payloadVerified: false }
+    const continuationOptions: CodexAppServerBoundaryOptions = { ...investigation.boundaryOptions,
+      goalPolicy: { ...investigation.boundaryOptions.goalPolicy!, expectedModel: CONTINUATION_MODEL,
+        modelCatalogPath: continuationCatalog,
+        readOnlyRoots: [...investigation.boundaryOptions.goalPolicy!.readOnlyRoots!, continuationCatalogRoot] } }
+    assert.ok(continuationOptions.goalPolicy?.readOnlyRoots)
+    const effectiveDeveloperInstructions = resolveGoalEpochInstructions(effectiveRequest,
+      continuationOptions.goalPolicy.readOnlyRoots).developerInstructions
+    investigation.boundary = new ObservedNativeBoundary(native, investigation.workspace, continuationOptions)
+    const recovered = investigation.boundary.recoverManagedParticipant(originalIdentity.threadId, effectiveRequest, t.signal)
     let recoveryError: unknown
     void recovered.catch(error => { recoveryError = error })
     await until(() => {
@@ -1039,10 +1189,13 @@ test('native managed roots retain commands while another Goal continues and pers
     await investigation.boundary.assertRetainedUnarchived(originalIdentity.threadId)
     assert.equal(investigation.requests, requestsBeforeClose, 'held recovery must not admit inference')
     assert.equal(investigation.boundary.methods.filter(method => method === 'thread/resume').length, 1)
+    assert.deepEqual(investigation.boundary.resumes, [{ model: CONTINUATION_MODEL,
+      modelProvider: 'openai', developerInstructions: effectiveDeveloperInstructions }])
+    assert.equal(JSON.stringify(investigation.request), originalRequestBytes)
     assert.equal(investigation.boundary.methods.some(method =>
       ['thread/start', 'thread/inject_items', 'turn/start', 'thread/goal/set'].includes(method)), false)
     assert.equal(investigation.boundary.controlActions.includes('release'), false)
-    t.diagnostic('Real native parked investigation survived physical AppServer closure; a fresh boundary recovered the same unarchived thread, unchanged Goal and original history under held admission, with actual prior Session closure proof and no initial-context replay or inference.')
+    t.diagnostic('Real native parked investigation survived physical AppServer closure; a fresh boundary recovered the same unarchived thread, unchanged Goal, saved request and original history under held admission with a distinct synthetic same-provider model and current developer policy, actual prior Session closure proof and no initial-context replay or inference.')
 
     phase = 'canonical_held_owner_input'
     const inputMethods = investigation.boundary.methods.length
@@ -1089,14 +1242,22 @@ test('native managed roots retain commands while another Goal continues and pers
     assert.equal(investigation.requests, inputRequests, 'canonical reconciliation admitted cognition')
     assert.equal(investigation.boundary.controlActions.filter(action => action === 'release').length, inputReleases,
       'canonical owner input temporarily released cognition admission')
-    await investigation.boundary.resumeManagedParticipant(investigation.identity!.threadId, investigation.request, t.signal)
+    await investigation.boundary.resumeManagedParticipant(investigation.identity!.threadId, effectiveRequest, t.signal)
     await until(async () => investigation.requests === 5 && safelyHeld(await state(investigation)))
+    assert.equal(investigation.modelContinuation.payloadVerified, true)
+    assert.ok(investigation.boundary.resumedReasoningEfforts.length > 0)
+    assert.equal(investigation.boundary.resumedReasoningEfforts.every(effort => effort === 'ultra'), true)
+    assert.equal(JSON.stringify(investigation.request), originalRequestBytes)
+    assert.equal(investigation.boundary.resumes.every(resume => resume.model === CONTINUATION_MODEL &&
+      resume.modelProvider === 'openai' && resume.developerInstructions === effectiveDeveloperInstructions), true)
     assert.equal((await investigation.boundary.parkManagedParticipant(investigation.identity!.threadId, 'operator_stop')).state, 'parked')
     assert.equal((await investigation.boundary.retireManagedParticipant(investigation.identity!.threadId)).state, 'retired')
     assert.equal(investigation.boundary.methods.includes('thread/inject_items'), false,
       'continuation after held recovery must not replay the original initial context')
     assert.deepEqual((await pages(investigation)).slice(0, originalHistory.length), originalHistory)
+    assert.equal(fs.readFileSync(catalog).equals(catalogBytes), true, 'fixture changed the original pinned model catalog')
     await investigation.boundary.assertRetainedUnarchived(originalIdentity.threadId)
+    t.diagnostic('The first resumed loopback payload selected the synthetic model with unchanged observed provider medium effort, while native configuration/readback remained ultra, and carried the native developer model-switch message with complete current catalog instructions. The custom clarification remains a configuration/full-context input; ordinary retained-history delivery is not claimed. Original request bytes, history prefix, thread/execution identity and paused-to-held custody were retained. This is protocol evidence, not provider ultra or actual future-model/effort acceptance.')
 
     phase = 'bounded_helper'
     const helper = create('helper')

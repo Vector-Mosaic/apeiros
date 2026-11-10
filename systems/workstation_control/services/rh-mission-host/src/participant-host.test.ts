@@ -17,6 +17,7 @@ import { ParticipantCommunications, ParticipantRecordDirectory, participantDiges
   type ParticipantCommunication, type ParticipantCommunicationOwners } from './participant-communications.js'
 import { ParticipantControl } from './participant-control.js'
 import { participantInstructionLayout, resolveParticipantInstructions } from './participant-instructions.js'
+import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantCalculations, type CalculationOwners } from './participant-calculations.js'
 import { createParticipantCalculationStop } from './participant-runtime.js'
@@ -24,6 +25,46 @@ import type { ParticipantDirectionCustody, ParticipantDirectionRecord } from './
 
 type Row = { record_kind: string; record_id: string; revision: number; payload_digest: string; document: JsonObject }
 const row = (kind: string, id: string, document: JsonObject): Row => ({ record_kind: kind, record_id: id, revision: 1, payload_digest: 'a'.repeat(64), document: { record_id: id, ...document } })
+
+function currentMissionSnapshot(): JsonObject {
+  const purpose = { objective: 'Exact fixture mathematical objective', proof_standard: 'Preserve proof qualifications.',
+    non_goals: [], closeout_conditions: { strategy_mission_continuation: 'closeout', semantic_effect: 'Record the exact final Strategy.' } }
+  const executionPolicy = { provider: 'openai', model: 'gpt-6-astra', reasoning_effort: 'ultra', model_fallback: false,
+    baseline_capabilities: ['rh_mission', 'shell', 'web_search', 'native_delegation'],
+    selected_capabilities: { local_roots: [], mcp_servers: [], apps: [], browser: null },
+    network: { public_egress: true, secretless: true, credential_inheritance: false,
+      denied_destinations: ['loopback', 'private_internal', 'link_local', 'cloud_metadata'] },
+    filesystem: { release_access: 'read_only', goal_workspace: 'fresh_private_writable', protected_credentials_access: 'denied' },
+    automatic_installation: false }
+  const strategy = { mission_continuation: 'continue', integrated_comparison: 'Retain the exact fixture comparison.', formal_requests: [] }
+  return {
+    schema_version: 'mathematical_research.mission_host_snapshot.v4',
+    authorization_cut: { project_commit: 7, current_root_digest: 'a'.repeat(64), transition_head_digest: null, canonical_authority_digest: 'c'.repeat(64) },
+    current_state: {
+      schema_version: 'mathematical_research.mission_host_current_state.v2', project_id: 'project.riemann_hypothesis', mission_id: 'mission', observed_project_commit: 7,
+      mission: { reference: { kind: 'mission', identity: 'mission', revision: 1, payload_sha256: 'a'.repeat(64) },
+        summary: { lifecycle: 'active', effective: true, autonomous: true, fence_reason: null, fenced_at: null,
+          strategy_ids: ['strategy.fixture'], purpose, execution_policy: executionPolicy, scientific_context_id: null } },
+      strategy: { reference: { kind: 'strategy', identity: 'strategy.fixture', revision: 1, payload_sha256: 'd'.repeat(64) }, summary: strategy },
+      checkpoint: null, latest_executive_epoch: null, open_candidate_a1: [], admitted_result: null,
+      canonical_authority: { source_commit: 'a'.repeat(40), canonical_state_sha256: 'b'.repeat(64), canonical_authority_digest: 'c'.repeat(64) },
+    },
+    executive_orientation: {
+      schema_version: 'mathematical_research.executive_orientation.v3',
+      target: { target: 'riemann_hypothesis', statement: 'Every nontrivial zero of the Riemann zeta function has real part one half.', canonical_status: 'open' },
+      mission: { handle: 'mission:mission@1', lifecycle: 'active', effective: true, autonomous: true, purpose, scientific_context_id: null },
+      current_strategy: { handle: 'strategy:strategy.fixture@1', ...strategy, causal_inputs: [], serious_opportunities: [], selected_bets: [], attention_actions: [],
+        context_treatment: [], creativity_treatment: [], reconsideration_conditions: [], reversal_conditions: [], revival_conditions: [], owner_refs: [] },
+      scientific_context: { state: 'unbound', binding: null, root_reference: null, purpose: null, question: null,
+        known_omissions: [], restricted_uses: [], restrictions: [], independence_treatment: null, treatments: [], source_changes: [], unavailable: [] },
+      continuity: { checkpoint: null, mission_relation_to_checkpoint: 'no_checkpoint', strategy_relation_to_checkpoint: 'no_checkpoint',
+        mission_strategy_changes_since_checkpoint: { state: 'no_checkpoint', counts_by_kind: {}, retrieve_call: null },
+        checkpoint_attention: { unresolved_pointer_count: 0, retrieve_call: null } },
+      proof_attention: { open_candidate_a1: [], admitted_result: null }, formal_attention: [],
+      retrieval: { usage_call: { operation: 'usage', input: { for_operation: 'retrieve' } }, available_modes: ['read'], recommended_calls: [] },
+    },
+  }
+}
 
 function nativeState(id: string, request: ManagedParticipantRequest): ManagedParticipantState {
   const threadId = `thread-${id}`
@@ -38,7 +79,8 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
   calculationStop?: (host: ParticipantMissionHost, directory: string) => ParticipantToolOwners['stopCalculations']) {
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-participant-coordinator-'))
   const config = { runtimeDir: directory, statePath: path.join(directory, 'legacy.json'), goalsRoot: path.join(directory, 'goals'),
-    repoRoot: path.join(directory, 'release'), missionId: 'mission', pollIntervalMs: 10 } as MissionHostConfig
+    repoRoot: path.join(directory, 'release'), projectId: 'project.riemann_hypothesis', missionId: 'mission', pollIntervalMs: 10,
+    expectedModelProvider: 'openai', expectedModel: 'gpt-6-astra', reasoningEffort: 'ultra' } as MissionHostConfig
   const operations = ['retrieve', 'record_context', 'interpret_material', 'checkpoint']
   config.missionModelProjection = {
     semanticRequestSchemaVersion: 'mathematical_research.mission_semantic_request.v1',
@@ -63,6 +105,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
   const callbacks = new Map<string, ParticipantBoundaryCallbacks>()
   const live = new Map<string, ManagedParticipantState>()
   const calls: Array<{ operation: string; execution: string }> = []
+  const nativeRequests: Array<{ operation: 'start' | 'recover' | 'resume' | 'find'; request: ManagedParticipantRequest }> = []
   const directionDeliveries = new Map<string, JsonObject>()
   const bound = new Set<string>()
   const restoredCustodies = new Map<string, Array<{ threadId: string; closed: ParticipantClosedNativeCustody[]; priorCustodyId: string | null }>>()
@@ -71,6 +114,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
   let semanticCalls = 0
   let semanticFailure = false
   const bridge = {
+    hostSnapshot: async () => currentMissionSnapshot(),
     admitParticipantRuntime: async () => ({ status: 'admitted', mission_id: 'mission', writer_epoch: 2,
       writer_owner: 'mission-runtime:mission', writer_creation_basis: 'same-principal-continuation',
       project_commit: 7, current_root_digest: 'a'.repeat(64), canonical_authority_digest: 'b'.repeat(64) }),
@@ -106,6 +150,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       restoredCustodies.set(id, original)
     },
     startManagedParticipant: async (request: ManagedParticipantRequest) => {
+      nativeRequests.push({ operation: 'start', request: structuredClone(request) })
       assert.equal(request.executionId, id)
       live.set(id, nativeState(id, request))
       bound.add(id)
@@ -119,6 +164,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       return identity
     },
     recoverManagedParticipant: async (threadId: string, request: ManagedParticipantRequest) => {
+      nativeRequests.push({ operation: 'recover', request: structuredClone(request) })
       calls.push({ operation: 'recover-native', execution: id })
       const before = nativeFaults.get(id)?.beforeRecoveryBinding
       if (before) throw before
@@ -132,6 +178,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       return live.get(id)!
     },
     resumeManagedParticipant: async (threadId: string, request: ManagedParticipantRequest) => {
+      nativeRequests.push({ operation: 'resume', request: structuredClone(request) })
       bound.add(id)
       await callback.onManagedParticipantIdentityMaterialized({ threadId, executionId: id, custodyId: `custody-${id}`, mode: request.mode, workspaceRoot: request.environments![0]!.cwd, activation: 'resume', objective: request.objective })
       const previous = live.get(id)!
@@ -140,7 +187,10 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       calls.push({ operation: 'activate', execution: id })
       return { threadId, executionId: id, mode: request.mode }
     },
-    findMaterializedManagedParticipant: async () => null,
+    findMaterializedManagedParticipant: async (request: ManagedParticipantRequest) => {
+      nativeRequests.push({ operation: 'find', request: structuredClone(request) })
+      return null
+    },
     readManagedParticipantState: async () => {
       assert.equal(bound.has(id), true, 'native read requires this boundary to own the managed participant')
       const previous = live.get(id)!
@@ -207,7 +257,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     const deadline = Date.now() + 3000
     while (!predicate()) { if (Date.now() >= deadline) throw new Error('fixture state did not arrive'); await new Promise(resolve => setTimeout(resolve, 5)) }
   }
-  return { directory, config, store, rows, callbacks, live, calls, bound, nativeFaults, directionDeliveries, restoredCustodies, bridge, host, createHost, add, waitFor,
+  return { directory, config, store, rows, callbacks, live, calls, nativeRequests, bound, nativeFaults, directionDeliveries, restoredCustodies, bridge, host, createHost, add, waitFor,
     get semanticCalls() { return semanticCalls }, loseSemanticReply() { semanticFailure = true },
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
@@ -286,14 +336,16 @@ test('absent Goal repair refuses missing original scientific context', async () 
   } finally { await h.cleanup() }
 })
 
-test('runtime admission precedes organization recovery and repeats only for a new Host without resuming paused work', async () => {
+test('current policy validation precedes runtime admission and organization recovery without resuming paused work', async () => {
   const h = await harness(async callback => callback(), async callback => callback(), () => true)
   let releaseAdmission!: () => void
   const admissionGate = new Promise<void>(resolve => { releaseAdmission = resolve })
   const originalAdmission = h.bridge.admitParticipantRuntime.bind(h.bridge)
   const originalRead = h.bridge.readOrganization.bind(h.bridge)
+  const originalSnapshot = h.bridge.hostSnapshot.bind(h.bridge)
   const events: string[] = []
   let initializing: Promise<void> | null = null
+  h.bridge.hostSnapshot = async (...args) => { events.push('policy-read'); return originalSnapshot(...args) }
   h.bridge.admitParticipantRuntime = async () => {
     events.push('admission-enter')
     await admissionGate
@@ -306,22 +358,98 @@ test('runtime admission precedes organization recovery and repeats only for a ne
     const retained = h.store.snapshot()
     initializing = h.host.initialize()
     await h.waitFor(() => events.includes('admission-enter'))
-    assert.deepEqual(events, ['mission-read', 'admission-enter'])
+    assert.deepEqual(events, ['policy-read', 'mission-read', 'admission-enter'])
     assert.equal(h.callbacks.size, 0)
     assert.deepEqual(h.calls, [])
     releaseAdmission()
     await initializing
     await h.host.initialize()
-    assert.deepEqual(events, ['mission-read', 'admission-enter', 'admission-complete', 'organization-read'])
+    assert.deepEqual(events, ['policy-read', 'mission-read', 'admission-enter', 'admission-complete', 'organization-read'])
     assert.deepEqual(h.store.snapshot(), retained)
     const successor = h.createHost()
     await successor.initialize()
-    assert.deepEqual(events, ['mission-read', 'admission-enter', 'admission-complete', 'organization-read',
-      'mission-read', 'admission-enter', 'admission-complete', 'organization-read'])
+    assert.deepEqual(events, ['policy-read', 'mission-read', 'admission-enter', 'admission-complete', 'organization-read',
+      'policy-read', 'mission-read', 'admission-enter', 'admission-complete', 'organization-read'])
     assert.deepEqual(h.store.snapshot(), retained)
     assert.deepEqual(h.calls, [])
     assert.equal(h.callbacks.size, 0)
   } finally { releaseAdmission(); await initializing?.catch(() => undefined); await h.cleanup() }
+})
+
+test('retained Mission policy mismatch refuses admission and native recovery without rewriting requests', async () => {
+  for (const field of ['provider', 'model', 'reasoning_effort'] as const) {
+    const h = await harness()
+    let admissions = 0
+    const originalAdmission = h.bridge.admitParticipantRuntime.bind(h.bridge)
+    h.bridge.admitParticipantRuntime = async (...args) => { admissions++; return originalAdmission(...args) }
+    h.bridge.hostSnapshot = async () => {
+      const snapshot = currentMissionSnapshot()
+      const state = snapshot.current_state as JsonObject
+      const summary = (state.mission as JsonObject).summary as JsonObject
+      ;(summary.execution_policy as JsonObject)[field] = 'different-selection'
+      return snapshot
+    }
+    try {
+      await h.add('root', 'mission.role1', 'role1')
+      const retained = h.store.snapshot()
+      await assert.rejects(h.host.initialize(), /execution policy is incompatible/)
+      assert.equal(admissions, 0)
+      assert.equal(h.callbacks.size, 0)
+      assert.deepEqual(h.nativeRequests, [])
+      assert.deepEqual(h.calls, [])
+      assert.deepEqual(h.store.snapshot(), retained)
+    } finally { await h.cleanup() }
+  }
+})
+
+test('cold recovery and later same-boundary resume use one current-policy clarification without changing retained requests', async () => {
+  let blocked = true
+  const h = await harness(async callback => callback(), async callback => callback(), () => blocked)
+  const privateHost = h.host as unknown as {
+    boundaries: Map<string, ParticipantNativeExecution>
+    startExecution(execution: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+    resumeExistingExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void>
+  }
+  try {
+    await h.add('root', 'mission.role1', 'role1')
+    const original = structuredClone(h.store.snapshot().executions.root!.request)
+    await h.host.initialize()
+    await privateHost.startExecution(h.store.snapshot().executions.root!, true, true)
+    assert.deepEqual(h.nativeRequests.map(item => item.operation), ['recover'])
+    assert.deepEqual(h.nativeRequests[0]!.request, effectiveParticipantModelRequest(original, h.config))
+    assert.deepEqual(h.store.snapshot().executions.root!.request, original)
+    blocked = false
+    await privateHost.resumeExistingExecution(h.store.snapshot().executions.root!, privateHost.boundaries.get('root')!)
+    assert.deepEqual(h.nativeRequests.map(item => item.operation), ['recover', 'resume'])
+    assert.deepEqual(h.nativeRequests[1]!.request, h.nativeRequests[0]!.request)
+    assert.deepEqual(h.store.snapshot().executions.root!.request, original)
+  } finally { await h.cleanup() }
+})
+
+test('fresh starts, uncertain initial lookup and their retained resumes preserve the exact original native request', async () => {
+  for (const recoverUncertain of [false, true]) {
+    const h = await harness()
+    const privateHost = h.host as unknown as {
+      boundaries: Map<string, ParticipantNativeExecution>
+      startExecution(execution: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
+      resumeExistingExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void>
+    }
+    try {
+      await h.add('root', 'mission.role1', 'role1')
+      await h.store.update(state => { state.executions.root = { ...state.executions.root!, nativeThreadId: null, phase: 'dispatch_authorized' } })
+      const original = structuredClone(h.store.snapshot().executions.root!.request)
+      h.rows.get('responsibility:mission.role1')!.document.mandate = original.objective
+      await h.host.initialize()
+      await privateHost.startExecution(h.store.snapshot().executions.root!, recoverUncertain, false)
+      assert.deepEqual(h.nativeRequests.map(item => item.operation), recoverUncertain ? ['find', 'start'] : ['start'])
+      assert.ok(h.nativeRequests.every(item => JSON.stringify(item.request) === JSON.stringify(original)))
+      const previous = h.live.get('root')!
+      h.live.set('root', { ...previous, lifecycle: 'parking', goal: { ...previous.goal!, status: 'paused' }, control: { ...previous.control!, held: true } })
+      await privateHost.resumeExistingExecution(h.store.snapshot().executions.root!, privateHost.boundaries.get('root')!)
+      assert.ok(h.nativeRequests.every(item => JSON.stringify(item.request) === JSON.stringify(original)))
+      assert.deepEqual(h.store.snapshot().executions.root!.request, original)
+    } finally { await h.cleanup() }
+  }
 })
 
 test('failed runtime admission stops before bootstrap, recovery or native launch and preserves the original bootstrap identity', async () => {

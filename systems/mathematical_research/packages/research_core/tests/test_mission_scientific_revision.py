@@ -110,18 +110,23 @@ class StoppedScientificContextRevisionTests(unittest.TestCase):
                     self._revise(**overrides)
                 self.assertEqual(self._tables(), before)
 
-    def test_foreign_principal_and_live_epoch_cannot_claim_stopped_authority(self):
+    def test_foreign_principal_and_active_writer_cannot_claim_stopped_authority(self):
         before = self._tables()
         with mock.patch("research_core.workspace_store.stable_principal_owner_binding", return_value="os-principal:other"):
             with self.assertRaises(StaleWriterError):
                 self._revise()
         self.assertEqual(self._tables(), before)
-        self._authorize()
-        self._quiesce()
+        # This current schema13 fixture admits continuing participant custody;
+        # creating a legacy Executive Epoch here is intentionally unsupported.
+        self.interface.admit_participant_runtime()
         before = self._tables()
-        with self.assertRaisesRegex(StaleCommandError, "authorized or bound"):
-            self._revise(expected_store_cut=self._cut())
-        self.assertEqual(self._tables(), before)
+        self.assertIsNotNone(self.store.read_metadata()["current_writer_epoch"])
+        try:
+            with self.assertRaises(StaleWriterError):
+                self._revise(expected_store_cut=self._cut())
+            self.assertEqual(self._tables(), before)
+        finally:
+            self._quiesce()
 
     def test_release_failure_rolls_back_and_lost_ack_replays_one_closed_claim(self):
         before = self._tables()

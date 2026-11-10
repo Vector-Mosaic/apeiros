@@ -33,6 +33,7 @@ from research_attempt_adapter import (
     AttemptState,
     BrowserCapabilityMode,
     CodexExecProvider,
+    CodexReleaseModelBinding,
     ExecutionFence,
     FormalSessionBinding,
     LocalCapabilityRoot,
@@ -126,6 +127,7 @@ _RELEASE_RECORD_KEYS = frozenset(
 _RELEASE_SERVICE_PACKAGE = "@workstation-control/rh-mission-host"
 _FORMAL_PROVIDER_ID = "codex_exec"
 _FORMAL_PROVIDER_PROFILE = "codex-provider.v2"
+_FORMAL_BOUND_PROVIDER_PROFILE = "codex-provider.v3"
 _FORMAL_MODEL_CATALOG_RELEASE_RELATIVE_PATH = Path(
     "systems/workstation_control/services/rh-mission-host/assets/"
     "codex-model-catalog.0.153.4.json"
@@ -170,6 +172,7 @@ class FormalAttemptRuntimeFacts:
     trusted_mcp_server_ids: tuple[str, ...] = ()
     trusted_app_ids: tuple[str, ...] = ()
     polling_cadence_seconds: float = 0.25
+    model_binding: CodexReleaseModelBinding | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -210,6 +213,12 @@ class FormalAttemptRuntimeFacts:
                 "polling_cadence_seconds must be a positive transport cadence"
             )
         object.__setattr__(self, "polling_cadence_seconds", float(cadence))
+        if self.model_binding is not None:
+            if type(self.model_binding) is not CodexReleaseModelBinding:
+                raise TypeError("formal model binding must be an exact Host-issued release binding")
+            if (self.model_binding.release_root != str(self.release_root)
+                or self.model_binding.release_commit != self.release_commit):
+                raise ValueError("formal model binding belongs to another installed release")
         _require_ordinary_directory(self.release_root, "immutable release root")
         _require_ordinary_directory(self.codex_home, "protected Codex home")
         if not self.codex_executable.is_file():
@@ -730,7 +739,7 @@ def _mission_policy_and_capabilities(
     *,
     authority: DirectExecutiveEpochAuthority | ParticipantAuthority,
     runtime: FormalAttemptRuntimeFacts,
-) -> tuple[str, str, tuple[str, ...], SelectedCapabilities]:
+) -> tuple[str, str, tuple[str, ...], SelectedCapabilities, str]:
     mission_ref = (
         _assert_active_authority(store, authority)
         if type(authority) is ParticipantAuthority else authority.mission_root
@@ -751,6 +760,19 @@ def _mission_policy_and_capabilities(
         }
     )
     policy = contract["execution_policy"]
+    binding = runtime.model_binding
+    if policy.get("schema_version") == 2 and binding is None:
+        raise FormalAttemptBridgeError(
+            "formal_model_profile_missing",
+            "A versioned Mission model requires its installed Host release binding.",
+        )
+    if binding is not None and (policy["model"], policy["reasoning_effort"]) != (
+        binding.model, binding.reasoning_effort,
+    ):
+        raise FormalAttemptBridgeError(
+            "formal_model_profile_mismatch",
+            "Current Mission selection differs from the exact installed Host model profile.",
+        )
     baseline = tuple(
         item for item in policy["baseline_capabilities"] if item != "rh_mission"
     )
@@ -798,7 +820,9 @@ def _mission_policy_and_capabilities(
             else BrowserCapabilityMode.ISOLATED_EPHEMERAL_UNAUTHENTICATED
         ),
     )
-    return str(policy["model"]), str(policy["reasoning_effort"]), baseline, capabilities
+    provider_profile = (_FORMAL_BOUND_PROVIDER_PROFILE if policy.get("schema_version") == 2
+                        else _FORMAL_PROVIDER_PROFILE)
+    return str(policy["model"]), str(policy["reasoning_effort"]), baseline, capabilities, provider_profile
 
 
 def build_formal_attempt_adapter(
@@ -820,8 +844,10 @@ def build_formal_attempt_adapter(
     provider = CodexExecProvider(
         state_root=runtime.state_root / "provider",
         model_catalog_path=(
-            runtime.release_root / _FORMAL_MODEL_CATALOG_RELEASE_RELATIVE_PATH
+            runtime.model_binding.catalog_path if runtime.model_binding is not None
+            else runtime.release_root / _FORMAL_MODEL_CATALOG_RELEASE_RELATIVE_PATH
         ),
+        model_binding=runtime.model_binding,
         executable=str(runtime.codex_executable),
         environment={
             "CODEX_HOME": str(runtime.codex_home),
@@ -978,7 +1004,17 @@ def _attempt_intent(
     attempt_id: str,
     previous_attempt_id: str | None,
     correction_basis: str | None,
+    provider_profile: str = _FORMAL_PROVIDER_PROFILE,
 ) -> AttemptIntent:
+    if provider_profile not in {_FORMAL_PROVIDER_PROFILE, _FORMAL_BOUND_PROVIDER_PROFILE}:
+        raise ValueError("formal Attempt requires one supported versioned provider profile")
+    if provider_profile == _FORMAL_BOUND_PROVIDER_PROFILE and (
+        runtime.model_binding is None or (model_profile, reasoning_effort) != (
+            runtime.model_binding.model, runtime.model_binding.reasoning_effort,
+        )
+    ):
+        raise FormalAttemptBridgeError("formal_model_profile_mismatch",
+                                       "New formal intent must preserve its exact Host model binding.")
     readiness_digest = _domain_digest(
         _ATTEMPT_READINESS_DOMAIN,
         {
@@ -987,6 +1023,9 @@ def _attempt_intent(
             "source_commit": runtime.release_commit,
             "source_digest_sha256": source_digest,
             "correction_basis": correction_basis,
+            **({"model_binding_sha256": _domain_digest("wc.formal_model_binding.v1",
+                    runtime.model_binding.as_dict())}
+               if provider_profile == _FORMAL_BOUND_PROVIDER_PROFILE else {}),
             "context_files": [
                 {
                     "logical_name": item.logical_name,
@@ -1016,7 +1055,7 @@ def _attempt_intent(
         source_commit=runtime.release_commit,
         source_digest=source_digest,
         provider_id=_FORMAL_PROVIDER_ID,
-        provider_profile=_FORMAL_PROVIDER_PROFILE,
+        provider_profile=provider_profile,
         model_profile=model_profile,
         reasoning_effort=reasoning_effort,
         resource_request=ResourceRequest(),
@@ -1184,7 +1223,7 @@ def execute_formal_attempt_operation(
             session=genesis,
             package_root=package_root,
         )
-        model_profile, reasoning_effort, baseline, selected_capabilities = (
+        model_profile, reasoning_effort, baseline, selected_capabilities, provider_profile = (
             _mission_policy_and_capabilities(
                 store,
                 authority=authority,
@@ -1202,6 +1241,7 @@ def execute_formal_attempt_operation(
             attachments=attachments,
             model_profile=model_profile,
             reasoning_effort=reasoning_effort,
+            provider_profile=provider_profile,
             baseline_capabilities=baseline,
             selected_capabilities=selected_capabilities,
             attempt_id=attempt_id,

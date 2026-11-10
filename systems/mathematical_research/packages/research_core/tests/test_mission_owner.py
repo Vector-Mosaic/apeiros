@@ -16,6 +16,7 @@ from research_core.mission_owner import (  # noqa: E402
     MissionOwnerError,
     direct_mission_astra_successor,
     direct_mission_fence_successor,
+    direct_mission_model_policy_successor,
     direct_mission_reauthorization_successor,
     direct_mission_scientific_context_successor,
     successor_mission_contract,
@@ -29,6 +30,7 @@ class MissionOwnerTests(unittest.TestCase):
 
         self.assertEqual(contract["execution_policy"]["model"], "gpt-6-astra")
         self.assertEqual(contract["execution_policy"]["reasoning_effort"], "ultra")
+        self.assertNotIn("schema_version", contract["execution_policy"])
         self.assertFalse(contract["execution_policy"]["model_fallback"])
         self.assertEqual(
             contract["execution_policy"]["baseline_capabilities"],
@@ -178,6 +180,158 @@ class MissionOwnerTests(unittest.TestCase):
         ):
             with self.subTest(derive=derive.__name__), self.assertRaises(MissionOwnerError):
                 derive({**source, "unrecognized_history": 16})
+
+
+class ModelPolicySelectionTests(unittest.TestCase):
+    @staticmethod
+    def _mission():
+        return {
+            "mission_id": "mission.rh",
+            "revision": 2,
+            "project_id": "project.rh",
+            "coordination_epoch": "epoch.rh",
+            "authorization_id": "authorization.rh",
+            "control_revision": 3,
+            "lifecycle": "active",
+            "fence_reason": None,
+            "fenced_at": None,
+            "autonomous": True,
+            "effective": True,
+            "strategy_ids": ["strategy.rh"],
+            "scientific_context_id": "science.rh",
+            **deep_thaw(successor_mission_contract()),
+        }
+
+    def test_v2_preserves_explicit_selection_without_catalog_or_default_rewrite(self):
+        contract = deep_thaw(successor_mission_contract())
+        contract["execution_policy"].update({
+            "schema_version": 2, "model": "fixture-model-a", "reasoning_effort": "fixture-effort",
+        })
+        contract["execution_policy"]["selected_capabilities"]["mcp_servers"] = [
+            {"server_id": "fixture-source", "enabled_tools": ["read"]}
+        ]
+        self.assertEqual(deep_thaw(successor_mission_contract(contract)), contract)
+        default = deep_thaw(successor_mission_contract())["execution_policy"]
+        self.assertNotIn("schema_version", default)
+        self.assertEqual((default["model"], default["reasoning_effort"]), ("gpt-6-astra", "ultra"))
+
+    def test_v2_still_requires_exact_provider_containment_and_closed_policy(self):
+        contract = deep_thaw(successor_mission_contract())
+        contract["execution_policy"].update({"schema_version": 2, "model": "fixture-model-a"})
+        for field, value in (
+            ("provider", "another-provider"), ("model_fallback", True),
+            ("automatic_installation", True), ("new_selection_field", "unknown"),
+            ("network", {**contract["execution_policy"]["network"], "secretless": False}),
+            ("filesystem", {**contract["execution_policy"]["filesystem"], "release_access": "writable"}),
+        ):
+            with self.subTest(field=field), self.assertRaises(MissionOwnerError):
+                invalid = deep_thaw(contract)
+                invalid["execution_policy"][field] = value
+                successor_mission_contract(invalid)
+        for version in (None, True, 1, 2.0, "2", 3):
+            with self.subTest(version=version), self.assertRaises(MissionOwnerError):
+                invalid = deep_thaw(contract)
+                invalid["execution_policy"]["schema_version"] = version
+                successor_mission_contract(invalid)
+
+    def test_selection_strings_are_exact_nonempty_and_control_free(self):
+        for field in ("model", "reasoning_effort"):
+            for value in (None, True, 2, [], {}, "", " ", " padded", "padded ",
+                          "bad\tname", "bad\nname", "bad\x00name", "bad\x7fname", "bad\x80name", "bad\x9fname"):
+                with self.subTest(field=field, value=value):
+                    contract = deep_thaw(successor_mission_contract())
+                    contract["execution_policy"].update({"schema_version": 2, field: value})
+                    with self.assertRaises(MissionOwnerError):
+                        successor_mission_contract(contract)
+                    target = {"model": "fixture-model-a", "reasoning_effort": "ultra", field: value}
+                    with self.assertRaises(MissionOwnerError):
+                        direct_mission_model_policy_successor(self._mission(), target_selection=target)
+
+    def test_model_switch_changes_only_version_model_and_control_revision(self):
+        for source_model in ("gpt-5.6-sol", "gpt-6-astra"):
+            with self.subTest(source_model=source_model):
+                mission = self._mission()
+                mission["execution_policy"]["model"] = source_model
+                mission["unresolved_decision_bundle_ceiling"] = 16
+                mission["execution_policy"]["selected_capabilities"]["mcp_servers"] = [
+                    {"server_id": "fixture-source", "enabled_tools": ["read"]}
+                ]
+                before = deep_thaw(mission)
+                selected = direct_mission_model_policy_successor(
+                    mission, target_selection={"model": "fixture-model-a", "reasoning_effort": "ultra"}
+                )
+                expected = deep_thaw(before)
+                expected["execution_policy"].update({"schema_version": 2, "model": "fixture-model-a"})
+                expected["control_revision"] += 1
+                self.assertEqual(deep_thaw(selected), expected)
+                self.assertEqual(mission, before)
+                self.assertEqual(deep_thaw(successor_mission_contract({
+                    "purpose": selected["purpose"], "execution_policy": selected["execution_policy"],
+                })), {"purpose": expected["purpose"], "execution_policy": expected["execution_policy"]})
+
+    def test_switch_preserves_effort_and_rejects_unchanged_tuple_in_both_formats(self):
+        for version in (None, 2):
+            mission = self._mission()
+            if version is not None:
+                mission["execution_policy"]["schema_version"] = version
+            with self.subTest(version=version):
+                with self.assertRaisesRegex(MissionOwnerError, "different selection"):
+                    direct_mission_model_policy_successor(mission, target_selection={
+                        "model": "gpt-6-astra", "reasoning_effort": "ultra",
+                    })
+                with self.assertRaisesRegex(MissionOwnerError, "preserve.*reasoning effort"):
+                    direct_mission_model_policy_successor(mission, target_selection={
+                        "model": "fixture-model-a", "reasoning_effort": "high",
+                    })
+        mission = self._mission()
+        mission["execution_policy"].update({"schema_version": 2, "reasoning_effort": "fixture-effort"})
+        selected = direct_mission_model_policy_successor(mission, target_selection={
+            "model": "fixture-model-a", "reasoning_effort": "fixture-effort",
+        })
+        self.assertEqual(selected["execution_policy"]["reasoning_effort"], "fixture-effort")
+
+    def test_model_switch_normalizes_absent_context_without_inventing_a_binding(self):
+        mission = self._mission()
+        del mission["scientific_context_id"]
+        before = deep_thaw(mission)
+        selected = direct_mission_model_policy_successor(mission, target_selection={
+            "model": "fixture-model-a", "reasoning_effort": "ultra",
+        })
+        expected = deep_thaw(before)
+        expected["scientific_context_id"] = None
+        expected["execution_policy"].update({"schema_version": 2, "model": "fixture-model-a"})
+        expected["control_revision"] += 1
+        self.assertEqual(deep_thaw(selected), expected)
+        self.assertEqual(mission, before)
+        self.assertNotIn("scientific_context_id", mission)
+        self.assertIsNone(selected["scientific_context_id"])
+
+    def test_switch_requires_exact_target_and_effective_unfenced_mission(self):
+        target = {"model": "fixture-model-a", "reasoning_effort": "ultra"}
+        for invalid in (None, [], {}, {"model": "fixture-model-a"},
+                        {**target, "provider": "openai"}, {**target, "schema_version": 2}):
+            with self.subTest(target=invalid), self.assertRaises(MissionOwnerError):
+                direct_mission_model_policy_successor(self._mission(), target_selection=invalid)
+        for field, value in (("lifecycle", "held"), ("effective", False), ("effective", 1),
+                             ("fence_reason", "revoked"), ("fenced_at", "2026-11-10T00:00:00Z")):
+            with self.subTest(field=field), self.assertRaises(MissionOwnerError):
+                mission = self._mission()
+                mission[field] = value
+                direct_mission_model_policy_successor(mission, target_selection=target)
+
+    def test_v2_lifecycle_preserves_policy_and_cannot_enter_historical_astra_migration(self):
+        mission = self._mission()
+        mission["execution_policy"].update({
+            "schema_version": 2, "model": "gpt-5.6-sol", "reasoning_effort": "fixture-effort",
+        })
+        fenced = direct_mission_fence_successor(mission, fenced_at="2026-11-10T00:00:00Z")
+        reauthorized = direct_mission_reauthorization_successor(fenced)
+        self.assertEqual(deep_thaw(reauthorized["execution_policy"]), mission["execution_policy"])
+        for effort in ("ultra", "fixture-effort"):
+            with self.subTest(effort=effort), self.assertRaises(MissionOwnerError):
+                source = deep_thaw(mission)
+                source["execution_policy"]["reasoning_effort"] = effort
+                direct_mission_astra_successor(source)
 
 
 class ScientificContextMissionBindingTests(unittest.TestCase):

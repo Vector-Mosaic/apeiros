@@ -670,7 +670,7 @@ def authorize_scientific_effect(state: OrganizationState, binding: Mapping[str, 
         _fail("mission_scientific_permission_denied", "canonical result permits no further ordinary research")
     if facts["work_disposition"] != "continue":
         _fail("mission_scientific_permission_denied", "substantive publication needs current continuing work")
-    if command_kind in {"fence_mission_revision", "reauthorize_mission_revision", "migrate_mission_model_policy", "checkpoint_executive_epoch"}:
+    if command_kind in {"fence_mission_revision", "reauthorize_mission_revision", "migrate_mission_model_policy", "transition_mission_model_policy", "checkpoint_executive_epoch"}:
         _fail("mission_scientific_permission_denied", "participant authority does not grant operator or old epoch control")
     formal_roles = {"commit_candidate_a1_triage_revision": "candidate_a1_reviewer",
                     "commit_complete_claim_admission_review": "admission_reviewer",

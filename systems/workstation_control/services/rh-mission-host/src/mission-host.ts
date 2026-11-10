@@ -2639,6 +2639,7 @@ export function missionLaunchContract(
   requiredText(purpose.closeout_conditions.semantic_effect, 'Mission closeout semantic_effect')
   if (
     !exactKeys(policy, [
+      ...(policy.schema_version === 2 ? ['schema_version'] : []),
       'provider',
       'model',
       'reasoning_effort',
@@ -2649,6 +2650,7 @@ export function missionLaunchContract(
       'filesystem',
       'automatic_installation',
     ]) ||
+    (policy.schema_version === undefined && (!['gpt-5.6-sol', 'gpt-6-astra'].includes(String(policy.model)) || policy.reasoning_effort !== 'ultra')) ||
     policy.provider !== config.expectedModelProvider ||
     policy.model !== config.expectedModel ||
     policy.reasoning_effort !== config.reasoningEffort ||

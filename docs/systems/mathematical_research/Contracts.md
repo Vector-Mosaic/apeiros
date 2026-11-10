@@ -1290,15 +1290,116 @@ remain distinct effects.
 
 ## Execution-policy contract
 
-New execution selects OpenAI `gpt-6-astra` with reasoning effort `ultra` and no
-model fallback. Historical Sol/ultra contracts retain their exact bytes and
-meaning. An operator-only same-Mission model-policy revision uses the existing
-writer, exact expected Mission head, canonical-authority binding and command
-idempotency. It derives only Sol-to-Astra plus the control-revision increment;
-the operator cannot replace purpose, capabilities, authorization or mathematics.
-No authorized or bound epoch may remain at this transaction boundary. Existing
-formal Attempt intents/results remain their originally bound model on replay.
-The repository supplies no research token budget or hidden stop rule.
+The current creation default remains OpenAI `gpt-6-astra` with reasoning effort
+`ultra` and no fallback. Exact unversioned Sol/ultra and Astra/ultra contracts
+retain their historical meaning and bytes. The older operator-only
+Sol-to-Astra migration retains that exact scope; it does not become a generic
+transition or admit a versioned predecessor. New genesis still uses the
+unversioned Astra contract and rejects a supplied versioned policy.
+
+The separate owner-only model transition derives one immutable revision of the
+same Mission. Its policy explicitly carries `schema_version: 2`; persisted v2
+model and effort selectors remain readable independently of the currently
+installed model catalog. This is historical interpretation, not launch
+admission. The new target must be a different model with the **same provider
+and exact reasoning effort** as its source. Provider remains OpenAI. The
+operator supplies a selection, not a replacement policy, and cannot use this
+operation to change purpose, capabilities, authorization, containment, fallback,
+scientific state, account, budget or concurrency semantics, or to un-fence the
+Mission. The successor changes model, policy-format marker and control revision;
+under the existing Mission successor convention, a historical absent
+`scientific_context_id` also becomes explicit `null`, preserving its unbound
+meaning rather than creating a Context binding. A model choice is not
+automatically selected when a new model appears.
+
+The code-derived contract is owned by
+[`mission_owner.py`](../../../systems/mathematical_research/packages/research_core/research_core/mission_owner.py),
+[`MissionInterface`](../../../systems/mathematical_research/packages/research_core/research_core/mission_interface.py)
+and the existing
+[`WorkspaceStore`](../../../systems/mathematical_research/packages/research_core/research_core/workspace_store.py).
+The owner interface separates read-only validation, transition and read-only
+verification. Each binds the exact source Mission revision and payload digest,
+canonical-authority digest, complete Store cut and target model/effort. The
+first effect requires an effective unfenced Mission, no authorized or bound
+legacy Epoch, and a quiesced root6 Store with no current writer and the same
+principal as its last closed writer. The existing transaction atomically claims
+that principal's temporary writer, records the policy successor and closes the
+writer. No new Store, writer service, table or effect ledger is introduced.
+
+Command identity binds the semantic request and stable principal, independently
+of installed release routing. An exact replay returns the original immutable
+outcome without another writer or revision, even after later work. Selection
+verification is deliberately stricter: it must establish that the original
+target is still the exact current Mission and Store cut, with its writer closed
+and no later writer claim. A historical successful reply alone cannot clear a
+start fence. Read-only validation establishes current eligibility without
+reserving the cut; verification reconciles the exact committed operation.
+
+Workstation Control owns the immutable release profile at
+[`rh-mission-host/assets/model-runtime-profile.v1.json`](../../../systems/workstation_control/services/rh-mission-host/assets/model-runtime-profile.v1.json)
+and its shared
+[`config.ts` validator](../../../systems/workstation_control/services/rh-mission-host/src/config.ts).
+The profile binds provider, model, effort, native CLI version and exact
+release-local catalog path/digest. Its supported read-only wrapper authenticates
+those release inputs and native runtime receipt; it is not a model-acceptance or
+general readiness verdict. The Mission facade binds an effectful target to that
+installed profile through `owner-transition-model-policy`, with separate
+`validate`, `apply_or_verify` and `verify` modes. Actual stopped-service exclusion, the real Host runtime
+lease and crash-convergent paired launch selection remain Workstation Control
+responsibilities. The [Host operating owner](../workstation_control/Operations/remote-host_RH_Mission_Host.md)
+owns the fenced apply-or-verify and verify-only recovery procedure; no provider
+call, service start or research resume is part of the semantic transition.
+
+The Host checks the actual current Mission policy against its release before
+retained participant admission or native recovery. Continued native requests
+carry an effective developer clarification of that checked policy as current
+configuration and full-initial-context input. The original request, opening,
+history and uncertain original effects remain retained. The clarification is
+not a promised retained-context delta: the pinned native runtime can accept that
+configuration while preserving a context reference whose next-turn differences
+omit the ordinary developer override.
+
+For a changed model, retained-path delivery uses the existing native
+`<model_switch>` developer message, including the complete current catalog model
+instructions and its explicit statement that the previous model differs.
+Qualification checks that complete message in the first resumed provider input,
+alongside exact model/provider/effort selection, original history and held
+custody. A matching substring, successful configuration reply or inferred
+comprehension does not replace those observations. No new notice ledger,
+history rewrite or native patch is introduced. Neither effective configuration
+nor the native announcement supplies research-resume authority or overrides an
+independent pause. Existing formal Attempt intents/results keep their original
+model on replay.
+
+The exact Mission effort selector remains `ultra` for the current default.
+Configured/reported native effort and serialized provider effort must be
+reported separately. The current pinned catalog/runtime maps native `ultra` to
+provider `medium`, observed unchanged across original and resumed fixture
+requests. Preserving that existing mapping is not a redefinition of the accepted
+policy, proof of its intended meaning or contract compliance, or a statement
+about overall cognition. Exact model/runtime qualification must address the
+mapping and desired meaning before production use. The combined native
+continuation case remains under qualification; these source contracts do not
+claim that the complete case has passed.
+
+Fresh formal Attempts from a policy-v2 Mission use the separately versioned
+`codex-provider.v3` contract. The installed Mission facade derives the typed
+`CodexReleaseModelBinding` from the same Host profile reader and supplies it as
+trusted `FormalAttemptRuntimeFacts`, never as a model-supplied request field.
+[`mission_attempt_runtime.py`](../../../systems/mathematical_research/packages/research_core/research_core/mission_attempt_runtime.py)
+requires that binding to match the current Mission model/effort and binds it into
+the new immutable Attempt intent. The
+[`Codex provider`](../../../systems/workstation_control/packages/research_attempt_adapter/codex_exec_provider.py)
+uses its exact selected catalog and carries the binding into
+`wc.codex_attempt_worker_request.v2`, under the existing request digest. The
+worker rechecks the exact release/profile/catalog and model/ultra selection;
+it does not introduce a second catalog parser or accept a caller model override.
+Historical `codex-provider.v2` and worker-request-v1 semantics remain exact.
+Recovering an already-issued Attempt retains its original intent/result and
+does not derive a replacement from the new Mission policy or relaunch it.
+
+[Private operational or separate-project material omitted.]
+
 The retained native delegation contract uses a depth-two V1 hierarchy. The root
 creates branch researchers; each researcher may create and directly synthesize
 whatever depth-two leaf-helper portfolio its branch needs. Leaf helpers cannot spawn, the

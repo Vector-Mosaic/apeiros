@@ -121,8 +121,18 @@ capability guidance rather than a wrapper or a second tool manual.
 There is no three-tool semantic ceiling: any number of exact tools can be
 selected across the MCP/app allowlists, and local roots can expose their
 selected capabilities. Each Attempt fixes its Mission-selected OpenAI model
-and `ultra` effort with provider fallback disabled. Current policy selects
-`gpt-6-astra`; historical `gpt-5.6-sol` intents retain their original model.
+and `ultra` effort with provider fallback disabled. Historical
+`codex-provider.v2` intents retain their exact Sol/Astra selection and original
+worker-request-v1 format. A new Mission policy-v2 intent uses
+`codex-provider.v3`: the private Host bridge supplies a typed binding derived
+from the existing installed Host profile reader, and the current Mission tuple
+must match it. The profile and catalog identities travel in worker-request-v2
+under its existing immutable launch digest. Provider and worker recheck exact
+source, model, effort and file digests before fresh execution; they do not
+interpret the catalog independently or accept model-supplied policy parameters.
+Existing launch/result recovery retains its original binding and never requires
+the old model to be selected again or relaunches it. These source mechanisms and
+synthetic fixtures do not qualify a future model or authorize its selection.
 The Codex 0.153.4 configuration retains the runtime's signed-integer
 representational maximum to remove its default
 thread backpressure while retaining the depth-two parentage boundary. This does
@@ -158,7 +168,7 @@ misrepresented as public-secretless containment.
   scratch/output, and denies the protected root;
 - live web search for verified PUBLIC execution;
 - no inherited user config or repository rules;
-- fixed `openai` / `gpt-5.6-sol` / `ultra` with no fallback.
+- the exact bound Mission model with fixed `openai` / `ultra` and no fallback.
 
 The adapter adds no thread, worker, turn, token, output, Context, objective,
 RPC, shutdown, duration, or Attempt limit. Only documented top-level App Server

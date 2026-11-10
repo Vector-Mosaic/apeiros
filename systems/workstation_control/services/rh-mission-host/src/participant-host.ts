@@ -17,6 +17,7 @@ import { MissionBridgeError } from './mission-bridge.js'
 import { missionLaunchContract, modelMissionCall, modelMissionUsage, requireMissionHostSnapshot } from './mission-host.js'
 import { planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantInstructionBindingError, rebindParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
+import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import type { ParticipantNotifications } from './participant-notifications.js'
 import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './participant-directions.js'
 import { ParticipantOperationCustody, ParticipantResultCustody, type ParticipantOperationState } from './participant-results.js'
@@ -233,6 +234,10 @@ export class ParticipantMissionHost {
   private readonly directionsNotDispatchedHere = new Set<string>()
   private missionTerminal: JsonObject | null = null
   private readonly boundaries = new Map<string, ParticipantNativeExecution>()
+  // Only cold-recovered boundaries use a current-policy clarification. Fresh
+  // dispatch and uncertain initial-materialization lookup retain their exact
+  // original request. This mode follows the physical boundary, not history.
+  private readonly modelPolicyRebindings = new Set<string>()
   private readonly work = new Map<string, Promise<void>>()
   private readonly organization = new Map<string, RecordRead>()
   private readonly inertRecoveries = new Set<string>()
@@ -404,6 +409,10 @@ export class ParticipantMissionHost {
     // not authorize native recovery until its actual new reconciliation result
     // is complete; the old pause and original operation replies stay intact.
     for (const execution of this.executions()) await validateParticipantRecoveryReferences(execution, this.operations, this.pages, this.config.repoRoot)
+    // Retained organization also needs current Core/Host policy agreement before
+    // acquiring the semantic writer or opening any participant's native state.
+    const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
+    const contract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
     const mission = await this.bridge.readOrganization({ mode: 'mission_execution' })
     if (mission.mission_id !== this.config.missionId) throw new Error('Runtime admission read belongs to another Mission')
     const closeout = mission.admitted_result !== null && mission.admitted_result !== undefined
@@ -451,9 +460,7 @@ export class ParticipantMissionHost {
     } else if (!closeout && !this.organization.has(`responsibility:${this.config.missionId}.role1`)) {
       if (this.executions().length > 0) throw new Error('Retained executions have lost their shared Mission organization')
       await this.retainLegacyCustody()
-      const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
       this.notifications?.observeScientificState(snapshot.current_state as unknown as JsonObject)
-      const contract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
       const bootstrap = this.state.snapshot().bootstrapOperationId
       const value = await this.bridge.executeOrganizationOperation({
         operation_id: bootstrap, operation: 'bootstrap', input: {
@@ -812,6 +819,7 @@ export class ParticipantMissionHost {
       },
     })
     this.boundaries.set(execution.executionId, boundary)
+    this.modelPolicyRebindings.delete(execution.executionId)
     let boundaryStarted = false
     let preparationStage = 'request_binding'
     try {
@@ -843,18 +851,20 @@ export class ParticipantMissionHost {
         }
         const current = this.lookupExecution(execution.executionId)!
         if (current.nativeThreadId !== null) {
-          const recovered = await boundary.recoverManagedParticipant(current.nativeThreadId, current.request)
+          this.modelPolicyRebindings.add(execution.executionId)
+          const recovered = await boundary.recoverManagedParticipant(current.nativeThreadId, this.nativeRequest(current))
           if (await this.recordNativeCompletion(this.lookupExecution(execution.executionId)!, recovered)) return
           if (inert || this.control?.blocked() || this.stopping || ['stop', 'suspend'].includes(this.disposition(this.lookupExecution(execution.executionId)!))) {
             await this.updateExecution(execution.executionId, { phase: 'suspending', lastNativeState: operationalNativeReadback(recovered) })
             return
           }
           const ready = this.lookupExecution(execution.executionId)!
-          await boundary.resumeManagedParticipant(text(ready.nativeThreadId, 'recovered native identity'), ready.request)
+          await boundary.resumeManagedParticipant(text(ready.nativeThreadId, 'recovered native identity'), this.nativeRequest(ready))
         } else {
           if (inert) {
             await boundary.stop()
             this.boundaries.delete(execution.executionId)
+            this.modelPolicyRebindings.delete(execution.executionId)
             await this.updateExecution(execution.executionId, { phase: 'dispatch_authorized' })
             return
           }
@@ -901,6 +911,7 @@ export class ParticipantMissionHost {
           await boundary.stop()
           if (this.boundaries.get(execution.executionId) !== boundary) throw new Error('Failed recovery boundary binding changed during close')
           this.boundaries.delete(execution.executionId)
+          this.modelPolicyRebindings.delete(execution.executionId)
           marker.boundaryClosed = true
         } catch (closeError) {
           await this.updateExecution(execution.executionId, { failure: { ...failure, native_boundary_closed: false,
@@ -926,6 +937,11 @@ export class ParticipantMissionHost {
     } finally { this.inertRecoveries.delete(execution.executionId) }
   }
 
+  private nativeRequest(execution: ParticipantExecutionRecord): ManagedParticipantRequest {
+    return this.modelPolicyRebindings.has(execution.executionId)
+      ? effectiveParticipantModelRequest(execution.request, this.config) : execution.request
+  }
+
   private resumeExistingExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void> {
     const existing = this.starts.get(execution.executionId)
     if (existing) return existing
@@ -933,7 +949,7 @@ export class ParticipantMissionHost {
       if (this.directionBlocks(execution) || this.stopping || this.requireControl().blocked()) return
       const before = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'resume identity'))
       if (await this.recordNativeCompletion(execution, before)) return
-      await boundary.resumeManagedParticipant(text(execution.nativeThreadId, 'resume identity'), execution.request)
+      await boundary.resumeManagedParticipant(text(execution.nativeThreadId, 'resume identity'), this.nativeRequest(execution))
       const actual = await boundary.readManagedParticipantState(execution.nativeThreadId!)
       if (await this.recordNativeCompletion(execution, actual)) return
       if (actual.freshness === 'fresh' && actual.lifecycle === 'active' && (actual.mode === 'turn' || ['active', 'blocked'].includes(actual.goal?.status ?? ''))) {
@@ -1621,6 +1637,7 @@ export class ParticipantMissionHost {
         await this.updateExecution(execution.executionId, { phase: 'retired', lastNativeState: outcome })
         await this.closeNativeExecution(execution.executionId, boundary)
         this.boundaries.delete(execution.executionId)
+        this.modelPolicyRebindings.delete(execution.executionId)
       } else {
         const state = retirement.participant
         await this.updateExecution(execution.executionId, { phase: state.activeTurnId === null ? 'execution_custody' : 'retiring', lastNativeState: outcome })
@@ -1728,7 +1745,10 @@ export class ParticipantMissionHost {
     await Promise.all([...this.boundaries.entries()].map(async ([id, boundary]) => {
       await boundary.waitForFatalBoundaryFence()
       await this.closeNativeExecution(id, boundary)
-      if (this.boundaries.get(id) === boundary) this.boundaries.delete(id)
+      if (this.boundaries.get(id) === boundary) {
+        this.boundaries.delete(id)
+        this.modelPolicyRebindings.delete(id)
+      }
     }))
     await this.bridge.close?.()
   }

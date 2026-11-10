@@ -469,6 +469,86 @@ position. The actual migration, native provenance, recovery compatibility and
 qualification scope remain owned by the Workspace and recovery implementations;
 source presence alone establishes none of their runtime outcomes.
 
+### Explicit model switching and held continuation
+
+Model choice belongs to the current Mission execution policy. Preparing a
+different installed runtime does not change that policy, and reading an older
+revision must not require that its model remain in the current catalog. The
+[execution-policy contract](Contracts.md#execution-policy-contract) therefore
+keeps exact historical unversioned Sol/Astra contracts and adds an explicitly
+versioned same-Mission successor for a separately selected model. Current
+creation and release defaults remain OpenAI Astra/ultra. The supported
+transition preserves provider and exact reasoning effort; it adds no model
+router, automatic upgrade, fallback or authority to change account, budget,
+concurrency, scientific purpose or proof standards.
+
+The transition uses the existing immutable Mission revision and command
+journal. Exact source head, Store cut, canonical authority and stable-principal
+custody bind the operation. With the Mission unfenced, legacy Epoch authority
+settled and the Store quiesced, the existing transaction temporarily acquires
+the same principal's writer, commits the successor and closes that writer.
+Original-operation replay and current eligibility have distinct meanings:
+replay preserves an earlier result, while release-selection recovery must
+verify that the exact committed target and closed writer remain current.
+There is no new research database, second writer or replacement scientific
+organization. The earlier exact Sol-to-Astra migration retains its historical
+scope through its own owner.
+
+Workstation Control supplies one immutable release-owned model/runtime profile
+and authenticates its actual native runtime and complete catalog record. The
+Host must agree with the actual current Mission policy before admitting a
+retained organization or recovering native participants. The operator couples
+the Core transition to the existing real runtime lease, durable systemd start
+fence and paired launch selection. A partial selection converges from exact
+original state; it cannot invoke the domain mutation again merely because a
+launch file has already changed. These controls coordinate application and
+physical ownership without making the profile an authority over mathematics.
+
+Native continuation preserves the original requests, conversation, Goal,
+assignment, uncertain effects and independent pauses. The Host derives a current
+developer clarification from the checked Mission policy for effective native
+configuration and full initial context; it does not rewrite the earlier opening.
+Configuration acceptance is distinct from delivery into preserved conversation
+context. The pinned native runtime restores its context reference and world-state
+baseline on recovery; its retained-context differences do not emit that ordinary
+developer-configuration override.
+
+The native model-switch owner supplies the retained-path announcement: a changed
+model identity produces a separate developer `<model_switch>` message stating
+that the earlier model differs and carrying the complete current catalog model
+instructions. Actual model/provider/effort bindings remain separately checked;
+the message does not itself enumerate those selectors. Qualification must verify
+the complete first-resumed payload and preserved history and custody, rather than
+equating a configured Host clarification with model-visible delivery. This uses
+the existing native owner without a new notice ledger, history rewrite or native
+patch. Held recovery and explicit research resume remain separate effects.
+
+Mission effort policy, native configuration/readback and provider request effort
+are distinct observations. With the current pinned catalog/runtime, configured
+and reported `ultra` maps to provider `medium`; the observed original and resumed
+requests have the same mapping. This neither redefines `ultra` as `medium` nor
+establishes overall cognition, the intended effort meaning or contract compliance.
+The exact selected model's mapping and desired meaning remain matters for its
+qualification before deployment. Combined native continuation qualification is
+still pending; profile validation and provider-free fixtures establish only
+their bounded properties, not future provider acceptance or scientific
+effectiveness.
+
+Fresh formal Attempts also consume the checked installed model binding. A
+policy-v2 Mission selects the versioned provider/worker contract that preserves
+the exact release, profile, catalog and model/effort in its immutable intent and
+worker request. This trusted runtime input comes from the existing Host profile
+reader, not a scientific agent's model override or a parallel catalog authority.
+The historical provider contract remains readable, and recovery of an existing
+Attempt keeps its original execution intent and result. A model switch neither
+rewrites that Attempt nor authorizes a replacement launch or resolution of an
+unknown effect.
+
+[Testing](Testing.md), [Status](Status.md) and the
+[production continuation plan](Operations/Production_Continuation_Plan.md)
+distinguish prepared support, qualification, installed selection and later
+authorized production effects.
+
 ### Current single-executive runtime and subordinate control
 
 This section describes the retained single-executive implementation and deployed
@@ -2439,10 +2519,11 @@ Attempt.
 
 The implementation contains no repository token, elapsed-time, epoch, worker,
 Attempt, Context, objective, tool, payload, output, cumulative-compute, or
-shutdown research ceiling. Current execution policy fixes `gpt-6-astra` /
-`ultra` with no fallback. Historical Sol/ultra revisions remain exact history,
-and policy or source presence does not establish a successful Astra research
-outcome.
+shutdown research ceiling. The unchanged creation and release default is
+`gpt-6-astra` / `ultra` with no fallback; the
+[explicit model-switch contract](Contracts.md#execution-policy-contract) owns
+any separately selected successor. Historical revisions remain exact history,
+and policy or source presence does not establish a successful research outcome.
 Public egress, hosted search, and local computation run from a secretless
 workspace; credential inheritance, repository writes, inbound access,
 loopback, private/internal, link-local, and cloud-metadata destinations remain

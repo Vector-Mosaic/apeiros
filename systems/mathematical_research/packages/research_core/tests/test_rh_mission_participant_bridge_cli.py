@@ -840,11 +840,11 @@ class ParticipantBridgeCliTests(unittest.TestCase):
         store = SimpleNamespace(prepare_stopped_schema13_transition=prepare, transition_stopped_schema13=transition)
         lease = SimpleNamespace(assert_held=Mock(side_effect=lambda: events.append("lease_rechecked")))
         with patch.object(TOOL, "_read_request", return_value=request) as read, patch.object(
-            TOOL, "_stopped_schema13_store_owner", return_value=(store, lease)
+            TOOL, "_stopped_owner_store", return_value=(store, lease)
         ) as owner:
             self.assertEqual(TOOL._run_owner_stopped_schema13(arguments, STOPPED_OPTIONS, prepare=True), prepared)
         read.assert_called_once_with("/fixture/request.json")
-        owner.assert_called_once_with(STOPPED_OPTIONS, request)
+        owner.assert_called_once_with(STOPPED_OPTIONS, request, label="stopped schema13")
         prepare.assert_called_once_with(mission_id="mission.rh", operation_id="schema13.original", attempt_id="schema13.attempt.original")
         transition.assert_not_called()
         self.assertEqual(events, ["prepared", "lease_rechecked"])
@@ -863,10 +863,10 @@ class ParticipantBridgeCliTests(unittest.TestCase):
                 store = SimpleNamespace(prepare_stopped_schema13_transition=prepare, transition_stopped_schema13=transition)
                 lease = SimpleNamespace(assert_held=Mock())
                 with patch.object(TOOL, "_read_request", return_value=request), patch.object(
-                    TOOL, "_stopped_schema13_store_owner", return_value=(store, lease)
+                    TOOL, "_stopped_owner_store", return_value=(store, lease)
                 ) as owner:
                     self.assertEqual(TOOL._run_owner_stopped_schema13(arguments, STOPPED_OPTIONS, prepare=False), result)
-                owner.assert_called_once_with(STOPPED_OPTIONS, original)
+                owner.assert_called_once_with(STOPPED_OPTIONS, original, label="stopped schema13")
                 transition.assert_called_once_with(request=STOPPED_TRANSITION, mode=mode)
                 prepare.assert_not_called()
                 lease.assert_held.assert_called_once_with()
@@ -892,13 +892,13 @@ class ParticipantBridgeCliTests(unittest.TestCase):
         for preparing, request in candidates:
             with self.subTest(prepare=preparing, request=request), patch.object(
                 TOOL, "_read_request", return_value=request
-            ), patch.object(TOOL, "_stopped_schema13_store_owner") as owner:
+            ), patch.object(TOOL, "_stopped_owner_store") as owner:
                 with self.assertRaises((ValueError, TOOL.MissionInterfaceError)):
                     TOOL._run_owner_stopped_schema13(arguments, STOPPED_OPTIONS, prepare=preparing)
                 owner.assert_not_called()
         for key in STOPPED_OPTIONS:
             with self.subTest(missing_selector=key), patch.object(TOOL, "_read_request", return_value=prepare), patch.object(
-                TOOL, "_stopped_schema13_store_owner"
+                TOOL, "_stopped_owner_store"
             ) as owner, self.assertRaises(ValueError):
                 TOOL._run_owner_stopped_schema13(arguments, {**STOPPED_OPTIONS, key: None}, prepare=True)
             owner.assert_not_called()
@@ -909,13 +909,13 @@ class ParticipantBridgeCliTests(unittest.TestCase):
         for preparing in (True, False):
             request = _stopped_request(prepare=preparing)
             with self.subTest(prepare=preparing), patch.object(TOOL, "_read_request", return_value=request), patch.object(
-                TOOL, "_stopped_schema13_store_owner", side_effect=failure
+                TOOL, "_stopped_owner_store", side_effect=failure
             ) as owner, patch.object(TOOL.WorkspaceStore, "prepare_stopped_schema13_transition", prepare), patch.object(
                 TOOL.WorkspaceStore, "transition_stopped_schema13", transition
             ), self.assertRaises(ValueError) as raised:
                 TOOL._run_owner_stopped_schema13(SimpleNamespace(request="/fixture/request.json"), STOPPED_OPTIONS, prepare=preparing)
             self.assertIs(raised.exception, failure)
-            owner.assert_called_once_with(STOPPED_OPTIONS, request)
+            owner.assert_called_once_with(STOPPED_OPTIONS, request, label="stopped schema13")
         prepare.assert_not_called()
         transition.assert_not_called()
 
@@ -931,7 +931,7 @@ class ParticipantBridgeCliTests(unittest.TestCase):
                 lease = SimpleNamespace(assert_held=Mock(side_effect=failure if failure_stage == "final_lease" else None))
                 store = SimpleNamespace(prepare_stopped_schema13_transition=prepare, transition_stopped_schema13=transition)
                 with patch.object(TOOL, "_read_request", return_value=request), patch.object(
-                    TOOL, "_stopped_schema13_store_owner", return_value=(store, lease)
+                    TOOL, "_stopped_owner_store", return_value=(store, lease)
                 ) as owner, self.assertRaises(TimeoutError if failure_stage == "store_reply" else ValueError) as raised:
                     TOOL._run_owner_stopped_schema13(SimpleNamespace(request="/fixture/request.json"), STOPPED_OPTIONS, prepare=False)
                 if failure_stage == "store_reply":
@@ -939,7 +939,7 @@ class ParticipantBridgeCliTests(unittest.TestCase):
                 else:
                     self.assertIs(raised.exception.__cause__, failure)
                     self.assertIn("reconcile the exact original operation", str(raised.exception))
-                owner.assert_called_once_with(STOPPED_OPTIONS, request)
+                owner.assert_called_once_with(STOPPED_OPTIONS, request, label="stopped schema13")
                 transition.assert_called_once_with(request=STOPPED_TRANSITION, mode="apply_or_verify")
                 prepare.assert_not_called()
                 self.assertEqual(lease.assert_held.call_count, 0 if failure_stage == "store_reply" else 1)

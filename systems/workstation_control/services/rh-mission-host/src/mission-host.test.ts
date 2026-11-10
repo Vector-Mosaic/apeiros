@@ -64,6 +64,7 @@ import {
   isIndependentMissionRead,
   constructHostContinuity,
   constructMissionGoalRequest,
+  missionLaunchContract,
   requireMissionHostSnapshot,
   JsonMissionHostStateStore,
   MissionHost,
@@ -7349,7 +7350,7 @@ test('local compatibility uses exact catalog allowance and one resolved base tem
     const readFileSync = fs.readFileSync
     const malformedRead = t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof fs.readFileSync>) => {
       const [file, options] = args
-      if (file === harness.config.modelCatalogPath && options === 'utf8') return JSON.stringify(catalog)
+      if (file === harness.config.modelCatalogPath && options === undefined) return Buffer.from(JSON.stringify(catalog))
       return readFileSync(...args)
     })
     try {
@@ -9875,6 +9876,30 @@ test('Mission purpose or execution-policy drift fails before epoch authorization
   } finally {
     await cleanup(policyHarness)
   }
+})
+
+test('versioned model policy must match the installed profile without widening legacy policy or capabilities', async () => {
+  const harness = await createHarness([])
+  try {
+    harness.bridge.missionExecutionPolicy.model = 'gpt-5.6-sol'
+    const legacy = (await harness.bridge.hostSnapshot()).current_state as JsonObject
+    assert.equal(typeof missionLaunchContract(legacy, { ...harness.config, expectedModel: 'gpt-5.6-sol' }).objective, 'string')
+    harness.bridge.missionExecutionPolicy.model = 'gpt-6-sol'
+    const wrongHistoricalName = (await harness.bridge.hostSnapshot()).current_state as JsonObject
+    assert.throws(() => missionLaunchContract(wrongHistoricalName, { ...harness.config, expectedModel: 'gpt-6-sol' }), /execution policy is incompatible/)
+    const config = { ...harness.config, expectedModel: 'fixture-next-model' }
+    harness.bridge.missionExecutionPolicy.model = config.expectedModel
+    const current = async () => (await harness.bridge.hostSnapshot()).current_state as JsonObject
+    let reconstruction = await current()
+    assert.throws(() => missionLaunchContract(reconstruction, config), /execution policy is incompatible/)
+    harness.bridge.missionExecutionPolicy.schema_version = 2
+    reconstruction = await current()
+    assert.equal(typeof missionLaunchContract(reconstruction, config).objective, 'string')
+    assert.throws(() => missionLaunchContract(reconstruction, harness.config), /execution policy is incompatible/)
+    harness.bridge.missionExecutionPolicy.model_fallback = true
+    reconstruction = await current()
+    assert.throws(() => missionLaunchContract(reconstruction, config), /execution policy is incompatible/)
+  } finally { await cleanup(harness) }
 })
 
 test('Mission selections are closed and roots cannot escape the immutable release', async () => {

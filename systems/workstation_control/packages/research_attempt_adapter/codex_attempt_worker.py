@@ -9,6 +9,7 @@ import json
 import math
 import os
 import queue
+import re
 import signal
 import stat
 import subprocess
@@ -16,7 +17,10 @@ import threading
 from pathlib import Path
 from typing import Mapping
 
-from .codex_exec_provider import _require_execution_spec_cognitive_policy
+from .codex_exec_provider import (
+    CodexReleaseModelBinding,
+    _require_execution_spec_cognitive_policy,
+)
 from .durable_supervisor import (
     collect_complete_artifacts,
     process_identity,
@@ -981,6 +985,56 @@ def _write_failed_completion(
     )
 
 
+def _verify_release_model_request(
+    argv: list[str], thread_params: Mapping[str, object],
+    spec: ProviderExecutionSpec, binding: CodexReleaseModelBinding,
+) -> None:
+    """Check the new worker's exact generated policy, without parsing a catalog."""
+    if (argv[1:4] != ["app-server", "--stdio", "--strict-config"]
+            or (len(argv) - 4) % 2):
+        raise _RpcFailure("Worker release model argv is not the canonical App Server invocation")
+    overrides: dict[str, str] = {}
+    for index in range(4, len(argv), 2):
+        entry = argv[index + 1]
+        key, separator, value = entry.partition("=")
+        if (argv[index] != "--config" or not separator
+                or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*", key) is None
+                or key in overrides):
+            raise _RpcFailure("Worker release model argv has ambiguous configuration overrides")
+        overrides[key] = value
+    required = {
+        "model": spec.model_profile,
+        "model_provider": "openai",
+        "model_reasoning_effort": spec.reasoning_effort,
+        "model_catalog_json": binding.catalog_path.replace("\\", "/"),
+        "agents.default_subagent_model": spec.model_profile,
+        "agents.default_subagent_reasoning_effort": spec.reasoning_effort,
+        "features.remote_models": False,
+    }
+    if any(overrides.get(key) != json.dumps(value) for key, value in required.items()):
+        raise _RpcFailure("Worker release model argv differs from its immutable binding")
+    # A parent table override or named profile must not replace the exact dotted
+    # settings above. The provider emits only their unambiguous scalar form.
+    forbidden = {"agents", "features", "profile", "profiles", "model_providers"}
+    if any(key.split(".")[0] in forbidden - {"agents", "features"}
+           or key in {"agents", "features"} for key in overrides):
+        raise _RpcFailure("Worker release model argv contains a competing policy override")
+    config = thread_params.get("config")
+    if not isinstance(config, dict) or (
+        config.get("agents.default_subagent_model") != spec.model_profile
+        or config.get("agents.default_subagent_reasoning_effort") != spec.reasoning_effort
+        or config.get("features.remote_models") is not False
+    ):
+        raise _RpcFailure("Worker release model thread configuration differs from its immutable binding")
+    root_overrides = {
+        "model", "model_provider", "model_reasoning_effort", "model_catalog_json",
+        "profile", "profiles", "model_providers",
+    }
+    if any(key.split(".")[0] in root_overrides or key in {"agents", "features"}
+           for key in config):
+        raise _RpcFailure("Worker release model thread configuration contains a competing policy override")
+
+
 def run_worker(state_directory: Path) -> None:
     require_no_link_components(state_directory, "worker_state_directory")
     request_path = state_directory / "worker-request.json"
@@ -989,7 +1043,7 @@ def run_worker(state_directory: Path) -> None:
     launch = read_json_object(launch_path)
     launch_sha256 = sha256_bytes(canonical_json_bytes(launch))
     if (
-        request.get("schema") != "wc.codex_attempt_worker_request.v1"
+        request.get("schema") not in {"wc.codex_attempt_worker_request.v1", "wc.codex_attempt_worker_request.v2"}
         or launch.get("schema") != "wc.codex_attempt_launch.v3"
         or launch.get("worker_request_sha256") != sha256_file(request_path)
         or request.get("attempt_id") != launch.get("attempt_id")
@@ -1020,7 +1074,20 @@ def run_worker(state_directory: Path) -> None:
     spec = ProviderExecutionSpec.from_dict(spec_raw)
     if spec.digest != request.get("execution_spec_sha256"):
         raise _RpcFailure("Worker execution specification digest drifted")
-    _require_execution_spec_cognitive_policy(spec)
+    model_binding = None
+    if request["schema"] == "wc.codex_attempt_worker_request.v2":
+        if (set(request) != {
+                "schema", "attempt_id", "session_id", "provider_ref",
+                "execution_spec_sha256", "execution_spec", "bootstrap_sha256",
+                "bootstrap_base64", "app_server_argv", "thread_start_params",
+                "polling_cadence_seconds", "model_binding",
+            } or spec.provider_profile != "codex-provider.v3"
+                or spec_raw != spec.as_dict()):
+            raise _RpcFailure("Worker v2 requires the exact release-bound v3 specification and request")
+        model_binding = CodexReleaseModelBinding.from_dict(request["model_binding"])
+    elif spec.provider_profile != "codex-provider.v2" or "model_binding" in request:
+        raise _RpcFailure("Worker v1 requires its original unbound v2 specification")
+    _require_execution_spec_cognitive_policy(spec, model_binding)
     _verify_staged_inputs(spec)
     try:
         bootstrap = base64.b64decode(str(request["bootstrap_base64"]), validate=True)
@@ -1050,6 +1117,8 @@ def run_worker(state_directory: Path) -> None:
         raise _RpcFailure(
             "Worker model request differs from its immutable execution specification"
         )
+    if model_binding is not None:
+        _verify_release_model_request(argv, thread_params, spec, model_binding)
     config = thread_params.get("config")
     delegation_max_depth = (
         config.get("agents.max_depth") if isinstance(config, dict) else None

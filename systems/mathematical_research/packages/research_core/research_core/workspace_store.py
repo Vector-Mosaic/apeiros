@@ -1050,8 +1050,12 @@ _RAW_CAPTURE_CANONICAL_AUTHORITY_SENTINEL = "0" * 64
 _EVIDENCE_MEANING_COMMAND_KIND = "commit_evidence_meaning_revision"
 _SCIENTIFIC_INITIALIZATION_COMMAND_KIND = "initialize_mission_scientific_context"
 _SCIENTIFIC_REVISION_COMMAND_KIND = "revise_mission_scientific_context"
+_MODEL_POLICY_TRANSITION_COMMAND_KIND = "transition_mission_model_policy"
 _STOPPED_SCIENTIFIC_COMMAND_KINDS = frozenset({
     _SCIENTIFIC_INITIALIZATION_COMMAND_KIND, _SCIENTIFIC_REVISION_COMMAND_KIND,
+})
+_STOPPED_OWNER_COMMAND_KINDS = _STOPPED_SCIENTIFIC_COMMAND_KINDS | frozenset({
+    _MODEL_POLICY_TRANSITION_COMMAND_KIND,
 })
 _CANDIDATE_A1_TRIAGE_COMMAND_KIND = "commit_candidate_a1_triage_revision"
 _ADMISSION_CASE_COMMAND_KIND = "commit_complete_claim_admission_case"
@@ -1086,6 +1090,7 @@ _SUCCESSOR_STORAGE_COMMAND_KINDS = frozenset(
         "commit_formal_session_revision",
         "initialize_direct_mission_genesis",
         "migrate_mission_model_policy",
+        _MODEL_POLICY_TRANSITION_COMMAND_KIND,
         "reauthorize_mission_revision",
         "bind_mission_scientific_context",
         _SCIENTIFIC_INITIALIZATION_COMMAND_KIND,
@@ -1218,6 +1223,8 @@ def _validated_direct_mission_genesis_seed(
         raise ValueError("direct Mission genesis Mission has the wrong closed shape")
     if mission.get("scientific_context_id") is not None:
         raise ValueError("direct Mission genesis scientific Context must be unbound")
+    if isinstance(mission.get("execution_policy"), Mapping) and "schema_version" in mission["execution_policy"]:
+        raise ValueError("direct Mission genesis retains its unversioned model selection; v2 requires an explicit stopped transition")
     contract = successor_mission_contract(
         {
             "purpose": mission["purpose"],
@@ -1449,6 +1456,7 @@ class _SuccessorStorageCommandSource:
         elif self.command_kind in {
             "initialize_direct_mission_genesis",
             "migrate_mission_model_policy",
+            _MODEL_POLICY_TRANSITION_COMMAND_KIND,
             "reauthorize_mission_revision",
             "bind_mission_scientific_context",
             _SCIENTIFIC_INITIALIZATION_COMMAND_KIND,
@@ -2828,6 +2836,7 @@ _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
                     "fence_mission_revision",
                     "initialize_direct_mission_genesis",
                     "migrate_mission_model_policy",
+                    _MODEL_POLICY_TRANSITION_COMMAND_KIND,
                     "reauthorize_mission_revision",
                     "bind_mission_scientific_context",
                     _SCIENTIFIC_INITIALIZATION_COMMAND_KIND,
@@ -5730,6 +5739,154 @@ def _validate_stopped_scientific_revision_source(
             raise StaleCommandError("stopped scientific revision Mission or Context head is stale")
 
 
+def _model_policy_same_principal_custody(
+    writer: sqlite3.Row | None, *, project_id: str, owner: str,
+) -> bool:
+    """A model switch never translates a migration or another principal's grant."""
+    return (writer is not None and writer["project_id"] == project_id
+            and writer["owner"] == owner and writer["lifecycle"] == "quiesced"
+            and writer["row_digest"] == _writer_digest(writer))
+
+
+def _model_policy_transition_source(semantic: Mapping[str, Any]) -> tuple[_SuccessorStorageCommandSource, tuple[RevisionWrite, ...]]:
+    reference = semantic["source_mission_ref"]
+    identity = TypedWorkspaceId(IdentityKind.MISSION, semantic["mission_id"])
+    writes = (RevisionWrite(object_id=identity, payload=semantic["mission"],
+                            expected_revision=reference["revision"]),)
+    source = _SuccessorStorageCommandSource(
+        family=RevisionCommandFamily.MISSION, command_kind=_MODEL_POLICY_TRANSITION_COMMAND_KIND,
+        request_digest=canonical_payload({"transition": semantic}).sha256,
+        projection_digest=_successor_projection_digest(writes, (), ()),
+        semantic_payload=semantic, executive_epoch_id=None, target_head_key=identity.key,
+        expected_target_revision=reference["revision"],
+        expected_target_payload_digest=reference["payload_sha256"], dependency_heads=(),
+    )
+    return source, writes
+
+
+def _validate_model_policy_transition_source(
+    connection: sqlite3.Connection, *, project_id: str,
+    source: _SuccessorStorageCommandSource, commit_no: int, require_current: bool,
+) -> None:
+    from .mission_owner import direct_mission_model_policy_successor
+
+    semantic = source.semantic_payload
+    if set(semantic) != {"mission_id", "source_mission_ref", "target_selection", "mission",
+                         "expected_store_cut", "writer_owner", "writer_creation_basis"}:
+        raise WorkspaceIntegrityError("model policy transition source has the wrong closed shape")
+    mission_id = _require_text(semantic["mission_id"], "mission_id")
+    reference = semantic["source_mission_ref"]
+    if not isinstance(reference, Mapping) or set(reference) != {"revision", "payload_sha256"}:
+        raise WorkspaceIntegrityError("model policy transition has an invalid Mission preimage")
+    if (isinstance(reference["revision"], bool) or not isinstance(reference["revision"], int)
+        or reference["revision"] < 1 or not isinstance(reference["payload_sha256"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", reference["payload_sha256"]) is None):
+        raise WorkspaceIntegrityError("model policy transition has an invalid exact Mission reference")
+    identity = TypedWorkspaceId(IdentityKind.MISSION, mission_id)
+    cut = _validated_mission_host_store_cut(semantic["expected_store_cut"])
+    _require_text(semantic["writer_owner"], "model policy writer owner")
+    _require_text(semantic["writer_creation_basis"], "model policy writer creation basis")
+    if (source.family is not RevisionCommandFamily.MISSION or source.executive_epoch_id is not None
+        or source.participant_authority is not None or source.dependency_heads
+        or source.target_head_key != identity.key or source.expected_target_revision != reference["revision"]
+        or source.expected_target_payload_digest != reference["payload_sha256"]
+        or cut["project_commit"] + 1 != commit_no):
+        raise WorkspaceIntegrityError("model policy transition escaped its exact Mission-only scope")
+    before_row = connection.execute("SELECT * FROM mission_revision WHERE object_id = ? AND revision = ?",
+                                    (mission_id, reference["revision"])).fetchone()
+    if before_row is None or before_row["payload_digest"] != reference["payload_sha256"]:
+        raise StaleCommandError("model policy transition Mission preimage is absent or changed")
+    before = loads_strict_json_object(str(before_row["payload_json"]))
+    if (_require_historical_typed_revision_origin(connection, project_id=project_id,
+            object_id=identity, row=before_row) >= commit_no
+        or before.get("project_id") != project_id or before.get("mission_id") != mission_id
+        or canonical_payload(direct_mission_model_policy_successor(
+            before, target_selection=semantic["target_selection"])).sha256 != canonical_payload(semantic["mission"]).sha256):
+        raise WorkspaceIntegrityError("model policy transition is not its exact permitted successor")
+    if require_current:
+        _reject_nonterminal_canonical_transaction(connection, operation="model policy transition")
+        if _operation_active_executive_epoch_chains(connection, mission_id):
+            raise StaleCommandError("model policy transition requires no authorized or bound Executive Epoch")
+        if _successor_head_from_connection(connection, identity.key) != (reference["revision"], reference["payload_sha256"]):
+            raise StaleCommandError("model policy transition Mission head is stale")
+        _require_mission_host_store_cut(connection.execute("SELECT * FROM workspace_metadata WHERE singleton = 1").fetchone(), cut)
+
+
+def _validate_model_policy_transition_history(
+    connection: sqlite3.Connection, *, store: "WorkspaceStore", journal: _ValidatedTransitionJournalRow,
+) -> Mapping[str, Any]:
+    """Authenticate the original policy effect and closed custody, without a writer."""
+    row = journal.row
+    command_id, commit_no = str(row["command_id"]), int(row["project_commit_no"])
+    if row["command_kind"] != _MODEL_POLICY_TRANSITION_COMMAND_KIND:
+        raise WorkspaceIntegrityError("model policy transition history has a different owner")
+    result_row = connection.execute("SELECT result_json FROM command_result WHERE command_id = ?", (command_id,)).fetchone()
+    if result_row is None:
+        raise WorkspaceIntegrityError("model policy transition lost its immutable result")
+    result = loads_strict_json_object(str(result_row["result_json"]))["result"]
+    receipt = result.get("model_policy_transition")
+    if not isinstance(receipt, Mapping) or set(receipt) != {"origin_root_identity", "source"}:
+        raise WorkspaceIntegrityError("model policy transition lost its original source bindings")
+    retained = receipt["source"]
+    if not isinstance(retained, Mapping) or set(retained) != {
+        "mission_id", "source_mission_ref", "target_selection", "expected_store_cut", "writer_owner", "writer_creation_basis",
+    }:
+        raise WorkspaceIntegrityError("model policy transition retained source has the wrong closed shape")
+    reference = retained["source_mission_ref"]
+    if (not isinstance(reference, Mapping) or set(reference) != {"revision", "payload_sha256"}
+        or isinstance(reference["revision"], bool) or not isinstance(reference["revision"], int)
+        or reference["revision"] < 1):
+        raise WorkspaceIntegrityError("model policy transition history has an invalid Mission reference")
+    expected_ref = RevisionRef(TypedWorkspaceId(IdentityKind.MISSION, retained["mission_id"]),
+                               retained["source_mission_ref"]["revision"] + 1)
+    if (journal.changed_head_references != frozenset({expected_ref.key}) or len(journal.changed_heads) != 1
+        or journal.auxiliary_writes or journal.evidence_head_advances):
+        raise WorkspaceIntegrityError("model policy transition must retain its one Mission-only effect")
+    target = connection.execute("SELECT * FROM mission_revision WHERE object_id = ? AND revision = ?",
+                                (expected_ref.object_id.value, expected_ref.revision)).fetchone()
+    if target is None or _require_historical_typed_revision_origin(connection, project_id=store.project_id,
+            object_id=expected_ref.object_id, row=target) != commit_no:
+        raise WorkspaceIntegrityError("model policy transition lost its exact Mission successor")
+    semantic = {**deep_thaw(retained), "mission": loads_strict_json_object(str(target["payload_json"]))}
+    source, writes = _model_policy_transition_source(semantic)
+    _validate_model_policy_transition_source(connection, project_id=store.project_id, source=source,
+                                             commit_no=commit_no, require_current=False)
+    cut = _validated_mission_host_store_cut(semantic["expected_store_cut"])
+    previous = connection.execute("SELECT * FROM project_commit WHERE commit_no = ?", (cut["project_commit"],)).fetchone()
+    if (previous is None or previous["root_digest"] != cut["current_root_digest"]
+        or previous["transition_head_digest"] != cut["transition_head_digest"]
+        or previous["canonical_authority_digest"] != cut["canonical_authority_digest"]):
+        raise WorkspaceIntegrityError("model policy transition lost its original Store cut")
+    writer = connection.execute("SELECT * FROM writer_epoch WHERE epoch = ?", (row["writer_epoch"],)).fetchone()
+    prior = None if writer is None else connection.execute("SELECT * FROM writer_epoch WHERE epoch = ?", (writer["predecessor_epoch"],)).fetchone()
+    if (not _model_policy_same_principal_custody(writer, project_id=store.project_id, owner=semantic["writer_owner"])
+        or not _model_policy_same_principal_custody(prior, project_id=store.project_id, owner=semantic["writer_owner"])
+        or writer["creation_basis"] != "owner-model-policy-transition:" + command_id
+        or semantic["writer_creation_basis"] != writer["creation_basis"]):
+        raise WorkspaceIntegrityError("model policy transition lacks its original closed same-principal custody")
+    request = {"transition": semantic}
+    authority = _issue_successor_command_authority(
+        source=source, project_id=store.project_id, root_identity=receipt["origin_root_identity"],
+        command_id=command_id, actor=str(row["actor"]), command_kind=_MODEL_POLICY_TRANSITION_COMMAND_KIND,
+        request=request, writes=writes, result=result, auxiliary_writes=(), evidence_head_advances=(),
+        expected_project_commit=_SUCCESSOR_LOCAL_PROJECT_COMMIT_SENTINEL,
+        expected_root_digest=_SUCCESSOR_LOCAL_ROOT_DIGEST_SENTINEL,
+        expected_canonical_authority_digest=cut["canonical_authority_digest"],
+    )
+    bound = _successor_bound_request_payload(
+        project_id=store.project_id, root_identity=receipt["origin_root_identity"], command_id=command_id,
+        command_kind=_MODEL_POLICY_TRANSITION_COMMAND_KIND, actor=str(row["actor"]), request=request,
+        prepared=tuple((write, canonical_payload(write.payload), canonical_payload(write.authorization), canonical_payload(write.terminal_history)) for write in writes),
+        frozen_auxiliary=(), evidence_head_advances=(), frozen_result=result, command_authority=authority,
+        expected_project_commit=_SUCCESSOR_LOCAL_PROJECT_COMMIT_SENTINEL,
+        expected_root_digest=_SUCCESSOR_LOCAL_ROOT_DIGEST_SENTINEL,
+        expected_canonical_authority_digest=cut["canonical_authority_digest"], canonical_effect="none",
+    )
+    if bound.sha256 != str(row["request_digest"]):
+        raise WorkspaceIntegrityError("model policy transition historical source envelope differs")
+    return deep_freeze(semantic)
+
+
 def _scientific_initialization_same_principal_custody(
     connection: sqlite3.Connection, *, project_id: str,
     writer: sqlite3.Row | None, owner: str, cut: Mapping[str, Any],
@@ -6888,8 +7045,16 @@ def _validate_successor_epoch_transaction(
         "initialize_direct_mission_genesis", "bind_mission_scientific_context",
         _SCIENTIFIC_INITIALIZATION_COMMAND_KIND, _SCIENTIFIC_REVISION_COMMAND_KIND,
         "migrate_mission_model_policy", "reauthorize_mission_revision",
+        _MODEL_POLICY_TRANSITION_COMMAND_KIND,
     }:
         raise StaleCommandError("continuing Mission operations require participant authority; legacy Epoch control is history-only")
+
+    if source.command_kind == _MODEL_POLICY_TRANSITION_COMMAND_KIND:
+        if prepared_auxiliary:
+            raise WorkspaceIntegrityError("model policy transition cannot write auxiliary meaning")
+        _validate_model_policy_transition_source(connection, project_id=project_id, source=source,
+                                                 commit_no=commit_no, require_current=True)
+        return
 
     if source.command_kind == _SCIENTIFIC_REVISION_COMMAND_KIND:
         if prepared_auxiliary:
@@ -8845,6 +9010,15 @@ def _require_replayed_successor_effect(
 ) -> None:
     """Authenticate the exact persisted effect selected by replay or no-op."""
 
+    if source.command_kind == _MODEL_POLICY_TRANSITION_COMMAND_KIND:
+        journal = _validated_commit_envelope(connection, project_id=project_id, commit_no=project_commit)
+        if journal is None:
+            raise WorkspaceIntegrityError("model policy replay has no original transition")
+        retained = _validate_model_policy_transition_history(connection, store=store, journal=journal)
+        if canonical_json_bytes(retained) != canonical_json_bytes(source.semantic_payload):
+            raise WorkspaceIntegrityError("model policy replay differs from its immutable original request")
+        return
+
     if source.command_kind in {"commit_context_revision", "commit_scientific_context_publication"}:
         journal = _validated_commit_envelope(connection, project_id=project_id, commit_no=project_commit)
         if journal is None or journal.row["command_kind"] != source.command_kind:
@@ -9264,6 +9438,7 @@ def _resolve_successor_auxiliary_semantics(
             "bind_mission_scientific_context",
             _SCIENTIFIC_INITIALIZATION_COMMAND_KIND,
             _SCIENTIFIC_REVISION_COMMAND_KIND,
+            _MODEL_POLICY_TRANSITION_COMMAND_KIND,
             "commit_candidate_revision",
             "commit_branch_revision",
             "commit_strategy_revision",
@@ -15718,7 +15893,8 @@ def _validate_family_scope(
                 (
                     command_kind
                     if command_kind in {
-                        "migrate_mission_model_policy", "reauthorize_mission_revision", "bind_mission_scientific_context"
+                        "migrate_mission_model_policy", "reauthorize_mission_revision", "bind_mission_scientific_context",
+                        _MODEL_POLICY_TRANSITION_COMMAND_KIND,
                     }
                     else "fence_mission_revision"
                 ),
@@ -17999,6 +18175,10 @@ def _validate_source_to_writes(
         if (len(writes) != 1 or canonical_payload(writes[0].payload).sha256
             != canonical_payload(source.semantic_payload.get("context")).sha256):
             raise ValueError("stopped scientific revision write differs from exact prepared content")
+    if source.command_kind == _MODEL_POLICY_TRANSITION_COMMAND_KIND:
+        if (len(writes) != 1 or canonical_payload(writes[0].payload).sha256
+            != canonical_payload(source.semantic_payload.get("mission")).sha256):
+            raise ValueError("model policy transition write differs from its exact Mission successor")
     if source.command_kind == "initialize_direct_mission_genesis":
         projected_heads = source.semantic_payload.get("heads")
         actual_heads = tuple(
@@ -35234,6 +35414,11 @@ class WorkspaceStore:
     ) -> CommandOutcome:
         """Use the sole command transaction with direct Mission target-local preconditions."""
 
+        if command_kind == _MODEL_POLICY_TRANSITION_COMMAND_KIND and (
+            lease is not None or participant_authority is not None
+            or organization_receipt is not None or scientific_publication_receipt is not None
+        ):
+            raise ValueError("model policy transition requires its stopped operator-only atomic custody")
         normalized_dependencies = _normalize_successor_dependency_heads(
             dependency_heads
         )
@@ -35245,9 +35430,9 @@ class WorkspaceStore:
             raise ValueError(
                 "a successor command requires either one active lease or one complete atomic writer claim"
             )
-        if lease is None and command_kind not in {"authorize_executive_epoch", *_STOPPED_SCIENTIFIC_COMMAND_KINDS}:
+        if lease is None and command_kind not in {"authorize_executive_epoch", *_STOPPED_OWNER_COMMAND_KINDS}:
             raise ValueError(
-                "only direct Epoch authorization or stopped scientific Context maintenance may atomically claim a writer"
+                "only direct Epoch authorization or named stopped owner maintenance may atomically claim a writer"
             )
         from .participant_operations import bind_participant_effect, participant_effect_owner_references
         command_id, operation_receipt = bind_participant_effect(
@@ -35327,6 +35512,11 @@ class WorkspaceStore:
             result["scientific_revision"] = {
                 "origin_root_identity": self.paths.root_identity,
                 "source": deep_thaw({key: value for key, value in semantic_payload.items() if key != "context"}),
+            }
+        if command_kind == _MODEL_POLICY_TRANSITION_COMMAND_KIND:
+            result["model_policy_transition"] = {
+                "origin_root_identity": self.paths.root_identity,
+                "source": deep_thaw({key: value for key, value in semantic_payload.items() if key != "mission"}),
             }
         if scientific_publication_receipt is not None:
             if command_kind != "commit_scientific_context_publication":
@@ -39298,6 +39488,167 @@ class WorkspaceStore:
             expected_canonical_authority_digest=expected_canonical_authority_digest,
         )
 
+    def _prepare_model_policy_transition(
+        self, *, mission_id: str, expected_head_revision: int,
+        expected_head_payload_digest: str, expected_canonical_authority_digest: str,
+        expected_store_cut: Mapping[str, Any], target_selection: Mapping[str, Any],
+        principal_attestation: PrincipalAttestation, command_id: str,
+    ) -> Mapping[str, Any]:
+        from .mission_owner import direct_mission_model_policy_successor
+
+        owner = stable_principal_owner_binding(principal_attestation)
+        cut = _validated_mission_host_store_cut(expected_store_cut)
+        if cut["canonical_authority_digest"] != expected_canonical_authority_digest:
+            raise ValueError("model policy transition canonical authority differs from its Store cut")
+        if isinstance(expected_head_revision, bool) or not isinstance(expected_head_revision, int) or expected_head_revision < 1:
+            raise ValueError("model policy transition requires a positive exact Mission revision")
+        if not isinstance(expected_head_payload_digest, str) or re.fullmatch(r"[0-9a-f]{64}", expected_head_payload_digest) is None:
+            raise ValueError("model policy transition requires an exact Mission payload SHA-256")
+        identity = TypedWorkspaceId(IdentityKind.MISSION, mission_id)
+        before = self.get_revision(RevisionRef(identity, expected_head_revision))
+        if (before is None or before.payload_digest != expected_head_payload_digest
+            or before.payload.get("mission_id") != mission_id or before.payload.get("project_id") != self.project_id):
+            raise StaleCommandError("model policy transition Mission preimage is absent or changed")
+        after = direct_mission_model_policy_successor(before.payload, target_selection=target_selection)
+        return deep_freeze({
+            "mission_id": mission_id,
+            "source_mission_ref": {"revision": expected_head_revision, "payload_sha256": expected_head_payload_digest},
+            "target_selection": deep_thaw(target_selection), "mission": deep_thaw(after),
+            "expected_store_cut": deep_thaw(cut), "writer_owner": owner,
+            "writer_creation_basis": "owner-model-policy-transition:" + _require_text(command_id, "command_id"),
+        })
+
+    def validate_mission_model_policy_transition(
+        self, *, mission_id: str, expected_head_revision: int,
+        expected_head_payload_digest: str, expected_canonical_authority_digest: str,
+        expected_store_cut: Mapping[str, Any], target_selection: Mapping[str, Any],
+        principal_attestation: PrincipalAttestation, command_id: str,
+    ) -> Mapping[str, Any]:
+        """Read exact eligibility without reserving a cut or claiming a writer."""
+        semantic = self._prepare_model_policy_transition(
+            mission_id=mission_id, expected_head_revision=expected_head_revision,
+            expected_head_payload_digest=expected_head_payload_digest,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            expected_store_cut=expected_store_cut, target_selection=target_selection,
+            principal_attestation=principal_attestation, command_id=command_id)
+        source, _writes = _model_policy_transition_source(semantic)
+        with self.snapshot_connection() as connection:
+            own_snapshot = not connection.in_transaction
+            if own_snapshot:
+                connection.execute("BEGIN")
+            try:
+                self._verify_current_boundary(connection)
+                metadata = self._metadata(connection)
+                _require_mission_host_store_cut(metadata, semantic["expected_store_cut"])
+                if (int(metadata["schema_version"]) not in {12, 13} or int(metadata["root_digest_version"]) != 6
+                    or metadata["lifecycle"] != "quiesced" or metadata["current_writer_epoch"] is not None
+                    or not _model_policy_same_principal_custody(
+                        _validated_writer_epoch_tail(connection, project_id=self.project_id),
+                        project_id=self.project_id, owner=semantic["writer_owner"])):
+                    raise StaleWriterError("model policy validation requires the same quiesced schema12/root6 principal")
+                _validate_model_policy_transition_source(connection, project_id=self.project_id, source=source,
+                    commit_no=int(semantic["expected_store_cut"]["project_commit"]) + 1, require_current=True)
+                return {
+                    "schema_version": "mathematical_research.mission_model_policy_transition_validation.v1",
+                    "status": "eligible", "command_id": command_id, "writes": False,
+                    "source_mission_ref": deep_thaw(semantic["source_mission_ref"]),
+                    "target_mission_ref": {"revision": expected_head_revision + 1,
+                                           "payload_sha256": canonical_payload(semantic["mission"]).sha256},
+                    "target_selection": deep_thaw(target_selection), "writer_owner": semantic["writer_owner"],
+                    "expected_store_cut": deep_thaw(semantic["expected_store_cut"]),
+                }
+            finally:
+                if own_snapshot and connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
+    def transition_mission_model_policy(
+        self, *, mission_id: str, expected_head_revision: int,
+        expected_head_payload_digest: str, expected_canonical_authority_digest: str,
+        expected_store_cut: Mapping[str, Any], target_selection: Mapping[str, Any],
+        principal_attestation: PrincipalAttestation, command_id: str, actor: str,
+    ) -> CommandOutcome:
+        """One stopped model-only successor and temporary writer, committed together.
+
+        Physical exclusion and qualified release/profile admission belong to the
+        caller's Host owner. This never starts an Epoch or a participant. Exact
+        replay authenticates its original effect before checking newer heads.
+        """
+        semantic = self._prepare_model_policy_transition(
+            mission_id=mission_id, expected_head_revision=expected_head_revision,
+            expected_head_payload_digest=expected_head_payload_digest,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            expected_store_cut=expected_store_cut, target_selection=target_selection,
+            principal_attestation=principal_attestation, command_id=command_id)
+        source, writes = _model_policy_transition_source(semantic)
+        return self._apply_successor_storage_command(
+            family=RevisionCommandFamily.MISSION, lease=None, command_id=command_id, actor=actor,
+            command_kind=_MODEL_POLICY_TRANSITION_COMMAND_KIND, executive_epoch_id=None,
+            request={"transition": semantic}, semantic_payload=semantic, writes=writes,
+            target_head_key=source.target_head_key, expected_target_revision=expected_head_revision,
+            expected_target_payload_digest=expected_head_payload_digest,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            atomic_writer_claim_owner=semantic["writer_owner"],
+            atomic_writer_claim_creation_basis=semantic["writer_creation_basis"],
+        )
+
+    def verify_mission_model_policy_transition(
+        self, *, mission_id: str, expected_head_revision: int,
+        expected_head_payload_digest: str, expected_canonical_authority_digest: str,
+        expected_store_cut: Mapping[str, Any], target_selection: Mapping[str, Any],
+        principal_attestation: PrincipalAttestation, command_id: str, actor: str,
+    ) -> CommandOutcome:
+        """Read-only selection check: original result AND still-current closed cut.
+
+        A historical replay can succeed after later work. This stricter check
+        rejects that case and never claims a writer or repairs mixed selection.
+        """
+        semantic = self._prepare_model_policy_transition(
+            mission_id=mission_id, expected_head_revision=expected_head_revision,
+            expected_head_payload_digest=expected_head_payload_digest,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            expected_store_cut=expected_store_cut, target_selection=target_selection,
+            principal_attestation=principal_attestation, command_id=command_id)
+        with self.snapshot_connection() as connection:
+            own_snapshot = not connection.in_transaction
+            if own_snapshot:
+                connection.execute("BEGIN")
+            try:
+                self._verify_current_boundary(connection)
+                row = connection.execute("SELECT * FROM command_result WHERE command_id = ?", (command_id,)).fetchone()
+                if row is None:
+                    raise StaleCommandError("model policy transition has no exact committed result")
+                journal = _validated_commit_envelope(connection, project_id=self.project_id, commit_no=int(row["project_commit_no"]))
+                if journal is None:
+                    raise WorkspaceIntegrityError("model policy transition has no original journal")
+                retained = _validate_model_policy_transition_history(connection, store=self, journal=journal)
+                if canonical_json_bytes(retained) != canonical_json_bytes(semantic):
+                    raise CommandConflictError("model policy verification differs from the exact original command")
+                outcome = self._replay_if_present(connection, command_id=command_id, actor=actor,
+                                                   request_digest=str(row["request_digest"]))
+                if outcome is None:
+                    raise WorkspaceIntegrityError("model policy verification lost its committed result")
+                metadata = self._metadata(connection)
+                _require_mission_host_store_cut(metadata, {
+                    "project_commit": outcome.project_commit, "current_root_digest": outcome.root_digest,
+                    "transition_head_digest": outcome.transition_digest,
+                    "canonical_authority_digest": expected_canonical_authority_digest,
+                })
+                tail = _validated_writer_epoch_tail(connection, project_id=self.project_id)
+                if (metadata["lifecycle"] != "quiesced" or metadata["current_writer_epoch"] is not None
+                    or not _model_policy_same_principal_custody(tail, project_id=self.project_id, owner=semantic["writer_owner"])
+                    or int(tail["epoch"]) != outcome.writer_epoch):
+                    raise StaleWriterError("model policy verification requires its exact closed writer with no later claim")
+                identity = TypedWorkspaceId(IdentityKind.MISSION, mission_id)
+                if _successor_head_from_connection(connection, identity.key) != (
+                    expected_head_revision + 1, canonical_payload(semantic["mission"]).sha256):
+                    raise StaleCommandError("model policy committed target is no longer current")
+                if _operation_active_executive_epoch_chains(connection, mission_id):
+                    raise StaleCommandError("model policy verification found an authorized or bound Executive Epoch")
+                return outcome
+            finally:
+                if own_snapshot and connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
     def migrate_mission_model_policy(
         self,
         *,
@@ -40312,7 +40663,7 @@ class WorkspaceStore:
                         source=successor_source,
                         project_commit=replay.project_commit,
                     )
-                    if successor_source.command_kind in _STOPPED_SCIENTIFIC_COMMAND_KINDS:
+                    if successor_source.command_kind in _STOPPED_OWNER_COMMAND_KINDS:
                         writer = connection.execute("SELECT * FROM writer_epoch WHERE epoch = ?",
                                                     (replay.writer_epoch,)).fetchone()
                         if (writer is None or writer["owner"] != atomic_writer_claim_owner
@@ -40320,7 +40671,7 @@ class WorkspaceStore:
                             or writer["creation_basis"] != atomic_writer_claim_creation_basis
                             or writer["lifecycle"] != "quiesced"
                             or writer["row_digest"] != _writer_digest(writer)):
-                            raise StaleWriterError("stopped scientific maintenance replay lacks its original quiesced principal")
+                            raise StaleWriterError("stopped owner maintenance replay lacks its original quiesced principal")
                     if successor_source.command_kind == "commit_raw_capture":
                         record = successor_source.semantic_payload.get("record")
                         capture_id = (
@@ -40511,7 +40862,7 @@ class WorkspaceStore:
                 if effective_lease is None:
                     if (
                         successor_source.command_kind
-                        not in {"authorize_executive_epoch", *_STOPPED_SCIENTIFIC_COMMAND_KINDS}
+                        not in {"authorize_executive_epoch", *_STOPPED_OWNER_COMMAND_KINDS}
                         or atomic_writer_claim_owner is None
                         or atomic_writer_claim_creation_basis is None
                     ):
@@ -40539,6 +40890,16 @@ class WorkspaceStore:
                             or semantic["writer_owner"] != atomic_writer_claim_owner
                             or semantic["writer_creation_basis"] != atomic_writer_claim_creation_basis):
                             raise StaleWriterError("stopped scientific maintenance requires schema12/root6 and the same quiesced principal")
+                    if successor_source.command_kind == _MODEL_POLICY_TRANSITION_COMMAND_KIND:
+                        semantic = successor_source.semantic_payload
+                        if (int(claim_metadata["schema_version"]) not in {12, 13}
+                            or int(claim_metadata["root_digest_version"]) != 6
+                            or not _model_policy_same_principal_custody(
+                                _validated_writer_epoch_tail(connection, project_id=self.project_id),
+                                project_id=self.project_id, owner=atomic_writer_claim_owner)
+                            or semantic["writer_owner"] != atomic_writer_claim_owner
+                            or semantic["writer_creation_basis"] != atomic_writer_claim_creation_basis):
+                            raise StaleWriterError("model policy transition requires schema12/root6 and the same quiesced principal")
                     effective_lease = self._claim_writer_in_transaction(
                         connection,
                         owner=atomic_writer_claim_owner,
@@ -40657,6 +41018,7 @@ class WorkspaceStore:
                         "commit_formal_session_revision",
                         "fence_mission_revision",
                         "migrate_mission_model_policy",
+                        _MODEL_POLICY_TRANSITION_COMMAND_KIND,
                         "reauthorize_mission_revision",
                         "bind_mission_scientific_context",
                         "commit_candidate_revision",
@@ -41402,7 +41764,7 @@ class WorkspaceStore:
                     auxiliary_writes=frozen_auxiliary,
                     evidence_head_advances=evidence_head_advances,
                 )
-                if successor_source.command_kind in _STOPPED_SCIENTIFIC_COMMAND_KINDS:
+                if successor_source.command_kind in _STOPPED_OWNER_COMMAND_KINDS:
                     self._release_writer_in_transaction(connection, effective_lease, lifecycle="quiesced", now=now)
                 if int(metadata["schema_version"]) in {12, 13}:
                     # Prior-journal consumers are finished and the successor
@@ -41433,7 +41795,7 @@ class WorkspaceStore:
         )
         try:
             if writer_claimed:
-                writer_status = "quiesced" if command_kind in _STOPPED_SCIENTIFIC_COMMAND_KINDS else "active"
+                writer_status = "quiesced" if command_kind in _STOPPED_OWNER_COMMAND_KINDS else "active"
                 self._observe_event(
                     EventKind.WRITER_EPOCH_CHANGED,
                     {
@@ -47687,6 +48049,8 @@ class WorkspaceStore:
                         _validate_scientific_initialization_history(connection, store=self, journal=validated_journal)
                     if command_kind == _SCIENTIFIC_REVISION_COMMAND_KIND:
                         _validate_stopped_scientific_revision_history(connection, store=self, journal=validated_journal)
+                    if command_kind == _MODEL_POLICY_TRANSITION_COMMAND_KIND:
+                        _validate_model_policy_transition_history(connection, store=self, journal=validated_journal)
                     if command_kind == _ADMITTED_RESULT_REBIND_COMMAND_KIND:
                         rebind_authorization = (
                             _admitted_result_rebind_authorization(

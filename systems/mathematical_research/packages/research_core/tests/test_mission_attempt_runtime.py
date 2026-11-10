@@ -27,6 +27,7 @@ from research_attempt_adapter import (  # noqa: E402
     AttemptIntent,
     AttemptJournal,
     AttemptState,
+    CodexReleaseModelBinding,
     ExecutionFence,
     FakeAttemptProvider,
     FakeProviderBackend,
@@ -76,6 +77,7 @@ from research_core.mission_executive import (  # noqa: E402
     reissue_direct_executive_epoch_authority,
 )
 from research_core.research_model import deep_thaw  # noqa: E402
+from research_core.participant_authority import issue_participant_authority  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_store import StaleCommandError  # noqa: E402
 
@@ -559,6 +561,87 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             ).resolve(),
         )
 
+    def _versioned_runtime(self, model="fixture-qualified-next-model"):
+        facts = self._controller_runtime()
+        assets = facts.release_root / "systems/workstation_control/services/rh-mission-host/assets"
+        catalog = assets / "fixture-selected-catalog.json"
+        catalog.write_bytes(canonical_json_bytes({"models": [{"slug": model,
+            "supported_reasoning_levels": [{"effort": "ultra", "description": "Fixture"}]}]}))
+        profile = assets / "model-runtime-profile.v1.json"
+        profile.write_bytes(canonical_json_bytes({
+            "schema_version": "workstation_control.rh_model_runtime_profile.v1", "provider": "openai",
+            "model": model, "reasoning_effort": "ultra", "native_cli_version": "0.153.4",
+            "catalog_relative_path": catalog.relative_to(facts.release_root).as_posix(),
+            "catalog_sha256": sha256_file(catalog),
+        }))
+        binding = CodexReleaseModelBinding(release_root=str(facts.release_root),
+            release_commit=facts.release_commit, profile_path=str(profile), profile_sha256=sha256_file(profile),
+            model=model, reasoning_effort="ultra", catalog_path=str(catalog), catalog_sha256=sha256_file(catalog))
+        return replace(facts, model_binding=binding)
+
+    def test_versioned_formal_runtime_binds_selected_catalog_and_exact_release(self):
+        facts = self._versioned_runtime()
+        workspace_root = self.root / "versioned-catalog-workspace"
+        workspace_root.mkdir()
+        cas = EvidenceCAS(WorkspacePaths.from_root(workspace_root))
+        cas.initialize()
+        adapter = build_formal_attempt_adapter(cas=cas, runtime=facts)
+        provider = adapter.providers["codex_exec"]
+        self.assertEqual(provider.model_catalog_path, Path(facts.model_binding.catalog_path))
+        with self.assertRaisesRegex(ValueError, "another installed release"):
+            replace(facts, release_commit="b" * 40)
+        with self.assertRaises(TypeError):
+            replace(facts, model_binding=facts.model_binding.as_dict())
+
+    def test_versioned_participant_formal_policy_requires_exact_host_binding(self):
+        facts = self._versioned_runtime()
+        mission = deep_thaw(runtime.successor_mission_contract())
+        mission["execution_policy"].update(schema_version=2, model=facts.model_binding.model)
+        digest = _digest(mission)
+        mission_ref = {"kind": "mission", "identity": MISSION_ID, "revision": 2, "payload_sha256": digest}
+        binding = {"participant_id": "participant.retained", "execution_id": "execution.retained",
+                   "native_thread_id": "thread.retained"}
+        authority = issue_participant_authority(project_id="project.rh", root_identity="fixture-root",
+            canonical_authority_digest="c" * 64, mission_id=MISSION_ID, binding=binding,
+            authorization={"role": "role1", "responsibility_id": "responsibility.retained", "assignment_id": None})
+        references = []
+        def read_exact(reference):
+            references.append(reference)
+            return SimpleNamespace(payload_digest=digest, payload=mission)
+        store = SimpleNamespace(get_revision=read_exact)
+        with patch.object(runtime, "_assert_active_authority", return_value=mission_ref) as resolve:
+            selected = runtime._mission_policy_and_capabilities(store, authority=authority, runtime=facts)
+            resolve.assert_called_once_with(store, authority)
+            self.assertEqual(selected, (facts.model_binding.model, "ultra",
+                ("shell", "web_search", "native_delegation"), SelectedCapabilities(), "codex-provider.v3"))
+            self.assertEqual(references[0].revision, 2)
+            with self.assertRaisesRegex(FormalAttemptBridgeError, "requires its installed Host"):
+                runtime._mission_policy_and_capabilities(store, authority=authority,
+                    runtime=replace(facts, model_binding=None))
+            other_facts = self._versioned_runtime("fixture-other-model")
+            with self.assertRaisesRegex(FormalAttemptBridgeError, "differs from the exact installed"):
+                runtime._mission_policy_and_capabilities(store, authority=authority, runtime=other_facts)
+
+    def test_versioned_formal_intent_preserves_selection_without_rewriting_v2(self):
+        facts = self._versioned_runtime()
+        arguments = {"binding": self.binding, "authority": self.authority, "runtime": facts,
+            "source_digest": "7" * 64, "attachments": (), "model_profile": facts.model_binding.model,
+            "reasoning_effort": "ultra", "baseline_capabilities": (), "selected_capabilities": SelectedCapabilities(),
+            "attempt_id": "attempt.versioned-policy", "previous_attempt_id": None, "correction_basis": None,
+            "provider_profile": "codex-provider.v3"}
+        intent = runtime._attempt_intent(**arguments)
+        self.assertEqual((intent.provider_profile, intent.model_profile, intent.reasoning_effort),
+                         ("codex-provider.v3", facts.model_binding.model, "ultra"))
+        original = intent.as_dict()
+        for changes in ({"model_profile": "fixture-other-model"}, {"reasoning_effort": "high"},
+                        {"runtime": replace(facts, model_binding=None)}):
+            with self.assertRaises(FormalAttemptBridgeError):
+                runtime._attempt_intent(**{**arguments, **changes})
+        self.assertEqual(intent.as_dict(), original)
+        legacy = {**arguments, "model_profile": "gpt-5.6-sol", "provider_profile": "codex-provider.v2"}
+        without_binding = runtime._attempt_intent(**{**legacy, "runtime": replace(facts, model_binding=None)})
+        self.assertEqual(runtime._attempt_intent(**legacy).as_dict(), without_binding.as_dict())
+
     def test_installed_release_source_identity_allows_runtime_symlinks(self) -> None:
         facts = self._controller_runtime()
         executable = facts.release_root / "node_modules" / "package" / "tool.js"
@@ -656,7 +739,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             patch.object(
                 runtime,
                 "_mission_policy_and_capabilities",
-                return_value=("gpt-5.6-sol", "ultra", (), SelectedCapabilities()),
+                return_value=("gpt-5.6-sol", "ultra", (), SelectedCapabilities(), "codex-provider.v2"),
             ),
         ):
             return execute_formal_attempt_operation(
@@ -792,6 +875,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                     "ultra",
                     ("shell", "web_search", "native_delegation"),
                     SelectedCapabilities(),
+                    "codex-provider.v2",
                 ),
             ),
             patch.object(runtime, "prepare_formal_attempt", side_effect=prepare_attempt),
@@ -886,10 +970,11 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                     return SimpleNamespace(payload_digest=digest, payload=mission)
 
                 store = SimpleNamespace(get_revision=read_exact)
-                selected_model, effort, baseline, capabilities = runtime._mission_policy_and_capabilities(
+                selected_model, effort, baseline, capabilities, profile = runtime._mission_policy_and_capabilities(
                     store, authority=authority, runtime=facts,
                 )
                 self.assertEqual((selected_model, effort), (model, "ultra"))
+                self.assertEqual(profile, "codex-provider.v2")
                 self.assertEqual(baseline, ("shell", "web_search", "native_delegation"))
                 self.assertEqual(capabilities, SelectedCapabilities())
                 self.assertEqual(len(read_refs), 1)
@@ -942,7 +1027,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                 patch.object(
                     runtime,
                     "_mission_policy_and_capabilities",
-                    return_value=("gpt-5.6-sol", "ultra", (), SelectedCapabilities()),
+                    return_value=("gpt-5.6-sol", "ultra", (), SelectedCapabilities(), "codex-provider.v2"),
                 ),
                 patch.object(
                     runtime,

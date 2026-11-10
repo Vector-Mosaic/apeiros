@@ -57,6 +57,7 @@ _EXECUTION_POLICY_KEYS = {
     "filesystem",
     "automatic_installation",
 }
+_MODEL_SELECTION_KEYS = {"model", "reasoning_effort"}
 _NETWORK_KEYS = {
     "public_egress",
     "secretless",
@@ -167,13 +168,33 @@ def _capability_identifier(value: Any, location: str) -> str:
     return text
 
 
+def _model_selection_text(value: Any, location: str) -> str:
+    text = _text(value, location)
+    if text != text.strip() or any(
+        ord(character) < 32 or 127 <= ord(character) <= 159 for character in text
+    ):
+        raise _error(
+            "successor_mission_contract_invalid",
+            location,
+            "must be one exact trimmed selection without control characters",
+        )
+    return text
+
+
 def successor_mission_contract(
     contract: Mapping[str, Any] | None = None,
     *,
     selected_capabilities: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
-    """Build or validate the one direct successor Mission-owned contract."""
+    """Build the unchanged default or validate an exact persisted contract.
 
+    Unversioned policies retain their historical closed selections. Version 2
+    records explicit model and effort data; validation is not model availability
+    or installed-runtime admission.
+    """
+
+    policy_version = None
+    reasoning_effort = "ultra"
     if contract is None:
         model = _CURRENT_MODEL
         selections_input: Any = (
@@ -211,18 +232,33 @@ def successor_mission_contract(
             persisted["execution_policy"],
             "successor_mission_contract.execution_policy",
         )
-        _exact(
-            policy,
-            _EXECUTION_POLICY_KEYS,
-            "successor_mission_contract.execution_policy",
-        )
-        model = policy["model"]
-        if model not in (_HISTORICAL_MODEL, _CURRENT_MODEL):
-            raise _error(
-                "successor_mission_contract_invalid",
-                "successor_mission_contract.execution_policy.model",
-                "model must be an exact supported historical or current selection",
+        if "schema_version" in policy:
+            _exact(policy, _EXECUTION_POLICY_KEYS | {"schema_version"},
+                   "successor_mission_contract.execution_policy")
+            if type(policy["schema_version"]) is not int or policy["schema_version"] != 2:
+                raise _error(
+                    "successor_mission_contract_invalid",
+                    "successor_mission_contract.execution_policy.schema_version",
+                    "explicit execution policy schema_version must be 2",
+                )
+            policy_version = 2
+            model = _model_selection_text(
+                policy["model"], "successor_mission_contract.execution_policy.model"
             )
+            reasoning_effort = _model_selection_text(
+                policy["reasoning_effort"],
+                "successor_mission_contract.execution_policy.reasoning_effort",
+            )
+        else:
+            _exact(policy, _EXECUTION_POLICY_KEYS,
+                   "successor_mission_contract.execution_policy")
+            model = policy["model"]
+            if model not in (_HISTORICAL_MODEL, _CURRENT_MODEL):
+                raise _error(
+                    "successor_mission_contract_invalid",
+                    "successor_mission_contract.execution_policy.model",
+                    "model must be an exact supported historical or current selection",
+                )
         network = _mapping(
             policy["network"],
             "successor_mission_contract.execution_policy.network",
@@ -424,7 +460,7 @@ def successor_mission_contract(
         "execution_policy": {
             "provider": "openai",
             "model": model,
-            "reasoning_effort": "ultra",
+            "reasoning_effort": reasoning_effort,
             "model_fallback": False,
             "baseline_capabilities": [
                 "rh_mission",
@@ -457,6 +493,8 @@ def successor_mission_contract(
             "automatic_installation": False,
         },
     }
+    if policy_version is not None:
+        expected["execution_policy"]["schema_version"] = policy_version
     if persisted is not None and canonical_json_bytes(
         persisted
     ) != canonical_json_bytes(expected):
@@ -571,11 +609,15 @@ def direct_mission_astra_successor(
             "mission",
             "model migration requires one current effective unfenced Mission",
         )
-    if record["execution_policy"]["model"] != _HISTORICAL_MODEL:
+    if (
+        "schema_version" in record["execution_policy"]
+        or record["execution_policy"]["model"] != _HISTORICAL_MODEL
+        or record["execution_policy"]["reasoning_effort"] != "ultra"
+    ):
         raise _error(
             "mission_model_migration_invalid",
             "mission.execution_policy.model",
-            "only the exact Sol to Astra model migration is supported",
+            "only the exact unversioned Sol/ultra to Astra/ultra migration is supported",
         )
     control_revision = _positive_int(
         record["control_revision"], "mission.control_revision"
@@ -585,6 +627,56 @@ def direct_mission_astra_successor(
     )
     successor["execution_policy"]["model"] = _CURRENT_MODEL
     successor["control_revision"] = control_revision + 1
+    return deep_freeze(successor)
+
+
+def direct_mission_model_policy_successor(
+    mission: Mapping[str, Any], *, target_selection: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Derive one explicit model switch while preserving all other policy.
+
+    The stopped-owner transaction owns custody, exact preimages and replay;
+    the installed-runtime boundary owns admission of the supplied selection.
+    This derivation neither selects a default nor changes reasoning effort.
+    """
+    record = _direct_mission_lifecycle_source(mission)
+    if (
+        record["lifecycle"] != "active"
+        or record["effective"] is not True
+        or record["fence_reason"] is not None
+        or record["fenced_at"] is not None
+    ):
+        raise _error(
+            "mission_lifecycle_invalid",
+            "mission",
+            "model switch requires one current effective unfenced Mission",
+        )
+    selection = _mapping(target_selection, "target_selection")
+    _exact(selection, _MODEL_SELECTION_KEYS, "target_selection")
+    model = _model_selection_text(selection["model"], "target_selection.model")
+    effort = _model_selection_text(
+        selection["reasoning_effort"], "target_selection.reasoning_effort"
+    )
+    policy = record["execution_policy"]
+    if effort != policy["reasoning_effort"]:
+        raise _error(
+            "mission_model_policy_selection_invalid",
+            "target_selection.reasoning_effort",
+            "model switch must preserve the exact existing reasoning effort",
+        )
+    if model == policy["model"]:
+        raise _error(
+            "mission_model_policy_selection_invalid",
+            "target_selection",
+            "model switch requires a different selection, not a format-only revision",
+        )
+    successor = _mission_successor_document(record, preserve_historical_shape=False)
+    successor["execution_policy"].update(
+        {"schema_version": 2, "model": model, "reasoning_effort": effort}
+    )
+    successor["control_revision"] = _positive_int(
+        record["control_revision"], "mission.control_revision"
+    ) + 1
     return deep_freeze(successor)
 
 
@@ -675,6 +767,7 @@ __all__ = [
     "SUCCESSOR_MISSION_OBJECTIVE",
     "direct_mission_astra_successor",
     "direct_mission_fence_successor",
+    "direct_mission_model_policy_successor",
     "direct_mission_reauthorization_successor",
     "direct_mission_scientific_context_successor",
     "successor_mission_contract",
