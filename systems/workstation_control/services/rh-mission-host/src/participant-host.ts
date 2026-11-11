@@ -16,7 +16,7 @@ import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } fr
 import { MissionBridgeError } from './mission-bridge.js'
 import { missionLaunchContract, modelMissionCall, modelMissionUsage, requireMissionHostSnapshot } from './mission-host.js'
 import { planOpeningDelivery } from './opening-delivery.js'
-import { ParticipantInstructionBindingError, rebindParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
+import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { deliverParticipantRuntimePolicy } from './participant-runtime-policy.js'
 import type { ParticipantNotifications } from './participant-notifications.js'
@@ -933,19 +933,9 @@ export class ParticipantMissionHost {
     let preparationStage = 'request_binding'
     try {
       if (recovery) {
-        const retained = this.lookupExecution(execution.executionId)!
-        const request = rebindParticipantInstructions(retained.request, retained.role, this.config.repoRoot)
-        if (request !== retained.request) {
-          await this.state.update(state => {
-            const current = state.executions[execution.executionId]
-            if (!current || current.request !== retained.request || current.role !== retained.role
-                || current.nativeThreadId !== retained.nativeThreadId || current.nativeCustodyId !== retained.nativeCustodyId) {
-              throw new Error('Retained participant request changed during release rebinding')
-            }
-            state.executions[execution.executionId] = { ...current, request, updatedAt: new Date().toISOString() }
-          })
-          execution = { ...execution, request }
-        }
+        // Validate before native startup, then derive current configuration at
+        // use. Historical requests and their original recovery receipts stay intact.
+        effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot)
       }
       preparationStage = 'native_boundary_start'
       await boundary.start()
@@ -955,7 +945,8 @@ export class ParticipantMissionHost {
         // An uncertain thread/start is reconciled by its dedicated workspace and
         // exact request before any further start. Absence is reported by the native owner.
         if (execution.nativeThreadId === null) {
-          const actual = await boundary.findMaterializedManagedParticipant(execution.request)
+          const actual = await boundary.findMaterializedManagedParticipant(
+            effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot))
           if (actual !== null) await this.materialized(execution.executionId, actual)
         }
         const current = this.lookupExecution(execution.executionId)!
@@ -1052,7 +1043,8 @@ export class ParticipantMissionHost {
     if (!this.modelPolicyRebindings.has(execution.executionId) && execution.request.allowInternalHelpers !== false) return execution.request
     // All roles retain native helpers within their actual assignment. Derive the
     // current native configuration without rewriting the saved request or opening.
-    return effectiveParticipantModelRequest({ ...execution.request, allowInternalHelpers: true }, this.config, this.currentAssignmentInstructions(execution))
+    const current = effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot)
+    return effectiveParticipantModelRequest({ ...current, allowInternalHelpers: true }, this.config, this.currentAssignmentInstructions(execution))
   }
 
   private resumeExistingExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void> {

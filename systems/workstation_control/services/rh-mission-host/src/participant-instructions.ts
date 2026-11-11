@@ -88,10 +88,8 @@ export function resolveParticipantInstructions(repoRoot: string, role: Participa
   return { instructionHierarchy, roleInstructions }
 }
 
-/** Rebind only release-owned locations, never reconstruct a scientific request. */
-export function rebindParticipantInstructions(request: ManagedParticipantRequest, role: ParticipantRole,
-  repoRoot: string): ManagedParticipantRequest {
-  const selected = participantInstructionLayout(repoRoot, role)
+/** Recover the actual canonical source root, not the newly selected release. */
+export function participantInstructionSourceRoot(request: ManagedParticipantRequest, role: ParticipantRole): string {
   const retained = request.instructionHierarchy
   if (!retained || typeof retained.authorityRoot !== 'string' || typeof retained.targetPath !== 'string'
       || !path.isAbsolute(retained.authorityRoot) || path.resolve(retained.authorityRoot) !== retained.authorityRoot
@@ -103,8 +101,30 @@ export function rebindParticipantInstructions(request: ManagedParticipantRequest
   for (const _part of OWNER) originalRoot = path.dirname(originalRoot)
   const original = participantInstructionLayout(originalRoot, role)
   if (retained.authorityRoot !== original.instructionHierarchy.authorityRoot
-      || retained.targetPath !== original.instructionHierarchy.targetPath
-      || (originalRoot !== repoRoot && path.dirname(originalRoot) !== path.dirname(repoRoot))) {
+      || retained.targetPath !== original.instructionHierarchy.targetPath) {
+    throw new ParticipantInstructionBindingError('retained_role_layout_mismatch')
+  }
+  return originalRoot
+}
+
+/** Historical equivalence for old persisted path-rebinding receipts. */
+export function rebindParticipantInstructions(request: ManagedParticipantRequest, role: ParticipantRole,
+  repoRoot: string): ManagedParticipantRequest {
+  return bindParticipantInstructions(request, role, repoRoot, true)
+}
+
+/** Current release instructions for native continuation; the saved request stays original. */
+export function effectiveParticipantInstructions(request: ManagedParticipantRequest, role: ParticipantRole,
+  repoRoot: string): ManagedParticipantRequest {
+  return bindParticipantInstructions(request, role, repoRoot, false)
+}
+
+function bindParticipantInstructions(request: ManagedParticipantRequest, role: ParticipantRole,
+  repoRoot: string, requireEqualContent: boolean): ManagedParticipantRequest {
+  const selected = participantInstructionLayout(repoRoot, role)
+  const originalRoot = participantInstructionSourceRoot(request, role)
+  const retained = request.instructionHierarchy!
+  if (originalRoot !== repoRoot && path.dirname(originalRoot) !== path.dirname(repoRoot)) {
     throw new ParticipantInstructionBindingError('retained_role_layout_mismatch')
   }
   if (retained.authorityRoot === selected.instructionHierarchy.authorityRoot
@@ -112,8 +132,8 @@ export function rebindParticipantInstructions(request: ManagedParticipantRequest
 
   const previous = readBinding(originalRoot, role)
   const next = readBinding(repoRoot, role)
-  if (JSON.stringify(previous.inherited) !== JSON.stringify(next.inherited)
-      || JSON.stringify(previous.inline) !== JSON.stringify(next.inline)) {
+  if (requireEqualContent && (JSON.stringify(previous.inherited) !== JSON.stringify(next.inherited)
+      || JSON.stringify(previous.inline) !== JSON.stringify(next.inline))) {
     throw new ParticipantInstructionBindingError('retained_instruction_content_changed')
   }
   let developerInstructions = request.developerInstructions

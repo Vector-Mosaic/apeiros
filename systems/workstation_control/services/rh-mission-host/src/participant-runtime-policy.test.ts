@@ -34,6 +34,13 @@ test('runtime policy states both selected efforts and inherited helper authority
   assert.match(text, /supplies no authority to start or resume research/)
   assert.match(text, /Native helpers remain available for every RH role, including admitted-result closeout/)
   assert.match(text, /existing Host orchestrator settles the entire family/)
+  assert.match(text, /"organic_helper_max_depth":1/)
+  assert.match(text, /"organic_helper_depth_enforcement":"instructions"/)
+  assert.match(text, /organic depth 0.*direct organic helpers at depth 1 only/)
+  assert.match(text, /Organic helpers must not spawn or delegate further; ask their parent/)
+  assert.match(text, /Every delegation must state the child's actual depth/)
+  assert.match(text, /compaction, resumption and follow-up do not reset depth/)
+  assert.match(text, /does not select a helper headcount/)
   const assignmentInstructions = 'Complete only the final Strategy warranted by this exact admitted result.'
   assert.ok(participantRuntimePolicyText({ ...policy, assignmentInstructions }).includes(JSON.stringify({ instructions: assignmentInstructions })))
   const changed = participantRuntimePolicyText({ ...policy, helperReasoningEffort: 'max', policyRevision: 'mission-revision-2' })

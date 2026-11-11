@@ -177,6 +177,20 @@ supervision. A bounded helper need not become an indefinitely active Goal.
 
 [Private operational or separate-project material omitted.]
 
+Each independently hosted participant may use **one organic helper generation**:
+the participant is depth 0 and its direct assistants are depth 1. Organic
+assistants do not spawn further assistants; they ask their parent to arrange
+additional help. The parent integrates their results and retains responsibility.
+This applies equally to every role, including independently assigned RH helpers,
+whose own direct organic assistants are distinct from organizational assignments.
+It limits nesting, not helper headcount or the existing authority to establish
+continuing work. Context renewal and resumption preserve actual ancestry.
+Neither a role label nor a new assignment created just to evade the rule resets
+the boundary. The [common instructions](Instructions/AGENTS.md#one-organic-helper-generation-per-participant)
+carry it to every role and descendant. This is behavioral policy: the pinned
+native V2 runtime has no supported depth control. Its V1-only `agents.max_depth`
+setting does not enforce this rule; no native patch or V1 switch is selected.
+
 Ultra and native subagents remain selected for all RH roles, including the
 admitted-result closeout assignment. Closeout helpers may read, check, draft and
 help complete that assignment within the parent's existing permissions. The

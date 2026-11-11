@@ -27,7 +27,8 @@ import {
   type ManagedParticipantState,
   type ThreadGoal,
 } from '../../../packages/codex-thread-core/dist/index.js'
-import { rebindParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
+import { effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
+import { participantRuntimeHelperAuthorityText } from './participant-runtime-policy.js'
 import { participantGoalObjective } from './participant-host.js'
 
 const MODEL = 'gpt-6-astra'
@@ -99,6 +100,7 @@ function failureCauses(error: unknown): Array<Record<string, unknown>> {
 class ObservedBoundary extends CodexAppServerBoundary {
   readonly methods: string[] = []
   readonly actions: string[] = []
+  readonly resumeInstructions: string[] = []
   private seedReleasePermitted = false
   private seedReleaseSubmitted = false
   private carrierResume: { objective: string; releases: number; goalSets: number } | null = null
@@ -106,6 +108,7 @@ class ObservedBoundary extends CodexAppServerBoundary {
   protected override request(method: string, params: unknown, signal?: AbortSignal, phase?: string): Promise<any> {
     this.methods.push(method)
     const input = object(params)
+    if (method === 'thread/resume') this.resumeInstructions.push(String(input.developerInstructions))
     // Only the explicit repaired-Goal resume below can activate scripted work.
     // No turn/start or rewritten native mutation is used by this fixture.
     assert.notEqual(method, 'turn/start')
@@ -253,7 +256,7 @@ async function history(boundary: ObservedBoundary, threadId: string, signal: Abo
   return rows
 }
 
-test('native held Role1 recovers across equal-content release paths without inference or initial replay', {
+test('native held Role1 receives changed current instructions while preserving original history; resumed researcher receives the depth rule', {
   skip: process.env.RH_MANAGED_NATIVE_CODEX ? false : 'requires the closed staging managed-native runtime selector',
   timeout: 90_000,
 }, async t => {
@@ -490,7 +493,12 @@ test('native held Role1 recovers across equal-content release paths without infe
     assertNoInferenceRequests()
 
     phase = 'rebind_and_recover_original_goal'
-    const rebound = rebindParticipantInstructions(request, 'role1', releaseB)
+    const commonB = path.join(releaseB, INSTRUCTIONS, 'AGENTS.md')
+    const currentMarker = 'Current selected release instruction: use one organic helper generation.'
+    fs.chmodSync(commonB, 0o600)
+    fs.appendFileSync(commonB, '\n' + currentMarker + '\n')
+    fs.chmodSync(commonB, 0o400)
+    const rebound = effectiveParticipantInstructions(request, 'role1', releaseB)
     assert.notEqual(rebound, request)
     assert.deepEqual(request, originalRequest)
     assert.deepEqual(rebound, { ...request,
@@ -510,6 +518,9 @@ test('native held Role1 recovers across equal-content release paths without infe
     assertHeld(result)
     assert.equal(result.commandCoverage, 'closed_custody')
     assert.deepEqual(result.goal, originalGoal)
+    assert.equal(recovered.boundary.resumeInstructions.length, 1)
+    assert.ok(recovered.boundary.resumeInstructions[0]!.includes(currentMarker))
+    assert.ok(recovered.boundary.resumeInstructions[0]!.includes('One organic helper generation per participant'))
     assert.deepEqual(await history(recovered.boundary, started.threadId, t.signal), originalHistory)
     phase = 'verify_recovered_retained_context'
     assert.equal(await recovered.boundary.fixtureRolloutPath(started.threadId), rolloutPath)
@@ -538,7 +549,8 @@ test('native held Role1 recovers across equal-content release paths without infe
     const researcher = resolveParticipantInstructions(releaseB, 'researcher')
     const longRequest: ManagedParticipantRequest = {
       executionId: 'native-long-assignment-recovery', mode: 'goal', objective: longPurpose,
-      developerInstructions: researcher.roleInstructions.join('\n\n') + '\nCredentialless synthetic fixture only.',
+      developerInstructions: researcher.roleInstructions.join('\n\n') + '\nCredentialless synthetic fixture only.\n'
+        + participantRuntimeHelperAuthorityText(true),
       instructionHierarchy: researcher.instructionHierarchy, initialContextText: longContext, dynamicTools: [],
     }
     const retainedRequest = structuredClone(longRequest)
@@ -617,6 +629,12 @@ test('native held Role1 recovers across equal-content release paths without infe
         .flatMap((item: unknown) => Array.isArray(object(item).content) ? object(item).content : [])
         .map((part: unknown) => object(part).text)
       assert.equal(texts.filter((text: unknown) => text === longContext).length, 1)
+      const developerTexts = body.input.filter((item: unknown) => object(item).type === 'message'
+        && object(item).role === 'developer').flatMap((item: unknown) => object(item).content ?? [])
+        .map((part: unknown) => object(part).text).filter((text: unknown): text is string => typeof text === 'string')
+      assert.ok(developerTexts.some(text => text.includes('direct organic helpers at depth 1 only')))
+      assert.ok(developerTexts.some(text => text.includes('Organic helpers must not spawn or delegate further')))
+      assert.ok(developerTexts.some(text => text.includes('compaction, resumption and follow-up do not reset depth')))
       // Park the actual native Goal while its one synthetic response is held.
       // Completion is observed only after returning that response, never here.
       const parking = await longRecovered.boundary.parkManagedParticipant(longIdentity.threadId, 'operator_stop')

@@ -55,6 +55,34 @@ Continue work on its adequate actual basis, and bring consequential changes into
 
 Use a fitting available capability for its actual job and authority, after recovering any consequential syntax or effects from its usage interface. A read, capture, interpretation, proof attempt, workspace publication, Strategy decision, A1 triage, Admission decision, and canonical publication are different acts. None silently performs or authorizes the next. Resolve uncertain effects through their existing owner before retrying something that could duplicate them.
 
+## One organic helper generation per participant
+
+Each independently hosted RH participant is organic depth **0** and may spawn
+direct organic helpers at depth **1** only. This applies to every RH role,
+including independently assigned helpers, advisory and formal-review roles,
+and admitted-result closeout. Organic helpers must not spawn or delegate
+further. If additional assistance would materially help, tell the parent what
+work is needed and why; the parent decides whether to assign another direct
+helper and remains responsible for integrating the result.
+
+Every delegation must state the child's actual depth and this one-generation
+limit, including a child without inherited history. Context renewal, compaction,
+resumption and follow-up do not reset depth. Do not bypass the limit through
+another chat, CLI, tool, role label or an independent assignment created merely
+to evade it. Keep this instruction in every renewed working context and pass it
+to every helper. The pinned native V2 runtime exposes no effective depth setting;
+this is an instruction you must follow, not a claim that native spawning will
+refuse an over-depth request.
+
+Independently assigned RH participants retain their own responsibility,
+permissions, recovery and direct helper families through the existing
+organization owner. Organic helpers remain within their parent's assignment
+and permissions; they do not become independent scientific participants or
+independent formal reviewers. The rule selects generation depth, not helper
+headcount, account usage, research-assignment authority or permission to restart
+work. The [delegation guide](Delegating_And_Continuing.md) preserves those
+distinct relationships.
+
 ## Use available compute efficiently
 
 All work started by Role1, investigation executives, researchers, or other workers that

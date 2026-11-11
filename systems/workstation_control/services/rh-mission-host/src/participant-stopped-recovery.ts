@@ -5,7 +5,7 @@ import path from 'node:path'
 import type { ManagedParticipantCommand } from '../../../packages/codex-thread-core/dist/index.js'
 import { ParticipantCommunications, participantDigest, type ParticipantCommunicationOwners } from './participant-communications.js'
 import { readStoppedParticipantControl } from './participant-control.js'
-import { rebindParticipantInstructions } from './participant-instructions.js'
+import { participantInstructionSourceRoot, rebindParticipantInstructions } from './participant-instructions.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
 import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
 import { ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled, type ParticipantExecutionRecord, type ParticipantRecoveryReference,
@@ -614,10 +614,11 @@ export async function validateParticipantRecoveryReferences(execution: Participa
     const request = obj(original.request), baseline = obj(request.baseline)
     let sameRequest = same(baseline.request, execution.request)
     if (!sameRequest && selectedRepoRoot !== undefined) {
-      // The existing instruction owner permits only content-identical, sibling
-      // release rebinding. It does not reconstruct the scientific request.
+      // Validate the historical A-to-B path-only change against saved B, not
+      // newly selected release C whose current instructions may have changed.
       sameRequest = same(rebindParticipantInstructions(baseline.request as ParticipantExecutionRecord['request'],
-        baseline.role as ParticipantExecutionRecord['role'], selectedRepoRoot), execution.request)
+        baseline.role as ParticipantExecutionRecord['role'],
+        participantInstructionSourceRoot(execution.request, execution.role)), execution.request)
     }
     if (baseline.participantId !== execution.participantId || baseline.executionId !== execution.executionId
         || baseline.nativeThreadId !== execution.nativeThreadId || baseline.role !== execution.role || !sameRequest) throw new Error('stopped_recovery_original_request_changed')

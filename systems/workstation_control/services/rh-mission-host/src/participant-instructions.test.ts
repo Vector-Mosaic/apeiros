@@ -6,6 +6,7 @@ import test, { type TestContext } from 'node:test'
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import {
   ParticipantInstructionBindingError,
+  effectiveParticipantInstructions,
   participantInstructionLayout,
   rebindParticipantInstructions,
   resolveParticipantInstructions,
@@ -81,6 +82,27 @@ function assertBindingFailure(action: () => unknown, code: string): void {
     return true
   })
 }
+
+test('current instruction selection updates only authenticated canonical configuration and preserves original science', context => {
+  const { oldRoot, selectedRoot } = releases(context)
+  const oldFile = source(oldRoot, 'Helper.md')
+  const scientific = 'Original assigned question and exact mathematical hypotheses.'
+  const request = retainedRequest(oldRoot, 'helper', `Complete canonical role source: ${oldFile}\n${CONTENT['Helper.md']}\n${scientific}`)
+  const original = structuredClone(request)
+  fs.appendFileSync(source(selectedRoot, 'AGENTS.md'), 'Each independent participant may use only direct organic helpers.\n')
+  const currentRole = '# Current helper instructions\nOrganizational leaf; direct organic helpers remain available.\n'
+  fs.writeFileSync(source(selectedRoot, 'Helper.md'), currentRole)
+  const selected = effectiveParticipantInstructions(request, 'helper', selectedRoot)
+  assert.deepEqual(request, original)
+  assertPreserved(request, selected)
+  assert.equal(selected.objective, request.objective)
+  assert.equal(selected.initialContextText, request.initialContextText)
+  assert.deepEqual(selected.instructionHierarchy, hierarchy(selectedRoot, 'helper'))
+  assert.equal(selected.developerInstructions,
+    `Complete canonical role source: ${source(selectedRoot, 'Helper.md')}\n${currentRole}\n${scientific}`)
+  assertBindingFailure(() => rebindParticipantInstructions(request, 'helper', selectedRoot), 'retained_instruction_content_changed')
+  assertBindingFailure(() => effectiveParticipantInstructions({ ...request, developerInstructions: 'Not the original canonical prefix' }, 'helper', selectedRoot), 'role_inline_source_mismatch')
+})
 
 test('equal-content Role1 instruction rebinding preserves the retained request and is idempotent', context => {
   const { oldRoot, selectedRoot } = releases(context)

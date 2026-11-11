@@ -371,6 +371,12 @@ test('completed stopped recovery survives canonical operation rereads without ch
     resolveParticipantInstructions(f.selectedRoot, retained.role).instructionHierarchy.authorityRoot)
   await validateParticipantRecoveryReferences(rebound, freshOperations, freshResults, f.selectedRoot)
 
+  const laterRoot = path.join(path.dirname(f.selectedRoot), 'later-current-release')
+  await fs.promises.cp(f.selectedRoot, laterRoot, { recursive: true })
+  await fs.promises.appendFile(path.join(laterRoot, 'docs/systems/mathematical_research/Instructions/AGENTS.md'),
+    '\nCurrent policy permits one organic generation.\n')
+  await validateParticipantRecoveryReferences(rebound, freshOperations, freshResults, laterRoot)
+
   const changedTool = structuredClone(rebound)
   const tool = changedTool.request.dynamicTools![0]!
   asObject(asObject(asObject(tool.inputSchema).properties).zeta).type = 'integer'

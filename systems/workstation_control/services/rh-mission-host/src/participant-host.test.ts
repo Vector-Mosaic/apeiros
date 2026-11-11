@@ -1628,7 +1628,7 @@ test('a completed recovery receipt with a forged held thread binding cannot admi
   } finally { await h.cleanup() }
 })
 
-test('cold recovery permits only the genuine equal-content instruction rebind while keeping original proof and purpose', async () => {
+test('cold recovery derives current instructions while keeping the original request, proof and purpose', async () => {
   const h = await harness(async callback => callback(), async callback => callback(), () => true)
   try {
     const output = await retainColdHistoricalExecution(h, 'output')
@@ -1648,9 +1648,11 @@ test('cold recovery permits only the genuine equal-content instruction rebind wh
     await owner.startExecution(h.host.lookupExecution(output.original.executionId)!, true, true)
     const retained = h.host.lookupExecution(output.original.executionId)!
     assert.equal(retained.failure, null)
-    assert.deepEqual(retained.request, { ...output.original.request,
-      developerInstructions: [...selectedInstructions.roleInstructions, originalScientificInstructions].join('\n'),
-      instructionHierarchy: selectedInstructions.instructionHierarchy })
+    assert.deepEqual(retained.request, output.original.request)
+    const effective = h.nativeRequests.find(row => row.operation === 'recover')!.request
+    assert.deepEqual(effective.instructionHierarchy, selectedInstructions.instructionHierarchy)
+    assert.match(effective.developerInstructions, /direct organic helpers at depth 1 only/)
+    assert.equal(effective.objective, output.original.request.objective)
     assert.equal(h.calls.some(call => call.operation === 'activate'), false)
     const reference = proof.references.get(output.original.executionId)!
     const original = await proof.operations.read(reference.operationId, { participantId: output.original.participantId,
@@ -1661,7 +1663,7 @@ test('cold recovery permits only the genuine equal-content instruction rebind wh
   } finally { await h.cleanup() }
 })
 
-test('retained recovery persists equal-content release rebinding before native startup without rebuilding science', async () => {
+test('retained recovery preserves original request before native startup without rebuilding science', async () => {
   const h = await harness(async callback => callback(), async callback => callback(), () => true)
   try {
     await retainClosedSuspendedExecution(h, 'root')
@@ -1684,8 +1686,7 @@ test('retained recovery persists equal-content release rebinding before native s
     let persistedBeforeNativeStart = false
     h.nativeFaults.set('root', { beforeNativeStart: async () => {
       const disk = await new ParticipantStateStore(h.store.filename, 'mission').load()
-      assert.deepEqual(disk.executions.root!.request, { ...original.request,
-        instructionHierarchy: participantInstructionLayout(h.config.repoRoot, 'role1').instructionHierarchy })
+      assert.deepEqual(disk.executions.root!.request, original.request)
       assert.deepEqual(disk.executions.root!.openingPortions, original.openingPortions)
       assert.deepEqual(disk.executions.root!.closedNativeCustodies, original.closedNativeCustodies)
       persistedBeforeNativeStart = true
@@ -1722,14 +1723,14 @@ test('retained recovery persists equal-content release rebinding before native s
   } finally { await h.cleanup() }
 })
 
-test('incompatible retained instructions fail visibly before native startup and do not retry during pause', async () => {
+test('missing original instruction sources fail visibly before native startup and do not retry during pause', async () => {
   const h = await harness(async callback => callback(), async callback => callback(), () => true)
   try {
     await retainClosedSuspendedExecution(h, 'root')
     const previousRoot = path.join(h.directory, 'previous-release')
     await fs.promises.cp(h.config.repoRoot, previousRoot, { recursive: true })
     const hierarchy = participantInstructionLayout(previousRoot, 'role1').instructionHierarchy
-    await fs.promises.writeFile(path.join(hierarchy.authorityRoot, 'AGENTS.md'), 'Different original scientific instructions')
+    await fs.promises.unlink(path.join(hierarchy.authorityRoot, 'AGENTS.md'))
     await h.store.update(state => { state.executions.root!.request = { ...state.executions.root!.request, instructionHierarchy: hierarchy } })
     const original = h.host.lookupExecution('root')!
     await h.host.initialize()
@@ -1739,7 +1740,7 @@ test('incompatible retained instructions fail visibly before native startup and 
     assert.equal(h.calls.filter(call => call.operation === 'stop-native').length, 1)
     const retained = h.host.lookupExecution('root')!
     assert.equal(retained.failure?.stage, 'request_binding')
-    assert.equal(retained.failure?.recovery_code, 'retained_instruction_content_changed')
+    assert.equal(retained.failure?.recovery_code, 'instruction_source_invalid')
     assert.equal(retained.failure?.native_submission_started, false)
     assert.equal(retained.failure?.recovery_required, true)
     assert.deepEqual(retained.request, original.request)
@@ -1750,25 +1751,6 @@ test('incompatible retained instructions fail visibly before native startup and 
     assert.equal(h.calls.some(call => call.operation === 'start-native'), false)
     await h.host.close()
   } finally { await h.cleanup() }
-})
-
-test('request rebinding publication failure prevents native startup', async () => {
-  const h = await harness(async callback => callback(), async callback => callback(), () => true)
-  const update = h.store.update.bind(h.store)
-  try {
-    await retainClosedSuspendedExecution(h, 'root')
-    const previousRoot = path.join(h.directory, 'previous-release')
-    await fs.promises.cp(h.config.repoRoot, previousRoot, { recursive: true })
-    await h.store.update(state => { state.executions.root!.request = { ...state.executions.root!.request,
-      instructionHierarchy: participantInstructionLayout(previousRoot, 'role1').instructionHierarchy } })
-    const original = h.host.lookupExecution('root')!
-    await h.host.initialize()
-    h.store.update = async () => { throw new Error('fixture publication unavailable') }
-    const privateHost = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void> }
-    await assert.rejects(privateHost.startExecution(original, true, true), /fixture publication unavailable/)
-    assert.equal(h.calls.some(call => ['start-native', 'recover-native', 'activate'].includes(call.operation)), false)
-    assert.deepEqual(h.host.lookupExecution('root')!.request, original.request)
-  } finally { h.store.update = update; await h.host.close(); await h.cleanup() }
 })
 
 test('failed preflight preserves exact parked custody despite a stale suspending phase and does not retry during pause', async () => {

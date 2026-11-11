@@ -7,6 +7,11 @@ import type { ParticipantBinding } from './mission-bridge.js'
 import type { ParticipantModelPolicy } from './participant-model-policy.js'
 import type { ParticipantOperationCustody } from './participant-results.js'
 
+/** Behavioral instruction policy; the pinned native V2 exposes no depth cap. */
+const RH_ORGANIC_HELPER_MAX_DEPTH = 1
+
+const ORGANIC_HELPER_DEPTH_INSTRUCTIONS = 'Each independently hosted RH participant is organic depth 0 and may spawn direct organic helpers at depth 1 only. Organic helpers must not spawn or delegate further; ask their parent for any additional help needed. Every delegation must state the child\'s actual depth and the one-generation limit, including a child without inherited history. Context renewal, compaction, resumption and follow-up do not reset depth. Do not bypass this boundary through another chat, CLI, tool, role label or a new independent assignment created merely to evade it. Independently assigned RH participants retain their own responsibilities and direct helper families under the existing organization owner. This depth rule does not select a helper headcount or change research-delegation authority.'
+
 export type ParticipantRuntimePolicy = ParticipantModelPolicy & Readonly<{
   /** Existing current policy-bearing Mission identity@revision:payload digest. */
   policyRevision: string
@@ -27,6 +32,7 @@ export function participantRuntimeHelperAuthorityText(allowInternalHelpers: bool
     : 'This participant\'s existing role does not permit organic native helpers. Its other current permissions and independently managed research delegation rules retain their existing owners.')
     + ' This current selection supersedes any earlier blanket statement that unmanaged native spawning is unavailable; it does not expand the participant\'s scientific or resource authority.'
     + (allowInternalHelpers ? ' Native helpers remain available for every RH role, including admitted-result closeout. In closeout they may read, check, draft and help complete its exact finalization under the parent\'s existing permissions. Earlier blanket prohibitions on delegation do not disable those internal assistants or authorize independently assigned work. No new research, succession or public disclosure follows. The parent remains responsible for the integrated result, and the existing Host orchestrator settles the entire family.' : '')
+    + (allowInternalHelpers ? ' ' + ORGANIC_HELPER_DEPTH_INSTRUCTIONS : '')
 }
 
 /** Keep the actual assignment in native developer configuration, including after context rebuilding. */
@@ -53,8 +59,9 @@ export function participantRuntimePolicyText(policy: ParticipantRuntimePolicy): 
     JSON.stringify({ mission_revision: exactText(policy.policyRevision, 'Mission policy-bearing revision'),
       provider: exactText(policy.expectedModelProvider, 'model provider'), model: exactText(policy.expectedModel, 'model'),
       reasoning_effort: rootEffort, helper_reasoning_effort: helperEffort,
-      organic_helpers_allowed: policy.allowInternalHelpers }),
-    'The reasoning_effort applies to every independently hosted RH participant, including continuing research delegates. The helper_reasoning_effort applies to actual organic native subagents at every depth. Trusted native parentage determines which setting applies. Both selections must be honored exactly; unsupported or mismatched policy fails before inference, without silent fallback.',
+      organic_helpers_allowed: policy.allowInternalHelpers, organic_helper_max_depth: RH_ORGANIC_HELPER_MAX_DEPTH,
+      organic_helper_depth_enforcement: 'instructions' }),
+    'The reasoning_effort applies to every independently hosted RH participant, including continuing research delegates. The helper_reasoning_effort applies to their direct organic native subagents. Trusted native parentage determines which setting applies. Both selections must be honored exactly; unsupported or mismatched policy fails before inference, without silent fallback.',
     participantRuntimeHelperAuthorityText(policy.allowInternalHelpers),
     ...(policy.assignmentInstructions ? [participantRuntimeAssignmentText(policy.assignmentInstructions)] : []),
     'This current developer policy governs this continuation and supersedes earlier runtime-setting descriptions, including any earlier blanket statement that unmanaged native spawning is unavailable. The original conversation remains historical evidence. This message changes no scientific objective, assignment, proof standard, current tool grant, account, budget, concurrency selection or independent pause, and supplies no authority to start or resume research.',
