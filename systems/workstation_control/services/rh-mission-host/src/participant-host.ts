@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { managedRegistrationAdmissionReady, ManagedParticipantRecoveryPreflightError } from '../../../packages/codex-thread-core/dist/index.js'
+import { managedRegistrationAdmissionReady, ManagedParticipantRecoveryPreflightError, resolveGoalEpochInstructions } from '../../../packages/codex-thread-core/dist/index.js'
 
 import type {
   CodexExecutionObservation, DynamicToolCall, DynamicToolCallResult, DynamicToolSpec,
@@ -866,8 +866,16 @@ export class ParticipantMissionHost {
     const mission = object(snapshot.current_state.mission, 'current runtime policy Mission')
     missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
     const reference = object(mission.reference, 'current runtime policy reference')
+    const assignmentInstructions = this.currentAssignmentInstructions(execution)
+    // Derive current role and assignment instructions even when the native
+    // request was already retained in this process. Explicit held input reaches
+    // context deltas that can omit an ordinary developer-configuration change.
+    const current = effectiveParticipantModelRequest({
+      ...effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot), allowInternalHelpers: true,
+    }, this.config, assignmentInstructions)
+    const { developerInstructions } = resolveGoalEpochInstructions(current, [this.config.repoRoot])
     const policy = { ...this.config, policyRevision: `${text(reference.identity, 'Mission identity')}@${String(reference.revision)}:${text(reference.payload_sha256, 'Mission payload digest')}`,
-      allowInternalHelpers: true, assignmentInstructions: this.currentAssignmentInstructions(execution) }
+      allowInternalHelpers: true, assignmentInstructions, developerInstructions }
     const actual = await boundary.readManagedParticipantState(identity.threadId)
     if (actual.freshness !== 'fresh' || actual.control?.custodyId !== identity.custodyId || !actual.control.held) {
       throw new Error('Runtime policy delivery requires the current held native family')

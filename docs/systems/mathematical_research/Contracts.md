@@ -1396,18 +1396,28 @@ custody. A matching substring, successful configuration reply or inferred
 comprehension does not replace those observations. This model-identity announcement
 retains its existing native owner; it does not deliver effort-only policy changes.
 
-The Host separately delivers the current checked runtime policy and actual
-assigned purpose to the held parent and retained organic helpers through the
+The Host separately delivers the current checked runtime policy, actual
+assigned purpose and complete effective developer instructions to the held
+parent and retained organic helpers through the
 existing canonical managed-input prepare/append/reconcile owner. The native
 `runtime_policy` input kind preserves developer authority and is bound into the
 original locator and reconciliation. The complete current Mission reference
-distinguishes later reselection from an earlier identical policy. Canonical
+distinguishes later reselection from an earlier identical policy. The full
+payload digest also distinguishes a change in common or role instructions
+without a Mission-policy change. Resolve those complete bodies with the same
+canonical role mapping and renderer used for native start/resume; do not
+substitute a summary or selected sentences. An organic recipient receives its
+parent's governing instruction set within its own helper assignment, not the
+parent's appointment or independent decision authority. Canonical
 receipt and application to the current model context remain different facts:
 reconciliation recognizes the original native item and its exact authoritative
 message payload without appending it again; a conflicting or duplicate identity
 rejects. Unconfirmed application holds admission. This introduces no separate
-policy ledger or history rewrite. Neither effective configuration, canonical
-delivery nor the native model announcement supplies research-resume authority
+policy ledger or history rewrite. Explicit full-instruction delivery closes the
+retained-context delta gap before release rather than waiting for compaction.
+Native rebuilding still receives the effective developer configuration. Delivery
+and rebuilding establish supplied context, not understanding or adherence.
+Effective configuration, canonical delivery and the native model announcement supply no research-resume authority
 or overrides an independent pause. Existing formal Attempt intents/results keep
 their original model and effort on replay.
 

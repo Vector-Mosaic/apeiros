@@ -1,14 +1,14 @@
 /**
  * Staging-only, credentialless qualification of Host release rebinding against
- * the pinned native App Server. Held recovery admits no inference. One explicit
- * repaired-Goal activation receives a scripted response from the private loopback
- * endpoint, without provider credentials or external model work. Native startup
+ * the pinned native App Server. Held recovery admits no inference. Explicit
+ * repaired-Goal and retained-family activations receive scripted responses from
+ * the private loopback endpoint, without credentials or external model work. Native startup
  * WebSocket setup is refused without accepting a WebSocket.
  * The staging runner supplies the three RH_MANAGED_NATIVE_* selectors and owns
  * the private network namespace and authenticated existing native product.
  */
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
@@ -19,6 +19,7 @@ import {
   CodexAppServerBoundary,
   ManagedParticipantRecoveryPreflightError,
   boundaryErrorLogFields,
+  resolveGoalEpochInstructions,
   type CodexAppServerBoundaryOptions,
   type ManagedParticipantClosedCustody,
   type ManagedParticipantItemPage,
@@ -28,7 +29,8 @@ import {
   type ThreadGoal,
 } from '../../../packages/codex-thread-core/dist/index.js'
 import { effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
-import { participantRuntimeHelperAuthorityText } from './participant-runtime-policy.js'
+import { deliverParticipantRuntimePolicy, participantRuntimeHelperAuthorityText, participantRuntimePolicyText } from './participant-runtime-policy.js'
+import { ParticipantOperationCustody } from './participant-results.js'
 import { participantGoalObjective } from './participant-host.js'
 
 const MODEL = 'gpt-6-astra'
@@ -237,7 +239,7 @@ function assertHeld(state: ManagedParticipantState): void {
   assert.equal(state.activeTurnId, null)
 }
 
-async function history(boundary: ObservedBoundary, threadId: string, signal: AbortSignal): Promise<ManagedParticipantItemPage['data']> {
+async function history(boundary: CodexAppServerBoundary, threadId: string, signal: AbortSignal): Promise<ManagedParticipantItemPage['data']> {
   const rows: ManagedParticipantItemPage['data'][number][] = []
   const cursors = new Set<string>()
   let cursor: string | null = null
@@ -733,5 +735,353 @@ test('native held Role1 receives changed current instructions while preserving o
         primary: primaryFailure, cleanup: cleanupFailures, final_method_trail: methodTrail(), provider: providerObservation(),
       }))
     }
+  }
+})
+
+type FamilyProviderCall = {
+  threadId: string; sequence: number; body: Record<string, any>; response: http.ServerResponse; answered: boolean
+}
+
+/** Observe the actual protocol without weakening the inert recovery fixture above. */
+class InstructionFamilyBoundary extends CodexAppServerBoundary {
+  readonly methods: string[] = []
+  protected override request(method: string, params: unknown, signal?: AbortSignal, phase?: string): Promise<any> {
+    this.methods.push(method)
+    return super.request(method, params, signal, phase)
+  }
+}
+
+function familyTool(call: FamilyProviderCall, name: string, args: Record<string, string>): Record<string, any> {
+  const catalogs = call.body.input.filter((item: Record<string, any>) => item.type === 'additional_tools')
+  assert.equal(catalogs.length, 1, 'native Responses Lite request omitted its actual tool catalog')
+  const offered = catalogs[0].tools.flatMap((tool: Record<string, any>) => tool.type === 'namespace'
+    ? tool.tools.map((nested: Record<string, any>) => ({ namespace: tool.name, spec: nested }))
+    : [{ spec: tool }]).filter((tool: Record<string, any>) => tool.spec.type === 'function' && tool.spec.name === name)
+  assert.equal(offered.length, 1)
+  assert.equal(offered[0].namespace, 'collaboration')
+  const schema = offered[0].spec.parameters
+  assert.equal(schema.type, 'object')
+  assert.equal(schema.additionalProperties, false)
+  for (const required of schema.required) assert.ok(Object.hasOwn(args, required))
+  for (const [key, value] of Object.entries(args)) {
+    assert.equal(schema.properties[key].type, 'string')
+    if (schema.properties[key].enum) assert.ok(schema.properties[key].enum.includes(value))
+  }
+  return { type: 'function_call', namespace: offered[0].namespace, name,
+    call_id: `instructions-${name}`, arguments: JSON.stringify(args) }
+}
+
+function answerFamily(call: FamilyProviderCall, item: Record<string, any> | string): void {
+  assert.equal(call.answered, false)
+  assert.equal(call.response.destroyed, false)
+  call.answered = true
+  const id = randomUUID()
+  const output = typeof item === 'string'
+    ? { type: 'message', id: randomUUID(), role: 'assistant', content: [{ type: 'output_text', text: item }] } : item
+  const events = [{ type: 'response.created', response: { id } }, { type: 'response.output_item.done', item: output },
+    { type: 'response.completed', response: { id, usage: { input_tokens: 0, input_tokens_details: null,
+      output_tokens: 0, output_tokens_details: null, total_tokens: 0 } } }]
+  const bytes = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join('')
+  call.response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Content-Length': Buffer.byteLength(bytes) })
+  call.response.end(bytes)
+}
+
+test('first native requests after held recovery carry complete current Role1 instructions for the retained root and organic helper', {
+  skip: process.env.RH_MANAGED_NATIVE_CODEX ? false : 'requires the closed staging managed-native runtime selector',
+  timeout: 90_000,
+}, async t => {
+  let phase = 'setup'
+  let root: string | null = null
+  let server: http.Server | null = null
+  let boundary: InstructionFamilyBoundary | null = null
+  let identity: ManagedParticipantMaterializedIdentity | null = null
+  let priorHome: string | undefined
+  let homeChanged = false
+  let failure: unknown = null
+  let passed = false
+  let physicallyClosed = 0
+  let rootId = ''
+  let childId = ''
+  let currentPolicyText = ''
+  const calls: FamilyProviderCall[] = []
+  const counts = new Map<string, number>()
+  const firstUpdated = new Set<string>()
+  const sockets = new Set<Duplex>()
+  const histories = new Map<string, ManagedParticipantItemPage['data']>()
+  const closedProofs = new Map<string, ManagedParticipantClosedCustody>()
+  const rootContext = 'RETAINED_INSTRUCTION_ROOT_SCIENTIFIC_CONTEXT'
+  const childAssignment = 'RETAINED_INSTRUCTION_CHILD_ORIGINAL_ASSIGNMENT'
+  const until = async (predicate: () => boolean | Promise<boolean>): Promise<void> => {
+    const deadline = Date.now() + 10_000
+    while (!await predicate()) {
+      if (failure) throw failure
+      t.signal.throwIfAborted()
+      assert.ok(Date.now() < deadline, 'bounded instruction family fixture did not settle')
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+  }
+  const settled = async (): Promise<boolean> => {
+    const state = await boundary!.readManagedParticipantState(rootId)
+    return state.freshness === 'fresh' && state.control?.held === true
+      && [state, ...(state.internalHelpers ?? [])].every(member => member.freshness === 'fresh'
+        && member.activeTurnId === null && member.control?.held === true && member.control.activeInference === 0
+        && member.control.admittedTools === 0 && member.control.waitingInference === 0
+        && member.control.activeOwnerOperations === 0 && member.pendingOwnerOperations === 0)
+  }
+  try {
+    assert.equal(process.platform, 'linux')
+    for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_ACCESS_TOKEN']) assert.equal(Boolean(process.env[key]), false)
+    const native = requiredPath('RH_MANAGED_NATIVE_CODEX')
+    const catalog = requiredPath('RH_MANAGED_NATIVE_MODEL_CATALOG')
+    const parent = requiredPath('RH_MANAGED_NATIVE_FIXTURE_ROOT')
+    assert.deepEqual(fs.readdirSync(parent), [])
+    assert.ok(fs.statSync(native).isFile() && fs.statSync(path.join(path.dirname(native), 'codex-code-mode-host')).isFile())
+    const repo = fs.realpathSync(path.resolve(path.dirname(catalog), '../../../../..'))
+    assert.equal(catalog, path.join(repo, CATALOG))
+    root = fs.mkdtempSync(path.join(parent, 'instruction-family-'))
+    const codexHome = path.join(root, 'codex-home')
+    const workspace = path.join(root, 'participant-workspace')
+    const appServerCwd = path.join(root, 'app-server')
+    const releaseA = path.join(root, 'release-a')
+    const releaseB = path.join(root, 'release-b')
+    for (const directory of [codexHome, workspace, appServerCwd]) fs.mkdirSync(directory, { mode: 0o700 })
+    for (const relative of [path.join(INSTRUCTIONS, 'AGENTS.md'), path.join(INSTRUCTIONS, 'executive', 'AGENTS.md'),
+      path.join(INSTRUCTIONS, 'executive', 'role1', 'AGENTS.md'), CATALOG]) {
+      const original = path.join(repo, relative)
+      assert.ok(fs.lstatSync(original).isFile() && !fs.lstatSync(original).isSymbolicLink())
+      for (const release of [releaseA, releaseB]) {
+        const destination = path.join(release, relative)
+        fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 })
+        fs.writeFileSync(destination, fs.readFileSync(original), { flag: 'wx', mode: 0o400 })
+      }
+    }
+    const originalRequest: ManagedParticipantRequest = {
+      executionId: 'retained-instruction-family', mode: 'goal',
+      objective: 'Credentialless instruction-delivery fixture; continue only until explicitly parked.',
+      developerInstructions: 'Isolated scripted engineering fixture. ' + participantRuntimeHelperAuthorityText(true),
+      instructionHierarchy: resolveParticipantInstructions(releaseA, 'role1').instructionHierarchy,
+      initialContextText: rootContext, allowInternalHelpers: true, dynamicTools: [],
+      environments: [{ environmentId: 'local', cwd: workspace }],
+      selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null },
+    }
+    const originalRequestBytes = JSON.stringify(originalRequest)
+    const originalDeveloperInstructions = resolveGoalEpochInstructions(originalRequest, [releaseA]).developerInstructions
+    server = http.createServer((request, response) => {
+      void (async () => {
+        assert.equal(request.method, 'POST')
+        assert.equal(request.url, '/v1/responses')
+        assert.equal(request.headers.authorization, undefined)
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of request) {
+          size += chunk.length
+          assert.ok(size < 8 * 1024 * 1024)
+          chunks.push(Buffer.from(chunk))
+        }
+        const body = object(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+        const threadId = request.headers['thread-id']
+        assert.equal(typeof threadId, 'string')
+        assert.equal(body.client_metadata?.thread_id, threadId)
+        assert.equal(body.model, MODEL)
+        assert.equal(body.reasoning?.effort, 'xhigh', 'Ultra must retain the pinned explicit native mapping')
+        assert.ok(identity && threadId)
+        const sequence = (counts.get(threadId as string) ?? 0) + 1
+        counts.set(threadId as string, sequence)
+        const call: FamilyProviderCall = { threadId: threadId as string, sequence, body, response, answered: false }
+        calls.push(call)
+        fs.writeFileSync(path.join(root!, `request-${calls.length}.json`), JSON.stringify({ phase, thread_id: threadId, body }),
+          { flag: 'wx', mode: 0o600 })
+        if (phase === 'seed_original_family') {
+          const developerText = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer')
+            .map((item: Record<string, any>) => item.content.map((part: Record<string, any>) => part.text ?? '').join('\n')).join('\n')
+          assert.ok(developerText.includes(originalDeveloperInstructions), 'original family did not receive the complete original instruction hierarchy')
+          if (threadId === rootId) {
+            assert.ok(sequence <= 2)
+            if (sequence === 1) answerFamily(call, familyTool(call, 'spawn_agent', {
+              task_name: 'instruction_child', message: childAssignment, fork_turns: 'none',
+            }))
+          } else {
+            assert.equal(childId === '' || childId === threadId, true)
+            childId = threadId as string
+            assert.equal(sequence, 1)
+            const state = await boundary!.readManagedParticipantState(rootId)
+            assert.ok(state.internalHelpers?.some(member => member.threadId === childId))
+            assert.equal(JSON.stringify(body).includes(rootContext), false, 'fork-none child copied parent scientific history')
+          }
+          return
+        }
+        assert.equal(phase, 'first_updated_requests', 'inference escaped the held recovery boundary')
+        assert.ok(threadId === rootId || threadId === childId, 'recovery created a replacement native participant')
+        assert.ok(sequence <= (threadId === rootId ? 4 : 2))
+        const developerMessages = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer')
+          .map((item: Record<string, any>) => item.content.map((part: Record<string, any>) => part.text ?? '').join('\n'))
+        assert.equal(developerMessages.filter((text: string) => text === currentPolicyText).length, 1,
+          'first retained request must carry the complete exact current policy once at developer authority')
+        const policyIndex = developerMessages.indexOf(currentPolicyText)
+        assert.equal(developerMessages.slice(policyIndex + 1).some((text: string) => text.startsWith('<rh_current_runtime_policy>')), false)
+        const retainedSeed = threadId === rootId ? rootContext : childAssignment
+        assert.equal(JSON.stringify(body).split(retainedSeed).length - 1, 1, 'original scientific context was lost or replayed')
+        firstUpdated.add(threadId as string)
+        if (threadId === rootId && sequence === 3) answerFamily(call, familyTool(call, 'followup_task', {
+          target: 'instruction_child', message: 'Continue the same fixture assignment once using the current instructions.',
+        }))
+      })().catch(error => {
+        failure ??= error
+        if (!response.headersSent) response.writeHead(503, { 'Content-Length': 0 })
+        response.end()
+      })
+    })
+    server.on('upgrade', (request, socket) => {
+      if (request.url !== '/v1/responses' || request.headers.authorization !== undefined) failure ??= new Error('Unexpected fixture WebSocket setup')
+      sockets.add(socket)
+      socket.once('close', () => sockets.delete(socket))
+      socket.once('error', () => socket.destroy())
+      socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n', () => socket.destroy())
+    })
+    await new Promise<void>((resolve, reject) => { server!.once('error', reject); server!.listen(0, '127.0.0.1', resolve) })
+    const address = server.address()
+    assert.ok(address && typeof address !== 'string')
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), [`model = "${MODEL}"`, 'model_provider = "openai"',
+      'cli_auth_credentials_store = "file"', 'project_root_markers = []',
+      `openai_base_url = "http://127.0.0.1:${address.port}/v1"`, ''].join('\n'), { flag: 'wx', mode: 0o600 })
+    assert.equal(fs.existsSync(path.join(codexHome, 'auth.json')), false)
+    priorHome = process.env.CODEX_HOME
+    process.env.CODEX_HOME = codexHome
+    homeChanged = true
+    const make = (release: string) => new InstructionFamilyBoundary(native, workspace, {
+      restartOnUnexpectedExit: false,
+      goalPolicy: { permissionProfileId: 'managed-native-instruction-family', expectedCliVersion: CLI_VERSION,
+        expectedModelProvider: 'openai', expectedModel: MODEL, reasoningEffort: 'ultra', organicHelperReasoningEffort: 'ultra',
+        modelCatalogPath: path.join(release, CATALOG), appServerCwd, protectedRoot: codexHome,
+        readOnlyRoots: [release, path.dirname(native)], networkAccess: false },
+      trustedMcpServerIds: [], trustedAppIds: [], onGoalTermination: async () => undefined, onMissionFence: async () => undefined,
+      onManagedParticipantIdentityMaterialized: async value => {
+        identity = value
+        assert.equal(value.executionId, originalRequest.executionId)
+        if (value.activation === 'initial') rootId = value.threadId
+        else {
+          assert.equal(value.threadId, rootId)
+          if (value.activation === 'recover') {
+            const state = await boundary!.readManagedParticipantState(rootId)
+            assert.equal(state.control?.held, true)
+            assert.deepEqual(state.internalHelpers?.map(member => member.threadId), [childId])
+            for (const [threadId, proof] of closedProofs) boundary!.restoreClosedManagedCustody(threadId, [proof], proof.custodyId)
+          }
+        }
+      },
+      onExecutionObservation: event => { if (event.source_method === 'core/native_process/close') physicallyClosed++ },
+    })
+    phase = 'seed_original_family'
+    boundary = make(releaseA)
+    await boundary.startManagedParticipant(originalRequest, t.signal)
+    await until(() => calls.some(call => call.threadId === rootId && call.sequence === 2)
+      && calls.some(call => call.threadId === childId && call.sequence === 1))
+    await boundary.parkManagedParticipant(rootId, 'operator_stop')
+    for (const call of calls.filter(call => !call.answered)) answerFamily(call, 'Original fixture turn finished; retain this history.')
+    await until(settled)
+    assert.equal((await boundary.parkManagedParticipant(rootId, 'operator_stop')).state, 'parked')
+    const originalState = await boundary.readManagedParticipantState(rootId)
+    const originalGoal = structuredClone(originalState.goal)
+    assert.equal(originalGoal?.status, 'paused')
+    for (const member of [originalState, ...originalState.internalHelpers!]) {
+      assert.ok(member.control)
+      assert.deepEqual(member.commands, [])
+      histories.set(member.threadId, await history(boundary, member.threadId, t.signal))
+    }
+    phase = 'closed_instruction_update'
+    await boundary.stop()
+    await until(() => physicallyClosed === 1)
+    assert.equal(boundary.isReady(), false)
+    // Closure receipts derive from actual physical closure and its final held
+    // member cuts, never merely from an intention to replace a Session.
+    for (const member of [originalState, ...originalState.internalHelpers!]) {
+      closedProofs.set(member.threadId, { custodyId: member.control!.custodyId, nativeThreadId: member.threadId,
+        executionId: originalRequest.executionId, closedAt: new Date().toISOString(),
+        finalCommandSequence: member.control!.commandSequence, commands: member.commands })
+    }
+    // Both full canonical carriers change. Exact full text, not only these
+    // sentinels, must reach each first real request after held cold recovery.
+    for (const [relative, addition] of [
+      ['AGENTS.md', 'Current common fixture instruction: preserve joint mathematical compatibility.'],
+      [path.join('executive', 'role1', 'AGENTS.md'), 'Current Role1 fixture instruction: recognize combined complete RH reach.'],
+    ]) {
+      const source = path.join(releaseB, INSTRUCTIONS, relative!)
+      fs.chmodSync(source, 0o600)
+      fs.appendFileSync(source, `\n${addition}\n`)
+      fs.chmodSync(source, 0o400)
+    }
+    const effective = effectiveParticipantInstructions(originalRequest, 'role1', releaseB)
+    const rendered = resolveGoalEpochInstructions(effective, [releaseB])
+    assert.equal(rendered.instructionSources.length, 3)
+    for (const source of rendered.instructionSources) assert.ok(rendered.developerInstructions.includes(source.content))
+    const policy = { expectedModelProvider: 'openai', expectedModel: MODEL, reasoningEffort: 'ultra',
+      helperReasoningEffort: 'ultra', policyRevision: 'fixture-mission@1:unchanged-mission-selection', allowInternalHelpers: true,
+      developerInstructions: rendered.developerInstructions } as const
+    currentPolicyText = participantRuntimePolicyText(policy)
+    assert.ok(currentPolicyText.includes(rendered.developerInstructions))
+    const operations = new ParticipantOperationCustody(path.join(root, 'policy-operations'))
+    const requestsBeforeRecovery = calls.length
+    boundary = make(releaseB)
+    const recovered = await boundary.recoverManagedParticipant(rootId, effective, t.signal)
+    assert.equal(recovered.threadId, rootId)
+    assert.deepEqual(recovered.goal, originalGoal)
+    assert.equal(calls.length, requestsBeforeRecovery)
+    assert.equal(await settled(), true)
+    for (const [threadId, originalHistory] of histories) assert.deepEqual(await history(boundary, threadId, t.signal), originalHistory)
+    assert.equal(boundary.methods.filter(method => method === 'thread/resume').length, 1)
+    assert.equal(boundary.methods.some(method => ['thread/start', 'thread/inject_items', 'turn/start', 'thread/goal/set',
+      'thread/goal/clear', 'thread/archive', 'turn/interrupt'].includes(method)), false)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      for (const threadId of [rootId, childId]) await deliverParticipantRuntimePolicy({ boundary, operations,
+        binding: { participantId: 'fixture-role1', executionId: originalRequest.executionId, nativeThreadId: threadId }, policy })
+    }
+    assert.equal(calls.length, requestsBeforeRecovery, 'policy application must not admit cognition')
+    for (const [threadId, originalHistory] of histories) {
+      const updated = await history(boundary, threadId, t.signal)
+      assert.deepEqual(updated.slice(0, originalHistory.length), originalHistory)
+    }
+    phase = 'first_updated_requests'
+    await boundary.resumeManagedParticipant(rootId, effective, t.signal)
+    await until(() => calls.some(call => call.threadId === rootId && call.sequence === 4)
+      && calls.some(call => call.threadId === childId && call.sequence === 2))
+    await boundary.parkManagedParticipant(rootId, 'operator_stop')
+    for (const call of calls.filter(call => !call.answered)) answerFamily(call, 'Updated fixture turn finished; preserve the original research history.')
+    await until(settled)
+    assert.deepEqual([...firstUpdated].sort(), [rootId, childId].sort())
+    assert.equal(JSON.stringify(originalRequest), originalRequestBytes)
+    for (const [threadId, originalHistory] of histories) {
+      assert.deepEqual((await history(boundary, threadId, t.signal)).slice(0, originalHistory.length), originalHistory)
+    }
+    assert.equal(boundary.methods.some(method => ['thread/start', 'thread/inject_items', 'turn/start', 'thread/archive', 'turn/interrupt'].includes(method)), false)
+    assert.equal((await boundary.parkManagedParticipant(rootId, 'operator_stop')).state, 'parked')
+    await boundary.stop()
+    await until(() => physicallyClosed === 2)
+    passed = true
+    t.diagnostic(JSON.stringify({ scope: 'Credentialless scripted native first-request instruction delivery; no model understanding or production claim.',
+      retained_root_and_organic_helper: true, exact_current_full_developer_instructions: true, original_history_preserved: true,
+      duplicate_delivery_count_per_request: 1, provider_requests: calls.length, requested_effort: 'ultra', wire_effort: 'xhigh',
+      full_instructions_sha256: createHash('sha256').update(rendered.developerInstructions).digest('hex'),
+      policy_sha256: createHash('sha256').update(currentPolicyText).digest('hex') }))
+  } catch (error) {
+    failure ??= error
+    if (root) fs.writeFileSync(path.join(root, 'failure.json'), JSON.stringify({ phase, causes: failureCauses(failure) }), { mode: 0o600 })
+  } finally {
+    const cleanup: unknown[] = []
+    if (boundary?.isReady()) {
+      try {
+        if (rootId) await boundary.retireManagedParticipant(rootId, { interrupt: true })
+        await boundary.stop()
+      } catch (error) { cleanup.push(failureCauses(error)) }
+    }
+    if (homeChanged) { if (priorHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = priorHome }
+    if (server) {
+      for (const socket of sockets) socket.destroy()
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server!.close(() => resolve()))
+    }
+    if (passed && cleanup.length === 0 && root) fs.rmSync(root, { recursive: true })
+    if (failure || cleanup.length) throw new Error('Retained instruction family fixture failed: ' + JSON.stringify({ phase,
+      causes: failure ? failureCauses(failure) : [], cleanup, requests: calls.map(call => ({ sequence: call.sequence,
+        actor: call.threadId === rootId ? 'root' : 'helper', answered: call.answered })) }))
   }
 })

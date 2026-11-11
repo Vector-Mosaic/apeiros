@@ -1182,10 +1182,6 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     assert.ok(developerClarification.includes('ultra'))
     assert.deepEqual({ ...effectiveRequest, developerInstructions: investigation.request.developerInstructions }, investigation.request)
     investigation.expectedModel = CONTINUATION_MODEL
-    const selectedRuntimePolicy = { expectedModelProvider: 'openai', expectedModel: CONTINUATION_MODEL,
-      reasoningEffort: 'ultra', helperReasoningEffort: 'ultra', policyRevision: 'fixture-policy-model-switch', allowInternalHelpers: true }
-    investigation.modelContinuation = { originalRequestBytes, developerClarification, payloadVerified: false,
-      runtimePolicyText: participantRuntimePolicyText(selectedRuntimePolicy) }
     const continuationOptions: CodexAppServerBoundaryOptions = { ...investigation.boundaryOptions,
       goalPolicy: { ...investigation.boundaryOptions.goalPolicy!, expectedModel: CONTINUATION_MODEL,
         modelCatalogPath: continuationCatalog,
@@ -1193,6 +1189,11 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     assert.ok(continuationOptions.goalPolicy?.readOnlyRoots)
     const effectiveDeveloperInstructions = resolveGoalEpochInstructions(effectiveRequest,
       continuationOptions.goalPolicy.readOnlyRoots).developerInstructions
+    const selectedRuntimePolicy = { expectedModelProvider: 'openai', expectedModel: CONTINUATION_MODEL,
+      reasoningEffort: 'ultra', helperReasoningEffort: 'ultra', policyRevision: 'fixture-policy-model-switch', allowInternalHelpers: true,
+      developerInstructions: effectiveDeveloperInstructions }
+    investigation.modelContinuation = { originalRequestBytes, developerClarification, payloadVerified: false,
+      runtimePolicyText: participantRuntimePolicyText(selectedRuntimePolicy) }
     investigation.boundary = new ObservedNativeBoundary(native, investigation.workspace, continuationOptions)
     const recovered = investigation.boundary.recoverManagedParticipant(originalIdentity.threadId, effectiveRequest, t.signal)
     let recoveryError: unknown
@@ -1309,10 +1310,12 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
       const mixedRequest = effectiveParticipantModelRequest(investigation.request, mixedRuntimePolicy) as ManagedParticipantRequest
       const mixedOptions: CodexAppServerBoundaryOptions = { ...continuationOptions,
         goalPolicy: { ...continuationOptions.goalPolicy!, organicHelperReasoningEffort: 'max' } }
+      const effectiveMixedPolicy = { ...mixedRuntimePolicy, developerInstructions: resolveGoalEpochInstructions(mixedRequest,
+        mixedOptions.goalPolicy!.readOnlyRoots!).developerInstructions }
       investigation.bindingRelease = gate()
       investigation.modelContinuation = { originalRequestBytes,
         developerClarification: mixedRequest.developerInstructions.slice(investigation.request.developerInstructions.length).trim(),
-        payloadVerified: false, runtimePolicyText: participantRuntimePolicyText(mixedRuntimePolicy) }
+        payloadVerified: false, runtimePolicyText: participantRuntimePolicyText(effectiveMixedPolicy) }
       investigation.boundary = new ObservedNativeBoundary(native, investigation.workspace, mixedOptions)
       const pendingRecovery = investigation.boundary.recoverManagedParticipant(priorIdentity.threadId, mixedRequest, t.signal)
       let pendingRecoveryError: unknown
@@ -1329,7 +1332,7 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
       assert.deepEqual(await pages(investigation), priorHistory)
       const policyMethods = investigation.boundary.methods.length
       await deliverParticipantRuntimePolicy({ boundary: investigation.boundary, operations: runtimePolicyOperations,
-        binding: runtimePolicyBinding, policy: mixedRuntimePolicy })
+        binding: runtimePolicyBinding, policy: effectiveMixedPolicy })
       assert.equal(investigation.requests, nextSequence - 1)
       assert.equal(investigation.boundary.methods.slice(policyMethods).some(method => ['turn/start', 'turn/steer'].includes(method)), false)
       assert.equal(investigation.boundary.controlActions.includes('release'), false)

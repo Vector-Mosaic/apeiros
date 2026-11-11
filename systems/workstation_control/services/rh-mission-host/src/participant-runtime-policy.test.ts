@@ -11,7 +11,8 @@ import { deliverParticipantRuntimePolicy, participantRuntimePolicyText, type Par
 
 const binding: ParticipantBinding = { participantId: 'participant', executionId: 'execution', nativeThreadId: 'native-root' }
 const policy: ParticipantRuntimePolicy = { expectedModelProvider: 'openai', expectedModel: 'gpt-6-astra',
-  reasoningEffort: 'ultra', helperReasoningEffort: 'ultra', policyRevision: 'mission-revision-1', allowInternalHelpers: true }
+  reasoningEffort: 'ultra', helperReasoningEffort: 'ultra', policyRevision: 'mission-revision-1', allowInternalHelpers: true,
+  developerInstructions: '  Complete current common instructions.\nPreserve their exact qualifications.\n\nComplete current role instructions.\n' }
 type Boundary = Pick<CodexAppServerBoundary, 'presentParticipantInput' | 'reconcileParticipantInput'>
 
 async function fixture(t: test.TestContext): Promise<ParticipantOperationCustody> {
@@ -45,6 +46,11 @@ test('runtime policy states both selected efforts and inherited helper authority
   assert.match(text, /keep the affected branch stopped/)
   assert.match(text, /removal from active work is not deletion of research/)
   assert.match(text, /Do not resume or relabel the offending descendant/)
+  assert.ok(text.includes('\n' + policy.developerInstructions + '\n</rh_current_participant_instructions>'),
+    'Complete instruction bytes, including leading spaces and the final newline, must survive delivery')
+  assert.match(text, /For an organic helper, the role instructions below govern its responsible parent/)
+  assert.match(text, /you do not become the parent, acquire its appointment or independent formal-review authority/)
+  assert.throws(() => participantRuntimePolicyText({ ...policy, developerInstructions: '' }), /Complete current participant developer instructions are required/)
   const assignmentInstructions = 'Complete only the final Strategy warranted by this exact admitted result.'
   assert.ok(participantRuntimePolicyText({ ...policy, assignmentInstructions }).includes(JSON.stringify({ instructions: assignmentInstructions })))
   const changed = participantRuntimePolicyText({ ...policy, helperReasoningEffort: 'max', policyRevision: 'mission-revision-2' })
@@ -123,4 +129,43 @@ test('helper-only change and later reselection use their actual Mission policy r
     await deliverParticipantRuntimePolicy({ boundary, operations, binding: child, policy: selected })
   }
   assert.equal(new Set(deliveries).size, 3)
+})
+
+test('instruction-only changes reach each recipient at the same Mission revision and reconcile their own original receipts', async t => {
+  const operations = await fixture(t)
+  const child = { ...binding, nativeThreadId: 'native-child' }
+  const deliveries: Array<{ threadId: string; deliveryId: string; text: string }> = []
+  const reconciled: Array<{ threadId: string; deliveryId: string }> = []
+  const changed = { ...policy, developerInstructions: 'Complete updated common instructions.\n\nComplete updated role instructions.\n' }
+  const boundary: Boundary = {
+    async presentParticipantInput(threadId, input, options) {
+      deliveries.push({ threadId, deliveryId: input.deliveryId, text: input.text })
+      const original = locator(input.deliveryId, threadId)
+      await options!.onPrepared!(original)
+      return { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: original.nativeItemId, reason: null }
+    },
+    async reconcileParticipantInput(threadId, deliveryId, cursor, prepared) {
+      reconciled.push({ threadId, deliveryId })
+      assert.equal(cursor, null)
+      assert.deepEqual(prepared, { text: participantRuntimePolicyText(changed), locator: locator(deliveryId, threadId), inputKind: 'runtime_policy' })
+      return { result: { state: 'accepted', deliveryId, nativeTurnId: null, nativeInputId: prepared!.locator.nativeItemId, reason: null }, nextCursor: null }
+    },
+  }
+  for (const selected of [policy, changed, changed]) {
+    for (const recipient of [binding, child]) {
+      await deliverParticipantRuntimePolicy({ boundary, operations, binding: recipient, policy: selected })
+    }
+  }
+  assert.equal(deliveries.length, 4, 'Unchanged delivery must reconcile, not prepare another append')
+  assert.deepEqual(deliveries.map(value => value.threadId), ['native-root', 'native-child', 'native-root', 'native-child'])
+  assert.equal(deliveries[0]!.deliveryId, deliveries[1]!.deliveryId)
+  assert.equal(deliveries[2]!.deliveryId, deliveries[3]!.deliveryId)
+  assert.notEqual(deliveries[0]!.deliveryId, deliveries[2]!.deliveryId)
+  assert.ok(deliveries.slice(2).every(value => value.text.includes(changed.developerInstructions)))
+  assert.deepEqual(reconciled, deliveries.slice(2).map(({ threadId, deliveryId }) => ({ threadId, deliveryId })))
+  for (const recipient of [binding, child]) {
+    const original = await operations.read(deliveries[0]!.deliveryId, recipient)
+    assert.equal(original.state, 'completed')
+    assert.deepEqual(original.response, { kind: 'runtime_policy_prepared', locator: locator(deliveries[0]!.deliveryId, recipient.nativeThreadId) })
+  }
 })

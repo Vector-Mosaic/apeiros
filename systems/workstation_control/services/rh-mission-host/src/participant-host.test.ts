@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
-import { ManagedParticipantRecoveryPreflightError } from '../../../packages/codex-thread-core/dist/index.js'
+import { ManagedParticipantRecoveryPreflightError, resolveGoalEpochInstructions } from '../../../packages/codex-thread-core/dist/index.js'
 import type { ManagedParticipantRequest, ManagedParticipantState, GoalEpochOperationContext,
   GoalEpochNativeMaterialObservation, GoalEpochNativeMaterialCustodyOutcome, DynamicToolCall, DynamicToolCallResult } from '../../../packages/codex-thread-core/dist/index.js'
 import type { MissionHostConfig } from './config.js'
@@ -17,7 +17,7 @@ import { ParticipantOperationCustody, ParticipantResultCustody } from './partici
 import { ParticipantCommunications, ParticipantRecordDirectory, participantDigest,
   type ParticipantCommunication, type ParticipantCommunicationOwners } from './participant-communications.js'
 import { ParticipantControl } from './participant-control.js'
-import { participantInstructionLayout, resolveParticipantInstructions } from './participant-instructions.js'
+import { effectiveParticipantInstructions, participantInstructionLayout, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantCalculations, type CalculationOwners } from './participant-calculations.js'
@@ -427,15 +427,42 @@ test('Host schedules interrupted and failed helpers through existing retirement 
   })
 })
 
-test('Host release policy reaches the actual held parent and helper with the current Mission reference', async () => {
+test('Host release delivers complete current instructions and assignment to the held family and blocks unconfirmed application', async () => {
   const h = await harness()
   try {
     await h.add('root', 'mission.role1', 'role1')
+    const previousRoot = path.join(h.directory, 'previous-release')
+    await fs.promises.cp(h.config.repoRoot, previousRoot, { recursive: true })
+    await h.store.update(state => {
+      state.executions.root!.request = effectiveParticipantModelRequest({ ...state.executions.root!.request,
+        instructionHierarchy: participantInstructionLayout(previousRoot, 'role1').instructionHierarchy,
+        initialContextText: 'Original scientific opening and unresolved argument; preserve unchanged.',
+      }, h.config, 'Earlier assignment retained in the original developer prefix')
+    })
+    const savedRequest = structuredClone(h.store.snapshot().executions.root!.request)
+    const instructionRoot = path.join(h.config.repoRoot, 'docs', 'systems', 'mathematical_research', 'Instructions')
+    const currentSources = {
+      'AGENTS.md': '# Complete current common instructions\nPreserve the actual purpose and all qualifications.\n',
+      'executive/AGENTS.md': '# Complete current executive instructions\nRetain exact conditions and unfinished consequences.\n',
+      'executive/role1/AGENTS.md': '# Complete current Role1 instructions\nAssess the combined reach of the developing mathematics.\n',
+    }
+    for (const [name, content] of Object.entries(currentSources)) {
+      await fs.promises.writeFile(path.join(instructionRoot, name), content)
+    }
     await h.host.initialize()
     const recovery = h.host as unknown as {
       startExecution(execution: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void>
     }
     await recovery.startExecution(h.store.snapshot().executions.root!, true, true)
+    const responsibility = h.rows.get('responsibility:mission.role1')!
+    const currentAssignment = 'Revised current responsibility, with its exact present qualifications.'
+    h.rows.set('responsibility:mission.role1', { ...responsibility, revision: responsibility.revision + 1,
+      document: { ...responsibility.document, mandate: currentAssignment } })
+    await h.host.freshOrganization({ mode: 'read', kind: 'responsibility', id: 'mission.role1' })
+    // The callback must derive the current body even without the recovery flag
+    // that nativeRequest uses to distinguish an already-retained request.
+    const policyOwner = h.host as unknown as { modelPolicyRebindings: Set<string> }
+    policyOwner.modelPolicyRebindings.delete('root')
     const original = h.live.get('root')!
     const helper: ManagedParticipantState = { ...structuredClone(original), threadId: 'thread-helper', mode: 'turn', goal: null,
       internalHelperParentThreadId: 'thread-root', control: { ...original.control!, custodyId: 'custody-helper', held: true } }
@@ -445,22 +472,52 @@ test('Host release policy reaches the actual held parent and helper with the cur
       familyAdmittedTools: 0, familyActiveInference: 0, familyWaitingInference: 0, familyActiveOwnerOperations: 0 } })
     const delivered: Array<{ threadId: string; text: string; kind: string | undefined }> = []
     const native = h.host.boundaryForExecution('root')!
+    let uncertainHelper = false
     native.presentParticipantInput = async (threadId, input, options) => {
       assert.equal(h.live.get('root')!.control!.held, true)
       delivered.push({ threadId, text: input.text, kind: input.inputKind })
       await options!.onPrepared!({ version: 1, threadId, executionId: 'root', custodyId: threadId === 'thread-root' ? 'custody-root' : 'custody-helper',
-        deliveryId: input.deliveryId, nativeItemId: `policy-${threadId}`, sourceName: `${threadId}.jsonl`, byteOffset: 1,
+        deliveryId: input.deliveryId, nativeItemId: `${input.deliveryId}-${threadId}`, sourceName: `${threadId}.jsonl`, byteOffset: 1,
         nextOrdinal: 1, inputKind: 'runtime_policy' })
-      return { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: `policy-${threadId}`, reason: null }
+      return uncertainHelper && threadId === 'thread-helper'
+        ? { state: 'uncertain', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: null, reason: 'Canonical receipt retained, current helper context unconfirmed' }
+        : { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: `${input.deliveryId}-${threadId}`, reason: null }
     }
     await h.callbacks.get('root')!.onManagedParticipantBeforeRelease({ threadId: 'thread-root', executionId: 'root', mode: 'goal', custodyId: 'custody-root' })
     assert.deepEqual(delivered.map(value => [value.threadId, value.kind]), [['thread-root', 'runtime_policy'], ['thread-helper', 'runtime_policy']])
+    const expected = resolveGoalEpochInstructions(effectiveParticipantModelRequest({
+      ...effectiveParticipantInstructions(savedRequest, 'role1', h.config.repoRoot), allowInternalHelpers: true,
+    }, h.config, currentAssignment), [h.config.repoRoot]).developerInstructions
     for (const value of delivered) {
       assert.ok(value.text.includes(`mission@1:${'a'.repeat(64)}`))
       assert.ok(value.text.includes('"helper_reasoning_effort":"ultra"'))
-      assert.ok(value.text.includes(JSON.stringify({ instructions: 'Exact continuing fixture purpose' })))
+      assert.ok(value.text.includes(expected), 'The complete effective native instruction text must reach each family member')
+      for (const content of Object.values(currentSources)) assert.ok(value.text.includes(content))
+      assert.ok(value.text.includes(JSON.stringify({ instructions: currentAssignment })))
+      assert.ok(value.text.lastIndexOf(JSON.stringify({ instructions: currentAssignment })) >
+        value.text.lastIndexOf(JSON.stringify({ instructions: 'Earlier assignment retained in the original developer prefix' })))
+      assert.match(value.text, /current authenticated assignment.*governs over earlier assignment descriptions/)
+      assert.match(value.text, /For an organic helper, the role instructions below govern its responsible parent/)
       assert.match(value.text, /within their responsible parent's assignment and permissions/)
     }
+    assert.deepEqual(h.host.lookupExecution('root')!.request, savedRequest)
+    assert.ok(delivered.every(value => !value.text.includes(savedRequest.initialContextText!)), 'Instruction delivery must not replay the scientific opening')
+    // An instruction-only update creates a new delivery even though the Mission
+    // reference is unchanged. A receipt without helper-context application must
+    // reject the pre-release callback, preserving the existing family hold.
+    await fs.promises.writeFile(path.join(instructionRoot, 'executive/role1/AGENTS.md'), currentSources['executive/role1/AGENTS.md'] + 'Preserve this additional complete qualification.\n')
+    uncertainHelper = true
+    native.reconcileParticipantInput = async (threadId, deliveryId, _cursor, prepared) => {
+      assert.equal(threadId, 'thread-helper')
+      assert.ok(prepared!.text.includes('Preserve this additional complete qualification.\n'))
+      return { result: { state: 'uncertain', deliveryId, nativeTurnId: null, nativeInputId: null, reason: 'Current context application unconfirmed' }, nextCursor: null }
+    }
+    await assert.rejects(h.callbacks.get('root')!.onManagedParticipantBeforeRelease({
+      threadId: 'thread-root', executionId: 'root', mode: 'goal', custodyId: 'custody-root',
+    }), /Current runtime policy context application is not established/)
+    assert.equal(h.live.get('root')!.control!.held, true)
+    assert.equal(h.live.get('root')!.internalHelpers![0]!.control!.held, true)
+    assert.deepEqual(h.host.lookupExecution('root')!.request, savedRequest)
     assert.equal(h.calls.some(call => call.operation === 'release-native'), false)
   } finally { await h.cleanup() }
 })

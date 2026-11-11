@@ -17,6 +17,8 @@ export type ParticipantRuntimePolicy = ParticipantModelPolicy & Readonly<{
   policyRevision: string
   allowInternalHelpers: boolean
   assignmentInstructions?: string
+  /** Complete effective native developer text, including the canonical role hierarchy. */
+  developerInstructions: string
 }>
 
 function exactText(value: string, label: string): string {
@@ -53,6 +55,9 @@ export function participantRuntimePolicyText(policy: ParticipantRuntimePolicy): 
   const supported = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']
   if (!supported.includes(rootEffort) || !supported.includes(helperEffort)) throw new Error('Unsupported current reasoning policy')
   if (typeof policy.allowInternalHelpers !== 'boolean') throw new Error('Current helper permission must be explicit')
+  if (typeof policy.developerInstructions !== 'string' || !policy.developerInstructions.trim()) {
+    throw new Error('Complete current participant developer instructions are required')
+  }
   return [
     '<rh_current_runtime_policy>',
     'Source: RH Mission Host, applying the current owner-selected Mission execution policy before native admission.',
@@ -64,6 +69,12 @@ export function participantRuntimePolicyText(policy: ParticipantRuntimePolicy): 
     'The reasoning_effort applies to every independently hosted RH participant, including continuing research delegates. The helper_reasoning_effort applies to their direct organic native subagents. Trusted native parentage determines which setting applies. Both selections must be honored exactly; unsupported or mismatched policy fails before inference, without silent fallback.',
     participantRuntimeHelperAuthorityText(policy.allowInternalHelpers),
     ...(policy.assignmentInstructions ? [participantRuntimeAssignmentText(policy.assignmentInstructions)] : []),
+    '<rh_current_participant_instructions>',
+    'Source: RH Mission Host, supplying the complete effective developer instructions from the selected release for the independently hosted participant responsible for this native family. These current instructions supersede earlier versions; the original request and conversation remain preserved.',
+    'For an organic helper, the role instructions below govern its responsible parent. Assist your own parent-assigned subtask within that scope; you do not become the parent, acquire its appointment or independent formal-review authority, or gain permission to delegate further. Existing parent-only decisions, permissions and the one-generation rule still apply.',
+    policy.developerInstructions,
+    '</rh_current_participant_instructions>',
+    ...(policy.assignmentInstructions ? ['The current authenticated assignment supplied by this delivery and in the final current-assignment clarification above governs over earlier assignment descriptions retained in the developer prefix or conversation. Those earlier descriptions do not redirect the current work.'] : []),
     'This current developer policy governs this continuation and supersedes earlier runtime-setting descriptions, including any earlier blanket statement that unmanaged native spawning is unavailable. The original conversation remains historical evidence. This message changes no scientific objective, assignment, proof standard, current tool grant, account, budget, concurrency selection or independent pause, and supplies no authority to start or resume research.',
     '</rh_current_runtime_policy>',
   ].join('\n')
