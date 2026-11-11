@@ -859,8 +859,9 @@ revision may explicitly correct or demote current complete-target reach with a
 mathematical basis. The prior revision and its A1 remain immutable history and
 cannot be erased or silently resolved by that correction.
 
-The root executive assesses the strongest warranted reach of consequential
-material. Before intentionally handing off an epoch containing consequential
+Role1 assesses the strongest warranted combined reach of available mathematics
+throughout its RH-wide research, including newly understood relationships among
+retained results. Before intentionally handing off an epoch containing consequential
 target-facing mathematical changes, it considers their combined reach with
 exact current or historical owner mathematics those changes make applicable
 and routes any resulting complete claim from itself or any descendant through

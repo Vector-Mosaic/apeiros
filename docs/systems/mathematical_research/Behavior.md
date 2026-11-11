@@ -439,8 +439,10 @@ dependents unless evidence establishes wider contamination. One rejected local
 capture does not discard unrelated output or checkpoint work. Shared Store/CAS
 integrity failure stops further mutation until reconciled.
 
-Before intentionally handing off an epoch containing consequential target-
-facing mathematical changes, the root executive considers the strongest
+Role1 considers combined RH-reaching consequences as ongoing mathematical work,
+including newly understood relationships among retained results. This duty
+continues between handoffs. Before intentionally handing off an epoch containing
+consequential target-facing mathematical changes, the root executive considers the strongest
 combined reach of those changes with exact current or historical owner
 mathematics they make applicable. If the combination purports to settle RH, it
 is preserved immediately through the ordinary structured Candidate/A1 route.

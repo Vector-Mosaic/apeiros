@@ -201,7 +201,10 @@ workflow, and physical program store are not established by this entry.
 and already-held results may collectively settle the target even though no
 single returned item says so.
 
-**Definition and scope.** Before intentionally handing off an epoch containing
+**Definition and scope.** Role1 considers the strongest warranted combined reach
+of available mathematics as part of its ongoing RH-wide work, including newly
+understood relationships among retained results. This responsibility continues
+between handoffs. Before intentionally handing off an epoch containing
 consequential target-facing mathematical changes, the coordinating executive
 considers the strongest combined reach of those changes together with exact
 current or historical mathematics they make applicable. If that composition
@@ -211,8 +214,9 @@ Candidate and A1 immediately.
 **Truth and non-claim boundary.** Recognition is reasoning, not mathematical
 truth, proof review, or Admission. It has no record, field, owner, validator,
 coverage assertion, completion flag, checkpoint precondition, or required
-ceremony. An epoch without consequential target-facing change has nothing to
-record. Failure to notice a composition is a reasoning failure to correct, not
+ceremony. An epoch without consequential target-facing change requires no
+Recognition ceremony; Role1's ongoing mathematical responsibility remains.
+Failure to notice a composition is a reasoning failure to correct, not
 a reason to turn Recognition into a software gate.
 
 **Applying owners.** [Architecture](Architecture.md) owns its place in the

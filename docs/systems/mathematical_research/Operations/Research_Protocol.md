@@ -575,7 +575,10 @@ does not erase actual authorship or exposure, confer Admission powers, or
 substitute organizational rank for a mathematical argument.
 
 State the strongest mathematical reach warranted by the exact hypotheses,
-domain, normalization, dependencies, and composition. Before intentionally
+domain, normalization, dependencies, and composition. Role1 investigates combined
+RH-reaching consequences throughout its RH-wide work, including newly understood
+relationships among retained results, and preserves consequential unfinished
+connections through context changes. Before intentionally
 handing off an epoch containing consequential target-facing mathematical
 changes, consider their strongest combined reach together with exact current
 or historical owner mathematics those changes make applicable. This is

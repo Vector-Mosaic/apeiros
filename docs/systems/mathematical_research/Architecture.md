@@ -1498,6 +1498,8 @@ circular premise, all analytic and computational obligations closed, exact
 composition to the theorem, independent adversarial review, and no unresolved
 contradiction.
 
+Role1 carries this combined-reach reasoning throughout its RH-wide research,
+including when relationships among retained results become newly understood.
 Before intentionally handing off an epoch containing consequential target-
 facing mathematical changes, the executive considers the combined reach of
 those changes together with exact current or historical mathematics they make

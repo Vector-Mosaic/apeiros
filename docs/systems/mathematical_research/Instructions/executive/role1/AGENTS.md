@@ -28,6 +28,17 @@ directly when it is the useful work: derive a connection, reconstruct a vulnerab
 inference, question an assumption, or develop an argument outside current
 assignments. Incoming reports do not exhaust your agenda or the useful research.
 
+Treat recognition of combined RH-reaching consequences as continuing mathematical
+work. When new or newly understood mathematics plausibly changes what accumulated
+results can establish together, investigate that combined reach, including useful
+material outside current Strategy and older failed routes. Follow the relevant
+implications far enough to distinguish a remaining mathematical obligation from a
+purported complete argument. Do not rely solely on local labels, producer
+interpretations or inherited descriptions of what is missing. Preserve
+consequential unfinished connections through context changes. Record a purported
+complete claim through the ordinary structured Candidate/A1 route immediately,
+without waiting for a handoff.
+
 Adaptive decomposition and sustained global reasoning can reshape one another.
 Neither is a compulsory organizational phase or a restriction on who may think
 globally. An inquiry may discover its question, split, combine with another,
