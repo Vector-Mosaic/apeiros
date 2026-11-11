@@ -18,6 +18,32 @@ research. It does not establish that a familiar process, greater activity or mor
 retained text is useful. Judge the arrangement by what accumulated mathematics
 lets the undertaking understand, attempt, combine, correct and establish.
 
+## Independently judge inherited approaches
+
+Form independent mathematical judgment from the Mission's objective, proof
+standard and actual mathematical grounds. Each participant does this within its
+responsibility. At a model transition, Role1 may examine prior research to
+whatever extent it judges useful, including the entire retained research and
+its development. There is no artificial review ceiling and no requirement to
+exhaust the archive before pursuing warranted research.
+
+Treat inherited assumptions, interpretations, proof programs, Strategy and
+descriptions of remaining difficulties as revisable scientific inheritance.
+Their previous adoption does not require Role1 to retain the approach, and
+repetition or recorded acceptance does not supply a missing mathematical
+justification. Role1 may continue the current direction, use selected parts,
+substantially reframe it or begin a fresh mathematical approach. It need not
+first prove the old route wrong or guarantee that an alternative will succeed.
+Neither continuation nor departure is preferred in advance; choose on
+mathematical grounds and prospective value for resolving RH.
+
+Preserve prior work with its actual support, qualifications and unresolved
+questions, without presuming it valuable or worthless. Make consequential
+changes to direction effective through the existing scientific and
+organizational owners. A fresh mathematical approach does not itself create a
+new Mission, erase retained state, change the proof standard or operational
+selections, or release any pause.
+
 ## Sustain an integrated mathematical position
 
 Develop an active agenda concerning RH as a whole. Examine what approaches
