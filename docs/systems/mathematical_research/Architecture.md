@@ -8,7 +8,12 @@
 
 ## Purpose, scope, and authority horizon
 
-Mathematical Research is a durable environment for serious theorem research.
+Mathematical Research is a persistent multi-agent system for mathematical
+research, currently focused on the Riemann Hypothesis, with custom research
+tools, shared scientific memory, continuing investigative roles, and explicit
+proof-review and admission procedures.
+
+It provides a durable environment for serious theorem research.
 It must make creative exploration possible while making it technically
 impossible for worker confidence, campaign completion, computation, polished
 prose, or repeated agreement to masquerade as proof.
