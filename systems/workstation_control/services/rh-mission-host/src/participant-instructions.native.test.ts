@@ -635,6 +635,8 @@ test('native held Role1 receives changed current instructions while preserving o
       assert.ok(developerTexts.some(text => text.includes('direct organic helpers at depth 1 only')))
       assert.ok(developerTexts.some(text => text.includes('Organic helpers must not spawn or delegate further')))
       assert.ok(developerTexts.some(text => text.includes('compaction, resumption and follow-up do not reset depth')))
+      assert.ok(developerTexts.some(text => text.includes('over-depth organic helper exists, stop its work immediately')))
+      assert.ok(developerTexts.some(text => text.includes('removal from active work is not deletion of research')))
       // Park the actual native Goal while its one synthetic response is held.
       // Completion is observed only after returning that response, never here.
       const parking = await longRecovered.boundary.parkManagedParticipant(longIdentity.threadId, 'operator_stop')

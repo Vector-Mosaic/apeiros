@@ -1854,7 +1854,8 @@ export class ParticipantMissionHost {
     } else if (this.nativeChanged.delete(execution.executionId)) {
       let actual = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'native state identity'))
       if (boundary.retireManagedHelper && actual.control?.helpersCoverage === 'current_family_incarnation'
-          && actual.internalHelpers?.some(helper => helper.internalHelperClosed || (helper.activeTurnId === null && helper.latestTurn?.status === 'completed'))
+          && actual.internalHelpers?.some(helper => helper.internalHelperClosed || (helper.activeTurnId === null
+            && helper.latestTurn !== null && ['completed', 'failed', 'interrupted'].includes(helper.latestTurn.status)))
           && (actual.control.familyAdmittedTools ?? 0) === 0 && (actual.control.familyActiveInference ?? 0) === 0
           && (actual.control.familyActiveOwnerOperations ?? 0) === 0) {
         const wasHeld = actual.control.held

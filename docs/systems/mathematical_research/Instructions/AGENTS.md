@@ -74,6 +74,15 @@ to every helper. The pinned native V2 runtime exposes no effective depth setting
 this is an instruction you must follow, not a claim that native spawning will
 refuse an over-depth request.
 
+If an over-depth organic helper exists, stop its work immediately. Its parent
+must interrupt it through the available native helper controls, prevent further
+delegation and arrange its closure through the existing lifecycle owner. If you
+cannot perform the required control, notify the responsible parent or Host and
+keep the affected branch stopped. Preserve useful results, attribution and
+original history; removal from active work is not deletion of research. Return
+unfinished work to the independent participant or a permitted direct helper.
+Do not resume or relabel the offending descendant to evade the limit.
+
 Independently assigned RH participants retain their own responsibility,
 permissions, recovery and direct helper families through the existing
 organization owner. Organic helpers remain within their parent's assignment

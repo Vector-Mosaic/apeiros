@@ -375,6 +375,58 @@ test('completed parent cognition does not mark its live or uncollected native he
   } finally { await h.cleanup() }
 })
 
+test('Host schedules interrupted and failed helpers through existing retirement only after active family work settles', async context => {
+  for (const status of ['interrupted', 'failed'] as const) await context.test(status, async () => {
+    const h = await harness()
+    try {
+      await h.add('root', 'mission.role1', 'role1')
+      await h.host.initialize()
+      const owner = h.host as unknown as {
+        startExecution(execution: ParticipantExecutionRecord, recovery: boolean): Promise<void>
+        reconcileExecution(execution: ParticipantExecutionRecord): Promise<void>
+        nativeChanged: Set<string>
+        helperRetirement: { reconcile(executionId: string): Promise<JsonObject> }
+      }
+      await owner.startExecution(h.host.lookupExecution('root')!, true)
+      const original = h.live.get('root')!
+      const helper: ManagedParticipantState = { ...structuredClone(original), threadId: 'thread-helper', mode: 'turn', goal: null,
+        internalHelperParentThreadId: 'thread-root', latestTurn: { id: 'helper-turn', status },
+        control: { ...original.control!, custodyId: 'custody-helper' } }
+      const settled: ManagedParticipantState = { ...original, internalHelpers: [helper], control: { ...original.control!,
+        helpersCoverage: 'current_family_incarnation', helperGeneration: 1,
+        helperMembers: [{ threadId: helper.threadId, parentThreadId: 'thread-root', custodyId: 'custody-helper' }],
+        familyAdmittedTools: 0, familyActiveInference: 0, familyWaitingInference: 0, familyActiveOwnerOperations: 0 } }
+      const native = h.host.boundaryForExecution('root')!
+      native.retireManagedHelper = async () => { throw new Error('Host must use the existing retirement owner') }
+      const retirements: string[] = []
+      owner.helperRetirement.reconcile = async executionId => {
+        retirements.push(executionId)
+        await native.holdManagedParticipant('thread-root')
+        return { status: 'pending', releaseBlocked: true, reason: 'original_helper_output_pending' }
+      }
+      for (const active of [
+        { ...settled, internalHelpers: [{ ...helper, activeTurnId: 'helper-still-active' }] },
+        { ...settled, control: { ...settled.control!, familyAdmittedTools: 1 } },
+        { ...settled, control: { ...settled.control!, familyActiveInference: 1 } },
+        { ...settled, control: { ...settled.control!, familyActiveOwnerOperations: 1 } },
+      ]) {
+        h.live.set('root', active)
+        owner.nativeChanged.add('root')
+        await owner.reconcileExecution(h.host.lookupExecution('root')!)
+        assert.deepEqual(retirements, [], 'active family work entered retirement')
+      }
+      h.live.set('root', settled)
+      owner.nativeChanged.add('root')
+      await owner.reconcileExecution(h.host.lookupExecution('root')!)
+      assert.deepEqual(retirements, ['root'])
+      assert.equal(h.live.get('root')!.control!.held, true)
+      assert.equal(h.calls.some(call => call.operation === 'release-native'), false)
+      assert.equal(owner.nativeChanged.has('root'), true, 'pending original output lost its continuation')
+      assert.equal(h.host.lookupExecution('root')!.lastNativeState?.helper_retirement !== undefined, true)
+    } finally { await h.cleanup() }
+  })
+})
+
 test('Host release policy reaches the actual held parent and helper with the current Mission reference', async () => {
   const h = await harness()
   try {

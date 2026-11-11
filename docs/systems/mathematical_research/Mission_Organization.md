@@ -190,6 +190,12 @@ the boundary. The [common instructions](Instructions/AGENTS.md#one-organic-helpe
 carry it to every role and descendant. This is behavioral policy: the pinned
 native V2 runtime has no supported depth control. Its V1-only `agents.max_depth`
 setting does not enforce this rule; no native patch or V1 switch is selected.
+An over-depth helper must be stopped immediately and closed through its actual
+parent/native lifecycle owner, preserving useful results, attribution and history.
+An agent without the required control escalates to the responsible parent or
+Host and keeps that branch stopped. Remaining work returns to the independent
+participant or a permitted direct helper; the offending descendant is not resumed
+or relabeled to evade the limit.
 
 Ultra and native subagents remain selected for all RH roles, including the
 admitted-result closeout assignment. Closeout helpers may read, check, draft and

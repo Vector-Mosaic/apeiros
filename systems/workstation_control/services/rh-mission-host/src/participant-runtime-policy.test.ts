@@ -41,6 +41,10 @@ test('runtime policy states both selected efforts and inherited helper authority
   assert.match(text, /Every delegation must state the child's actual depth/)
   assert.match(text, /compaction, resumption and follow-up do not reset depth/)
   assert.match(text, /does not select a helper headcount/)
+  assert.match(text, /over-depth organic helper exists, stop its work immediately/)
+  assert.match(text, /keep the affected branch stopped/)
+  assert.match(text, /removal from active work is not deletion of research/)
+  assert.match(text, /Do not resume or relabel the offending descendant/)
   const assignmentInstructions = 'Complete only the final Strategy warranted by this exact admitted result.'
   assert.ok(participantRuntimePolicyText({ ...policy, assignmentInstructions }).includes(JSON.stringify({ instructions: assignmentInstructions })))
   const changed = participantRuntimePolicyText({ ...policy, helperReasoningEffort: 'max', policyRevision: 'mission-revision-2' })
