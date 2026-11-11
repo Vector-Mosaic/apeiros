@@ -12363,6 +12363,146 @@ def activate_portable_stopped_transfer_from_owner(
     })
 
 
+def inspect_portable_stopped_transfer_from_owner(
+    *, manifest_path: Path | str, manifest_record_sha256: str,
+    expected_manifest_sha256: str, target_root: Path | str,
+    installed_release_root: Path | str, executing_release_sha: str,
+    mission_id: str, command_id: str, grant_path: Path | str, grant_sha256: str,
+) -> Mapping[str, Any]:
+    """Observe the committed lineage of one existing stopped transfer.
+
+    This reads root-sealed metadata and the actual Store snapshot. It neither
+    activates/replays takeover nor verifies the large BackupSet/CAS payload.
+    The original grant, export, receiver receipt and a root-sealed copy of the
+    completed manifest must remain available through their exact pins. Their
+    authority is correlated with the durable takeover writer, never an operator
+    supplied activation-result JSON. The source host need not remain reachable.
+
+    A later ordinary writer or scientific commit does not erase this lineage;
+    the original transfer writer and accepted project commit remain required.
+    A different physical root, incomplete unseal, changed historical cut or
+    mismatched grant fails instead of inferring a successor relationship.
+    """
+
+    manifest = _manifest_from_payload(_read_stopped_transfer_record(
+        manifest_path, manifest_record_sha256, maximum_bytes=32 * 1024 * 1024,
+    ))
+    _require_pinned_completed_backup_manifest(manifest, expected_manifest_sha256)
+    if (manifest.integrity_result != "stopped_copy_verified"
+            or manifest.checkpoint_source is not None or not _is_current_takeover_contract(manifest)):
+        raise RecoveryError("stopped_transfer_grant_invalid", "manifest is not a completed stopped transfer")
+    target, parent, parent_identity = _validated_fixed_target_path(target_root)
+    paths = WorkspacePaths.from_root(target)
+    paths.revalidate_physical(require_root=True, require_database=True)
+    conflicting_stage, _fixed_restore_lock = _fixed_target_restore_artifacts(target)
+    if os.path.lexists(conflicting_stage) or os.path.lexists(target / TAKEOVER_UNSEAL_MARKER):
+        raise RecoveryError("takeover_completion_invalid", "transfer activation is not fully closed")
+    _binding, release_bundle, release_record = _verify_installed_release_canonical_archive(
+        manifest.canonical, installed_release_root, executing_release_sha=executing_release_sha,
+    )
+    # No payload access is implied by this in-memory descriptor. The independently
+    # pinned root-sealed manifest is checked against the committed writer below.
+    backup = BackupSet(path=Path(manifest_path).parent, manifest=manifest)
+    grant_args = dict(backup=backup, paths=paths, mission_id=mission_id, command_id=command_id,
+        executing_release_sha=executing_release_sha, release_bundle_sha256=release_bundle,
+        release_record_sha256=release_record, grant_path=grant_path, grant_sha256=grant_sha256)
+    grant = _stopped_transfer_activation_grant(**grant_args)
+    source, destination = grant["source"], grant["destination"]
+    epoch = source["prior_writer_epoch"] + 1
+    protected, restored_root, _fence_sha, _count = _expected_restored_materialization(manifest)
+    seal_sha = _digest(canonical_json_bytes({
+        "format": "research-workspace-read-only-v1",
+        "lifecycle": RecoveryLifecycle.VERIFIED_READ_ONLY.value,
+        "protected_files": list(protected), "protected_root_sha256": restored_root,
+        "writable": False, "mission_auto_resume": False, "canonical_effect": "none",
+    }))
+    cut = manifest.store
+    expected_evidence = {
+        "schema_version": "mathematical_research.takeover_writer_evidence.v1",
+        "command_id": command_id, "actor": destination["principal_owner"],
+        "writer_creation_basis": _STOPPED_TRANSFER_CREATION_BASIS,
+        "backup_manifest_sha256": manifest.manifest_sha256,
+        "source_root_identity": source["root_identity"], "target_root_identity": paths.root_identity,
+        "prior_epoch": source["prior_writer_epoch"], "prior_owner": source["prior_writer_owner"],
+        "proposed_epoch": epoch, "fence_evidence_sha256": None, "fence_evidence_id": None,
+        "fence_evidence_revision": None, "source_incarnation": None, "source_mission_id": None,
+        "operational_fence_sha256": None, "stopped_transfer_sha256": grant_sha256,
+        "canonical_freshness_sha256": cut.canonical_authority_digest,
+        "restored_root_sha256": restored_root, "read_only_seal_sha256": seal_sha,
+        "canonical_verification_kind": "installed_release_archive",
+        "installed_release_sha": executing_release_sha,
+        "installed_release_bundle_sha256": release_bundle,
+        "installed_release_record_sha256": release_record,
+        "mission_auto_resume": False, "canonical_effect": "none",
+    }
+    # Ordinary current-generation admission verifies the actual native/scalar
+    # boundary. It uses a coherent WAL-aware read snapshot, not the takeover
+    # replay helper (which intentionally re-hashes restored CAS material).
+    with WorkspaceStore.open_read_setup(paths, expected_project_id=cut.project_id) as store:
+        metadata = store.read_metadata()
+        with store.snapshot_connection() as connection:
+            writer = connection.execute("SELECT * FROM writer_epoch WHERE epoch = ?", (epoch,)).fetchone()
+            predecessor = connection.execute("SELECT * FROM writer_epoch WHERE epoch = ?",
+                (source["prior_writer_epoch"],)).fetchone()
+            accepted = connection.execute("SELECT * FROM project_commit WHERE commit_no = ?",
+                (cut.project_commit_id,)).fetchone()
+            mission = connection.execute("SELECT object_id FROM mission_head WHERE object_id = ?",
+                (mission_id,)).fetchone()
+            tail = _validated_writer_epoch_tail(connection, project_id=cut.project_id)
+        if (writer is None or predecessor is None or mission is None or tail is None
+                or int(tail["epoch"]) < epoch
+                or metadata["root_identity"] != paths.root_identity
+                or int(metadata["current_project_commit"]) < cut.project_commit_id):
+            raise RecoveryError("takeover_completion_invalid", "committed transfer lineage is unavailable")
+        for row in (predecessor, writer):
+            if (row["project_id"] != cut.project_id
+                    or row["row_digest"] != _writer_digest({key: row[key] for key in _WRITER_DIGEST_COLUMNS})):
+                raise RecoveryError("takeover_completion_invalid", "transfer writer evidence is corrupt")
+        if (predecessor["owner"] != source["prior_writer_owner"]
+                or predecessor["lifecycle"] != RecoveryLifecycle.QUIESCED.value
+                or writer["owner"] != destination["principal_owner"]
+                or writer["predecessor_epoch"] != source["prior_writer_epoch"]
+                or writer["creation_basis"] != _STOPPED_TRANSFER_CREATION_BASIS
+                or writer["lifecycle"] not in {"active", "draining", "quiesced", "revoked"}
+                or writer["takeover_evidence_json"] is None):
+            raise RecoveryError("takeover_completion_invalid", "writer is not the granted transfer succession")
+        try:
+            evidence = loads_strict_json_object(str(writer["takeover_evidence_json"]).encode("utf-8"))
+            if canonical_json_bytes(evidence).decode("utf-8") != writer["takeover_evidence_json"]:
+                raise ValueError("noncanonical writer evidence")
+            reconciliation_sha = evidence.pop("external_reconciliation_sha256")
+            _require_digest(reconciliation_sha, "committed external reconciliation")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise RecoveryError("takeover_completion_invalid", "committed takeover evidence is malformed") from exc
+        if evidence != expected_evidence:
+            raise RecoveryError("takeover_completion_invalid", "committed writer differs from the exact transfer grant")
+        if (accepted is None or accepted["project_id"] != cut.project_id
+                or accepted["root_digest"] != cut.project_root_digest
+                or accepted["transition_head_digest"] != cut.transition_head
+                or accepted["canonical_authority_digest"] != cut.canonical_authority_digest):
+            raise RecoveryError("takeover_completion_invalid", "accepted transfer cut is absent or changed")
+    _revalidate_fixed_target_parent(target, parent, parent_identity)
+    if (os.path.lexists(conflicting_stage) or os.path.lexists(target / TAKEOVER_UNSEAL_MARKER)
+            or _stopped_transfer_activation_grant(**grant_args) != grant):
+        raise RecoveryError("takeover_completion_invalid", "transfer custody changed during observation")
+    return deep_freeze({
+        "schema_version": "mathematical_research.stopped_transfer_observation.v1",
+        "status": "committed", "operation_id": grant["operation_id"],
+        "project_id": cut.project_id, "mission_id": mission_id, "command_id": command_id,
+        "backup_manifest_sha256": manifest.manifest_sha256, "stopped_transfer_sha256": grant_sha256,
+        "source_root_identity": source["root_identity"], "target_root_identity": paths.root_identity,
+        "accepted_cut": {"project_commit": cut.project_commit_id, "root_digest": cut.project_root_digest,
+            "transition_head_digest": cut.transition_head, "canonical_authority_digest": cut.canonical_authority_digest},
+        "writer_epoch": epoch, "writer_owner": writer["owner"], "writer_lifecycle": writer["lifecycle"],
+        "writer_row_digest": writer["row_digest"],
+        "current_cut": {"project_commit": metadata["current_project_commit"],
+            "root_digest": metadata["current_root_digest"], "transition_head_digest": metadata["transition_head_digest"],
+            "canonical_authority_digest": metadata["canonical_authority_digest"]},
+        "activation_performed": False, "payload_verified": False,
+        "mission_auto_resume": False, "canonical_effect": "none",
+    })
+
+
 def activate_portable_checkpoint_source_takeover_from_owner(
     *,
     backup_directory: Path | str,

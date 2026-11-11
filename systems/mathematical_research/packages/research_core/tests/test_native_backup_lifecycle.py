@@ -388,6 +388,13 @@ class NativeBackupLifecycleTests(_Fixture):
                     expected_manifest_sha256=backup.manifest.manifest_sha256,
                     mission_id=self.fixture.mission_id, command_id="native-transfer.takeover",
                     grant_path=grant_path, grant_sha256=grant_sha)
+                manifest_path, manifest_record_sha = sealed_record("completed-manifest.json", backup.manifest.to_payload())
+                observation_arguments = {key: value for key, value in arguments.items() if key != "backup_directory"}
+                observation_arguments.update(manifest_path=manifest_path, manifest_record_sha256=manifest_record_sha)
+                # A real completed copy and root-issued grant still do not
+                # establish a committed takeover before its writer transaction.
+                with self.assertRaises((recovery.RecoveryError, store_module.WorkspaceIntegrityError)):
+                    recovery.inspect_portable_stopped_transfer_from_owner(**observation_arguments)
                 with self.assertRaises(recovery.RecoveryError):
                     recovery.activate_portable_stopped_transfer_from_owner(**{**arguments, "grant_sha256": "0" * 64})
                 for name, invalid in (
@@ -447,6 +454,42 @@ class NativeBackupLifecycleTests(_Fixture):
                 replayed = recovery.activate_portable_stopped_transfer_from_owner(**arguments)
                 self.assertEqual(replayed["disposition"], "active_replay")
                 self.assertEqual(replayed["writer_epoch"], activated["writer_epoch"])
+                # Bounded lineage readback must not replay activation, re-hash
+                # payloads or depend on reaching the retired source. Only its
+                # independently sealed records and committed target are used.
+                hidden_source = paths.root.with_name(paths.root.name + "-unavailable")
+                hidden_backup = receiver.final.with_name(receiver.final.name + "-unavailable")
+                os.rename(paths.root, hidden_source)
+                os.rename(receiver.final, hidden_backup)
+                try:
+                    with (
+                        patch.object(recovery, "activate_portable_stopped_transfer_from_owner",
+                            side_effect=AssertionError("observation replayed activation")),
+                        patch.object(recovery, "inspect_portable_backup_set",
+                            side_effect=AssertionError("observation reverified the backup payload")),
+                        patch.object(recovery, "_verify_committed_takeover_non_database_closure",
+                            side_effect=AssertionError("observation reverified the CAS payload")),
+                    ):
+                        observed = recovery.inspect_portable_stopped_transfer_from_owner(**observation_arguments)
+                    self.assertEqual(observed["status"], "committed")
+                    self.assertEqual(observed["source_root_identity"], source["root_identity"])
+                    self.assertEqual(observed["target_root_identity"], receipt["destination"]["root_identity"])
+                    self.assertEqual(observed["writer_epoch"], activated["writer_epoch"])
+                    self.assertEqual(observed["accepted_cut"]["project_commit"], metadata["current_project_commit"])
+                    self.assertFalse(observed["activation_performed"])
+                    self.assertFalse(observed["payload_verified"])
+                    self.assertFalse(observed["mission_auto_resume"])
+                    # A second validly sealed authorization cannot relabel the
+                    # writer that actually committed under the original grant.
+                    other_grant = {**grant, "command_id": "native-transfer.not-committed"}
+                    other_path, other_sha = sealed_record("uncommitted-grant.json", other_grant)
+                    with self.assertRaises(recovery.RecoveryError):
+                        recovery.inspect_portable_stopped_transfer_from_owner(**{
+                            **observation_arguments, "command_id": other_grant["command_id"],
+                            "grant_path": other_path, "grant_sha256": other_sha})
+                finally:
+                    os.rename(hidden_backup, receiver.final)
+                    os.rename(hidden_source, paths.root)
                 cold = store_module.WorkspaceStore.open(WorkspacePaths.from_root(target))
                 for case, matches in expected.items():
                     self.assertEqual(self._ordinary_matches(cold, *case), matches)
@@ -473,6 +516,22 @@ class NativeBackupLifecycleTests(_Fixture):
                     expected_root_digest=current["current_root_digest"],
                     expected_canonical_authority_digest=current["canonical_authority_digest"])
                 reopened = store_module.WorkspaceStore.open(cold.paths)
+                # Readback also retains its exact original cut after ordinary
+                # writes/quiescence and a later writer succession.
+                observed = recovery.inspect_portable_stopped_transfer_from_owner(**observation_arguments)
+                self.assertEqual(observed["writer_lifecycle"], "quiesced")
+                self.assertEqual(observed["accepted_cut"]["project_commit"], metadata["current_project_commit"])
+                self.assertEqual(observed["current_cut"]["project_commit"], current["current_project_commit"])
+                later = reopened.claim_writer(owner=owner, creation_basis="native-transfer.observer-successor",
+                    expected_project_commit=current["current_project_commit"],
+                    expected_root_digest=current["current_root_digest"],
+                    expected_canonical_authority_digest=current["canonical_authority_digest"])
+                observed_later = recovery.inspect_portable_stopped_transfer_from_owner(**observation_arguments)
+                self.assertEqual(observed_later["writer_epoch"], activated["writer_epoch"])
+                self.assertEqual(observed_later["writer_row_digest"], observed["writer_row_digest"])
+                reopened.release_writer(later, expected_project_commit=current["current_project_commit"],
+                    expected_root_digest=current["current_root_digest"],
+                    expected_canonical_authority_digest=current["canonical_authority_digest"])
                 if current_schema13:
                     self.assertEqual(reopened.read_metadata()["current_project_commit"], metadata["current_project_commit"])
                 else:
