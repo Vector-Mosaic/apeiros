@@ -1,0 +1,80 @@
+PRAGMA foreign_keys=ON;
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT OR IGNORE INTO meta VALUES ('schema_version','1'),('generation','0');
+CREATE TABLE IF NOT EXISTS sources (
+ record_id TEXT PRIMARY KEY,
+ source_id TEXT NOT NULL,
+ corpus TEXT NOT NULL CHECK(corpus IN ('internal','external')),
+ mission_id TEXT,
+ source_commit INTEGER,
+ generation INTEGER NOT NULL,
+ manifest TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS source_identity ON sources(source_id,generation);
+CREATE INDEX IF NOT EXISTS source_cut ON sources(corpus,mission_id,source_commit,generation);
+CREATE TABLE IF NOT EXISTS source_state (
+ source_id TEXT NOT NULL,
+ generation INTEGER NOT NULL,
+ availability TEXT NOT NULL,
+ notices TEXT NOT NULL,
+ PRIMARY KEY(source_id,generation)
+);
+CREATE TABLE IF NOT EXISTS source_current (
+ source_id TEXT NOT NULL,
+ project_commit INTEGER NOT NULL,
+ generation INTEGER NOT NULL,
+ current INTEGER NOT NULL CHECK(current IN (0,1)),
+ PRIMARY KEY(source_id,project_commit,generation)
+);
+CREATE TABLE IF NOT EXISTS passages (
+ id INTEGER PRIMARY KEY,
+ record_id TEXT NOT NULL REFERENCES sources(record_id),
+ passage_id TEXT NOT NULL,
+ ordinal INTEGER NOT NULL,
+ text TEXT NOT NULL,
+ folded TEXT NOT NULL,
+ text_sha256 TEXT NOT NULL,
+ representation TEXT NOT NULL,
+ descriptor TEXT NOT NULL,
+ UNIQUE(record_id,passage_id),
+ UNIQUE(record_id,ordinal)
+);
+CREATE INDEX IF NOT EXISTS passage_vector_lookup ON passages(text_sha256,record_id);
+DROP INDEX IF EXISTS passage_text;
+CREATE VIRTUAL TABLE IF NOT EXISTS literal_index USING fts5(folded, content='passages', content_rowid='id', tokenize='trigram case_sensitive 1');
+CREATE TRIGGER IF NOT EXISTS passage_insert AFTER INSERT ON passages BEGIN
+ INSERT INTO literal_index(rowid,folded) VALUES(new.id,new.folded);
+END;
+CREATE TABLE IF NOT EXISTS vectors (
+ recipe_id TEXT NOT NULL,
+ text_sha256 TEXT NOT NULL,
+ dimensions INTEGER NOT NULL,
+ generation INTEGER NOT NULL,
+ signature BLOB NOT NULL,
+ vector BLOB NOT NULL,
+ PRIMARY KEY(recipe_id,text_sha256)
+);
+-- Cover the scan without visiting the much larger float-vector payload table.
+CREATE INDEX IF NOT EXISTS vector_signature_lookup ON vectors(recipe_id,text_sha256,generation,dimensions,signature);
+DROP INDEX IF EXISTS vector_signature_scan;
+DROP INDEX IF EXISTS vectors_snapshot;
+CREATE TABLE IF NOT EXISTS embedding_recipes (
+ recipe_id TEXT PRIMARY KEY,
+ dimensions INTEGER NOT NULL,
+ generation INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS embedding_pending (
+ recipe_id TEXT NOT NULL REFERENCES embedding_recipes(recipe_id),
+ text_sha256 TEXT NOT NULL,
+ passage_id INTEGER NOT NULL REFERENCES passages(id),
+ text_bytes INTEGER NOT NULL DEFAULT 0 CHECK(text_bytes>=0),
+ PRIMARY KEY(recipe_id,text_sha256)
+);
+CREATE TABLE IF NOT EXISTS coverage (
+ scope TEXT NOT NULL,
+ generation INTEGER NOT NULL,
+ document TEXT NOT NULL,
+ PRIMARY KEY(scope,generation)
+);

@@ -31966,6 +31966,127 @@ class WorkspaceStore:
                 }
             )
 
+    def read_discovery_change_page(
+        self, *, mission_id: str, after_project_commit: int,
+        cut_project_commit: int, limit: int = 128,
+    ) -> Mapping[str, Any]:
+        """Authenticate a bounded commit delta for the derived discovery feed.
+
+        Unlike identity-comparison queries this seeks only commits after the
+        feed's durable watermark. References are candidate selectors: exact
+        source readers still authenticate their Mission, content and current
+        availability. Every intermediate revision remains represented.
+        """
+        mission_id = _require_text(mission_id, "discovery Mission")
+        if (type(after_project_commit) is not int or type(cut_project_commit) is not int
+            or not 0 <= after_project_commit <= cut_project_commit
+            or type(limit) is not int or not 1 <= limit <= 1000):
+            raise ValueError("discovery change page requires ordered cuts and limit 1..1000")
+        connection = self._direct_recovery_read_connection.get()
+        if connection is None or not connection.in_transaction:
+            raise WorkspaceIntegrityError("discovery changes require a held read snapshot")
+        binding = self.read_observation_cut(cut_project_commit=cut_project_commit)
+        if binding["route"] != "schema12_owner_content":
+            raise OwnerContentIndexUnavailableError("discovery changes require the authenticated owner-content index")
+        _validated_commit_envelope(connection, project_id=self.project_id,
+                                   commit_no=after_project_commit)
+        end = min(cut_project_commit, after_project_commit + limit)
+        entries: list[Mapping[str, Any]] = []
+        family_for_kind = {"branch": "branches", "candidate": "candidates",
+                           "context": "contexts", "strategy": "strategies",
+                           "mission": "missions", "session": "sessions"}
+        for commit in range(after_project_commit + 1, end + 1):
+            journal = _validated_commit_envelope(connection, project_id=self.project_id,
+                                                 commit_no=commit)
+            if journal is None:
+                raise WorkspaceIntegrityError("non-genesis discovery delta has no journal")
+            selectors: dict[tuple[str, str, int | None], dict[str, Any]] = {}
+            membership: list[dict[str, Any]] = []
+
+            def select(family: str, identity: str, revision: int | None) -> None:
+                selectors[(family, identity, revision)] = {
+                    "source_family": family, "identity": identity, "revision": revision,
+                }
+
+            for value in journal.changed_heads:
+                reference = _parse_journal_revision_reference(value)
+                kind, identity = reference.object_id.kind.value, reference.object_id.value
+                if kind in family_for_kind:
+                    select(family_for_kind[kind], identity, reference.revision)
+                    membership.append({"kind": kind, "identity": identity,
+                                       "revision": reference.revision,
+                                       "previous_revision": reference.revision - 1 or None})
+            for advance in journal.evidence_head_advances:
+                select("evidence", str(advance["evidence_id"]), int(advance["target_revision"]))
+                membership.append({"kind": "evidence", "identity": str(advance["evidence_id"]),
+                                   "revision": int(advance["target_revision"]),
+                                   "previous_revision": advance["expected_revision"]})
+            security_refresh = False
+            for write in journal.auxiliary_writes:
+                table, key = write["table"], write["primary_key"]
+                if table == "raw_capture_artifact":
+                    select("capture_artifacts", f"{key['capture_id']}#{key['ordinal']}", None)
+                elif table == "evidence_item_revision":
+                    select("evidence", str(key["evidence_id"]), int(key["revision"]))
+                elif table == "capture_scope_annotation_revision":
+                    select("capture_annotations", str(key["annotation_id"]), int(key["revision"]))
+                elif table == "capture_scope_annotation_head":
+                    # Exact head selection is resolved at this commit by the
+                    # authenticated index, never read from today's mutable row.
+                    select("capture_annotations", str(key["annotation_id"]), None)
+                elif table == "blob":
+                    # A Blob change can affect several captures. This exact
+                    # affected lookup is needed only for a journaled Blob, not
+                    # on every query or unrelated scientific write.
+                    digest = str(key["sha256"])
+                    for row in connection.execute(
+                        "SELECT a.capture_id,a.ordinal FROM raw_capture_artifact a "
+                        "JOIN raw_capture c ON c.capture_id=a.capture_id "
+                        "WHERE a.blob_sha256=? AND c.mission_id=?",
+                        (digest, mission_id),
+                    ):
+                        select("capture_artifacts", f"{row['capture_id']}#{row['ordinal']}", None)
+                elif table in {"deletion_directive", "evidence_tombstone"}:
+                    security_refresh = True
+                    spec = _AUXILIARY_SPECS[AuxiliaryTable(table)]
+                    where = " AND ".join(f"{column}=?" for column in spec.primary_key)
+                    row = connection.execute(
+                        f"SELECT * FROM {table} WHERE {where}",
+                        tuple(key[column] for column in spec.primary_key),
+                    ).fetchone()
+                    if row is None or _row_digest(table, {column: row[column] for column in spec.columns}) != write["row_digest"]:
+                        raise WorkspaceIntegrityError("discovery security source differs from its journal")
+                    if table == "deletion_directive":
+                        directive = _deletion_directive_from_row(row)
+                        evidence_refs = directive.evidence_references
+                        digests = set(directive.blob_sha256s)
+                    else:
+                        tombstone = _evidence_tombstone_from_row(row)
+                        evidence_refs = ((tombstone.evidence_id, tombstone.evidence_revision),)
+                        digests = set()
+                    for identity, revision in evidence_refs:
+                        select("evidence", identity, revision)
+                        for blob in connection.execute(
+                            "SELECT blob_sha256 FROM evidence_blob WHERE evidence_id=? AND evidence_revision=?",
+                            (identity, revision),
+                        ):
+                            digests.add(str(blob["blob_sha256"]))
+                    for digest in sorted(digests):
+                        for artifact in connection.execute(
+                            "SELECT a.capture_id,a.ordinal FROM raw_capture_artifact a "
+                            "JOIN raw_capture c ON c.capture_id=a.capture_id "
+                            "WHERE a.blob_sha256=? AND c.mission_id=?", (digest, mission_id),
+                        ):
+                            select("capture_artifacts", f"{artifact['capture_id']}#{artifact['ordinal']}", None)
+            entries.append({"project_commit": commit,
+                            "selectors": tuple(selectors.values()),
+                            "membership": tuple(membership),
+                            "security_refresh": security_refresh})
+        return deep_freeze({"source_binding": {"project_id": self.project_id,
+                           "mission_id": mission_id, **dict(binding)},
+                           "entries": tuple(entries), "scanned_through": end,
+                           "next_after": end if end < cut_project_commit else None})
+
     def read_owner_content_changes_page(
         self, *, mission_id: str, baseline_project_commit: int,
         cut_project_commit: int, kinds: Sequence[str], relations: Sequence[str],

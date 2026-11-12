@@ -793,7 +793,8 @@ export class ForkedMissionBridgeWorker {
       '--runtime-dir', config.runtimeDir, '--parent-pid', String(process.pid), '--format', 'json',
     ], {
       cwd: config.repoRoot,
-      env: { PATH: MISSION_BRIDGE_PATH, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1', ...guestLaunchEnvironment() },
+      env: { PATH: MISSION_BRIDGE_PATH, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1', ...guestLaunchEnvironment(),
+        ...(process.env.RH_RESEARCH_DISCOVERY_SOCKET ? { RH_RESEARCH_DISCOVERY_SOCKET: process.env.RH_RESEARCH_DISCOVERY_SOCKET } : {}) },
       shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     })
     this.child.stdout.on('data', (chunk: Buffer) => this.readFrames(chunk))
@@ -1577,6 +1578,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
             PYTHONUTF8: '1',
             PYTHONDONTWRITEBYTECODE: '1',
             ...guestLaunchEnvironment(),
+            ...(process.env.RH_RESEARCH_DISCOVERY_SOCKET ? { RH_RESEARCH_DISCOVERY_SOCKET: process.env.RH_RESEARCH_DISCOVERY_SOCKET } : {}),
           },
           shell: false,
           windowsHide: true,

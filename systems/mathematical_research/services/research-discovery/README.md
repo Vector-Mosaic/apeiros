@@ -1,0 +1,230 @@
+# Shared mathematical-source discovery engine
+
+[Private operational or separate-project material omitted.]
+
+[Private operational or separate-project material omitted.]
+
+## Execution and ownership
+
+`rh-research-discovery usage --format json` is the safe handshake. A private
+administrative stdio session is:
+
+```text
+rh-research-discovery serve --database /private/discovery.sqlite --writable
+```
+
+The persistent daemon has distinct read and administrative sockets:
+
+```text
+rh-research-discovery serve --database /private/discovery.sqlite \
+  --socket /private/discovery-reader.sock --writable \
+  --admin-socket /private/discovery-administration.sock \
+  --source-config /private/source-roots.json \
+  --embedding-config /private/embedding-runtime.json
+```
+
+The read socket accepts only `usage`, `status`, `search`, `read`, `render_page`.
+The separate administrative socket accepts `usage`, `status`, `has_source`,
+`ingest_source`, `put_embeddings`, `embed_pending`, `set_source_state`,
+`set_source_current`, `set_coverage`, `prepare_original`. Administrative requests
+are not forwarded by the model-facing Core reader. Each request and response is
+one UTF-8 JSON line, with an optional echoed `id`. Success is `status:"ok"`;
+failure is `status:"error",error:{code,message}`. Errors do not expose source
+bodies or provider credentials. Socket paths must be absent, absolute and in a
+private owner-only directory; an occupied path is never unlinked speculatively.
+
+Concurrent connections use separate SQLite connections. Ingestion commits a
+bounded source or embedding batch; inference happens outside database write
+transactions. The one configured embedding subprocess is shared and serializes
+its actual model batches, while unrelated reads can continue. No query reloads
+the model or parses the original collection. `SIGTERM`/`SIGINT` stops admission
+of new work and preserves committed index transactions. An interrupted embedding
+batch has no partially committed vectors; its uncompleted texts remain pending.
+Indexing callers must log batch acknowledgments and useful remaining work before
+corpus-scale operations. Signal timing, recovery bounds and scale performance
+require their actual staging qualification.
+
+The trusted source configuration is:
+
+```json
+{
+  "external_library_root": "/private/acquired-literature",
+  "output_root": "/private/derived-page-and-extraction-work",
+  "internal_roots": [
+    {"project_id":"exact-project","mission_id":"exact-mission",
+     "root_identity":"exact-Core-root","root":"/private/exact-workspace"}
+  ]
+}
+```
+
+Original paths in source manifests are relative to these enrolled roots.
+`render_page` verifies the selected original digest and returns a real rendered
+page image. It does not accept a caller-provided filesystem root or publication
+URL. Internal roots additionally match project, Mission and physical Core root
+identity. `prepare_original` is an administrative operation using the same source
+bindings and the ingestion module's qualified PDF/TeX/OCR extraction.
+
+Embedding configuration supplies `argv` (absolute local executable first),
+absolute `cwd`, exact `recipe_id`, and `dimensions`. The subprocess must implement
+the repository `research_embeddings` JSONL protocol. Local-only environment
+settings are enforced; no remote URL, downloaded model or alternative provider
+is chosen by a search request. Missing runtime, wrong recipe/dimensions,
+truncation or invalid vectors fail the description/combined request. A caller
+may deliberately select literal search separately.
+
+## Source and ingestion protocol
+
+`ingest_source` takes a `source` object:
+
+```json
+{
+  "source_id":"stable-exact-source-identity",
+  "work_id":"bibliographic-or-internal-identity",
+  "version":"the-exact-known-version",
+  "title":"Identified original",
+  "corpus":"external",
+  "original":{"sha256":"64-hex-byte-digest","media_type":"application/pdf",
+              "relative_path":"papers/identified-original.pdf","locator":"exact-source-route"},
+  "availability":"available",
+  "metadata":{},
+  "qualifications":[],
+  "relations":[],
+  "passages":[{"passage_id":"page-7","ordinal":7,"text":"actual extracted text",
+               "representation":"pdf_text","location":{"pdf_page":7},
+               "extraction_recipe":"exact-derived-recipe","qualifications":[]}]
+}
+```
+
+The immutable `record_id` hashes the full canonical source payload, including
+passages. Replaying identical input returns `unchanged:true` without a new
+generation. Changed extraction or source metadata produces another record; exact
+handles retain the old one. `original.sha256` identifies original acquired bytes,
+not a mathematical claim. Dataset manifestations retain their exact table/row
+and dataset revision; they must not claim a full original publication was obtained.
+
+Internal sources additionally require `mission_id`, nonnegative `source_commit`,
+and `metadata.project_id` plus `metadata.source_handle`. Captures also retain
+`capture_handle`, physical `root_identity`, and exact raw-byte digest. Semantic
+owner projections retain their original owner payload digest separately from the
+exact authorized projected-text digest. The feed's completed watermark is
+recorded by `set_coverage`; a generation increment alone does not establish a
+complete internal feed.
+
+`set_source_current` takes `source_id`, exact `project_commit`, and boolean
+`current`. It records known head/retirement membership without deleting retained
+mathematics. Core remains authoritative, including where historical membership
+was not fully reconstructible. `set_source_state` takes `source_id`,
+`availability` (`available`, `partial`, `unavailable`, `quarantined`, `disposed`)
+and explicit `notices`. Reingestion never silently clears a current security
+disposition. `set_coverage` takes a stable `scope` and a truthful `coverage`
+object. Exact replay is idempotent. `has_source` checks an exact `record_id` for
+resumable acquisition acknowledgments.
+
+`put_embeddings` takes `recipe_id`, `dimensions`, and
+`items:[{text_sha256,vector}]`. It requires already indexed text, finite nonzero
+vectors and consistent recipe dimensions. One transaction commits a batch.
+Vectors are reused by exact text digest and recipe; changed text remains pending.
+`embed_pending` takes `recipe_id` and an explicit fitting `batch_size`, uses the
+shared local model, and returns `completed`, `remaining` and generation. Initial
+recipe enrollment populates a durable pending queue once; later source ingestion
+adds only newly needed text. Batch progress does not repeatedly scan all history.
+
+## Search and exact reads
+
+`search` accepts `query`, `matching` (`literal`, `description`, `combined`),
+`corpora` (default both `internal`, `external`), and `revision_scope` (default
+`retained`, optionally `current`). Internal selection requires `project_id`,
+`mission_id`, `root_identity` and `project_commit_cut`. Optional `source_ids` narrows exact source
+identities. `snapshot` and `index_id` pin the separate derived index; the first
+query may omit them. Pagination uses `offset` and `limit` (default 25). Core seals
+these fields and the full query in its caller-bound continuation.
+
+Literal matching is Unicode full casefolded substring of the identified text
+representation. SQLite FTS5 trigrams select candidates for three-or-more-character
+queries, followed by an actual substring check. Short literal queries inspect
+selected derived text. Literal pagination exhausts its exact selected scope.
+
+Description matching uses the exact configured local recipe, or an explicitly
+selected previously qualified recipe and supplied query vector in administrative
+qualification. Recipe identity is returned and pinned on continuation. Binary
+signatures select candidates; exact cosine similarities rerank their full vectors.
+The default procedure selects 4096 candidates per matching channel, configurable
+through `candidate_limit`. Combined search uses reciprocal-rank fusion with
+constant 60, retaining each channel's contribution. This is a declared candidate
+procedure, not a probability, equivalence judgment, proof, or complete mathematical
+search. Coverage reports indexed and represented passages separately; missing
+vectors are not silently treated as completed semantic coverage.
+
+A result has `index_id`, `snapshot`, `recipe_id`, `items`, `next_offset`,
+`coverage`, and `candidate_scope`. Each hit has exact `source`, `record_id`,
+`source_id`, `passage`, `handle`, `match_basis`, current `known_notices` and its
+`notices_generation`, plus a `read` selection. Candidate order is snapshot-bound;
+current security is separately rechecked before delivery, so a later quarantine
+cannot expose stale text or shift pagination past unrelated results.
+
+Known relation notices include `target_resolution`, observed against the current
+index separately from the pinned search generation. When the target identity has
+one original byte identity and a readable indexed extraction, its resolution
+supplies an exact `read` handle. Missing targets, unavailable targets, absent
+passages and ambiguous differing originals are explicit. No target body is copied
+into a notice; Core still authorizes the actual follow-up read. A link does not
+establish the correction's mathematical applicability.
+
+`read` accepts `handle:"rd1:<record-sha256>:<passage-id>"`, optional pinned
+`index_id`/`snapshot`, and neighboring ordinal counts `before`/`after`.
+It returns exact source metadata and `passages`, without substituting current
+edition/head. `render_page` accepts that handle plus one-based `page_number`,
+optional `context_id` and `dpi` (default 150). Its private image wrapper is consumed
+by the actual Host/native MCP transport. A JSON base64 string alone is not proof
+of model-visible image delivery.
+
+## Engineering selection and evidence
+
+Status and query coverage expose external collection coverage and only the exact
+requested project/Mission/physical-root feed coverage. An unbound status request
+does not enumerate internal feeds. Feed watermarks remain distinct from index
+generations and mathematical completeness.
+
+The index, ranking, source binding, progress and service lifecycle are owned Rust.
+Signature scanning uses covering indexes so full float-vector and passage-body
+payloads are fetched only where needed. Candidate selection does not sort the
+entire corpus; its deterministic heap and final score/id ordering retain the same
+candidate semantics. Pending embedding work is indexed by exact UTF-8 byte
+length, then text digest, to reduce avoidable batch padding. Length is a scheduling
+proxy; the selected tokenizer still determines actual limits and no text is
+truncated. The writable admin opener upgrades predeployment queue metadata
+atomically; read-only requests neither migrate nor scan the queue.
+
+Semantic queries evaluate source eligibility and exact passage coverage once per
+source at the requested snapshot/cut. A request-local identity set then filters
+the covered signature scan, avoiding repeated source/state lookups per passage.
+Small selected scopes instead probe their sources directly when their estimated
+full-vector read volume is below scanning the recipe's signatures. Both paths
+visit all eligible represented passages and use the same candidate heap; this is
+an execution choice, not a coverage or throughput limit.
+The small SQLite binding uses the system's existing transactional SQLite
+foundation; no separate database service is introduced. Unicode casefolding uses
+the repository's existing pinned Unicode casefold library so mathematical text is
+not silently reduced to ASCII or lowercase-only behavior. Parquet/compression
+libraries serve the concrete acquired data formats; they are not a scientific
+representation authority. Original PDF/OCR and local Qwen inference retain their
+separate specialized boundaries.
+
+The tests exercise Unicode literal fidelity, exact old-source/context access,
+independent Mission/index cuts, current security after a pinned query, recipe and
+dimension enforcement, explicit partial semantic coverage, pagination and
+read-only ownership. Synthetic vectors test engine mechanics, not the quality of
+the actual embedding model. Actual model retrieval, image delivery, corpus-scale
+index/query cost and interrupted long-job recovery remain separate qualification
+claims at their canonical Testing/Status owners.
+
+`rh-discovery-scale populate|query|both ABSOLUTE_DATABASE TARGET_PASSAGES
+BATCH_PASSAGES QUERY_REPEATS` measures the real search path, including source
+scope counts, against a clearly marked synthetic index. It refuses a populated
+non-fixture index. Synthetic 4096-dimensional normalized sign vectors measure
+storage and candidate/reranking cost only; they are never a retrieval fallback or
+evidence of mathematical relevance. Population streams fixed-size transactions,
+logs committed progress and an observed completion estimate, and resumes from an
+atomic cursor. SIGINT/SIGTERM rolls back only the current uncommitted batch.
+Calibrate duration/storage and demonstrate stop/resume before a substantial run;
+query measurements exclude model inference and do not flush shared OS caches.

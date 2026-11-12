@@ -818,10 +818,11 @@ _LEGACY_RETRIEVE_INPUT_SCHEMA = {
         ),
     ]
 }
+DISCOVERY_RETRIEVE_MODES = ("discover", "source_read", "discovery_status")
 ROOT_RETRIEVE_MODES = (
     "read", "search", "inventory", "checkpoint", "changes_since_checkpoint",
     "hooks", "captures", "proof_attention", "publication_result",
-    *HISTORICAL_RETRIEVE_MODES,
+    *HISTORICAL_RETRIEVE_MODES, *DISCOVERY_RETRIEVE_MODES,
 )
 ROOT_RETRIEVAL_KINDS = (
     "mission", "strategy", "branch", "candidate", "context", "evidence",
@@ -849,8 +850,46 @@ def _root_query_schema(mode: str, properties: Mapping[str, Any], *, required: Se
     )
 
 
+_DISCOVERY_SELECTIONS = [
+    _root_query_schema("discover", {
+        "query": _TEXT,
+        "matching": _enum("literal", "description", "combined"),
+        "corpora": _array(_enum("internal", "external"), nonempty=True),
+        "source_ids": _array(_TEXT, nonempty=True),
+        "revision_scope": _enum("retained", "current"),
+    }, required=("query",)),
+    _closed({"mode": {"const": "source_read"}, "purpose": _TEXT,
+             "handle": {"type": "string", "pattern": r"^rd1:[0-9a-f]{64}:.+(?![\s\S])"},
+             "representation": _enum("text", "page_image", "original_info"),
+             "page_number": {"type": "integer", "minimum": 1},
+             "before": {"type": "integer", "minimum": 0, "maximum": 20},
+             "after": {"type": "integer", "minimum": 0, "maximum": 20}},
+            required=("mode", "purpose", "handle")),
+    _closed({"mode": {"const": "discovery_status"}, "purpose": _TEXT}),
+]
+_PAGE_IMAGES = _closed({
+    "schema_version": {"const": "mathematical_research.page_images.v1"},
+    "items": _array(_closed({
+        "source_id": _TEXT, "source_sha256": _LOWER_SHA256,
+        "page_number": {"type": "integer", "minimum": 1}, "context_id": _TEXT,
+        "mime_type": {"const": "image/png"}, "sha256": _LOWER_SHA256,
+        "bytes": {"type": "integer", "minimum": 1}, "data_base64": _TEXT,
+    }), nonempty=True),
+})
+_DISCOVERY_RESULT = _closed({
+    "mode": _enum(*DISCOVERY_RETRIEVE_MODES), "purpose": _TEXT,
+    "project_commit_cut": {"type": "integer", "minimum": 0},
+    "state": _enum("present", "none", "unavailable"),
+    "snapshot": _nullable({"type": "integer", "minimum": 0}),
+    "recipe_id": _nullable(_TEXT), "coverage": {"type": "object"},
+    "candidate_scope": {"type": "object"}, "items": _array({"type": "object"}),
+    "next_cursor": _nullable(_TEXT),
+})
+
+
 _ROOT_RETRIEVE_INPUT_SCHEMA = {
     "oneOf": [
+        *deep_thaw(_DISCOVERY_SELECTIONS),
         _closed({"mode": {"const": "publication_result"}, "command_id": _TEXT}),
         _closed({"mode": {"const": "read"}, "purpose": _TEXT,
                  "ids": _array(_ROOT_RETRIEVAL_RECORD_ID, nonempty=True)}),
@@ -1542,7 +1581,7 @@ _ROOT_RETRIEVAL_RESULT = {"oneOf": [
         "items": _array(_ROOT_QUERY_ITEMS[mode]), "next_cursor": _nullable(_TEXT),
         **({"admitted_result": _nullable(_ADMITTED_RESULT)} if mode == "proof_attention" else {})})
     for mode in ROOT_RETRIEVE_MODES
-    if mode != "publication_result" and mode not in HISTORICAL_RETRIEVE_MODES
+    if mode != "publication_result" and mode not in (*HISTORICAL_RETRIEVE_MODES, *DISCOVERY_RETRIEVE_MODES)
 ]}
 _HOST_OWNER_REFERENCE = _closed({
     "kind": _enum("mission", "strategy", "branch", "candidate", "context", "evidence", "session", "capture-annotation"),
@@ -1833,6 +1872,7 @@ _READ_RESULTS: Mapping[str, Mapping[str, Any]] = {
     },
     RETRIEVE: {
         "oneOf": [
+            _DISCOVERY_RESULT,
             _ROOT_RETRIEVAL_RESULT,
             _HISTORICAL_READ_RESULT,
             _SCIENTIFIC_PUBLICATION_RESULT,
@@ -2102,6 +2142,8 @@ _OPERATIONS = (
                 "mission_retrieval_cursor_invalid", "mission_retrieval_context_invalid",
                 "mission_retrieval_context_required", "mission_retrieval_wrong_mission",
                 "mission_retrieval_not_found",
+                "research_read_cursor_invalid", "research_discovery_unavailable",
+                "research_discovery_request_invalid",
             )),
         ),
     ),
@@ -2329,6 +2371,7 @@ def _subset(allowed_operations: Iterable[str] | None) -> tuple[str, ...]:
 
 def research_read_selection_schema() -> Mapping[str, Any]:
     return deep_freeze({"oneOf": [
+        *deep_thaw(_DISCOVERY_SELECTIONS),
         *[deep_thaw(item) for item in _ROOT_RETRIEVE_INPUT_SCHEMA["oneOf"]
           if item["properties"]["mode"]["const"] in {"read", "search"}],
         *[deep_thaw(item) for item in _HISTORICAL_RETRIEVE_INPUT_SCHEMA["oneOf"]
@@ -2372,6 +2415,7 @@ def validate_research_read_request(value: Mapping[str, Any]) -> Mapping[str, Any
 def research_retrieval_result_schema() -> Mapping[str, Any]:
     """Shared scientific read payload, independent of caller authority envelopes."""
     return deep_freeze({"oneOf": [
+        _DISCOVERY_RESULT,
         *[deep_thaw(item) for item in _ROOT_RETRIEVAL_RESULT["oneOf"]
           if item["properties"]["mode"]["const"] in {"read", "search"}],
         _HISTORICAL_READ_RESULT,
@@ -2392,7 +2436,8 @@ def research_read_result_schema() -> Mapping[str, Any]:
             "source_families": _array(_enum(*RESEARCH_SOURCE_FAMILIES), nonempty=True),
         })}),
         _closed({**envelope, "mode": {"const": "retrieve"},
-                 "result": research_retrieval_result_schema()}),
+                 "result": research_retrieval_result_schema(), "page_images": _PAGE_IMAGES},
+                required=(*envelope, "mode", "result")),
     ]})
 
 
@@ -2413,7 +2458,8 @@ def validate_participant_research_read_result(value: Mapping[str, Any]) -> Mappi
             "source_families": _array(_enum(*RESEARCH_SOURCE_FAMILIES), nonempty=True),
             "authority": _TEXT,
         })}),
-        _closed({**envelope, "mode": {"const": "retrieve"}, "result": retained_result}),
+        _closed({**envelope, "mode": {"const": "retrieve"}, "result": retained_result,
+                 "page_images": _PAGE_IMAGES}, required=(*envelope, "mode", "result")),
     ]}
     return _validate_research_read_value(value, schema, code="research_read_result_invalid")
 
@@ -2850,7 +2896,8 @@ def semantic_result_schema(operation: str) -> Mapping[str, Any]:
                         "status": {"const": "completed"},
                         "result": item["result_content_schema"],
                         "error": {"type": "null"},
-                    }
+                        **({"page_images": _PAGE_IMAGES} if operation == RETRIEVE else {}),
+                    }, required=(*common, "status", "result", "error"),
                 ),
                 _closed(
                     {

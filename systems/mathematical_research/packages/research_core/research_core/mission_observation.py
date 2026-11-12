@@ -454,9 +454,13 @@ def observe_mission(service: Any, request: Mapping[str, Any], *, cursor_mac_key:
                     raise WorkspaceIntegrityError("research query returned a different observation cut")
                 # The native consumer pages complete results. The older phone
                 # observer response ceiling must not erase large exact meaning.
-                return _result(query, binding,
+                page_images = retrieved.pop("page_images", None)
+                response = _result(query, binding,
                     items=[{"kind": "research_query", "result": retrieved}],
                     cursor=retrieved["next_cursor"])
+                if page_images is not None:
+                    response["page_images"] = page_images
+                return response
             if query["operation"] == "current_decision":
                 items = [_current(service, selected_cut)]
             elif query["operation"] == "exact_record":

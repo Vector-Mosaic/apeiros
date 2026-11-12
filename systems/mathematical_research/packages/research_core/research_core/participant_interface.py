@@ -449,10 +449,12 @@ class ParticipantMissionInterfaceMixin:
                     self, parsed["selection"], caller={"mission_id": self._mission_id, **deep_thaw(authority.binding)},
                     research_query_context=participant_query_context,
                 )
+            page_images = result.pop("page_images", None)
             return {"schema_version": "mathematical_research.participant_research_read_result.v1",
                     "mission_id": self._mission_id, "participant_id": authority.participant_id,
                     "execution_id": authority.execution_id, "native_thread_id": authority.native_thread_id,
-                    "mode": parsed["mode"], "project_commit_cut": cut, "result": result}
+                    "mode": parsed["mode"], "project_commit_cut": cut, "result": result,
+                    **({"page_images": page_images} if page_images is not None else {})}
 
     def capture_participant_material_observation(self, observation: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
         from .mission_evidence import RawCaptureArtifactInput, prepare_raw_capture, commit_raw_capture

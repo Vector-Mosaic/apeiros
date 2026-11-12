@@ -278,9 +278,14 @@ export type DynamicToolCall = {
   arguments: unknown
 }
 
+export type DynamicToolContentItem =
+  | { type: 'inputText'; text: string }
+  | { type: 'inputImage'; imageUrl: string }
+
 export type DynamicToolCallResult = {
   success: boolean
-  contentItems: readonly { type: 'inputText'; text: string }[]
+  /** Images supplement the existing leading text/metadata; empty responses remain valid. */
+  contentItems: readonly [] | readonly [{ type: 'inputText'; text: string }, ...DynamicToolContentItem[]]
   /** Internal lifecycle intent consumed by Core and never sent over App Server JSON-RPC. */
   terminalHandoff?: 'owner_checkpoint'
 }
@@ -1922,8 +1927,10 @@ function coerceDynamicToolResult(value: DynamicToolCallResult): DynamicToolCallR
     !value ||
     typeof value.success !== 'boolean' ||
     !Array.isArray(value.contentItems) ||
+    (value.contentItems.length > 0 && value.contentItems[0]?.type !== 'inputText') ||
     value.contentItems.some(
-      (item) => !item || item.type !== 'inputText' || typeof item.text !== 'string',
+      (item) => !item || (item.type === 'inputText' ? typeof item.text !== 'string'
+        : item.type === 'inputImage' ? typeof item.imageUrl !== 'string' || item.imageUrl.length === 0 : true),
     ) ||
     (
       value.terminalHandoff !== undefined &&

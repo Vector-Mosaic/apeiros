@@ -25,6 +25,7 @@ import { ParticipantOperationCustody, ParticipantResultCustody, type Participant
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
 import { ParticipantHelperRetirement } from './participant-helper-retirement.js'
 import { validateParticipantRecoveryReferences } from './participant-stopped-recovery.js'
+import { researchPageImages } from './research-page-images.js'
 import {
   ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled, type ParticipantExecutionRecord, type ParticipantRole, type ParticipantClosedNativeCustody,
 } from './participant-state.js'
@@ -1216,7 +1217,9 @@ export class ParticipantMissionHost {
       const success = output.error === null || output.error === undefined
       if (!readOnly) { await this.operations.complete(originalId, binding, originalRequest, output, success); responseRecorded = true }
       if (call.tool === 'rh_mission') this.notifications?.observeSemanticResult(output)
-      return { success, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(output, recipient, originalId)) }] }
+      const delivery = call.tool === 'rh_mission_research_read' || (call.tool === 'rh_mission' && argumentsObject.operation === 'retrieve')
+        ? researchPageImages(output) : { metadata: output, images: [] }
+      return { success, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(delivery.metadata, recipient, originalId)) }, ...delivery.images] }
     } catch (error) {
       // A read has no mutating original outcome to recover. An admitted effect
       // still requires its original owner result; a caught error proves neither

@@ -50,7 +50,7 @@ from research_core.mission_evidence import (
 )
 from research_core.mission_interface import MissionInterface
 from research_core.mission_operation_contract import (
-    CHECKPOINT, HISTORICAL_RETRIEVE_MODES, INTERPRET_MATERIAL, ORIENT, RECORD_BRANCH, RECORD_CANDIDATE,
+    CHECKPOINT, DISCOVERY_RETRIEVE_MODES, HISTORICAL_RETRIEVE_MODES, INTERPRET_MATERIAL, ORIENT, RECORD_BRANCH, RECORD_CANDIDATE,
     RECORD_CONTEXT,
     RECORD_STRATEGY, RETRIEVE, ROOT_RETRIEVE_MODES,
     MissionOperationContractError, project_model_usage, validate_research_read_request,
@@ -5759,7 +5759,7 @@ class RootRetrievalContractTests(unittest.TestCase):
         ):
             request = {"mode": "retrieve", "selection": selection}
             self.assertEqual(deep_thaw(validate_research_read_request(request)), request)
-        for mode in set(ROOT_RETRIEVE_MODES) - {"read", "search", *HISTORICAL_RETRIEVE_MODES}:
+        for mode in set(ROOT_RETRIEVE_MODES) - {"read", "search", *HISTORICAL_RETRIEVE_MODES, *DISCOVERY_RETRIEVE_MODES}:
             selection = {"mode": mode, "purpose": "Root-only bounded discovery."}
             if mode == "checkpoint":
                 selection["section"] = "summary"

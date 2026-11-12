@@ -39,6 +39,7 @@ const FAILURE_CATEGORIES = new Set([
   'ValueError', 'KeyError', 'AttributeError', 'ImportError', 'ModuleNotFoundError',
   'FileNotFoundError', 'PermissionError', 'OSError', 'RuntimeError', 'MissionInterfaceError',
   'WorkspaceStoreError', 'WorkspaceIntegrityError', 'MissionBridgeError',
+  'CommandConflictError', 'MissionHostStoreCutStaleError', 'StaleCommandError',
   'GoalEpochMissionConsistencyError', 'AggregateError', 'JsonRpcResponseError', 'GoalEpochCancelledError',
   'GoalEpochStartEffectUnknownError', 'GoalEpochInitialContextAppendError', 'GoalEpochSharedAuthorityLossError',
   'MissionBridgeCancelledError', 'RpcInvalidRequest', 'RpcMethodNotFound', 'RpcInvalidParams',

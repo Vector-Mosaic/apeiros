@@ -1,0 +1,249 @@
+"""Authenticated Core adapter for the derived Rust mathematical-source index.
+
+The socket is a private installed binding, never a model-selected filesystem or
+network location. The index supplies candidates; Core retains current scientific
+source authority. This module neither indexes nor writes the scientific Store.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import socket
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from .research_model import deep_thaw
+from .workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
+
+MODES = frozenset({"discover", "source_read", "discovery_status"})
+
+
+def _error(code: str, message: str) -> None:
+    from .mission_interface import MissionInterfaceError
+    raise MissionInterfaceError(code, message)
+
+
+def normalize(selection: Mapping[str, Any]) -> dict[str, Any]:
+    result = {k: deep_thaw(v) for k, v in selection.items() if k != "cursor"}
+    if result["mode"] == "discover":
+        result.setdefault("matching", "combined")
+        result.setdefault("revision_scope", "retained")
+        result["corpora"] = sorted(set(result.get("corpora", ["internal", "external"])))
+        result.setdefault("page_size", 25)
+        if "source_ids" in result:
+            result["source_ids"] = sorted(set(result["source_ids"]))
+    return result
+
+
+def _request(payload: Mapping[str, Any], *, source_read: bool = False) -> dict[str, Any]:
+    value = os.environ.get("RH_RESEARCH_DISCOVERY_SOCKET")
+    if not value or not Path(value).is_absolute():
+        _error("research_discovery_unavailable", "The local mathematical discovery reader is not configured.")
+    # The transport bounds malformed responses, not indexing work or useful CPU.
+    # A page contains at most one rendered image. Large originals remain sources,
+    # not an accidental all-library transfer in a model tool result.
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(600)
+            connection.connect(value)
+            connection.sendall(json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n")
+            with connection.makefile("rb") as stream:
+                raw = stream.readline(64 * 1024 * 1024 + 1)
+        if len(raw) > 64 * 1024 * 1024 or not raw.endswith(b"\n"):
+            raise ValueError("invalid response extent")
+        result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise ValueError("invalid response object")
+    except (OSError, ValueError, UnicodeError) as exc:
+        _error("research_discovery_unavailable", "The configured local discovery reader did not return a complete valid response.")
+    if result.get("status") != "ok":
+        error = result.get("error", {})
+        code = error.get("code", "reader_unavailable") if isinstance(error, dict) else "reader_unavailable"
+        if not isinstance(code, str) or re.fullmatch(r"[a-z0-9_]{1,80}", code) is None:
+            code = "reader_unavailable"
+        if code in {"index_identity_mismatch", "snapshot_unavailable"}:
+            _error("research_read_cursor_invalid", "The selected discovery index or generation is no longer available.")
+        if source_read and code in {"source_not_found", "source_unavailable", "source_root_unavailable", "page_render_unavailable"}:
+            return {"status": "unavailable", "reason": code}
+        _error("research_discovery_unavailable", "Local mathematical discovery is unavailable (" + code + "); no alternative provider was used.")
+    return result
+
+
+def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, current: bool = False) -> bool:
+    """Recheck live source custody before exposing any cached internal body."""
+    if source.get("corpus") == "external":
+        return True
+    if source.get("corpus") != "internal" or source.get("mission_id") != service._mission_id:
+        return False
+    metadata = source.get("metadata", {})
+    if not isinstance(metadata, Mapping) or metadata.get("project_id") != service.project_id:
+        return False
+    observed = service._store.read_observation_cut()
+    if metadata.get("root_identity") != observed["root_identity"]:
+        return False
+    source_commit = source.get("source_commit")
+    if type(source_commit) is not int or not 0 <= source_commit <= cut:
+        return False
+    handle = metadata.get("source_handle")
+    if not isinstance(handle, str):
+        raise WorkspaceIntegrityError("internal discovery source lacks its exact scientific handle")
+    original = source.get("original", {})
+    expected_digest = original.get("sha256") if isinstance(original, Mapping) else None
+    if not isinstance(expected_digest, str) or re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None:
+        raise WorkspaceIntegrityError("internal discovery source lacks its original digest")
+    from .mission_retrieval import _exact_read, _owner
+    try:
+        if handle.startswith("capture-artifact:"):
+            identity = handle.removeprefix("capture-artifact:")
+            capture_id, separator, ordinal_text = identity.rpartition("#")
+            if not separator or not ordinal_text.isdigit():
+                raise WorkspaceIntegrityError("internal discovery capture handle is invalid")
+            retained = service._store.read_retained_history_record(
+                source_family="capture_artifacts", identity=identity, revision=None,
+                cut_project_commit=cut,
+            )
+            if retained is None:
+                return False
+            bound = service._store.read_raw_capture_artifact_binding(
+                cas=service._cas, mission_id=service._mission_id,
+                capture_id=capture_id, artifact_ordinal=int(ordinal_text),
+            )
+            if bound["blob_sha256"] != expected_digest:
+                raise WorkspaceIntegrityError("derived discovery source differs from committed Capture bytes")
+            return True
+        item = _exact_read(service, handle, source_project_commit=cut)
+        if item.get("status") != "readable":
+            return False
+        actual = hashlib.sha256(item["readable_content"].encode("utf-8")).hexdigest()
+        if actual != expected_digest:
+            raise WorkspaceIntegrityError("derived discovery projection differs from its exact scientific source")
+        if current:
+            kind, identity, revision = service._parse_retrieval_id(handle)
+            head = _owner(service, kind, identity, None, source_project_commit=cut)
+            return head is not None and int(head["reference"]["revision"]) == revision
+        return True
+    except (RawCaptureArtifactUnavailableError, StaleCommandError, LookupError):
+        return False
+
+
+def _reader_links(item: dict[str, Any], purpose: str) -> None:
+    """Expose callable Core selections, not the private engine's wire commands."""
+    def selection(handle: str) -> dict[str, str]:
+        return {"mode": "source_read", "purpose": purpose, "handle": handle}
+
+    if isinstance(item.get("handle"), str):
+        item["read"] = selection(item["handle"])
+    for notice in item.get("known_notices", []):
+        if not isinstance(notice, dict):
+            continue
+        resolution = notice.get("target_resolution")
+        if not isinstance(resolution, dict) or resolution.get("state") != "indexed":
+            continue
+        target = resolution.get("read")
+        if isinstance(target, dict) and isinstance(target.get("handle"), str):
+            resolution["read"] = selection(target["handle"])
+
+
+def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
+             position: Mapping[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Return a qualified page and a private position for Core's signed cursor."""
+    mode = selection["mode"]
+    result: dict[str, Any] = {
+        "mode": mode, "purpose": selection["purpose"], "project_commit_cut": cut,
+        "state": "none", "snapshot": None, "recipe_id": None,
+        "coverage": {}, "candidate_scope": {}, "items": [], "next_cursor": None,
+    }
+    binding = {"mission_id": service._mission_id, "project_id": service.project_id,
+               "root_identity": service._store.read_observation_cut()["root_identity"],
+               "project_commit_cut": cut}
+    if mode == "discovery_status":
+        observed = _request({"operation": "status", **binding})
+        result.update(state="present", snapshot=observed.get("snapshot"), recipe_id=observed.get("recipe_id"),
+                      coverage={"index_id": observed.get("index_id"), "configured": True,
+                                "declared_inputs": observed.get("coverage", []),
+                                "project_commit_cut": cut,
+                                "meaning": "Derived reader availability does not certify complete indexing or mathematical coverage."})
+        return result, None
+    if mode == "source_read":
+        request = {"operation": "read", "handle": selection["handle"],
+                   "before": selection.get("before", 0), "after": selection.get("after", 0)}
+        observed = _request(request, source_read=True)
+        if observed.get("status") == "unavailable":
+            result.update(state="unavailable", coverage={"reason": observed["reason"]})
+            return result, None
+        if not _source_authorized(service, observed["source"], cut):
+            result.update(state="unavailable", coverage={"reason": "source_not_available_to_this_reader"})
+            return result, None
+        result.update(state="present", snapshot=observed.get("snapshot"),
+                      coverage={"index_id": observed.get("index_id"), "scope": "exact_source_selection"})
+        representation = selection.get("representation", "text")
+        if representation == "original_info":
+            observed = {k: v for k, v in observed.items() if k not in {"passage", "passages"}}
+        elif representation == "page_image":
+            if type(selection.get("page_number")) is not int or selection["page_number"] < 1:
+                _error("research_discovery_request_invalid", "A page-image read requires an exact positive page number.")
+            image_result = _request({"operation": "render_page", "handle": selection["handle"],
+                                     "page_number": selection["page_number"],
+                                     "index_id": observed["index_id"]}, source_read=True)
+            if image_result.get("status") == "unavailable":
+                result.update(state="unavailable", coverage={**result["coverage"], "reason": image_result["reason"]})
+                return result, None
+            if image_result.get("source", observed["source"]) != observed["source"]:
+                raise WorkspaceIntegrityError("rendered page substituted the selected source")
+            result["page_images"] = image_result["page_images"]
+            observed = {k: v for k, v in observed.items() if k not in {"passage", "passages"}}
+            observed["page_number"] = selection["page_number"]
+        _reader_links(observed, selection["purpose"])
+        result["items"] = [observed]
+        observed["trust_class"] = ("semantic_owner_projection" if observed["source"].get("metadata", {}).get("owner_handle")
+                                   else "untrusted_source_material")
+        return result, None
+    query = normalize(selection)
+    if position is not None and (not isinstance(position, Mapping) or set(position) != {"index_id", "snapshot", "offset", "recipe_id"}):
+        _error("research_read_cursor_invalid", "Mathematical discovery continuation has an invalid index binding.")
+    offset = 0 if position is None else position["offset"]
+    snapshot = None if position is None else position["snapshot"]
+    index_id = None if position is None else position["index_id"]
+    recipe_id = None if position is None else position["recipe_id"]
+    items: list[dict[str, Any]] = []
+    observed: dict[str, Any] = {}
+    while len(items) < query["page_size"]:
+        request = {"operation": "search", **binding, "query": query["query"],
+                   "matching": query["matching"], "corpora": query["corpora"],
+                   "revision_scope": query["revision_scope"], "limit": query["page_size"] - len(items),
+                   "offset": offset}
+        if "source_ids" in query:
+            request["source_ids"] = query["source_ids"]
+        for name, value in (("snapshot", snapshot), ("index_id", index_id), ("recipe_id", recipe_id)):
+            if value is not None:
+                request[name] = value
+        observed = _request(request)
+        current_binding = (observed.get("index_id"), observed.get("snapshot"), observed.get("recipe_id"))
+        if index_id is not None and current_binding != (index_id, snapshot, recipe_id):
+            _error("research_read_cursor_invalid", "The discovery index or matching recipe changed during continuation.")
+        index_id, snapshot, recipe_id = current_binding
+        if not isinstance(index_id, str) or type(snapshot) is not int:
+            raise WorkspaceIntegrityError("discovery reader omitted its exact index snapshot")
+        for item in observed["items"]:
+            if _source_authorized(service, item["source"], cut, current=query["revision_scope"] == "current"):
+                _reader_links(item, query["purpose"])
+                item["trust_class"] = ("semantic_owner_projection" if item["source"].get("metadata", {}).get("owner_handle")
+                                       else "untrusted_source_material")
+                items.append(item)
+        next_offset = observed.get("next_offset")
+        if next_offset is None:
+            break
+        if type(next_offset) is not int or next_offset <= offset:
+            raise WorkspaceIntegrityError("discovery continuation did not advance")
+        offset = next_offset
+    result.update(state="present" if items else "none", snapshot=snapshot, recipe_id=recipe_id,
+                  items=items, coverage={**observed.get("coverage", {}), "index_id": index_id,
+                    "current_source_authority": "rechecked_by_core", "project_commit_cut": cut},
+                  candidate_scope=observed.get("candidate_scope", {}))
+    continuation = None if next_offset is None else {
+        "index_id": index_id, "snapshot": snapshot, "offset": next_offset, "recipe_id": recipe_id,
+    }
+    return result, continuation

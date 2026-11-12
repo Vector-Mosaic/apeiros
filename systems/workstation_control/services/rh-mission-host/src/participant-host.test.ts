@@ -13,7 +13,7 @@ import { MissionBridgeError } from './mission-bridge.js'
 import { ParticipantMissionHost, participantGoalObjective, type ParticipantBoundaryCallbacks, type ParticipantNativeExecution, type ParticipantOperationalControl, type ParticipantToolOwners } from './participant-host.js'
 import { ParticipantStateStore, participantRequestBindingMetadata, type ParticipantExecutionRecord, type ParticipantClosedNativeCustody,
   type ParticipantCodeModeCollection, type ParticipantRecoveryReference } from './participant-state.js'
-import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
+import { ParticipantOperationCustody, ParticipantResultCustody, PARTICIPANT_RESULT_PAGE_BYTES } from './participant-results.js'
 import { ParticipantCommunications, ParticipantRecordDirectory, participantDigest,
   type ParticipantCommunication, type ParticipantCommunicationOwners } from './participant-communications.js'
 import { ParticipantControl } from './participant-control.js'
@@ -262,6 +262,40 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     get semanticCalls() { return semanticCalls }, loseSemanticReply() { semanticFailure = true },
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
+
+test('participant research and root retrieve deliver attributed page images outside text paging', async () => {
+  const h = await harness()
+  try {
+    await h.add('root', 'mission.role1', 'role1')
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/oAAAAABJRU5ErkJggg=='
+    const page_images = { schema_version: 'mathematical_research.page_images.v1', items: [{ source_id: 'source.fixture',
+      source_sha256: 'a'.repeat(64), page_number: 3, context_id: 'rd1:fixture:page3', mime_type: 'image/png',
+      sha256: createHash('sha256').update(Buffer.from(png, 'base64')).digest('hex'), bytes: Buffer.from(png, 'base64').length, data_base64: png }] }
+    const selected = { mode: 'source_read', source_binding: { project_commit: 42 },
+      items: [{ text: 'qualified context '.repeat(Math.ceil(PARTICIPANT_RESULT_PAGE_BYTES / 18) + 1) }], next_cursor: null }
+    h.bridge.executeParticipantResearchRead = async () => ({ schema_version: 'mathematical_research.participant_research_read_result.v1',
+      mode: 'retrieve', mission_id: 'mission', participant_id: 'participant-root', execution_id: 'root', native_thread_id: 'thread-root',
+      project_commit_cut: 42, result: selected, page_images })
+    h.bridge.executeParticipantSemanticOperation = async () => ({ schema_version: 'mathematical_research.mission_semantic_result.v1',
+      operation: 'retrieve', status: 'completed', error: null, result: selected, page_images })
+    const owner = h.host as unknown as { tool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+    const context = { signal: new AbortController().signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root',
+      parentThreadId: null, depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null,
+      executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+    for (const tool of ['rh_mission_research_read', 'rh_mission']) {
+      const response = await owner.tool('root', { threadId: 'thread-root', turnId: 'turn', callId: tool, tool, namespace: null,
+        arguments: tool === 'rh_mission' ? { operation: 'retrieve', input: selected } : { mode: 'retrieve', selection: selected } }, context)
+      assert.equal(response.success, true)
+      assert.deepEqual(response.contentItems[2], { type: 'inputImage', imageUrl: `data:image/png;base64,${png}` })
+      const caption = response.contentItems[1]!
+      assert.equal(caption.type, 'inputText')
+      if (caption.type !== 'inputText') throw new Error('missing page attribution')
+      assert.equal(JSON.parse(caption.text).page_image.context_id, 'rd1:fixture:page3')
+      assert.doesNotMatch(response.contentItems[0]!.text, /data_base64/)
+      assert.notEqual(JSON.parse(response.contentItems[0]!.text).transport, undefined)
+    }
+  } finally { await h.cleanup() }
+})
 
 test('organic helper contributions use current parent authority and retain the actual native actor', async () => {
   const h = await harness()

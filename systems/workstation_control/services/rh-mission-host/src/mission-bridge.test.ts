@@ -458,13 +458,17 @@ test('Python bridge cleans a partially created request when its request write re
 test('Python bridge preserves admitted guest closure without inheriting provider environment', async (t) => {
   const priorContext = process.env.VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT
   const priorInvocation = process.env.INVOCATION_ID
+  const priorDiscovery = process.env.RH_RESEARCH_DISCOVERY_SOCKET
   process.env.VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT = 'fixture-owned-native-context'
   process.env.INVOCATION_ID = 'fixture-native-invocation'
+  process.env.RH_RESEARCH_DISCOVERY_SOCKET = '/private-fixture/research.sock'
   t.after(() => {
     if (priorContext === undefined) delete process.env.VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT
     else process.env.VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT = priorContext
     if (priorInvocation === undefined) delete process.env.INVOCATION_ID
     else process.env.INVOCATION_ID = priorInvocation
+    if (priorDiscovery === undefined) delete process.env.RH_RESEARCH_DISCOVERY_SOCKET
+    else process.env.RH_RESEARCH_DISCOVERY_SOCKET = priorDiscovery
   })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-mission-bridge-'))
   const runtimeDir = path.join(root, 'runtime')
@@ -489,6 +493,7 @@ test('Python bridge preserves admitted guest closure without inheriting provider
       PYTHONDONTWRITEBYTECODE: '1',
       VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT: 'fixture-owned-native-context',
       INVOCATION_ID: 'fixture-native-invocation',
+      RH_RESEARCH_DISCOVERY_SOCKET: '/private-fixture/research.sock',
     })
     assert.equal('CODEX_HOME' in options.env, false)
     assert.equal('HOME' in options.env, false)

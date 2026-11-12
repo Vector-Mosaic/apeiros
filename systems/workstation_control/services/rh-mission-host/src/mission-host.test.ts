@@ -3936,7 +3936,7 @@ class ScriptedBoundary {
         this.rootOperationContext(),
       )
       assert.equal(tampered.success, false)
-      this.tamperFailureText = tampered.contentItems.map(({ text }) => text).join('\n')
+      this.tamperFailureText = tampered.contentItems.flatMap(item => item.type === 'inputText' ? [item.text] : []).join('\n')
       await this.recordContinuation('closeout', 'strategy')
       await this.requireSuccessfulToolCall(
         this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
@@ -4129,10 +4129,10 @@ class ScriptedBoundary {
         this.rootOperationContext(),
       )
       if (!formalCall.success) {
-        this.realFormalFailure = formalCall.contentItems.map(({ text }) => text).join('\n')
+        this.realFormalFailure = formalCall.contentItems.flatMap(item => item.type === 'inputText' ? [item.text] : []).join('\n')
         throw new Error(`real formal lifecycle call failed: ${this.realFormalFailure}`)
       }
-      this.realFormalReconciliation = JSON.parse(formalCall.contentItems[0].text) as JsonObject
+      this.realFormalReconciliation = JSON.parse(formalCall.contentItems[0]!.text) as JsonObject
       assert.equal(this.realFormalReconciliation.schema, 'mr.formal_attempt_reconciliation.v1')
       assert.equal(this.realFormalReconciliation.attempt_state, 'succeeded')
       assert.equal(this.realFormalReconciliation.provider_effect_certainty, 'known')

@@ -1,0 +1,290 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+PACKAGE = Path(__file__).resolve().parents[1]
+for path in (PACKAGE, PACKAGE / "tests"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+from research_core import mission_discovery as discovery
+from research_core.discovery_feed import advance_feed
+from research_core.mission_interface import MissionInterfaceError, _semantic_result
+from research_core.mission_operation_contract import (
+    MissionOperationContractError, RETRIEVE, validate_research_read_request,
+    validate_semantic_request, validate_semantic_result,
+)
+from research_core.research_model import deep_thaw
+from research_core.workspace_store import RawCaptureArtifactUnavailableError, WorkspaceIntegrityError
+import test_mission_retrieval as retrieval_fixtures
+
+
+class DiscoveryContractTests(unittest.TestCase):
+    def test_followup_links_are_real_shared_reader_selections(self):
+        handle = "rd1:" + "a" * 64 + ":page-3"
+        target = "rd1:" + "b" * 64 + ":page-1"
+        item = {"handle": handle, "read": {"operation": "read", "handle": handle, "snapshot": 2},
+                "known_notices": [{"target_source_id": "identified-erratum", "target_resolution": {
+                    "state": "indexed", "observed_index_id": "index.test", "observed_generation": 4,
+                    "read": {"operation": "read", "handle": target}}}]}
+        discovery._reader_links(item, "Check the cited argument and correction")
+        for followup in (item["read"], item["known_notices"][0]["target_resolution"]["read"]):
+            validate_research_read_request({"mode": "retrieve", "selection": followup})
+            self.assertEqual(followup["mode"], "source_read")
+        self.assertEqual(item["known_notices"][0]["target_resolution"]["observed_generation"], 4)
+
+    def test_transport_distinguishes_source_unavailability_from_reader_failure(self):
+        for code, expected in (("source_not_found", None), ("source_unavailable", None),
+                               ("page_render_unavailable", None),
+                               ("index_identity_mismatch", "research_read_cursor_invalid"),
+                               ("embedding_unavailable", "research_discovery_unavailable")):
+            connection = mock.MagicMock()
+            connection.__enter__.return_value = connection
+            wire = json.dumps({"status": "error", "error": {"code": code, "message": "private path"}}).encode() + b"\n"
+            connection.makefile.return_value = io.BytesIO(wire)
+            with mock.patch.dict(discovery.os.environ, {"RH_RESEARCH_DISCOVERY_SOCKET": "/private/reader.sock"}), \
+                 mock.patch.object(discovery.socket, "socket", return_value=connection):
+                if expected is None:
+                    self.assertEqual(discovery._request({"operation": "read"}, source_read=True),
+                                     {"status": "unavailable", "reason": code})
+                else:
+                    with self.assertRaises(MissionInterfaceError) as caught:
+                        discovery._request({"operation": "read"}, source_read=True)
+                    self.assertEqual(caught.exception.code, expected)
+                    self.assertNotIn("private path", str(caught.exception))
+
+    def test_exact_source_read_keeps_missing_source_local_and_original_info_body_free(self):
+        service = mock.Mock(project_id="p", _mission_id="m")
+        service._store.read_observation_cut.return_value = {"root_identity": "root.test"}
+        selection = {"mode": "source_read", "purpose": "Check exact original", "handle": "rd1:" + "a" * 64 + ":p1"}
+        with mock.patch.object(discovery, "_request", return_value={"status": "unavailable", "reason": "source_unavailable"}):
+            result, cursor = discovery.retrieve(service, selection, cut=2, position=None)
+        self.assertEqual(result["state"], "unavailable")
+        self.assertEqual(result["items"], [])
+        self.assertIsNone(cursor)
+        response = {"status": "ok", "index_id": "index.test", "snapshot": 4,
+                    "source": {"corpus": "external", "original": {"sha256": "ab" * 32}},
+                    "passage": {"text": "selected body"}, "passages": [{"text": "neighbor"}]}
+        with mock.patch.object(discovery, "_request", return_value=response):
+            result, _ = discovery.retrieve(service, {**selection, "representation": "original_info"}, cut=2, position=None)
+        self.assertEqual(result["state"], "present")
+        self.assertNotIn("passage", result["items"][0])
+        self.assertNotIn("passages", result["items"][0])
+        self.assertEqual(result["items"][0]["trust_class"], "untrusted_source_material")
+
+    def test_shared_and_root_advertise_same_closed_discovery_selections(self):
+        choices = [
+            {"mode": "discover", "purpose": "Find a useful positivity method", "query": "positive transform", "matching": "combined"},
+            {"mode": "source_read", "purpose": "Read exact assumptions", "handle": "rd1:" + "a" * 64 + ":p1", "before": 1},
+            {"mode": "discovery_status", "purpose": "Understand actual source coverage"},
+        ]
+        for selection in choices:
+            validate_research_read_request({"mode": "retrieve", "selection": selection})
+            validate_semantic_request({"schema_version": "mathematical_research.mission_semantic_request.v1",
+                                       "operation": RETRIEVE, "input": selection})
+            with self.assertRaises(MissionOperationContractError):
+                validate_research_read_request({"mode": "retrieve", "selection": {**selection, "socket_path": "/tmp/other-reader"}})
+        normalized = discovery.normalize(choices[0])
+        self.assertEqual(normalized["revision_scope"], "retained")
+        self.assertEqual(normalized["corpora"], ["external", "internal"])
+
+    def test_page_image_is_lifted_to_native_envelope_with_source_metadata(self):
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jXioAAAAASUVORK5CYII=")
+        image = {"schema_version": "mathematical_research.page_images.v1", "items": [{
+            "source_id": "book.second-edition", "source_sha256": "ab" * 32,
+            "page_number": 4, "context_id": "rd1:" + "a" * 64 + ":p4",
+            "mime_type": "image/png", "sha256": hashlib.sha256(png).hexdigest(),
+            "bytes": len(png), "data_base64": base64.b64encode(png).decode(),
+        }]}
+        result = {"mode": "source_read", "purpose": "Inspect printed inequality", "project_commit_cut": 5,
+                  "state": "present", "snapshot": 7, "recipe_id": None, "coverage": {},
+                  "candidate_scope": {}, "items": [{"source_id": "book.second-edition"}],
+                  "next_cursor": None, "page_images": image}
+        response = deep_thaw(_semantic_result(RETRIEVE, result=result))
+        validate_semantic_result(RETRIEVE, response)
+        self.assertEqual(response["page_images"], image)
+        self.assertNotIn("page_images", response["result"])
+        self.assertEqual(response["result"]["items"], result["items"])
+        self.assertEqual(result["page_images"], image)  # caller's exact result is not mutated
+
+
+class DiscoveryCoreTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        retrieval_fixtures.RootRetrievalTests.setUpClass()
+
+    def setUp(self):
+        self.fixture = retrieval_fixtures.RootRetrievalTests("runTest")
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.service = self.fixture.interface
+        self.epoch = self.fixture._start()
+        capture = self.fixture._capture(self.epoch, "discovery-capture")
+        self.capture_id = capture.removeprefix("capture:")
+        self.handle = "capture-artifact:" + self.capture_id + "#0"
+        with self.service._store.direct_recovery_read_scope():
+            self.cut = int(self.service._store.read_root_retrieval_cut()["project_commit"])
+            bound = self.service._store.read_raw_capture_artifact_binding(
+                cas=self.service._cas, mission_id=self.service._mission_id,
+                capture_id=self.capture_id, artifact_ordinal=0,
+            )
+            root = self.service._store.read_observation_cut()["root_identity"]
+        self.source = {"source_id": "capture.source", "corpus": "internal",
+                       "mission_id": self.service._mission_id, "source_commit": self.cut,
+                       "metadata": {"project_id": self.service.project_id, "root_identity": root,
+                                    "source_handle": self.handle},
+                       "original": {"sha256": bound["blob_sha256"]}}
+
+    def response(self, items, *, offset=None, snapshot=3, index_id="index.test"):
+        return {"status": "ok", "index_id": index_id, "snapshot": snapshot, "recipe_id": "recipe.test",
+                "items": items, "next_offset": offset,
+                "coverage": {"text": "partial"}, "candidate_scope": {"meaning": "candidate procedure only"}}
+
+    def hit(self, source=None):
+        return {"source": source or self.source, "handle": "rd1:" + "a" * 64 + ":p1",
+                "passage": {"text": "An exact retained mathematical passage."}}
+
+    def test_actual_capture_binding_and_root_route_preserve_exact_source_and_no_writes(self):
+        before = self.service._store.read_metadata()["current_project_commit"]
+        with mock.patch.object(discovery, "_request", return_value=self.response([self.hit()])):
+            result = self.fixture._query(self.epoch, "discover", query="positivity", matching="literal")
+        self.assertEqual(result["items"][0]["source"]["metadata"]["source_handle"], self.handle)
+        self.assertEqual(self.service._store.read_metadata()["current_project_commit"], before)
+
+    def test_current_custody_denial_never_exposes_cached_text(self):
+        denied = RawCaptureArtifactUnavailableError(capture_id=self.capture_id, artifact_ordinal=0,
+                                                    disposition="quarantined")
+        with self.service._store.direct_recovery_read_scope(), \
+             mock.patch.object(discovery, "_request", return_value=self.response([self.hit()])), \
+             mock.patch.object(self.service._store, "read_raw_capture_artifact_binding", side_effect=denied):
+            result, cursor = discovery.retrieve(self.service,
+                {"mode": "discover", "purpose": "Inspect available source", "query": "retained"}, cut=self.cut, position=None)
+        self.assertEqual(result["items"], [])
+        self.assertIsNone(cursor)
+
+    def test_foreign_source_is_skipped_without_restarting_index_snapshot(self):
+        foreign = {**self.source, "mission_id": "another.mission"}
+        responses = [self.response([self.hit(foreign)], offset=1), self.response([self.hit()])]
+        with self.service._store.direct_recovery_read_scope(), mock.patch.object(discovery, "_request", side_effect=responses) as send:
+            result, _ = discovery.retrieve(self.service,
+                {"mode": "discover", "purpose": "Read own retained work", "query": "retained", "page_size": 1},
+                cut=self.cut, position=None)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(send.call_args_list[1].args[0]["snapshot"], 3)
+        self.assertEqual(send.call_args_list[1].args[0]["index_id"], "index.test")
+
+    def test_replaced_index_cannot_reuse_same_integer_generation(self):
+        position = {"index_id": "old.index", "snapshot": 3, "recipe_id": "recipe.test", "offset": 1}
+        with self.service._store.direct_recovery_read_scope(), mock.patch.object(discovery, "_request", return_value=self.response([])):
+            with self.assertRaises(MissionInterfaceError) as caught:
+                discovery.retrieve(self.service, {"mode": "discover", "purpose": "Continue exact search", "query": "retained"},
+                                   cut=self.cut, position=position)
+        self.assertEqual(caught.exception.code, "research_read_cursor_invalid")
+
+    def test_wrong_original_digest_is_integrity_failure_not_missing_result(self):
+        source = {**self.source, "original": {"sha256": "ef" * 32}}
+        with self.service._store.direct_recovery_read_scope():
+            with self.assertRaises(WorkspaceIntegrityError):
+                discovery._source_authorized(self.service, source, self.cut)
+
+
+class DiscoveryEngineIntegrationTests(unittest.TestCase):
+    """Explicit staging lane using the admitted real Rust service, not a mock."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.binary = os.environ.get("RH_DISCOVERY_ENGINE_BINARY")
+        if not cls.binary:
+            raise unittest.SkipTest("Select the admitted staging discovery binary explicitly")
+        if not Path(cls.binary).is_absolute() or not Path(cls.binary).is_file():
+            raise RuntimeError("RH_DISCOVERY_ENGINE_BINARY must name the actual admitted executable")
+        retrieval_fixtures.RootRetrievalTests.setUpClass()
+
+    def test_real_feed_reader_exact_body_and_two_snapshot_continuation(self):
+        fixture = retrieval_fixtures.RootRetrievalTests("runTest")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        epoch = fixture._start()
+        first = fixture._capture(epoch, "actual-engine-first")
+        second = fixture._capture(epoch, "actual-engine-second")
+        service = fixture.interface
+        with tempfile.TemporaryDirectory(prefix="rh-discovery-core-") as directory:
+            root = Path(directory)
+            reader, admin = root / "read.sock", root / "admin.sock"
+            with (root / "engine.log").open("wb") as log:
+                process = subprocess.Popen([self.binary, "serve", "--database", str(root / "derived.sqlite"),
+                                            "--socket", str(reader), "--writable", "--admin-socket", str(admin)],
+                                           stdout=log, stderr=subprocess.STDOUT)
+                try:
+                    deadline = time.monotonic() + 10
+                    while not reader.exists() or not admin.exists():
+                        if process.poll() is not None or time.monotonic() > deadline:
+                            self.fail("admitted engine did not bind: " + (root / "engine.log").read_text())
+                        time.sleep(.02)
+
+                    def sink(request):
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                            connection.settimeout(10)
+                            connection.connect(str(admin))
+                            connection.sendall(json.dumps(request).encode() + b"\n")
+                            with connection.makefile("rb") as stream:
+                                return json.loads(stream.readline())
+
+                    def feed():
+                        for _ in range(100):
+                            page = advance_feed(service, state_path=root / "feed.json", sink=sink, page_size=3)
+                            if page["complete"]:
+                                return page
+                        self.fail("bounded fixture feed failed to complete")
+
+                    feed()
+                    before_reads = service._store.read_metadata()["current_project_commit"]
+                    with mock.patch.dict(os.environ, {"RH_RESEARCH_DISCOVERY_SOCKET": str(reader)}):
+                        selection = {"query": "Exact output for actual-engine-", "matching": "literal",
+                                     "corpora": ["internal"], "page_size": 1}
+                        page1 = fixture._query(epoch, "discover", **selection)
+                        self.assertEqual(len(page1["items"]), 1)
+                        validate_research_read_request({"mode": "retrieve", "selection": page1["items"][0]["read"]})
+                        self.assertIsNotNone(page1["next_cursor"])
+                        exact = fixture._query(epoch, "source_read", handle=page1["items"][0]["handle"])
+                        self.assertIn('δ😀', exact["items"][0]["passages"][0]["text"])
+                        self.assertEqual(service._store.read_metadata()["current_project_commit"], before_reads)
+                        fixture._capture(epoch, "actual-engine-later")
+                        feed()
+                        page2 = fixture._query(epoch, "discover", **selection, cursor=page1["next_cursor"])
+                        self.assertEqual(page2["project_commit_cut"], page1["project_commit_cut"])
+                        self.assertEqual(page2["snapshot"], page1["snapshot"])
+                        self.assertIsNone(page2["next_cursor"])
+                        handles = {hit["source"]["metadata"]["source_handle"] for hit in page1["items"] + page2["items"]}
+                        expected = {"capture-artifact:" + value.removeprefix("capture:") + "#0" for value in (first, second)}
+                        self.assertEqual(handles, expected)
+                        current = fixture._query(epoch, "discover", **{**selection, "page_size": 10})
+                        self.assertEqual(len(current["items"]), 3)
+                        self.assertGreater(current["snapshot"], page1["snapshot"])
+                finally:
+                    if process.poll() is None:
+                        process.send_signal(signal.SIGTERM)
+                        try:
+                            process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                            self.fail("discovery engine did not stop on SIGTERM")
+                    self.assertEqual(process.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

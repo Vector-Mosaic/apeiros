@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { TextDecoder } from 'node:util'
+import { researchPageImages } from './research-page-images.js'
 
 import type {
   BoundedGoalEpochIdentity,
@@ -1171,6 +1172,7 @@ function researchReadResult(
     !exactKeys(value, [
       'project_id', 'mission_id', 'executive_epoch_id', 'child_thread_id',
       'mode', 'project_commit_cut', 'result', 'schema_version',
+      ...(Object.hasOwn(value, 'page_images') ? ['page_images'] : []),
     ]) ||
     value.schema_version !== 'mathematical_research.research_read_result.v2' ||
     value.project_id !== config.projectId ||
@@ -5070,14 +5072,15 @@ export class MissionHost {
     success: boolean,
   ): Promise<DynamicToolCallResult> {
     const custody = this.sharedReadCustody(active, context)
-    const projected = await this.projectDynamicToolResult(active, payload, success, custody)
+    const delivery = researchPageImages(payload)
+    const projected = await this.projectDynamicToolResult(active, delivery.metadata, success, custody)
     try {
       this.sharedReadCustody(active, context)
     } catch (error) {
       await this.cleanupSharedReadPages(active, context)
       throw error
     }
-    return projected
+    return { ...projected, contentItems: [projected.contentItems[0]!, ...projected.contentItems.slice(1), ...delivery.images] }
   }
 
   private candidateA1ReviewGrantIsActive(
@@ -6286,7 +6289,10 @@ export class MissionHost {
         if (checkpointed) {
           await this.saveState()
         }
-        const projected = await this.projectDynamicToolResult(active, result, true, custody)
+        const delivery = modelCall.operation === 'retrieve' ? researchPageImages(result) : { metadata: result, images: [] }
+        const textResult = await this.projectDynamicToolResult(active, delivery.metadata, true, custody)
+        const projected: DynamicToolCallResult = { ...textResult,
+          contentItems: [textResult.contentItems[0]!, ...textResult.contentItems.slice(1), ...delivery.images] }
         if (modelCall.operation === 'record_candidate') {
           this.publishOpenCandidateA1Result(result)
         }

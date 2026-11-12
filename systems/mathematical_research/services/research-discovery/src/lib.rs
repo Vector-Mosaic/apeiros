@@ -1,0 +1,879 @@
+//! Derived mathematical discovery. Scientific custody and authorization remain
+//! with Core; this engine never opens a Mission database or admits a claim.
+pub mod embeddings;
+pub mod ingest;
+mod search;
+pub mod sqlite;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlite::{Cell, Db};
+use std::collections::HashSet;
+use std::fmt;
+use std::io::Read;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use unicode_casefold::UnicodeCaseFold;
+
+pub type Result<T> = std::result::Result<T, Error>;
+pub static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+#[derive(Debug)]
+pub struct Error {
+    pub code: String,
+    pub message: String,
+    pub details: Option<Value>,
+}
+impl Error {
+    pub fn new(code: &str, message: &str) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            details: None,
+        }
+    }
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
+    }
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for Error {}
+impl From<std::io::Error> for Error {
+    fn from(_: std::io::Error) -> Self {
+        Self::new(
+            "io_error",
+            "Selected discovery resource could not be accessed",
+        )
+    }
+}
+impl From<serde_json::Error> for Error {
+    fn from(_: serde_json::Error) -> Self {
+        Self::new("invalid_json", "Invalid discovery JSON")
+    }
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    hex_digest(&Sha256::digest(bytes))
+}
+pub fn hex_digest(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        result.push(HEX[(byte >> 4) as usize] as char);
+        result.push(HEX[(byte & 15) as usize] as char);
+    }
+    result
+}
+pub fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| Error::new("invalid_request", &format!("{key} requires nonempty text")))
+}
+pub fn fold(value: &str) -> String {
+    value.case_fold().collect()
+}
+fn json_cell(value: &Value) -> Result<Cell> {
+    Ok(Cell::Text(serde_json::to_string(value)?))
+}
+fn optional_text(value: &Value, key: &str) -> Cell {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(Cell::from)
+        .unwrap_or(Cell::Null)
+}
+fn optional_integer(value: &Value, key: &str) -> Cell {
+    value
+        .get(key)
+        .and_then(Value::as_i64)
+        .map(Cell::from)
+        .unwrap_or(Cell::Null)
+}
+fn source_available(value: &str) -> bool {
+    matches!(value, "available" | "partial")
+}
+pub fn request_error(id: Option<&Value>, error: &Error) -> Value {
+    let mut value =
+        json!({"status":"error","id":id,"error":{"code":error.code,"message":error.message}});
+    if let Some(details) = &error.details {
+        value["error"]["details"] = details.clone();
+    }
+    value
+}
+
+pub struct Engine {
+    pub(crate) db: Db,
+    writable: bool,
+    pub(crate) index_id: String,
+    pub(crate) embeddings: Option<Arc<Mutex<embeddings::EmbeddingProcess>>>,
+    embedding_identity: Option<Value>,
+    sources: Option<SourceConfig>,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceConfig {
+    pub external_library_root: PathBuf,
+    pub output_root: PathBuf,
+    #[serde(default)]
+    pub internal_roots: Vec<InternalRoot>,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InternalRoot {
+    pub project_id: String,
+    pub mission_id: String,
+    pub root_identity: String,
+    pub root: PathBuf,
+}
+impl Engine {
+    pub fn open(path: &Path, writable: bool) -> Result<Self> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if !path.is_absolute() {
+            return Err(Error::new(
+                "invalid_path",
+                "Discovery index path must be absolute",
+            ));
+        }
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(Error::new(
+                "invalid_path",
+                "Discovery index must not be a symlink",
+            ));
+        }
+        if writable && !path.exists() {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?;
+        }
+        if path.metadata()?.permissions().mode() & 0o077 != 0 {
+            return Err(Error::new(
+                "index_permissions",
+                "Discovery index must be private to its owner",
+            ));
+        }
+        let db = Db::open(path, writable)?;
+        if writable {
+            db.exec(include_str!("schema.sql"))?;
+            // Additive upgrade of predeployment derived queues. Atomic DDL and
+            // backfill preserve all committed vectors and unfinished work.
+            // Read-only request connections never perform this migration.
+            let pending_columns = db.rows("PRAGMA table_info(embedding_pending)", &[])?;
+            if !pending_columns
+                .iter()
+                .any(|r| r[1].text().ok() == Some("text_bytes"))
+            {
+                db.exec("BEGIN IMMEDIATE")?;
+                let migration = (|| {
+                    db.exec("ALTER TABLE embedding_pending ADD COLUMN text_bytes INTEGER NOT NULL DEFAULT 0 CHECK(text_bytes>=0)")?;
+                    db.exec("UPDATE embedding_pending SET text_bytes=(SELECT length(CAST(p.text AS BLOB)) FROM passages p WHERE p.id=embedding_pending.passage_id)")?;
+                    db.exec("CREATE INDEX embedding_pending_lengths ON embedding_pending(recipe_id,text_bytes,text_sha256)")?;
+                    db.exec("COMMIT")
+                })();
+                if migration.is_err() {
+                    let _ = db.exec("ROLLBACK");
+                }
+                migration?;
+            } else {
+                db.exec("CREATE INDEX IF NOT EXISTS embedding_pending_lengths ON embedding_pending(recipe_id,text_bytes,text_sha256)")?;
+            }
+            let mut random = [0u8; 32];
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+            db.run(
+                "INSERT OR IGNORE INTO meta(key,value) VALUES('index_id',?)",
+                &[sha256(&random).into()],
+            )?;
+        } else {
+            db.exec("PRAGMA query_only=ON; PRAGMA foreign_keys=ON;")?;
+        }
+        if db.scalar(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key='schema_version'",
+            &[],
+        )? != 1
+        {
+            return Err(Error::new(
+                "index_schema_unavailable",
+                "Selected discovery index schema is unsupported",
+            ));
+        }
+        let index_id = db
+            .rows("SELECT value FROM meta WHERE key='index_id'", &[])?
+            .first()
+            .and_then(|r| r.first())
+            .ok_or_else(|| Error::new("index_corrupt", "Missing index identity"))?
+            .text()?
+            .to_owned();
+        Ok(Self {
+            db,
+            writable,
+            index_id,
+            embeddings: None,
+            embedding_identity: None,
+            sources: None,
+        })
+    }
+    pub fn set_embedding_process(&mut self, config: embeddings::EmbeddingConfig) -> Result<()> {
+        self.embedding_identity =
+            Some(json!({"recipe_id":config.recipe_id,"dimensions":config.dimensions}));
+        self.embeddings = Some(Arc::new(Mutex::new(embeddings::EmbeddingProcess::new(
+            config,
+        )?)));
+        Ok(())
+    }
+    pub fn shared_embedding_process(&self) -> Option<Arc<Mutex<embeddings::EmbeddingProcess>>> {
+        self.embeddings.clone()
+    }
+    pub fn use_shared_embedding_process(
+        &mut self,
+        process: Option<Arc<Mutex<embeddings::EmbeddingProcess>>>,
+        identity: Option<Value>,
+    ) {
+        self.embeddings = process;
+        self.embedding_identity = identity;
+    }
+    pub fn embedding_identity(&self) -> Option<Value> {
+        self.embedding_identity.clone()
+    }
+    pub fn set_source_config(&mut self, config: SourceConfig) -> Result<()> {
+        if !config.external_library_root.is_absolute()
+            || !config.output_root.is_absolute()
+            || config.internal_roots.iter().any(|r| !r.root.is_absolute())
+        {
+            return Err(Error::new(
+                "source_config_invalid",
+                "All enrolled original and derived-output roots must be absolute",
+            ));
+        }
+        self.sources = Some(config);
+        Ok(())
+    }
+    pub fn source_config(&self) -> Option<SourceConfig> {
+        self.sources.clone()
+    }
+    fn source_root(&self, source: &Value) -> Result<&Path> {
+        let config = self.sources.as_ref().ok_or_else(|| {
+            Error::new(
+                "source_reader_unavailable",
+                "Original-source reading is not configured",
+            )
+        })?;
+        if source.get("corpus").and_then(Value::as_str) == Some("external") {
+            return Ok(&config.external_library_root);
+        }
+        config
+            .internal_roots
+            .iter()
+            .find(|r| {
+                source["metadata"]["project_id"].as_str() == Some(r.project_id.as_str())
+                    && source["mission_id"].as_str() == Some(r.mission_id.as_str())
+                    && source["metadata"]["root_identity"].as_str()
+                        == Some(r.root_identity.as_str())
+            })
+            .map(|r| r.root.as_path())
+            .ok_or_else(|| {
+                Error::new(
+                    "source_root_unavailable",
+                    "The exact internal source root is not enrolled for original reading",
+                )
+            })
+    }
+    pub(crate) fn generation(&self) -> Result<i64> {
+        self.db.scalar(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key='generation'",
+            &[],
+        )
+    }
+    fn next_generation(&self) -> Result<i64> {
+        self.db.run(
+            "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='generation'",
+            &[],
+        )?;
+        self.generation()
+    }
+    pub(crate) fn snapshot(&self, request: &Value) -> Result<i64> {
+        if request
+            .get("index_id")
+            .is_some_and(|v| v.as_str() != Some(self.index_id.as_str()))
+        {
+            return Err(Error::new(
+                "index_identity_mismatch",
+                "Selected discovery index identity changed",
+            ));
+        }
+        let generation = self.generation()?;
+        let selected = match request.get("snapshot") {
+            None => generation,
+            Some(value) => value.as_i64().ok_or_else(|| {
+                Error::new(
+                    "invalid_request",
+                    "snapshot must be an exact integer generation",
+                )
+            })?,
+        };
+        if selected < 0 || selected > generation {
+            return Err(Error::new(
+                "snapshot_unavailable",
+                "Selected discovery generation is unavailable",
+            ));
+        }
+        Ok(selected)
+    }
+    fn mutation(&self) -> Result<()> {
+        if self.writable {
+            Ok(())
+        } else {
+            Err(Error::new(
+                "read_only",
+                "This discovery owner permits reads only",
+            ))
+        }
+    }
+    pub fn execute(&mut self, request: Value) -> Result<Value> {
+        let operation = text(&request, "operation")?;
+        let mut result = match operation {
+            "usage" => usage(),
+            "status" => self.status(&request)?,
+            "has_source" => {
+                self.mutation()?;
+                json!({"generation":self.generation()?,"present":self.db.scalar("SELECT COUNT(*) FROM sources WHERE record_id=?",&[text(&request,"record_id")?.into()])?>0})
+            }
+            "ingest_source" => {
+                self.mutation()?;
+                self.ingest_source(
+                    request
+                        .get("source")
+                        .ok_or_else(|| Error::new("invalid_request", "source is required"))?,
+                )?
+            }
+            "put_embeddings" => {
+                self.mutation()?;
+                self.put_embeddings(&request)?
+            }
+            "embed_pending" => {
+                self.mutation()?;
+                self.embed_pending(&request)?
+            }
+            "set_source_state" => {
+                self.mutation()?;
+                self.set_source_state(&request)?
+            }
+            "set_source_current" => {
+                self.mutation()?;
+                self.set_source_current(&request)?
+            }
+            "set_coverage" => {
+                self.mutation()?;
+                self.set_coverage(&request)?
+            }
+            "search" => self.search(&request)?,
+            "read" => self.read(&request)?,
+            "render_page" => self.render_page(&request)?,
+            "prepare_original" => {
+                self.mutation()?;
+                self.prepare_original(&request)?
+            }
+            _ => {
+                return Err(Error::new(
+                    "unsupported_operation",
+                    "Unsupported discovery operation; read usage",
+                ));
+            }
+        };
+        result["status"] = json!("ok");
+        result["operation"] = json!(operation);
+        result["index_id"] = json!(self.index_id);
+        if let Some(id) = request.get("id") {
+            result["id"] = id.clone();
+        }
+        Ok(result)
+    }
+    pub(crate) fn scoped_coverage(&self, request: &Value, snapshot: i64) -> Result<Vec<Value>> {
+        let explicit = request.get("corpora").and_then(Value::as_array);
+        let external =
+            explicit.is_none_or(|values| values.iter().any(|v| v.as_str() == Some("external")));
+        let internal =
+            explicit.is_none_or(|values| values.iter().any(|v| v.as_str() == Some("internal")));
+        let mut coverage = Vec::new();
+        for row in self.db.rows("SELECT c.document FROM coverage c WHERE c.generation=(SELECT MAX(generation) FROM coverage WHERE scope=c.scope AND generation<=?)",&[snapshot.into()])? {
+            let document:Value=serde_json::from_str(row[0].text()?)?;
+            let admitted=match document.get("corpus").and_then(Value::as_str) {
+                Some("external")=>external,
+                Some("internal")=>internal&&["project_id","mission_id","root_identity"].iter().all(|key|request.get(*key).and_then(Value::as_str).is_some_and(|value|document.get(*key).and_then(Value::as_str)==Some(value))),
+                _=>false,
+            };
+            if admitted{coverage.push(document);}
+        }
+        Ok(coverage)
+    }
+    fn status(&self, request: &Value) -> Result<Value> {
+        let generation = self.snapshot(request)?;
+        let coverage = self.scoped_coverage(request, generation)?;
+        Ok(
+            json!({"generation":generation,"snapshot":generation,"recipe_id":self.embedding_identity.as_ref().and_then(|v|v.get("recipe_id")),"dimensions":self.embedding_identity.as_ref().and_then(|v|v.get("dimensions")),
+            "coverage":coverage,"embedding_runtime_configured":self.embeddings.is_some(),"scientific_authority":false}),
+        )
+    }
+    fn ingest_source(&self, source: &Value) -> Result<Value> {
+        let source_id = text(source, "source_id")?;
+        let corpus = text(source, "corpus")?;
+        if !matches!(corpus, "internal" | "external") {
+            return Err(Error::new(
+                "invalid_source",
+                "corpus must be internal or external",
+            ));
+        }
+        if corpus == "internal" {
+            text(source, "mission_id")?;
+            if !source
+                .get("source_commit")
+                .and_then(Value::as_i64)
+                .is_some_and(|n| n >= 0)
+            {
+                return Err(Error::new(
+                    "invalid_source",
+                    "Internal source requires its exact source_commit",
+                ));
+            }
+            text(&source["metadata"], "source_handle")?;
+            text(&source["metadata"], "project_id")?;
+        }
+        let digest = text(&source["original"], "sha256")?;
+        if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::new(
+                "invalid_source",
+                "Original byte SHA256 is required",
+            ));
+        }
+        let passages = source
+            .get("passages")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                Error::new(
+                    "invalid_source",
+                    "Source requires passages, including an empty array for unavailable extraction",
+                )
+            })?;
+        let mut ids = HashSet::new();
+        let mut ordinals = HashSet::new();
+        for passage in passages {
+            let id = text(passage, "passage_id")?;
+            if id.contains(':') || !ids.insert(id) {
+                return Err(Error::new(
+                    "invalid_source",
+                    "Passage IDs must be unique and contain no colon",
+                ));
+            }
+            let ordinal = passage
+                .get("ordinal")
+                .and_then(Value::as_i64)
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| {
+                    Error::new("invalid_source", "Passage ordinal must be nonnegative")
+                })?;
+            if !ordinals.insert(ordinal) {
+                return Err(Error::new(
+                    "invalid_source",
+                    "Passage ordinals must be unique",
+                ));
+            }
+            text(passage, "text")?;
+            text(passage, "representation")?;
+            if !passage.get("location").is_some_and(Value::is_object) {
+                return Err(Error::new(
+                    "invalid_source",
+                    "Passage requires source location",
+                ));
+            }
+        }
+        let bytes = serde_json::to_vec(source)?;
+        let record_id = sha256(&bytes);
+        if self.db.scalar(
+            "SELECT COUNT(*) FROM sources WHERE record_id=?",
+            &[record_id.clone().into()],
+        )? != 0
+        {
+            return Ok(
+                json!({"record_id":record_id,"generation":self.generation()?,"passages":passages.len(),"unchanged":true}),
+            );
+        }
+        let mut manifest = source.clone();
+        manifest
+            .as_object_mut()
+            .ok_or_else(|| Error::new("invalid_source", "Source must be an object"))?
+            .remove("passages");
+        self.db.exec("BEGIN IMMEDIATE")?;
+        let outcome = (|| {
+            let generation = self.next_generation()?;
+            self.db.run("INSERT INTO sources(record_id,source_id,corpus,mission_id,source_commit,generation,manifest) VALUES(?,?,?,?,?,?,?)",
+                &[record_id.clone().into(),source_id.into(),corpus.into(),optional_text(source,"mission_id"),optional_integer(source,"source_commit"),generation.into(),json_cell(&manifest)?])?;
+            for passage in passages {
+                let body = text(passage, "text")?;
+                self.db.run("INSERT INTO passages(record_id,passage_id,ordinal,text,folded,text_sha256,representation,descriptor) VALUES(?,?,?,?,?,?,?,?)",
+                    &[record_id.clone().into(),text(passage,"passage_id")?.into(),passage["ordinal"].as_i64().unwrap().into(),body.into(),fold(body).into(),sha256(body.as_bytes()).into(),text(passage,"representation")?.into(),json_cell(passage)?])?;
+                self.db.run("INSERT OR IGNORE INTO embedding_pending(recipe_id,text_sha256,passage_id,text_bytes) SELECT r.recipe_id,?,?,? FROM embedding_recipes r WHERE NOT EXISTS(SELECT 1 FROM vectors v WHERE v.recipe_id=r.recipe_id AND v.text_sha256=?)",&[sha256(body.as_bytes()).into(),self.db.last_id().into(),(body.len() as i64).into(),sha256(body.as_bytes()).into()])?;
+            }
+            let availability = source
+                .get("availability")
+                .and_then(Value::as_str)
+                .unwrap_or("available");
+            if !matches!(
+                availability,
+                "available" | "partial" | "unavailable" | "quarantined" | "disposed"
+            ) {
+                return Err(Error::new(
+                    "invalid_source",
+                    "Unsupported source availability",
+                ));
+            }
+            if self.db.scalar(
+                "SELECT COUNT(*) FROM source_state WHERE source_id=?",
+                &[source_id.into()],
+            )? == 0
+            {
+                self.db.run("INSERT INTO source_state(source_id,generation,availability,notices) VALUES(?,?,?,?)",&[source_id.into(),generation.into(),availability.into(),json_cell(source.get("relations").unwrap_or(&json!([])))?])?;
+            }
+            self.db.run("INSERT INTO source_current(source_id,project_commit,generation,current) VALUES(?,?,?,1)",&[source_id.into(),source.get("source_commit").and_then(Value::as_i64).unwrap_or(0).into(),generation.into()])?;
+            self.db.exec("COMMIT")?;
+            Ok(
+                json!({"record_id":record_id,"generation":generation,"passages":passages.len(),"unchanged":false}),
+            )
+        })();
+        if outcome.is_err() {
+            let _ = self.db.exec("ROLLBACK");
+        }
+        outcome
+    }
+    fn set_source_state(&self, request: &Value) -> Result<Value> {
+        let id = text(request, "source_id")?;
+        let availability = text(request, "availability")?;
+        if !matches!(
+            availability,
+            "available" | "partial" | "unavailable" | "quarantined" | "disposed"
+        ) {
+            return Err(Error::new("invalid_request", "Unsupported availability"));
+        }
+        if self.db.scalar(
+            "SELECT COUNT(*) FROM sources WHERE source_id=?",
+            &[id.into()],
+        )? == 0
+        {
+            return Err(Error::new("source_not_found", "Source identity is absent"));
+        }
+        let notices = request
+            .get("notices")
+            .filter(|v| v.is_array())
+            .ok_or_else(|| {
+                Error::new(
+                    "invalid_request",
+                    "notices must explicitly identify known relations",
+                )
+            })?;
+        let previous = self.state(id)?;
+        if previous.0 == availability && previous.1 == *notices {
+            return Ok(json!({"generation":self.generation()?,"unchanged":true}));
+        }
+        self.db.exec("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            let generation = self.next_generation()?;
+            self.db.run(
+                "INSERT INTO source_state VALUES(?,?,?,?)",
+                &[
+                    id.into(),
+                    generation.into(),
+                    availability.into(),
+                    json_cell(notices)?,
+                ],
+            )?;
+            self.db.exec("COMMIT")?;
+            Ok(json!({"generation":generation,"source_id":id}))
+        })();
+        if result.is_err() {
+            let _ = self.db.exec("ROLLBACK");
+        }
+        result
+    }
+    fn set_source_current(&self, request: &Value) -> Result<Value> {
+        let source_id = text(request, "source_id")?;
+        let cut = request
+            .get("project_commit")
+            .and_then(Value::as_i64)
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| {
+                Error::new(
+                    "invalid_request",
+                    "current membership requires exact nonnegative project_commit",
+                )
+            })?;
+        let current = request
+            .get("current")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                Error::new(
+                    "invalid_request",
+                    "current membership requires boolean current",
+                )
+            })?;
+        if self.db.scalar(
+            "SELECT COUNT(*) FROM sources WHERE source_id=?",
+            &[source_id.into()],
+        )? == 0
+        {
+            return Err(Error::new("source_not_found", "Source identity is absent"));
+        }
+        let previous=self.db.rows("SELECT current FROM source_current WHERE source_id=? AND project_commit=? ORDER BY generation DESC LIMIT 1",&[source_id.into(),cut.into()])?;
+        if previous
+            .first()
+            .is_some_and(|r| r[0].integer().ok() == Some(i64::from(current)))
+        {
+            return Ok(json!({"generation":self.generation()?,"unchanged":true}));
+        }
+        self.db.exec("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            let generation = self.next_generation()?;
+            self.db.run(
+                "INSERT INTO source_current VALUES(?,?,?,?)",
+                &[
+                    source_id.into(),
+                    cut.into(),
+                    generation.into(),
+                    i64::from(current).into(),
+                ],
+            )?;
+            self.db.exec("COMMIT")?;
+            Ok(json!({"generation":generation}))
+        })();
+        if result.is_err() {
+            let _ = self.db.exec("ROLLBACK");
+        }
+        result
+    }
+    fn set_coverage(&self, request: &Value) -> Result<Value> {
+        let scope = text(request, "scope")?;
+        let value = request
+            .get("coverage")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| Error::new("invalid_request", "coverage object is required"))?;
+        let previous = self.db.rows(
+            "SELECT document FROM coverage WHERE scope=? ORDER BY generation DESC LIMIT 1",
+            &[scope.into()],
+        )?;
+        if let Some(row) = previous.first() {
+            if serde_json::from_str::<Value>(row[0].text()?)? == *value {
+                return Ok(json!({"generation":self.generation()?,"unchanged":true}));
+            }
+        }
+        self.db.exec("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            let generation = self.next_generation()?;
+            self.db.run(
+                "INSERT INTO coverage VALUES(?,?,?)",
+                &[scope.into(), generation.into(), json_cell(value)?],
+            )?;
+            self.db.exec("COMMIT")?;
+            Ok(json!({"generation":generation}))
+        })();
+        if result.is_err() {
+            let _ = self.db.exec("ROLLBACK");
+        }
+        result
+    }
+    pub(crate) fn state(&self, source_id: &str) -> Result<(String, Value, i64)> {
+        let rows=self.db.rows("SELECT availability,notices,generation FROM source_state WHERE source_id=? ORDER BY generation DESC LIMIT 1",&[source_id.into()])?;
+        let row = rows
+            .first()
+            .ok_or_else(|| Error::new("index_corrupt", "Source state is absent"))?;
+        Ok((
+            row[0].text()?.into(),
+            serde_json::from_str(row[1].text()?)?,
+            row[2].integer()?,
+        ))
+    }
+    fn resolve_notice_targets(&self, notices: Value) -> Result<Value> {
+        let observed_generation = self.generation()?;
+        let mut notices = notices;
+        if let Some(items) = notices.as_array_mut() {
+            for notice in items {
+                let Some(target) = notice
+                    .get("target_source_id")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                else {
+                    continue;
+                };
+                let rows = self.db.rows("SELECT record_id,json_extract(manifest,'$.original.sha256'),generation FROM sources WHERE source_id=? AND generation<=? ORDER BY generation DESC", &[target.into(),observed_generation.into()])?;
+                let mut resolution = json!({"state":"not_indexed","observed_index_id":self.index_id,"observed_generation":observed_generation,"meaning":"Current index observation; mathematical applicability and read authorization require examination"});
+                if !rows.is_empty() {
+                    let originals = rows
+                        .iter()
+                        .map(|row| row[1].text())
+                        .collect::<Result<HashSet<_>>>()?;
+                    if originals.len() != 1 {
+                        resolution["state"] = json!("ambiguous_original");
+                    } else if !source_available(&self.state(target)?.0) {
+                        resolution["state"] = json!("unavailable");
+                    } else {
+                        let record = rows[0][0].text()?;
+                        let passages = self.db.rows("SELECT passage_id FROM passages WHERE record_id=? ORDER BY ordinal LIMIT 1", &[record.into()])?;
+                        if let Some(passage) = passages.first() {
+                            resolution["state"] = json!("indexed");
+                            resolution["selection_basis"] = json!(
+                                "latest extraction of the target identity's unchanged original bytes"
+                            );
+                            resolution["read"] = json!({"operation":"read","handle":format!("rd1:{record}:{}",passage[0].text()?),"index_id":self.index_id,"snapshot":observed_generation});
+                        } else {
+                            resolution["state"] = json!("no_readable_passage");
+                        }
+                    }
+                }
+                notice["target_resolution"] = resolution;
+            }
+        }
+        Ok(notices)
+    }
+    pub(crate) fn passage(&self, id: i64) -> Result<Value> {
+        let rows=self.db.rows("SELECT p.descriptor,s.manifest,s.record_id,s.source_id FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE p.id=?",&[id.into()])?;
+        let row = rows
+            .first()
+            .ok_or_else(|| Error::new("source_not_found", "Selected passage is absent"))?;
+        let passage: Value = serde_json::from_str(row[0].text()?)?;
+        let source: Value = serde_json::from_str(row[1].text()?)?;
+        let (availability, notices, notice_generation) = self.state(row[3].text()?)?;
+        if !source_available(&availability) {
+            return Err(Error::new(
+                "source_unavailable",
+                "Selected source is not currently readable",
+            ));
+        }
+        let notices = self.resolve_notice_targets(notices)?;
+        let handle = format!("rd1:{}:{}", row[2].text()?, text(&passage, "passage_id")?);
+        Ok(
+            json!({"handle":handle,"record_id":row[2].text()?,"source_id":row[3].text()?,"source":source,"passage":passage,
+            "availability":availability,"known_notices":notices,"notices_generation":notice_generation,
+            "read":{"operation":"read","handle":handle}}),
+        )
+    }
+    fn read(&self, request: &Value) -> Result<Value> {
+        let snapshot = self.snapshot(request)?;
+        let parts: Vec<&str> = text(request, "handle")?.split(':').collect();
+        if parts.len() != 3 || parts[0] != "rd1" {
+            return Err(Error::new(
+                "invalid_handle",
+                "Expected exact discovery passage handle",
+            ));
+        }
+        let rows=self.db.rows("SELECT p.id,p.ordinal,s.generation FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE s.record_id=? AND p.passage_id=?",&[parts[1].into(),parts[2].into()])?;
+        let row = rows
+            .first()
+            .ok_or_else(|| Error::new("source_not_found", "Exact selected passage is absent"))?;
+        if row[2].integer()? > snapshot {
+            return Err(Error::new(
+                "source_not_found",
+                "Selected passage is absent at the chosen generation",
+            ));
+        }
+        let mut result = self.passage(row[0].integer()?)?;
+        let ordinal = row[1].integer()?;
+        let before = request
+            .get("before")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(i64::MAX as u64) as i64;
+        let after = request
+            .get("after")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(i64::MAX as u64) as i64;
+        let passages=self.db.rows("SELECT descriptor FROM passages WHERE record_id=? AND ordinal>=? AND ordinal<=? ORDER BY ordinal",&[parts[1].into(),ordinal.saturating_sub(before).into(),ordinal.saturating_add(after).into()])?
+            .iter().map(|r|serde_json::from_str::<Value>(r[0].text()? ).map_err(Error::from)).collect::<Result<Vec<_>>>()?;
+        result["passages"] = json!(passages);
+        result["snapshot"] = json!(snapshot);
+        result["completeness"] = json!("selected_source_passages");
+        Ok(result)
+    }
+    fn render_page(&self, request: &Value) -> Result<Value> {
+        let exact = self.read(request)?;
+        let source = &exact["source"];
+        let root = self.source_root(source)?;
+        let output = &self.sources.as_ref().unwrap().output_root;
+        let page = request
+            .get("page_number")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                Error::new(
+                    "invalid_request",
+                    "page_number must be positive and one-based",
+                )
+            })? as usize;
+        let dpi = request.get("dpi").and_then(Value::as_u64).unwrap_or(150) as usize;
+        let context = request
+            .get("context_id")
+            .and_then(Value::as_str)
+            .unwrap_or("selected-original-page");
+        let mut result =
+            ingest::render_page(root, source, page, context, dpi, output).map_err(|_| {
+                Error::new(
+                    "page_render_unavailable",
+                    "The selected original page could not be verified and rendered",
+                )
+            })?;
+        result["source"] = source.clone();
+        result["record_id"] = exact["record_id"].clone();
+        result["snapshot"] = exact["snapshot"].clone();
+        result["known_notices"] = exact["known_notices"].clone();
+        Ok(result)
+    }
+    fn prepare_original(&self, request: &Value) -> Result<Value> {
+        let source = request
+            .get("source")
+            .ok_or_else(|| Error::new("invalid_request", "source is required"))?;
+        let root = self.source_root(source)?;
+        let output = &self.sources.as_ref().unwrap().output_root;
+        let prepared = ingest::prepare_original(
+            root,
+            source,
+            output,
+            request.get("ocr").and_then(Value::as_bool).unwrap_or(false),
+        )
+        .map_err(|_| {
+            Error::new(
+                "source_extraction_unavailable",
+                "Exact original could not be verified and prepared",
+            )
+        })?;
+        Ok(json!({"source":prepared}))
+    }
+}
+
+pub fn usage() -> Value {
+    json!({"schema_version":"tool_usage.v1","tool_id":"rh.research_discovery","status":"ok",
+        "purpose":"Derived source-preserving mathematical discovery; no scientific writing or authority",
+        "entrypoint":"rh-research-discovery","safe_first_calls":["rh-research-discovery usage --format json"],
+        "verbs":[{"name":"usage","effects":"none"},{"name":"serve","effects":"Read selected index over stdio or a private Unix socket; --writable admits administrative stdio mutations only"}],
+        "selectors":["--database <absolute private SQLite path>","--socket <absolute private Unix socket> (read-only operations)","--writable (stdio administrative owner only)","--embedding-config <trusted local JSON argv/config>"],
+        "output_formats":["text","json"],"side_effects":{"network_access":"none; Unix sockets only","scientific_writes":false},
+        "operations":{"status":{},"ingest_source":{"source":"immutable source manifest with source-linked passages"},
+            "put_embeddings":{"recipe_id":"exact local recipe","items":"[{text_sha256,vector}]"},
+            "embed_pending":{"recipe_id":"exact configured recipe","batch_size":"actual fitting inference batch"},
+            "set_source_state":{"source_id":"identity","availability":"available|partial|unavailable|quarantined|disposed","notices":"identified relation array"},
+            "set_coverage":{"scope":"covered acquisition/mission scope","coverage":"truthful coverage object"},
+            "search":{"query":"nonempty mathematical text","matching":"literal|description|combined (default combined)","corpora":"internal|external array (default both)","revision_scope":"retained|current (default retained)","mission_id":"required for internal","project_commit_cut":"required for internal","snapshot":"pinned generation; initial omission selects current","index_id":"exact index identity on continuation","offset":"rank/ordered position","limit":"positive page size default25","candidate_limit":"description/combined candidate procedure default4096","recipe_id":"exact model recipe for description/combined","query_vector":"trusted precomputed query, otherwise configured local runtime"},
+            "read":{"handle":"rd1:<record SHA256>:<passage ID>","snapshot":"optional exact generation","before":"neighboring ordinal count default0","after":"neighboring ordinal count default0"}},
+        "examples":["rh-research-discovery serve --database /private/discovery.sqlite --socket /private/reader.sock"],
+        "docs":["docs/systems/mathematical_research/Contracts.md#shared-mathematical-source-discovery"],
+        "errors":[{"code":"source_unavailable","meaning":"Current source security or availability prevents this read"},{"code":"embedding_unavailable","meaning":"Local mathematical matching is unavailable; no remote or lexical fallback was used"}],
+        "conditions":"Core authenticates caller and revalidates internal source custody/current security before exposing every body. Index generations and semantic candidates do not establish scientific completeness."})
+}

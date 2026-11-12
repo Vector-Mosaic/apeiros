@@ -21,8 +21,9 @@ Mathematical Research keeps four classes distinct:
 2. **noncanonical Mission meaning** — current owner revisions for purpose,
    Context, Evidence interpretation, Candidates, Branches, Strategy, Sessions,
    and checkpoints;
-3. **captured bytes and operational facts** — Evidence CAS objects, raw
-   capture metadata, Attempt journals, process facts, and backup manifests; and
+3. **source bytes, derived access data and operational facts** — external
+   originals and source-linked discovery representations, Evidence CAS objects,
+   raw capture metadata, Attempt journals, process facts and backup manifests; and
 4. **historical provenance** — earlier schemas, rows, receipts, Campaigns,
    aggregate bundles, raw outputs, Git commits, and ADRs.
 
@@ -627,6 +628,65 @@ Capture-coverage, and revision-local root-hook projections, journal commitment c
 Evidence-origin field, and
 ordinary indexes; owner authority remains unchanged. Deployment and live
 activation remain separate decisions.
+
+## Literature sources and derived discovery data
+
+[Private operational or separate-project material omitted.]
+
+The accepted discovery representation preserves these different identities and
+relationships without requiring an agent to author metadata for every hit:
+
+- The intellectual work, its exact publication edition/version and the acquired
+  manifestation are distinct. Exact bytes, digest, local custody, source URL
+  and actual acquisition/version/rights qualifications remain bound together.
+  An author manuscript, electronic reprint, published original, excerpt and
+  print-saved web/PDF document are not silently interchangeable.
+- Original text/Markdown, TeX or source-bundle material, text PDFs and scanned
+  PDFs remain available as originals. Source bundles are data, not permission
+  to execute TeX, scripts or acquired code.
+- Extraction, OCR, notation normalization, passages, vectors and generated
+  descriptions are derived access data. Each retains its source manifestation,
+  extraction/recipe identity and usable source location. Preserve page and
+  article boundaries, including covers and adjacent articles in one acquired
+  file. Formula loss, uncertain OCR and unavailable extraction remain explicit;
+  normalized text must not replace original mathematical notation silently.
+- A passage can expand to neighboring text, definitions, hypotheses, proof
+  context and the exact original page image. Page rendering retains source
+  digest and page location; transport delivery is qualified separately from
+  file creation. A complete captured/extracted artifact is not necessarily a
+  complete paper.
+- Identified errata, withdrawals and newer versions retain their own exact
+  sources and scoped relationships. Preserve the cited older manifestation.
+  A version relationship is not automatically a correction, and a correction
+  record does not establish its mathematical effect on a Mission result.
+- Index source membership, available representations, omissions and extraction
+  failures identify the actual searched snapshot. Recipe identity includes
+  model revision, query/document instructions, dimensions, precision, pooling
+  and normalization where applicable; changed recipes cannot relabel old
+  vectors or exact passage handles.
+
+The pinned permissive TheoremSearch tables supply original LaTeX statements,
+paper metadata and generated retrieval descriptions under their recorded
+license. They are not a full-paper collection or a ready operational embedding
+index. Preserve dataset release/record identity and the mapping to a publication
+when established; unresolved exact-original/version mappings remain visible.
+Generated descriptions and extracted dependency/equivalence suggestions remain
+discovery aids, never scientific owner revisions or proof authority.
+
+Derived indexing reuses unchanged fingerprints, extracted sources, locations
+and applicable vectors. Source/recipe changes update their actual dependents;
+querying or an unrelated Mission write must not rescan all history. Derived
+representations remain replaceable without changing originals or scientific
+meaning. Disposition, deletion, quarantine and access changes must reach derived
+read/search surfaces so a stale index cannot disclose restricted source bodies.
+Keep private bodies and queries local to the selected matching runtime; do not
+create a remote fallback or another scientific Store to simplify indexing.
+
+Actual scientific use continues through the
+[existing selective Evidence custody contract](Contracts.md#scientific-use-retains-existing-custody).
+No automatic source-per-Capture or search-hit interpretation follows. Extraction
+and search formats are accepted design; actual schema, selected implementation,
+qualification and installation remain separately recorded by their owners.
 
 ## Raw capture and Evidence CAS
 

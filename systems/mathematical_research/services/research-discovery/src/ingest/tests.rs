@@ -1,0 +1,300 @@
+use super::*;
+fn temp() -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "rh-literature-test-{}-{}",
+        std::process::id(),
+        TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    private_dir(&path).unwrap();
+    path
+}
+#[test]
+fn chunks_preserve_complete_text_and_lines() {
+    let text = format!("{}\n{}\nlast", "a".repeat(11900), "β".repeat(100));
+    let chunks = text_units(&text);
+    assert_eq!(
+        chunks.iter().map(|x| x.2.as_str()).collect::<String>(),
+        text
+    );
+    assert_eq!((chunks[0].0, chunks[0].1), (1, 1));
+    assert_eq!((chunks[1].0, chunks[1].1), (2, 3));
+}
+#[test]
+fn archive_paths_never_allow_escape_or_absolute_names() {
+    assert!(archive_member_name(Path::new("../outside.tex")).is_err());
+    assert!(archive_member_name(Path::new("/root/source.tex")).is_err());
+    assert_eq!(
+        archive_member_name(Path::new("./paper/main.tex")).unwrap(),
+        "./paper/main.tex"
+    );
+}
+#[test]
+fn original_path_is_rebound_only_under_selected_library() {
+    assert_eq!(
+        relative_original(
+            Path::new("/srv/qualified-library"),
+            "/example/research-data/literature/papers/a.pdf"
+        )
+        .unwrap(),
+        "papers/a.pdf"
+    );
+    assert!(relative_original(Path::new("/srv/qualified-library"), "/etc/passwd").is_err());
+}
+#[test]
+fn dataset_descriptions_do_not_gain_original_publication_status() {
+    let input = Input {
+        source_id: "s".into(),
+        work_id: "w".into(),
+        title: "t".into(),
+        version: Value::Null,
+        relative_path: "a.pdf".into(),
+        sha256: "a".repeat(64),
+        media_type: "application/pdf".into(),
+        container: None,
+        metadata: json!({}),
+        qualifications: vec!["original scope".into()],
+        relations: vec![],
+    };
+    let source = source_record(&input, vec![], vec!["page has no extractable text".into()]);
+    assert_eq!(source["availability"], "partial");
+    assert_eq!(
+        source["qualifications"][0],
+        "Acquisition record (before this extraction): original scope"
+    );
+    assert_eq!(source["qualifications"][1], "page has no extractable text");
+}
+
+#[test]
+fn source_reads_reject_changed_bytes_symlinks_and_parent_paths() {
+    use std::os::unix::fs::symlink;
+    let root = temp();
+    fs::write(root.join("paper.pdf"), b"exact original").unwrap();
+    let sha = digest(b"exact original");
+    assert_eq!(
+        bound_original(&root, "paper.pdf", &sha).unwrap(),
+        root.join("paper.pdf")
+    );
+    symlink(root.join("paper.pdf"), root.join("alias.pdf")).unwrap();
+    assert!(bound_original(&root, "alias.pdf", &sha).is_err());
+    assert!(bound_original(&root, "../paper.pdf", &sha).is_err());
+    fs::write(root.join("paper.pdf"), b"changed original").unwrap();
+    assert!(bound_original(&root, "paper.pdf", &sha).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dataset_without_statement_rows_remains_discoverable_as_metadata() {
+    let paper = json!({"paper_id":"0707.2312v3","title":"Integer partitions and exclusion statistics","authors":"Original authors","summary":"Original abstract with $n \\to \\infty$.","journal_ref":null,"link":"https://arxiv.org/abs/0707.2312v3"});
+    let location = json!({"table":"paper","paper_id":"0707.2312v3","row_group":0,"row_in_group":7,"input_sha256":"a".repeat(64)});
+    let passage = dataset_metadata_passage(
+        &paper,
+        location.clone(),
+        json!({"dataset_revision":"exact-revision"}),
+    );
+    assert_eq!(passage["representation"], "bibliographic_metadata");
+    assert_eq!(passage["location"], location);
+    let text = passage["text"].as_str().unwrap();
+    assert!(text.contains(paper["title"].as_str().unwrap()));
+    assert!(text.contains(paper["summary"].as_str().unwrap()));
+    assert!(
+        passage["qualifications"][0]
+            .as_str()
+            .unwrap()
+            .contains("no extracted theorem")
+    );
+    assert!(!text.contains("journal_ref: null"));
+}
+
+#[test]
+fn long_dataset_records_reconstruct_exact_utf8_with_original_locations() {
+    for representation in [
+        "theorem_statement",
+        "generated_description",
+        "bibliographic_metadata",
+    ] {
+        // Both ordinary line boundaries and a line exceeding the fragment target
+        // occur here; UTF8 characters must never be cut or silently replaced.
+        let body = format!(
+            "{}\n{}\n",
+            "ζ(s) = ∑ n⁻ˢ\n".repeat(900),
+            "αβγ🙂".repeat(2100)
+        );
+        let passage = json!({"passage_id":"statement-15968","ordinal":0,"text":body,"representation":representation,"location":{"table":"theorem","theorem_id":"15968","name":"Original theorem name","label":"original-label","row_group":0,"row_in_group":15968,"input_sha256":"a".repeat(64)},"extraction_recipe":{"id":"recipe"},"qualifications":["Dataset record; original publication not supplied."]});
+        let parts = fragment_dataset_passages(vec![passage.clone()]).unwrap();
+        assert!(parts.len() > 2);
+        let mut reconstructed = String::new();
+        for (i, part) in parts.iter().enumerate() {
+            let text = part["text"].as_str().unwrap();
+            assert!(text.len() <= DATASET_FRAGMENT_BYTES);
+            assert_eq!(part["ordinal"], i);
+            assert_eq!(part["representation"], representation);
+            assert_eq!(part["location"]["utf8_byte_start"], reconstructed.len());
+            reconstructed.push_str(text);
+            assert_eq!(part["location"]["utf8_byte_end"], reconstructed.len());
+            assert_eq!(
+                part["location"]["record_text_sha256"],
+                digest(body.as_bytes())
+            );
+            assert_eq!(part["location"]["record_text_utf8_bytes"], body.len());
+            assert_eq!(part["location"]["fragment_count"], parts.len());
+            assert_eq!(part["location"]["is_complete_record_text"], false);
+            for key in [
+                "table",
+                "theorem_id",
+                "name",
+                "label",
+                "row_group",
+                "row_in_group",
+                "input_sha256",
+            ] {
+                assert_eq!(part["location"][key], passage["location"][key]);
+            }
+            assert!(
+                part["qualifications"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|q| q.as_str().unwrap().contains("not a complete statement"))
+            );
+        }
+        assert_eq!(reconstructed, body);
+        assert_eq!(fragment_dataset_passages(vec![passage]).unwrap(), parts);
+    }
+}
+
+#[test]
+fn short_dataset_statement_keeps_whole_text_and_identity() {
+    let passage = json!({"passage_id":"statement-7","ordinal":0,"text":"Exact whole statement: α ≤ β.","representation":"theorem_statement","location":{"theorem_id":"7"},"extraction_recipe":{},"qualifications":[]});
+    assert_eq!(
+        fragment_dataset_passages(vec![passage.clone()]).unwrap(),
+        vec![passage]
+    );
+}
+
+#[test]
+fn tex_source_is_retained_without_execution_or_replacement_characters() {
+    use flate2::{Compression, write::GzEncoder};
+    let root = temp();
+    let original = root.join("source.gz");
+    let text =
+        "\\documentclass{article}\n\\immediate\\write18{touch should-not-exist}\n$\\alpha > 0$\n";
+    let mut gzip = GzEncoder::new(File::create(&original).unwrap(), Compression::default());
+    gzip.write_all(text.as_bytes()).unwrap();
+    gzip.finish().unwrap();
+    let input = Input {
+        source_id: "tex-source".into(),
+        work_id: "work".into(),
+        title: "Source".into(),
+        version: json!("v1"),
+        relative_path: "source.gz".into(),
+        sha256: file_digest(&original).unwrap(),
+        media_type: "application/gzip".into(),
+        container: Some("single_tex".into()),
+        metadata: json!({}),
+        qualifications: vec![],
+        relations: vec![],
+    };
+    let (passages, gaps) = extract_tex(&input, &original, &json!({"id":RECIPE})).unwrap();
+    assert!(gaps.is_empty());
+    assert_eq!(
+        passages
+            .iter()
+            .map(|v| v["text"].as_str().unwrap())
+            .collect::<String>(),
+        text
+    );
+    assert_eq!(passages[0]["location"]["line_start"], 1);
+    assert!(!root.join("should-not-exist").exists());
+    let mut collected = Vec::new();
+    let mut unavailable = Vec::new();
+    tex_passages(
+        &input,
+        "legacy.tex",
+        vec![0xff, 0xfe],
+        &json!({}),
+        &mut collected,
+        &mut unavailable,
+    )
+    .unwrap();
+    assert!(collected.is_empty());
+    assert_eq!(unavailable.len(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn parquet_fixture(path: &Path) {
+    use parquet::data_type::{ByteArray, ByteArrayType};
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    let schema = Arc::new(
+        parse_message_type(
+            "message schema { REQUIRED BINARY paper_id (UTF8); REQUIRED BINARY title (UTF8); }",
+        )
+        .unwrap(),
+    );
+    let mut writer =
+        SerializedFileWriter::new(File::create(path).unwrap(), schema, Default::default()).unwrap();
+    for group in [
+        [("a", "First"), ("b", "Second")],
+        [("c", "Third"), ("d", "Fourth")],
+    ] {
+        let mut row_group = writer.next_row_group().unwrap();
+        for column_index in 0..2 {
+            let values: Vec<ByteArray> = group
+                .iter()
+                .map(|row| ByteArray::from(if column_index == 0 { row.0 } else { row.1 }))
+                .collect();
+            let mut column = row_group.next_column().unwrap().unwrap();
+            column
+                .typed::<ByteArrayType>()
+                .write_batch(&values, None, None)
+                .unwrap();
+            column.close().unwrap();
+        }
+        row_group.close().unwrap();
+    }
+    writer.close().unwrap();
+}
+
+#[test]
+fn parquet_resume_uses_exact_row_group_offset_and_no_duplicate_join_rows() {
+    let root = temp();
+    let parquet = root.join("paper.parquet");
+    parquet_fixture(&parquet);
+    let state = initialize_state(&root.join("state.sqlite")).unwrap();
+    let progress = Progress::open(&root).unwrap();
+    import_table(&state, &parquet, "exact-dataset", "paper", &progress).unwrap();
+    assert_eq!(
+        state
+            .scalar("SELECT count(*) FROM dataset_rows", &[])
+            .unwrap(),
+        4
+    );
+    state
+        .run("DELETE FROM dataset_rows WHERE row_id='d'", &[])
+        .unwrap();
+    state
+        .run(
+            "UPDATE dataset_progress SET row_group=1,row_offset=1,completed=3,finished=0",
+            &[],
+        )
+        .unwrap();
+    import_table(&state, &parquet, "exact-dataset", "paper", &progress).unwrap();
+    assert_eq!(
+        state
+            .scalar("SELECT count(*) FROM dataset_rows", &[])
+            .unwrap(),
+        4
+    );
+    let rows = state
+        .rows(
+            "SELECT payload,row_group,row_in_group FROM dataset_rows WHERE row_id='d'",
+            &[],
+        )
+        .unwrap();
+    let row: Value = serde_json::from_str(rows[0][0].text().unwrap()).unwrap();
+    assert_eq!(row["title"], "Fourth");
+    assert_eq!(rows[0][1].integer().unwrap(), 1);
+    assert_eq!(rows[0][2].integer().unwrap(), 1);
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}

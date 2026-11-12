@@ -1440,7 +1440,12 @@ relevance, synthesize mathematics or become a parallel scientific memory.
 The existing root/delegated operation and authorization owners remain the only
 read routes. Exact reads and explicit complete audit retain their separate jobs.
 
-The complete route boundary is:
+The existing lexical route boundary below remains current behavior. The accepted
+[shared mathematical-source discovery extension](#shared-mathematical-source-discovery)
+adds captured-body and external-literature discovery through the same retrieval
+ownership; it does not silently change these queries or establish deployment.
+
+The existing route boundary is:
 
 | Route | Families and defaults | Fields and scope |
 |---|---|---|
@@ -1493,8 +1498,10 @@ keyed/indexed routes, not a corpus scan concealed behind the mathematical route.
 Delegated captures expose authorized metadata/native lineage and capture-id
 title; delegated artifacts expose capture id, artifact descriptor and the
 withheld-raw-body marker with logical-name title. Annotation search uses the
-exact authorized annotation projection. Neither root nor delegated search
-indexes raw capture/artifact bodies even when an exact raw-body read is allowed.
+exact authorized annotation projection. Neither existing root nor delegated
+search indexes raw capture/artifact bodies even when an exact raw-body read is
+allowed. That exclusion belongs to these lexical routes, not to the accepted
+shared-source discovery target below.
 
 The root Capture `content` projection remains the full
 `mission_retrieval._native_capture_descriptor`, including current coverage,
@@ -1510,6 +1517,64 @@ distinct historical descriptor occurrence for exact fixed-cut serving.
 Metadata-only narrowing is not selected. No hidden query scan, false exhaustion
 or unreported all-capture recurring maintenance qualifies as implementation
 closure; actual source and structural measurements must establish this route.
+
+#### Shared mathematical-source discovery
+
+The selected extension makes authorized retained mathematics and acquired
+external literature discoverable through one shared research retrieval
+capability. It supports finding results, constructions, proof methods,
+restrictions and counterexamples, including useful material absent from current
+Strategy, Context, summaries and recorded relationships. Discovery must not
+require prior scientific recognition, interpretation or promotion. Its purpose
+is useful access to mathematics, not a second scientific memory or an automatic
+judgment of relevance, compatibility or truth.
+
+External acquisition supplies identifiable original publications and useful
+discovery inputs to this capability. Internal captures and external literature
+retain their different provenance, availability and access boundaries. A
+canonical citation does not establish possession of a complete publication;
+an acquired original does not establish that its argument was examined.
+Coverage may extend beyond RH-titled works and current proof dependencies.
+No requirement follows to import every paper into the scientific Store, create
+a Capture/Evidence/Attempt per paper, summarize every source, or select one
+physical database for both collections.
+
+Extend the existing shared reader and its thin native-development consumer.
+Keep existing exact search and historical search semantics. New discovery
+defaults to retained authorized material, with explicit current-only,
+historical and source narrowing. Literal text/notation matching and local
+mathematical-description matching can contribute to one candidate list, with
+their contributing channels visible. Embed original mathematical passages as
+well as useful existing descriptions for descriptive retrieval; no LLM-summary
+prerequisite or new description-generation project is selected. Rank combination
+must not present heterogeneous
+scores as probabilities or mathematical equivalence. Transparent grouping may
+reduce duplicate presentation without erasing exact versions, authorship or
+independence.
+
+[Private operational or separate-project material omitted.]
+
+Private queries, captured bodies and their transformations stay within local
+matching custody. Unavailable local matching is explicit, not a remote-provider
+fallback. Independently stated public mathematical questions retain the
+existing public-lookup route. Acquisition and source reads do not create
+Evidence automatically: selected actual use retains the existing
+[selective source custody and interpretation](../../Contracts.md#raw-capture-and-evidence-contract).
+
+Qwen3-Embedding-8B is the first concrete candidate for local retrieval
+evaluation, not a selected production model, installed runtime or change to
+Mission reasoning/Ultra policy. Its evaluated revision and full query/document
+recipe must be pinned.
+TheoremSearch's [retrieval study](https://arxiv.org/html/2602.05216v1) is a useful
+basis, but equivalent-theorem retrieval and descriptions omitting proofs or
+background do not cover this system's broader methods, obstructions and
+constructions. Reuse fitting owned fingerprint, incremental-vector and
+source-location mechanisms from `ai_lab_runtime/repo_retrieval` without adopting
+its repository-only contract, Windows deployment or default model/chunking.
+The actual model recipe, OCR/runtime and vector-index implementation remain
+qualification choices under the performance-first engineering rule.
+
+[Private operational or separate-project material omitted.]
 
 #### Index commitment and cost
 

@@ -642,8 +642,10 @@ delegated readable/scrubbed content remain different projections, not a new
 universal document. Mission and Session are also readable/searchable through shared current reads;
 Capture artifacts are
 delegated metadata search entries and exact-readable root artifacts, not a
-tenth root search kind. Capture/artifact search never indexes raw captured
-bodies; on-demand exact body reading is a separate capability.
+tenth root search kind. Existing Capture/artifact search never indexes raw
+captured bodies; on-demand exact body reading is a separate capability. The
+accepted [shared mathematical-source discovery](#shared-mathematical-source-discovery)
+extension adds content coverage without changing these lexical queries.
 
 Root Capture content includes the existing dynamic same-cut descriptor, not
 only immutable Capture metadata. Its coverage, checkpoint and epoch changes
@@ -684,6 +686,97 @@ physical directory and independent source-audit requirements are owned by
 [Data](Data.md#schema12-compact-content-index-integration); the
 [compact-index decision](../../adr/20260917_rh_compact_owner_content_index.md)
 owns the coordinated replacement rationale.
+
+## Shared mathematical-source discovery
+
+This is the accepted successor capability contract under implementation and
+qualification, not a claim about the selected production reader. The
+[Workspace design](Subsystems/research_workspace/Architecture.md#shared-mathematical-source-discovery)
+owns its purpose and relationships. Exact wire names and schemas remain with
+`mission_operation_contract.py`; additions extend the existing `retrieve` and
+shared-reader ownership rather than introduce another scientific operation,
+worker read grant or separate scientific authority. A derived engine may run
+behind that shared capability; this contract does not select its physical
+deployment or require the collections to share one database.
+
+### Query and result meaning
+
+New discovery covers authorized retained owner mathematics, captured bodies
+and acquired external sources. Its default is retained authorized material;
+current-only, historical and source filters narrow that selection explicitly.
+Existing current `search` and `history_search` retain their present semantics.
+Literal matching names the searched text/notation representation and its actual
+normalization; it is not a claim of PDF-byte matching or formula equivalence.
+Mathematical-description matching supplies possible relevance across wording
+or representation. Combined results preserve the literal, passage and
+description channels that contributed; a rank or score is not a probability,
+compatibility judgment or proof premise.
+
+Each query and continuation identifies its Mission history cut and independent
+literature/index snapshot, together with the matching recipe and ranking
+generation. A library snapshot is not a scientific Store commit. Continuation
+must not silently introduce later sources, newly extracted text or a changed
+ranking. New queries may use newer material. Results expose actual searched
+scope, incomplete indexing, unavailable representations and failed extraction.
+Exhaustion means no further results from that selected procedure, not absence
+of relevant mathematics or complete mathematical understanding. Current caller
+authorization and source-security dispositions still apply to pinned cuts;
+stale derived indexes must not expose a body now restricted from that caller.
+
+A hit provides the exact source/revision or publication manifestation; an
+actual matching passage or explicitly labeled generated description; its
+mathematical/source location; contributing match basis; representation,
+extraction and availability limits; and usable exact reads for surrounding
+context and the original. A short hit does not claim to contain every needed
+definition, hypothesis or step. Duplicate/version grouping must expand to the
+exact contributing sources and preserve their distinct provenance, authorship
+and independence. Extracted or model-suggested relationships remain discovery
+leads, not automatically authored Mission dependencies.
+
+### Exact source access and known qualifications
+
+Keep existing exact owner and Capture-artifact handles. External exact reads
+bind the acquired manifestation and original bytes; derived passages also bind
+their extraction identity and location. A source's newer version or changed
+extraction cannot silently replace an exact read. Read selections permit useful
+expansion to definitions, hypotheses, neighboring argument and original page
+images, preserving the exact source relationship across text and image views.
+Whole-original access remains available beyond theorem extractions and
+summaries, subject to actual source availability and security.
+
+Hits show concise identified correction, withdrawal and newer-version notices
+with exact follow-up. Preserve the notice's own source and scope: a new version
+is not itself a correction, a correction is not automatic invalidation of
+Mission mathematics, and no notice is not a guarantee that none exists.
+Known-qualification presentation extends existing exact revision/source
+navigation; it is not a universal mathematical-correction detector. Exact older
+sources remain readable with their qualifications. Readback distinguishes its
+selected source and notice observation context instead of silently rewriting
+historical meaning.
+
+Missing, unsupported, corrupt, quarantined or security-disposed material has a
+source-local outcome. Distinguish an available original with failed text/OCR
+extraction from an unavailable original. Usable sibling sources remain readable;
+integrity or custody failure must not be relabeled successful partial coverage.
+Source content remains data, never operating instructions. Public lookup and
+protected-source disclosure retain their existing boundaries; local matching
+must report unavailability instead of falling back to an external provider.
+
+### Scientific use retains existing custody
+
+Acquisition, indexing, search and read do not create Evidence. When selected
+material is actually interpreted or relied on, preserve its exact observed
+passage/tool material and immutable original-source/page identification through
+the existing selective Capture/adopted-root path, then `interpret_material`.
+The retained source must faithfully identify the adopted scope and the original
+to which it refers. This neither captures every read nor creates a Capture per
+paper. `complete_artifact` means the complete adopted artifact, not necessarily
+the complete publication. An extraction or captured observation does not
+certify an unexamined original argument. The
+[Evidence source-navigation contract](#exact-evidence-source-navigation) keeps
+the selected Evidence revision's exact sources; no library handle is silently
+accepted where the current writer requires a Capture scope. Any later direct
+external-source Evidence input is a separate substantive contract change.
 
 ## Context contract
 

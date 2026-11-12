@@ -1,0 +1,464 @@
+"""Read-only Core source adapter for the separately owned derived search index.
+
+The Rust discovery engine owns extraction, indexing and matching. This bounded
+Python adapter reuses Core's exact authenticated readers, rather than teaching a
+second database reader the scientific Store contract. It never obtains a writer
+or interprets/adopts material. Sink acknowledgements precede durable feed
+advancement; a lost acknowledgement only replays idempotent indexing operations.
+"""
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+from collections.abc import Callable, Mapping
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .evidence_store import cas_relative_path
+from .json_support import canonical_json_bytes
+from .mission_retrieval import _exact_read, _owner
+from .research_model import deep_thaw
+from .workspace_store import RawCaptureArtifactUnavailableError, WorkspaceIntegrityError
+
+SCHEMA = "mathematical_research.internal_discovery_feed.v1"
+RECIPE = "core-authorized-text-utf8-contiguous-v1"
+OWNER_KINDS = ("mission", "strategy", "branch", "candidate", "context", "evidence", "session", "capture-annotation")
+FAMILIES = {"mission": "missions", "strategy": "strategies", "branch": "branches",
+            "candidate": "candidates", "context": "contexts", "evidence": "evidence",
+            "session": "sessions", "capture-annotation": "capture_annotations",
+            "capture-artifact": "capture_artifacts"}
+KINDS = {family: kind for kind, family in FAMILIES.items()}
+_BINDING_FIELDS = ("project_commit", "root_identity", "root_digest", "transition_head_digest", "canonical_authority_digest")
+
+
+class FeedStopped(RuntimeError):
+    """A requested clean stop left the next replayable page unadvanced."""
+
+
+def _digest(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _scope(service: Any, cut: Mapping[str, Any]) -> dict[str, Any]:
+    return {"project_id": service.project_id, "mission_id": service._mission_id,
+            **{key: deep_thaw(cut[key]) for key in _BINDING_FIELDS}}
+
+
+def source_identity(binding: Mapping[str, Any], handle: str, *, work: bool = False) -> str:
+    identity = handle.rpartition("@")[0] if work and "@" in handle else handle
+    return "internal-" + _digest(canonical_json_bytes({
+        **{key: binding[key] for key in ("project_id", "mission_id", "root_identity")},
+        "handle": identity,
+    }))
+
+
+def text_passages(text: str, *, representation: str) -> list[dict[str, Any]]:
+    """Partition without loss; byte locations permit exact contiguous expansion.
+
+    Sixteen KiB bounds each retrieval passage, without claiming a universal
+    byte-to-token ratio. The embedding runtime validates actual token counts
+    and rejects overflow without truncation. Every source byte remains in
+    exactly one passage, with exact offsets retained for context expansion.
+    """
+    raw = text.encode("utf-8")
+    result: list[dict[str, Any]] = []
+    start = 0
+    while start < len(raw):
+        end = min(len(raw), start + 16384)
+        while end < len(raw) and raw[end] & 0xC0 == 0x80:
+            end -= 1
+        if end < len(raw):
+            boundary = raw.rfind(b"\n", start + (end - start) // 2, end)
+            if boundary >= 0:
+                end = boundary + 1
+        body = raw[start:end].decode("utf-8")
+        ordinal = len(result)
+        result.append({"passage_id": f"text-{ordinal}", "ordinal": ordinal,
+                       "text": body, "representation": representation,
+                       "location": {"utf8_start": start, "utf8_end": end},
+                       "extraction_recipe": RECIPE, "qualifications": []})
+        start = end
+    return result
+
+
+def _record(service: Any, selector: Mapping[str, Any], cut: int) -> dict[str, Any] | None:
+    family, identity = str(selector["source_family"]), str(selector["identity"])
+    revision = selector.get("revision")
+    if family == "capture_artifacts":
+        item = service._store.read_retained_history_record(
+            source_family=family, identity=identity, revision=None, cut_project_commit=cut)
+    else:
+        item = service._store.read_indexed_observation_owner(
+            mission_id=service._mission_id, kind=KINDS[family], identity=identity,
+            revision=revision, source_project_commit=cut)
+    return None if item is None else deep_thaw(item)
+
+
+def source_from_selector(service: Any, selector: Mapping[str, Any], *, cut: int) -> dict[str, Any] | None:
+    """Called inside a held Core snapshot; exported body is already readable."""
+    family, identity = str(selector["source_family"]), str(selector["identity"])
+    if family not in KINDS:
+        return None
+    record = _record(service, selector, cut)
+    if record is None:
+        return None
+    kind = KINDS[family]
+    revision = record.get("revision")
+    handle = f"{kind}:{identity}" + ("" if revision is None else f"@{revision}")
+    origin = int(record["project_commit"])
+    binding = _scope(service, service._store.read_observation_cut(cut_project_commit=origin))
+    metadata: dict[str, Any] = {"project_id": service.project_id,
+        "root_identity": binding["root_identity"], "source_handle": handle,
+        "source_family": family, "source_binding": binding}
+    qualifications: list[str] = []
+    availability = "available"
+    text = ""
+    if kind == "capture-artifact":
+        capture_id, _, ordinal_text = identity.rpartition("#")
+        ordinal = int(ordinal_text)
+        capture = service._store.read_raw_capture(capture_id)
+        if capture["record"]["mission_id"] != service._mission_id:
+            return None
+        artifact = next((item for item in capture["artifacts"] if item["ordinal"] == ordinal), None)
+        if artifact is None:
+            raise WorkspaceIntegrityError("retained capture artifact disappeared")
+        original: dict[str, Any] = {"sha256": artifact["blob_sha256"],
+            "relative_path": cas_relative_path(artifact["blob_sha256"]),
+            "locator": handle, "media_type": "application/octet-stream"}
+        metadata["capture_handle"] = handle
+        title = str(artifact["logical_name"])
+        try:
+            descriptor, raw = service._store.read_raw_capture_artifact_bytes(
+                cas=service._cas, mission_id=service._mission_id, capture_id=capture_id,
+                artifact_ordinal=ordinal)
+            original["media_type"] = descriptor["media_type"]
+            original["encoding"] = descriptor["encoding"]
+            if _digest(raw) != original["sha256"]:
+                raise WorkspaceIntegrityError("capture body differs from exact artifact digest")
+            if original["media_type"] == "application/pdf":
+                availability = "partial"
+                qualifications.append("original_pdf_requires_source_linked_extraction")
+            else:
+                try:
+                    encoding = descriptor["encoding"] or "utf-8"
+                    text = raw.decode(encoding)
+                    if text.encode(encoding) != raw:
+                        raise UnicodeError("source encoding is not lossless")
+                except (UnicodeError, LookupError):
+                    availability = "partial"
+                    qualifications.append("original_bytes_available_text_extraction_unavailable")
+        except RawCaptureArtifactUnavailableError as exc:
+            availability = {"security_disposed": "disposed", "quarantined": "quarantined"}.get(str(exc.disposition), "unavailable")
+            qualifications.append("current_custody_" + str(exc.disposition))
+        representation = "captured_text"
+    else:
+        item = _exact_read(service, handle, source_project_commit=cut)
+        if item["status"] == "not_found":
+            return None
+        metadata["owner_handle"] = handle
+        metadata["payload_sha256"] = record["payload_digest"]
+        title = identity
+        if item["status"] == "readable":
+            text = item["readable_content"]
+        else:
+            availability = "unavailable"
+            qualifications.append(str(item["reason"]))
+        original = {"sha256": _digest(text.encode("utf-8")), "media_type": "application/json",
+                    "encoding": "utf-8", "locator": handle,
+                    "meaning": "exact_authorized_semantic_projection_not_private_owner_payload"}
+        representation = "semantic_owner_projection"
+    metadata["qualifications"] = qualifications
+    return {"source_id": source_identity(binding, handle), "work_id": source_identity(binding, handle, work=True),
+            "version": original["sha256"] if revision is None else str(revision),
+            "title": title, "corpus": "internal", "mission_id": service._mission_id,
+            "source_commit": origin, "original": original, "metadata": metadata,
+            "availability": availability, "relations": [],
+            "passages": text_passages(text, representation=representation)}
+
+
+def _current(service: Any, source: Mapping[str, Any], cut: int) -> bool:
+    handle = source["metadata"]["source_handle"]
+    kind, identity, revision = service._parse_retrieval_id(handle)
+    if kind == "capture-artifact":
+        return True
+    current = _owner(service, kind, identity, None, source_project_commit=cut)
+    return current is not None and current["reference"]["revision"] == revision
+
+
+def _private_directory(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink() or path.stat().st_mode & 0o077:
+        raise ValueError("feed state directory must be private and not a symlink")
+
+
+@contextmanager
+def _state_lock(path: Path):
+    _private_directory(path.parent)
+    fd = os.open(path.with_suffix(path.suffix + ".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a+b") as stream:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def _save(path: Path, value: Mapping[str, Any]) -> None:
+    temporary = path.with_name(path.name + f".{os.getpid()}.pending")
+    raw = canonical_json_bytes(value) + b"\n"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _ack(sink: Callable[[dict[str, Any]], Mapping[str, Any]], request: dict[str, Any],
+         expected_index_id: str | None = None) -> Mapping[str, Any]:
+    response = sink(request)
+    if not isinstance(response, Mapping) or response.get("status") != "ok":
+        raise RuntimeError("discovery sink did not acknowledge the exact operation; feed cursor preserved")
+    if expected_index_id is not None and response.get("index_id") != expected_index_id:
+        raise RuntimeError("discovery index incarnation changed; feed cursor preserved")
+    return response
+
+
+def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, Any]], Mapping[str, Any]],
+                 page_size: int = 64, prepare_original: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+                 stop_requested: Callable[[], bool] = lambda: False) -> dict[str, Any]:
+    """Commit one resumable indexing page, never one scientific transaction.
+
+    Stop between calls on SIGTERM/SIGINT. A failed/stopped call replays at most
+    this page; the engine acknowledges idempotent source/current operations.
+    The caller owns process signals, source runtime binding and complete-run
+    progress logs. This function makes no query-time indexing side effect.
+    """
+    state_path = Path(state_path)
+    if not state_path.is_absolute() or state_path.is_symlink() or type(page_size) is not int or not 1 <= page_size <= 1000:
+        raise ValueError("feed requires an exact private absolute state path and page size 1..1000")
+    with _state_lock(state_path):
+        state = json.loads(state_path.read_text()) if state_path.exists() else None
+        index_id = _ack(sink, {"operation": "status"}).get("index_id")
+        if not isinstance(index_id, str) or not index_id:
+            raise RuntimeError("discovery sink did not identify its index incarnation")
+        with service._store.direct_recovery_read_scope():
+            observed = _scope(service, service._store.read_observation_cut())
+            identity = {key: observed[key] for key in ("project_id", "mission_id", "root_identity")}
+            if state is not None and (state.get("schema_version") != SCHEMA or state.get("identity") != identity
+                                      or state.get("recipe") != RECIPE or state.get("index_id") != index_id):
+                raise ValueError("feed state belongs to another source incarnation or extraction recipe")
+            if state is None:
+                state = {"schema_version": SCHEMA, "recipe": RECIPE, "identity": identity, "index_id": index_id,
+                         "completed_binding": None, "run": {"binding": observed, "phase": "owners", "after": None},
+                         "sources_processed": 0, "pages_committed": 0}
+            if state["run"] is None:
+                completed = state["completed_binding"]
+                verified = _scope(service, service._store.read_observation_cut(cut_project_commit=completed["project_commit"]))
+                if verified != completed:
+                    raise WorkspaceIntegrityError("feed completed source cut changed")
+                if completed["project_commit"] == observed["project_commit"]:
+                    return {"state": "current", "complete": True, "source_binding": completed,
+                            "sources_processed": state["sources_processed"], "pages_committed": state["pages_committed"]}
+                state["run"] = {"binding": observed, "phase": "delta", "after": completed["project_commit"]}
+            run = state["run"]
+            cut = run["binding"]["project_commit"]
+            if _scope(service, service._store.read_observation_cut(cut_project_commit=cut)) != run["binding"]:
+                raise WorkspaceIntegrityError("feed in-progress source cut changed")
+            selectors: list[Mapping[str, Any]] = []
+            if run["phase"] == "owners":
+                batch = service._store.read_owner_content_inventory_page(
+                    mission_id=service._mission_id, projection_variant="root", kinds=OWNER_KINDS,
+                    source_project_commit=cut, revision_scope="retained_history", after=run["after"], page_size=page_size)
+                for item in batch["items"]:
+                    ref = item["reference"]
+                    selectors.append({"source_family": FAMILIES[ref["kind"]], "identity": ref["identity"], "revision": ref["revision"]})
+                next_run = {**run, "after": deep_thaw(batch["next_after"])} if batch["has_more"] else {**run, "phase": "captures", "after": None}
+            elif run["phase"] == "captures":
+                batch = service._store.read_retained_history_page(source_families=("capture_artifacts",),
+                    cut_project_commit=cut, after=run["after"], limit=page_size)
+                selectors = list(batch["records"])
+                next_run = {**run, "after": deep_thaw(batch["next_after"])} if batch["next_after"] is not None else None
+            elif run["phase"] == "delta":
+                batch = service._store.read_discovery_change_page(mission_id=service._mission_id,
+                    after_project_commit=run["after"], cut_project_commit=cut, limit=page_size)
+                selectors = [selector for entry in batch["entries"] for selector in entry["selectors"]]
+                next_run = {**run, "after": batch["next_after"]} if batch["next_after"] is not None else None
+            else:
+                raise ValueError("unknown internal feed phase")
+            # Duplicate selectors within one changed-commit page need one exact
+            # export. Different revisions never collapse into today's head.
+            unique = {(item["source_family"], item["identity"], item.get("revision")): item for item in selectors}
+            sources = []
+            membership = []
+            for selector in unique.values():
+                source = source_from_selector(service, selector, cut=cut)
+                if source is None:
+                    continue
+                sources.append(source)
+                membership.append({"operation": "set_source_current", "source_id": source["source_id"],
+                                   "project_commit": cut, "current": _current(service, source, cut)})
+            if run["phase"] == "delta":
+                for entry in batch["entries"]:
+                    for selection in entry["membership"]:
+                        for revision, current in ((selection["previous_revision"], False), (selection["revision"], True)):
+                            if revision is None:
+                                continue
+                            handle = f"{selection['kind']}:{selection['identity']}@{revision}"
+                            # Identity may belong to a different Mission. The
+                            # exact read rejects it before an index mutation.
+                            owner = _owner(service, selection["kind"], selection["identity"], revision, source_project_commit=cut)
+                            if owner is not None:
+                                membership.append({"operation": "set_source_current", "source_id": source_identity(observed, handle),
+                                                   "project_commit": entry["project_commit"], "current": current})
+        # Persist the selected source cut before the first effect, including
+        # first-page lost replies. Later source changes cannot redefine a retry.
+        _save(state_path, state)
+        for source in sources:
+            if stop_requested():
+                raise FeedStopped("stopped before next source; resume this exact page")
+            if prepare_original is not None and source["availability"] == "partial" and not source["passages"]:
+                source = prepare_original(source)
+            _ack(sink, {"operation": "ingest_source", "source": source}, index_id)
+        for request in membership:
+            if stop_requested():
+                raise FeedStopped("stopped before next membership update; resume this exact page")
+            _ack(sink, request, index_id)
+        if next_run is None:
+            _ack(sink, {"operation": "set_coverage", "scope": "internal:" + _digest(canonical_json_bytes(identity)),
+                       "coverage": {"corpus": "internal", **run["binding"], "indexed_project_commit": cut,
+                                    "source_security": "rechecked_by_core_on_every_read",
+                                    "extraction_completeness": "per_source_qualified", "recipe": RECIPE}}, index_id)
+            state["completed_binding"] = run["binding"]
+        state["run"] = next_run
+        state["sources_processed"] += len(sources)
+        state["pages_committed"] += 1
+        state["updated_at"] = datetime.now(timezone.utc).isoformat()
+        _save(state_path, state)
+        return {"state": "complete" if next_run is None else "progress", "complete": next_run is None,
+                "source_binding": run["binding"], "phase": run["phase"],
+                "sources_in_page": len(sources), "sources_processed": state["sources_processed"],
+                "pages_committed": state["pages_committed"], "next": next_run}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Explicit admin feed; never launched by a search or Mission write."""
+    import argparse
+    import signal
+    import socket
+    import sys
+    from .mission_interface import MissionInterface
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("usage", "run"))
+    parser.add_argument("--workspace-root", type=Path)
+    parser.add_argument("--project-id")
+    parser.add_argument("--mission-id")
+    parser.add_argument("--source-mode", choices=("ordinary_read", "sealed_read"))
+    parser.add_argument("--canonical-root", type=Path)
+    parser.add_argument("--admin-socket", type=Path)
+    parser.add_argument("--state", type=Path)
+    parser.add_argument("--progress-log", type=Path)
+    parser.add_argument("--page-size", type=int, default=64)
+    parser.add_argument("--max-pages", type=int)
+    parser.add_argument("--format", choices=("text", "json"), default="text")
+    args = parser.parse_args(argv)
+    usage = {"tool": "research_core.discovery_feed", "source_reads": "authenticated Core readers; no writer",
+             "index_effects": "source ingestion, current membership and completed-cut coverage through the separate admin socket",
+             "commands": {"usage": "read this contract", "run": "resume one selected bootstrap or commit-incremental catch-up"},
+             "required": ["workspace-root", "project-id", "mission-id", "source-mode", "admin-socket", "state", "progress-log"],
+             "signals": "SIGINT/SIGTERM stop between acknowledged operations; durable exact page replays idempotently",
+             "recovery": "rerun identical source/index/state binding; changed source incarnation or index identity refuses resume",
+             "qualification": "signal latency and corpus-scale duration require actual staging evidence; this contract does not claim them"}
+    if args.operation == "usage":
+        print(json.dumps(usage, indent=2))
+        return 0
+    required = ("workspace_root", "project_id", "mission_id", "source_mode", "admin_socket", "state", "progress_log")
+    if any(getattr(args, key) is None for key in required):
+        parser.error("run requires " + ", ".join("--" + key.replace("_", "-") for key in required))
+    if args.max_pages is not None and args.max_pages < 1:
+        parser.error("--max-pages must be positive when explicitly selected")
+    if any(not getattr(args, key).is_absolute() for key in ("workspace_root", "admin_socket", "state", "progress_log")):
+        parser.error("all selected paths must be absolute")
+    if args.source_mode == "sealed_read" and args.canonical_root is None:
+        parser.error("sealed reads require the exact --canonical-root")
+    if args.source_mode == "ordinary_read" and args.canonical_root is not None:
+        parser.error("--canonical-root applies only to sealed reads")
+    _private_directory(args.progress_log.parent)
+    stopped = False
+
+    def stop(_signum: int, _frame: Any) -> None:
+        nonlocal stopped
+        stopped = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    service = (MissionInterface.open_sealed_read_only(args.workspace_root, args.project_id, args.mission_id,
+               canonical_repo_root=args.canonical_root) if args.source_mode == "sealed_read" else
+               MissionInterface.open(args.workspace_root, args.project_id, args.mission_id))
+    log_fd = os.open(args.progress_log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(log_fd, "a", encoding="utf-8") as log, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.connect(str(args.admin_socket))
+        with connection.makefile("rwb") as channel:
+            sequence = 0
+
+            def sink(request: dict[str, Any]) -> Mapping[str, Any]:
+                nonlocal sequence
+                sequence += 1
+                request = {**request, "id": f"internal-feed-{os.getpid()}-{sequence}"}
+                channel.write(canonical_json_bytes(request) + b"\n")
+                channel.flush()
+                response = json.loads(channel.readline())
+                if response.get("id") != request["id"]:
+                    raise RuntimeError("discovery sink response belongs to another operation")
+                return response
+
+            def prepare(source: dict[str, Any]) -> dict[str, Any]:
+                result = _ack(sink, {"operation": "prepare_original", "source": source, "ocr": True})
+                prepared = result["source"]
+                if (prepared["source_id"] != source["source_id"] or prepared["original"] != source["original"]
+                    or prepared["metadata"].get("source_handle") != source["metadata"]["source_handle"]):
+                    raise RuntimeError("original extraction changed the source identity")
+                return prepared
+
+            def report(value: Mapping[str, Any]) -> None:
+                event = {"timestamp": datetime.now(timezone.utc).isoformat(), **value}
+                log.write(json.dumps(event, sort_keys=True) + "\n")
+                log.flush()
+                if args.format == "json":
+                    print(json.dumps(event, sort_keys=True), flush=True)
+                else:
+                    print(f"{event.get('state')}: pages={event.get('pages_committed', '?')} sources={event.get('sources_processed', '?')}", flush=True)
+
+            pages = 0
+            try:
+                while not stopped and (args.max_pages is None or pages < args.max_pages):
+                    result = advance_feed(service, state_path=args.state, sink=sink, page_size=args.page_size,
+                                          prepare_original=prepare, stop_requested=lambda: stopped)
+                    pages += 1
+                    report(result)
+                    if result["complete"]:
+                        return 0
+                report({"state": "stopped" if stopped else "bounded_page_selection_complete", "complete": False})
+                return 0
+            except FeedStopped:
+                report({"state": "stopped", "complete": False, "recovery": "resume the unchanged exact page"})
+                return 0
+            except Exception as exc:
+                report({"state": "failed", "complete": False, "error_type": type(exc).__name__,
+                        "recovery": "inspect retained source/index state; unacknowledged page remains unadvanced"})
+                print(str(exc), file=sys.stderr)
+                return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -44,11 +44,54 @@ This is the executive's own scientific grounding, not a required Scout/Historian
 
 ## Discover by mathematical contribution
 
+The [shared-source discovery extension](../Contracts.md#shared-mathematical-source-discovery)
+has a staging implementation; use only modes actually advertised by the selected
+reader's `usage`. Where available, `discover` selects literal, description or
+combined matching; `source_read` follows exact passage/context, original identity
+or page-image selections; `discovery_status` exposes configured coverage.
+Existing `search` still covers owner fields and Capture metadata, not raw bodies.
+Local acquired literature is not automatically a Mission-visible source. Keep
+match basis, original/version, known notices and extraction/coverage limitations
+attached to the read. A fragment may need adjacent passages to recover its
+complete statement. These capabilities complement the scientific work below;
+they do not establish that a suggested connection holds.
+
 Ask what a contribution changes: a reusable property, stronger hypothesis treatment, missing ingredient, normalization, domain, estimate, witness, consumer obligation, or incompatibility. Explore relevant source families and alternative mathematical descriptions, including retained material not already linked to the current lineage. You need not know the exact historical counterpart before beginning a useful contribution-driven search. A duplicate result or unchanged capability supplies no record duty merely because it was rediscovered.
 
 Lexical similarity is a lead, not compatibility. An exhausted query is not an archive-wide absence proof. Preserve exact source identity, read cut, omitted fields or pages, and coverage boundary where they affect the conclusion. Distinguish a stored argument's actual result from its title, author's interpretation, present selection status, and a later strengthened version. A rejected branch may retain a valid ingredient; a formerly promising branch may still have its exact obstruction.
 
 For example, a new estimate might remove a specific endpoint restriction in an old transform argument without meeting a separate Jensen or zero-counting requirement. Search and read the relevant old argument and consumer, test the exact bridge, and retain the improved endpoint result even if the complete program still fails. Do not announce a revived RH proof from a shared phrase or dismiss the improvement because it is not a complete proof. This is an illustration, not a claim about the current Mission or a mandated research program.
+
+### Read original page images
+
+Use the supplied shared reader's actual usage to select `source_read` with an
+exact returned handle, `representation:"page_image"` and one-based physical PDF
+`page_number`. Preserve the source SHA, physical page number, `context_id` and
+rendered-image SHA. A PDF page may contain a cover or neighboring article;
+rendering that page does not classify an article-only mathematical span.
+
+In native code-mode, a successful exact page-image result is one string with
+three newline-separated entries: reader metadata JSON, `{page_image: ...}`
+attribution JSON, and a PNG data URI. Given that exact `pageResult`, forward it
+through the supplied helpers:
+
+```javascript
+const parts = pageResult.split("\n");
+if (parts.length !== 3 || JSON.parse(parts[1]).page_image?.mime_type !== "image/png"
+    || !parts[2].startsWith("data:image/png;base64,")) {
+  throw new Error("Expected the exact source page-image result");
+}
+text(parts[0]);
+text(parts[1]);
+image(parts[2], "original");
+```
+
+Keep both metadata entries alongside the image; the first may itself carry a
+normal paged-reader result. Do not text-print the base64 URI or recursively
+search arbitrary research JSON for image-like fields. Ordinary MCP delivery
+instead uses its returned `content[]` text/image blocks; it does not use this
+native string carrier. Unavailable or failed reads remain their actual errors,
+not image payloads.
 
 ## When history must inform a decision
 

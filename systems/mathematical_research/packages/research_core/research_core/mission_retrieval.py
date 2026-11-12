@@ -383,6 +383,9 @@ def _captures(service: Any, facts: Mapping[str, Any], cut: int, checkpoint: Mapp
 
 
 def _normalized(selection: Mapping[str, Any]) -> dict[str, Any]:
+    from .mission_discovery import MODES, normalize
+    if selection["mode"] in MODES:
+        return normalize(selection)
     result = {key: deep_thaw(value) for key, value in selection.items() if key != "cursor"}
     if result["mode"] in HISTORICAL_RETRIEVE_MODES:
         result.setdefault("source_families", list(HISTORICAL_SOURCE_FAMILIES))
@@ -1511,7 +1514,8 @@ def research_retrieve(
         service._store.read_root_retrieval_cut(cut_project_commit=cut)
     query = {key: deep_thaw(value) for key, value in selection.items() if key != "cursor"}
     mode = str(query["mode"])
-    if mode == "search":
+    from .mission_discovery import MODES as DISCOVERY_MODES
+    if mode == "search" or mode in DISCOVERY_MODES:
         query = _normalized(query)
     elif mode in HISTORICAL_RETRIEVE_MODES:
         query = _normalized(query)
@@ -1534,7 +1538,10 @@ def research_retrieve(
             continuation = decoded["position"]
         except (ValueError, TypeError, KeyError, UnicodeError) as exc:
             _error("research_read_cursor_invalid", "Research continuation no longer matches this exact caller/Epoch/query/cut.")
-    if mode == "read":
+    if mode in DISCOVERY_MODES:
+        from .mission_discovery import retrieve
+        result, continuation = retrieve(service, query, cut=cut, position=continuation)
+    elif mode == "read":
         indexed_cut = cut if service._store.read_metadata()["schema_version"] in {12, 13} else None
         result = {"mode": mode, "purpose": query["purpose"],
                   "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": query},
@@ -1592,6 +1599,16 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                          executive_epoch_id, root_retrieval_cut=cut_profile))
         if authority is None:
             _error("executive_epoch_unavailable", "No current Executive Epoch authorizes retrieval.")
+        from .mission_discovery import MODES as DISCOVERY_MODES
+        if mode in DISCOVERY_MODES:
+            if key is None:
+                _error("mission_retrieval_context_required", "Source discovery requires its private Host query context.")
+            caller = ({"participant_binding": deep_thaw(authority.binding)}
+                      if participant_authority is not None else
+                      {"epoch_id": authority.executive_epoch_id, "root_thread_id": authority.goal_thread_id})
+            result, _ = research_retrieve(service, selection, caller={"root_reader": caller},
+                                         research_query_context={"cursor_mac_key": key})
+            return result
         if mode == "publication_result":
             result = service._store.read_scientific_publication_result(
                 mission_id=service._mission_id, command_id=str(selection["command_id"]),
