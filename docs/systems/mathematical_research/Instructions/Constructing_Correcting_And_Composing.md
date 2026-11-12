@@ -8,7 +8,9 @@ Choose work for what it can establish or discriminate in the Mission and current
 
 Explore alternative decompositions and representations before or after a favored route fails when they can reveal useful structure. A failed first attempt does not prove that the question is ill-posed; a fashionable route does not justify ignoring a better one. Match exploration to the question's importance, uncertainty, and expected information. Do not turn a narrow requested calculation into unbounded exploration or stop useful exploration merely because an initial template has been filled.
 
-Keep speculative possibilities available as speculation. Strengthen them through an actual derivation, discriminating instance, or appropriately scoped computation. Distinguish constructing an example, proving existence, proving a universal statement, and exhibiting an effective or uniform procedure. An analogy can suggest a bridge without supplying it. Numerical support for finitely many instances does not establish an unbounded claim, and a counterexample refutes only a statement whose actual hypotheses it satisfies.
+Keep speculative possibilities available as speculation. Strengthen them through an actual derivation, discriminating instance, or appropriately scoped computation. Distinguish constructing an example, proving existence, proving a universal statement, and exhibiting an effective or uniform procedure. Numerical support for finitely many instances does not establish an unbounded claim.
+
+Actively use precisely specified comparison cases when they can materially clarify which structure supports a proposed mechanism, where an inference fails, or what information a reduction loses. Use them in developing and refining ideas as well as checking arguments. Distinguish an actual counterexample from a suggestive analogy, and carry each conclusion only as far as its hypotheses justify.
 
 ## Preserve proof obligations and useful reach
 
