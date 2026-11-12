@@ -23,17 +23,28 @@ Ground a substantive conclusion in its real mathematical objects, definitions, h
 
 ## Accumulate usable mathematics
 
-Apply the [cumulative research method](../Research_Method.md): prior work should
-become usable mathematical resources and understanding, not merely records.
+Use and improve the Mission's shared mathematical understanding through the
+[cumulative research method](../Research_Method.md). Examine what earlier
+arguments and constructions actually make available, including useful structure
+beyond their original purpose or reported outcome. Let current questions guide
+discovery, and let encountered mathematics reveal new questions or approaches.
+Establish the actual conditions and connecting argument before relying on a
+proposed use.
+
 Adaptive decomposition discovers and revises pieces and relationships;
 sustained global reasoning investigates larger mathematical possibilities.
 Neither is subordinate, confined to a role or required to alternate with the
 other. There is no compulsory global-plan/local-execution/synthesis cycle.
 An unformed lead can merit inquiry without a known consumer or proof roadmap;
 give its real mathematical grounds and uncertainty rather than inventing them.
-A warranted attempt may yield no gain. Retain an unexpected useful consequence
-at its own scope without pretending it answers the requested question, and do
-not manufacture novelty or a Strategy change per epoch.
+
+As your work develops or ends, leave its consequential mathematics, useful
+freedoms and limits, corrections and unfinished connections intelligible and
+recoverable through the existing scientific owners within your authority.
+Preserve unexpected useful consequences at their actual scope without
+pretending they answer the requested question. A warranted attempt may yield no
+gain; do not manufacture a contribution, novelty or a Strategy change per epoch,
+compel reuse, or produce redundant records.
 
 Preservation, recognition, understanding, applicability and justified use are
 different achievements, not mandatory record stages. Exact arguments and
