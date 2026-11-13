@@ -455,3 +455,177 @@ fn later_quarantine_does_not_shift_continuation_past_unrelated_sources() {
     assert_eq!(second["items"][0]["source_id"], "source-1");
     assert_eq!(second["next_offset"], 2);
 }
+
+#[test]
+fn population_preserves_original_versions_but_skips_obsolete_extraction_and_internal_records() {
+    use rh_research_discovery::sqlite::Db;
+    let mut f = Fixture::new();
+    let mut original = source("fixed-original", "old extraction");
+    original["original"]["kind"] = json!("acquired_publication");
+    original["original"]["sha256"] = json!(sha256(b"immutable original"));
+    ingest(&mut f.engine, original.clone());
+    original["passages"][0]["text"] = json!("corrected extraction");
+    ingest(&mut f.engine, original.clone());
+    original["original"]["sha256"] = json!(sha256(b"genuinely changed original"));
+    original["passages"][0]["text"] = json!("different original contents");
+    ingest(&mut f.engine, original);
+    let mut dataset = source("dataset:revision:paper", "old table extraction");
+    dataset["original"]["kind"] = json!("dataset");
+    dataset["original"]["dataset_revision"] = json!("dataset-revision");
+    ingest(&mut f.engine, dataset.clone());
+    dataset["original"]["sha256"] = json!(sha256(b"other table same dataset revision"));
+    dataset["passages"][0]["text"] = json!("current table extraction");
+    ingest(&mut f.engine, dataset);
+    let mut internal = source("capture-exact-version", "retained internal mathematics");
+    internal["corpus"] = json!("internal");
+    internal["mission_id"] = json!("mission");
+    internal["source_commit"] = json!(1);
+    internal["metadata"]["project_id"] = json!("project");
+    internal["metadata"]["source_handle"] = json!("capture-artifact:fixture#0");
+    ingest(&mut f.engine, internal);
+    let state = f.engine.execute(json!({"operation":"status"})).unwrap();
+    let prepare = json!({"operation":"population_prepare","population_id":"finite","recipe_id":"recipe","dimensions":2,"index_id":state["index_id"],"snapshot":state["snapshot"],"scope":"external_latest_representations","scan_batch_size":2});
+    let first = f.engine.execute(prepare.clone()).unwrap();
+    assert_eq!(first["phase"], "preparing");
+    assert_eq!(first["scanned_passages"], 2);
+    let mut engine = Engine::open(&f.root.join("index.sqlite"), true).unwrap();
+    let complete = loop {
+        let s = engine.execute(prepare.clone()).unwrap();
+        if s["phase"] != "preparing" {
+            break s;
+        }
+    };
+    assert_eq!(complete["target_texts"], 3);
+    assert_eq!(complete["eligible_passages"], 3);
+    let db = Db::open(&f.root.join("index.sqlite"), false).unwrap();
+    assert_eq!(db.scalar("SELECT COUNT(*) FROM passages", &[]).unwrap(), 6);
+    assert_eq!(
+        db.scalar("SELECT COUNT(*) FROM embedding_pending", &[])
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.scalar(
+            "SELECT COUNT(*) FROM embedding_population_items WHERE text_sha256=?",
+            &[sha256(b"old extraction").into()]
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.scalar(
+            "SELECT COUNT(*) FROM embedding_population_items WHERE text_sha256=?",
+            &[sha256(b"corrected extraction").into()]
+        )
+        .unwrap(),
+        1
+    );
+    let mut future = source("future", "new source after population cut");
+    future["original"]["kind"] = json!("acquired_publication");
+    ingest(&mut engine, future);
+    assert_eq!(engine.execute(prepare.clone()).unwrap()["target_texts"], 3);
+    let mut mismatch = prepare;
+    mismatch["recipe_id"] = json!("other");
+    assert_eq!(
+        engine.execute(mismatch).unwrap_err().code,
+        "population_binding_mismatch"
+    );
+    assert_eq!(
+        db.scalar(
+            "SELECT COUNT(*) FROM embedding_recipes WHERE recipe_id='other'",
+            &[]
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn population_reuses_exact_recipe_vectors_without_claiming_retained_coverage() {
+    let mut f = Fixture::new();
+    let mut s = source("one", "known text");
+    s["original"]["kind"] = json!("acquired_publication");
+    ingest(&mut f.engine, s);
+    f.engine.execute(json!({"operation":"put_embeddings","recipe_id":"known","dimensions":2,"items":[{"text_sha256":sha256(b"known text"),"vector":[1.0,0.0]}]})).unwrap();
+    let status = f.engine.execute(json!({"operation":"status"})).unwrap();
+    let result=f.engine.execute(json!({"operation":"population_prepare","population_id":"cached","recipe_id":"known","dimensions":2,"snapshot":status["snapshot"],"scope":"external_latest_representations","scan_batch_size":10})).unwrap();
+    assert_eq!(result["phase"], "complete");
+    assert_eq!(result["completed_texts"], 1);
+    let readonly = Engine::open(&f.root.join("index.sqlite"), false).unwrap();
+    drop(readonly);
+}
+
+#[test]
+fn population_batch_commits_vectors_and_counters_together_then_resumes() {
+    use rh_research_discovery::embeddings::EmbeddingConfig;
+    let mut f = Fixture::new();
+    for (id, body) in [
+        ("one", "first text"),
+        ("two", "second text"),
+        ("three", "third text"),
+    ] {
+        let mut s = source(id, body);
+        s["original"]["kind"] = json!("acquired_publication");
+        ingest(&mut f.engine, s);
+    }
+    let script = f.root.join("runtime.py");
+    fs::write(&script,r#"import json,sys
+for line in sys.stdin:
+ r=json.loads(line); n=len(r.get('texts',[])); o={'id':r['id'],'status':'ok','recipe_id':'fixture-population','dimensions':2}
+ if r['operation']=='embed': o.update(vectors=[[1.,0.] for _ in range(n)],truncated=[False]*n,token_counts=[3]*n,metrics={'input_tokens':3*n,'padded_tokens':3*n,'inference_seconds':0.01})
+ print(json.dumps(o),flush=True)
+"#).unwrap();
+    let config = EmbeddingConfig {
+        argv: vec!["/usr/bin/python3".into(), script.to_str().unwrap().into()],
+        cwd: f.root.to_str().unwrap().into(),
+        recipe_id: "fixture-population".into(),
+        dimensions: 2,
+        vector_encoding: Default::default(),
+    };
+    f.engine.set_embedding_process(config.clone()).unwrap();
+    let status = f.engine.execute(json!({"operation":"status"})).unwrap();
+    let p=f.engine.execute(json!({"operation":"population_prepare","population_id":"batched","recipe_id":"fixture-population","dimensions":2,"snapshot":status["snapshot"],"scope":"external_latest_representations","scan_batch_size":10})).unwrap();
+    assert_eq!(p["target_texts"], 3);
+    let first = f
+        .engine
+        .execute(json!({"operation":"population_embed","population_id":"batched","batch_size":1}))
+        .unwrap();
+    assert_eq!(first["completed_texts"], 1);
+    assert_eq!(first["remaining_texts"], 2);
+    assert_eq!(first["metrics"]["padded_tokens"], 3);
+    for phase in [
+        "batch_selection_seconds",
+        "embedding_exchange_seconds",
+        "vector_preparation_seconds",
+        "transaction_seconds",
+    ] {
+        assert!(
+            first["engine_metrics"][phase]
+                .as_f64()
+                .is_some_and(|n| n.is_finite() && n >= 0.0)
+        );
+    }
+    let mut resumed = Engine::open(&f.root.join("index.sqlite"), true).unwrap();
+    resumed.set_embedding_process(config).unwrap();
+    let second = resumed
+        .execute(json!({"operation":"population_embed","population_id":"batched","batch_size":2}))
+        .unwrap();
+    assert_eq!(second["phase"], "complete");
+    assert_eq!(second["completed_texts"], 3);
+    let reader =
+        rh_research_discovery::sqlite::Db::open(&f.root.join("index.sqlite"), false).unwrap();
+    assert_eq!(
+        reader
+            .scalar(
+                "SELECT COUNT(*) FROM vectors WHERE recipe_id='fixture-population'",
+                &[]
+            )
+            .unwrap(),
+        3
+    );
+    assert_eq!(reader.scalar("SELECT COUNT(*) FROM embedding_population_items WHERE population_id='batched' AND done=1",&[]).unwrap(),3);
+    let again = resumed
+        .execute(json!({"operation":"population_embed","population_id":"batched","batch_size":2}))
+        .unwrap();
+    assert_eq!(again["completed"], 0);
+}

@@ -21,6 +21,22 @@ path = "src/bin/ingest.rs"
 name = "rh-discovery-scale"
 path = "src/bin/scale.rs"
 
+[[bin]]
+name = "rh-embedding-capacity"
+path = "src/bin/embedding_capacity.rs"
+
+[[bin]]
+name = "rh-embedding-worker"
+path = "src/bin/embedding_worker.rs"
+
+[[bin]]
+name = "rh-embedding-client"
+path = "src/bin/embedding_client.rs"
+
+[[bin]]
+name = "rh-discovery-embed"
+path = "src/bin/embed.rs"
+
 [dependencies]
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.151"

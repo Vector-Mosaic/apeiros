@@ -1,7 +1,10 @@
 //! Derived mathematical discovery. Scientific custody and authorization remain
 //! with Core; this engine never opens a Mission database or admits a claim.
+pub mod embedding_capacity;
+pub mod embedding_worker;
 pub mod embeddings;
 pub mod ingest;
+pub mod population;
 mod search;
 pub mod sqlite;
 
@@ -365,6 +368,15 @@ impl Engine {
             "embed_pending" => {
                 self.mutation()?;
                 self.embed_pending(&request)?
+            }
+            "population_prepare" => {
+                self.mutation()?;
+                self.population_prepare(&request)?
+            }
+            "population_status" => self.population_status(&request)?,
+            "population_embed" => {
+                self.mutation()?;
+                self.population_embed(&request)?
             }
             "set_source_state" => {
                 self.mutation()?;
@@ -867,7 +879,10 @@ pub fn usage() -> Value {
         "output_formats":["text","json"],"side_effects":{"network_access":"none; Unix sockets only","scientific_writes":false},
         "operations":{"status":{},"ingest_source":{"source":"immutable source manifest with source-linked passages"},
             "put_embeddings":{"recipe_id":"exact local recipe","items":"[{text_sha256,vector}]"},
-            "embed_pending":{"recipe_id":"exact configured recipe","batch_size":"actual fitting inference batch"},
+            "embed_pending":{"recipe_id":"exact configured recipe","batch_size":"actual fitting inference batch; legacy all-retained scope"},
+            "population_prepare":{"population_id":"explicit finite computation identity","index_id":"exact index","snapshot":"fixed generation","scope":"external_latest_representations","recipe_id":"exact recipe","dimensions":"exact dimensions","scan_batch_size":"bounded resumable enumeration chunk"},
+            "population_status":{"population_id":"exact finite population"},
+            "population_embed":{"population_id":"prepared population","batch_size":"measured useful same-recipe batch"},
             "set_source_state":{"source_id":"identity","availability":"available|partial|unavailable|quarantined|disposed","notices":"identified relation array"},
             "set_coverage":{"scope":"covered acquisition/mission scope","coverage":"truthful coverage object"},
             "search":{"query":"nonempty mathematical text","matching":"literal|description|combined (default combined)","corpora":"internal|external array (default both)","revision_scope":"retained|current (default retained)","mission_id":"required for internal","project_commit_cut":"required for internal","snapshot":"pinned generation; initial omission selects current","index_id":"exact index identity on continuation","offset":"rank/ordered position","limit":"positive page size default25","candidate_limit":"description/combined candidate procedure default4096","recipe_id":"exact model recipe for description/combined","query_vector":"trusted precomputed query, otherwise configured local runtime"},

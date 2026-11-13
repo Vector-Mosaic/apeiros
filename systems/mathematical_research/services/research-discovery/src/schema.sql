@@ -78,3 +78,29 @@ CREATE TABLE IF NOT EXISTS coverage (
  document TEXT NOT NULL,
  PRIMARY KEY(scope,generation)
 );
+
+-- Explicit finite external populations. This is computation state, not scientific authority.
+CREATE TABLE IF NOT EXISTS embedding_populations (
+ population_id TEXT PRIMARY KEY,
+ recipe_id TEXT NOT NULL REFERENCES embedding_recipes(recipe_id),
+ dimensions INTEGER NOT NULL,
+ snapshot INTEGER NOT NULL,
+ scope TEXT NOT NULL,
+ upper_passage_id INTEGER NOT NULL,
+ cursor INTEGER NOT NULL DEFAULT 0,
+ phase TEXT NOT NULL DEFAULT 'preparing',
+ eligible_passages INTEGER NOT NULL DEFAULT 0,
+ target_texts INTEGER NOT NULL DEFAULT 0,
+ completed_texts INTEGER NOT NULL DEFAULT 0,
+ target_bytes INTEGER NOT NULL DEFAULT 0,
+ completed_bytes INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS embedding_population_items (
+ population_id TEXT NOT NULL REFERENCES embedding_populations(population_id),
+ text_sha256 TEXT NOT NULL,
+ passage_id INTEGER NOT NULL REFERENCES passages(id),
+ text_bytes INTEGER NOT NULL,
+ done INTEGER NOT NULL CHECK(done IN(0,1)),
+ PRIMARY KEY(population_id,text_sha256)
+);
+CREATE INDEX IF NOT EXISTS population_queue ON embedding_population_items(population_id,done,text_bytes,text_sha256);

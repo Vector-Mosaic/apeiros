@@ -228,3 +228,45 @@ logs committed progress and an observed completion estimate, and resumes from an
 atomic cursor. SIGINT/SIGTERM rolls back only the current uncommitted batch.
 Calibrate duration/storage and demonstrate stop/resume before a substantial run;
 query measurements exclude model inference and do not flush shared OS caches.
+
+## Finite external embedding populations
+
+`rh-discovery-embed usage` describes the independently resumable population
+runner. It binds an exact index ID, source generation, recipe and dimensions.
+`external_latest_representations` selects the latest extraction of each exact
+external source/version/original-byte identity at that generation. Dataset table
+origin digests are interpreted within the exact dataset revision, not as new
+publication editions. Different original bytes and versions remain separate.
+This scope never drops or replaces retained records, never selects internal
+research revisions, and never claims all retained extraction history has vectors.
+Search continues to report actual vector coverage at its selected generation.
+
+Preparation enumerates stable passage IDs in bounded committed chunks. Unique
+texts reuse vectors only under the same exact recipe. Population counters and
+vector batches commit together; restart resumes the durable index rather than a
+log-derived guess. The external driver keeps an index-wide exclusive lock and a
+private scheduler checkpoint; its JSONL log records committed preparation,
+throughput, token/padding counts, memory observations, conditional ETA and errors.
+`--prepare-only`, `--status` and explicitly bounded `--max-batches` support
+qualification. Full execution has no default batch-count or throughput ceiling.
+SIGTERM/SIGINT stop the owned transport request and preserve completed batches.
+The largest repeatable unit is the in-flight batch, not the corpus.
+
+A configured local client may connect to an enrolled host GPU worker. It must
+preserve the existing JSONL identity protocol. GPU recipes differ from CPU
+recipes; neither errors nor memory pressure select another recipe, device,
+precision or provider. Only a structured, retryable inference OOM allows the
+runner deliberately to reduce its batch. Model-load OOM, overlength input,
+recipe mismatch and other failures stop with diagnostics. Failed transport calls
+remain failures; a later request starts a new owned client and revalidates the
+pinned runtime identity before inference. Raw scientific bodies and credentials
+are excluded from progress/error records.
+
+Batch usefulness is measured by completed useful tokens per total guest wall
+second, including transport, parsing and the durable index commit. Kernel timing
+remains diagnostic; it does not substitute for completion throughput. The host
+worker exposes its actual configured JSONL extents in trusted response metadata.
+The engine checks exact request serialization and a documented finite-number
+response envelope before inference. A batch that cannot fit is explicitly
+reduced to the transport's fitting size with the same numerical recipe; the
+configured extents are not silently raised or treated as GPU budgets.

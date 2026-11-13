@@ -8,6 +8,9 @@ batch or an error. It never writes scientific state or logs input text.
 from __future__ import annotations
 
 import argparse
+from array import array
+import base64
+from contextlib import nullcontext
 import hashlib
 import importlib.metadata
 import json
@@ -15,16 +18,32 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any, TextIO
 
 
 MODEL_ID = "Qwen/Qwen3-Embedding-8B"
 MODEL_REVISION = "0000000000000000000000000000000000000000"
 DIMENSIONS = 4096
+VECTOR_ENCODINGS = ("json", "f32-le-base64")
 MAX_TOKENS = 32768  # Published embedding context; not the larger base config.
 DEPENDENCIES = {
     "torch": "2.11.0+cpu", "transformers": "5.22.2", "numpy": "2.3.5",
     "tokenizers": "0.23.3", "safetensors": "0.8.0",
+}
+# The CPU recipe is retained verbatim. CUDA is a separately identified numerical
+# recipe; its wheel closure reuses the owned Model Training cu128 foundation.
+CUDA_DEPENDENCIES = {
+    **DEPENDENCIES, "torch": "2.11.0+cu128",
+    "cuda-bindings": "12.9.8", "cuda-pathfinder": "1.8.2", "cuda-toolkit": "12.8.1",
+    "nvidia-cublas-cu12": "12.8.4.1", "nvidia-cuda-cupti-cu12": "12.8.90",
+    "nvidia-cuda-nvrtc-cu12": "12.8.93", "nvidia-cuda-runtime-cu12": "12.8.90",
+    "nvidia-cudnn-cu12": "9.19.0.56", "nvidia-cufft-cu12": "11.3.3.83",
+    "nvidia-cufile-cu12": "1.13.1.3", "nvidia-curand-cu12": "10.3.9.90",
+    "nvidia-cusolver-cu12": "11.7.3.90", "nvidia-cusparse-cu12": "12.5.8.93",
+    "nvidia-cusparselt-cu12": "0.7.1", "nvidia-nccl-cu12": "2.28.9",
+    "nvidia-nvjitlink-cu12": "12.8.93", "nvidia-nvshmem-cu12": "3.4.5",
+    "nvidia-nvtx-cu12": "12.8.90", "triton": "3.6.0",
 }
 QUERY_INSTRUCTION = (
     "Given a mathematical research query, retrieve relevant mathematical results, "
@@ -42,9 +61,9 @@ class EmbeddingError(Exception):
 
 
 def recipe(device: str = "cpu") -> dict[str, Any]:
-    if device != "cpu":
-        raise EmbeddingError("unsupported_device", "This runtime recipe selects CPU.")
-    return {
+    if device not in ("cpu", "cuda"):
+        raise EmbeddingError("unsupported_device", "Select cpu or cuda explicitly; automatic device selection is unavailable.")
+    value = {
         "schema": "rh-mathematical-embedding-v1",
         "model_id": MODEL_ID,
         "model_revision": MODEL_REVISION,
@@ -61,8 +80,19 @@ def recipe(device: str = "cpu") -> dict[str, Any]:
         "device": device,
         "attention_implementation": "sdpa",
         "truncation": "reject",
-        "libraries": DEPENDENCIES.copy(),
+        "libraries": (DEPENDENCIES if device == "cpu" else CUDA_DEPENDENCIES).copy(),
     }
+    if device == "cuda":
+        value["cuda_policy"] = {
+            "runtime": "12.8", "compute_capability": [12, 0],
+            "logical_device": "cuda:0",
+            "matmul_fp32_precision": "ieee",
+            "bf16_reduced_precision_reduction": False,
+            "math_sdpa_reduced_precision_reduction": False,
+            "sdpa_backends": ["FLASH_ATTENTION", "EFFICIENT_ATTENTION", "CUDNN_ATTENTION", "MATH"],
+            "sdpa_priority": "pinned_library_default",
+        }
+    return value
 
 
 def recipe_id(value: dict[str, Any]) -> str:
@@ -118,19 +148,65 @@ def pool_and_normalize(hidden: Any, attention_mask: Any, torch: Any) -> Any:
     return vectors / norms
 
 
-class LocalModel:
-    def __init__(self, model_dir: Path) -> None:
-        self.model_dir = model_dir
-        self.loaded = False
+def configure_cuda(torch: Any) -> dict[str, Any]:
+    """Check the selected CUDA boundary before loading any model weights."""
+    if torch.version.cuda != "12.8":
+        raise EmbeddingError("cuda_runtime_mismatch", "The loaded torch CUDA runtime differs from the pinned recipe.", expected="12.8", actual=torch.version.cuda)
+    if not torch.cuda.is_available():
+        raise EmbeddingError("cuda_unavailable", "The explicitly selected CUDA device is unavailable; CPU fallback is forbidden.")
+    torch.cuda.set_device(0)
+    capability = list(torch.cuda.get_device_capability(0))
+    if capability != [12, 0]:
+        raise EmbeddingError("cuda_device_mismatch", "The admitted device architecture differs from the CUDA recipe.", expected=[12, 0], actual=capability)
+    if not torch.cuda.is_bf16_supported(including_emulation=False):
+        raise EmbeddingError("cuda_dtype_unavailable", "The selected CUDA device does not support native BF16.")
+    torch.backends.cuda.matmul.fp32_precision = "ieee"
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+    torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp(False)
+    verify_cuda_precision(torch)
+    properties = torch.cuda.get_device_properties(0)
+    return {"logical_device": "cuda:0", "name": properties.name,
+            "compute_capability": capability, "total_memory_bytes": properties.total_memory,
+            "torch_cuda": torch.version.cuda,
+            "compiled_architectures": torch.cuda.get_arch_list()}
 
-    def load(self) -> None:
-        if self.loaded:
+
+def verify_cuda_precision(torch: Any) -> None:
+    if (torch.backends.cuda.matmul.fp32_precision != "ieee"
+            or torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+            or torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed()):
+        raise EmbeddingError("cuda_precision_mismatch", "CUDA precision controls do not match the pinned recipe.")
+
+
+def cuda_memory(torch: Any) -> dict[str, int]:
+    free, total = torch.cuda.mem_get_info(0)
+    return {"allocated_bytes": torch.cuda.memory_allocated(0),
+            "reserved_bytes": torch.cuda.memory_reserved(0),
+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(0),
+            "free_bytes": free, "total_bytes": total}
+
+
+def input_metrics(counts: list[int]) -> dict[str, int]:
+    return {"input_tokens": sum(counts), "padded_tokens": len(counts) * max(counts)}
+
+
+class LocalModel:
+    def __init__(self, model_dir: Path, device: str = "cpu") -> None:
+        self.model_dir = model_dir
+        self.recipe = recipe(device)
+        self.device = device
+        self.loaded = False
+        self.loaded_device = None
+        self.last_metrics: dict[str, Any] = {}
+
+    def load_tokenizer(self) -> None:
+        if hasattr(self, "tokenizer"):
             return
         # Set before importing either library; every loader also requires local files.
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
         os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-        for name, expected in DEPENDENCIES.items():
+        for name, expected in self.recipe["libraries"].items():
             try:
                 actual = importlib.metadata.version(name)
             except importlib.metadata.PackageNotFoundError as exc:
@@ -138,41 +214,162 @@ class LocalModel:
             if actual != expected:
                 raise EmbeddingError("runtime_mismatch", "An inference dependency differs from the pinned recipe.", library=name, expected=expected, actual=actual)
         verify_model_files(self.model_dir)
-        import torch
-        from transformers import AutoModel, AutoTokenizer
-
-        torch.set_num_threads(len(os.sched_getaffinity(0)))
-        self.torch = torch
+        from transformers import AutoTokenizer
         self.tokenizer = AutoTokenizer.from_pretrained(
             str(self.model_dir), local_files_only=True, trust_remote_code=False, padding_side="left"
         )
+
+    def load(self) -> None:
+        if self.loaded:
+            return
+        self.load_tokenizer()
+        import torch
+        from transformers import AutoModel
+
+        torch.set_num_threads(len(os.sched_getaffinity(0)))
+        self.torch = torch
+        if self.device == "cuda":
+            self.loaded_device = configure_cuda(torch)
         self.model = AutoModel.from_pretrained(
             str(self.model_dir), local_files_only=True, trust_remote_code=False,
             use_safetensors=True, dtype=torch.bfloat16, attn_implementation="sdpa",
-        ).to("cpu").eval()
+        ).to("cuda:0" if self.device == "cuda" else "cpu").eval()
         if self.model.config.hidden_size != DIMENSIONS:
             raise EmbeddingError("model_dimensions_mismatch", "The model dimensions differ from the pinned recipe.")
+        if self.device == "cuda":
+            for parameter in self.model.parameters():
+                if parameter.device != torch.device("cuda:0") or parameter.dtype != torch.bfloat16:
+                    raise EmbeddingError("cuda_model_mismatch", "Model parameters do not reside on the selected CUDA device in BF16.")
         self.loaded = True
 
-    def embed(self, texts: list[str]) -> tuple[list[list[float]], list[int]]:
-        self.load()
+    def encode(self, texts: list[str]) -> tuple[Any, list[int]]:
+        self.load_tokenizer()
         encoded = self.tokenizer(texts, padding=False, truncation=False, add_special_tokens=True)
         token_counts = [len(ids) for ids in encoded["input_ids"]]
         too_long = [i for i, count in enumerate(token_counts) if count > MAX_TOKENS]
         if too_long:
             raise EmbeddingError("input_too_long", "Input exceeds the embedding context; no text was truncated or inferred.", indices=too_long, token_counts=token_counts, max_tokens=MAX_TOKENS)
+        return encoded, token_counts
+
+    def tokenize(self, texts: list[str]) -> list[int]:
+        started = time.perf_counter()
+        _, counts = self.encode(texts)
+        elapsed = time.perf_counter() - started
+        self.last_metrics = {**input_metrics(counts), "tokenization_seconds": elapsed, "total_seconds": elapsed}
+        return counts
+
+    def embed(self, texts: list[str]) -> tuple[Any, list[int]]:
+        started = time.perf_counter()
+        encoded, counts = self.encode(texts)
+        tokenized = time.perf_counter()
+        phase = "model_load"
+        try:
+            self.load()
+            if self.device == "cuda":
+                verify_cuda_precision(self.torch)
+                self.torch.cuda.synchronize(0)
+                self.torch.cuda.reset_peak_memory_stats(0)
+            loaded = time.perf_counter()
+            phase = "inference"
+            vectors = self.infer(encoded)
+            finished = time.perf_counter()
+            self.last_metrics = {**input_metrics(counts), "tokenization_seconds": tokenized - started,
+                                 "model_load_seconds": loaded - tokenized, "inference_seconds": finished - loaded,
+                                 "total_seconds": finished - started}
+            if self.device == "cuda":
+                self.last_metrics["cuda_memory"] = cuda_memory(self.torch)
+            return vectors, counts
+        except Exception as exc:
+            # No exception text is reflected. OOM is actionable pressure, not
+            # permission to switch model/dtype/device or retry invisibly.
+            if (self.device == "cuda" and hasattr(self, "torch")
+                    and isinstance(exc, self.torch.cuda.OutOfMemoryError)):
+                exc.__traceback__ = None
+                if phase == "model_load":
+                    self.model = None
+                self.torch.cuda.empty_cache()
+                raise EmbeddingError("cuda_out_of_memory", "CUDA could not fit this request; no partial vectors or CPU fallback were returned.",
+                                     phase=phase, token_counts=counts, padded_tokens=input_metrics(counts)["padded_tokens"],
+                                     retryable=phase == "inference", cuda_memory=cuda_memory(self.torch)) from None
+            raise
+
+    def infer(self, encoded: Any) -> Any:
+        """Keep batch tensors local to release failed-forward allocations."""
         inputs = self.tokenizer.pad(encoded, padding=True, return_tensors="pt")
-        with self.torch.inference_mode():
+        attention_context = nullcontext()
+        if self.device == "cuda":
+            inputs = {name: tensor.to("cuda:0") for name, tensor in inputs.items()}
+            from torch.nn.attention import SDPBackend, sdpa_kernel
+            attention_context = sdpa_kernel([getattr(SDPBackend, name) for name in self.recipe["cuda_policy"]["sdpa_backends"]])
+        with self.torch.inference_mode(), attention_context:
             output = self.model(**inputs, use_cache=False)
+            if self.device == "cuda" and (output.last_hidden_state.device != self.torch.device("cuda:0")
+                                           or output.last_hidden_state.dtype != self.torch.bfloat16):
+                raise EmbeddingError("cuda_output_mismatch", "Inference output differs from the selected CUDA device or BF16 dtype.")
             vectors = pool_and_normalize(output.last_hidden_state, inputs["attention_mask"], self.torch)
-        return vectors.cpu().tolist(), token_counts
+            # Retain the already-computed float32 values. Representation is
+            # selected later; compact callers never allocate Python float lists.
+            result = vectors.cpu()
+        if self.device == "cuda":
+            self.torch.cuda.synchronize(0)
+        return result
+
+
+def _validate_vector_lists(vectors: list[list[float]], count: int, dimensions: int) -> None:
+    if len(vectors) != count:
+        raise EmbeddingError("invalid_vectors", "Inference output count does not match the request.")
+    for vector in vectors:
+        if len(vector) != dimensions or any(not math.isfinite(x) for x in vector):
+            raise EmbeddingError("invalid_vectors", "Inference output has wrong dimensions or nonfinite values.")
+        if abs(sum(x * x for x in vector) - 1.0) > 1e-4:
+            raise EmbeddingError("invalid_vectors", "Inference output is not normalized.")
+
+
+def serialize_vectors(vectors: Any, count: int, dimensions: int, encoding: str) -> dict[str, Any]:
+    """Represent the same CPU float32 values; never recompute or renormalize.
+
+    The numerical backend returns its normalized CPU tensor. List support keeps
+    existing owned fixtures/backends and the array wire behavior intact.
+    """
+    if encoding not in VECTOR_ENCODINGS:
+        raise EmbeddingError("unsupported_vector_encoding", "Select json or f32-le-base64 explicitly; no transport fallback is available.")
+    if encoding == "json":
+        rows = vectors if isinstance(vectors, list) else vectors.tolist()
+        _validate_vector_lists(rows, count, dimensions)
+        return {"vector_encoding": "json", "vectors": rows}
+    if isinstance(vectors, list):
+        _validate_vector_lists(vectors, count, dimensions)
+        values = array("f", (value for row in vectors for value in row))
+        if values.itemsize != 4:
+            raise EmbeddingError("unsupported_float_layout", "Compact vectors require IEEE754 float32 storage.")
+        if sys.byteorder != "little":
+            values.byteswap()
+        payload = values.tobytes()
+    else:
+        import numpy as np
+        import torch
+        if not isinstance(vectors, torch.Tensor) or vectors.dtype != torch.float32 or vectors.device.type != "cpu":
+            raise EmbeddingError("invalid_vectors", "Compact output requires the computed CPU float32 tensor.")
+        values = vectors.detach().numpy()
+        if values.shape != (count, dimensions) or not np.isfinite(values).all():
+            raise EmbeddingError("invalid_vectors", "Inference output has wrong dimensions or nonfinite values.")
+        # Validation only: float64 squared norms do not alter the float32 data.
+        squared_norms = np.square(values.astype(np.float64)).sum(axis=1)
+        if np.any(np.abs(squared_norms - 1.0) > 1e-4):
+            raise EmbeddingError("invalid_vectors", "Inference output is not normalized.")
+        payload = values.astype("<f4", copy=False).tobytes(order="C")
+    expected = count * dimensions * 4
+    if len(payload) != expected:
+        raise EmbeddingError("invalid_vectors", "Compact vector byte extent differs from count and dimensions.")
+    return {"vector_encoding": "f32-le-base64", "vector_count": count, "vector_bytes": expected,
+            "vectors_base64": base64.b64encode(payload).decode("ascii")}
 
 
 class Runtime:
-    def __init__(self, model_dir: Path, backend: Any | None = None) -> None:
-        self.recipe = recipe()
+    def __init__(self, model_dir: Path, backend: Any | None = None, device: str = "cpu") -> None:
+        self.recipe = recipe(device)
         self.recipe_id = recipe_id(self.recipe)
-        self.backend = backend if backend is not None else LocalModel(model_dir)
+        self.backend = backend if backend is not None else LocalModel(model_dir, device)
 
     def handle(self, request: Any) -> dict[str, Any]:
         request_id = request.get("id") if isinstance(request, dict) else None
@@ -185,16 +382,18 @@ class Runtime:
             operation = request.get("operation")
             if operation == "describe":
                 installed = {}
-                for name in DEPENDENCIES:
+                for name in self.recipe["libraries"]:
                     try:
                         installed[name] = importlib.metadata.version(name)
                     except importlib.metadata.PackageNotFoundError:
                         installed[name] = None
                 return {"status": "ok", "id": request_id, "recipe_id": self.recipe_id, "recipe": self.recipe,
-                        "model_revision": MODEL_REVISION, "dimensions": DIMENSIONS, "device": "cpu", "dtype": "bfloat16",
-                        "model_loaded": self.backend.loaded, "installed_libraries": installed}
-            if operation != "embed":
-                raise EmbeddingError("invalid_operation", "operation must be embed or describe.")
+                        "model_revision": MODEL_REVISION, "dimensions": DIMENSIONS, "device": self.recipe["device"], "dtype": "bfloat16",
+                        "supported_vector_encodings": list(VECTOR_ENCODINGS),
+                        "model_loaded": self.backend.loaded, "installed_libraries": installed,
+                        "loaded_device": getattr(self.backend, "loaded_device", None)}
+            if operation not in ("embed", "tokenize"):
+                raise EmbeddingError("invalid_operation", "operation must be embed, tokenize or describe.")
             expected = request.get("recipe_id")
             if expected is not None and expected != self.recipe_id:
                 raise EmbeddingError("recipe_mismatch", "Requested recipe differs from the configured recipe.", actual_recipe_id=self.recipe_id)
@@ -202,19 +401,28 @@ class Runtime:
                 raise EmbeddingError("recipe_mismatch", "Requested recipe differs from the configured recipe.", actual_recipe_id=self.recipe_id)
             if "dimensions" in request and request["dimensions"] != DIMENSIONS:
                 raise EmbeddingError("dimensions_mismatch", "Requested dimensions differ from the configured recipe.")
+            encoding = request.get("vector_encoding", "json")
+            if operation == "embed" and encoding not in VECTOR_ENCODINGS:
+                raise EmbeddingError("unsupported_vector_encoding", "Select json or f32-le-base64 explicitly; no transport fallback is available.")
             texts = prepare_texts(request.get("kind"), request.get("texts"))
+            if operation == "tokenize":
+                counts = self.backend.tokenize(texts)
+                if len(counts) != len(texts) or any(type(count) is not int or not 0 < count <= MAX_TOKENS for count in counts):
+                    raise EmbeddingError("invalid_token_counts", "Tokenizer counts violate the selected context contract.")
+                return {"status": "ok", "id": request_id, "recipe_id": self.recipe_id,
+                        "model_revision": MODEL_REVISION, "dimensions": DIMENSIONS, "token_counts": counts, "truncated": [False] * len(texts),
+                        "metrics": getattr(self.backend, "last_metrics", {})}
             vectors, counts = self.backend.embed(texts)
             if len(vectors) != len(texts) or len(counts) != len(texts):
                 raise EmbeddingError("invalid_vectors", "Inference output count does not match the request.")
             if any(type(count) is not int or not 0 < count <= MAX_TOKENS for count in counts):
                 raise EmbeddingError("invalid_token_counts", "Inference token counts violate the selected context contract.")
-            for vector in vectors:
-                if len(vector) != DIMENSIONS or any(not math.isfinite(x) for x in vector):
-                    raise EmbeddingError("invalid_vectors", "Inference output has wrong dimensions or nonfinite values.")
-                if abs(sum(x * x for x in vector) - 1.0) > 1e-4:
-                    raise EmbeddingError("invalid_vectors", "Inference output is not normalized.")
+            started = time.perf_counter()
+            encoded_vectors = serialize_vectors(vectors, len(texts), DIMENSIONS, encoding)
+            metrics = {**getattr(self.backend, "last_metrics", {}), "serialization_seconds": time.perf_counter() - started}
             return {"status": "ok", "id": request_id, "recipe_id": self.recipe_id, "model_revision": MODEL_REVISION,
-                    "dimensions": DIMENSIONS, "vectors": vectors, "token_counts": counts, "truncated": [False] * len(texts)}
+                    "dimensions": DIMENSIONS, **encoded_vectors, "token_counts": counts, "truncated": [False] * len(texts),
+                    "metrics": metrics}
         except EmbeddingError as exc:
             return {"status": "error", "id": request_id, "error": {"code": exc.code, "message": exc.message, **exc.details}}
         except Exception as exc:
@@ -238,8 +446,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("serve", "describe"))
     parser.add_argument("--model-dir", type=Path, required=True, help="Explicit previously acquired local model directory; never a model URL.")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Explicit numerical recipe; CUDA never falls back to CPU. Default preserves the original CPU recipe.")
     args = parser.parse_args()
-    runtime = Runtime(args.model_dir)
+    runtime = Runtime(args.model_dir, device=args.device)
     if args.command == "describe":
         print(json.dumps(runtime.handle({"operation": "describe"}), indent=2))
     else:

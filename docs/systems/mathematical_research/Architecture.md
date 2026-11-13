@@ -84,6 +84,14 @@ history truncation, Goal replacement or Epoch reset.
 
 [Private operational or separate-project material omitted.]
 
+The separately selected [host GPU execution component](Testing.md#workstation-host-gpu-execution)
+provides CUDA mathematical embeddings to both local guests without moving their
+indexes, scientific state or Mission control. Its staging and alternate-production
+instances share implementation and whole-machine capacity coordination while
+retaining independent releases and lifetimes. Other systems keep their own
+execution and recovery owners. GPU availability does not authorize a production
+cutover, change research semantics or create another routine build/test lane.
+
 [Private operational or separate-project material omitted.]
 
 The promoted design is an implementation target, not evidence that workstation is

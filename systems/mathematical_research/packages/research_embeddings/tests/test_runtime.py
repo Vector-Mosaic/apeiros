@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+import base64
 import io
 import json
+import struct
 from pathlib import Path
 import unittest
 import tempfile
-from unittest.mock import patch
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from systems.mathematical_research.packages.research_embeddings import runtime as r
 
@@ -44,19 +48,120 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(result['status'], 'error')
         self.assertEqual(self.backend.calls, [])
 
+    def test_cpu_recipe_identity_is_preserved_and_cuda_is_distinct(self):
+        cpu, cuda = r.recipe(), r.recipe('cuda')
+        self.assertEqual(r.recipe_id(cpu), '77e9a765f68a5eb57305f393e1287b98cbe20a7c6bdc2009a19a67b234aae313')
+        self.assertNotEqual(r.recipe_id(cpu), r.recipe_id(cuda))
+        self.assertEqual(cuda['libraries']['torch'], '2.11.0+cu128')
+        self.assertEqual(cuda['cuda_policy']['compute_capability'], [12, 0])
+        for key in ('model_revision', 'query_instruction', 'document_instruction', 'format', 'pooling',
+                    'normalization', 'max_tokens_including_instruction_and_special_tokens', 'truncation'):
+            self.assertEqual(cpu[key], cuda[key])
+        with self.assertRaises(r.EmbeddingError):
+            r.recipe('auto')
+
+    def test_cuda_description_and_wrong_recipe_do_not_initialize_device(self):
+        runtime = r.Runtime(Path('/absent'), self.backend, device='cuda')
+        with patch.object(r, 'configure_cuda', side_effect=AssertionError('must not initialize')):
+            described = runtime.handle({'operation':'describe'})
+            rejected = runtime.handle({'operation':'embed', 'kind':'query', 'texts':['x'], 'recipe_id':r.recipe_id(r.recipe())})
+        self.assertEqual(described['device'], 'cuda')
+        self.assertIsNone(described['loaded_device'])
+        self.assertFalse(described['model_loaded'])
+        self.assertEqual(rejected['error']['code'], 'recipe_mismatch')
+        self.assertEqual(self.backend.calls, [])
+
+    def test_tokenize_uses_exact_input_without_loading_model(self):
+        backend = r.LocalModel(Path('/unused'))
+        seen = []
+        def tokenize(texts, **options):
+            seen.extend(texts)
+            self.assertEqual(options, {'padding':False, 'truncation':False, 'add_special_tokens':True})
+            return {'input_ids': [[1, 2], [1, 2, 3]]}
+        backend.tokenizer = tokenize
+        runtime = r.Runtime(Path('/unused'), backend)
+        with patch.object(backend, 'load', side_effect=AssertionError('must not load model')):
+            result = runtime.handle({'operation':'tokenize', 'kind':'document', 'texts':['A \\forall x', 'B']})
+        self.assertEqual(result['token_counts'], [2, 3])
+        self.assertEqual(result['metrics']['input_tokens'], 5)
+        self.assertEqual(result['metrics']['padded_tokens'], 6)
+        self.assertEqual(result['truncated'], [False, False])
+        self.assertTrue(seen[0].endswith('\nQuery:A \\forall x'))
+        self.assertFalse(backend.loaded)
+
     def test_description_reports_expected_and_actual_without_loading(self):
         result = self.runtime.handle({'operation':'describe'})
         self.assertEqual(result['recipe_id'], r.recipe_id(result['recipe']))
         self.assertEqual(result['dimensions'], 4096)
+        self.assertEqual(result['supported_vector_encodings'], ['json', 'f32-le-base64'])
         self.assertFalse(result['model_loaded'])
         self.assertEqual(set(result['installed_libraries']), set(r.DEPENDENCIES))
         self.assertEqual(self.backend.calls, [])
 
     def test_nonfinite_wrong_dimension_and_unnormalized_outputs_are_rejected(self):
         for vector in ([1.0], [float('nan')] * r.DIMENSIONS, [2.0] + [0.0] * (r.DIMENSIONS - 1)):
-            with patch.object(self.backend, 'embed', return_value=([vector], [2])):
-                result = self.runtime.handle({'operation':'embed','kind':'query','texts':['secret query']})
-            self.assertEqual(result['error']['code'], 'invalid_vectors')
+            for encoding in r.VECTOR_ENCODINGS:
+                with patch.object(self.backend, 'embed', return_value=([vector], [2])):
+                    result = self.runtime.handle({'operation':'embed','kind':'query','texts':['secret query'], 'vector_encoding':encoding})
+                self.assertEqual(result['error']['code'], 'invalid_vectors')
+
+    def test_encoding_is_explicit_and_unsupported_choice_precedes_inference(self):
+        for encoding in ('float64', '', None, 5):
+            result = self.runtime.handle({'operation':'embed', 'kind':'query', 'texts':['x'], 'vector_encoding':encoding})
+            self.assertEqual(result['error']['code'], 'unsupported_vector_encoding')
+        self.assertEqual(self.backend.calls, [])
+        request = {'operation':'embed', 'kind':'query', 'texts':['x']}
+        default = self.runtime.handle(request)
+        explicit = self.runtime.handle({**request, 'vector_encoding':'json'})
+        compact = self.runtime.handle({**request, 'vector_encoding':'f32-le-base64'})
+        self.assertEqual(default['vectors'], explicit['vectors'])
+        self.assertEqual(default['vector_encoding'], 'json')
+        self.assertNotIn('vectors_base64', default)
+        self.assertNotIn('vectors', compact)
+        self.assertEqual(compact['vector_count'], 1)
+        self.assertEqual(compact['vector_bytes'], r.DIMENSIONS * 4)
+        self.assertEqual(base64.b64decode(compact['vectors_base64'], validate=True), struct.pack('<4096f', *default['vectors'][0]))
+        for key in ('recipe_id', 'model_revision', 'dimensions', 'token_counts', 'truncated'):
+            self.assertEqual(default[key], compact[key])
+        self.assertGreaterEqual(compact['metrics']['serialization_seconds'], 0)
+
+    def test_compact_cpu_tensor_preserves_all_f32_bits_without_boxing(self):
+        import torch
+        # Unit-length rows with signed zero, minimum subnormal, largest
+        # subnormal, minimum normal and a representable small finite component.
+        bits = [0x3f800000, 0x80000000, 1, 0x80000001, 0x007fffff, 0x00800000, 0x33800000]
+        row = struct.unpack('<7f', struct.pack('<7I', *bits))
+        vectors = torch.tensor([row, tuple(-x for x in row)], dtype=torch.float32)
+        array_result = r.serialize_vectors(vectors, 2, len(bits), 'json')
+        with patch.object(torch.Tensor, 'tolist', side_effect=AssertionError('compact must not box floats')):
+            compact = r.serialize_vectors(vectors, 2, len(bits), 'f32-le-base64')
+        raw = base64.b64decode(compact['vectors_base64'], validate=True)
+        expected = b''.join(struct.pack('<7f', *v) for v in array_result['vectors'])
+        self.assertEqual(raw, expected)
+        self.assertEqual(raw[:len(bits)*4], struct.pack('<7I', *bits))
+        self.assertEqual(compact['vector_bytes'], len(raw))
+        self.assertEqual(compact['vector_count'], 2)
+        # Noncontiguous CPU tensors still encode logical row order.
+        transpose = torch.tensor([[1., 0.], [0., 1.]], dtype=torch.float32).t()
+        self.assertFalse(transpose.is_contiguous())
+        result = r.serialize_vectors(transpose, 2, 2, 'f32-le-base64')
+        self.assertEqual(base64.b64decode(result['vectors_base64']), struct.pack('<4f', 1., 0., 0., 1.))
+
+    def test_compact_cpu_tensor_rejects_invalid_layout_and_values(self):
+        import torch
+        for vectors, count, dimensions in (
+            (torch.tensor([[1., 0.]], dtype=torch.float64), 1, 2),
+            (torch.tensor([[1., 0.]]), 2, 2),
+            (torch.tensor([[1., 0.]]), 1, 3),
+            (torch.tensor([[float('inf'), 0.]]), 1, 2),
+            (torch.tensor([[float('nan'), 0.]]), 1, 2),
+            (torch.tensor([[0., 0.]]), 1, 2),
+            (torch.tensor([[2., 0.]]), 1, 2),
+        ):
+            with self.subTest(count=count, dimensions=dimensions, dtype=vectors.dtype):
+                with self.assertRaises(r.EmbeddingError) as caught:
+                    r.serialize_vectors(vectors, count, dimensions, 'f32-le-base64')
+                self.assertEqual(caught.exception.code, 'invalid_vectors')
 
     def test_library_exception_cannot_reflect_private_input(self):
         with patch.object(self.backend, 'embed', side_effect=RuntimeError('secret query tokens')):
@@ -117,6 +222,106 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(torch.allclose(result, torch.tensor([[.6, .8], [.6, .8]])))
         with self.assertRaises(r.EmbeddingError):
             r.pool_and_normalize(torch.zeros_like(hidden), mask, torch)
+
+
+class CudaBoundaryTests(unittest.TestCase):
+    def fake_torch(self):
+        cuda_backend = SimpleNamespace(
+            matmul=SimpleNamespace(fp32_precision='tf32', allow_bf16_reduced_precision_reduction=True),
+            allow_fp16_bf16_reduction_math_sdp=Mock(),
+            fp16_bf16_reduction_math_sdp_allowed=Mock(return_value=False),
+        )
+        cuda = SimpleNamespace(is_available=Mock(return_value=True), set_device=Mock(),
+            get_device_capability=Mock(return_value=(12, 0)), is_bf16_supported=Mock(return_value=True),
+            get_device_properties=Mock(return_value=SimpleNamespace(name='test CUDA device', total_memory=96000)),
+            get_arch_list=Mock(return_value=['sm_120']), synchronize=Mock(), reset_peak_memory_stats=Mock(),
+            mem_get_info=Mock(return_value=(60000, 96000)), memory_allocated=Mock(return_value=16000),
+            memory_reserved=Mock(return_value=18000), max_memory_allocated=Mock(return_value=20000), empty_cache=Mock())
+        return SimpleNamespace(version=SimpleNamespace(cuda='12.8'), cuda=cuda,
+                               backends=SimpleNamespace(cuda=cuda_backend), inference_mode=nullcontext, device=lambda x:x,
+                               bfloat16='bf16')
+
+    def test_cuda_unavailability_or_architecture_mismatch_is_not_cpu_fallback(self):
+        torch = self.fake_torch()
+        torch.cuda.is_available.return_value = False
+        with self.assertRaises(r.EmbeddingError) as caught:
+            r.configure_cuda(torch)
+        self.assertEqual(caught.exception.code, 'cuda_unavailable')
+        torch.cuda.set_device.assert_not_called()
+        torch.cuda.is_available.return_value = True
+        torch.cuda.get_device_capability.return_value = (10, 0)
+        with self.assertRaises(r.EmbeddingError) as caught:
+            r.configure_cuda(torch)
+        self.assertEqual(caught.exception.code, 'cuda_device_mismatch')
+
+    def test_cuda_runtime_and_native_bf16_are_required(self):
+        torch = self.fake_torch()
+        torch.version.cuda = '13.0'
+        with self.assertRaises(r.EmbeddingError) as caught:
+            r.configure_cuda(torch)
+        self.assertEqual(caught.exception.code, 'cuda_runtime_mismatch')
+        torch.cuda.is_available.assert_not_called()
+        torch.version.cuda = '12.8'
+        torch.cuda.is_bf16_supported.return_value = False
+        with self.assertRaises(r.EmbeddingError) as caught:
+            r.configure_cuda(torch)
+        self.assertEqual(caught.exception.code, 'cuda_dtype_unavailable')
+
+    def test_precision_is_applied_read_back_and_checked_for_drift(self):
+        torch = self.fake_torch()
+        observed = r.configure_cuda(torch)
+        self.assertEqual(observed['compute_capability'], [12, 0])
+        self.assertEqual(torch.backends.cuda.matmul.fp32_precision, 'ieee')
+        self.assertFalse(torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction)
+        torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp.assert_called_once_with(False)
+        torch.backends.cuda.matmul.fp32_precision = 'tf32'
+        with self.assertRaises(r.EmbeddingError) as caught:
+            r.verify_cuda_precision(torch)
+        self.assertEqual(caught.exception.code, 'cuda_precision_mismatch')
+
+    def test_cuda_inference_moves_every_input_and_keeps_gpu_output(self):
+        torch = self.fake_torch()
+        backend = r.LocalModel(Path('/unused'), 'cuda')
+        backend.torch = torch
+        tokens = {name:Mock() for name in ('input_ids', 'attention_mask')}
+        moved = {name:object() for name in tokens}
+        for name, token in tokens.items():
+            token.to.return_value = moved[name]
+        backend.tokenizer = SimpleNamespace(pad=Mock(return_value=tokens))
+        backend.model = Mock(return_value=SimpleNamespace(last_hidden_state=SimpleNamespace(device='cuda:0', dtype='bf16')))
+        vectors = Mock()
+        with patch('torch.nn.attention.sdpa_kernel', return_value=nullcontext()) as kernels, patch.object(r, 'pool_and_normalize', return_value=vectors):
+            self.assertIs(backend.infer({'input_ids':[[1]]}), vectors.cpu.return_value)
+        vectors.cpu.return_value.tolist.assert_not_called()
+        for token in tokens.values():
+            token.to.assert_called_once_with('cuda:0')
+        backend.model.assert_called_once_with(**moved, use_cache=False)
+        self.assertEqual(len(kernels.call_args.args[0]), 4)
+        torch.cuda.synchronize.assert_called_once_with(0)
+
+    def test_cuda_oom_is_bounded_sanitized_and_does_not_retry(self):
+        class OOM(Exception):
+            pass
+        torch = self.fake_torch()
+        torch.cuda.OutOfMemoryError = OOM
+        r.configure_cuda(torch)
+        backend = r.LocalModel(Path('/unused'), 'cuda')
+        backend.torch = torch
+        backend.loaded = True
+        backend.encode = Mock(return_value=({}, [5, 7]))
+        backend.infer = Mock(side_effect=OOM('private mathematical input'))
+        runtime = r.Runtime(Path('/unused'), backend, 'cuda')
+        result = runtime.handle({'operation':'embed', 'kind':'document', 'texts':['A', 'B']})
+        self.assertEqual(result['error']['code'], 'cuda_out_of_memory')
+        self.assertEqual(result['error']['phase'], 'inference')
+        self.assertTrue(result['error']['retryable'])
+        self.assertEqual(result['error']['token_counts'], [5, 7])
+        self.assertEqual(result['error']['padded_tokens'], 14)
+        self.assertNotIn('private mathematical', json.dumps(result))
+        self.assertNotIn('vectors', result)
+        backend.infer.assert_called_once()
+        self.assertEqual(backend.device, 'cuda')
+        torch.cuda.empty_cache.assert_called_once()
 
 
 if __name__ == '__main__':

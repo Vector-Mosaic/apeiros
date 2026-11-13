@@ -1,0 +1,1222 @@
+//! Resumable, fixed-population embedding driver. The index owns durable work;
+//! this small sidecar only remembers scheduling measurements between invocations.
+use rh_research_discovery::embeddings::EmbeddingConfig;
+use rh_research_discovery::{Engine, Error, Result, STOP_REQUESTED, request_error, sha256};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const SCOPE: &str = "external_latest_representations";
+// Whole-batch measurements with compact lossless float32 vector transport.
+const THROUGHPUT_BASIS_VERSION: u32 = 4;
+extern "C" fn stop(_: i32) {
+    STOP_REQUESTED.store(true, Ordering::Relaxed);
+}
+fn number(value: &Value, key: &str) -> u64 {
+    value.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn invalid(message: &str) -> Error {
+    Error::new("invalid_arguments", message)
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Debug)]
+struct Identity {
+    index_id: String,
+    population_id: String,
+    recipe_id: String,
+    dimensions: usize,
+    snapshot: u64,
+    scope: String,
+}
+impl Identity {
+    fn request(&self, operation: &str) -> Value {
+        json!({"operation":operation,"index_id":self.index_id,"population_id":self.population_id,
+            "recipe_id":self.recipe_id,"dimensions":self.dimensions,"snapshot":self.snapshot,"scope":self.scope})
+    }
+    fn check(&self, response: &Value) -> Result<()> {
+        for (key, expected) in [
+            ("index_id", json!(self.index_id)),
+            ("population_id", json!(self.population_id)),
+            ("recipe_id", json!(self.recipe_id)),
+            ("dimensions", json!(self.dimensions)),
+            ("snapshot", json!(self.snapshot)),
+            ("scope", json!(self.scope)),
+        ] {
+            if response.get(key) != Some(&expected) {
+                return Err(Error::new(
+                    "population_identity_mismatch",
+                    "Population response differs from the exact requested identity",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, Debug)]
+struct FrameLimit {
+    maximum_batch_size: u64,
+    frame: String,
+    max_frame_bytes: u64,
+}
+#[derive(Clone, Deserialize, Serialize, Debug)]
+struct Scheduler {
+    next_batch: u64,
+    length_bucket: u32,
+    best_batch: u64,
+    best_tokens_per_second: f64,
+    best_mean_tokens: f64,
+    slower_probes: u32,
+    slower_batch: Option<u64>,
+    memory_available: u64,
+    oom_batch: Option<u64>,
+    completed_batches: u64,
+    measured_bytes: u64,
+    measured_seconds: f64,
+    minimum_bytes_per_second: Option<f64>,
+    maximum_bytes_per_second: Option<f64>,
+    #[serde(default)]
+    whole_batch_rate: bool,
+    #[serde(default)]
+    frame_limit: Option<FrameLimit>,
+    #[serde(default)]
+    throughput_basis_version: u32,
+}
+impl Default for Scheduler {
+    fn default() -> Self {
+        Self {
+            next_batch: 1,
+            length_bucket: 0,
+            best_batch: 1,
+            best_tokens_per_second: 0.0,
+            best_mean_tokens: 0.0,
+            slower_probes: 0,
+            slower_batch: None,
+            memory_available: 0,
+            oom_batch: None,
+            completed_batches: 0,
+            measured_bytes: 0,
+            measured_seconds: 0.0,
+            minimum_bytes_per_second: None,
+            maximum_bytes_per_second: None,
+            whole_batch_rate: true,
+            frame_limit: None,
+            throughput_basis_version: THROUGHPUT_BASIS_VERSION,
+        }
+    }
+}
+impl Scheduler {
+    fn update_rate_basis(&mut self) {
+        if !self.whole_batch_rate || self.throughput_basis_version != THROUGHPUT_BASIS_VERSION {
+            // Preserve completed work and actual capacity evidence. Inference-only
+            // rates and rates from the old transport path do not predict the new
+            // completion path; begin a fresh singleton baseline in this regime.
+            self.next_batch = 1;
+            self.best_tokens_per_second = 0.0;
+            self.best_mean_tokens = 0.0;
+            self.best_batch = 1;
+            self.slower_probes = 0;
+            self.slower_batch = None;
+            self.measured_bytes = 0;
+            self.measured_seconds = 0.0;
+            self.minimum_bytes_per_second = None;
+            self.maximum_bytes_per_second = None;
+            self.whole_batch_rate = true;
+            self.throughput_basis_version = THROUGHPUT_BASIS_VERSION;
+        }
+    }
+    fn constrain_frame(&mut self) {
+        if let Some(limit) = &self.frame_limit {
+            self.next_batch = self.next_batch.min(limit.maximum_batch_size);
+        }
+    }
+    fn batch(&mut self, next_bytes: u64) -> u64 {
+        let bucket = 64 - next_bytes.max(1).leading_zeros();
+        if self.length_bucket != 0 && bucket != self.length_bucket {
+            // Measure a singleton when the actual length regime changes;
+            // long-input completion can favor it even when larger batches fit.
+            // Then grow using whole-batch measurements, not an inherited size.
+            self.next_batch = 1;
+            self.best_batch = 1;
+            self.best_tokens_per_second = 0.0;
+            self.best_mean_tokens = 0.0;
+            self.slower_probes = 0;
+            self.slower_batch = None;
+            self.oom_batch = None;
+            self.frame_limit = None;
+        }
+        self.length_bucket = bucket;
+        self.constrain_frame();
+        self.next_batch.max(1)
+    }
+    fn frame_limit(&mut self, error: &Error, requested: u64) -> Result<()> {
+        let details = error.details.as_ref().unwrap_or(&Value::Null);
+        let maximum = number(details, "maximum_batch_size");
+        let observed_request = number(details, "requested_batch_size");
+        let frame = details["frame"].as_str().unwrap_or("");
+        let bytes = number(details, "max_frame_bytes");
+        if error.code != "embedding_frame_limit"
+            || maximum == 0
+            || maximum >= requested
+            || observed_request > requested
+            || maximum >= observed_request
+            || bytes == 0
+            || !matches!(frame, "request" | "response")
+        {
+            return Err(Error {
+                code: error.code.clone(),
+                message: error.message.clone(),
+                details: error.details.clone(),
+            });
+        }
+        self.frame_limit = Some(FrameLimit {
+            maximum_batch_size: maximum,
+            frame: frame.into(),
+            max_frame_bytes: bytes,
+        });
+        self.next_batch = maximum;
+        Ok(())
+    }
+    fn oom(&mut self, error: &Error, requested: u64) -> Result<()> {
+        let detail = error.details.as_ref().unwrap_or(&Value::Null);
+        let actual = detail["token_counts"]
+            .as_array()
+            .map(|v| v.len() as u64)
+            .filter(|n| *n > 0)
+            .unwrap_or(requested)
+            .min(requested);
+        if error.code != "cuda_out_of_memory"
+            || detail["phase"] != "inference"
+            || detail["retryable"] != true
+            || actual <= 1
+        {
+            return Err(Error {
+                code: error.code.clone(),
+                message: error.message.clone(),
+                details: error.details.clone(),
+            });
+        }
+        self.oom_batch = Some(self.oom_batch.map_or(actual, |old| old.min(actual)));
+        self.next_batch = if self.best_tokens_per_second > 0.0 && self.best_batch < actual {
+            self.best_batch
+        } else {
+            (actual / 2).max(1)
+        };
+        let memory = &detail["cuda_memory"];
+        let available = number(memory, "free_bytes").saturating_add(
+            number(memory, "reserved_bytes").saturating_sub(number(memory, "allocated_bytes")),
+        );
+        if available > 0 {
+            self.memory_available = available;
+        }
+        self.slower_probes = 0;
+        self.constrain_frame();
+        Ok(())
+    }
+    fn succeeded(&mut self, response: &Value, elapsed: f64, requested: u64, bytes: u64) {
+        let completed = number(response, "completed");
+        if completed == 0 {
+            return;
+        }
+        self.completed_batches += 1;
+        self.measured_bytes = self.measured_bytes.saturating_add(bytes);
+        self.measured_seconds += elapsed;
+        if elapsed > 0.0 && bytes > 0 {
+            let rate = bytes as f64 / elapsed;
+            self.minimum_bytes_per_second =
+                Some(self.minimum_bytes_per_second.map_or(rate, |v| v.min(rate)));
+            self.maximum_bytes_per_second =
+                Some(self.maximum_bytes_per_second.map_or(rate, |v| v.max(rate)));
+        }
+        let metrics = &response["metrics"];
+        let tokens = number(metrics, "input_tokens");
+        let mean = tokens as f64 / completed as f64;
+        // The optimization target is durably completed work, including local
+        // selection, transport, parsing and commit, not just GPU forward time.
+        let rate = if elapsed.is_finite() && elapsed > 0.0 {
+            tokens as f64 / elapsed
+        } else {
+            0.0
+        };
+        let memory = &metrics["cuda_memory"];
+        let allocated = number(memory, "allocated_bytes");
+        let peak = number(memory, "peak_allocated_bytes");
+        let reserved = number(memory, "reserved_bytes");
+        let available =
+            number(memory, "free_bytes").saturating_add(reserved.saturating_sub(allocated));
+        let transient = peak.saturating_sub(allocated);
+        let comparable = self.best_mean_tokens == 0.0
+            || (mean >= self.best_mean_tokens * 0.8 && mean <= self.best_mean_tokens * 1.25);
+        // Extra device-wide headroom can invalidate an OOM observation, but
+        // cannot invalidate measured completion throughput or its confirmation.
+        // Changed work shape remains the reason to reset both kinds of evidence.
+        let more_headroom = transient > 0
+            && self.memory_available > 0
+            && available.saturating_sub(self.memory_available) >= (transient / completed).max(1);
+        if !comparable {
+            self.oom_batch = None;
+            self.slower_batch = None;
+            self.slower_probes = 0;
+        } else if more_headroom {
+            self.oom_batch = None;
+        }
+        if self.oom_batch.is_none() && self.slower_batch.is_none() {
+            self.memory_available = available;
+        }
+        if rate > 0.0
+            && (self.best_tokens_per_second == 0.0
+                || !comparable
+                || rate >= self.best_tokens_per_second)
+        {
+            self.best_tokens_per_second = rate;
+            self.best_mean_tokens = mean;
+            self.best_batch = completed;
+            self.slower_probes = 0;
+        } else if rate > 0.0
+            && comparable
+            && completed > self.best_batch
+            && rate < self.best_tokens_per_second * 0.9
+        {
+            self.slower_probes += 1;
+            if self.slower_probes >= 2 {
+                self.next_batch = self.best_batch;
+                self.slower_batch = Some(
+                    self.slower_batch
+                        .map_or(completed, |old| old.min(completed)),
+                );
+                self.memory_available = available;
+                self.slower_probes = 0;
+                return;
+            }
+            // Confirm the observed regression at this size before treating it
+            // as a bottleneck; do not grow through the slower observation.
+            self.next_batch = completed;
+            return;
+        }
+        if completed < requested {
+            // The engine reached a length-group boundary; this is not a
+            // resource-limit measurement and must not lower future batches.
+            return;
+        }
+        let mut proposed = completed.saturating_mul(2).min(i64::MAX as u64);
+        // Use device-wide headroom plus this worker's reusable cache. No
+        // invented reserve or fixed per-job VRAM partition is introduced.
+        if transient > 0 && available > 0 {
+            let memory_fit = (completed as u128 * available as u128 / transient as u128)
+                .min(i64::MAX as u128) as u64;
+            proposed = proposed.min(memory_fit.max(1));
+        }
+        if let Some(failed) = self.oom_batch.into_iter().chain(self.slower_batch).min() {
+            if proposed >= failed {
+                // Search unexplored fitting sizes below the measured bound.
+                // Once adjacent, reuse the successful size until observations
+                // change; there is no periodic retry of a known bad batch.
+                proposed = if completed < failed {
+                    completed + (failed - completed) / 2
+                } else {
+                    failed.saturating_sub(1)
+                };
+            }
+        }
+        self.next_batch = proposed.max(1);
+        self.constrain_frame();
+    }
+    fn estimate(&self, remaining_bytes: u64) -> Value {
+        if self.measured_bytes == 0 || self.measured_seconds <= 0.0 {
+            return json!({"basis":"No completed inference measurement yet; no completion estimate claimed"});
+        }
+        let rate = self.measured_bytes as f64 / self.measured_seconds;
+        let range = match (self.minimum_bytes_per_second, self.maximum_bytes_per_second) {
+            (Some(slow), Some(fast)) if slow > 0.0 && fast > 0.0 => {
+                json!([remaining_bytes as f64 / fast, remaining_bytes as f64 / slow])
+            }
+            _ => Value::Null,
+        };
+        json!({"remaining_seconds_at_observed_mean":remaining_bytes as f64/rate,
+            "remaining_seconds_at_observed_rate_range":range,"measured_bytes":self.measured_bytes,
+            "measured_seconds":self.measured_seconds,"basis":"Observed bytes per wall second; conditional extrapolation, not a bound. Unseen longer-token work and shared GPU pressure can change it."})
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Checkpoint {
+    identity: Identity,
+    scheduler: Scheduler,
+}
+struct Files {
+    _lock: File,
+    state: PathBuf,
+    log: File,
+    json_output: bool,
+}
+fn private_open(path: &Path, append: bool, create_new: bool) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    if append {
+        options.append(true).create(true);
+    }
+    if create_new {
+        options.create_new(true);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() || file.metadata()?.permissions().mode() & 0o077 != 0 {
+        return Err(Error::new(
+            "population_file_permissions",
+            "Population log and state files must be private regular files",
+        ));
+    }
+    Ok(file)
+}
+impl Files {
+    fn open(database: &Path, identity: &Identity, log: &Path, json_output: bool) -> Result<Self> {
+        let parent = database
+            .parent()
+            .ok_or_else(|| invalid("Database parent is absent"))?;
+        let key = sha256(format!("{}\n{}", database.display(), identity.population_id).as_bytes());
+        let base = parent.join(format!(".embedding-population-{key}"));
+        let lock_path = PathBuf::from(format!("{}.embedding-population.lock", database.display()));
+        let lock = private_open(&lock_path, true, false)?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(Error::new(
+                "population_busy",
+                "Another embedding driver owns this exact index",
+            ));
+        }
+        let mut logfile = private_open(log, true, false)?;
+        if logfile.metadata()?.len() > 0 {
+            // A selected append destination must already be this exact run's
+            // log. Never append JSON to another private file (including a DB).
+            let mut first = String::new();
+            BufReader::new((&mut logfile).take(1_048_576)).read_line(&mut first)?;
+            let previous: Value = serde_json::from_str(&first)?;
+            identity.check(&previous["population"])?;
+        }
+        Ok(Self {
+            _lock: lock,
+            state: base.with_extension("json"),
+            log: logfile,
+            json_output,
+        })
+    }
+    fn load(&self, identity: &Identity) -> Result<Scheduler> {
+        match private_open(&self.state, false, false) {
+            Ok(file) => {
+                let mut state: Checkpoint = serde_json::from_reader(file)?;
+                if state.identity != *identity || state.scheduler.next_batch == 0 {
+                    return Err(Error::new(
+                        "population_identity_mismatch",
+                        "Saved scheduler belongs to a different exact population",
+                    ));
+                }
+                state.scheduler.update_rate_basis();
+                // Item counts depend on the current encoding and worker byte
+                // limits. Fresh preflight re-establishes them before inference.
+                state.scheduler.frame_limit = None;
+                Ok(state.scheduler)
+            }
+            Err(_)
+                if self
+                    .state
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(Scheduler::default())
+            }
+            Err(error) => Err(error),
+        }
+    }
+    fn save(&self, identity: &Identity, scheduler: &Scheduler) -> Result<()> {
+        let temporary = self
+            .state
+            .with_extension(format!("tmp-{}", std::process::id()));
+        let result = (|| {
+            let mut file = private_open(&temporary, false, true)?;
+            serde_json::to_writer(
+                &mut file,
+                &Checkpoint {
+                    identity: identity.clone(),
+                    scheduler: scheduler.clone(),
+                },
+            )?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            fs::rename(&temporary, &self.state)?;
+            File::open(self.state.parent().unwrap())?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+    fn event(&mut self, mut event: Value) -> Result<()> {
+        event["unix_seconds"] = json!(now());
+        writeln!(self.log, "{event}")?;
+        self.log.flush()?;
+        self.log.sync_data()?;
+        display(&event, self.json_output)
+    }
+}
+fn display(value: &Value, json_output: bool) -> Result<()> {
+    let mut output = io::stdout().lock();
+    if json_output {
+        writeln!(output, "{value}")?;
+    } else {
+        let phase = value
+            .get("event")
+            .or_else(|| value.get("phase"))
+            .and_then(Value::as_str)
+            .unwrap_or("status");
+        let population = value.get("population").unwrap_or(value);
+        write!(
+            output,
+            "{phase}: {} / {} unique texts complete; {} remain",
+            number(population, "completed_texts"),
+            number(population, "target_texts"),
+            number(population, "remaining_texts")
+        )?;
+        if population["phase"] == "preparing" {
+            write!(
+                output,
+                "; inspected {} / {} retained passages",
+                number(population, "scanned_passages"),
+                number(population, "total_scan_passages")
+            )?;
+        }
+        if let Some(code) = value["error"]["code"].as_str() {
+            write!(output, "; {code}")?;
+        }
+        if let Some(estimate) = value["estimate"]["remaining_seconds_at_observed_mean"].as_f64() {
+            write!(
+                output,
+                "; conditional ETA {:.1} hours at observed byte rate",
+                estimate / 3600.0
+            )?;
+        }
+        writeln!(output)?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
+struct Options {
+    database: PathBuf,
+    config: Option<PathBuf>,
+    log: Option<PathBuf>,
+    population: String,
+    index: String,
+    snapshot: u64,
+    prepare_only: bool,
+    status: bool,
+    scan_batch: u64,
+    max_batches: Option<u64>,
+    json_output: bool,
+}
+fn options(args: &[String]) -> Result<Options> {
+    let mut values = BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        let key = args[i].as_str();
+        let flag = matches!(key, "--prepare-only" | "--status");
+        if !matches!(
+            key,
+            "--database"
+                | "--embedding-config"
+                | "--population-id"
+                | "--index-id"
+                | "--snapshot"
+                | "--log"
+                | "--scan-batch-size"
+                | "--max-batches"
+                | "--format"
+                | "--prepare-only"
+                | "--status"
+        ) {
+            return Err(invalid("Unknown option; use --help"));
+        }
+        let value = if flag {
+            "true".to_owned()
+        } else {
+            i += 1;
+            args.get(i)
+                .filter(|s| !s.starts_with("--"))
+                .cloned()
+                .ok_or_else(|| invalid("Option requires a value"))?
+        };
+        if values.insert(key.to_owned(), value).is_some() {
+            return Err(invalid("Duplicate option"));
+        }
+        i += 1;
+    }
+    let required = |key: &str| {
+        values
+            .get(key)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .ok_or_else(|| invalid(&format!("{key} is required")))
+    };
+    let positive = |value: &str| {
+        value
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0 && *n <= i64::MAX as u64)
+            .ok_or_else(|| invalid("Batch sizes require a positive integer"))
+    };
+    let path = |key: &str| -> Result<PathBuf> {
+        let path = PathBuf::from(required(key)?);
+        if !path.is_absolute() {
+            return Err(invalid("Paths must be absolute"));
+        }
+        Ok(path)
+    };
+    let status = values.contains_key("--status");
+    let format = values.get("--format").map(String::as_str).unwrap_or("text");
+    if !matches!(format, "text" | "json") {
+        return Err(invalid("--format is text or json"));
+    }
+    if status && (values.contains_key("--prepare-only") || values.contains_key("--max-batches")) {
+        return Err(invalid("--status cannot request work"));
+    }
+    Ok(Options {
+        database: path("--database")?,
+        config: if status && !values.contains_key("--embedding-config") {
+            None
+        } else {
+            Some(path("--embedding-config")?)
+        },
+        log: if status && !values.contains_key("--log") {
+            None
+        } else {
+            Some(path("--log")?)
+        },
+        population: required("--population-id")?,
+        index: required("--index-id")?,
+        snapshot: required("--snapshot")?
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or_else(|| invalid("--snapshot must be a nonnegative integer"))?,
+        prepare_only: values.contains_key("--prepare-only"),
+        status,
+        scan_batch: values
+            .get("--scan-batch-size")
+            .map(|v| positive(v))
+            .transpose()?
+            .unwrap_or(10_000),
+        max_batches: values
+            .get("--max-batches")
+            .map(|v| positive(v))
+            .transpose()?,
+        json_output: format == "json",
+    })
+}
+fn usage() -> Value {
+    json!({"purpose":"Durably populate one fixed external-source discovery generation using the exact configured embedding recipe.",
+        "syntax":"rh-discovery-embed --database ABS --embedding-config ABS --population-id ID --index-id ID --snapshot N --log ABS [--prepare-only | --status] [--scan-batch-size N] [--max-batches N] [--format text|json]",
+        "scope":SCOPE,"progress":"Every completed preparation or inference batch is committed by the index, then appended to the protected JSONL log.",
+        "scheduling":"Length-aware adaptive inference batches; grows until actual memory pressure or measured throughput makes larger batches unhelpful, and reprobes changed conditions. No fixed throughput ceiling.",
+        "recovery":"SIGTERM/SIGINT stops the owned client; at most the in-flight batch repeats. Restart with identical identity. Exact committed vectors and enumeration progress remain in the index; scheduler sidecar is nonauthoritative.",
+        "qualification":"--max-batches explicitly bounds this invocation's inference batches; it is absent for an unrestricted full run. --prepare-only performs no inference. --status opens the index read-only and does not create a runtime, log or scheduler; --embedding-config and --log are optional for status.",
+        "limitations":"ETA extrapolates measured work and is conditional, especially before longer-token regimes are measured. Full-run admission must separately establish practical completion and safe interruption.",
+        "effects":"Writes only selected derived index, private computation checkpoint/lock and requested log; never Mission state or scientific admission."})
+}
+fn work(options: Options) -> Result<i32> {
+    let database = fs::canonicalize(&options.database)?;
+    if options.status {
+        let mut engine = Engine::open(&database, false)?;
+        let status=engine.execute(json!({"operation":"population_status","index_id":options.index,"population_id":options.population,"snapshot":options.snapshot}))?;
+        if status["index_id"] != options.index
+            || status["population_id"] != options.population
+            || status["snapshot"] != options.snapshot
+            || status["scope"] != SCOPE
+        {
+            return Err(Error::new(
+                "population_identity_mismatch",
+                "Population differs from the requested index, snapshot or scope",
+            ));
+        }
+        if let Some(path) = &options.config {
+            let config: EmbeddingConfig = serde_json::from_reader(File::open(path)?)?;
+            if status["recipe_id"] != config.recipe_id || status["dimensions"] != config.dimensions
+            {
+                return Err(Error::new(
+                    "population_identity_mismatch",
+                    "Population differs from the selected embedding configuration",
+                ));
+            }
+        }
+        display(&status, options.json_output)?;
+        return Ok(0);
+    }
+    let config: EmbeddingConfig =
+        serde_json::from_reader(File::open(options.config.as_ref().unwrap())?)?;
+    let identity = Identity {
+        index_id: options.index,
+        population_id: options.population,
+        recipe_id: config.recipe_id.clone(),
+        dimensions: config.dimensions,
+        snapshot: options.snapshot,
+        scope: SCOPE.into(),
+    };
+    let mut files = Files::open(
+        &database,
+        &identity,
+        options.log.as_ref().unwrap(),
+        options.json_output,
+    )?;
+    let mut scheduler = files.load(&identity)?;
+    let mut engine = Engine::open(&database, true)?;
+    engine.set_embedding_process(config)?;
+    unsafe {
+        libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+    }
+    files.event(json!({"event":"started","population":identity.request("population_status"),"scheduling":"Resume exact committed index work; scheduling state is not source authority"}))?;
+    let result = (|| -> Result<i32> {
+        let mut prepare = identity.request("population_prepare");
+        prepare["scan_batch_size"] = json!(options.scan_batch);
+        let mut population;
+        let mut previous_cursor = None;
+        loop {
+            if STOP_REQUESTED.load(Ordering::Relaxed) {
+                return Ok(130);
+            }
+            let started = Instant::now();
+            population = engine.execute(prepare.clone())?;
+            identity.check(&population)?;
+            let elapsed = started.elapsed().as_secs_f64();
+            let cursor = number(&population, "scanned_passages");
+            let remaining = number(&population, "total_scan_passages").saturating_sub(cursor);
+            let estimate = previous_cursor.and_then(|before: u64| {
+                let delta = cursor.saturating_sub(before);
+                (delta > 0).then_some(remaining as f64 * elapsed / delta as f64)
+            });
+            files.event(json!({"event":"preparation_progress","population":population,"wall_seconds":elapsed,
+                "estimated_remaining_seconds":estimate,"estimate_basis":"Most recent bounded scan batch; conditional on remaining source and text costs"}))?;
+            previous_cursor = Some(cursor);
+            if population["phase"] != "preparing" {
+                break;
+            }
+        }
+        files.save(&identity, &scheduler)?;
+        if options.prepare_only {
+            files.event(json!({"event":"prepared","population":population}))?;
+            return Ok(0);
+        }
+        let initial_batches = scheduler.completed_batches;
+        while population["phase"] != "complete" {
+            if STOP_REQUESTED.load(Ordering::Relaxed) {
+                return Ok(130);
+            }
+            if options
+                .max_batches
+                .is_some_and(|max| scheduler.completed_batches - initial_batches >= max)
+            {
+                files.event(
+                    json!({"event":"qualification_batch_boundary","population":population}),
+                )?;
+                return Ok(0);
+            }
+            let batch = scheduler.batch(number(&population, "next_text_bytes"));
+            let mut request = identity.request("population_embed");
+            request["batch_size"] = json!(batch);
+            let started = Instant::now();
+            let before_bytes = number(&population, "completed_bytes");
+            match engine.execute(request) {
+                Ok(response) => {
+                    identity.check(&response)?;
+                    let elapsed = started.elapsed().as_secs_f64();
+                    let completed = number(&response, "completed");
+                    if completed == 0 && response["phase"] != "complete" {
+                        return Err(Error::new(
+                            "population_no_progress",
+                            "Population made no durable progress; stopped instead of looping",
+                        ));
+                    }
+                    let bytes = response
+                        .get("batch_text_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_else(|| {
+                            number(&response, "completed_bytes").saturating_sub(before_bytes)
+                        });
+                    scheduler.succeeded(&response, elapsed, batch, bytes);
+                    files.save(&identity, &scheduler)?;
+                    let remaining = number(&response, "target_bytes")
+                        .saturating_sub(number(&response, "completed_bytes"));
+                    files.event(json!({"event":"embedding_progress","population":response,"requested_batch_size":batch,
+                        "wall_seconds":elapsed,"next_batch_size":scheduler.next_batch,"estimate":scheduler.estimate(remaining)}))?;
+                    population = response;
+                }
+                Err(error) if error.code == "cuda_out_of_memory" => {
+                    scheduler.oom(&error, batch)?;
+                    files.save(&identity, &scheduler)?;
+                    files.event(json!({"event":"inference_oom_reduced_batch","population":population,
+                        "failed_batch_size":batch,"next_batch_size":scheduler.next_batch,"error":request_error(None,&error)["error"]}))?;
+                }
+                Err(error) if error.code == "embedding_frame_limit" => {
+                    scheduler.frame_limit(&error, batch)?;
+                    files.save(&identity, &scheduler)?;
+                    files.event(
+                        json!({"event":"transport_frame_reduced_batch","population":population,
+                        "requested_batch_size":batch,"next_batch_size":scheduler.next_batch,
+                        "inference_performed":false,"error":request_error(None,&error)["error"]}),
+                    )?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        files.event(json!({"event":"complete","population":population}))?;
+        Ok(0)
+    })();
+    match result {
+        Ok(130) => {
+            let population = engine.execute(identity.request("population_status")).ok();
+            files.save(&identity, &scheduler)?;
+            files.event(json!({"event":"stopped","population":population,"recovery":"Restart with the same exact population identity; committed index batches are preserved"}))?;
+            Ok(130)
+        }
+        Err(error) => {
+            let interrupted = error.code == "interrupted" || STOP_REQUESTED.load(Ordering::Relaxed);
+            let population = engine.execute(identity.request("population_status")).ok();
+            files.save(&identity, &scheduler)?;
+            files.event(json!({"event":if interrupted{"stopped"}else{"error"},"population":population,"error":request_error(None,&error)["error"]}))?;
+            if interrupted { Ok(130) } else { Err(error) }
+        }
+        other => other,
+    }
+}
+fn main() {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.is_empty() || matches!(args[0].as_str(), "usage" | "--help" | "-h") {
+        let value = usage();
+        if args.windows(2).any(|v| v == ["--format", "json"]) {
+            println!("{value}");
+        } else {
+            println!(
+                "{}\n{}\n\n{}\n{}\n{}",
+                value["purpose"].as_str().unwrap(),
+                value["syntax"].as_str().unwrap(),
+                value["scheduling"].as_str().unwrap(),
+                value["recovery"].as_str().unwrap(),
+                value["qualification"].as_str().unwrap()
+            );
+        }
+        return;
+    }
+    match options(&args).and_then(work) {
+        Ok(code) => {
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Err(error) => {
+            eprintln!("{}", request_error(None, &error));
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Directory(PathBuf);
+    impl Directory {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "rh-population-driver-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn identity() -> Identity {
+        Identity {
+            index_id: "index-a".into(),
+            population_id: "population-a".into(),
+            recipe_id: "recipe-a".into(),
+            dimensions: 4,
+            snapshot: 7,
+            scope: SCOPE.into(),
+        }
+    }
+    #[test]
+    fn oom_requires_same_recipe_inference_retry_and_single_item_failure_stops() {
+        let mut scheduler = Scheduler::default();
+        let error = Error::new("cuda_out_of_memory", "bounded")
+            .with_details(json!({"phase":"inference","retryable":true}));
+        scheduler.oom(&error, 16).unwrap();
+        assert_eq!(scheduler.next_batch, 8);
+        assert!(scheduler.oom(&error, 1).is_err());
+        let loading = Error::new("cuda_out_of_memory", "bounded")
+            .with_details(json!({"phase":"model_load","retryable":false}));
+        assert!(scheduler.oom(&loading, 16).is_err());
+    }
+    #[test]
+    fn scheduler_survives_serialization_and_does_not_treat_length_boundary_as_capacity() {
+        let mut scheduler = Scheduler::default();
+        scheduler.next_batch = 64;
+        scheduler.succeeded(
+            &json!({"completed":3,"metrics":{"input_tokens":240,"inference_seconds":1.0}}),
+            1.2,
+            64,
+            500,
+        );
+        assert_eq!(scheduler.next_batch, 64);
+        let saved = serde_json::to_vec(&scheduler).unwrap();
+        let resumed: Scheduler = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(resumed.next_batch, 64);
+        assert_eq!(resumed.measured_bytes, 500);
+        assert_eq!(resumed.completed_batches, 1);
+    }
+    #[test]
+    fn known_oom_bound_is_not_retried_without_changed_observations() {
+        let mut scheduler = Scheduler::default();
+        scheduler.batch(100);
+        let error = Error::new("cuda_out_of_memory", "bounded")
+            .with_details(json!({"phase":"inference","retryable":true}));
+        scheduler.oom(&error, 16).unwrap();
+        for _ in 0..100 {
+            let batch = scheduler.batch(100);
+            assert!(batch < 16);
+            scheduler.succeeded(&json!({"completed":batch,"metrics":{"input_tokens":batch*100,"inference_seconds":1.0}}),1.0,batch,batch*100);
+        }
+        assert_eq!(scheduler.next_batch, 15);
+        assert_eq!(scheduler.oom_batch, Some(16));
+        scheduler.batch(1000);
+        assert_eq!(scheduler.oom_batch, None);
+    }
+    #[test]
+    fn measured_slower_batch_stays_excluded_while_lower_sizes_are_explored() {
+        let mut scheduler = Scheduler::default();
+        scheduler.batch(100);
+        scheduler.succeeded(
+            &json!({"completed":8,"metrics":{"input_tokens":800,"inference_seconds":1.0}}),
+            1.0,
+            8,
+            800,
+        );
+        for _ in 0..2 {
+            scheduler.succeeded(
+                &json!({"completed":16,"metrics":{"input_tokens":1600,"inference_seconds":4.0}}),
+                4.0,
+                16,
+                1600,
+            );
+        }
+        assert_eq!(scheduler.slower_batch, Some(16));
+        assert_eq!(scheduler.next_batch, 8);
+        for _ in 0..100 {
+            let batch = scheduler.batch(100);
+            assert!(batch < 16);
+            scheduler.succeeded(&json!({"completed":batch,"metrics":{"input_tokens":batch*100,"inference_seconds":1.0}}),1.0,batch,batch*100);
+        }
+        assert_eq!(scheduler.slower_batch, Some(16));
+        assert_eq!(scheduler.next_batch, 15);
+    }
+    #[test]
+    fn batch_choice_uses_durable_completion_time_even_when_gpu_time_improves() {
+        let mut scheduler = Scheduler::default();
+        scheduler.batch(100);
+        scheduler.succeeded(
+            &json!({"completed":8,"metrics":{"input_tokens":800,"inference_seconds":2.0}}),
+            3.0,
+            8,
+            800,
+        );
+        for _ in 0..2 {
+            // Twice the work in half the numerical inference time is still
+            // slower overall after transport, parsing and database completion.
+            scheduler.succeeded(
+                &json!({"completed":16,"metrics":{"input_tokens":1600,"inference_seconds":1.0}}),
+                10.0,
+                16,
+                1600,
+            );
+        }
+        assert_eq!(scheduler.best_batch, 8);
+        assert_eq!(scheduler.next_batch, 8);
+        assert_eq!(scheduler.slower_batch, Some(16));
+    }
+    #[test]
+    fn headroom_growth_preserves_confirmation_of_slower_whole_batch_completion() {
+        let mut scheduler = Scheduler::default();
+        scheduler.batch(100);
+        let response = |count: u64, free: u64| {
+            json!({"completed":count,"metrics":{"input_tokens":count*100,"inference_seconds":0.105,
+            "cuda_memory":{"allocated_bytes":1000,"reserved_bytes":1000,"peak_allocated_bytes":1640,"free_bytes":free}}})
+        };
+        scheduler.succeeded(&response(32, 10000), 0.528, 32, 3200);
+        scheduler.oom_batch = Some(128);
+        scheduler.succeeded(&response(64, 10022), 1.78, 64, 6400);
+        assert_eq!(scheduler.oom_batch, None);
+        assert_eq!(scheduler.slower_probes, 1);
+        scheduler.succeeded(&response(64, 10044), 2.12, 64, 6400);
+        assert_eq!(scheduler.best_batch, 32);
+        assert_eq!(scheduler.next_batch, 32);
+        assert_eq!(scheduler.slower_batch, Some(64));
+    }
+    #[test]
+    fn newly_available_memory_clears_oom_only_not_a_confirmed_throughput_bound() {
+        let mut scheduler = Scheduler::default();
+        scheduler.batch(100);
+        scheduler.best_batch = 32;
+        scheduler.best_tokens_per_second = 6400.0;
+        scheduler.best_mean_tokens = 100.0;
+        scheduler.slower_batch = Some(64);
+        scheduler.oom_batch = Some(128);
+        scheduler.memory_available = 10000;
+        scheduler.succeeded(&json!({"completed":32,"metrics":{"input_tokens":3200,"cuda_memory":{
+            "allocated_bytes":1000,"reserved_bytes":1000,"peak_allocated_bytes":1640,"free_bytes":10044}}}),0.5,32,3200);
+        assert_eq!(scheduler.oom_batch, None);
+        assert_eq!(scheduler.slower_batch, Some(64));
+        assert_eq!(scheduler.best_batch, 32);
+        assert!(scheduler.next_batch < 64);
+    }
+    #[test]
+    fn changed_length_regime_measures_singleton_and_keeps_it_when_larger_is_slower() {
+        let mut scheduler = Scheduler::default();
+        scheduler.batch(100);
+        scheduler.next_batch = 64;
+        scheduler.best_batch = 64;
+        scheduler.best_mean_tokens = 30.0;
+        scheduler.best_tokens_per_second = 10000.0;
+        assert_eq!(scheduler.batch(1000), 1);
+        scheduler.succeeded(
+            &json!({"completed":1,"metrics":{"input_tokens":1000,"inference_seconds":0.4}}),
+            0.478,
+            1,
+            1000,
+        );
+        assert_eq!(scheduler.next_batch, 2);
+        for _ in 0..2 {
+            scheduler.succeeded(
+                &json!({"completed":2,"metrics":{"input_tokens":2000,"inference_seconds":0.5}}),
+                1.466,
+                2,
+                2000,
+            );
+        }
+        assert_eq!(scheduler.best_batch, 1);
+        assert_eq!(scheduler.next_batch, 1);
+        assert_eq!(scheduler.slower_batch, Some(2));
+        for _ in 0..20 {
+            assert_eq!(scheduler.batch(1000), 1);
+            scheduler.succeeded(
+                &json!({"completed":1,"metrics":{"input_tokens":1000,"inference_seconds":0.4}}),
+                0.478,
+                1,
+                1000,
+            );
+        }
+        assert_eq!(scheduler.next_batch, 1);
+    }
+    #[test]
+    fn frame_limit_is_stable_within_invocation_and_separate_from_inference_constraints() {
+        let mut scheduler = Scheduler::default();
+        scheduler.batch(100);
+        let error=Error::new("embedding_frame_limit","preflight").with_details(json!({"maximum_batch_size":12,"requested_batch_size":16,"frame":"response","max_frame_bytes":65536}));
+        scheduler.frame_limit(&error, 16).unwrap();
+        assert_eq!(scheduler.next_batch, 12);
+        assert_eq!(scheduler.oom_batch, None);
+        assert_eq!(scheduler.slower_batch, None);
+        let mut resumed: Scheduler =
+            serde_json::from_slice(&serde_json::to_vec(&scheduler).unwrap()).unwrap();
+        for _ in 0..100 {
+            let batch = resumed.batch(100);
+            assert_eq!(batch, 12);
+            resumed.succeeded(
+                &json!({"completed":batch,"metrics":{"input_tokens":batch*100}}),
+                1.0,
+                batch,
+                batch * 100,
+            );
+        }
+        resumed.batch(1000);
+        assert!(resumed.frame_limit.is_none());
+        let malformed=Error::new("embedding_frame_limit","preflight").with_details(json!({"maximum_batch_size":0,"requested_batch_size":16,"frame":"request","max_frame_bytes":65536}));
+        assert!(resumed.frame_limit(&malformed, 16).is_err());
+        assert!(resumed.frame_limit(&error, 12).is_err());
+    }
+    #[test]
+    fn old_checkpoints_keep_work_and_oom_evidence_while_resetting_gpu_only_rates() {
+        let mut old = Scheduler::default();
+        old.next_batch = 8;
+        old.best_tokens_per_second = 10000.0;
+        old.slower_batch = Some(12);
+        old.oom_batch = Some(16);
+        old.measured_bytes = 123;
+        let mut value = serde_json::to_value(&old).unwrap();
+        value.as_object_mut().unwrap().remove("whole_batch_rate");
+        value.as_object_mut().unwrap().remove("frame_limit");
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("throughput_basis_version");
+        let mut resumed: Scheduler = serde_json::from_value(value).unwrap();
+        resumed.update_rate_basis();
+        assert_eq!(resumed.best_tokens_per_second, 0.0);
+        assert_eq!(resumed.slower_batch, None);
+        assert_eq!(resumed.oom_batch, Some(16));
+        assert_eq!(resumed.next_batch, 1);
+        assert_eq!(resumed.measured_bytes, 0);
+        assert!(resumed.whole_batch_rate);
+    }
+    #[test]
+    fn loading_pre_compact_wall_rate_checkpoint_preserves_work_and_capacity_only() {
+        let directory = Directory::new();
+        let binding = identity();
+        let files = Files::open(
+            &directory.0.join("index.sqlite"),
+            &binding,
+            &directory.0.join("run.jsonl"),
+            true,
+        )
+        .unwrap();
+        let mut scheduler = Scheduler::default();
+        scheduler.next_batch = 64;
+        scheduler.best_batch = 32;
+        scheduler.best_tokens_per_second = 12345.0;
+        scheduler.slower_batch = Some(128);
+        scheduler.oom_batch = Some(256);
+        scheduler.completed_batches = 12;
+        scheduler.measured_bytes = 10000;
+        scheduler.measured_seconds = 20.0;
+        scheduler.minimum_bytes_per_second = Some(400.0);
+        scheduler.maximum_bytes_per_second = Some(600.0);
+        scheduler.frame_limit = Some(FrameLimit {
+            maximum_batch_size: 128,
+            frame: "response".into(),
+            max_frame_bytes: 16777216,
+        });
+        let mut old = serde_json::to_value(Checkpoint {
+            identity: binding.clone(),
+            scheduler,
+        })
+        .unwrap();
+        old["scheduler"]["throughput_basis_version"] = json!(3);
+        let mut file = private_open(&files.state, false, true).unwrap();
+        serde_json::to_writer(&mut file, &old).unwrap();
+        drop(file);
+        let resumed = files.load(&binding).unwrap();
+        assert_eq!(resumed.completed_batches, 12);
+        assert_eq!(resumed.oom_batch, Some(256));
+        assert!(resumed.frame_limit.is_none());
+        assert_eq!(resumed.next_batch, 1);
+        assert_eq!(resumed.best_batch, 1);
+        assert_eq!(resumed.best_tokens_per_second, 0.0);
+        assert_eq!(resumed.slower_batch, None);
+        assert_eq!(resumed.measured_bytes, 0);
+        assert_eq!(resumed.measured_seconds, 0.0);
+        assert_eq!(resumed.minimum_bytes_per_second, None);
+        assert_eq!(resumed.maximum_bytes_per_second, None);
+        assert_eq!(resumed.throughput_basis_version, THROUGHPUT_BASIS_VERSION);
+
+        // A worker limit can change without changing the performance basis.
+        let mut same_basis = resumed;
+        same_basis.next_batch = 64;
+        same_basis.frame_limit = Some(FrameLimit {
+            maximum_batch_size: 12,
+            frame: "response".into(),
+            max_frame_bytes: 65536,
+        });
+        files.save(&binding, &same_basis).unwrap();
+        let resumed = files.load(&binding).unwrap();
+        assert!(resumed.frame_limit.is_none());
+        assert_eq!(resumed.next_batch, 64);
+        assert_eq!(resumed.completed_batches, 12);
+        assert_eq!(resumed.oom_batch, Some(256));
+    }
+    #[test]
+    fn status_rejects_work_flags_and_unknown_options() {
+        let args = [
+            "--database",
+            "/tmp/index",
+            "--embedding-config",
+            "/tmp/config",
+            "--population-id",
+            "p",
+            "--index-id",
+            "i",
+            "--snapshot",
+            "3",
+            "--status",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert!(options(&args).unwrap().status);
+        let mut bad = args.clone();
+        bad.push("--prepare-only".into());
+        assert!(options(&bad).is_err());
+        let mut bad = args;
+        bad.push("--surprise".into());
+        assert!(options(&bad).is_err());
+    }
+    #[test]
+    fn index_lock_excludes_other_populations_and_checkpoint_rejects_recipe_change() {
+        let directory = Directory::new();
+        let database = directory.0.join("index.sqlite");
+        let binding = identity();
+        let files =
+            Files::open(&database, &binding, &directory.0.join("first.jsonl"), true).unwrap();
+        let mut other = binding.clone();
+        other.population_id = "different-population".into();
+        assert_eq!(
+            Files::open(&database, &other, &directory.0.join("other.jsonl"), true)
+                .err()
+                .unwrap()
+                .code,
+            "population_busy"
+        );
+        let mut scheduler = Scheduler::default();
+        scheduler.next_batch = 23;
+        files.save(&binding, &scheduler).unwrap();
+        drop(files);
+        let files =
+            Files::open(&database, &binding, &directory.0.join("first.jsonl"), true).unwrap();
+        assert_eq!(files.load(&binding).unwrap().next_batch, 23);
+        let mut changed = binding;
+        changed.recipe_id = "different-recipe".into();
+        assert_eq!(
+            files.load(&changed).err().unwrap().code,
+            "population_identity_mismatch"
+        );
+    }
+    #[test]
+    fn unrelated_private_file_is_not_appended_as_a_log() {
+        let directory = Directory::new();
+        let path = directory.0.join("unrelated");
+        let mut original = private_open(&path, false, true).unwrap();
+        original.write_all(b"unrelated retained bytes\n").unwrap();
+        drop(original);
+        assert!(Files::open(&directory.0.join("index.sqlite"), &identity(), &path, true).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"unrelated retained bytes\n");
+    }
+}

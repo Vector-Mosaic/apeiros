@@ -2,6 +2,7 @@
 //! and indexing. Failed inference never selects a remote or lexical fallback.
 use crate::sqlite::Cell;
 use crate::{Engine, Error, Result, text};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -9,8 +10,6 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::Ordering;
-use std::thread;
-use std::time::Duration;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +18,24 @@ pub struct EmbeddingConfig {
     pub cwd: String,
     pub recipe_id: String,
     pub dimensions: usize,
+    #[serde(default)]
+    pub vector_encoding: VectorEncoding,
+}
+#[derive(Clone, Copy, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum VectorEncoding {
+    #[default]
+    #[serde(rename = "json")]
+    Json,
+    #[serde(rename = "f32-le-base64")]
+    F32LeBase64,
+}
+impl VectorEncoding {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::F32LeBase64 => "f32-le-base64",
+        }
+    }
 }
 pub struct EmbeddingProcess {
     config: EmbeddingConfig,
@@ -26,6 +43,7 @@ pub struct EmbeddingProcess {
     input: Option<ChildStdin>,
     output: Option<ChildStdout>,
     counter: u64,
+    frame_limits: Option<(u64, u64, u64)>,
 }
 fn runtime_error(response: &Value) -> Error {
     let error = &response["error"];
@@ -55,10 +73,59 @@ fn runtime_error(response: &Value) -> Error {
             "Local runtime returned malformed input-length diagnostics",
         );
     }
+    if error.get("code").and_then(Value::as_str) == Some("cuda_out_of_memory") {
+        let phase = error["phase"].as_str();
+        let counts = error["token_counts"].as_array();
+        if matches!(phase, Some("inference" | "model_load"))
+            && counts.is_some_and(|v| v.iter().all(|n| n.as_u64().is_some()))
+            && error["padded_tokens"].as_u64().is_some()
+            && error["retryable"].as_bool() == Some(phase == Some("inference"))
+        {
+            return Error::new("cuda_out_of_memory", "Selected GPU recipe exceeded available memory; no substitute was used")
+                .with_details(json!({"phase":phase,"token_counts":counts,"padded_tokens":error["padded_tokens"],"retryable":error["retryable"],"cuda_memory":numeric_metrics(&error["cuda_memory"])}));
+        }
+        return Error::new(
+            "embedding_protocol_error",
+            "Malformed GPU memory diagnostic",
+        );
+    }
     Error::new(
         "embedding_unavailable",
         "Local embedding request was rejected; inspect the configured runtime without substituting another model",
     )
+}
+fn numeric_metrics(value: &Value) -> Value {
+    let mut result = serde_json::Map::new();
+    for key in [
+        "input_tokens",
+        "padded_tokens",
+        "tokenization_seconds",
+        "model_load_seconds",
+        "inference_seconds",
+        "serialization_seconds",
+        "total_seconds",
+        "allocated_bytes",
+        "reserved_bytes",
+        "peak_allocated_bytes",
+        "free_bytes",
+        "total_bytes",
+    ] {
+        if let Some(number) = value
+            .get(key)
+            .filter(|v| v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0))
+        {
+            result.insert(key.into(), number.clone());
+        }
+    }
+    if value.get("cuda_memory").is_some() {
+        result.insert("cuda_memory".into(), numeric_metrics(&value["cuda_memory"]));
+    }
+    Value::Object(result)
+}
+pub struct EmbeddedBatch {
+    pub vectors: Vec<Vec<f32>>,
+    pub token_counts: Value,
+    pub metrics: Value,
 }
 impl Drop for EmbeddingProcess {
     fn drop(&mut self) {
@@ -87,6 +154,7 @@ impl EmbeddingProcess {
             input: None,
             output: None,
             counter: 0,
+            frame_limits: None,
         })
     }
     pub fn recipe_id(&self) -> &str {
@@ -96,8 +164,11 @@ impl EmbeddingProcess {
         self.config.dimensions
     }
     fn start(&mut self) -> Result<()> {
-        if self.child.is_some() {
-            return Ok(());
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return Ok(()),
+                _ => self.reset(),
+            }
         }
         let mut command = Command::new(&self.config.argv[0]);
         command
@@ -124,6 +195,7 @@ impl EmbeddingProcess {
                 if flags < 0
                     || libc::fcntl(output.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
                 {
+                    self.reset();
                     return Err(Error::new(
                         "embedding_unavailable",
                         "Could not establish interruptible local embedding output",
@@ -131,9 +203,33 @@ impl EmbeddingProcess {
                 }
             }
         }
-        let response = self.exchange(json!({"operation":"describe"}))?;
-        self.check_identity(&response)?;
-        Ok(())
+        let outcome = self
+            .exchange(json!({"operation":"describe"}))
+            .and_then(|response| {
+                self.check_identity(&response)?;
+                if self.config.vector_encoding == VectorEncoding::F32LeBase64
+                    && response["supported_vector_encodings"].as_array().is_none_or(|values|
+                        !values.iter().any(|v| v.as_str() == Some(self.config.vector_encoding.label()))) {
+                    return Err(Error::new("embedding_encoding_unavailable", "Runtime does not advertise the explicitly selected compact encoding; no array fallback was attempted"));
+                }
+                if let Some(worker) = response.get("worker") {
+                    let request = worker["max_request_bytes"].as_u64().filter(|n| *n > 0);
+                    let reply = worker["max_response_bytes"].as_u64().filter(|n| *n > 0);
+                    let (Some(request), Some(reply)) = (request, reply) else {
+                        return Err(Error::new(
+                            "embedding_transport_limits_unavailable",
+                            "Configured host worker did not expose its actual frame extents",
+                        ));
+                    };
+                    self.frame_limits =
+                        Some((request, reply, serde_json::to_vec(worker)?.len() as u64));
+                }
+                Ok(())
+            });
+        if outcome.is_err() {
+            self.reset();
+        }
+        outcome
     }
     fn check_identity(&self, response: &Value) -> Result<()> {
         if response.get("recipe_id").and_then(Value::as_str) != Some(self.config.recipe_id.as_str())
@@ -147,10 +243,105 @@ impl EmbeddingProcess {
         }
         Ok(())
     }
-    fn exchange(&mut self, mut request: Value) -> Result<Value> {
+    fn reset(&mut self) {
+        self.frame_limits = None;
+        self.input = None;
+        self.output = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    fn exchange(&mut self, request: Value) -> Result<Value> {
+        let result = self.exchange_once(request);
+        if let Err(error) = &result {
+            if !matches!(
+                error.code.as_str(),
+                "input_too_long" | "cuda_out_of_memory" | "embedding_frame_limit"
+            ) {
+                self.reset();
+            }
+        }
+        result
+    }
+    fn check_frame(&self, request: &Value) -> Result<()> {
+        let Some((maximum_request, maximum_response, worker_metadata_bytes)) = self.frame_limits
+        else {
+            return Ok(());
+        };
+        let texts = request["texts"].as_array();
+        if request["operation"] == "embed" {
+            let count = texts.map_or(0, Vec::len) as u64;
+            // Finite IEEE754 JSON numbers require at most24 spelling bytes plus
+            // a separator. Per-input arrays/count/false metadata fit32 bytes;
+            // the pinned response fields plus numeric metrics fit2048 bytes.
+            // Include the actual trusted worker envelope and this request ID.
+            let fixed =
+                2048 + worker_metadata_bytes + serde_json::to_vec(&request["id"])?.len() as u64;
+            if response_bound(
+                self.config.vector_encoding,
+                count,
+                self.config.dimensions as u64,
+                fixed,
+            )? > maximum_response
+            {
+                let mut low = 0;
+                let mut high = count;
+                while low < high {
+                    let mid = low + (high - low + 1) / 2;
+                    if response_bound(
+                        self.config.vector_encoding,
+                        mid,
+                        self.config.dimensions as u64,
+                        fixed,
+                    )? <= maximum_response
+                    {
+                        low = mid;
+                    } else {
+                        high = mid - 1;
+                    }
+                }
+                let basis = match self.config.vector_encoding {
+                    VectorEncoding::Json => {
+                        "25 bytes per finite JSON vector component,32 per input metadata,2048 fixed numerical envelope plus actual worker metadata/id"
+                    }
+                    VectorEncoding::F32LeBase64 => {
+                        "Exact base64 expansion of count*dimensions*4 bytes,32 per input metadata,2048 fixed numerical envelope plus actual worker metadata/id"
+                    }
+                };
+                return Err(Error::new("embedding_frame_limit","Batch exceeds the configured response frame; no inference was sent")
+                    .with_details(json!({"frame":"response","maximum_batch_size":low,"max_frame_bytes":maximum_response,"requested_batch_size":count,"vector_encoding":self.config.vector_encoding.label(),"response_bound_basis":basis})));
+            }
+        }
+        if serde_json::to_vec(request)?.len() as u64 > maximum_request {
+            let Some(texts) = texts else {
+                return Err(Error::new(
+                    "embedding_protocol_error",
+                    "Non-batch request exceeds configured frame",
+                ));
+            };
+            let mut low = 0usize;
+            let mut high = texts.len();
+            while low < high {
+                let mid = low + (high - low + 1) / 2;
+                let mut prefix = request.clone();
+                prefix["texts"] = json!(&texts[..mid]);
+                if serde_json::to_vec(&prefix)?.len() as u64 <= maximum_request {
+                    low = mid;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            return Err(Error::new("embedding_frame_limit","Batch exceeds the configured request frame; no inference was sent")
+                .with_details(json!({"frame":"request","maximum_batch_size":low,"max_frame_bytes":maximum_request,"requested_batch_size":texts.len(),"request_bound_basis":"Exact JSON serialization of this text prefix"})));
+        }
+        Ok(())
+    }
+    fn exchange_once(&mut self, mut request: Value) -> Result<Value> {
         self.counter += 1;
         let id = format!("discovery-{}", self.counter);
         request["id"] = json!(id);
+        self.check_frame(&request)?;
         let input = self.input.as_mut().ok_or_else(|| {
             Error::new(
                 "embedding_unavailable",
@@ -207,7 +398,33 @@ impl EmbeddingProcess {
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                     ) =>
                 {
-                    thread::sleep(Duration::from_millis(20))
+                    let fd = self
+                        .output
+                        .as_ref()
+                        .ok_or_else(|| {
+                            Error::new("embedding_unavailable", "Embedding output disappeared")
+                        })?
+                        .as_raw_fd();
+                    let mut descriptor = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let ready = unsafe { libc::poll(&mut descriptor, 1, 100) };
+                    if ready < 0
+                        && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                    {
+                        return Err(Error::new(
+                            "embedding_unavailable",
+                            "Embedding output readiness failed",
+                        ));
+                    }
+                    if descriptor.revents & libc::POLLNVAL != 0 {
+                        return Err(Error::new(
+                            "embedding_unavailable",
+                            "Embedding output descriptor is unavailable",
+                        ));
+                    }
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -225,8 +442,17 @@ impl EmbeddingProcess {
         Ok(response)
     }
     pub fn embed(&mut self, kind: &str, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        Ok(self.embed_detailed(kind, texts)?.vectors)
+    }
+    pub fn embed_detailed(&mut self, kind: &str, texts: &[String]) -> Result<EmbeddedBatch> {
         self.start()?;
-        let response=self.exchange(json!({"operation":"embed","kind":kind,"texts":texts,"recipe_id":self.config.recipe_id,"dimensions":self.config.dimensions}))?;
+        let mut request = json!({"operation":"embed","kind":kind,"texts":texts,"recipe_id":self.config.recipe_id,"dimensions":self.config.dimensions});
+        // Existing array configurations retain the original request wire. Only
+        // an explicit compact configuration negotiates a different encoding.
+        if self.config.vector_encoding == VectorEncoding::F32LeBase64 {
+            request["vector_encoding"] = json!(self.config.vector_encoding.label());
+        }
+        let response = self.exchange(request)?;
         self.check_identity(&response)?;
         if response
             .get("truncated")
@@ -238,20 +464,143 @@ impl EmbeddingProcess {
                 "Embedding result did not establish untruncated inputs",
             ));
         }
-        let arrays = response
-            .get("vectors")
-            .and_then(Value::as_array)
-            .filter(|v| v.len() == texts.len())
-            .ok_or_else(|| {
-                Error::new(
-                    "embedding_protocol_error",
-                    "Embedding vector count mismatched",
-                )
-            })?;
-        arrays
-            .iter()
-            .map(|v| parse_vector(v, self.config.dimensions))
-            .collect()
+        let vectors = decode_vectors(
+            &response,
+            self.config.vector_encoding,
+            texts.len(),
+            self.config.dimensions,
+        )?;
+        let counts = response.get("token_counts").cloned().unwrap_or(Value::Null);
+        if !counts.is_null()
+            && counts
+                .as_array()
+                .is_none_or(|v| v.len() != texts.len() || v.iter().any(|n| n.as_u64().is_none()))
+        {
+            return Err(Error::new(
+                "embedding_protocol_error",
+                "Malformed token counts",
+            ));
+        }
+        Ok(EmbeddedBatch {
+            vectors,
+            token_counts: counts,
+            metrics: numeric_metrics(&response["metrics"]),
+        })
+    }
+    pub fn tokenize(&mut self, kind: &str, texts: &[String]) -> Result<Value> {
+        self.start()?;
+        let response = self.exchange(json!({"operation":"tokenize","kind":kind,"texts":texts,"recipe_id":self.config.recipe_id,"dimensions":self.config.dimensions}))?;
+        self.check_identity(&response)?;
+        if response["token_counts"]
+            .as_array()
+            .is_none_or(|v| v.len() != texts.len() || v.iter().any(|n| n.as_u64().is_none()))
+            || response["truncated"].as_array().is_none_or(|v| {
+                v.len() != texts.len() || v.iter().any(|b| b.as_bool() != Some(false))
+            })
+        {
+            return Err(Error::new(
+                "embedding_protocol_error",
+                "Malformed tokenization result",
+            ));
+        }
+        Ok(
+            json!({"token_counts":response["token_counts"],"metrics":numeric_metrics(&response["metrics"])}),
+        )
+    }
+}
+
+fn response_bound(
+    encoding: VectorEncoding,
+    count: u64,
+    dimensions: u64,
+    fixed: u64,
+) -> Result<u64> {
+    let overflow = || Error::new("embedding_protocol_error", "Vector frame extent overflowed");
+    let components = count.checked_mul(dimensions).ok_or_else(overflow)?;
+    let vector_bytes = match encoding {
+        VectorEncoding::Json => components.checked_mul(25),
+        VectorEncoding::F32LeBase64 => components
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(2))
+            .map(|n| n / 3)
+            .and_then(|n| n.checked_mul(4)),
+    }
+    .ok_or_else(overflow)?;
+    vector_bytes
+        .checked_add(count.checked_mul(32).ok_or_else(overflow)?)
+        .and_then(|n| n.checked_add(fixed))
+        .ok_or_else(overflow)
+}
+
+fn decode_vectors(
+    response: &Value,
+    encoding: VectorEncoding,
+    count: usize,
+    dimensions: usize,
+) -> Result<Vec<Vec<f32>>> {
+    let invalid = || {
+        Error::new(
+            "embedding_protocol_error",
+            "Vector response encoding or extent differs from the selected transport",
+        )
+    };
+    if response["dimensions"].as_u64() != Some(dimensions as u64) || dimensions == 0 {
+        return Err(invalid());
+    }
+    match encoding {
+        VectorEncoding::Json => {
+            if response
+                .get("vector_encoding")
+                .is_some_and(|v| v.as_str() != Some("json"))
+                || response.get("vectors_base64").is_some()
+                || response.get("vector_bytes").is_some()
+                || response.get("vector_count").is_some()
+            {
+                return Err(invalid());
+            }
+            let vectors = response["vectors"]
+                .as_array()
+                .filter(|v| v.len() == count)
+                .ok_or_else(invalid)?;
+            vectors
+                .iter()
+                .map(|v| parse_vector(v, dimensions))
+                .collect()
+        }
+        VectorEncoding::F32LeBase64 => {
+            let row_bytes = dimensions.checked_mul(4).ok_or_else(invalid)?;
+            let expected = count.checked_mul(row_bytes).ok_or_else(invalid)?;
+            let encoded_length = expected
+                .checked_add(2)
+                .map(|n| n / 3)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(invalid)?;
+            if response["vector_encoding"] != "f32-le-base64"
+                || response.get("vectors").is_some()
+                || response["vector_count"].as_u64() != Some(count as u64)
+                || response["vector_bytes"].as_u64() != Some(expected as u64)
+            {
+                return Err(invalid());
+            }
+            let encoded = response["vectors_base64"]
+                .as_str()
+                .filter(|s| s.len() == encoded_length)
+                .ok_or_else(invalid)?;
+            let bytes = BASE64.decode(encoded).map_err(|_| invalid())?;
+            if bytes.len() != expected {
+                return Err(invalid());
+            }
+            bytes
+                .chunks_exact(row_bytes)
+                .map(|row| {
+                    let values = row
+                        .chunks_exact(4)
+                        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+                        .collect();
+                    normalize_vector(values)
+                })
+                .collect()
+        }
     }
 }
 
@@ -260,7 +609,7 @@ pub fn parse_vector(value: &Value, dimensions: usize) -> Result<Vec<f32>> {
         .as_array()
         .filter(|v| v.len() == dimensions)
         .ok_or_else(|| Error::new("invalid_vector", "Vector dimensions mismatched"))?;
-    let mut vector = values
+    let vector = values
         .iter()
         .map(|v| {
             v.as_f64()
@@ -270,6 +619,13 @@ pub fn parse_vector(value: &Value, dimensions: usize) -> Result<Vec<f32>> {
                 .ok_or_else(|| Error::new("invalid_vector", "Vector values must be finite"))
         })
         .collect::<Result<Vec<_>>>()?;
+    normalize_vector(vector)
+}
+
+fn normalize_vector(mut vector: Vec<f32>) -> Result<Vec<f32>> {
+    if vector.iter().any(|v| !v.is_finite()) {
+        return Err(Error::new("invalid_vector", "Vector values must be finite"));
+    }
     let norm = vector
         .iter()
         .map(|v| (*v as f64).powi(2))
@@ -318,7 +674,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<f32>> {
     Ok(vector)
 }
 impl Engine {
-    fn register_recipe(&self, recipe: &str, dimensions: usize) -> Result<()> {
+    pub(crate) fn register_recipe(&self, recipe: &str, dimensions: usize) -> Result<()> {
         let rows = self.db.rows(
             "SELECT dimensions FROM embedding_recipes WHERE recipe_id=?",
             &[recipe.into()],
@@ -344,6 +700,13 @@ impl Engine {
         Ok(())
     }
     pub(crate) fn put_embeddings(&self, request: &Value) -> Result<Value> {
+        self.put_embeddings_transaction(request, true)
+    }
+    pub(crate) fn put_embeddings_transaction(
+        &self,
+        request: &Value,
+        owns_transaction: bool,
+    ) -> Result<Value> {
         let recipe = text(request, "recipe_id")?;
         let dimensions = request
             .get("dimensions")
@@ -371,7 +734,9 @@ impl Engine {
             let vector = parse_vector(&item["vector"], dimensions)?;
             parsed.push((digest.to_owned(), signature(&vector), encode(&vector)));
         }
-        self.db.exec("BEGIN IMMEDIATE")?;
+        if owns_transaction {
+            self.db.exec("BEGIN IMMEDIATE")?;
+        }
         let outcome = (|| {
             self.register_recipe(recipe, dimensions)?;
             let mut inserted = 0;
@@ -414,12 +779,14 @@ impl Engine {
                     &[generation.to_string().into()],
                 )?;
             }
-            self.db.exec("COMMIT")?;
+            if owns_transaction {
+                self.db.exec("COMMIT")?;
+            }
             Ok(
                 json!({"generation":self.generation()?,"inserted":inserted,"recipe_id":recipe,"dimensions":dimensions}),
             )
         })();
-        if outcome.is_err() {
+        if outcome.is_err() && owns_transaction {
             let _ = self.db.exec("ROLLBACK");
         }
         outcome
@@ -548,5 +915,263 @@ mod tests {
     fn malformed_overflow_is_not_presented_as_a_reliable_input_diagnostic() {
         let response = json!({"status":"error","error":{"code":"input_too_long","indices":[99],"token_counts":[40000],"max_tokens":32768}});
         assert_eq!(runtime_error(&response).code, "embedding_protocol_error");
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+    fn compact_response(vectors: &[Vec<f32>]) -> Value {
+        let bytes: Vec<u8> = vectors.iter().flat_map(|v| encode(v)).collect();
+        json!({"dimensions":vectors[0].len(),"vector_encoding":"f32-le-base64",
+            "vector_count":vectors.len(),"vector_bytes":bytes.len(),"vectors_base64":BASE64.encode(bytes)})
+    }
+    #[test]
+    fn compact_and_array_use_identical_f32_bytes_and_existing_normalization() {
+        let rows = vec![
+            vec![
+                1.0,
+                -0.0,
+                f32::from_bits(1),
+                -f32::from_bits(1),
+                f32::from_bits(0x007fffff),
+                f32::MIN_POSITIVE,
+                f32::from_bits(0x33800000),
+            ],
+            vec![0.6, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0],
+            vec![3.0, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        let compact = compact_response(&rows);
+        let array = json!({"dimensions":7,"vector_encoding":"json","vectors":rows});
+        let binary = decode_vectors(&compact, VectorEncoding::F32LeBase64, 3, 7).unwrap();
+        // Include the actual JSON encode/decode boundary before f64 -> f32.
+        let array: Value = serde_json::from_slice(&serde_json::to_vec(&array).unwrap()).unwrap();
+        let numeric = decode_vectors(&array, VectorEncoding::Json, 3, 7).unwrap();
+        for (a, b) in binary.iter().zip(&numeric) {
+            assert_eq!(encode(a), encode(b));
+        }
+        assert_eq!(encode(&binary[0]), encode(&rows[0]));
+        assert_eq!(binary[2], vec![0.6, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let mut legacy = array;
+        legacy.as_object_mut().unwrap().remove("vector_encoding");
+        assert!(decode_vectors(&legacy, VectorEncoding::Json, 3, 7).is_ok());
+        assert!(decode_vectors(&legacy, VectorEncoding::F32LeBase64, 3, 7).is_err());
+        assert!(decode_vectors(&compact, VectorEncoding::Json, 3, 7).is_err());
+    }
+    #[test]
+    fn compact_rejects_wrong_encoding_extents_and_nonfinite_or_zero_values() {
+        let valid = compact_response(&[vec![1.0, 0.0]]);
+        for (key, value) in [
+            ("vector_encoding", json!("f64-le-base64")),
+            ("vector_encoding", Value::Null),
+            ("vector_count", json!(2)),
+            ("dimensions", json!(3)),
+            ("vector_bytes", json!(4)),
+            ("vectors", json!([[1.0, 0.0]])),
+            ("vectors_base64", json!("not-base64!!")),
+            ("vectors_base64", json!(BASE64.encode([0u8; 7]))),
+            ("vectors_base64", json!(BASE64.encode([0u8; 9]))),
+            // Valid alphabet but noncanonical nonzero trailing padding bits.
+            ("vectors_base64", json!("AACAPwAAAAF=")),
+        ] {
+            let mut bad = valid.clone();
+            bad[key] = value;
+            assert!(
+                decode_vectors(&bad, VectorEncoding::F32LeBase64, 1, 2).is_err(),
+                "{key}"
+            );
+        }
+        for row in [
+            vec![f32::NAN, 0.0],
+            vec![f32::INFINITY, 0.0],
+            vec![f32::NEG_INFINITY, 1.0],
+            vec![0.0, -0.0],
+        ] {
+            assert_eq!(
+                decode_vectors(&compact_response(&[row]), VectorEncoding::F32LeBase64, 1, 2)
+                    .unwrap_err()
+                    .code,
+                "invalid_vector"
+            );
+        }
+        assert!(decode_vectors(&valid, VectorEncoding::F32LeBase64, usize::MAX, 2).is_err());
+    }
+    #[test]
+    fn compact_frame_bound_uses_whole_payload_base64_extent() {
+        for count in 1..5u64 {
+            for dimensions in 1..5u64 {
+                let payload = vec![0; (count * dimensions * 4) as usize];
+                assert_eq!(
+                    response_bound(VectorEncoding::F32LeBase64, count, dimensions, 2048).unwrap(),
+                    BASE64.encode(payload).len() as u64 + count * 32 + 2048
+                );
+            }
+        }
+        assert!(response_bound(VectorEncoding::F32LeBase64, u64::MAX, 4096, 2048).is_err());
+        let config: EmbeddingConfig = serde_json::from_value(
+            json!({"argv":["/usr/bin/false"],"cwd":"/","recipe_id":"x","dimensions":4096}),
+        )
+        .unwrap();
+        assert_eq!(config.vector_encoding, VectorEncoding::Json);
+        let mut runtime = EmbeddingProcess::new(EmbeddingConfig {
+            vector_encoding: VectorEncoding::F32LeBase64,
+            ..config
+        })
+        .unwrap();
+        runtime.frame_limits = Some((1 << 20, 250000, 100));
+        let request = json!({"operation":"embed","id":"extent","texts":vec!["x";12]});
+        let error = runtime.check_frame(&request).unwrap_err();
+        assert_eq!(error.details.as_ref().unwrap()["maximum_batch_size"], 11);
+        assert_eq!(
+            error.details.as_ref().unwrap()["vector_encoding"],
+            "f32-le-base64"
+        );
+        assert!(runtime.child.is_none());
+    }
+    #[test]
+    fn compact_process_requires_support_then_preserves_selected_wire_and_metrics() {
+        let root =
+            std::env::temp_dir().join(format!("rh-embedding-compact-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let script = root.join("runtime.py");
+        fs::write(&script,r#"import json,sys,base64,struct
+for line in sys.stdin:
+ r=json.loads(line); value={'id':r['id'],'status':'ok','recipe_id':'expected','dimensions':2}
+ if r['operation']=='describe':
+  if sys.argv[1]=='support': value['supported_vector_encodings']=['json','f32-le-base64']
+ else:
+  assert sys.argv[1]=='support', 'no embed before encoding negotiation'
+  assert r['vector_encoding']=='f32-le-base64'
+  value.update(vector_encoding='f32-le-base64',vector_count=1,vector_bytes=8,vectors_base64=base64.b64encode(struct.pack('<2f',.6,.8)).decode(),token_counts=[7],truncated=[False],metrics={'serialization_seconds':.002,'inference_seconds':.1})
+ print(json.dumps(value),flush=True)
+"#).unwrap();
+        for supported in [false, true] {
+            let mut runtime = EmbeddingProcess::new(EmbeddingConfig {
+                argv: vec![
+                    "/usr/bin/python3".into(),
+                    script.to_str().unwrap().into(),
+                    if supported { "support" } else { "old" }.into(),
+                ],
+                cwd: root.to_str().unwrap().into(),
+                recipe_id: "expected".into(),
+                dimensions: 2,
+                vector_encoding: VectorEncoding::F32LeBase64,
+            })
+            .unwrap();
+            let result = runtime.embed_detailed("document", &["x".into()]);
+            if supported {
+                let result = result.unwrap();
+                assert_eq!(result.vectors[0], vec![0.6, 0.8]);
+                assert_eq!(result.token_counts, json!([7]));
+                assert_eq!(result.metrics["serialization_seconds"], 0.002);
+            } else {
+                assert_eq!(result.err().unwrap().code, "embedding_encoding_unavailable");
+                assert!(runtime.child.is_none());
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn gpu_oom_keeps_only_typed_diagnostics_and_never_retries_itself() {
+        let response = json!({"error":{"code":"cuda_out_of_memory","phase":"inference","retryable":true,"token_counts":[4,8],"padded_tokens":16,"cuda_memory":{"free_bytes":123,"secret":"no"},"text":"private"}});
+        let error = runtime_error(&response);
+        assert_eq!(error.code, "cuda_out_of_memory");
+        let details = error.details.unwrap();
+        assert_eq!(details["cuda_memory"]["free_bytes"], 123);
+        assert!(!details.to_string().contains("private"));
+        assert!(!details.to_string().contains("secret"));
+        let mut malformed = response;
+        malformed["error"]["retryable"] = json!(false);
+        assert_eq!(runtime_error(&malformed).code, "embedding_protocol_error");
+    }
+    #[test]
+    fn trusted_frames_are_checked_before_inference_and_exact_request_prefix_is_reported() {
+        let mut runtime = EmbeddingProcess::new(EmbeddingConfig {
+            argv: vec!["/usr/bin/false".into()],
+            cwd: "/".into(),
+            recipe_id: "expected".into(),
+            dimensions: 4096,
+            vector_encoding: VectorEncoding::Json,
+        })
+        .unwrap();
+        runtime.frame_limits = Some((1000000, 250000, 100));
+        let request = json!({"operation":"embed","id":"frame-test","kind":"document","recipe_id":"expected","dimensions":4096,"texts":["a","b","c"]});
+        let error = runtime.check_frame(&request).unwrap_err();
+        assert_eq!(error.code, "embedding_frame_limit");
+        assert_eq!(error.details.as_ref().unwrap()["maximum_batch_size"], 2);
+        assert!(runtime.child.is_none());
+        runtime.frame_limits = Some((512, 1 << 30, 100));
+        let request = json!({"operation":"embed","id":"frame-test","kind":"document","recipe_id":"expected","dimensions":4096,"texts":["x".repeat(200),"y".repeat(200),"z".repeat(200)]});
+        let error = runtime.check_frame(&request).unwrap_err();
+        let max = error.details.as_ref().unwrap()["maximum_batch_size"]
+            .as_u64()
+            .unwrap() as usize;
+        let mut prefix = request.clone();
+        prefix["texts"] = json!(&request["texts"].as_array().unwrap()[..max]);
+        assert!(serde_json::to_vec(&prefix).unwrap().len() <= 512);
+        prefix["texts"] = json!(&request["texts"].as_array().unwrap()[..max + 1]);
+        assert!(serde_json::to_vec(&prefix).unwrap().len() > 512);
+        assert_eq!(error.details.as_ref().unwrap()["frame"], "request");
+        assert!(runtime.child.is_none());
+        for v in [
+            f64::MAX,
+            -f64::MAX,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            -f64::from_bits(1),
+            0.00012345678901234567,
+            -0.00012345678901234567,
+        ] {
+            assert!(serde_json::to_vec(&v).unwrap().len() + 1 <= 25);
+        }
+    }
+    #[test]
+    fn dead_transport_is_reaped_and_later_request_rechecks_pinned_identity() {
+        let root =
+            std::env::temp_dir().join(format!("rh-embedding-reconnect-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let script = root.join("runtime.py");
+        fs::write(&script,r#"import json,sys,pathlib
+p=pathlib.Path(sys.argv[1]); n=int(p.read_text())+1 if p.exists() else 1;p.write_text(str(n))
+for line in sys.stdin:
+ r=json.loads(line)
+ if r['operation']=='describe':
+  print(json.dumps({'id':r['id'],'status':'ok','recipe_id':'expected' if n==1 else 'different','dimensions':2}),flush=True)
+ else: sys.exit(0)
+"#).unwrap();
+        let mut runtime = EmbeddingProcess::new(EmbeddingConfig {
+            argv: vec![
+                "/usr/bin/python3".into(),
+                script.to_str().unwrap().into(),
+                root.join("starts").to_str().unwrap().into(),
+            ],
+            cwd: root.to_str().unwrap().into(),
+            recipe_id: "expected".into(),
+            dimensions: 2,
+            vector_encoding: VectorEncoding::Json,
+        })
+        .unwrap();
+        assert_eq!(
+            runtime
+                .embed("document", &["private".into()])
+                .unwrap_err()
+                .code,
+            "embedding_unavailable"
+        );
+        assert!(runtime.child.is_none());
+        assert_eq!(
+            runtime
+                .embed("document", &["private".into()])
+                .unwrap_err()
+                .code,
+            "embedding_recipe_mismatch"
+        );
+        assert!(runtime.child.is_none());
+        assert_eq!(fs::read_to_string(root.join("starts")).unwrap(), "2");
+        drop(runtime);
+        fs::remove_dir_all(root).unwrap();
     }
 }
