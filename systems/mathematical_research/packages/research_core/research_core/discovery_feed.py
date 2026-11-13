@@ -26,6 +26,7 @@ from .workspace_store import RawCaptureArtifactUnavailableError, WorkspaceIntegr
 
 SCHEMA = "mathematical_research.internal_discovery_feed.v1"
 RECIPE = "core-authorized-text-utf8-contiguous-v1"
+REPO_ROOT = Path(__file__).resolve().parents[5]
 OWNER_KINDS = ("mission", "strategy", "branch", "candidate", "context", "evidence", "session", "capture-annotation")
 FAMILIES = {"mission": "missions", "strategy": "strategies", "branch": "branches",
             "candidate": "candidates", "context": "contexts", "evidence": "evidence",
@@ -353,10 +354,7 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
 def main(argv: list[str] | None = None) -> int:
     """Explicit admin feed; never launched by a search or Mission write."""
     import argparse
-    import signal
-    import socket
-    import sys
-    from .mission_interface import MissionInterface
+    from .release_native_runtime import release_native_environment
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("usage", "run"))
@@ -376,6 +374,7 @@ def main(argv: list[str] | None = None) -> int:
              "index_effects": "source ingestion, current membership and completed-cut coverage through the separate admin socket",
              "commands": {"usage": "read this contract", "run": "resume one selected bootstrap or commit-incremental catch-up"},
              "required": ["workspace-root", "project-id", "mission-id", "source-mode", "admin-socket", "state", "progress-log"],
+             "native_runtime": "The executing source release selects its installed native descriptor and qualified compatibility; canonical-root remains the independent scientific byte root. Uninstalled staging source retains its explicit admitted native binding.",
              "signals": "SIGINT/SIGTERM stop between acknowledged operations; durable exact page replays idempotently",
              "recovery": "rerun identical source/index/state binding; changed source incarnation or index identity refuses resume",
              "qualification": "signal latency and corpus-scale duration require actual staging evidence; this contract does not claim them"}
@@ -393,6 +392,17 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("sealed reads require the exact --canonical-root")
     if args.source_mode == "ordinary_read" and args.canonical_root is not None:
         parser.error("--canonical-root applies only to sealed reads")
+    with release_native_environment(REPO_ROOT):
+        return _run(args)
+
+
+def _run(args: Any) -> int:
+    """Keep installed compatibility bound for every source read in this run."""
+    import signal
+    import socket
+    import sys
+    from .mission_interface import MissionInterface
+
     _private_directory(args.progress_log.parent)
     stopped = False
 

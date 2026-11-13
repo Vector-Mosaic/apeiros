@@ -31,7 +31,7 @@ from research_core.evidence_store import DeletionDirective
 from research_core.mission_evidence import CaptureScope
 from research_core.mission_operation_contract import (
     CHECKPOINT, INTERPRET_MATERIAL, RECORD_CANDIDATE, RECORD_CONTEXT, RECORD_STRATEGY,
-    research_read_selection_schema, research_retrieval_result_schema,
+    research_read_selection_schema, research_retrieval_result_schema, research_read_result_schema,
 )
 from research_core.research_model import deep_thaw
 from research_core.workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
@@ -2070,6 +2070,83 @@ class MissionObservationTests(unittest.TestCase):
             self.assertEqual(result["items"], [])
 
 
+class MissionObservationResearchContractTests(unittest.TestCase):
+    """Wire-schema checks require no Store, native library, or Mission fixture."""
+
+    def test_invalid_selection_is_rejected_and_exported_schema_matches_scientific_owner(self):
+        for selection in (None, {}, {"mode": "record_strategy"},
+                          {"mode": "read", "purpose": "Exact", "ids": ["strategy:strategy.theta.1"], "writer": True},
+                          {"mode": "search", "purpose": "Search", "query": "fixture", "cursor": "without-source"}):
+            with self.subTest(selection=selection), self.assertRaises(ValueError):
+                mission_observation.validate_observation_request({"operation": "research_query", "selection": selection})
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        images = next(item["properties"]["page_images"] for item in deep_thaw(research_read_result_schema())["oneOf"]
+                      if item["properties"]["mode"]["const"] == "retrieve")
+        for name, owned in (("researchSelection", research_read_selection_schema()),
+                            ("researchResult", research_retrieval_result_schema()), ("pageImages", images)):
+            derived = dict(schema["definitions"][name])
+            derived.pop("$comment")
+            self.assertEqual(derived, deep_thaw(owned))
+        self.assertEqual(schema["properties"]["page_images"], {"$ref": "#/definitions/pageImages"})
+        request_validator = Draft7Validator({**schema, "$ref": "#/definitions/request"})
+        request_validator.validate({"operation": "research_query",
+            "selection": {"mode": "read", "purpose": "Exact", "ids": ["strategy:strategy.theta.1"]}})
+        self.assertFalse(request_validator.is_valid({"operation": "research_query",
+            "selection": {"mode": "search", "purpose": "Search", "query": "fixture", "cursor": "without-source"}}))
+
+    def test_discovery_modes_and_page_images_cross_actual_observer_contract(self):
+        from systems.workstation_control.packages.rh_observation import observation_contract as wire
+
+        binding = {"project_id": wire.MISSION_OBSERVE_PROJECT, "mission_id": wire.MISSION_OBSERVE_MISSION,
+                   "root_identity": "fixture-root", "project_commit": 7, "root_digest": "a" * 64,
+                   "transition_head_digest": None, "canonical_authority_digest": "b" * 64}
+        handle = "rd1:" + "c" * 64 + ":fixture-exact-passage"
+        selections = [
+            *({"mode": "discover", "purpose": "Find mathematical leads.", "query": "positive Laplace measure",
+               "matching": matching, "corpora": ["internal", "external"], "revision_scope": "retained"}
+              for matching in ("literal", "description", "combined")),
+            *({"mode": "source_read", "purpose": "Read the exact source.", "handle": handle,
+               "representation": representation, **({"page_number": 17} if representation == "page_image" else {})}
+              for representation in ("text", "original_info", "page_image")),
+            {"mode": "discovery_status", "purpose": "Inspect exact coverage."},
+        ]
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=")
+        for selection in selections:
+            with self.subTest(selection=selection):
+                request = {"operation": "research_query", "selection": selection, "source_binding": binding}
+                envelope = {"request": request, "cursor_mac_key": "d" * 64}
+                decoded = wire.decode_mission_request(json.dumps(envelope).encode(), contract_path=SCHEMA_PATH)
+                self.assertEqual(decoded, envelope)
+                result = {"mode": selection["mode"], "purpose": selection["purpose"], "project_commit_cut": 7,
+                          "state": "present", "snapshot": 11, "recipe_id": "fixture-recipe", "coverage": {},
+                          "candidate_scope": {}, "items": [{"handle": handle}], "next_cursor": None}
+                response = {"schema_version": mission_observation.SCHEMA, "operation": "research_query",
+                            "source_binding": binding, "state": "present", "reason": None,
+                            "completeness": "exhausted", "items": [{"kind": "research_query", "result": result}],
+                            "next_cursor": None, "coverage": None}
+                if selection.get("representation") == "page_image":
+                    response["page_images"] = {"schema_version": "mathematical_research.page_images.v1",
+                        "items": [{"source_id": "fixture-original", "source_sha256": "e" * 64,
+                                   "page_number": 17, "context_id": "fixture-page17", "mime_type": "image/png",
+                                   "sha256": hashlib.sha256(png).hexdigest(), "bytes": len(png),
+                                   "data_base64": base64.b64encode(png).decode()}]}
+                wire.validate_mission_result(response, request, contract_path=SCHEMA_PATH)
+                with self.assertRaises(wire.ObservationContractError):
+                    wire.validate_mission_result({**response, "writer": True}, request, contract_path=SCHEMA_PATH)
+                if "page_images" in response:
+                    response["page_images"]["items"][0]["mime_type"] = "application/pdf"
+                    with self.assertRaises(wire.ObservationContractError):
+                        wire.validate_mission_result(response, request, contract_path=SCHEMA_PATH)
+        for selection in ({"mode": "ingest_source", "purpose": "Invalid write"},
+                          {"mode": "discovery_status", "purpose": "Inspect", "writer": True},
+                          {"mode": "source_read", "purpose": "Read", "handle": handle,
+                           "representation": "page_image", "page_number": 0},
+                          {"mode": "discover", "purpose": "Find", "query": "measure", "source_config": "/tmp/root"}):
+            with self.subTest(selection=selection), self.assertRaises(wire.ObservationContractError):
+                wire.decode_mission_request(json.dumps({"request": {"operation": "research_query", "selection": selection},
+                    "cursor_mac_key": "d" * 64}).encode(), contract_path=SCHEMA_PATH)
+
+
 class MissionOperatorResearchQueryTests(CurrentParticipantReadFixture, unittest.TestCase):
     """The native operator composes science reads without a live research worker."""
 
@@ -2279,24 +2356,6 @@ class MissionOperatorResearchQueryTests(CurrentParticipantReadFixture, unittest.
         self.assertEqual(content["treatments"], {"selected": document["treatments"]["selected"]})
         self.assertEqual(content["context_qualifications"]["restrictions"], ["Assume n >= N."])
         self.assertNotIn("UNSELECTED-TREATMENT", json.dumps(content))
-
-    def test_invalid_selection_is_rejected_and_exported_schema_matches_scientific_owner(self):
-        for selection in (None, {}, {"mode": "record_strategy"},
-                          {"mode": "read", "purpose": "Exact", "ids": ["strategy:strategy.theta.1"], "writer": True},
-                          {"mode": "search", "purpose": "Search", "query": "fixture", "cursor": "without-source"}):
-            with self.subTest(selection=selection), self.assertRaises(ValueError):
-                mission_observation.validate_observation_request({"operation": "research_query", "selection": selection})
-        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-        for name, owned in (("researchSelection", research_read_selection_schema()),
-                            ("researchResult", research_retrieval_result_schema())):
-            derived = dict(schema["definitions"][name])
-            derived.pop("$comment")
-            self.assertEqual(derived, deep_thaw(owned))
-        request_validator = Draft7Validator({**schema, "$ref": "#/definitions/request"})
-        request_validator.validate({"operation": "research_query",
-            "selection": {"mode": "read", "purpose": "Exact", "ids": ["strategy:strategy.theta.1"]}})
-        self.assertFalse(request_validator.is_valid({"operation": "research_query",
-            "selection": {"mode": "search", "purpose": "Search", "query": "fixture", "cursor": "without-source"}}))
 
     def test_large_exact_research_result_is_complete_for_native_transport_paging(self):
         self._stop_fixture()

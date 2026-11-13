@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
+from contextlib import redirect_stdout, redirect_stderr
 from dataclasses import FrozenInstanceError
 import os
 from pathlib import Path
@@ -215,6 +217,58 @@ class ReleaseNativeRuntimeTests(unittest.TestCase):
                 patch.object(TOOL, "_emit"):
             self.assertEqual(TOOL.main(["owner-asr0a-preflight", "--request", "unused.json"]), 2)
             self.assertEqual({key: os.environ.get(key) for key in explicit}, explicit)
+
+    def test_discovery_feed_cli_keeps_qualified_legacy_reader_scope(self):
+        from research_core import discovery_feed as feed
+        from research_core.mission_interface import MissionInterface
+        native = runtime.native_store
+        prior = self._compatible_binding()
+        self._write_binding({**prior, "schema": runtime.PROFILE_UPGRADE_SCHEMA,
+            "compatibility": {**prior["compatibility"],
+                "mode": native.INSTALLED_PROFILE_UPGRADE_MODE, "format_id": native.FORMAT_ID,
+                "projection_profile_digest": "f" * 64, "legacy_format_id": native.LEGACY_FORMAT_ID,
+                "legacy_projection_profile_digest": "c" * 64}})
+        canonical = Path(self.temporary.name) / ("b" * 40)
+        output = Path(self.temporary.name) / "feed"
+        service = object()
+
+        def require_legacy_reader():
+            self._assert_runtime()
+            bridge = SimpleNamespace(library_sha256=self.digest, profile_digest="f" * 64,
+                legacy_profile_digest="c" * 64, format_id=native.FORMAT_ID,
+                reader_admission=None, writer_admission=None,
+                installed_compatibility=native._INSTALLED_RUNTIME_COMPATIBILITY.get())
+            # A bare library/SHA environment cannot read this different producer.
+            native.validate_reader_for_producer(bridge, "d" * 64)
+
+        def open_source(workspace, project, mission, *, canonical_repo_root):
+            require_legacy_reader()
+            self.assertEqual((workspace, project, mission), (output / "source", "project.fixture", "mission.fixture"))
+            self.assertEqual(canonical_repo_root, canonical)
+            return service
+
+        arguments = ["run", "--workspace-root", str(output / "source"),
+            "--project-id", "project.fixture", "--mission-id", "mission.fixture",
+            "--source-mode", "sealed_read", "--canonical-root", str(canonical),
+            "--admin-socket", str(output / "admin.sock"), "--state", str(output / "state.json"),
+            "--progress-log", str(output / "progress.jsonl"), "--max-pages", "1", "--format", "json"]
+        for fails in (False, True):
+            with self.subTest(source_read_fails=fails):
+                def advance(selected, **kwargs):
+                    self.assertIs(selected, service)
+                    require_legacy_reader()
+                    if fails:
+                        raise ValueError("bounded source read failed")
+                    return {"complete": True, "state": "complete", "pages_committed": 1, "sources_processed": 1}
+                with patch.object(feed, "REPO_ROOT", self.root), \
+                        patch.object(MissionInterface, "open_sealed_read_only", side_effect=open_source) as opened, \
+                        patch.object(feed, "advance_feed", side_effect=advance) as advanced, \
+                        patch("socket.socket"), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(feed.main(arguments), 1 if fails else 0)
+                    opened.assert_called_once()
+                    advanced.assert_called_once()
+                self.assertIsNone(native._INSTALLED_RUNTIME_COMPATIBILITY.get())
+                self.assertFalse(any(key in os.environ for key in runtime._LIBRARY_ENV))
 
     def test_uninstalled_explicit_staging_binding_is_preserved_and_partial_pair_rejected(self):
         uninstalled = Path(self.temporary.name)
