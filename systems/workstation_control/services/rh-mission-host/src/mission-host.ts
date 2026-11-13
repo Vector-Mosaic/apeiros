@@ -3307,6 +3307,8 @@ export function constructMissionGoalRequest(
         'Read-only scientific discovery and exact source access for every Mission worker, including '
         + 'helpers and reviewers, without a read grant. Begin with mode=usage for the closed selection. Current queries use '
         + 'one coherent cut; exact historical reads and continuations retain their returned cut. '
+        + 'discover defaults to indexed text without embeddings; discover_batch explores text/literal queries together. '
+        + 'Description/combined matching is explicitly optional. Read full source context before mathematical reliance. '
         + 'This does not authorize semantic writes, Strategy, checkpoint, formal execution or Admission.'
       ),
       inputSchema: config.researchReadRequestSchema,

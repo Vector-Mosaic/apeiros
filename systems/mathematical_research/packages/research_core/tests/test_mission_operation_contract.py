@@ -1041,10 +1041,22 @@ class MissionOperationContractTests(unittest.TestCase):
                 branch["properties"]["mode"]["const"]  # type: ignore[index]
                 for branch in schema["oneOf"]  # type: ignore[union-attr]
             }
-        self.assertEqual(retrieve_modes(root_retrieve), {"read", "search", "inventory", "checkpoint", "changes_since_checkpoint", "hooks", "captures", "proof_attention", "publication_result"})
+        # Shared-source discovery and retained history are available to the
+        # executive as well as descendants. They remain read selections within
+        # retrieve, not new scientific operations or a read-grant mechanism.
+        self.assertEqual(retrieve_modes(root_retrieve), {
+            "discover", "discover_batch", "source_read", "discovery_status",
+            "read", "search", "inventory", "checkpoint", "changes_since_checkpoint",
+            "hooks", "captures", "proof_attention", "publication_result",
+            "history_inventory", "history_search", "history_read", "history_traverse",
+        })
         self.assertEqual(
             retrieve_modes(shared_retrieve),
             {
+                "discover",
+                "discover_batch",
+                "source_read",
+                "discovery_status",
                 "search",
                 "read",
                 "history_inventory",
@@ -1081,8 +1093,8 @@ class MissionOperationContractTests(unittest.TestCase):
         }
         self.assertEqual(deep_thaw(validate_semantic_request(root_search)), root_search)
         self.assertEqual(deep_thaw(validate_semantic_request(root_read)), root_read)
-        with self.assertRaises(MissionOperationContractError):
-            validate_semantic_request(_request(RETRIEVE, historical_search["selection"]))
+        root_history = _request(RETRIEVE, historical_search["selection"])
+        self.assertEqual(deep_thaw(validate_semantic_request(root_history)), root_history)
         self.assertEqual(
             deep_thaw(validate_research_read_request(historical_search)),
             historical_search,
@@ -1226,7 +1238,10 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(projection["allowed_operations"], list(MISSION_OPERATION_ORDER))
         self.assertEqual(
             [variant["properties"]["mode"]["const"] for variant in guides[RETRIEVE]["input_schema"]["oneOf"]],
-            ["publication_result", "read", "search", "inventory", "checkpoint", "changes_since_checkpoint", "hooks", "captures", "proof_attention"],
+            ["discover", "discover_batch", "source_read", "discovery_status",
+             "publication_result", "read", "search", "inventory", "checkpoint",
+             "changes_since_checkpoint", "hooks", "captures", "proof_attention",
+             "history_inventory", "history_search", "history_read", "history_traverse"],
         )
 
         def descriptions(value):

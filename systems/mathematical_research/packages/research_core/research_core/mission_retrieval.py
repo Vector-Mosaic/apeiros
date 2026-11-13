@@ -1489,6 +1489,7 @@ def research_retrieve(
     service: Any, selection: Mapping[str, Any], *, caller: Mapping[str, Any],
     research_query_context: Mapping[str, Any],
     project_commit_cut: int | None = None,
+    _discovery_index_binding: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Read within the caller's held snapshot; never enter the root console.
 
@@ -1514,6 +1515,39 @@ def research_retrieve(
         service._store.read_root_retrieval_cut(cut_project_commit=cut)
     query = {key: deep_thaw(value) for key, value in selection.items() if key != "cursor"}
     mode = str(query["mode"])
+    if mode == "discover_batch":
+        # First pages share the current held scientific cut and the first
+        # returned library snapshot. Ordinary per-query cursors remain bound to
+        # each exact caller/query and can be continued independently. This keeps
+        # batch exploration out of the model's repeated Host round trips without
+        # adding a second cursor protocol or allowing hidden inference.
+        from .mission_discovery import normalize
+        queries = [normalize({"mode": "discover", "purpose": query["purpose"], **entry})
+                   for entry in query["queries"]]
+        if any(entry["matching"] not in {"text", "literal"} for entry in queries):
+            _error("research_discovery_request_invalid", "Batched discovery permits text and literal matching only.")
+        binding = None
+        pages = []
+        for index, entry in enumerate(queries):
+            page, observed_cut = research_retrieve(
+                service, entry, caller=caller, research_query_context=research_query_context,
+                project_commit_cut=cut, _discovery_index_binding=binding,
+            )
+            actual = {"index_id": page["coverage"]["index_id"], "snapshot": page["snapshot"]}
+            if observed_cut != cut or (binding is not None and actual != binding):
+                raise WorkspaceIntegrityError("discovery batch changed its scientific or library cut")
+            binding = actual
+            pages.append({"query_index": index, "selection": entry, "result": page})
+        if binding is None:
+            _error("research_discovery_request_invalid", "Discovery batch requires at least one query.")
+        return ({"mode": mode, "purpose": query["purpose"], "project_commit_cut": cut,
+                 "state": "present" if any(page["result"]["items"] for page in pages) else "none",
+                 "snapshot": binding["snapshot"], "recipe_id": None,
+                 "coverage": {**binding, "project_commit_cut": cut,
+                              "current_source_authority": "rechecked_by_core_for_each_query"},
+                 "candidate_scope": {"procedure": "independent_text_first_pages",
+                                     "continuation": "Use each returned selection and result.next_cursor with discover."},
+                 "items": pages, "next_cursor": None}, cut)
     from .mission_discovery import MODES as DISCOVERY_MODES
     if mode == "search" or mode in DISCOVERY_MODES:
         query = _normalized(query)
@@ -1540,7 +1574,8 @@ def research_retrieve(
             _error("research_read_cursor_invalid", "Research continuation no longer matches this exact caller/Epoch/query/cut.")
     if mode in DISCOVERY_MODES:
         from .mission_discovery import retrieve
-        result, continuation = retrieve(service, query, cut=cut, position=continuation)
+        result, continuation = retrieve(service, query, cut=cut, position=continuation,
+                                        index_binding=_discovery_index_binding)
     elif mode == "read":
         indexed_cut = cut if service._store.read_metadata()["schema_version"] in {12, 13} else None
         result = {"mode": mode, "purpose": query["purpose"],

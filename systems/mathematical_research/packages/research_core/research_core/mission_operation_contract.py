@@ -818,7 +818,7 @@ _LEGACY_RETRIEVE_INPUT_SCHEMA = {
         ),
     ]
 }
-DISCOVERY_RETRIEVE_MODES = ("discover", "source_read", "discovery_status")
+DISCOVERY_RETRIEVE_MODES = ("discover", "discover_batch", "source_read", "discovery_status")
 ROOT_RETRIEVE_MODES = (
     "read", "search", "inventory", "checkpoint", "changes_since_checkpoint",
     "hooks", "captures", "proof_attention", "publication_result",
@@ -850,14 +850,30 @@ def _root_query_schema(mode: str, properties: Mapping[str, Any], *, required: Se
     )
 
 
+_DISCOVERY_QUERY_PROPERTIES = {
+    "query": {**_TEXT, "description": "Text matching defaults to whitespace-separated literal terms; double quotes group an exact phrase. No synonym inference. Inspect original mathematics before reliance."},
+    "matching": {**_enum("text", "literal", "description", "combined"), "description": "Defaults to text: indexed lexical matching without embedding inference. Literal preserves whole-query substring semantics. Description and combined explicitly request the optional local vector route."},
+    "text_mode": {**_enum("all", "any"), "description": "Text only. Require all clauses (default) or any clause; ranking exposes matched clauses and proximity, not mathematical applicability."},
+    "exclude": {**_array(_TEXT, nonempty=True), "description": "Text only. Exclude passages containing any of these literal phrases."},
+    "bibliography": {**_closed({
+        "title": _TEXT, "author": _TEXT, "identifier": _TEXT,
+        "year_from": {"type": "integer", "minimum": 1, "maximum": 9999},
+        "year_to": {"type": "integer", "minimum": 1, "maximum": 9999},
+    }, required=()), "description": "Text only. Narrow known source metadata: casefolded title/author/identifier substrings and inclusive publication-year bounds (1–9999). Years use explicitly recorded metadata, including exact four-digit strings; unknown years do not match a year filter and dates are never inferred."},
+    "corpora": _array(_enum("internal", "external"), nonempty=True),
+    "source_ids": _array(_TEXT, nonempty=True),
+    "revision_scope": _enum("retained", "current"),
+}
 _DISCOVERY_SELECTIONS = [
-    _root_query_schema("discover", {
-        "query": _TEXT,
-        "matching": _enum("literal", "description", "combined"),
-        "corpora": _array(_enum("internal", "external"), nonempty=True),
-        "source_ids": _array(_TEXT, nonempty=True),
-        "revision_scope": _enum("retained", "current"),
-    }, required=("query",)),
+    _root_query_schema("discover", _DISCOVERY_QUERY_PROPERTIES, required=("query",)),
+    _closed({"mode": {"const": "discover_batch"}, "purpose": _TEXT,
+             "queries": {**_array(_closed({
+                 **_DISCOVERY_QUERY_PROPERTIES,
+                 "matching": _enum("text", "literal"),
+                 "page_size": _HISTORICAL_PAGE_SIZE,
+             }, required=("query",)), nonempty=True),
+                 "description": "Independent text/literal first pages in one tool call and one scientific/library cut. Each result returns its ordinary discover selection and independently signed continuation. Continue through discover; batches never invoke embeddings."}},
+            required=("mode", "purpose", "queries")),
     _closed({"mode": {"const": "source_read"}, "purpose": _TEXT,
              "handle": {"type": "string", "pattern": r"^rd1:[0-9a-f]{64}:.+(?![\s\S])"},
              "representation": _enum("text", "page_image", "original_info"),
@@ -2120,7 +2136,14 @@ _OPERATIONS = (
             "committed state without waiting for unrelated saves. Capture pending selects "
             "already-saved material awaiting interpretation, not in-flight capture work. "
             "Use captures with exact thread_ids filters and page_size/cursor paging when "
-            "selecting several capture descriptors. Read consumes only exact selected handles."
+            "selecting several capture descriptors. Read consumes only exact selected handles. "
+            "For acquired literature and retained bodies, discover defaults to fast indexed text "
+            "matching: whitespace terms or double-quoted phrases, text_mode all/any, optional "
+            "literal exclusions and bibliography filters. discover_batch returns independent "
+            "text/literal first pages at one cut with ordinary per-query continuations. "
+            "Description/combined vector matching is explicitly selected, never mandatory. "
+            "Use source_read for exact context and original pages; search ranking is not "
+            "mathematical applicability or proof."
         ),
         "read_only",
         True,

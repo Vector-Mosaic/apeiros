@@ -70,7 +70,7 @@ the repository `research_embeddings` JSONL protocol. Local-only environment
 settings are enforced; no remote URL, downloaded model or alternative provider
 is chosen by a search request. Missing runtime, wrong recipe/dimensions,
 truncation or invalid vectors fail the description/combined request. A caller
-may deliberately select literal search separately.
+may deliberately select text or literal search independently of that runtime.
 
 ## Source and ingestion protocol
 
@@ -131,13 +131,31 @@ adds only newly needed text. Batch progress does not repeatedly scan all history
 
 ## Search and exact reads
 
-`search` accepts `query`, `matching` (`literal`, `description`, `combined`),
+`search` accepts `query`, `matching` (`text` by default, or explicit `literal`,
+`description`, `combined`),
 `corpora` (default both `internal`, `external`), and `revision_scope` (default
 `retained`, optionally `current`). Internal selection requires `project_id`,
 `mission_id`, `root_identity` and `project_commit_cut`. Optional `source_ids` narrows exact source
 identities. `snapshot` and `index_id` pin the separate derived index; the first
 query may omit them. Pagination uses `offset` and `limit` (default 25). Core seals
 these fields and the full query in its caller-bound continuation.
+
+Text matching uses whitespace-separated casefolded literal terms and
+double-quoted literal phrases. `text_mode` is `all` (default) or `any`; `exclude`
+contains literal phrases that disqualify a passage. Search syntax does not infer
+synonyms, stemming or mathematical equivalence. Bibliographic narrowing selects
+recorded `title`, `author`, `year_from`, `year_to` and `identifier` under
+`bibliography`; missing metadata does not satisfy a filter.
+
+The existing trigram index discovers candidate text and exact matching checks
+the selected clauses. Text ranking uses matched-clause count, shortest covering
+span, earliest match and immutable passage ID. It is independent of changing
+corpus frequencies, preserving an old query's ordering after ingestion. Exact
+matched-passage counts accompany results; unrelated total passage counts are
+explicitly not counted on this fast path. Text and literal matching never invoke
+embedding inference. Core additionally exposes independent text/literal first
+pages through `discover_batch`, sharing one scientific/library cut and returning
+ordinary per-query continuations.
 
 Literal matching is Unicode full casefolded substring of the identified text
 representation. SQLite FTS5 trigrams select candidates for three-or-more-character

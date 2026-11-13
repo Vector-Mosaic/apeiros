@@ -46,9 +46,19 @@ This is the executive's own scientific grounding, not a required Scout/Historian
 
 The [shared-source discovery extension](../Contracts.md#shared-mathematical-source-discovery)
 has a staging implementation; use only modes actually advertised by the selected
-reader's `usage`. Where available, `discover` selects literal, description or
-combined matching; `source_read` follows exact passage/context, original identity
-or page-image selections; `discovery_status` exposes configured coverage.
+reader's `usage`. Where available, ordinary `discover` uses fast text matching:
+choose useful terms, quote exact phrases, and select all/any clauses, exclusions
+or recorded bibliographic filters as needed. `discover_batch` tries independent
+text/literal formulations in one call; each result has its own continuation.
+You choose the searches and assess the mathematics. Follow promising results,
+reformulate unhelpful queries and use source navigation without requiring a
+semantic score to endorse a source. Explicit `literal` preserves whole-query
+substring matching; `description` and `combined` are optional additional routes,
+not required steps or automatic fallbacks. Judge their use by useful discovery
+and total time, not an obligation to use the available model.
+
+`source_read` follows exact passage/context, original identity or page-image
+selections; `discovery_status` exposes configured coverage.
 Existing `search` still covers owner fields and Capture metadata, not raw bodies.
 Local acquired literature is not automatically a Mission-visible source. Keep
 match basis, original/version, known notices and extraction/coverage limitations

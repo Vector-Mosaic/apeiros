@@ -18,7 +18,7 @@ from typing import Any
 from .research_model import deep_thaw
 from .workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
 
-MODES = frozenset({"discover", "source_read", "discovery_status"})
+MODES = frozenset({"discover", "discover_batch", "source_read", "discovery_status"})
 
 
 def _error(code: str, message: str) -> None:
@@ -29,7 +29,13 @@ def _error(code: str, message: str) -> None:
 def normalize(selection: Mapping[str, Any]) -> dict[str, Any]:
     result = {k: deep_thaw(v) for k, v in selection.items() if k != "cursor"}
     if result["mode"] == "discover":
-        result.setdefault("matching", "combined")
+        result.setdefault("matching", "text")
+        if result["matching"] == "text":
+            result.setdefault("text_mode", "all")
+            if "exclude" in result:
+                result["exclude"] = sorted(set(result["exclude"]))
+        elif any(key in result for key in ("text_mode", "exclude", "bibliography")):
+            _error("research_discovery_request_invalid", "text_mode, exclude and bibliography require matching=text.")
         result.setdefault("revision_scope", "retained")
         result["corpora"] = sorted(set(result.get("corpora", ["internal", "external"])))
         result.setdefault("page_size", 25)
@@ -66,6 +72,8 @@ def _request(payload: Mapping[str, Any], *, source_read: bool = False) -> dict[s
             code = "reader_unavailable"
         if code in {"index_identity_mismatch", "snapshot_unavailable"}:
             _error("research_read_cursor_invalid", "The selected discovery index or generation is no longer available.")
+        if code in {"invalid_request", "invalid_query"}:
+            _error("research_discovery_request_invalid", "The local reader rejected the search expression or text filters; check the declared query syntax.")
         if source_read and code in {"source_not_found", "source_unavailable", "source_root_unavailable", "page_render_unavailable"}:
             return {"status": "unavailable", "reason": code}
         _error("research_discovery_unavailable", "Local mathematical discovery is unavailable (" + code + "); no alternative provider was used.")
@@ -148,7 +156,8 @@ def _reader_links(item: dict[str, Any], purpose: str) -> None:
 
 
 def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
-             position: Mapping[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+             position: Mapping[str, Any] | None,
+             index_binding: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Return a qualified page and a private position for Core's signed cursor."""
     mode = selection["mode"]
     result: dict[str, Any] = {
@@ -202,12 +211,22 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
                                    else "untrusted_source_material")
         return result, None
     query = normalize(selection)
+    if mode != "discover":
+        _error("research_discovery_request_invalid", "Discovery batches are orchestrated by the shared research reader.")
     if position is not None and (not isinstance(position, Mapping) or set(position) != {"index_id", "snapshot", "offset", "recipe_id"}):
         _error("research_read_cursor_invalid", "Mathematical discovery continuation has an invalid index binding.")
     offset = 0 if position is None else position["offset"]
     snapshot = None if position is None else position["snapshot"]
     index_id = None if position is None else position["index_id"]
     recipe_id = None if position is None else position["recipe_id"]
+    if index_binding is not None:
+        if (set(index_binding) != {"index_id", "snapshot"}
+            or not isinstance(index_binding["index_id"], str)
+            or type(index_binding["snapshot"]) is not int):
+            raise WorkspaceIntegrityError("invalid private discovery batch binding")
+        if position is not None and (index_id, snapshot) != (index_binding["index_id"], index_binding["snapshot"]):
+            _error("research_read_cursor_invalid", "Discovery continuation differs from the selected batch snapshot.")
+        index_id, snapshot = index_binding["index_id"], index_binding["snapshot"]
     items: list[dict[str, Any]] = []
     observed: dict[str, Any] = {}
     while len(items) < query["page_size"]:
@@ -217,6 +236,9 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
                    "offset": offset}
         if "source_ids" in query:
             request["source_ids"] = query["source_ids"]
+        for name in ("text_mode", "exclude", "bibliography"):
+            if name in query:
+                request[name] = query[name]
         for name, value in (("snapshot", snapshot), ("index_id", index_id), ("recipe_id", recipe_id)):
             if value is not None:
                 request[name] = value

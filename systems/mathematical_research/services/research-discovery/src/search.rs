@@ -4,6 +4,8 @@ use crate::{Engine, Error, Result, fold, text};
 use serde_json::{Value, json};
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+mod text;
+
 fn hamming(left: &[u8], right: &[u8]) -> u32 {
     let a = left.chunks_exact(8);
     let b = right.chunks_exact(8);
@@ -37,12 +39,25 @@ impl Selection {
         let matching = request
             .get("matching")
             .and_then(Value::as_str)
-            .unwrap_or("combined")
+            .unwrap_or("text")
             .to_owned();
-        if !matches!(matching.as_str(), "literal" | "description" | "combined") {
+        if !matches!(
+            matching.as_str(),
+            "text" | "literal" | "description" | "combined"
+        ) {
             return Err(Error::new(
                 "invalid_request",
-                "matching must be literal, description or combined",
+                "matching must be text, literal, description or combined",
+            ));
+        }
+        if matching != "text"
+            && ["text_mode", "exclude", "bibliography"]
+                .iter()
+                .any(|key| request.get(key).is_some())
+        {
+            return Err(Error::new(
+                "invalid_request",
+                "text_mode, exclude and bibliography apply only to text matching",
             ));
         }
         let corpora = request
@@ -327,7 +342,12 @@ impl Engine {
         let mut recipe = None;
         let mut represented = None;
         let mut indexed_scope_count = None;
-        let (ranked, more, candidate_scope) = if selection.matching == "literal" {
+        let mut matched_scope_count = None;
+        let (ranked, more, candidate_scope) = if selection.matching == "text" {
+            let result = self.text_candidates(&selection, request, query)?;
+            matched_scope_count = Some(result.matched);
+            (result.ranked, result.more, result.scope)
+        } else if selection.matching == "literal" {
             let mut ids = self.literal_candidates(
                 &selection,
                 query,
@@ -452,15 +472,18 @@ impl Engine {
             }
         }
         let count = match indexed_scope_count {
-            Some(count) => count,
-            None => self.db.scalar(&format!("SELECT COUNT(*) FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE {}",selection.predicate),&selection.args)?,
+            Some(count) => Some(count),
+            None if selection.matching == "text" => None,
+            None => Some(self.db.scalar(&format!("SELECT COUNT(*) FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE {}",selection.predicate),&selection.args)?),
         };
         let coverage = self.scoped_coverage(request, selection.snapshot)?;
         Ok(
             json!({"snapshot":selection.snapshot,"recipe_id":recipe,"items":items,
             "next_offset":if more{Some(selection.offset.saturating_add(selection.limit))}else{None},
             "candidate_scope":candidate_scope,"coverage":{"indexed_passages_in_selected_scope":count,"embedded_passages_in_selected_scope":represented,
-                "description_coverage":if represented.is_some_and(|n|(n as i64)<count){"partial"}else if represented.is_some(){"all_indexed_passages"}else{"not_requested"},
+                "matched_passages_in_selected_scope":matched_scope_count,
+                "indexed_scope_count":if count.is_some(){"counted"}else{"not_counted_for_text_query"},
+                "description_coverage":if represented.zip(count).is_some_and(|(n,c)|(n as i64)<c){"partial"}else if represented.is_some(){"all_indexed_passages"}else{"not_requested"},
                 "declared_inputs":coverage,"does_not_establish_complete_acquisition_or_mathematical_coverage":true},
             "scope":{"mission_id":request.get("mission_id"),"project_id":request.get("project_id"),"project_commit_cut":request.get("project_commit_cut"),"revision_scope":request.get("revision_scope").unwrap_or(&json!("retained")),"matching":selection.matching}}),
         )

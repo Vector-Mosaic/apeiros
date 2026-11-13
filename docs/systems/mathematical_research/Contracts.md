@@ -705,9 +705,32 @@ New discovery covers authorized retained owner mathematics, captured bodies
 and acquired external sources. Its default is retained authorized material;
 current-only, historical and source filters narrow that selection explicitly.
 Existing current `search` and `history_search` retain their present semantics.
+Ordinary `discover` defaults to `matching:"text"`, without embedding or reranking
+inference. Its query consists of whitespace-separated literal terms and
+double-quoted literal phrases, normalized by Unicode casefolding. `text_mode`
+selects all positive clauses (default) or any positive clause; `exclude` removes
+passages containing any selected literal phrase. There is no inferred stemming,
+synonym expansion or mathematical equivalence. Malformed syntax is an explicit
+request error. Results are ordered by matched positive-clause count, smallest
+covering span, earliest match and immutable passage identity, using only the
+query and exact passage rather than changing global corpus statistics.
+
+Bibliographic narrowing uses recorded title, author, publication-year bounds
+and identifiers, alongside exact source IDs and corpus/revision scope. Unknown
+metadata does not satisfy a selected field, and dataset metadata does not
+establish acquisition of its original publication. These filters do not infer
+mathematical applicability or change source authority.
+
+`discover_batch` exposes independent text/literal first-page queries in one
+agent call. They share one scientific cut and one library snapshot; each result
+retains its own query and ordinary signed continuation. Continue a result with
+its returned `discover` selection rather than treating the batch as one merged
+ranking. Batch search performs no inference. Exact source reading and existing
+scientific navigation remain available independently of every matching route.
+
 Literal matching names the searched text/notation representation and its actual
 normalization; it is not a claim of PDF-byte matching or formula equivalence.
-Mathematical-description matching supplies possible relevance across wording
+Explicit mathematical-description matching supplies possible relevance across wording
 or representation. Combined results preserve the literal, passage and
 description channels that contributed; a rank or score is not a probability,
 compatibility judgment or proof premise.

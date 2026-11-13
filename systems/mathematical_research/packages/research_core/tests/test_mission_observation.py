@@ -2104,7 +2104,11 @@ class MissionObservationResearchContractTests(unittest.TestCase):
         selections = [
             *({"mode": "discover", "purpose": "Find mathematical leads.", "query": "positive Laplace measure",
                "matching": matching, "corpora": ["internal", "external"], "revision_scope": "retained"}
-              for matching in ("literal", "description", "combined")),
+              for matching in ("text", "literal", "description", "combined")),
+            {"mode": "discover", "purpose": "Find source-bound terminology.", "query": 'measure "positive half-line"',
+             "text_mode": "all", "exclude": ["signed measure"], "bibliography": {"author": "Schilling", "year_to": 2012}},
+            {"mode": "discover_batch", "purpose": "Explore terminology together.", "queries": [
+                {"query": "unique measure"}, {"query": "Laplace", "matching": "literal"}]},
             *({"mode": "source_read", "purpose": "Read the exact source.", "handle": handle,
                "representation": representation, **({"page_number": 17} if representation == "page_image" else {})}
               for representation in ("text", "original_info", "page_image")),

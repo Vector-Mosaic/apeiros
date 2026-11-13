@@ -1542,13 +1542,23 @@ physical database for both collections.
 Extend the existing shared reader and its thin native-development consumer.
 Keep existing exact search and historical search semantics. New discovery
 defaults to retained authorized material, with explicit current-only,
-historical and source narrowing. Literal text/notation matching and local
-mathematical-description matching can contribute to one candidate list, with
-their contributing channels visible. Embed original mathematical passages as
-well as useful existing descriptions for descriptive retrieval; no LLM-summary
-prerequisite or new description-generation project is selected. Rank combination
-must not present heterogeneous
-scores as probabilities or mathematical equivalence. Transparent grouping may
+historical and source narrowing. Fast text search and exact source navigation
+are the primary path. Agents choose terms, phrases, alternative formulations,
+bibliographic narrowing and batches of independent queries, then read and judge
+the returned mathematics themselves. Ordinary discovery must not invoke
+embedding or reranking inference. Its lexical ordering aids finding text; it
+does not judge mathematical relevance or compatibility. Preserve existing
+exact-substring search separately.
+
+Local mathematical-description and combined matching remain explicitly selected
+additional routes, with contributing channels visible. Their future model,
+ranking and ordinary-workflow role remain for separate evaluation against total
+time to find and correctly understand useful mathematics, including agent round
+trips. Existing vectors and source representations remain useful retained work;
+their existence does not require agents to use them. No heavier model, learned
+reranker, compulsory semantic fallback, LLM-summary prerequisite or new
+description-generation project is selected. Rank combination must not present
+heterogeneous scores as probabilities or mathematical equivalence. Transparent grouping may
 reduce duplicate presentation without erasing exact versions, authorship or
 independence.
 
@@ -1561,10 +1571,10 @@ existing public-lookup route. Acquisition and source reads do not create
 Evidence automatically: selected actual use retains the existing
 [selective source custody and interpretation](../../Contracts.md#raw-capture-and-evidence-contract).
 
-Qwen3-Embedding-8B is the first concrete candidate for local retrieval
-evaluation, not a selected production model, installed runtime or change to
-Mission reasoning/Ultra policy. Its evaluated revision and full query/document
-recipe must be pinned.
+Qwen3-Embedding-8B is the evaluated local semantic baseline, not an established
+best mathematical retriever or change to Mission reasoning/Ultra policy. Its
+evaluated revision and full query/document recipe remain pinned; installation
+and qualified source coverage belong to Status and the operations owner.
 TheoremSearch's [retrieval study](https://arxiv.org/html/2602.05216v1) is a useful
 basis, but equivalent-theorem retrieval and descriptions omitting proofs or
 background do not cover this system's broader methods, obstructions and

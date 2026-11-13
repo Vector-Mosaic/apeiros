@@ -87,7 +87,11 @@ class DiscoveryContractTests(unittest.TestCase):
 
     def test_shared_and_root_advertise_same_closed_discovery_selections(self):
         choices = [
+            {"mode": "discover", "purpose": "Find exact mathematical language", "query": 'measure "positive half-line"',
+             "text_mode": "all", "exclude": ["signed measure"], "bibliography": {"author": "Schilling", "year_from": 2010}},
             {"mode": "discover", "purpose": "Find a useful positivity method", "query": "positive transform", "matching": "combined"},
+            {"mode": "discover_batch", "purpose": "Explore alternative terminology", "queries": [
+                {"query": "positive measure", "page_size": 3}, {"query": "Laplace", "matching": "literal"}]},
             {"mode": "source_read", "purpose": "Read exact assumptions", "handle": "rd1:" + "a" * 64 + ":p1", "before": 1},
             {"mode": "discovery_status", "purpose": "Understand actual source coverage"},
         ]
@@ -98,8 +102,26 @@ class DiscoveryContractTests(unittest.TestCase):
             with self.assertRaises(MissionOperationContractError):
                 validate_research_read_request({"mode": "retrieve", "selection": {**selection, "socket_path": "/tmp/other-reader"}})
         normalized = discovery.normalize(choices[0])
+        self.assertEqual(normalized["matching"], "text")
+        self.assertEqual(normalized["text_mode"], "all")
         self.assertEqual(normalized["revision_scope"], "retained")
         self.assertEqual(normalized["corpora"], ["external", "internal"])
+
+    def test_batch_schema_disallows_hidden_semantic_calls_or_nested_cursors(self):
+        for entry in ({"query": "measure", "matching": "combined"},
+                      {"query": "measure", "matching": "description"},
+                      {"query": "measure", "cursor": "old-query"},
+                      {"query": "measure", "mode": "source_read"}):
+            with self.subTest(entry=entry), self.assertRaises(MissionOperationContractError):
+                validate_research_read_request({"mode": "retrieve", "selection": {
+                    "mode": "discover_batch", "purpose": "Explore", "queries": [entry]}})
+
+    def test_text_options_cannot_be_silently_ignored_by_another_route(self):
+        for matching in ("literal", "description", "combined"):
+            with self.subTest(matching=matching), self.assertRaises(MissionInterfaceError) as caught:
+                discovery.normalize({"mode": "discover", "purpose": "Find", "query": "measure",
+                                     "matching": matching, "bibliography": {"title": "Bernstein"}})
+            self.assertEqual(caught.exception.code, "research_discovery_request_invalid")
 
     def test_page_image_is_lifted_to_native_envelope_with_source_metadata(self):
         png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jXioAAAAASUVORK5CYII=")
@@ -163,6 +185,74 @@ class DiscoveryCoreTests(unittest.TestCase):
             result = self.fixture._query(self.epoch, "discover", query="positivity", matching="literal")
         self.assertEqual(result["items"][0]["source"]["metadata"]["source_handle"], self.handle)
         self.assertEqual(self.service._store.read_metadata()["current_project_commit"], before)
+
+    def test_default_text_and_filters_reach_engine_without_semantic_recipe(self):
+        response = {**self.response([self.hit()]), "recipe_id": None,
+                    "coverage": {"indexed_passages_in_selected_scope": None,
+                                 "indexed_passages_count_state": "not_counted",
+                                 "matched_passages_in_selected_scope": 1}}
+        with mock.patch.object(discovery, "_request", return_value=response) as send:
+            result = self.fixture._query(self.epoch, "discover", query='positive "unique measure"',
+                text_mode="any", exclude=["signed measure"], bibliography={"title": "Bernstein", "year_to": 2012})
+        request = send.call_args.args[0]
+        self.assertEqual(request["matching"], "text")
+        self.assertEqual(request["text_mode"], "any")
+        self.assertEqual(request["exclude"], ["signed measure"])
+        self.assertEqual(request["bibliography"], {"title": "Bernstein", "year_to": 2012})
+        self.assertNotIn("recipe_id", request)
+        self.assertNotIn("query_vector", request)
+        self.assertIsNone(result["recipe_id"])
+        self.assertIsNone(result["coverage"]["indexed_passages_in_selected_scope"])
+
+    def test_batch_pins_one_library_cut_and_independent_query_cursors(self):
+        responses = [{**self.response([self.hit()], offset=1, snapshot=17), "recipe_id": None},
+                     {**self.response([self.hit()], offset=2, snapshot=17), "recipe_id": None}]
+        before = self.service._store.read_metadata()["current_project_commit"]
+        with mock.patch.object(discovery, "_request", side_effect=responses) as send:
+            batch = self.fixture._query(self.epoch, "discover_batch", queries=[
+                {"query": "positive", "page_size": 1}, {"query": "measure", "page_size": 1}])
+        self.assertEqual(send.call_count, 2)
+        self.assertNotIn("snapshot", send.call_args_list[0].args[0])
+        self.assertEqual(send.call_args_list[1].args[0]["snapshot"], 17)
+        self.assertEqual(send.call_args_list[1].args[0]["index_id"], "index.test")
+        self.assertEqual(batch["snapshot"], 17)
+        self.assertIsNone(batch["next_cursor"])
+        self.assertEqual(self.service._store.read_metadata()["current_project_commit"], before)
+        first, second = batch["items"]
+        self.assertNotEqual(first["result"]["next_cursor"], second["result"]["next_cursor"])
+        self.fixture._capture(self.epoch, "after-batched-query")
+        with mock.patch.object(discovery, "_request", return_value={**self.response([], snapshot=17), "recipe_id": None}) as send:
+            continued = self.fixture._query(self.epoch, "discover", query="positive", page_size=1,
+                                           cursor=first["result"]["next_cursor"])
+        self.assertEqual(continued["project_commit_cut"], batch["project_commit_cut"])
+        self.assertEqual(send.call_args.args[0]["offset"], 1)
+        with mock.patch.object(discovery, "_request") as send:
+            response = self.service.execute_semantic_operation(
+                self.fixture._request(RETRIEVE, {**second["selection"], "cursor": first["result"]["next_cursor"]}),
+                executive_epoch_id=self.epoch, root_query_context=self.fixture.key)
+        self.assertEqual(response["status"], "rejected")
+        self.assertEqual(response["error"]["code"], "research_read_cursor_invalid")
+        send.assert_not_called()
+
+    def test_batch_rechecks_internal_custody_for_each_query(self):
+        denied = RawCaptureArtifactUnavailableError(capture_id=self.capture_id, artifact_ordinal=0,
+                                                    disposition="quarantined")
+        original = self.service._store.read_raw_capture_artifact_binding
+        calls = 0
+        def custody(**kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise denied
+            return original(**kwargs)
+        with mock.patch.object(discovery, "_request", side_effect=[
+                {**self.response([self.hit()]), "recipe_id": None},
+                {**self.response([self.hit()]), "recipe_id": None}]), \
+             mock.patch.object(self.service._store, "read_raw_capture_artifact_binding", side_effect=custody):
+            batch = self.fixture._query(self.epoch, "discover_batch", queries=[
+                {"query": "positive"}, {"query": "measure"}])
+        self.assertEqual(len(batch["items"][0]["result"]["items"]), 1)
+        self.assertEqual(batch["items"][1]["result"]["items"], [])
 
     def test_current_custody_denial_never_exposes_cached_text(self):
         denied = RawCaptureArtifactUnavailableError(capture_id=self.capture_id, artifact_ordinal=0,
@@ -253,6 +343,20 @@ class DiscoveryEngineIntegrationTests(unittest.TestCase):
                     feed()
                     before_reads = service._store.read_metadata()["current_project_commit"]
                     with mock.patch.dict(os.environ, {"RH_RESEARCH_DISCOVERY_SOCKET": str(reader)}):
+                        # The real daemon has no embedding configuration. These
+                        # default text queries and their batch therefore prove
+                        # that the ordinary path does not load an embedding model.
+                        batch = fixture._query(epoch, "discover_batch", queries=[
+                            {"query": '"Exact output" actual-engine-', "corpora": ["internal"], "page_size": 1},
+                            {"query": "actual-engine-first actual-engine-second", "text_mode": "any",
+                             "corpora": ["internal"], "page_size": 1}])
+                        self.assertEqual(len(batch["items"]), 2)
+                        for entry in batch["items"]:
+                            self.assertEqual(entry["selection"]["matching"], "text")
+                            self.assertEqual(entry["result"]["snapshot"], batch["snapshot"])
+                            self.assertIsNone(entry["result"]["recipe_id"])
+                            self.assertEqual(len(entry["result"]["items"]), 1)
+                            self.assertIsNotNone(entry["result"]["next_cursor"])
                         selection = {"query": "Exact output for actual-engine-", "matching": "literal",
                                      "corpora": ["internal"], "page_size": 1}
                         page1 = fixture._query(epoch, "discover", **selection)
@@ -264,6 +368,14 @@ class DiscoveryEngineIntegrationTests(unittest.TestCase):
                         self.assertEqual(service._store.read_metadata()["current_project_commit"], before_reads)
                         fixture._capture(epoch, "actual-engine-later")
                         feed()
+                        first_entry = batch["items"][0]
+                        continued = fixture._query(epoch, "discover", **{
+                            key: value for key, value in first_entry["selection"].items() if key not in {"mode", "purpose"}},
+                            cursor=first_entry["result"]["next_cursor"])
+                        self.assertEqual(continued["snapshot"], batch["snapshot"])
+                        self.assertEqual(continued["project_commit_cut"], batch["project_commit_cut"])
+                        self.assertEqual(len(continued["items"]), 1)
+                        self.assertIsNone(continued["next_cursor"])
                         page2 = fixture._query(epoch, "discover", **selection, cursor=page1["next_cursor"])
                         self.assertEqual(page2["project_commit_cut"], page1["project_commit_cut"])
                         self.assertEqual(page2["snapshot"], page1["snapshot"])
