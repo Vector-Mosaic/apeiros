@@ -1,5 +1,7 @@
 use rh_research_discovery::embeddings::{EmbeddingConfig, EmbeddingProcess};
-use rh_research_discovery::{Engine, Error, Result, SourceConfig, request_error, usage};
+use rh_research_discovery::{
+    Engine, Error, Result, SearchCache, SourceConfig, request_error, usage,
+};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
@@ -40,10 +42,12 @@ struct Binding {
     sources: Option<SourceConfig>,
     embeddings: Option<Arc<Mutex<EmbeddingProcess>>>,
     embedding_identity: Option<Value>,
+    search_cache: Arc<SearchCache>,
 }
 impl Binding {
     fn engine(&self, writable: bool) -> Result<Engine> {
         let mut engine = Engine::open(&self.db, writable)?;
+        engine.use_shared_search_cache(self.search_cache.clone());
         engine
             .use_shared_embedding_process(self.embeddings.clone(), self.embedding_identity.clone());
         if let Some(config) = &self.sources {
@@ -272,6 +276,7 @@ fn run() -> Result<()> {
             sources: engine.source_config(),
             embeddings: engine.shared_embedding_process(),
             embedding_identity: engine.embedding_identity(),
+            search_cache: engine.shared_search_cache(),
         };
         let (reader, reader_guard) = bind(Path::new(&path))?;
         let administrative = admin_socket

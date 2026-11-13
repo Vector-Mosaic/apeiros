@@ -6,6 +6,7 @@ pub mod embeddings;
 pub mod ingest;
 pub mod population;
 mod search;
+pub use search::cache::SearchCache;
 pub mod sqlite;
 
 use serde::Deserialize;
@@ -117,6 +118,8 @@ pub struct Engine {
     pub(crate) db: Db,
     writable: bool,
     pub(crate) index_id: String,
+    pub(crate) index_file_identity: (u64, u64),
+    pub(crate) search_cache: Arc<SearchCache>,
     pub(crate) embeddings: Option<Arc<Mutex<embeddings::EmbeddingProcess>>>,
     embedding_identity: Option<Value>,
     sources: Option<SourceConfig>,
@@ -139,7 +142,7 @@ pub struct InternalRoot {
 }
 impl Engine {
     pub fn open(path: &Path, writable: bool) -> Result<Self> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         if !path.is_absolute() {
             return Err(Error::new(
                 "invalid_path",
@@ -169,6 +172,7 @@ impl Engine {
             ));
         }
         let db = Db::open(path, writable)?;
+        let metadata = path.metadata()?;
         if writable {
             db.exec(include_str!("schema.sql"))?;
             // Additive upgrade of predeployment derived queues. Atomic DDL and
@@ -223,10 +227,18 @@ impl Engine {
             db,
             writable,
             index_id,
+            index_file_identity: (metadata.dev(), metadata.ino()),
+            search_cache: Arc::new(SearchCache::default()),
             embeddings: None,
             embedding_identity: None,
             sources: None,
         })
+    }
+    pub fn shared_search_cache(&self) -> Arc<SearchCache> {
+        self.search_cache.clone()
+    }
+    pub fn use_shared_search_cache(&mut self, cache: Arc<SearchCache>) {
+        self.search_cache = cache;
     }
     pub fn set_embedding_process(&mut self, config: embeddings::EmbeddingConfig) -> Result<()> {
         self.embedding_identity =

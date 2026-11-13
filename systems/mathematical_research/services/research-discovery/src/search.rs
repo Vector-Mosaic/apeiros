@@ -2,8 +2,10 @@ use crate::embeddings::{decode, parse_vector, signature};
 use crate::sqlite::Cell;
 use crate::{Engine, Error, Result, fold, text};
 use serde_json::{Value, json};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
+use std::time::Instant;
 
+pub(crate) mod cache;
 mod text;
 
 fn hamming(left: &[u8], right: &[u8]) -> u32 {
@@ -32,6 +34,7 @@ struct Selection {
     limit: usize,
     candidates: usize,
     matching: String,
+    source_narrowed: bool,
 }
 impl Selection {
     fn new(engine: &Engine, request: &Value) -> Result<Self> {
@@ -191,6 +194,7 @@ impl Selection {
             limit: number("limit", 25, false)?,
             candidates: number("candidate_limit", 4096, false)?,
             matching,
+            source_narrowed: request.get("source_ids").is_some(),
         })
     }
 }
@@ -234,47 +238,57 @@ impl Engine {
         selection: &Selection,
         recipe: &str,
         vector: &[f32],
-    ) -> Result<(Vec<(i64, f64)>, usize, i64)> {
+    ) -> Result<(Vec<(i64, f64)>, usize, i64, Value)> {
+        let started = Instant::now();
         let signature = signature(vector);
-        // Source eligibility is a source-level fact. Repeating the same current
-        // membership/history/security joins for every passage caused millions
-        // of random SQLite page reads on the measured corpus. This compact
-        // request-local set keeps the exact original predicate and snapshot.
-        let source_sql = format!(
-            "SELECT s.record_id,(SELECT COUNT(*) FROM passages p WHERE p.record_id=s.record_id) FROM sources s WHERE {}",
-            selection.predicate
-        );
-        let mut source_rows = self.db.prepare(&source_sql, &selection.args)?;
-        let mut selected_sources = HashSet::new();
-        let mut indexed = 0i64;
-        while let Some(row) = source_rows.next()? {
-            selected_sources.insert(row[0].text()?.to_owned());
-            indexed += row[1].integer()?;
-        }
-        drop(source_rows);
-        // The compact primary key supplies a read-volume estimate without
-        // traversing float payloads. This chooses an execution strategy, never
-        // a result/resource cap: both paths visit every eligible represented
-        // passage and apply the same deterministic candidate heap.
-        let vector_count = self.db.scalar(
-            "SELECT COUNT(*) FROM vectors INDEXED BY sqlite_autoindex_vectors_1 WHERE recipe_id=?",
-            &[recipe.into()],
-        )?;
-        let point_probe = indexed as u128 * vector.len() as u128 * 4
-            <= vector_count as u128 * signature.len() as u128;
+        let source_started = Instant::now();
+        let (selected_sources, source_selection_cache_hit) =
+            self.search_cache.sources(self, selection)?;
+        let indexed = selected_sources.indexed;
+        let source_eligibility_seconds = source_started.elapsed().as_secs_f64();
+        // Explicit source selections never initialize a corpus cache or count
+        // every recipe vector. Both paths still visit every eligible represented
+        // passage with exactly the same signature/id candidate ordering.
+        let strategy_started = Instant::now();
+        let high_water = cache::SearchCache::high_water(self)?;
+        // Rowid is an upper bound on total vector count across recipes. It is a
+        // cheap, deliberately conservative read-volume estimate, not coverage.
+        let point_probe = selection.source_narrowed
+            || indexed as u128 * vector.len() as u128 * 4
+                <= high_water.1 as u128 * signature.len() as u128;
+        let strategy_estimate_seconds = strategy_started.elapsed().as_secs_f64();
+        let mut signature_cache_hit = false;
+        let mut signature_cache_payload_bytes = 0;
+        let cache_started = Instant::now();
+        let corpus = if point_probe {
+            None
+        } else {
+            let (corpus, hit) =
+                self.search_cache
+                    .signatures(self, recipe, vector.len(), high_water)?;
+            signature_cache_hit = hit;
+            signature_cache_payload_bytes = corpus.payload_bytes;
+            Some(corpus)
+        };
+        let signature_cache_preparation_seconds = cache_started.elapsed().as_secs_f64();
         // Heap comparison includes the unique passage id, and final ordering
         // also breaks ties by id. A whole-corpus SQL sort cannot change the
         // chosen candidates; it only materializes/copies every signature.
         let mut heap: BinaryHeap<(u32, i64, String)> = BinaryHeap::new();
         let mut represented = 0;
-        let mut consider = |row: &[Cell]| -> Result<()> {
-            if row[3].integer()? != vector.len() as i64 {
+        let scan_started = Instant::now();
+        let mut scanned_rows = 0usize;
+        let mut consider = |id: i64,
+                            dimensions: i64,
+                            bits: &[u8],
+                            digest: &dyn Fn() -> Result<String>|
+         -> Result<()> {
+            if dimensions != vector.len() as i64 {
                 return Err(Error::new(
                     "embedding_recipe_mismatch",
                     "Stored dimensions differ within the selected recipe",
                 ));
             }
-            let bits = row[1].blob()?;
             if bits.len() != signature.len() {
                 return Err(Error::new(
                     "index_corrupt",
@@ -283,30 +297,55 @@ impl Engine {
             }
             let distance = hamming(bits, &signature);
             represented += 1;
-            let candidate = (distance, row[0].integer()?, row[2].text()?.to_owned());
+            // Passage IDs are unique. The digest cannot affect a distance/id
+            // tie, so allocate it only when this candidate enters the heap.
             if heap.len() < selection.candidates {
-                heap.push(candidate);
-            } else if heap.peek().is_some_and(|worst| &candidate < worst) {
+                heap.push((distance, id, digest()?));
+            } else if heap
+                .peek()
+                .is_some_and(|worst| (distance, id) < (worst.0, worst.1))
+            {
                 heap.pop();
-                heap.push(candidate);
+                heap.push((distance, id, digest()?));
             }
             Ok(())
         };
         if point_probe {
-            for record in &selected_sources {
+            for record in &selected_sources.records {
                 let mut statement = self.db.prepare("SELECT p.id,v.signature,v.text_sha256,v.dimensions FROM passages p CROSS JOIN vectors v ON v.text_sha256=p.text_sha256 WHERE p.record_id=? AND v.recipe_id=? AND v.generation<=?", &[record.clone().into(),recipe.into(),selection.snapshot.into()])?;
                 while let Some(row) = statement.next()? {
-                    consider(&row)?;
+                    scanned_rows += 1;
+                    consider(
+                        row[0].integer()?,
+                        row[3].integer()?,
+                        row[1].blob()?,
+                        &|| Ok(row[2].text()?.to_owned()),
+                    )?;
                 }
             }
         } else {
-            let mut statement = self.db.prepare("SELECT p.id,v.signature,v.text_sha256,v.dimensions,p.record_id FROM vectors v CROSS JOIN passages p ON p.text_sha256=v.text_sha256 WHERE v.recipe_id=? AND v.generation<=?", &[recipe.into(),selection.snapshot.into()])?;
-            while let Some(row) = statement.next()? {
-                if selected_sources.contains(row[4].text()?) {
-                    consider(&row)?;
+            let corpus = corpus.as_ref().unwrap();
+            let membership: Vec<bool> = corpus
+                .sources
+                .iter()
+                .map(|record| selected_sources.records.contains(record))
+                .collect();
+            for row in &corpus.rows {
+                if row.generation > selection.snapshot {
+                    continue;
+                }
+                scanned_rows += 1;
+                if membership[row.source] {
+                    consider(
+                        row.id,
+                        row.dimensions,
+                        &corpus.signatures[row.offset..row.offset + row.length],
+                        &|| Ok(crate::hex_digest(&row.digest)),
+                    )?;
                 }
             }
         }
+        let signature_scan_and_selection_seconds = scan_started.elapsed().as_secs_f64();
         if represented == 0 {
             return Err(Error::new(
                 "semantic_index_unavailable",
@@ -315,8 +354,11 @@ impl Engine {
         }
         let mut reranked = Vec::with_capacity(heap.len());
         let mut cache: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut exact_vector_fetch_decode_seconds = 0.0;
+        let mut exact_cosine_scoring_seconds = 0.0;
         for (_, id, digest) in heap {
             if !cache.contains_key(&digest) {
+                let fetch_started = Instant::now();
                 let rows=self.db.rows("SELECT vector FROM vectors WHERE recipe_id=? AND text_sha256=? AND generation<=?",&[recipe.into(),digest.clone().into(),selection.snapshot.into()])?;
                 let bytes = rows
                     .first()
@@ -324,7 +366,9 @@ impl Engine {
                     .ok_or_else(|| Error::new("index_corrupt", "Selected vector disappeared"))?
                     .blob()?;
                 cache.insert(digest.clone(), decode(bytes)?);
+                exact_vector_fetch_decode_seconds += fetch_started.elapsed().as_secs_f64();
             }
+            let scoring_started = Instant::now();
             let stored = &cache[&digest];
             let score = stored
                 .iter()
@@ -332,22 +376,58 @@ impl Engine {
                 .map(|(a, b)| *a as f64 * *b as f64)
                 .sum::<f64>();
             reranked.push((id, score));
+            exact_cosine_scoring_seconds += scoring_started.elapsed().as_secs_f64();
         }
+        let order_started = Instant::now();
         reranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        Ok((reranked, represented, indexed))
+        let exact_order_seconds = order_started.elapsed().as_secs_f64();
+        let timings = json!({
+            "source_eligibility_and_passage_count_seconds":source_eligibility_seconds,
+            "scan_strategy_estimate_seconds":strategy_estimate_seconds,
+            "signature_cache_preparation_seconds":signature_cache_preparation_seconds,
+            "signature_cache_hit":signature_cache_hit,
+            "source_selection_cache_hit":source_selection_cache_hit,
+            "signature_cache_payload_bytes":signature_cache_payload_bytes,
+            "signature_scan_and_selection_seconds":signature_scan_and_selection_seconds,
+            "exact_vector_fetch_decode_seconds":exact_vector_fetch_decode_seconds,
+            "exact_cosine_scoring_seconds":exact_cosine_scoring_seconds,
+            "exact_order_seconds":exact_order_seconds,
+            "semantic_candidates_seconds":started.elapsed().as_secs_f64(),
+            "strategy":if point_probe{"selected_source_point_probe"}else{"packed_signature_scan"},
+            "selected_source_records":selected_sources.records.len(),
+            "scanned_rows":scanned_rows,
+            "represented_passages":represented,
+            "reranked_passages":reranked.len(),
+            "fetched_unique_vectors":cache.len()
+        });
+        Ok((reranked, represented, indexed, timings))
     }
     pub(crate) fn search(&mut self, request: &Value) -> Result<Value> {
+        let started = Instant::now();
+        let selection_started = Instant::now();
         let selection = Selection::new(self, request)?;
         let query = text(request, "query")?;
+        // Private operator diagnostics. These wall durations overlap only where
+        // an explicitly named total includes its component phases. They exclude
+        // request admission, Engine opening, JSON serialization and transport.
+        let mut timings = json!({
+            "selection_seconds":selection_started.elapsed().as_secs_f64(),
+            "text_candidates_seconds":null,"literal_candidates_seconds":null,
+            "recipe_resolution_seconds":null,"query_vector_preparation_seconds":null,
+            "embedding":null,"semantic_candidates":null,"fusion_and_page_seconds":null
+        });
         let mut recipe = None;
         let mut represented = None;
         let mut indexed_scope_count = None;
         let mut matched_scope_count = None;
         let (ranked, more, candidate_scope) = if selection.matching == "text" {
+            let phase = Instant::now();
             let result = self.text_candidates(&selection, request, query)?;
+            timings["text_candidates_seconds"] = json!(phase.elapsed().as_secs_f64());
             matched_scope_count = Some(result.matched);
             (result.ranked, result.more, result.scope)
         } else if selection.matching == "literal" {
+            let phase = Instant::now();
             let mut ids = self.literal_candidates(
                 &selection,
                 query,
@@ -358,9 +438,11 @@ impl Engine {
             if more {
                 ids.pop();
             }
+            timings["literal_candidates_seconds"] = json!(phase.elapsed().as_secs_f64());
             (ids.into_iter().enumerate().map(|(rank,id)|(id,json!([{"channel":"literal","rank":selection.offset+rank+1,"meaning":"casefolded substring in identified text representation"}]))).collect::<Vec<_>>(),more,
              json!({"procedure":"complete_selected_literal_matches","short_query_index":"trigram for at least three folded characters; direct selected text for shorter literal"}))
         } else {
+            let recipe_started = Instant::now();
             let selected_recipe = if let Some(value) = request.get("recipe_id") {
                 value
                     .as_str()
@@ -388,6 +470,8 @@ impl Engine {
                     .recipe_id()
                     .to_owned()
             };
+            timings["recipe_resolution_seconds"] = json!(recipe_started.elapsed().as_secs_f64());
+            let vector_started = Instant::now();
             let query_vector = if let Some(vector) = request.get("query_vector") {
                 let dimensions = vector
                     .as_array()
@@ -406,35 +490,51 @@ impl Engine {
                         )
                     })?
                     .clone();
+                let wait_started = Instant::now();
                 let mut runtime = process.lock().map_err(|_| {
                     Error::new(
                         "embedding_unavailable",
                         "Local embedding owner is unavailable",
                     )
                 })?;
+                let runtime_mutex_wait_seconds = wait_started.elapsed().as_secs_f64();
                 if runtime.recipe_id() != selected_recipe {
                     return Err(Error::new(
                         "embedding_recipe_mismatch",
                         "Requested query recipe differs from configured runtime",
                     ));
                 }
-                runtime.embed("query", &[query.to_owned()])?.remove(0)
+                let exchange_started = Instant::now();
+                let mut output = runtime.embed_detailed("query", &[query.to_owned()])?;
+                timings["embedding"] = json!({
+                    "runtime_mutex_wait_seconds":runtime_mutex_wait_seconds,
+                    "exchange_and_decode_seconds":exchange_started.elapsed().as_secs_f64(),
+                    "runtime_metrics":output.metrics,
+                    "token_counts":output.token_counts
+                });
+                output.vectors.remove(0)
             };
-            let (semantic, count, indexed) =
+            timings["query_vector_preparation_seconds"] =
+                json!(vector_started.elapsed().as_secs_f64());
+            let (semantic, count, indexed, semantic_timings) =
                 self.description_candidates(&selection, &selected_recipe, &query_vector)?;
+            timings["semantic_candidates"] = semantic_timings;
             represented = Some(count);
             indexed_scope_count = Some(indexed);
             recipe = Some(selected_recipe);
+            let fusion_started = Instant::now();
+            let mut combined_literal_seconds = 0.0;
             let mut merged: HashMap<i64, (f64, Vec<Value>)> = HashMap::new();
             for (rank, (id, score)) in semantic.iter().enumerate() {
                 merged.insert(*id,(if selection.matching=="description"{*score}else{1.0/(60.0+(rank+1) as f64)},vec![json!({"channel":"description","rank":rank+1,"cosine_similarity":score,"meaning":"candidate mathematical relevance, not equivalence or applicability"})]));
             }
             if selection.matching == "combined" {
-                for (rank, id) in self
-                    .literal_candidates(&selection, query, selection.candidates, 0)?
-                    .iter()
-                    .enumerate()
-                {
+                let literal_started = Instant::now();
+                let literal =
+                    self.literal_candidates(&selection, query, selection.candidates, 0)?;
+                combined_literal_seconds = literal_started.elapsed().as_secs_f64();
+                timings["literal_candidates_seconds"] = json!(combined_literal_seconds);
+                for (rank, id) in literal.iter().enumerate() {
                     let entry = merged.entry(*id).or_insert((0.0, Vec::new()));
                     entry.0 += 1.0 / (60.0 + (rank + 1) as f64);
                     entry.1.push(json!({"channel":"literal","rank":rank+1,"meaning":"casefolded substring in identified text representation"}));
@@ -449,6 +549,8 @@ impl Engine {
                 .take(selection.limit)
                 .map(|(id, (_, basis))| (id, json!(basis)))
                 .collect();
+            timings["fusion_and_page_seconds"] =
+                json!((fusion_started.elapsed().as_secs_f64() - combined_literal_seconds).max(0.0));
             (
                 ranked,
                 more,
@@ -457,6 +559,7 @@ impl Engine {
                 "exhaustion_meaning":"end of this declared candidate procedure, not absence of relevant mathematics"}),
             )
         };
+        let delivery_started = Instant::now();
         let mut items = Vec::new();
         for (id, basis) in ranked {
             // Availability is reread at delivery, separately from the index snapshot.
@@ -471,21 +574,27 @@ impl Engine {
                 Err(e) => return Err(e),
             }
         }
+        timings["result_delivery_seconds"] = json!(delivery_started.elapsed().as_secs_f64());
+        let coverage_started = Instant::now();
         let count = match indexed_scope_count {
             Some(count) => Some(count),
             None if selection.matching == "text" => None,
             None => Some(self.db.scalar(&format!("SELECT COUNT(*) FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE {}",selection.predicate),&selection.args)?),
         };
         let coverage = self.scoped_coverage(request, selection.snapshot)?;
-        Ok(
-            json!({"snapshot":selection.snapshot,"recipe_id":recipe,"items":items,
+        timings["coverage_seconds"] = json!(coverage_started.elapsed().as_secs_f64());
+        let response_started = Instant::now();
+        let mut response = json!({"snapshot":selection.snapshot,"recipe_id":recipe,"items":items,
             "next_offset":if more{Some(selection.offset.saturating_add(selection.limit))}else{None},
             "candidate_scope":candidate_scope,"coverage":{"indexed_passages_in_selected_scope":count,"embedded_passages_in_selected_scope":represented,
                 "matched_passages_in_selected_scope":matched_scope_count,
                 "indexed_scope_count":if count.is_some(){"counted"}else{"not_counted_for_text_query"},
                 "description_coverage":if represented.zip(count).is_some_and(|(n,c)|(n as i64)<c){"partial"}else if represented.is_some(){"all_indexed_passages"}else{"not_requested"},
                 "declared_inputs":coverage,"does_not_establish_complete_acquisition_or_mathematical_coverage":true},
-            "scope":{"mission_id":request.get("mission_id"),"project_id":request.get("project_id"),"project_commit_cut":request.get("project_commit_cut"),"revision_scope":request.get("revision_scope").unwrap_or(&json!("retained")),"matching":selection.matching}}),
-        )
+            "scope":{"mission_id":request.get("mission_id"),"project_id":request.get("project_id"),"project_commit_cut":request.get("project_commit_cut"),"revision_scope":request.get("revision_scope").unwrap_or(&json!("retained")),"matching":selection.matching}});
+        timings["response_construction_seconds"] = json!(response_started.elapsed().as_secs_f64());
+        timings["engine_search_seconds"] = json!(started.elapsed().as_secs_f64());
+        response["timings"] = timings;
+        Ok(response)
     }
 }

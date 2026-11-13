@@ -213,13 +213,34 @@ proxy; the selected tokenizer still determines actual limits and no text is
 truncated. The writable admin opener upgrades predeployment queue metadata
 atomically; read-only requests neither migrate nor scan the queue.
 
-Semantic queries evaluate source eligibility and exact passage coverage once per
-source at the requested snapshot/cut. A request-local identity set then filters
-the covered signature scan, avoiding repeated source/state lookups per passage.
-Small selected scopes instead probe their sources directly when their estimated
-full-vector read volume is below scanning the recipe's signatures. Both paths
-visit all eligible represented passages and use the same candidate heap; this is
-an execution choice, not a coverage or throughput limit.
+Semantic queries retain one shared, replaceable packed-signature corpus and one
+source-eligibility selection across daemon connections. Corpus reuse binds the
+logical index, physical database file, exact recipe/dimensions and append high-water
+marks for passages and vectors. Source eligibility binds the complete snapshot,
+cut and selection predicate. Immutable signatures may be reused across source-state
+changes; candidate filtering still applies the requested vector generation and
+source scope, and delivery rereads current security and notices.
+
+Cold broad queries build the disposable cache from covering indexes. Warm broad
+queries scan its packed bytes rather than repeat SQLite joins and row allocations;
+only admitted heap candidates allocate a digest string. Explicit source selections
+and sufficiently small scopes probe sources directly without initializing a broad
+cache or counting every recipe vector. Both paths visit every eligible represented
+passage and use the unchanged signature/id candidate heap and exact cosine ordering.
+Caches contain no query vectors or rankings, create no persistent index, and vanish
+at daemon exit. New vectors/passages invalidate the corpus; independent database
+files and numerical recipes cannot share its contents.
+
+Private engine search responses include a `timings` object for operator diagnosis.
+It separates source selection, query embedding (including existing numerical
+runtime metrics), semantic candidate scanning and exact scoring, result delivery
+and coverage. `engine_search_seconds` excludes Engine opening, JSON serialization
+and transport; component totals overlap their explicitly named subphases. Core's
+normal result projection does not expose this diagnostic object as scientific
+content. Compare cold and warm requests, and distinguish saved-query-vector
+search time from actual query embedding and the complete native-tool route.
+Diagnostics contain durations and counts, not a copy of the query text.
+
 The small SQLite binding uses the system's existing transactional SQLite
 foundation; no separate database service is introduced. Unicode casefolding uses
 the repository's existing pinned Unicode casefold library so mathematical text is

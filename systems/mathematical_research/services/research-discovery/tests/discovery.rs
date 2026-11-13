@@ -136,6 +136,27 @@ fn signature_ties_keep_candidate_identity_independent_of_vector_scan_order() {
             .collect::<Vec<_>>(),
         vec!["second", "first"]
     );
+    let timings = &result["timings"];
+    assert!(timings["embedding"].is_null());
+    assert_eq!(
+        timings["semantic_candidates"]["strategy"],
+        "packed_signature_scan"
+    );
+    assert_eq!(timings["semantic_candidates"]["scanned_rows"], 3);
+    assert_eq!(timings["semantic_candidates"]["reranked_passages"], 2);
+    for phase in [
+        "source_eligibility_and_passage_count_seconds",
+        "scan_strategy_estimate_seconds",
+        "signature_scan_and_selection_seconds",
+        "exact_vector_fetch_decode_seconds",
+        "exact_cosine_scoring_seconds",
+        "exact_order_seconds",
+        "semantic_candidates_seconds",
+    ] {
+        let seconds = timings["semantic_candidates"][phase].as_f64().unwrap();
+        assert!(seconds.is_finite() && seconds >= 0.0);
+        assert!(seconds <= timings["engine_search_seconds"].as_f64().unwrap());
+    }
 }
 
 #[test]
@@ -153,6 +174,11 @@ fn narrow_description_scope_probes_only_selected_sources_and_counts_exact_covera
     assert_eq!(result["items"][0]["source_id"], "probe-9");
     assert_eq!(result["coverage"]["indexed_passages_in_selected_scope"], 1);
     assert_eq!(result["coverage"]["embedded_passages_in_selected_scope"], 1);
+    assert_eq!(
+        result["timings"]["semantic_candidates"]["strategy"],
+        "selected_source_point_probe"
+    );
+    assert_eq!(result["timings"]["semantic_candidates"]["scanned_rows"], 1);
 }
 fn literal(engine: &mut Engine, query: &str) -> Value {
     engine
@@ -160,6 +186,74 @@ fn literal(engine: &mut Engine, query: &str) -> Value {
             json!({"operation":"search","matching":"literal","corpora":["external"],"query":query}),
         )
         .unwrap()
+}
+
+#[test]
+fn search_timings_distinguish_text_literal_and_runtime_embedding_without_query_text() {
+    use rh_research_discovery::embeddings::EmbeddingConfig;
+    let mut f = Fixture::new();
+    let body = "private query body";
+    ingest(&mut f.engine, source("timing-source", body));
+    f.engine.execute(json!({"operation":"put_embeddings","recipe_id":"fixture-timings","dimensions":2,"items":[{"text_sha256":sha256(body.as_bytes()),"vector":[1.0,0.0]}]})).unwrap();
+    let script = f.root.join("timings.py");
+    fs::write(&script, r#"import json,sys
+for line in sys.stdin:
+ r=json.loads(line); n=len(r.get('texts',[])); o={'id':r['id'],'status':'ok','recipe_id':'fixture-timings','dimensions':2}
+ if r['operation']=='embed': o.update(vectors=[[1.,0.] for _ in range(n)],truncated=[False]*n,token_counts=[3]*n,metrics={'input_tokens':3*n,'inference_seconds':0.01,'untrusted_text':'not a metric'})
+ print(json.dumps(o),flush=True)
+"#).unwrap();
+    f.engine
+        .set_embedding_process(EmbeddingConfig {
+            argv: vec!["/usr/bin/python3".into(), script.to_str().unwrap().into()],
+            cwd: f.root.to_str().unwrap().into(),
+            recipe_id: "fixture-timings".into(),
+            dimensions: 2,
+            vector_encoding: Default::default(),
+        })
+        .unwrap();
+    for matching in ["text", "literal", "description", "combined"] {
+        let result = f.engine.execute(json!({"operation":"search","matching":matching,"corpora":["external"],"query":body})).unwrap();
+        assert_eq!(result["items"][0]["source_id"], "timing-source");
+        let timings = &result["timings"];
+        for phase in [
+            "selection_seconds",
+            "result_delivery_seconds",
+            "coverage_seconds",
+            "response_construction_seconds",
+            "engine_search_seconds",
+        ] {
+            assert!(
+                timings[phase]
+                    .as_f64()
+                    .is_some_and(|n| n.is_finite() && n >= 0.0)
+            );
+        }
+        if matches!(matching, "description" | "combined") {
+            assert_eq!(
+                timings["embedding"]["runtime_metrics"]["inference_seconds"],
+                0.01
+            );
+            assert_eq!(timings["embedding"]["token_counts"], json!([3]));
+            assert!(
+                timings["embedding"]["runtime_metrics"]
+                    .get("untrusted_text")
+                    .is_none()
+            );
+            assert!(
+                timings["embedding"]["exchange_and_decode_seconds"]
+                    .as_f64()
+                    .unwrap()
+                    <= timings["query_vector_preparation_seconds"]
+                        .as_f64()
+                        .unwrap()
+            );
+        } else {
+            assert!(timings["embedding"].is_null());
+            assert!(timings["semantic_candidates"].is_null());
+            assert!(timings["query_vector_preparation_seconds"].is_null());
+        }
+        assert!(!timings.to_string().contains(body));
+    }
 }
 
 #[test]
