@@ -5,6 +5,7 @@ pub mod embedding_worker;
 pub mod embeddings;
 pub mod ingest;
 pub mod population;
+mod prewarm;
 mod search;
 pub use search::cache::SearchCache;
 pub mod sqlite;
@@ -361,6 +362,10 @@ impl Engine {
         let mut result = match operation {
             "usage" => usage(),
             "status" => self.status(&request)?,
+            "prewarm" => {
+                self.mutation()?;
+                self.prewarm()?
+            }
             "has_source" => {
                 self.mutation()?;
                 json!({"generation":self.generation()?,"present":self.db.scalar("SELECT COUNT(*) FROM sources WHERE record_id=?",&[text(&request,"record_id")?.into()])?>0})
@@ -887,9 +892,9 @@ pub fn usage() -> Value {
         "purpose":"Derived source-preserving mathematical discovery; no scientific writing or authority",
         "entrypoint":"rh-research-discovery","safe_first_calls":["rh-research-discovery usage --format json"],
         "verbs":[{"name":"usage","effects":"none"},{"name":"serve","effects":"Read selected index over stdio or a private Unix socket; --writable admits administrative stdio mutations only"}],
-        "selectors":["--database <absolute private SQLite path>","--socket <absolute private Unix socket> (read-only operations)","--writable (stdio administrative owner only)","--embedding-config <trusted local JSON argv/config>"],
+        "selectors":["--database <absolute private SQLite path>","--socket <absolute private Unix socket> (read-only operations)","--writable (stdio administrative owner only)","--embedding-config <trusted local JSON argv/config>","--prewarm (explicit daemon startup preparation; text remains available while warming)"],
         "output_formats":["text","json"],"side_effects":{"network_access":"none; Unix sockets only","scientific_writes":false},
-        "operations":{"status":{},"ingest_source":{"source":"immutable source manifest with source-linked passages"},
+        "operations":{"status":{},"prewarm":{"authority":"administrative endpoint or explicit startup flag","effects":"Prepare disposable signatures and request opportunistic exact-model residency; no scientific/index write","outcome":"warm or explicitly deferred; pressure owner retains release/resume"},"ingest_source":{"source":"immutable source manifest with source-linked passages"},
             "put_embeddings":{"recipe_id":"exact local recipe","items":"[{text_sha256,vector}]"},
             "embed_pending":{"recipe_id":"exact configured recipe","batch_size":"actual fitting inference batch; legacy all-retained scope"},
             "population_prepare":{"population_id":"explicit finite computation identity","index_id":"exact index","snapshot":"fixed generation","scope":"external_latest_representations","recipe_id":"exact recipe","dimensions":"exact dimensions","scan_batch_size":"bounded resumable enumeration chunk"},

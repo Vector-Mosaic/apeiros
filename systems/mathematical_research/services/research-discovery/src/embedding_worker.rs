@@ -3,7 +3,7 @@
 //! numerical adapter owns capacity admission and its actual CUDA child lifetime.
 use crate::{Error, Result};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
+mod lifecycle;
+pub use lifecycle::control_client;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_: libc::c_int) {
@@ -61,9 +63,14 @@ pub struct WorkerConfig {
     pub max_request_bytes: usize,
     pub max_response_bytes: usize,
     pub stop_grace_ms: u64,
+    #[serde(default)]
+    pub lifecycle: Option<lifecycle::LifecycleConfig>,
 }
 impl WorkerConfig {
     fn validate(&self) -> Result<()> {
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.validate()?;
+        }
         if self.schema_version != "rh.embedding_worker.v1"
             || self.instance_id.is_empty()
             || !self
@@ -402,6 +409,7 @@ struct Shared {
     clients: AtomicUsize,
     generation: AtomicU64,
     cleanup_uncertain: AtomicBool,
+    lifecycle: Option<lifecycle::Lifecycle>,
 }
 impl Shared {
     fn unload(&self, runtime: &mut Option<Runtime>) -> Result<()> {
@@ -413,13 +421,26 @@ impl Shared {
             }
         }
         *runtime = None;
+        if let Some(lifecycle) = &self.lifecycle {
+            lifecycle.set_warm(false);
+        }
         Ok(())
     }
     fn execute(&self, request: Value, stream: &UnixStream) -> Result<Value> {
         validate_request(&request, &self.config)?;
+        let gpu = matches!(request["operation"].as_str(), Some("embed" | "prewarm"));
+        if request["operation"] == "prewarm" {
+            if let Some(lifecycle) = &self.lifecycle {
+                lifecycle.request_warm()?;
+            }
+        }
         let mut runtime = loop {
             if cancelled(stream) {
                 return Err(interrupted());
+            }
+            if gpu && self.lifecycle.as_ref().is_some_and(|l| l.held()) {
+                return Ok(json!({"status":"error","id":request["id"],"error":{
+                    "code":"embedding_pressure_deferred","message":"The exact embedding instance has yielded to shared capacity pressure; retry after its owner resumes it.","retryable":true}}));
             }
             match self.runtime.try_lock() {
                 Ok(guard) => break guard,
@@ -427,6 +448,18 @@ impl Shared {
                 Err(TryLockError::Poisoned(_)) => return Err(unavailable()),
             }
         };
+        if gpu && self.lifecycle.as_ref().is_some_and(|l| l.held()) {
+            return Ok(json!({"status":"error","id":request["id"],"error":{
+                "code":"embedding_pressure_deferred","message":"The exact embedding instance has yielded to shared capacity pressure; retry after its owner resumes it.","retryable":true}}));
+        }
+        self.execute_locked(request, stream, &mut runtime)
+    }
+    fn execute_locked(
+        &self,
+        request: Value,
+        stream: &UnixStream,
+        runtime: &mut Option<Runtime>,
+    ) -> Result<Value> {
         if runtime.is_none() {
             *runtime = Some(Runtime::spawn(&self.config)?);
             self.generation.fetch_add(1, Ordering::Relaxed);
@@ -438,12 +471,12 @@ impl Shared {
             match handshake {
                 Ok(value) if value["status"] == "ok" => {}
                 Ok(mut value) => {
-                    self.unload(&mut runtime)?;
+                    self.unload(runtime)?;
                     value["id"] = request["id"].clone();
                     return Ok(value);
                 }
                 Err(error) => {
-                    self.unload(&mut runtime)?;
+                    self.unload(runtime)?;
                     return Err(error);
                 }
             }
@@ -454,13 +487,20 @@ impl Shared {
             .exchange(&request, &self.config, stream);
         match response {
             Ok(mut value) => {
+                if let Some(lifecycle) = &self.lifecycle {
+                    if value["status"] == "ok"
+                        && (request["operation"] == "embed" || value["model_loaded"] == true)
+                    {
+                        lifecycle.set_warm(true);
+                    }
+                }
                 value["worker"] = json!({"instance_id":self.config.instance_id,"runtime_generation":self.generation.load(Ordering::Relaxed),
                     "runtime_pid":runtime.as_ref().unwrap().child.id(),"connected_clients":self.clients.load(Ordering::Relaxed),
                     "max_request_bytes":self.config.max_request_bytes,"max_response_bytes":self.config.max_response_bytes});
                 Ok(value)
             }
             Err(error) => {
-                self.unload(&mut runtime)?;
+                self.unload(runtime)?;
                 Err(error)
             }
         }
@@ -473,6 +513,7 @@ fn validate_request(request: &Value, config: &WorkerConfig) -> Result<()> {
     let operation = request["operation"].as_str().unwrap_or("");
     let allowed: &[&str] = match operation {
         "describe" => &["id", "operation"],
+        "prewarm" => &["id", "operation", "recipe_id", "dimensions"],
         "embed" => &[
             "id",
             "operation",
@@ -495,7 +536,7 @@ fn validate_request(request: &Value, config: &WorkerConfig) -> Result<()> {
         _ => {
             return Err(Error::new(
                 "operation_not_allowed",
-                "Only describe, tokenize and embed are available",
+                "Only describe, tokenize, embed and exact prewarm are available",
             ));
         }
     };
@@ -580,6 +621,14 @@ struct Session(Arc<Shared>);
 impl Drop for Session {
     fn drop(&mut self) {
         if self.0.clients.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if self
+                .0
+                .lifecycle
+                .as_ref()
+                .is_some_and(|l| l.wanted() || l.held())
+            {
+                return;
+            }
             if let Ok(mut runtime) = self.0.runtime.lock() {
                 if self.0.clients.load(Ordering::SeqCst) == 0
                     && self.0.unload(&mut runtime).is_err()
@@ -733,16 +782,50 @@ fn serve_config(config: WorkerConfig) -> Result<()> {
         fs::Permissions::from_mode(if privileged { 0o660 } else { 0o600 }),
     )?;
     listener.set_nonblocking(true)?;
+    let lifecycle = config
+        .lifecycle
+        .as_ref()
+        .map(lifecycle::Lifecycle::open)
+        .transpose()?;
+    let control = config.lifecycle.as_ref().map(lifecycle::bind).transpose()?;
     let shared = Arc::new(Shared {
         config,
         runtime: Mutex::new(None),
         clients: AtomicUsize::new(0),
         generation: AtomicU64::new(0),
         cleanup_uncertain: AtomicBool::new(false),
+        lifecycle,
+    });
+    let lifecycle_actor = shared.lifecycle.as_ref().map(|_| {
+        let owner = shared.clone();
+        thread::spawn(move || owner.lifecycle.as_ref().unwrap().run(&owner))
     });
     let mut sessions = Vec::new();
     eprintln!("embedding_worker_ready: private socket configured; numerical model not loaded");
     while !STOP.load(Ordering::Relaxed) {
+        if let Some((listener, _)) = &control {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if peer_uid(&stream).ok() != Some(0) {
+                            continue;
+                        }
+                        let owner = shared.clone();
+                        sessions.push(thread::spawn(move || {
+                            if let Err(error) = lifecycle::connection(stream, owner) {
+                                eprintln!("embedding_control_closed: {}", error.code);
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        STOP.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 if peer_uid(&stream).ok() != Some(shared.config.peer_uid) {
@@ -775,8 +858,12 @@ fn serve_config(config: WorkerConfig) -> Result<()> {
         sessions = active;
     }
     drop(listener);
+    drop(control);
     for session in sessions {
         let _ = session.join();
+    }
+    if let Some(actor) = lifecycle_actor {
+        let _ = actor.join();
     }
     let mut runtime = shared.runtime.lock().map_err(|_| unavailable())?;
     shared.unload(&mut runtime)?;
@@ -895,7 +982,7 @@ mod tests {
             peer_uid:unsafe { libc::geteuid() },runtime_argv:vec!["/usr/bin/python3".into(),"-u".into(),"-c".into(),
                 "import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);print('ready',flush=True);time.sleep(30)".into()],
             runtime_cwd:"/".into(),runtime_env:BTreeMap::new(),recipe_id:"1".repeat(64),dimensions:2,
-            max_request_bytes:4096,max_response_bytes:65536,stop_grace_ms:100,
+            max_request_bytes:4096,max_response_bytes:65536,stop_grace_ms:100,lifecycle:None,
         };
         let mut runtime = Runtime::spawn(&config).unwrap();
         assert_eq!(
@@ -932,6 +1019,7 @@ for line in sys.stdin:
   time.sleep(30)
  value={'status':'ok','id':r['id'],'recipe_id':'1'*64,'dimensions':2,'model_loaded':r['operation']=='embed','metrics':{'preserved':{'tokens':7,'seconds':0.25}}}
  if r['operation']=='describe': value['supported_vector_encodings']=['json','f32-le-base64']
+ if r['operation']=='prewarm': value.update(model_loaded=True,prewarm_state='warm')
  if r['operation']=='embed':
   value.update(token_counts=[7],truncated=[False])
   if r.get('vector_encoding')=='f32-le-base64': value.update(vector_encoding='f32-le-base64',vector_count=1,vector_bytes=8,vectors_base64=base64.b64encode(struct.pack('<2f',1.,-0.)).decode())
@@ -960,6 +1048,7 @@ for line in sys.stdin:
             max_request_bytes: 4096,
             max_response_bytes: 65536,
             stop_grace_ms: 250,
+            lifecycle: None,
         };
         // The production entry point additionally requires a root-protected
         // config ancestry. This test exercises the actual Unix peer identity,
@@ -981,6 +1070,18 @@ for line in sys.stdin:
             json!(["json", "f32-le-base64"])
         );
         let old_pid = a["worker"]["runtime_pid"].as_i64().unwrap() as i32;
+        let warm = call(
+            &mut first,
+            json!({"id":"warm","operation":"prewarm","recipe_id":"1".repeat(64),"dimensions":2}),
+        );
+        assert_eq!(warm["prewarm_state"], "warm");
+        assert_eq!(warm["model_loaded"], true);
+        assert!(warm.get("vectors").is_none());
+        let rejected = call(
+            &mut first,
+            json!({"id":"bad-warm","operation":"prewarm","recipe_id":"1".repeat(64),"dimensions":2,"texts":["not allowed"]}),
+        );
+        assert_eq!(rejected["error"]["code"], "invalid_request");
         let mut second = connect(&socket);
         let b = call(&mut second, json!({"id":"same-id","operation":"describe"}));
         assert_eq!(a["worker"]["runtime_pid"], b["worker"]["runtime_pid"]);
@@ -1158,11 +1259,9 @@ mod framing_tests {
                 .unwrap(),
             b"next\n"
         );
-        assert!(
-            frame(&mut input, &mut pending, 4, || false)
-                .unwrap()
-                .is_none()
-        );
+        assert!(frame(&mut input, &mut pending, 4, || false)
+            .unwrap()
+            .is_none());
         let mut input = Chunks {
             input: std::io::Cursor::new(b"abcde\n".to_vec()),
             size: usize::MAX,

@@ -58,6 +58,15 @@ weights. `loaded_device` is null before model loading and records the actual
 device observation afterward. Description alone does not qualify availability.
 The default remains `--device cpu`; there is no automatic device selection.
 
+`operation:"prewarm"` with exact `recipe_id` and `dimensions` verifies and loads
+that same model without accepting texts or producing vectors. It returns
+`model_loaded:true`, `prewarm_state:"warm"` and preparation timing. The host
+capacity adapter may instead return `model_loaded:false`,
+`prewarm_state:"deferred"` when optional residency cannot fit; it does not queue
+that warmup as demand that could displace training. Pressure release belongs to
+the host worker and happens between completed operations. It disposes only the
+reconstructible numerical process, preserving the guest's vectors and reader.
+
 Embedding request:
 
 ```json

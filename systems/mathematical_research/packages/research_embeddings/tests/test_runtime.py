@@ -26,6 +26,9 @@ class FakeBackend:
         self.loaded = True
         return [[1.0] + [0.0] * (r.DIMENSIONS - 1) for _ in texts], [10] * len(texts)
 
+    def prewarm(self):
+        self.loaded = True
+
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
@@ -97,6 +100,30 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(result['model_loaded'])
         self.assertEqual(set(result['installed_libraries']), set(r.DEPENDENCIES))
         self.assertEqual(self.backend.calls, [])
+
+    def test_prewarm_loads_exact_model_without_synthetic_text_or_vector(self):
+        request = {'id':'warm', 'operation':'prewarm', 'recipe_id':self.runtime.recipe_id,
+                   'dimensions':r.DIMENSIONS}
+        result = self.runtime.handle(request)
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(result['prewarm_state'], 'warm')
+        self.assertIs(result['model_loaded'], True)
+        self.assertEqual(result['recipe_id'], self.runtime.recipe_id)
+        self.assertEqual(self.backend.calls, [])
+        for field in ('vectors', 'vectors_base64', 'token_counts', 'truncated'):
+            self.assertNotIn(field, result)
+        self.assertEqual(self.runtime.handle(request)['prewarm_state'], 'warm')
+
+    def test_prewarm_refuses_wrong_recipe_unbound_or_text_requests_before_load(self):
+        bound = {'operation':'prewarm', 'recipe_id':self.runtime.recipe_id, 'dimensions':r.DIMENSIONS}
+        for request in ({'operation':'prewarm'}, {**bound,'recipe_id':'wrong'},
+                        {**bound,'dimensions':1}, {**bound,'texts':['synthetic']},
+                        {**bound,'kind':'query'}, {**bound,'command':'arbitrary'}):
+            with patch.object(self.backend, 'prewarm', side_effect=AssertionError('must not load')):
+                result = self.runtime.handle(request)
+            self.assertEqual(result['status'], 'error')
+            self.assertNotEqual(result['error']['code'], 'inference_failed')
+        self.assertFalse(self.backend.loaded)
 
     def test_nonfinite_wrong_dimension_and_unnormalized_outputs_are_rejected(self):
         for vector in ([1.0], [float('nan')] * r.DIMENSIONS, [2.0] + [0.0] * (r.DIMENSIONS - 1)):

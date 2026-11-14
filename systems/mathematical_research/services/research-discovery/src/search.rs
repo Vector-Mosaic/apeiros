@@ -200,6 +200,17 @@ impl Selection {
 }
 
 impl Engine {
+    pub(crate) fn prewarm_signature_cache(&self, recipe: &str, dimensions: usize) -> Result<Value> {
+        let high_water = cache::SearchCache::high_water(self)?;
+        let (corpus, hit) = self
+            .search_cache
+            .signatures(self, recipe, dimensions, high_water)?;
+        Ok(
+            json!({"state":"ready","reused":hit,"payload_bytes":corpus.payload_bytes,
+            "represented_passages":corpus.rows.len(),"recipe_id":recipe,"dimensions":dimensions,
+            "meaning":"Physical recipe cache; query-specific visibility and coverage still apply"}),
+        )
+    }
     fn literal_candidates(
         &self,
         selection: &Selection,

@@ -47,6 +47,12 @@ pub struct EmbeddingProcess {
 }
 fn runtime_error(response: &Value) -> Error {
     let error = &response["error"];
+    if error["code"] == "embedding_pressure_deferred" {
+        return Error::new(
+            "embedding_pressure_deferred",
+            "Semantic inference is deferred while its exact GPU lifetime yields capacity; text search remains available",
+        );
+    }
     if error.get("code").and_then(Value::as_str) == Some("input_too_long") {
         let indices = error.get("indices").and_then(Value::as_array);
         let counts = error.get("token_counts").and_then(Value::as_array);
@@ -257,7 +263,10 @@ impl EmbeddingProcess {
         if let Err(error) = &result {
             if !matches!(
                 error.code.as_str(),
-                "input_too_long" | "cuda_out_of_memory" | "embedding_frame_limit"
+                "input_too_long"
+                    | "cuda_out_of_memory"
+                    | "embedding_frame_limit"
+                    | "embedding_pressure_deferred"
             ) {
                 self.reset();
             }
@@ -443,6 +452,34 @@ impl EmbeddingProcess {
     }
     pub fn embed(&mut self, kind: &str, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         Ok(self.embed_detailed(kind, texts)?.vectors)
+    }
+    /// Explicit serving intent, independent of a mathematical query or index write.
+    /// A resource deferral is an observed cold state, never successful prewarming.
+    pub fn prewarm(&mut self) -> Result<Value> {
+        self.start()?;
+        let response = self.exchange(json!({"operation":"prewarm",
+            "recipe_id":self.config.recipe_id,"dimensions":self.config.dimensions}))?;
+        self.check_identity(&response)?;
+        let loaded = response["model_loaded"].as_bool().ok_or_else(|| {
+            Error::new(
+                "embedding_protocol_error",
+                "Prewarm response lacks actual model state",
+            )
+        })?;
+        let state = response["prewarm_state"].as_str();
+        if !matches!(
+            (loaded, state),
+            (true, Some("warm")) | (false, Some("deferred"))
+        ) {
+            return Err(Error::new(
+                "embedding_protocol_error",
+                "Prewarm state is inconsistent",
+            ));
+        }
+        Ok(
+            json!({"recipe_id":self.config.recipe_id,"dimensions":self.config.dimensions,
+            "model_loaded":loaded,"prewarm_state":state,"metrics":numeric_metrics(&response["metrics"])}),
+        )
     }
     pub fn embed_detailed(&mut self, kind: &str, texts: &[String]) -> Result<EmbeddedBatch> {
         self.start()?;

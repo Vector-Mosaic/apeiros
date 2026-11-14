@@ -60,6 +60,10 @@ fn private_reader_refuses_all_administrative_effects_and_shutdown_removes_only_o
     let denied = request(&reader, write.clone());
     assert_eq!(denied["error"]["code"], "operation_not_allowed");
     assert_eq!(denied["id"], "write1");
+    assert_eq!(
+        request(&reader, json!({"operation":"prewarm"}))["error"]["code"],
+        "operation_not_allowed"
+    );
     assert_eq!(request(&admin, write)["status"], "ok");
     let result = request(
         &reader,

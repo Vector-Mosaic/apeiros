@@ -34,6 +34,7 @@ const ADMIN_OPERATIONS: &[&str] = &[
     "set_source_current",
     "set_coverage",
     "prepare_original",
+    "prewarm",
 ];
 
 #[derive(Clone)]
@@ -239,6 +240,13 @@ fn run() -> Result<()> {
     let writable = args.iter().any(|v| v == "--writable");
     let socket = arg(&args, "--socket")?;
     let admin_socket = arg(&args, "--admin-socket")?;
+    let prewarm = args.iter().any(|v| v == "--prewarm");
+    if prewarm && (socket.is_none() || arg(&args, "--embedding-config")?.is_none()) {
+        return Err(Error::new(
+            "invalid_arguments",
+            "--prewarm requires a daemon socket and selected embedding configuration",
+        ));
+    }
     if admin_socket.is_some() && (!writable || socket.is_none()) {
         return Err(Error::new(
             "invalid_arguments",
@@ -284,6 +292,15 @@ fn run() -> Result<()> {
             .map(|path| bind(Path::new(path)))
             .transpose()?;
         let mut workers = Vec::new();
+        if prewarm {
+            let selected = binding.clone();
+            workers.push(thread::spawn(move || {
+                match selected.engine(false).and_then(|engine| engine.prewarm()) {
+                    Ok(result) => eprintln!("discovery_prewarm: {result}"),
+                    Err(error) => eprintln!("discovery_prewarm_error: {}", error.code),
+                }
+            }));
+        }
         while !STOP.load(Ordering::Relaxed) {
             for (listener, admin) in std::iter::once((&reader, false)).chain(
                 administrative

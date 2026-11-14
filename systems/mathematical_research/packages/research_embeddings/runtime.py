@@ -258,6 +258,29 @@ class LocalModel:
         self.last_metrics = {**input_metrics(counts), "tokenization_seconds": elapsed, "total_seconds": elapsed}
         return counts
 
+    def prewarm(self) -> None:
+        """Load the selected model without creating a synthetic text/vector."""
+        started = time.perf_counter()
+        try:
+            self.load()
+            if self.device == "cuda":
+                verify_cuda_precision(self.torch)
+                self.torch.cuda.synchronize(0)
+            self.last_metrics = {"model_load_seconds": time.perf_counter() - started}
+            if self.device == "cuda":
+                self.last_metrics["cuda_memory"] = cuda_memory(self.torch)
+        except Exception as exc:
+            if (self.device == "cuda" and hasattr(self, "torch")
+                    and isinstance(exc, self.torch.cuda.OutOfMemoryError)):
+                exc.__traceback__ = None
+                self.model = None
+                self.loaded = False
+                self.torch.cuda.empty_cache()
+                raise EmbeddingError("cuda_out_of_memory", "CUDA could not fit the selected model prewarm; no fallback was used.",
+                                     phase="model_load", token_counts=[], padded_tokens=0,
+                                     retryable=False, cuda_memory=cuda_memory(self.torch)) from None
+            raise
+
     def embed(self, texts: list[str]) -> tuple[Any, list[int]]:
         started = time.perf_counter()
         encoded, counts = self.encode(texts)
@@ -392,8 +415,8 @@ class Runtime:
                         "supported_vector_encodings": list(VECTOR_ENCODINGS),
                         "model_loaded": self.backend.loaded, "installed_libraries": installed,
                         "loaded_device": getattr(self.backend, "loaded_device", None)}
-            if operation not in ("embed", "tokenize"):
-                raise EmbeddingError("invalid_operation", "operation must be embed, tokenize or describe.")
+            if operation not in ("embed", "tokenize", "prewarm"):
+                raise EmbeddingError("invalid_operation", "operation must be embed, tokenize, prewarm or describe.")
             expected = request.get("recipe_id")
             if expected is not None and expected != self.recipe_id:
                 raise EmbeddingError("recipe_mismatch", "Requested recipe differs from the configured recipe.", actual_recipe_id=self.recipe_id)
@@ -401,6 +424,17 @@ class Runtime:
                 raise EmbeddingError("recipe_mismatch", "Requested recipe differs from the configured recipe.", actual_recipe_id=self.recipe_id)
             if "dimensions" in request and request["dimensions"] != DIMENSIONS:
                 raise EmbeddingError("dimensions_mismatch", "Requested dimensions differ from the configured recipe.")
+            if operation == "prewarm":
+                if (set(request) - {"id", "operation", "recipe_id", "dimensions"}
+                        or request.get("recipe_id") != self.recipe_id or request.get("dimensions") != DIMENSIONS):
+                    raise EmbeddingError("invalid_request", "Prewarm requires only the exact recipe and dimensions; no text or vector input is accepted.")
+                self.backend.prewarm()
+                if self.backend.loaded is not True:
+                    raise EmbeddingError("model_unavailable", "The selected prewarm did not establish a loaded model.")
+                return {"status": "ok", "id": request_id, "recipe_id": self.recipe_id,
+                        "model_revision": MODEL_REVISION, "dimensions": DIMENSIONS,
+                        "prewarm_state": "warm", "model_loaded": True,
+                        "metrics": getattr(self.backend, "last_metrics", {})}
             encoding = request.get("vector_encoding", "json")
             if operation == "embed" and encoding not in VECTOR_ENCODINGS:
                 raise EmbeddingError("unsupported_vector_encoding", "Select json or f32-le-base64 explicitly; no transport fallback is available.")

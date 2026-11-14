@@ -26,7 +26,7 @@ rh-research-discovery serve --database /private/discovery.sqlite \
 The read socket accepts only `usage`, `status`, `search`, `read`, `render_page`.
 The separate administrative socket accepts `usage`, `status`, `has_source`,
 `ingest_source`, `put_embeddings`, `embed_pending`, `set_source_state`,
-`set_source_current`, `set_coverage`, `prepare_original`. Administrative requests
+`set_source_current`, `set_coverage`, `prepare_original`, `prewarm`. Administrative requests
 are not forwarded by the model-facing Core reader. Each request and response is
 one UTF-8 JSON line, with an optional echoed `id`. Success is `status:"ok"`;
 failure is `status:"error",error:{code,message}`. Errors do not expose source
@@ -71,6 +71,21 @@ settings are enforced; no remote URL, downloaded model or alternative provider
 is chosen by a search request. Missing runtime, wrong recipe/dimensions,
 truncation or invalid vectors fail the description/combined request. A caller
 may deliberately select text or literal search independently of that runtime.
+
+The optional daemon flag `--prewarm` prepares the existing signature cache and
+selected model asynchronously after binding the sockets. It requires an explicit
+embedding configuration and leaves text/status reads available while loading.
+The administrative `{"operation":"prewarm"}` performs the same preparation;
+it reports actual `warm` or capacity-`deferred` state, cache preparation timing
+and unchanged index generation. It creates neither vectors nor index records.
+This is service preparation, not Mission activation or a scheduled indexing job.
+
+The selected host lifecycle may reclaim the idle model under shared capacity
+pressure without closing the discovery daemon or its cache. While that exact
+pressure transition is unresolved, semantic requests fail explicitly with
+`embedding_pressure_deferred`; the healthy connection is retained. Text search
+remains available and primary. No semantic request silently becomes a text query,
+changes numerical recipe, or bypasses the host's release/resume ownership.
 
 ## Source and ingestion protocol
 
