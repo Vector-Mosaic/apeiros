@@ -50,7 +50,8 @@ class DiscoveryContractTests(unittest.TestCase):
         for code, expected in (("source_not_found", None), ("source_unavailable", None),
                                ("page_render_unavailable", None),
                                ("index_identity_mismatch", "research_read_cursor_invalid"),
-                               ("embedding_unavailable", "research_discovery_unavailable")):
+                               ("embedding_unavailable", "research_discovery_unavailable"),
+                               ("embedding_pressure_deferred", "embedding_pressure_deferred")):
             connection = mock.MagicMock()
             connection.__enter__.return_value = connection
             wire = json.dumps({"status": "error", "error": {"code": code, "message": "private path"}}).encode() + b"\n"

@@ -74,6 +74,8 @@ def _request(payload: Mapping[str, Any], *, source_read: bool = False) -> dict[s
             _error("research_read_cursor_invalid", "The selected discovery index or generation is no longer available.")
         if code in {"invalid_request", "invalid_query"}:
             _error("research_discovery_request_invalid", "The local reader rejected the search expression or text filters; check the declared query syntax.")
+        if code == "embedding_pressure_deferred":
+            _error(code, "Vector search is temporarily yielding GPU capacity. Text search remains available; no fallback or automatic retry was performed.")
         if source_read and code in {"source_not_found", "source_unavailable", "source_root_unavailable", "page_render_unavailable"}:
             return {"status": "unavailable", "reason": code}
         _error("research_discovery_unavailable", "Local mathematical discovery is unavailable (" + code + "); no alternative provider was used.")
