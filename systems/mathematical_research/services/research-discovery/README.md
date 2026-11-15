@@ -283,6 +283,56 @@ atomic cursor. SIGINT/SIGTERM rolls back only the current uncommitted batch.
 Calibrate duration/storage and demonstrate stop/resume before a substantial run;
 query measurements exclude model inference and do not flush shared OS caches.
 
+## Source-checked supplements to damaged PDF extraction
+
+`rh-literature-ingest prepare` accepts an optional absolute
+`transcription_manifest` path in its ordinary configuration. This is an explicit
+administrative input for selected source-checked mathematical text, not an OCR
+fallback or a model-generated claim accepted as original material. Keep the
+manifest in derived custody outside the acquired-original tree, and retain it
+in the source preparation configuration for subsequent preparations. Limit
+`source_ids` to the actual selected cohort and set `include_dataset:false` for
+a bounded repair; preparation performs no embedding inference.
+
+The closed JSON shape is:
+
+```json
+{
+  "schema": "rh.source_checked_transcriptions.v1",
+  "sources": [{
+    "source_id": "exact-acquired-source-id",
+    "original_sha256": "64-hex-original-digest",
+    "checked_by": "actual-reviewer-identity",
+    "checked_at": "actual-review-date",
+    "review_method": "original_page_comparison",
+    "passages": [{
+      "pdf_page": 2,
+      "scope": "complete named theorem statement; proof excluded",
+      "text": "Source-checked text with faithful mathematical notation",
+      "reviewed_page_image_sha256": "64-hex-reviewed-image-digest"
+    }]
+  }]
+}
+```
+
+The adapter verifies exact original bytes through existing custody and rejects
+a mismatched source/digest, out-of-range page, empty text/scope, missing review
+provenance or duplicate source/page-scope entry. Declared review provenance is
+not machine-verified correctness. Review the actual original before authoring
+the text and specify exactly what was transcribed; a theorem statement does not
+claim to transcribe its proof or whole page.
+
+Each `source_checked_transcription` passage records the input digest, review
+provenance, implementation identity, scope and original PDF page. It is placed
+after that page's raw extraction, preserving useful neighboring text and native
+original-image access. All raw passages remain present. Changed source records
+are new immutable records, so old exact handles and source text remain readable.
+Administrative re-extraction of an already selected original also retains its
+existing transcription supplements. Text search can use the new passages
+immediately after ingestion; semantic coverage remains partial until separately
+selected incremental embedding work covers their new text digests. Neither
+transcription nor indexing writes scientific Evidence or validates a proof.
+
 ## Finite external embedding populations
 
 `rh-discovery-embed usage` describes the independently resumable population

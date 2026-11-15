@@ -24,6 +24,7 @@ type Result<T> = std::result::Result<T, Box<dyn StdError + Send + Sync>>;
 const RECIPE: &str = "rh-literature-source-passages.v1";
 const ROW_BATCH: usize = 4096;
 const DATASET_FRAGMENT_BYTES: usize = 12_000;
+mod transcriptions;
 static STOP: AtomicBool = AtomicBool::new(false);
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -75,6 +76,9 @@ pub struct Config {
     pub include_dataset: bool,
     #[serde(default)]
     pub ocr: bool,
+    /// Explicit, source-checked supplements; never inferred from PDF text.
+    #[serde(default)]
+    pub transcription_manifest: Option<PathBuf>,
 }
 fn yes() -> bool {
     true
@@ -795,8 +799,14 @@ fn prepare_input(
     recipe: &Value,
     ocr: bool,
     progress: &Progress,
+    transcription: Option<&transcriptions::SourceTranscriptions>,
 ) -> Result<(Value, String)> {
-    let fingerprint = digest(&serde_json::to_vec(&json!([input, recipe]))?);
+    let fingerprint = digest(&serde_json::to_vec(&json!([
+        input,
+        recipe,
+        transcription,
+        transcription.map(|_| transcriptions::implementation_digest())
+    ]))?);
     let cache = output_root.join("sources").join(&fingerprint);
     private_dir(&cache)?;
     let output = cache.join("source.json");
@@ -804,7 +814,7 @@ fn prepare_input(
     let source = if output.exists() {
         read_json(&output)?
     } else {
-        let (passages, gaps) = match input.media_type.as_str() {
+        let (mut passages, gaps) = match input.media_type.as_str() {
             "application/pdf" => extract_pdf(input, &path, &cache, recipe, ocr, progress)?,
             "application/gzip" | "application/x-gzip" => extract_tex(input, &path, recipe)?,
             _ => {
@@ -813,6 +823,14 @@ fn prepare_input(
                 ));
             }
         };
+        if let Some(transcription) = transcription {
+            transcriptions::append(
+                input,
+                transcription,
+                pdf_pages(&path, &cache)?,
+                &mut passages,
+            )?;
+        }
         let source = source_record(input, passages, gaps);
         atomic_json(&output, &source)?;
         source
@@ -868,10 +886,31 @@ pub fn prepare_original(
     private_dir(output_root)?;
     let progress = Progress::open(output_root)?;
     let recipe = extraction_recipe(ocr)?;
-    let (derived, _) = prepare_input(&input, root, output_root, &recipe, ocr, &progress)?;
+    let (derived, _) = prepare_input(&input, root, output_root, &recipe, ocr, &progress, None)?;
     let mut prepared = source.clone();
     for key in ["passages", "availability", "qualifications"] {
         prepared[key] = derived[key].clone();
+    }
+    // A raw re-extraction of the same authenticated original does not revoke
+    // selected, source-checked supplements already present in this record.
+    let output = prepared["passages"]
+        .as_array_mut()
+        .ok_or_else(|| error("prepared passages missing"))?;
+    for passage in source["passages"].as_array().into_iter().flatten() {
+        if passage["representation"] == "source_checked_transcription" {
+            if passage["location"]["original_sha256"] != input.sha256 {
+                return Err(error("retained transcription original binding changed"));
+            }
+            let mut retained = passage.clone();
+            retained["ordinal"] = output.len().into();
+            output.push(retained);
+        }
+    }
+    if output
+        .iter()
+        .any(|p| p["representation"] == "source_checked_transcription")
+    {
+        transcriptions::order_by_original_page(output);
     }
     prepared["metadata"]["body_extraction"] = recipe;
     Ok(prepared)
@@ -1445,6 +1484,16 @@ pub fn run(config: Config) -> Result<Value> {
     let state = initialize_state(&config.output_root.join("ingest-state.sqlite"))?;
     let mut engine = Engine::open(&config.index_path, true)?;
     let inputs = records_from_manifests(&config)?;
+    let transcriptions = transcriptions::load(config.transcription_manifest.as_deref())?;
+    if !transcriptions.is_empty()
+        && !inputs
+            .iter()
+            .any(|input| transcriptions.contains_key(&input.source_id))
+    {
+        return Err(error(
+            "transcription manifest has no source in the selected acquired cohort",
+        ));
+    }
     let coverage_scope = format!(
         "external-acquisition:{}",
         digest(&serde_json::to_vec(
@@ -1472,6 +1521,7 @@ pub fn run(config: Config) -> Result<Value> {
             let recipe = &recipe;
             let next = &next;
             let progress = progress.clone();
+            let transcriptions = &transcriptions;
             scope.spawn(move || {
                 loop {
                     if stop_requested() {
@@ -1488,6 +1538,7 @@ pub fn run(config: Config) -> Result<Value> {
                         recipe,
                         config.ocr,
                         &progress,
+                        transcriptions.get(&input.source_id),
                     );
                     if tx.send((input.source_id.clone(), result)).is_err() {
                         break;

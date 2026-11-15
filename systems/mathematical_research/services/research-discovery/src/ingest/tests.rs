@@ -298,3 +298,118 @@ fn parquet_resume_uses_exact_row_group_offset_and_no_duplicate_join_rows() {
     drop(state);
     fs::remove_dir_all(root).unwrap();
 }
+
+fn transcription_fixture() -> (Input, Value) {
+    let input = Input {
+        source_id: "exact-book".into(),
+        work_id: "book".into(),
+        title: "Book".into(),
+        version: json!("second edition"),
+        relative_path: "book.pdf".into(),
+        sha256: "a".repeat(64),
+        media_type: "application/pdf".into(),
+        container: None,
+        metadata: json!({}),
+        qualifications: vec![],
+        relations: vec![],
+    };
+    let review = json!({
+        "source_id":"exact-book", "original_sha256":"a".repeat(64),
+        "checked_by":"named source reviewer", "checked_at":"2026-11-15",
+        "review_method":"original_page_comparison",
+        "passages":[{"pdf_page":2,"scope":"complete theorem statement, not proof",
+            "text":"For every x > 0, f(x) = integral exp(-x t) mu(dt).",
+            "reviewed_page_image_sha256":"b".repeat(64)}]
+    });
+    (input, review)
+}
+
+#[test]
+fn source_checked_transcription_supplements_raw_text_and_preserves_exact_navigation() {
+    let (input, review) = transcription_fixture();
+    let source: transcriptions::SourceTranscriptions =
+        serde_json::from_value(review.clone()).unwrap();
+    let raw = json!({"passage_id":"original-raw","ordinal":0,"text":"damaged original extraction",
+        "representation":"pdf_text","location":{"pdf_page":2,"page_count":3,"original_sha256":input.sha256}});
+    let next_page = json!({"passage_id":"next-raw","ordinal":1,"text":"original next-page proof context",
+        "representation":"pdf_text","location":{"pdf_page":3,"page_count":3,"original_sha256":input.sha256}});
+    let mut passages = vec![raw.clone(), next_page.clone()];
+    transcriptions::append(&input, &source, 3, &mut passages).unwrap();
+    assert_eq!(passages[0], raw);
+    assert_eq!(passages[2]["passage_id"], next_page["passage_id"]);
+    assert_eq!(passages[2]["text"], next_page["text"]);
+    assert_eq!(passages[2]["ordinal"], 2);
+    let added = &passages[1];
+    assert_eq!(added["representation"], "source_checked_transcription");
+    assert_eq!(added["text"], review["passages"][0]["text"]);
+    assert_eq!(added["location"]["pdf_page"], 2);
+    assert_eq!(added["location"]["original_sha256"], input.sha256);
+    assert_eq!(
+        added["location"]["transcribed_scope"],
+        review["passages"][0]["scope"]
+    );
+    assert_eq!(
+        added["extraction_recipe"]["checked_by"],
+        review["checked_by"]
+    );
+    assert!(
+        added["qualifications"][0]
+            .as_str()
+            .unwrap()
+            .contains("not the complete page or proof")
+    );
+    let mut changed = review;
+    changed["passages"][0]["text"] = "A deliberately corrected transcription.".into();
+    let mut newer = vec![raw];
+    transcriptions::append(
+        &input,
+        &serde_json::from_value(changed).unwrap(),
+        3,
+        &mut newer,
+    )
+    .unwrap();
+    assert_ne!(added["passage_id"], newer[1]["passage_id"]);
+}
+
+#[test]
+fn transcription_rejects_wrong_original_source_page_or_undeclared_review() {
+    let (input, original) = transcription_fixture();
+    for (pointer, value) in [
+        ("/source_id", json!("other-book")),
+        ("/original_sha256", json!("c".repeat(64))),
+        ("/review_method", json!("not compared")),
+        ("/passages/0/pdf_page", json!(0)),
+        ("/passages/0/pdf_page", json!(4)),
+        ("/passages/0/text", json!("")),
+        ("/passages/0/reviewed_page_image_sha256", json!("missing")),
+    ] {
+        let mut changed = original.clone();
+        *changed.pointer_mut(pointer).unwrap() = value;
+        let source: transcriptions::SourceTranscriptions = serde_json::from_value(changed).unwrap();
+        let mut passages = vec![];
+        assert!(
+            transcriptions::append(&input, &source, 3, &mut passages).is_err(),
+            "{pointer}"
+        );
+        assert!(passages.is_empty());
+    }
+}
+
+#[test]
+fn transcription_manifest_is_closed_and_rejects_duplicate_sources() {
+    let root = temp();
+    let path = root.join("transcriptions.json");
+    let (_, source) = transcription_fixture();
+    let mut manifest =
+        json!({"schema":"rh.source_checked_transcriptions.v1","sources":[source.clone()]});
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert_eq!(transcriptions::load(Some(&path)).unwrap().len(), 1);
+    manifest["sources"].as_array_mut().unwrap().push(source);
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(transcriptions::load(Some(&path)).is_err());
+    manifest["sources"].as_array_mut().unwrap().pop();
+    manifest["sources"][0]["unrecognized"] = true.into();
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(transcriptions::load(Some(&path)).is_err());
+    fs::remove_dir_all(root).unwrap();
+}

@@ -157,6 +157,41 @@ def _reader_links(item: dict[str, Any], purpose: str) -> None:
             resolution["read"] = selection(target["handle"])
 
 
+def _compact_coverage(coverage: Mapping[str, Any]) -> dict[str, Any]:
+    """Factor repeated declaration metadata without dropping qualifications.
+
+    Groups retain declaration order within each corpus. Each exact declaration
+    is reconstructed by combining its group's shared fields with its own fields;
+    counts are never added across potentially overlapping acquisition runs.
+    Full status continues to return the original declaration objects.
+    """
+    result = dict(coverage)
+    declarations = result.pop("declared_inputs", [])
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for declaration in declarations:
+        if not isinstance(declaration, dict) or not isinstance(declaration.get("corpus"), str):
+            raise WorkspaceIntegrityError("discovery coverage declaration lacks its corpus")
+        groups.setdefault(declaration["corpus"], []).append(declaration)
+    compact = []
+    for corpus, entries in groups.items():
+        shared = {key: value for key, value in entries[0].items()
+                  if all(key in entry and entry[key] == value for entry in entries[1:])}
+        compact.append({"corpus": corpus, "shared": shared,
+                        "declarations": [{key: value for key, value in entry.items() if key not in shared}
+                                         for entry in entries]})
+    result["declared_input_groups"] = compact
+    result["declaration_format"] = "Each declaration inherits its group's shared fields; overlapping declaration counts must not be summed."
+    return result
+
+
+def _compact_source_context(item: dict[str, Any]) -> None:
+    """Keep the selected passage once and all distinct neighboring passages."""
+    if "passages" not in item:
+        return
+    selected = item.get("passage")
+    item["context_passages"] = [passage for passage in item.pop("passages") if passage != selected]
+
+
 def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
              position: Mapping[str, Any] | None,
              index_binding: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -208,6 +243,7 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
             observed = {k: v for k, v in observed.items() if k not in {"passage", "passages"}}
             observed["page_number"] = selection["page_number"]
         _reader_links(observed, selection["purpose"])
+        _compact_source_context(observed)
         result["items"] = [observed]
         observed["trust_class"] = ("semantic_owner_projection" if observed["source"].get("metadata", {}).get("owner_handle")
                                    else "untrusted_source_material")
@@ -264,7 +300,7 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
             raise WorkspaceIntegrityError("discovery continuation did not advance")
         offset = next_offset
     result.update(state="present" if items else "none", snapshot=snapshot, recipe_id=recipe_id,
-                  items=items, coverage={**observed.get("coverage", {}), "index_id": index_id,
+                  items=items, coverage={**_compact_coverage(observed.get("coverage", {})), "index_id": index_id,
                     "current_source_authority": "rechecked_by_core", "project_commit_cut": cut},
                   candidate_scope=observed.get("candidate_scope", {}))
     continuation = None if next_offset is None else {

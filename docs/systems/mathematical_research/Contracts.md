@@ -746,6 +746,15 @@ of relevant mathematics or complete mathematical understanding. Current caller
 authorization and source-security dispositions still apply to pinned cuts;
 stale derived indexes must not expose a body now restricted from that caller.
 
+Ordinary discovery factors identical acquisition-declaration fields once per
+corpus in `coverage.declared_input_groups`. Each declaration inherits its group's
+`shared` fields; combining them reconstructs the complete declaration without
+discarding source gaps, extraction qualifications or scope. Counts from overlapping
+declarations are not summed. `discovery_status` retains the full declaration
+objects for direct inspection. Exact text reads return the selected `passage`
+once and distinct neighboring `context_passages`, preserving their ordinals and
+complete text. This response economy changes neither searched content nor ranking.
+
 A hit provides the exact source/revision or publication manifestation; an
 actual matching passage or explicitly labeled generated description; its
 mathematical/source location; contributing match basis; representation,

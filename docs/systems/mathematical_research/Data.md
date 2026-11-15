@@ -673,6 +673,16 @@ when established; unresolved exact-original/version mappings remain visible.
 Generated descriptions and extracted dependency/equivalence suggestions remain
 discovery aids, never scientific owner revisions or proof authority.
 
+An explicitly selected source-checked transcription supplements damaged formula
+extraction. It records the exact original digest, physical PDF page, transcribed
+scope, reviewed image digest and reviewer/method/date provenance. The ingestion
+owner verifies the original identity and page extent; the recorded comparison
+remains an attributed review, not machine verification of the mathematics.
+Raw extraction and original images remain available. A changed transcription
+creates a distinct derived source record and passage identity; older exact
+handles remain readable. A theorem-statement transcription does not claim to
+transcribe its complete page or proof.
+
 Derived indexing reuses unchanged fingerprints, extracted sources, locations
 and applicable vectors. Source/recipe changes update their actual dependents;
 querying or an unrelated Mission write must not rescan all history. Derived

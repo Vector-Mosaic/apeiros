@@ -33,6 +33,35 @@ import test_mission_retrieval as retrieval_fixtures
 
 
 class DiscoveryContractTests(unittest.TestCase):
+    def test_query_coverage_factors_metadata_losslessly_without_adding_counts(self):
+        common = {"corpus": "external", "known_unacquired_sources": [
+            {"source_id": "missing.original", "reason": "Exact original unavailable"}],
+            "mathematical_transcription": "Inspect originals", "future_qualification": {"scope": "bounded"}}
+        entries = [{**common, "scope_source_ids": ["a"], "original_sources_completed": 1},
+                   {**common, "scope_source_ids": ["a", "b"], "original_sources_completed": 2}]
+        internal = {"corpus": "internal", "project_commit": 7, "status": "partial"}
+        original = {"declared_inputs": entries + [internal], "description_coverage": "partial"}
+        compact = discovery._compact_coverage(original)
+        restored = [{**group["shared"], **entry} for group in compact["declared_input_groups"]
+                    for entry in group["declarations"]]
+        self.assertEqual(restored, entries + [internal])
+        self.assertEqual(compact["description_coverage"], "partial")
+        self.assertEqual(original["declared_inputs"], entries + [internal])
+        self.assertEqual([entry["original_sources_completed"] for entry in restored[:2]], [1, 2])
+        self.assertEqual(json.dumps(compact).count("Exact original unavailable"), 1)
+        changed = {**common, "known_unacquired_sources": [{"source_id": "different", "reason": "Different gap"}]}
+        distinct = discovery._compact_coverage({"declared_inputs": [entries[0], changed]})
+        self.assertNotIn("known_unacquired_sources", distinct["declared_input_groups"][0]["shared"])
+
+    def test_exact_context_keeps_selected_and_distinct_neighbor_bytes_once(self):
+        selected = {"passage_id": "p2", "ordinal": 2, "text": "A λ inequality", "qualifications": ["OCR"]}
+        neighbor = {"passage_id": "p3", "ordinal": 3, "text": "A λ inequality", "qualifications": ["OCR"]}
+        item = {"passage": selected, "passages": [selected.copy(), neighbor]}
+        discovery._compact_source_context(item)
+        self.assertEqual(item["passage"], selected)
+        self.assertEqual(item["context_passages"], [neighbor])
+        self.assertNotIn("passages", item)
+
     def test_followup_links_are_real_shared_reader_selections(self):
         handle = "rd1:" + "a" * 64 + ":page-3"
         target = "rd1:" + "b" * 64 + ":page-1"
@@ -365,7 +394,7 @@ class DiscoveryEngineIntegrationTests(unittest.TestCase):
                         validate_research_read_request({"mode": "retrieve", "selection": page1["items"][0]["read"]})
                         self.assertIsNotNone(page1["next_cursor"])
                         exact = fixture._query(epoch, "source_read", handle=page1["items"][0]["handle"])
-                        self.assertIn('δ😀', exact["items"][0]["passages"][0]["text"])
+                        self.assertIn('δ😀', exact["items"][0]["passage"]["text"])
                         self.assertEqual(service._store.read_metadata()["current_project_commit"], before_reads)
                         fixture._capture(epoch, "actual-engine-later")
                         feed()
