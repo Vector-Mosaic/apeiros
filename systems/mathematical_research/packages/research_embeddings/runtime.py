@@ -394,6 +394,9 @@ class Runtime:
         self.recipe_id = recipe_id(self.recipe)
         self.backend = backend if backend is not None else LocalModel(model_dir, device)
 
+    def prepare_texts(self, kind: str, texts: list[str]) -> list[str]:
+        return prepare_texts(kind, texts)
+
     def handle(self, request: Any) -> dict[str, Any]:
         request_id = request.get("id") if isinstance(request, dict) else None
         try:
@@ -438,7 +441,7 @@ class Runtime:
             encoding = request.get("vector_encoding", "json")
             if operation == "embed" and encoding not in VECTOR_ENCODINGS:
                 raise EmbeddingError("unsupported_vector_encoding", "Select json or f32-le-base64 explicitly; no transport fallback is available.")
-            texts = prepare_texts(request.get("kind"), request.get("texts"))
+            texts = self.prepare_texts(request.get("kind"), request.get("texts"))
             if operation == "tokenize":
                 counts = self.backend.tokenize(texts)
                 if len(counts) != len(texts) or any(type(count) is not int or not 0 < count <= MAX_TOKENS for count in counts):

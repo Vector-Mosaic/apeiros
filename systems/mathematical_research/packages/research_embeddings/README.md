@@ -286,3 +286,73 @@ configuration only at the owner's closed idle boundary, then restore the exact
 ordinary configuration before throughput measurement or indexing. Profiled
 responses are explicitly rejected by the ordinary measurement mode. The fixture
 does not create another worker, bypass the transport, or perform that switch.
+
+## Bounded input-format qualification
+
+`qualification_formats.py` compares the current instructed document preparation
+with unchanged raw document text. Its explicitly selected `instructed` recipe
+is identical to `runtime.py`'s CUDA recipe. The `raw` recipe changes only
+`document_instruction` to null and `format` to the explicit query/document
+mapping. Both use the same query instruction, exact acquired model snapshot,
+dependency pins, token limit and numerical implementation. A raw document is
+not cleaned, shortened, summarized or wrapped. Source/page/span construction
+belongs to the caller and must retain its exact source binding.
+
+From an admitted source root, with the same pinned numerical environment:
+
+```sh
+python -m systems.mathematical_research.packages.research_embeddings.qualification_formats describe --model-dir /absolute/pinned/model --document-format instructed
+python -m systems.mathematical_research.packages.research_embeddings.qualification_formats serve --model-dir /absolute/pinned/model --document-format raw
+```
+
+There is no default document format or device fallback. This entrypoint is CUDA
+only. `describe` does not load the model; it returns the full selected `recipe`
+and its `recipe_id`, the production CUDA identity, `qualification_only:true`,
+`document_format`, and both exact `input_preparations`. Their separate
+`query_preparation_id` and `document_preparation_id` make clear that query
+preparation is identical across candidates while document preparation differs.
+Input-preparation identities describe text preparation only; the full recipe
+identity also binds the model and numerical configuration.
+
+The ordinary JSONL `embed`, `tokenize` and `prewarm` request shapes apply, but
+this adapter requires the exact `recipe_id` and integer `dimensions:4096` on
+each request. Unsupported fields and mismatches fail before inference. Successful
+responses retain the ordinary vector/token/timing fields and add qualification,
+format and preparation identities; embed/tokenize also identify the selected
+`kind` and `input_preparation_id`. Request `id` remains the caller's exact batch
+correlation. The caller must preserve query/document IDs and content hashes in
+its durable request/result evidence; this process does not own a corpus.
+
+The existing protected host worker and capacity adapter each pin one recipe per
+process. Use isolated qualification configuration and two sequential fixed-format
+lifetimes; do not change the selected staging or candidate instance. Each
+capacity config fixes this module's argv, exact admitted cwd, pinned environment,
+model directory and matching recipe. The matching worker config retains the
+existing closed JSONL protocol and capacity-managed child. Give qualification
+its own state directory, socket, operation identity and systemd unit prefix so
+an earlier or live lifetime cannot be mistaken for this one. Confirm native
+exit and capacity release before changing that qualification configuration.
+No arbitrary command, format selector or new execution authority is accepted
+from research clients.
+
+A trusted operator may connect the staging qualification controller's stdio
+directly to the fixed root-owned capacity configuration through an operator
+relay. The capacity component still owns admission, unprivileged numerical
+dispatch and release. This does not give a research client capacity access or
+create a new guest credential or arbitrary-command endpoint.
+
+The adapter reuses ordinary `LocalModel` loading, encoding, inference, vector
+serialization and sanitized errors. One fixed-format lifetime loads one model.
+It has no retries or resumable state of its own: the bounded caller saves every
+completed response before sending the next batch, logs progress and resumes
+only missing exact requests. Existing worker interruption/capacity custody
+applies; interruption can repeat only the uncommitted in-flight batch. A returned
+vector does not establish that a candidate finds useful mathematics. Assess
+retrieval separately, without mutating the live corpus/index or interpreting a
+format comparison as an adopted production recipe.
+
+Focused no-model checks run on RH staging:
+
+```sh
+python -m unittest systems.mathematical_research.packages.research_embeddings.tests.test_qualification_formats
+```
