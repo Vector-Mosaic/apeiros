@@ -51,11 +51,14 @@ choose useful terms, quote exact phrases, and select all/any clauses, exclusions
 or recorded bibliographic filters as needed. `discover_batch` tries independent
 text/literal formulations in one call; each result has its own continuation.
 You choose the searches and assess the mathematics. Follow promising results,
-reformulate unhelpful queries and use source navigation without requiring a
-semantic score to endorse a source. Explicit `literal` preserves whole-query
-substring matching; `description` and `combined` are optional additional routes,
-not required steps or automatic fallbacks. Judge their use by useful discovery
-and total time, not an obligation to use the available model.
+reformulate unhelpful queries and use exact source navigation. Explicit `literal`
+preserves whole-query substring matching; `description` and `combined` are
+optional additional routes, not required steps or automatic fallbacks.
+Semantic retrieval proposes source
+passages worth examining across differences in wording or representation; you
+determine their meaning and usefulness. Treat text matches and semantic rankings
+as leads, not mathematical warrant or applicability judgments. Judge this route
+by useful discovery and total time, not an obligation to use the available model.
 
 `source_read` follows exact passage/context, original identity or page-image
 selections; `discovery_status` exposes configured coverage.
@@ -68,7 +71,17 @@ they do not establish that a suggested connection holds.
 
 Ask what a contribution changes: a reusable property, stronger hypothesis treatment, missing ingredient, normalization, domain, estimate, witness, consumer obligation, or incompatibility. Explore relevant source families and alternative mathematical descriptions, including retained material not already linked to the current lineage. You need not know the exact historical counterpart before beginning a useful contribution-driven search. A duplicate result or unchanged capability supplies no record duty merely because it was rediscovered.
 
-Lexical similarity is a lead, not compatibility. An exhausted query is not an archive-wide absence proof. Preserve exact source identity, read cut, omitted fields or pages, and coverage boundary where they affect the conclusion. Distinguish a stored argument's actual result from its title, author's interpretation, present selection status, and a later strengthened version. A rejected branch may retain a valid ingredient; a formerly promising branch may still have its exact obstruction.
+Failure to retrieve, low rank or query exhaustion must not become a verdict that
+relevant mathematics is absent or a mathematical approach is unviable. A known or
+plausibly relevant source does not need a favorable search score to merit
+examination. You may end an unproductive search while retaining “not found” as
+uncertainty; investigate further when that unresolved question could materially
+change the research decision. Preserve exact source identity, read cut, omitted
+fields or pages, and coverage boundary where they affect the conclusion.
+Distinguish a stored argument's actual result from its title, author's
+interpretation, present selection status, and a later strengthened version.
+A rejected branch may retain a valid ingredient; a formerly promising branch may
+still have its exact obstruction.
 
 For example, a new estimate might remove a specific endpoint restriction in an old transform argument without meeting a separate Jensen or zero-counting requirement. Search and read the relevant old argument and consumer, test the exact bridge, and retain the improved endpoint result even if the complete program still fails. Do not announce a revived RH proof from a shared phrase or dismiss the improvement because it is not a complete proof. This is an illustration, not a claim about the current Mission or a mandated research program.
 
