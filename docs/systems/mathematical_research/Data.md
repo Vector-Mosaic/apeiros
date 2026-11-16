@@ -673,15 +673,22 @@ when established; unresolved exact-original/version mappings remain visible.
 Generated descriptions and extracted dependency/equivalence suggestions remain
 discovery aids, never scientific owner revisions or proof authority.
 
-An explicitly selected source-checked transcription supplements damaged formula
-extraction. It records the exact original digest, physical PDF page, transcribed
-scope, reviewed image digest and reviewer/method/date provenance. The ingestion
-owner verifies the original identity and page extent; the recorded comparison
-remains an attributed review, not machine verification of the mathematics.
+An explicitly selected source-checked transcription supplies a named single-page
+scope, clean mathematical page or complete mathematical unit alongside raw
+extraction. It records the exact original digest, physical anchor page,
+transcribed scope, kind and reviewer/method/date provenance. A cross-page unit
+retains every supporting physical page and reviewed image digest as well as
+its anchor, keeping its definitions and hypotheses source-bound. The ingestion
+owner verifies original identity and all page extents; the recorded comparison
+and unit completeness remain attributed review, not machine verification of
+the mathematics.
 Raw extraction and original images remain available. A changed transcription
 creates a distinct derived source record and passage identity; older exact
-handles remain readable. A theorem-statement transcription does not claim to
-transcribe its complete page or proof.
+handles remain readable. A clean page preserves its on-page mathematical and
+proof content without claiming to complete a proof continued elsewhere. A
+mathematical unit identifies its exact statement/definition scope without
+claiming to transcribe the complete source pages or proof. Neither selection
+changes the embedding recipe or makes shorter passages universally preferable.
 
 Derived indexing reuses unchanged fingerprints, extracted sources, locations
 and applicable vectors. Source/recipe changes update their actual dependents;

@@ -1,4 +1,4 @@
-//! Explicit supplements to damaged extraction, never a replacement for originals.
+//! Source-checked clean pages and mathematical scopes, never replacing originals.
 use super::*;
 use std::collections::BTreeSet;
 
@@ -23,8 +23,48 @@ pub(super) struct SourceTranscriptions {
 #[serde(deny_unknown_fields)]
 struct PageTranscription {
     pdf_page: usize,
+    #[serde(default, skip_serializing_if = "TranscriptionKind::is_scope")]
+    kind: TranscriptionKind,
     scope: String,
     text: String,
+    reviewed_page_image_sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    supporting_pages: Vec<ReviewedPage>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TranscriptionKind {
+    #[default]
+    Scope,
+    CleanPage,
+    MathematicalUnit,
+}
+
+impl TranscriptionKind {
+    fn is_scope(&self) -> bool {
+        *self == Self::Scope
+    }
+
+    fn qualification(self) -> &'static str {
+        match self {
+            Self::Scope => {
+                "Source-checked derived transcription of the named page scope, not the complete page or proof. Raw extraction and original page remain available; no scientific admission follows from transcription review."
+            }
+            Self::CleanPage => {
+                "Source-checked clean transcription of the named page's mathematical content, including on-page proof text where present; layout and headers may be normalized. It does not complete a proof continued on other pages. Raw extraction and original page remain available; no scientific admission follows from transcription review."
+            }
+            Self::MathematicalUnit => {
+                "Source-checked mathematical unit of the named scope, assembling its statement and necessary definitions/hypotheses from the listed reviewed pages. It does not claim to transcribe all those pages or a complete proof. Raw extraction and original pages remain available; no scientific admission follows from transcription review."
+            }
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewedPage {
+    pdf_page: usize,
     reviewed_page_image_sha256: String,
 }
 
@@ -62,6 +102,22 @@ fn validate(source: &SourceTranscriptions) -> Result<()> {
             return Err(error(
                 "invalid or duplicate source-checked transcription scope/page",
             ));
+        }
+        // A clean page has one source page. Cross-page assembly must be
+        // explicitly identified as a mathematical unit, never a page extract.
+        if !page.supporting_pages.is_empty() && page.kind != TranscriptionKind::MathematicalUnit {
+            return Err(error(
+                "supporting pages require an explicit mathematical_unit kind",
+            ));
+        }
+        let mut reviewed_pages = BTreeSet::from([page.pdf_page]);
+        for supporting in &page.supporting_pages {
+            if supporting.pdf_page == 0
+                || !valid_digest(&supporting.reviewed_page_image_sha256)
+                || !reviewed_pages.insert(supporting.pdf_page)
+            {
+                return Err(error("invalid or duplicate reviewed supporting page"));
+            }
         }
     }
     Ok(())
@@ -110,7 +166,11 @@ pub(super) fn append(
     }
     // The caller obtains this count from the digest-checked original, even if
     // no page has usable raw text. Transcription cannot assert its own extent.
-    if page_count == 0 || source.passages.iter().any(|p| p.pdf_page > page_count) {
+    if page_count == 0
+        || source.passages.iter().any(|p| {
+            p.pdf_page > page_count || p.supporting_pages.iter().any(|s| s.pdf_page > page_count)
+        })
+    {
         return Err(error(
             "transcription page is outside the exact original PDF",
         ));
@@ -125,11 +185,24 @@ pub(super) fn append(
         "review_meaning": "Declared comparison with original page images; not machine-verified mathematical correctness or proof validation."
     });
     for page in &source.passages {
-        passages.push(passage(input, page.text.clone(), "source_checked_transcription",
+        let mut reviewed_pages = page.supporting_pages.clone();
+        reviewed_pages.push(ReviewedPage {
+            pdf_page: page.pdf_page,
+            reviewed_page_image_sha256: page.reviewed_page_image_sha256.clone(),
+        });
+        reviewed_pages.sort_by_key(|p| p.pdf_page);
+        passages.push(passage(
+            input,
+            page.text.clone(),
+            "source_checked_transcription",
             json!({"pdf_page":page.pdf_page,"page_count":page_count,"original_sha256":input.sha256,
-                "transcribed_scope":page.scope,"reviewed_page_image_sha256":page.reviewed_page_image_sha256}),
-            passages.len(), &recipe,
-            vec!["Source-checked derived transcription of the named page scope, not the complete page or proof. Raw extraction and original page remain available; no scientific admission follows from transcription review.".into()]));
+                "transcription_kind":page.kind,"transcribed_scope":page.scope,
+                "reviewed_page_image_sha256":page.reviewed_page_image_sha256,
+                "reviewed_pages":reviewed_pages}),
+            passages.len(),
+            &recipe,
+            vec![page.kind.qualification().into()],
+        ));
     }
     order_by_original_page(passages);
     Ok(())

@@ -283,7 +283,7 @@ atomic cursor. SIGINT/SIGTERM rolls back only the current uncommitted batch.
 Calibrate duration/storage and demonstrate stop/resume before a substantial run;
 query measurements exclude model inference and do not flush shared OS caches.
 
-## Source-checked supplements to damaged PDF extraction
+## Source-checked clean pages and mathematical passages
 
 `rh-literature-ingest prepare` accepts an optional absolute
 `transcription_manifest` path in its ordinary configuration. This is an explicit
@@ -307,25 +307,49 @@ The closed JSON shape is:
     "review_method": "original_page_comparison",
     "passages": [{
       "pdf_page": 2,
-      "scope": "complete named theorem statement; proof excluded",
-      "text": "Source-checked text with faithful mathematical notation",
-      "reviewed_page_image_sha256": "64-hex-reviewed-image-digest"
+      "kind": "mathematical_unit",
+      "scope": "complete named theorem with definitions from page 1; proof excluded",
+      "text": "Source-checked definitions, hypotheses and theorem with faithful notation",
+      "reviewed_page_image_sha256": "64-hex-reviewed-image-digest",
+      "supporting_pages": [{
+        "pdf_page": 1,
+        "reviewed_page_image_sha256": "64-hex-reviewed-image-digest"
+      }]
     }]
   }]
 }
 ```
 
-The adapter verifies exact original bytes through existing custody and rejects
-a mismatched source/digest, out-of-range page, empty text/scope, missing review
-provenance or duplicate source/page-scope entry. Declared review provenance is
-not machine-verified correctness. Review the actual original before authoring
-the text and specify exactly what was transcribed; a theorem statement does not
-claim to transcribe its proof or whole page.
+`kind` is optional and defaults to `scope`, preserving existing single-page
+transcription inputs. The closed choices are:
+
+- `scope`: the named portion of one page, with no whole-page or proof claim.
+- `clean_page`: the page's mathematical content, including its on-page proof
+  text where present. Formatting and headers may be normalized; a proof
+  continued on other pages is not thereby complete.
+- `mathematical_unit`: a complete named mathematical passage with the
+  definitions and hypotheses needed to read its statement. It can assemble
+  material across explicitly reviewed pages; it is not an authored summary or
+  a claim to reproduce every source page or its complete proof.
+
+`pdf_page` anchors placement and original-image navigation. Optional
+`supporting_pages` supplies each additional physical page and its reviewed image
+digest; it is allowed only for `mathematical_unit`. Do not repeat the anchor or
+another supporting page. The adapter verifies exact original bytes through
+existing custody and rejects a mismatched source/digest, out-of-range page,
+empty text/scope, missing review provenance or duplicate source/page-scope entry.
+Every supporting page receives the same extent and digest-shape checks as the
+anchor. Declared comparison and unit completeness are attributed review, not
+machine-verified mathematical correctness. Review the actual originals and
+identify precisely the included statement, definitions and proof scope.
 
 Each `source_checked_transcription` passage records the input digest, review
-provenance, implementation identity, scope and original PDF page. It is placed
-after that page's raw extraction, preserving useful neighboring text and native
-original-image access. All raw passages remain present. Changed source records
+provenance, implementation identity, scope and original PDF page. Its location
+also exposes `transcription_kind` and `reviewed_pages`, listing the anchor and
+all supporting pages in physical order with their image digests. It is placed
+after the anchor page's raw extraction, preserving useful neighboring text and
+native original-image access to every referenced page. All raw passages remain
+present. Changed source records
 are new immutable records, so old exact handles and source text remain readable.
 Administrative re-extraction of an already selected original also retains its
 existing transcription supplements. Text search can use the new passages

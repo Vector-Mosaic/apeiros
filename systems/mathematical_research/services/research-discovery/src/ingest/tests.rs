@@ -343,6 +343,11 @@ fn source_checked_transcription_supplements_raw_text_and_preserves_exact_navigat
     assert_eq!(added["representation"], "source_checked_transcription");
     assert_eq!(added["text"], review["passages"][0]["text"]);
     assert_eq!(added["location"]["pdf_page"], 2);
+    assert_eq!(added["location"]["transcription_kind"], "scope");
+    assert_eq!(
+        added["location"]["reviewed_pages"],
+        json!([{"pdf_page":2,"reviewed_page_image_sha256":"b".repeat(64)}])
+    );
     assert_eq!(added["location"]["original_sha256"], input.sha256);
     assert_eq!(
         added["location"]["transcribed_scope"],
@@ -412,4 +417,89 @@ fn transcription_manifest_is_closed_and_rejects_duplicate_sources() {
     fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     assert!(transcriptions::load(Some(&path)).is_err());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn clean_page_and_mathematical_unit_preserve_kind_and_complete_page_provenance() {
+    let (input, mut review) = transcription_fixture();
+    review["passages"][0]["kind"] = "clean_page".into();
+    review["passages"][0]["scope"] = "all mathematics on the page, including on-page proof".into();
+    review["passages"].as_array_mut().unwrap().push(json!({
+        "pdf_page":3,"kind":"mathematical_unit",
+        "scope":"complete theorem with definitions from pages 1 and 2; proof excluded",
+        "text":"Definitions and hypotheses. Complete theorem statement.",
+        "reviewed_page_image_sha256":"c".repeat(64),
+        "supporting_pages":[
+            {"pdf_page":2,"reviewed_page_image_sha256":"b".repeat(64)},
+            {"pdf_page":1,"reviewed_page_image_sha256":"d".repeat(64)}
+        ]
+    }));
+    let source: transcriptions::SourceTranscriptions = serde_json::from_value(review).unwrap();
+    let raw = json!({"passage_id":"raw-proof","ordinal":0,"text":"unchanged original proof context",
+        "representation":"pdf_text","location":{"pdf_page":2,"original_sha256":input.sha256}});
+    let mut passages = vec![raw.clone()];
+    transcriptions::append(&input, &source, 3, &mut passages).unwrap();
+    assert_eq!(passages[0], raw);
+    assert_eq!(passages[1]["location"]["transcription_kind"], "clean_page");
+    assert!(
+        passages[1]["qualifications"][0]
+            .as_str()
+            .unwrap()
+            .contains("on-page proof text")
+    );
+    let unit = &passages[2];
+    assert_eq!(unit["representation"], "source_checked_transcription");
+    assert_eq!(unit["location"]["pdf_page"], 3);
+    assert_eq!(unit["location"]["original_sha256"], input.sha256);
+    assert_eq!(unit["location"]["transcription_kind"], "mathematical_unit");
+    assert_eq!(
+        unit["location"]["reviewed_pages"],
+        json!([
+            {"pdf_page":1,"reviewed_page_image_sha256":"d".repeat(64)},
+            {"pdf_page":2,"reviewed_page_image_sha256":"b".repeat(64)},
+            {"pdf_page":3,"reviewed_page_image_sha256":"c".repeat(64)}
+        ])
+    );
+    assert!(
+        unit["qualifications"][0]
+            .as_str()
+            .unwrap()
+            .contains("does not claim to transcribe all those pages or a complete proof")
+    );
+}
+
+#[test]
+fn mathematical_unit_rejects_incomplete_or_ambiguous_supporting_page_bindings() {
+    let (input, mut review) = transcription_fixture();
+    review["passages"][0]["kind"] = "mathematical_unit".into();
+    for supporting in [
+        json!([{"pdf_page":0,"reviewed_page_image_sha256":"c".repeat(64)}]),
+        json!([{"pdf_page":4,"reviewed_page_image_sha256":"c".repeat(64)}]),
+        json!([{"pdf_page":2,"reviewed_page_image_sha256":"b".repeat(64)}]),
+        json!([{"pdf_page":1,"reviewed_page_image_sha256":"not-a-digest"}]),
+        json!([
+            {"pdf_page":1,"reviewed_page_image_sha256":"c".repeat(64)},
+            {"pdf_page":1,"reviewed_page_image_sha256":"d".repeat(64)}
+        ]),
+    ] {
+        review["passages"][0]["supporting_pages"] = supporting;
+        let source: transcriptions::SourceTranscriptions =
+            serde_json::from_value(review.clone()).unwrap();
+        let mut passages = vec![];
+        assert!(transcriptions::append(&input, &source, 3, &mut passages).is_err());
+        assert!(passages.is_empty());
+    }
+    review["passages"][0]["supporting_pages"] = json!([
+        {"pdf_page":1,"reviewed_page_image_sha256":"c".repeat(64)}
+    ]);
+    for kind in ["scope", "clean_page"] {
+        review["passages"][0]["kind"] = kind.into();
+        let source: transcriptions::SourceTranscriptions =
+            serde_json::from_value(review.clone()).unwrap();
+        let mut passages = vec![];
+        assert!(transcriptions::append(&input, &source, 3, &mut passages).is_err());
+        assert!(passages.is_empty());
+    }
+    review["passages"][0]["kind"] = "generated_summary".into();
+    assert!(serde_json::from_value::<transcriptions::SourceTranscriptions>(review).is_err());
 }
