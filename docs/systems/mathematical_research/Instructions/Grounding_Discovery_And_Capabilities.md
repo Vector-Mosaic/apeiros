@@ -46,15 +46,18 @@ This is the executive's own scientific grounding, not a required Scout/Historian
 
 The [shared-source discovery extension](../Contracts.md#shared-mathematical-source-discovery)
 has a staging implementation; use only modes actually advertised by the selected
-reader's `usage`. Where available, ordinary `discover` uses fast text matching:
+reader's `usage`. Use the
+[shared retrieval names](../Vocabulary.md#research-storage-and-retrieval-names).
+Where available, **discovery text search** is ordinary `discover` with fast text matching:
 choose useful terms, quote exact phrases, and select all/any clauses, exclusions
 or recorded bibliographic filters as needed. `discover_batch` tries independent
 text/literal formulations in one call; each result has its own continuation.
 You choose the searches and assess the mathematics. Follow promising results,
 reformulate unhelpful queries and use exact source navigation. Explicit `literal`
-preserves whole-query substring matching; `description` and `combined` are
-optional additional routes, not required steps or automatic fallbacks.
-Semantic retrieval proposes source
+preserves whole-query substring matching. **Discovery vector search**
+(`description`) and **combined discovery search** (`combined`) are optional
+additional routes, not required steps or automatic fallbacks.
+Discovery vector search proposes source
 passages worth examining across differences in wording or representation; you
 determine their meaning and usefulness. Treat text matches and semantic rankings
 as leads, not mathematical warrant or applicability judgments. Judge this route
@@ -62,7 +65,8 @@ by useful discovery and total time, not an obligation to use the available model
 
 `source_read` follows exact passage/context, original identity or page-image
 selections; `discovery_status` exposes configured coverage.
-Existing `search` still covers owner fields and Capture metadata, not raw bodies.
+**Mission search** retains the existing `search` and `history_search` routes over
+Mission Store owner fields and Capture metadata, not raw bodies.
 Local acquired literature is not automatically a Mission-visible source. Keep
 match basis, original/version, known notices and extraction/coverage limitations
 attached to the read. A fragment may need adjacent passages to recover its

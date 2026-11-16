@@ -61,6 +61,14 @@ Use your authenticated participant, continuing responsibility or assignment and 
 
 Every Mission worker, including researchers, helper leaves, historians, scouts, A1 reviewers and Admission participants, can read and search the full shared Mission research by default through `rh_mission_research_read`. No separate read grant, role recognition, assignment permission, source-family permission or review-packet permission is required. The Host identifies the actual live Mission caller; shared reading does not confer another role's writes, submissions or decision powers.
 
+Use the [shared retrieval names](../Vocabulary.md#research-storage-and-retrieval-names):
+**Mission Store** and **Mission search** for the working research store and its
+existing search; **discovery index**, **discovery text search**, **discovery vector
+search**, and **combined discovery search** for derived discovery data and its
+distinct matching routes. Name the actual route and source scope in comparisons.
+Do not call the whole discovery index “the vector database.” Availability still
+depends on the selected environment's supplied capabilities.
+
 Ordinary researchers use [Researcher](Researcher.md); their bounded helpers use [Helper](Helper.md). A1 and Admission participants use [Review roles](Restricted_Review.md), which preserve the exact reviewed claim and role-specific effects without restricting source discovery. Role1 and investigation executives receive the shared [executive instructions](executive/AGENTS.md) and their own role instructions. Establish assignments and request execution through the supplied continuing-work interface; do not create an unmanaged native child as a substitute for an authorized participant. The Host delivers the complete common and applicable role instructions. Research participants do not administer the Host, provider, release or credentials.
 
 Current responsibility and a participant's original creation lineage remain distinct. Direct inspection does not transfer supervision; a useful suggestion is not automatically direction; preserving a contribution does not establish its proposed use or change the Mission's commitment. The [agent interfaces](../Mission_Organization/Agent_Interfaces.md) own those consequential meanings and the [cross-level account](../Mission_Organization/Cross_Level_Communication.md) applies them to exchanges across roles. Use explicit governing operations for changes to work, preserving their reasons and affected scope. A message, even from Role1, does not silently replace the recorded assignment or acquire an execution-control effect.

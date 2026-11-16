@@ -51,6 +51,10 @@ revision, and Admission Decision. Validation reads but does not rewrite it.
 
 ## Successor Mission Store
 
+The [shared retrieval vocabulary](Vocabulary.md#research-storage-and-retrieval-names)
+names this working research database the **Mission Store** and its existing
+current/historical text-search routes **Mission search**.
+
 This inventory describes implemented records and their actual compatibility
 contracts. The selected [Mission organization](Mission_Organization.md) retains
 one shared Mission and scientific Store/CAS; independent investigations and
@@ -630,6 +634,12 @@ ordinary indexes; owner authority remains unchanged. Deployment and live
 activation remain separate decisions.
 
 ## Literature sources and derived discovery data
+
+The **discovery index** is derived access data supporting **discovery text
+search** and **discovery vector search**, with explicit **combined discovery
+search** available where implemented. These
+[shared names](Vocabulary.md#research-storage-and-retrieval-names) distinguish
+search methods within the same discovery capability from Mission search.
 
 [Private operational or separate-project material omitted.]
 

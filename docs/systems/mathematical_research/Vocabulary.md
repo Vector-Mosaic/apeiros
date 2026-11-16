@@ -44,7 +44,9 @@ cannot acquire mathematical effect through this document.
 
 ## Conceptual reading order
 
-The terms form three connected groups:
+The scientific terms form three connected groups. The separate
+[research storage and retrieval names](#research-storage-and-retrieval-names)
+distinguish access responsibilities and methods, not additional scientific entities:
 
 1. **Mathematical authority:** Canonical Mathematical Item, Proof Program,
    Admission, Evidence Item, Exact Refutation, and No-Result.
@@ -123,6 +125,43 @@ summary, allocation and checkpoint choices retain their actual owners and
 unresolved design boundaries. Definition here establishes neither implementation nor
 successful scientific behavior; [Status](Status.md#research-method-promotion--october-27)
 preserves that distinction.
+
+## Research storage and retrieval names
+
+Use these names consistently in user-facing explanations, instructions, design,
+operations and comparisons. They distinguish the original working research
+store from derived discovery data, and the searched collection from the method
+used to search it.
+
+| Name | Meaning and boundary |
+|---|---|
+| **Mission Store** | The shared persistent working research store: Mission records, Strategy, Context, Evidence interpretations, Candidates, Branches, checkpoints and retained revisions, with their source/custody bindings. It is distinct from canonical admitted mathematics and original artifact bytes. |
+| **Mission search** | The existing current and historical text-search routes over Mission Store records and their authorized fields/metadata. Exact captured-body reading is separate; this name does not imply that every raw artifact body is indexed by those routes. |
+| **Discovery index** | The derived search data for authorized internal research and acquired external mathematics: source-linked passages, text-search structures and applicable embedding vectors. It is not a second scientific authority or a replacement for the Mission Store or originals. |
+| **Discovery text search** | Non-inference text matching over the discovery index, including supported term/phrase or literal matching and narrowing. It is the primary discovery route; it does not require an embedding or reranking model. |
+| **Discovery vector search** | Explicit embedding-similarity retrieval over the discovery index. It proposes passages to examine, including possible matches across wording or representation; it does not determine mathematical applicability, truth or absence. |
+| **Combined discovery search** | An explicitly selected combination of discovery text and vector search, retaining their contributing match bases. It is not a mandatory fallback or a claim that either channel found equivalent mathematics. |
+
+Do not call the entire discovery index “the vector database,” or use “existing
+text search” without identifying Mission search or discovery text search where
+the distinction matters. A comparison names its actual routes and source scope,
+such as external-literature-only discovery text search. Internal and external
+source coverage, current and retained scope, and available representations remain
+independent of the matching method.
+
+Originals are preserved source bytes, including publications and captured
+artifacts. Discovery annotations are attributed derived descriptions: searchable
+leads, not a new search method or an Evidence judgment. Other annotation kinds
+retain their existing scientific owners. A temporary experiment index is not another
+adopted Mission Store. “Shared mathematical-source discovery” remains the name
+of the broader retrieval capability, not a synonym for vector search.
+
+These names do not rename wire operations or select a physical layout, model or
+deployment. [Data](Data.md#successor-mission-store) owns storage and original
+custody; [Contracts](Contracts.md#shared-mathematical-source-discovery) owns query
+semantics; [Status](Status.md#shared-mathematical-source-discovery) owns installed
+coverage and qualification. Future changes preserve these distinctions rather
+than inferring current capability from a name.
 
 ## Canonical terms
 

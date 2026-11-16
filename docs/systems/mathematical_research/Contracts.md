@@ -627,6 +627,10 @@ owns native caller facts, lifecycle and result-page custody.
 
 ## Authenticated content search
 
+This section owns **Mission search** in the
+[shared retrieval vocabulary](Vocabulary.md#research-storage-and-retrieval-names),
+distinct from discovery text search and discovery vector search below.
+
 The selected schema12 source target preserves these existing search contracts; completed
 Store/retrieval integration and structural parity are separate evidence gates.
 
@@ -706,7 +710,10 @@ and acquired external sources. Its default is retained authorized material;
 current-only, historical and source filters narrow that selection explicitly.
 Existing current `search` and `history_search` retain their present semantics.
 Ordinary `discover` defaults to `matching:"text"`, without embedding or reranking
-inference. Its query consists of whitespace-separated literal terms and
+inference: **discovery text search**. Explicit `description` is **discovery
+vector search**; `combined` is **combined discovery search**. These names identify
+methods over the **discovery index**, not separate scientific databases. Its
+text query consists of whitespace-separated literal terms and
 double-quoted literal phrases, normalized by Unicode casefolding. `text_mode`
 selects all positive clauses (default) or any positive clause; `exclude` removes
 passages containing any selected literal phrase. There is no inferred stemming,
