@@ -58,6 +58,8 @@ for line in sys.stdin:
             recipe_id: "fixture".into(),
             dimensions: 2,
             vector_encoding: VectorEncoding::Json,
+            reranker_recipe_id: None,
+            rerank_candidates_per_pool: None,
         }
     }
 }

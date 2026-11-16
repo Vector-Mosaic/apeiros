@@ -3,7 +3,7 @@
 //! numerical adapter owns capacity admission and its actual CUDA child lifetime.
 use crate::{Error, Result};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -60,6 +60,8 @@ pub struct WorkerConfig {
     pub runtime_env: BTreeMap<String, String>,
     pub recipe_id: String,
     pub dimensions: usize,
+    #[serde(default)]
+    pub reranker_recipe_id: Option<String>,
     pub max_request_bytes: usize,
     pub max_response_bytes: usize,
     pub stop_grace_ms: u64,
@@ -92,6 +94,12 @@ impl WorkerConfig {
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             || self.dimensions == 0
+            || self.reranker_recipe_id.as_ref().is_some_and(|id| {
+                id.len() != 64
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
             || self.max_request_bytes == 0
             || self.max_response_bytes == 0
             || self.stop_grace_ms == 0
@@ -365,6 +373,16 @@ impl Runtime {
         if response["status"] == "ok" && request["operation"] == "embed" {
             validate_vector_encoding(request, &response, config.dimensions)?;
         }
+        if response["status"] == "ok"
+            && matches!(request["operation"].as_str(), Some("describe" | "rerank"))
+            && response.get("reranker_recipe_id").and_then(Value::as_str)
+                != config.reranker_recipe_id.as_deref()
+        {
+            return Err(Error::new(
+                "reranker_recipe_mismatch",
+                "Numerical reranker identity differs from the selected worker",
+            ));
+        }
         Ok(response)
     }
     fn stop(&mut self, grace_ms: u64) -> Result<()> {
@@ -428,7 +446,10 @@ impl Shared {
     }
     fn execute(&self, request: Value, stream: &UnixStream) -> Result<Value> {
         validate_request(&request, &self.config)?;
-        let gpu = matches!(request["operation"].as_str(), Some("embed" | "prewarm"));
+        let gpu = matches!(
+            request["operation"].as_str(),
+            Some("embed" | "prewarm" | "rerank")
+        );
         if request["operation"] == "prewarm" {
             if let Some(lifecycle) = &self.lifecycle {
                 lifecycle.request_warm()?;
@@ -488,9 +509,12 @@ impl Shared {
         match response {
             Ok(mut value) => {
                 if let Some(lifecycle) = &self.lifecycle {
-                    if value["status"] == "ok"
-                        && (request["operation"] == "embed" || value["model_loaded"] == true)
-                    {
+                    let warm = if self.config.reranker_recipe_id.is_some() {
+                        value["all_models_loaded"] == true
+                    } else {
+                        request["operation"] == "embed" || value["model_loaded"] == true
+                    };
+                    if value["status"] == "ok" && warm {
                         lifecycle.set_warm(true);
                     }
                 }
@@ -513,7 +537,22 @@ fn validate_request(request: &Value, config: &WorkerConfig) -> Result<()> {
     let operation = request["operation"].as_str().unwrap_or("");
     let allowed: &[&str] = match operation {
         "describe" => &["id", "operation"],
-        "prewarm" => &["id", "operation", "recipe_id", "dimensions"],
+        "prewarm" => &[
+            "id",
+            "operation",
+            "recipe_id",
+            "dimensions",
+            "reranker_recipe_id",
+        ],
+        "rerank" => &[
+            "id",
+            "operation",
+            "recipe_id",
+            "dimensions",
+            "reranker_recipe_id",
+            "query",
+            "texts",
+        ],
         "embed" => &[
             "id",
             "operation",
@@ -536,7 +575,7 @@ fn validate_request(request: &Value, config: &WorkerConfig) -> Result<()> {
         _ => {
             return Err(Error::new(
                 "operation_not_allowed",
-                "Only describe, tokenize, embed and exact prewarm are available",
+                "Only describe, tokenize, embed, rerank and exact prewarm are available",
             ));
         }
     };
@@ -566,6 +605,16 @@ fn validate_request(request: &Value, config: &WorkerConfig) -> Result<()> {
         return Err(Error::new(
             "embedding_recipe_mismatch",
             "Request must pin the configured recipe and dimensions",
+        ));
+    }
+    if matches!(operation, "rerank" | "prewarm")
+        && (request.get("reranker_recipe_id").and_then(Value::as_str)
+            != config.reranker_recipe_id.as_deref()
+            || (operation == "rerank" && config.reranker_recipe_id.is_none()))
+    {
+        return Err(Error::new(
+            "reranker_recipe_mismatch",
+            "Request must bind the selected reranker; no replacement or fallback is allowed",
         ));
     }
     Ok(())
@@ -981,7 +1030,7 @@ mod tests {
             schema_version:"rh.embedding_worker.v1".into(),instance_id:"forced-exit-fixture".into(),socket_path:"/unused".into(),
             peer_uid:unsafe { libc::geteuid() },runtime_argv:vec!["/usr/bin/python3".into(),"-u".into(),"-c".into(),
                 "import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);print('ready',flush=True);time.sleep(30)".into()],
-            runtime_cwd:"/".into(),runtime_env:BTreeMap::new(),recipe_id:"1".repeat(64),dimensions:2,
+            runtime_cwd:"/".into(),runtime_env:BTreeMap::new(),recipe_id:"1".repeat(64),dimensions:2,reranker_recipe_id:None,
             max_request_bytes:4096,max_response_bytes:65536,stop_grace_ms:100,lifecycle:None,
         };
         let mut runtime = Runtime::spawn(&config).unwrap();
@@ -1045,6 +1094,7 @@ for line in sys.stdin:
             )]),
             recipe_id: "1".repeat(64),
             dimensions: 2,
+            reranker_recipe_id: None,
             max_request_bytes: 4096,
             max_response_bytes: 65536,
             stop_grace_ms: 250,
@@ -1259,9 +1309,11 @@ mod framing_tests {
                 .unwrap(),
             b"next\n"
         );
-        assert!(frame(&mut input, &mut pending, 4, || false)
-            .unwrap()
-            .is_none());
+        assert!(
+            frame(&mut input, &mut pending, 4, || false)
+                .unwrap()
+                .is_none()
+        );
         let mut input = Chunks {
             input: std::io::Cursor::new(b"abcde\n".to_vec()),
             size: usize::MAX,

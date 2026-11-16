@@ -20,6 +20,10 @@ pub struct EmbeddingConfig {
     pub dimensions: usize,
     #[serde(default)]
     pub vector_encoding: VectorEncoding,
+    #[serde(default)]
+    pub reranker_recipe_id: Option<String>,
+    #[serde(default)]
+    pub rerank_candidates_per_pool: Option<usize>,
 }
 #[derive(Clone, Copy, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub enum VectorEncoding {
@@ -51,6 +55,18 @@ fn runtime_error(response: &Value) -> Error {
         return Error::new(
             "embedding_pressure_deferred",
             "Semantic inference is deferred while its exact GPU lifetime yields capacity; text search remains available",
+        );
+    }
+    if error["code"] == "reranker_recipe_mismatch" {
+        return Error::new(
+            "reranker_recipe_mismatch",
+            "The selected reranker identity was not honored; no cosine-only fallback was used",
+        );
+    }
+    if error["code"] == "reranker_unavailable" {
+        return Error::new(
+            "reranker_unavailable",
+            "The selected joint reranker is unavailable; no cosine-only fallback was used",
         );
     }
     if error.get("code").and_then(Value::as_str) == Some("input_too_long") {
@@ -115,6 +131,8 @@ fn numeric_metrics(value: &Value) -> Value {
         "peak_allocated_bytes",
         "free_bytes",
         "total_bytes",
+        "batches",
+        "memory_retries",
     ] {
         if let Some(number) = value
             .get(key)
@@ -133,6 +151,12 @@ pub struct EmbeddedBatch {
     pub token_counts: Value,
     pub metrics: Value,
 }
+pub struct RerankedBatch {
+    pub scores: Vec<f64>,
+    pub token_counts: Value,
+    pub metrics: Value,
+    pub recipe_id: String,
+}
 impl Drop for EmbeddingProcess {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -148,6 +172,14 @@ impl EmbeddingProcess {
             || !Path::new(&config.cwd).is_absolute()
             || config.recipe_id.is_empty()
             || config.dimensions == 0
+            || config.reranker_recipe_id.as_ref().is_some_and(|id| {
+                id.len() != 64
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+            || config.rerank_candidates_per_pool == Some(0)
+            || (config.rerank_candidates_per_pool.is_some() && config.reranker_recipe_id.is_none())
         {
             return Err(Error::new(
                 "embedding_config_invalid",
@@ -168,6 +200,12 @@ impl EmbeddingProcess {
     }
     pub fn dimensions(&self) -> usize {
         self.config.dimensions
+    }
+    pub fn reranker_recipe_id(&self) -> Option<&str> {
+        self.config.reranker_recipe_id.as_deref()
+    }
+    pub fn rerank_candidates_per_pool(&self) -> Option<usize> {
+        self.config.rerank_candidates_per_pool
     }
     fn start(&mut self) -> Result<()> {
         if let Some(child) = self.child.as_mut() {
@@ -213,6 +251,11 @@ impl EmbeddingProcess {
             .exchange(json!({"operation":"describe"}))
             .and_then(|response| {
                 self.check_identity(&response)?;
+                if self.config.reranker_recipe_id.as_deref()
+                    != response.get("reranker_recipe_id").and_then(Value::as_str)
+                {
+                    return Err(Error::new("reranker_recipe_mismatch", "Runtime reranker selection differs from the configured exact identity"));
+                }
                 if self.config.vector_encoding == VectorEncoding::F32LeBase64
                     && response["supported_vector_encodings"].as_array().is_none_or(|values|
                         !values.iter().any(|v| v.as_str() == Some(self.config.vector_encoding.label()))) {
@@ -457,8 +500,12 @@ impl EmbeddingProcess {
     /// A resource deferral is an observed cold state, never successful prewarming.
     pub fn prewarm(&mut self) -> Result<Value> {
         self.start()?;
-        let response = self.exchange(json!({"operation":"prewarm",
-            "recipe_id":self.config.recipe_id,"dimensions":self.config.dimensions}))?;
+        let mut request = json!({"operation":"prewarm",
+            "recipe_id":self.config.recipe_id,"dimensions":self.config.dimensions});
+        if let Some(id) = &self.config.reranker_recipe_id {
+            request["reranker_recipe_id"] = json!(id);
+        }
+        let response = self.exchange(request)?;
         self.check_identity(&response)?;
         let loaded = response["model_loaded"].as_bool().ok_or_else(|| {
             Error::new(
@@ -476,10 +523,89 @@ impl EmbeddingProcess {
                 "Prewarm state is inconsistent",
             ));
         }
+        if loaded
+            && self.config.reranker_recipe_id.as_deref().is_some_and(|id| {
+                response["reranker_recipe_id"].as_str() != Some(id)
+                    || response["reranker_model_loaded"].as_bool() != Some(true)
+            })
+        {
+            return Err(Error::new(
+                "reranker_recipe_mismatch",
+                "Prewarming did not establish the selected loaded reranker",
+            ));
+        }
         Ok(
             json!({"recipe_id":self.config.recipe_id,"dimensions":self.config.dimensions,
-            "model_loaded":loaded,"prewarm_state":state,"metrics":numeric_metrics(&response["metrics"])}),
+            "model_loaded":loaded,"prewarm_state":state,"metrics":numeric_metrics(&response["metrics"]),
+            "reranker_recipe_id":self.config.reranker_recipe_id,"reranker_model_loaded":response["reranker_model_loaded"],
+            "reranker_metrics":numeric_metrics(&response["reranker_metrics"])}),
         )
+    }
+    pub fn rerank(&mut self, query: &str, documents: &[String]) -> Result<RerankedBatch> {
+        let selected = self.config.reranker_recipe_id.clone().ok_or_else(|| {
+            Error::new(
+                "reranker_unavailable",
+                "No joint reranker is configured; no substitute was used",
+            )
+        })?;
+        if query.trim().is_empty()
+            || documents.is_empty()
+            || documents.iter().any(|v| v.trim().is_empty())
+        {
+            return Err(Error::new(
+                "invalid_request",
+                "Reranking requires a query and nonempty candidate documents",
+            ));
+        }
+        self.start()?;
+        let response = self.exchange(json!({"operation":"rerank", "query":query, "texts":documents,
+            "recipe_id":self.config.recipe_id,"dimensions":self.config.dimensions,"reranker_recipe_id":selected}))?;
+        self.check_identity(&response)?;
+        if response["reranker_recipe_id"].as_str() != Some(selected.as_str()) {
+            return Err(Error::new(
+                "reranker_recipe_mismatch",
+                "Joint scores came from a different reranker",
+            ));
+        }
+        let counts = response["token_counts"].clone();
+        if counts.as_array().is_none_or(|v| {
+            v.len() != documents.len() || v.iter().any(|n| n.as_u64().is_none_or(|n| n == 0))
+        }) || response["truncated"].as_array().is_none_or(|v| {
+            v.len() != documents.len() || v.iter().any(|n| n.as_bool() != Some(false))
+        }) {
+            return Err(Error::new(
+                "embedding_protocol_error",
+                "Reranker did not establish complete untruncated candidate inputs",
+            ));
+        }
+        let values = response["scores"]
+            .as_array()
+            .filter(|v| v.len() == documents.len())
+            .ok_or_else(|| {
+                Error::new(
+                    "embedding_protocol_error",
+                    "Reranker score count differs from candidate inputs",
+                )
+            })?;
+        let scores = values
+            .iter()
+            .map(|v| {
+                v.as_f64()
+                    .filter(|n| n.is_finite() && (0.0..=1.0).contains(n))
+                    .ok_or_else(|| {
+                        Error::new(
+                            "embedding_protocol_error",
+                            "Reranker scores must be finite relevance values in [0,1]",
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(RerankedBatch {
+            scores,
+            token_counts: counts,
+            metrics: numeric_metrics(&response["metrics"]),
+            recipe_id: selected,
+        })
     }
     pub fn embed_detailed(&mut self, kind: &str, texts: &[String]) -> Result<EmbeddedBatch> {
         self.start()?;
@@ -1054,6 +1180,8 @@ mod transport_tests {
         assert_eq!(config.vector_encoding, VectorEncoding::Json);
         let mut runtime = EmbeddingProcess::new(EmbeddingConfig {
             vector_encoding: VectorEncoding::F32LeBase64,
+            reranker_recipe_id: None,
+            rerank_candidates_per_pool: None,
             ..config
         })
         .unwrap();
@@ -1095,6 +1223,8 @@ for line in sys.stdin:
                 recipe_id: "expected".into(),
                 dimensions: 2,
                 vector_encoding: VectorEncoding::F32LeBase64,
+                reranker_recipe_id: None,
+                rerank_candidates_per_pool: None,
             })
             .unwrap();
             let result = runtime.embed_detailed("document", &["x".into()]);
@@ -1131,6 +1261,8 @@ for line in sys.stdin:
             recipe_id: "expected".into(),
             dimensions: 4096,
             vector_encoding: VectorEncoding::Json,
+            reranker_recipe_id: None,
+            rerank_candidates_per_pool: None,
         })
         .unwrap();
         runtime.frame_limits = Some((1000000, 250000, 100));
@@ -1189,6 +1321,8 @@ for line in sys.stdin:
             recipe_id: "expected".into(),
             dimensions: 2,
             vector_encoding: VectorEncoding::Json,
+            reranker_recipe_id: None,
+            rerank_candidates_per_pool: None,
         })
         .unwrap();
         assert_eq!(

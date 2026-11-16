@@ -683,6 +683,16 @@ when established; unresolved exact-original/version mappings remain visible.
 Generated descriptions and extracted dependency/equivalence suggestions remain
 discovery aids, never scientific owner revisions or proof authority.
 
+Joint semantic ranking can read a dataset theorem's statement and generated
+descriptions together through the existing exact record and theorem identity.
+Their independent passage handles, representation labels and qualifications
+remain available. Candidate pools use recorded corpus/original-kind provenance,
+not title heuristics or inferred mathematical categories. Pooling and grouping
+are derived query behavior; they neither merge scientific records nor require
+replacing the existing vectors. The exact ranking profile identifies its model,
+input assembly and candidate-selection configuration independently of the
+unchanged embedding recipe.
+
 An explicitly selected source-checked transcription supplies a named single-page
 scope, clean mathematical page or complete mathematical unit alongside raw
 extraction. It records the exact original digest, physical anchor page,

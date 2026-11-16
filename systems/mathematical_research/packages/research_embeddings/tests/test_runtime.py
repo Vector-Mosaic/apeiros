@@ -350,6 +350,110 @@ class CudaBoundaryTests(unittest.TestCase):
         self.assertEqual(backend.device, 'cuda')
         torch.cuda.empty_cache.assert_called_once()
 
+    def test_success_releases_idle_buffers_after_forward_but_keeps_cpu_output_and_model(self):
+        torch = self.fake_torch()
+        r.configure_cuda(torch)
+        state = {'reserved': 62000, 'forward_active': False}
+        events = []
+        torch.cuda.memory_reserved.side_effect = lambda _: state['reserved']
+        torch.cuda.mem_get_info.side_effect = lambda _: (96000 - state['reserved'], 96000)
+        torch.cuda.synchronize.side_effect = lambda _: events.append('synchronize')
+        def release():
+            self.assertFalse(state['forward_active'])
+            events.append('release')
+            state['reserved'] = 16000
+        torch.cuda.empty_cache.side_effect = release
+        backend = r.LocalModel(Path('/unused'), 'cuda')
+        backend.torch, backend.loaded, backend.model = torch, True, object()
+        original_model = backend.model
+        backend.encode = Mock(return_value=({}, [5]))
+        output = [[1.0] + [0.0] * (r.DIMENSIONS - 1)]
+        def infer(encoded):
+            state['forward_active'] = True
+            try:
+                return output
+            finally:
+                state['forward_active'] = False
+                events.append('forward_return')
+        backend.infer = Mock(side_effect=infer)
+        with patch.object(r.sys, 'stderr') as log:
+            vectors, counts = backend.embed(['private input'])
+        self.assertIs(vectors, output)
+        self.assertEqual(counts, [5])
+        self.assertIs(backend.model, original_model)
+        self.assertTrue(backend.loaded)
+        self.assertEqual(events[-3:], ['forward_return', 'synchronize', 'release'])
+        torch.cuda.empty_cache.assert_called_once()
+        self.assertEqual(backend.last_metrics['cuda_memory']['reserved_bytes'], 16000)
+        self.assertEqual(backend.last_metrics['cuda_memory']['allocated_bytes'], 16000)
+        self.assertEqual(backend.last_metrics['cuda_memory']['peak_allocated_bytes'], 20000)
+        event = json.loads(log.write.call_args.args[0])
+        self.assertEqual(event['released_reserved_bytes'], 46000)
+        self.assertNotIn('private input', json.dumps(event))
+
+    def test_prewarm_releases_allocator_cache_without_unloading_either_model_or_fit(self):
+        torch = self.fake_torch()
+        r.configure_cuda(torch)
+        state = {'reserved': 62000}
+        torch.cuda.memory_reserved.side_effect = lambda _: state['reserved']
+        torch.cuda.empty_cache.side_effect = lambda: state.update(reserved=16000)
+        embedding = r.LocalModel(Path('/unused'), 'cuda')
+        reranker = r.LocalReranker(Path('/unused'), 'cuda')
+        for backend in (embedding, reranker):
+            backend.torch, backend.loaded, backend.model = torch, True, object()
+        models = (embedding.model, reranker.model)
+        fit = reranker.batch_fit = r.RerankBatchFit(100)
+        fit.observe(4, 10, 10000, succeeded=False)
+        runtime = r.Runtime(Path('/unused'), embedding, 'cuda', reranker_backend=reranker)
+        request = {'operation':'prewarm', 'recipe_id':runtime.recipe_id, 'dimensions':r.DIMENSIONS,
+                   'reranker_recipe_id':runtime.reranker_recipe_id}
+        with patch.object(r.sys, 'stderr'):
+            first = runtime.handle(request)
+            state['reserved'] = 32000
+            second = runtime.handle(request)
+        self.assertEqual(first['status'], 'ok')
+        self.assertEqual(second['prewarm_state'], 'warm')
+        self.assertTrue(second['all_models_loaded'])
+        self.assertIs(embedding.model, models[0])
+        self.assertIs(reranker.model, models[1])
+        self.assertIs(reranker.batch_fit, fit)
+        self.assertIsNotNone(fit.failed_load)
+        self.assertEqual(torch.cuda.empty_cache.call_count, 4)
+        self.assertEqual(second['reranker_metrics']['cuda_memory']['reserved_bytes'], 16000)
+
+    def test_allocator_release_failure_is_sanitized_and_never_reported_as_success(self):
+        torch = self.fake_torch()
+        r.configure_cuda(torch)
+        torch.cuda.empty_cache.side_effect = RuntimeError('private mathematical material')
+        backend = r.LocalModel(Path('/unused'), 'cuda')
+        backend.torch, backend.loaded, backend.model = torch, True, object()
+        model = backend.model
+        backend.encode = Mock(return_value=({}, [5]))
+        backend.infer = Mock(return_value=[[1.0] + [0.0] * (r.DIMENSIONS - 1)])
+        # Model-library OOM remains distinct from this operational cleanup failure.
+        torch.cuda.OutOfMemoryError = type('OOM', (Exception,), {})
+        runtime = r.Runtime(Path('/unused'), backend, 'cuda')
+        with patch.object(r.sys, 'stderr') as log:
+            result = runtime.handle({'operation':'embed', 'kind':'query', 'texts':['private query']})
+        self.assertEqual(result['error']['code'], 'cuda_allocator_release_failed')
+        self.assertEqual(result['status'], 'error')
+        self.assertNotIn('vectors', result)
+        self.assertNotIn('private', json.dumps(result))
+        self.assertNotIn('private', log.write.call_args.args[0])
+        self.assertIs(backend.model, model)
+        self.assertTrue(backend.loaded)
+        backend.infer.assert_called_once()
+        torch.cuda.empty_cache.assert_called_once()
+
+    def test_cpu_requests_do_not_touch_cuda_allocator(self):
+        backend = r.LocalModel(Path('/unused'), 'cpu')
+        backend.torch, backend.loaded = self.fake_torch(), True
+        backend.encode = Mock(return_value=({}, [5]))
+        backend.infer = Mock(return_value=[[1.0] + [0.0] * (r.DIMENSIONS - 1)])
+        backend.prewarm()
+        backend.embed(['input'])
+        backend.torch.cuda.empty_cache.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -25,7 +25,7 @@ use unicode_casefold::UnicodeCaseFold;
 
 pub type Result<T> = std::result::Result<T, Error>;
 pub static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Error {
     pub code: String,
     pub message: String,
@@ -242,11 +242,11 @@ impl Engine {
         self.search_cache = cache;
     }
     pub fn set_embedding_process(&mut self, config: embeddings::EmbeddingConfig) -> Result<()> {
-        self.embedding_identity =
-            Some(json!({"recipe_id":config.recipe_id,"dimensions":config.dimensions}));
-        self.embeddings = Some(Arc::new(Mutex::new(embeddings::EmbeddingProcess::new(
-            config,
-        )?)));
+        let identity = json!({"recipe_id":config.recipe_id,"dimensions":config.dimensions,
+            "reranker_recipe_id":config.reranker_recipe_id,"rerank_candidates_per_pool":config.rerank_candidates_per_pool});
+        let process = embeddings::EmbeddingProcess::new(config)?;
+        self.embedding_identity = Some(identity);
+        self.embeddings = Some(Arc::new(Mutex::new(process)));
         Ok(())
     }
     pub fn shared_embedding_process(&self) -> Option<Arc<Mutex<embeddings::EmbeddingProcess>>> {

@@ -433,12 +433,12 @@ impl Lifecycle {
         // An owned pair remains connected for the asynchronous prewarm. The
         // short pressure callback may return without cancelling this operation.
         let (stream, _keep_open) = UnixStream::pair()?;
-        let response = shared.execute_locked(
-            json!({"id":"lifecycle-prewarm","operation":"prewarm",
-            "recipe_id":shared.config.recipe_id,"dimensions":shared.config.dimensions}),
-            &stream,
-            &mut runtime,
-        )?;
+        let mut request = json!({"id":"lifecycle-prewarm","operation":"prewarm",
+            "recipe_id":shared.config.recipe_id,"dimensions":shared.config.dimensions});
+        if let Some(id) = &shared.config.reranker_recipe_id {
+            request["reranker_recipe_id"] = json!(id);
+        }
+        let response = shared.execute_locked(request, &stream, &mut runtime)?;
         if response["status"] != "ok" {
             return Err(failure(
                 "Selected prewarm failed; no fallback or automatic retry was used",
@@ -449,6 +449,19 @@ impl Lifecycle {
         }
         if response["prewarm_state"] != "warm" || response["model_loaded"] != true {
             return Err(failure("Prewarm did not establish its actual model state"));
+        }
+        if shared
+            .config
+            .reranker_recipe_id
+            .as_deref()
+            .is_some_and(|id| {
+                response["reranker_recipe_id"].as_str() != Some(id)
+                    || response["reranker_model_loaded"].as_bool() != Some(true)
+            })
+        {
+            return Err(failure(
+                "Selected prewarm did not establish the pinned loaded reranker",
+            ));
         }
         if let Some(id) = resume {
             let successor = self
@@ -811,6 +824,7 @@ print(json.dumps({'ok':True,'data':{'source':source,'cursor':{'source':source,'r
                 )]),
                 recipe_id: "1".repeat(64),
                 dimensions: 2,
+                reranker_recipe_id: None,
                 max_request_bytes: 4096,
                 max_response_bytes: 65536,
                 stop_grace_ms: 2000,

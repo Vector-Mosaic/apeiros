@@ -37,6 +37,10 @@ path = "src/bin/embedding_client.rs"
 name = "rh-discovery-embed"
 path = "src/bin/embed.rs"
 
+[[bin]]
+name = "rh-discovery-qualify-retrieval"
+path = "src/bin/qualify_retrieval.rs"
+
 [dependencies]
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.151"

@@ -1,7 +1,8 @@
 # Mathematical discovery embedding boundary
 
-This package performs local mathematical passage/query embedding for the owning
-Research Workspace discovery engine. It does not select scientific work, infer
+This package performs local mathematical passage/query embedding and optional
+joint query–passage relevance ranking for the owning Research Workspace discovery
+engine. It does not select scientific work, infer
 proof status, generate descriptions, acquire literature, own an index, or change
 Mission reasoning/model/account policy.
 
@@ -59,7 +60,9 @@ device observation afterward. Description alone does not qualify availability.
 The default remains `--device cpu`; there is no automatic device selection.
 
 `operation:"prewarm"` with exact `recipe_id` and `dimensions` verifies and loads
-that same model without accepting texts or producing vectors. It returns
+that same model without accepting texts or producing vectors. When a reranker
+is selected, the request also binds its exact `reranker_recipe_id` and loads both
+models. It returns
 `model_loaded:true`, `prewarm_state:"warm"` and preparation timing. The host
 capacity adapter may instead return `model_loaded:false`,
 `prewarm_state:"deferred"` when optional residency cannot fit; it does not queue
@@ -86,7 +89,9 @@ largest token count), `tokenization_seconds`, `model_load_seconds`,
 includes input transfer, forward inference, normalization and vector readback;
 it does not mistake asynchronous submission for completed computation.
 `metrics.cuda_memory` contains process `allocated_bytes`, `reserved_bytes`,
-per-batch `peak_allocated_bytes`, and observed device `free_bytes`/`total_bytes`.
+numerical-work `peak_allocated_bytes` (across all rerank microbatches), and observed
+device `free_bytes`/`total_bytes`. Current allocation/reservation is sampled after
+successful request-boundary allocator cleanup; the numerical peak is preserved.
 These observations are not exclusive reservations or permission to evict
 another workload.
 
@@ -131,13 +136,72 @@ return partial vectors, truncate text or switch device/dtype/model. Loading OOM
 requires resolving capacity and restarting the process. Other failures remain
 explicit; a fatal CUDA context error requires process replacement by its owner.
 
-The process loads one model once and batches the supplied texts. It uses all CPUs
+The process loads each selected model once and batches the supplied texts. It uses all CPUs
 eligible in its actual affinity; no fixed thread or rate ceiling is added. The
 engine owns useful batch sizing, index checkpoints, completed-unit reuse and
 SIGTERM recovery. Completed response batches can be durably saved before the
 next batch; process interruption loses only the uncommitted in-flight batch.
 Large indexing requires measured throughput and qualified resumability under
 the system's long-operation owner before launch.
+
+## Optional joint relevance ranking
+
+`--reranker-model-dir` selects the separately acquired, hash-pinned
+Qwen3-Reranker-4B snapshot in `reranker-model-files.json`. `describe` returns its
+separate recipe and identity; the embedding recipe and all existing vectors are
+unchanged. The reranker consumes the query and each complete candidate together,
+using the pinned instruction, official prefix/suffix and final `no`/`yes` logits.
+Its score orders candidate relevance. It is not a probability of mathematical
+truth, applicability or completeness, and does not generate an answer.
+
+```json
+{"id":"rank-1","operation":"rerank","query":"The mathematical need.","texts":["The complete source-linked candidate."],"recipe_id":"embedding SHA256","dimensions":4096,"reranker_recipe_id":"reranker SHA256"}
+```
+
+The successful reply contains one finite score and token count per input, in
+input order, plus numerical timing and memory metrics. Missing or mismatched
+model selection fails explicitly. Full pairs exceeding 32768 tokens are rejected;
+the runtime never silently truncates a statement or drops a candidate. Source
+grouping, fragment formation and result provenance belong to the Rust engine.
+
+Reranking sorts work by input length and sizes microbatches from actual free and
+reusable device memory. Its work estimate includes linear block tensors and the
+padded attention-mask shape. An actual CUDA OOM supplies a failed fit; smaller
+successful attempts supply successful fits. Subsequent batches refine the
+interval between those observations instead of forgetting the failure after a
+successful retry. The loaded model retains this learning across requests.
+Concrete batch sizes scale with current available memory and input length, with
+no fixed document/token ceiling or reserved GPU share. These measurements are
+estimates: changing shapes, allocator state or other consumers can cause another
+OOM, which revises the fit. Already computed scores remain intact. An indivisible
+failed input fails the request. This differs from the embedding operation's
+caller-owned batching; neither path returns partial success or changes model,
+precision or device. Progress and per-attempt diagnostics report counts, shapes,
+timings, allocated/reserved peaks and allocator split bytes without source text.
+
+Both models share the existing capacity-owned numerical process. Description and
+tokenization do not initialize CUDA; `all_models_loaded` distinguishes complete
+warm readiness from only one loaded model. Pressure release reaps that same
+process and therefore releases both models. Admission forecasts describe useful
+residency/work, not VRAM partitions or permission to evict another consumer.
+
+Successful embedding, reranking and prewarm operations synchronize and release
+unoccupied CUDA allocator blocks before returning. Inference has already returned
+CPU results and its temporary GPU tensors have left scope. Model parameters stay
+resident, and the reranker's learned fit remains intact. This is not model unload
+or release of the capacity allocation. Microbatches within one rerank request keep
+allocator reuse; cleanup happens once at that request's successful boundary.
+The next request may pay fresh allocation costs, but does not reload warm weights
+merely because idle buffers were returned for other GPU consumers. There is no
+free-memory threshold, fixed reserve or workload ceiling.
+
+`cuda_allocator_release` journal events report actual before/after reservation,
+allocated bytes and release duration without input text. `total_seconds` includes
+cleanup; `inference_seconds` retains its numerical meaning. Cleanup failure is a
+sanitized `cuda_allocator_release_failed` request error, not a successful release,
+model substitution or automatic retry. CPU operations do not touch the CUDA
+allocator. Real post-request residency and device headroom still require native
+observation; freeing unused buffers does not guarantee another workload fits.
 
 ## Dependencies and staging
 

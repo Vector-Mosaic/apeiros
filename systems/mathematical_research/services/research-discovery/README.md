@@ -180,13 +180,38 @@ selected derived text. Literal pagination exhausts its exact selected scope.
 Description matching uses the exact configured local recipe, or an explicitly
 selected previously qualified recipe and supplied query vector in administrative
 qualification. Recipe identity is returned and pinned on continuation. Binary
-signatures select candidates; exact cosine similarities rerank their full vectors.
-The default procedure selects 4096 candidates per matching channel, configurable
-through `candidate_limit`. Combined search uses reciprocal-rank fusion with
-constant 60, retaining each channel's contribution. This is a declared candidate
-procedure, not a probability, equivalence judgment, proof, or complete mathematical
-search. Coverage reports indexed and represented passages separately; missing
-vectors are not silently treated as completed semantic coverage.
+signatures select candidates; exact cosine similarities score their full vectors.
+An explicitly selected `legacy_cosine_v1` ranking profile retains that original
+procedure for paired qualification and older signed continuations. Without a
+configured reranker it is also the available semantic procedure.
+
+With an exact `reranker_recipe_id` in the protected embedding configuration,
+new semantic queries select provenance-pool joint ranking. One shared signature
+scan keeps independent candidate heaps for internal research, acquired
+publications, dataset records and other external sources; the existing
+`candidate_limit` selects the signature candidate count in each pool (default
+4096). Exact cosine orders each pool's candidates before selection of distinct
+recorded items. `rerank_candidates_per_pool` selects the joint ranking extent
+(initially 128). These are explicit retrieval algorithm parameters, not process
+resource limits or a forced source quota in the final results.
+
+Dataset statement/description passages group only by their same record and
+theorem identity. The joint ranker receives their labeled text and source title,
+and hits retain each contributing exact handle. Other passages retain their own
+identity; lossless fragments may group by their recorded parent and expose the
+actual winning fragment. The configured local model ranks question and passage
+together. Its exact model, input construction and candidate procedure define a
+returned `ranking_profile`; supplying a changed profile fails before inference.
+The unchanged embedding recipe and existing vectors are not relabeled.
+
+Combined search retains its explicitly selected literal contribution and
+reciprocal-rank fusion with constant 60. Neither combined nor vector matching
+changes the independent primary text matcher. All procedures return discovery
+leads, not probabilities of mathematical applicability, proof or complete
+recall. Coverage reports indexed and represented passages separately; missing
+vectors are not silently treated as completed semantic coverage. A configured
+ranker's unavailability or incomplete response fails the request without
+silently returning legacy ranking or text results.
 
 A result has `index_id`, `snapshot`, `recipe_id`, `items`, `next_offset`,
 `coverage`, and `candidate_scope`. Each hit has exact `source`, `record_id`,
@@ -241,12 +266,47 @@ queries scan its packed bytes rather than repeat SQLite joins and row allocation
 only admitted heap candidates allocate a digest string. Explicit source selections
 and sufficiently small scopes probe sources directly without initializing a broad
 cache or counting every recipe vector. Both paths visit every eligible represented
-passage and use the unchanged signature/id candidate heap and exact cosine ordering.
-Caches contain no query vectors or rankings, create no persistent index, and vanish
-at daemon exit. New vectors/passages invalidate the corpus; independent database
-files and numerical recipes cannot share its contents.
+passage and apply the selected profile's signature heaps and exact cosine ordering.
+The signature/source caches contain no query vectors or rankings. New
+vectors/passages invalidate the signature corpus; independent database files and
+numerical recipes cannot share its contents.
+
+The selected joint-ranking profile also retains complete ordered semantic
+results before pagination. This separate part of the same process-local cache
+binds logical/physical index identity, the resolved snapshot and complete source/
+scientific scope, exact query, embedding recipe/dimensions, any explicitly supplied
+query vector, matching mode, candidate extent and ranking profile. Offset, page
+size and request ID are not ranking inputs. The retained payload contains ordered
+passage IDs, immutable match bases, pinned-scope counts and computation timings;
+it does not retain source bodies, query vectors or current disclosure decisions.
+Every page still reads current source availability, notices and target resolution,
+then Core applies current authorization. Later ingestion or security/correction
+updates do not discard a pinned ordering or shift its pagination offsets.
+An eligible cached page can therefore remain readable while GPU inference yields
+capacity. This reuses the selected ordering; it is not a fallback or evidence that
+the models remain loaded. An uncached semantic request still needs inference and
+retains its normal pressure-deferral behavior.
+
+Concurrent identical requests share one computation. Different keys do not hold
+the cache lock during inference, and completed pages read immutable configuration
+identities without waiting for an unrelated numerical request. Failed or abandoned
+computations wake their waiters with a typed failure and are not retained; a later
+independent request can compute again. There is no automatic retry or fallback.
+
+Completed-result retention is initially 128 MiB of serialized payload, with
+least-recently-used eviction. This is disposable-cache retention, not reserved RAM
+or a query, admission, concurrency or candidate limit. Oversized results still
+complete; in-flight computations and active readers retain their own references.
+Reported payload bytes exclude allocator overhead and active/in-flight work.
+Eviction or daemon exit causes ordinary recomputation of the same pinned
+procedure, not a new cursor invalidation or a new persistent/scientific authority.
+The primary text matcher and explicit legacy-cosine procedure are unchanged.
 
 Private engine search responses include a `timings` object for operator diagnosis.
+`timings.semantic_result_cache` reports hits, shared in-flight work, retained and
+entry payload bytes, the retention limit, lookup/wait time and actual build time.
+A reused page leaves inference/candidate-computation timings null rather than
+reporting the earlier inference as newly executed work.
 It separates source selection, query embedding (including existing numerical
 runtime metrics), semantic candidate scanning and exact scoring, result delivery
 and coverage. `engine_search_seconds` excludes Engine opening, JSON serialization
@@ -398,3 +458,32 @@ The engine checks exact request serialization and a documented finite-number
 response envelope before inference. A batch that cannot fit is explicitly
 reduced to the transport's fitting size with the same numerical recipe; the
 configured extents are not silently raised or treated as GPU budgets.
+
+## Paired vector-retrieval qualification
+
+`rh-discovery-qualify-retrieval usage` describes the read-only qualification
+runner. Invoke `--plan /absolute/plan.json --output /absolute/private/output` on
+staging. The plan binds admitted source, exact reader socket/index/snapshot,
+scientific cut, embedding recipe, frozen needs file and the compared ranking
+profiles. `qualification/strong_vector_needs.json` supplies development and
+holdout partitions; only each need's query and declared scope reach retrieval.
+Assessor source leads and criteria are not query expansion. The legacy control
+explicitly selects `legacy_cosine_v1`; the stronger arm uses its separately
+pinned ranking profile. Discovery text search is not an arm of this comparison.
+
+The runner alternates arm order, atomically saves complete request/response and
+timing evidence per case, and freezes observed profiles. SIGTERM/SIGINT finish
+and save the current request, then exit130. Relaunching the identical plan and
+output reuses completed results. Changed inputs/profiles and retained failures
+refuse automatic replay; diagnose the original effect before a new comparison.
+Progress JSONL identifies completed/total searches, current need and profile.
+A request queued for capacity is not completed numerical work. Establish actual
+representative request duration before committing a long comparison.
+
+Freeze the selected profile before holdout. Assess actual source passages and
+their hypotheses, useful conditional/analogy leads, misleading near-matches,
+source availability, candidate inclusion and final ordering separately. Preserve
+the earlier six-theme cases as historical regressions. Results from this bounded
+set do not establish complete recall, mathematical correctness or an RH success
+probability. Structural tests and a successful model response do not establish
+that the stronger retrieval design is useful.

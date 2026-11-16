@@ -5,19 +5,104 @@ use super::Selection;
 use crate::sqlite::Cell;
 use crate::{Engine, Error, Result};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 #[derive(Default)]
 pub struct SearchCache {
     corpus: Mutex<Option<Arc<SignatureCorpus>>>,
     sources: Mutex<Option<Arc<SourceSelection>>>,
+    semantic: Mutex<SemanticEntries>,
+}
+
+// Disposable completed-payload retention, not reserved memory or a work,
+// admission, inference, candidate-count or concurrency limit.
+const SEMANTIC_RETENTION_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(serde::Serialize)]
+pub(super) struct SemanticResult {
+    pub ranked: Vec<(i64, Value)>,
+    pub represented: usize,
+    pub indexed: i64,
+    pub candidate_scope: Value,
+    pub timings: Value,
+}
+
+impl SemanticResult {
+    fn payload_bytes(&self) -> Result<usize> {
+        Ok(serde_json::to_vec(self)?.len())
+    }
+}
+
+pub(super) struct SemanticReuse {
+    pub result: Arc<SemanticResult>,
+    pub diagnostics: Value,
+}
+
+enum SemanticState {
+    Computing,
+    Ready(Arc<SemanticResult>, usize),
+    Failed(Error),
+}
+
+struct SemanticSlot {
+    state: Mutex<SemanticState>,
+    changed: Condvar,
+}
+
+struct SemanticEntry {
+    slot: Arc<SemanticSlot>,
+    retained_bytes: Option<usize>,
+}
+
+struct SemanticEntries {
+    entries: HashMap<String, SemanticEntry>,
+    completed_lru: VecDeque<String>,
+    retained_bytes: usize,
+    retention_limit: usize,
+}
+
+impl Default for SemanticEntries {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            completed_lru: VecDeque::new(),
+            retained_bytes: 0,
+            retention_limit: SEMANTIC_RETENTION_BYTES,
+        }
+    }
+}
+
+struct SemanticProducer<'a> {
+    cache: &'a SearchCache,
+    key: &'a str,
+    slot: Arc<SemanticSlot>,
+    finished: bool,
+}
+
+impl Drop for SemanticProducer<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        // Unwinding a connection must not strand identical callers forever.
+        if let Ok(mut state) = self.slot.state.lock() {
+            *state = SemanticState::Failed(Error::new(
+                "semantic_computation_interrupted",
+                "The shared semantic computation ended without a complete result",
+            ));
+        }
+        self.slot.changed.notify_all();
+        let _ = self.cache.remove_semantic(self.key, &self.slot);
+    }
 }
 
 pub(super) struct SourceSelection {
     key: Value,
     pub records: HashSet<String>,
+    pub pools: HashMap<String, usize>,
     pub indexed: i64,
 }
 
@@ -66,6 +151,142 @@ fn digest(value: &str) -> Result<[u8; 32]> {
 }
 
 impl SearchCache {
+    pub fn with_semantic_retention_bytes(bytes: usize) -> Self {
+        Self {
+            semantic: Mutex::new(SemanticEntries {
+                retention_limit: bytes,
+                ..SemanticEntries::default()
+            }),
+            ..Self::default()
+        }
+    }
+
+    fn remove_semantic(&self, key: &str, slot: &Arc<SemanticSlot>) -> Result<()> {
+        let mut cache = self.semantic.lock().map_err(|_| cache_error())?;
+        if cache
+            .entries
+            .get(key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.slot, slot))
+        {
+            if let Some(entry) = cache.entries.remove(key) {
+                cache.retained_bytes -= entry.retained_bytes.unwrap_or(0);
+            }
+            cache.completed_lru.retain(|entry| entry != key);
+        }
+        Ok(())
+    }
+
+    pub(super) fn semantic(
+        &self,
+        key: String,
+        build: impl FnOnce() -> Result<SemanticResult>,
+    ) -> Result<SemanticReuse> {
+        let started = Instant::now();
+        let (slot, producer, joined_pending) = {
+            let mut cache = self.semantic.lock().map_err(|_| cache_error())?;
+            if let Some(entry) = cache.entries.get(&key) {
+                let slot = entry.slot.clone();
+                let pending = entry.retained_bytes.is_none();
+                if entry.retained_bytes.is_some() {
+                    cache.completed_lru.retain(|entry| entry != &key);
+                    cache.completed_lru.push_back(key.clone());
+                }
+                (slot, false, pending)
+            } else {
+                let slot = Arc::new(SemanticSlot {
+                    state: Mutex::new(SemanticState::Computing),
+                    changed: Condvar::new(),
+                });
+                cache.entries.insert(
+                    key.clone(),
+                    SemanticEntry {
+                        slot: slot.clone(),
+                        retained_bytes: None,
+                    },
+                );
+                (slot, true, false)
+            }
+        };
+        let lookup_seconds = started.elapsed().as_secs_f64();
+        let (result, bytes, shared_inflight, wait_seconds, build_seconds) = if producer {
+            let mut guard = SemanticProducer {
+                cache: self,
+                key: &key,
+                slot: slot.clone(),
+                finished: false,
+            };
+            let building = Instant::now();
+            match build() {
+                Ok(result) => {
+                    let result = Arc::new(result);
+                    let bytes = result.payload_bytes()?;
+                    // No map, corpus or inference lock is held while building.
+                    // Publish only the complete ordering; callers retain an Arc
+                    // even if the completed entry is immediately evicted.
+                    *slot.state.lock().map_err(|_| cache_error())? =
+                        SemanticState::Ready(result.clone(), bytes);
+                    {
+                        let mut cache = self.semantic.lock().map_err(|_| cache_error())?;
+                        if let Some(entry) = cache
+                            .entries
+                            .get_mut(&key)
+                            .filter(|entry| Arc::ptr_eq(&entry.slot, &slot))
+                        {
+                            entry.retained_bytes = Some(bytes);
+                            cache.retained_bytes = cache.retained_bytes.saturating_add(bytes);
+                            cache.completed_lru.push_back(key.clone());
+                        }
+                        while cache.retained_bytes > cache.retention_limit {
+                            let Some(oldest) = cache.completed_lru.pop_front() else {
+                                break;
+                            };
+                            if let Some(entry) = cache.entries.remove(&oldest) {
+                                cache.retained_bytes -= entry.retained_bytes.unwrap_or(0);
+                            }
+                        }
+                    }
+                    guard.finished = true;
+                    slot.changed.notify_all();
+                    (result, bytes, false, 0.0, building.elapsed().as_secs_f64())
+                }
+                Err(error) => {
+                    *slot.state.lock().map_err(|_| cache_error())? =
+                        SemanticState::Failed(error.clone());
+                    self.remove_semantic(&key, &slot)?;
+                    guard.finished = true;
+                    slot.changed.notify_all();
+                    return Err(error);
+                }
+            }
+        } else {
+            let waiting = Instant::now();
+            let mut state = slot.state.lock().map_err(|_| cache_error())?;
+            while matches!(*state, SemanticState::Computing) {
+                state = slot.changed.wait(state).map_err(|_| cache_error())?;
+            }
+            match &*state {
+                SemanticState::Ready(result, bytes) => (
+                    result.clone(),
+                    *bytes,
+                    joined_pending,
+                    waiting.elapsed().as_secs_f64(),
+                    0.0,
+                ),
+                SemanticState::Failed(error) => return Err(error.clone()),
+                SemanticState::Computing => unreachable!(),
+            }
+        };
+        let cache = self.semantic.lock().map_err(|_| cache_error())?;
+        Ok(SemanticReuse {
+            result,
+            diagnostics: json!({"hit":!producer,"shared_inflight":shared_inflight,
+                "entry_payload_bytes":bytes,"retained_payload_bytes":cache.retained_bytes,
+                "retention_limit_bytes":cache.retention_limit,"lookup_seconds":lookup_seconds,
+                "wait_seconds":wait_seconds,"build_seconds":build_seconds,
+                "meaning":"Disposable completed-order retention; current disclosure is rechecked for every page"}),
+        })
+    }
+
     pub(super) fn high_water(engine: &Engine) -> Result<(i64, i64)> {
         Ok((
             engine
@@ -81,42 +302,31 @@ impl SearchCache {
         engine: &Engine,
         selection: &Selection,
     ) -> Result<(Arc<SourceSelection>, bool)> {
-        // Bind parameter types as well as values. Selection currently uses text
-        // and integer parameters; no scientific text enters the cache key.
-        let arguments: Vec<Value> = selection
-            .args
-            .iter()
-            .map(|cell| match cell {
-                Cell::Text(v) => json!(["text", v]),
-                Cell::Integer(v) => json!(["integer", v]),
-                Cell::Blob(v) => json!(["blob", v]),
-                Cell::Null => json!(["null"]),
-            })
-            .collect();
-        let key = json!([
-            engine.index_id,
-            engine.index_file_identity,
-            selection.predicate,
-            arguments
-        ]);
+        let key = selection_key(engine, selection);
         let mut slot = self.sources.lock().map_err(|_| cache_error())?;
         if let Some(current) = slot.as_ref().filter(|v| v.key == key) {
             return Ok((current.clone(), true));
         }
         let sql = format!(
-            "SELECT s.record_id,(SELECT COUNT(*) FROM passages p WHERE p.record_id=s.record_id) FROM sources s WHERE {}",
+            "SELECT s.record_id,(SELECT COUNT(*) FROM passages p WHERE p.record_id=s.record_id),s.corpus,json_extract(s.manifest,'$.original.kind') FROM sources s WHERE {}",
             selection.predicate
         );
         let mut statement = engine.db.prepare(&sql, &selection.args)?;
         let mut records = HashSet::new();
+        let mut pools = HashMap::new();
         let mut indexed = 0;
         while let Some(row) = statement.next()? {
             records.insert(row[0].text()?.to_owned());
+            pools.insert(
+                row[0].text()?.to_owned(),
+                super::ranking::pool(row[2].text()?, row[3].text().ok()),
+            );
             indexed += row[1].integer()?;
         }
         let result = Arc::new(SourceSelection {
             key,
             records,
+            pools,
             indexed,
         });
         *slot = Some(result.clone());
@@ -203,5 +413,127 @@ impl SearchCache {
         });
         *slot = Some(result.clone());
         Ok((result, false))
+    }
+}
+
+pub(super) fn selection_key(engine: &Engine, selection: &Selection) -> Value {
+    // Bind parameter types as well as values. This is immutable source scope,
+    // not a cached current disclosure decision.
+    let arguments: Vec<Value> = selection
+        .args
+        .iter()
+        .map(|cell| match cell {
+            Cell::Text(v) => json!(["text", v]),
+            Cell::Integer(v) => json!(["integer", v]),
+            Cell::Blob(v) => json!(["blob", v]),
+            Cell::Null => json!(["null"]),
+        })
+        .collect();
+    json!([
+        engine.index_id,
+        engine.index_file_identity,
+        selection.predicate,
+        arguments
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    fn result() -> SemanticResult {
+        SemanticResult {
+            ranked: vec![(7, json!([{"channel":"joint_ranking","score":0.7}]))],
+            represented: 1,
+            indexed: 1,
+            candidate_scope: json!({"fixture":true}),
+            timings: json!({}),
+        }
+    }
+
+    // Require the second call to acquire the existing pending slot before the
+    // producer is allowed to finish. This tests actual overlapping computation,
+    // not a scheduling-dependent second lookup after a cache has become warm.
+    fn overlapping(
+        mode: &'static str,
+    ) -> (
+        Arc<SearchCache>,
+        thread::Result<Result<SemanticReuse>>,
+        Result<SemanticReuse>,
+    ) {
+        let cache = Arc::new(SearchCache::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first_cache = cache.clone();
+        let first = thread::spawn(move || {
+            first_cache.semantic("same".into(), || {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                match mode {
+                    "success" => Ok(result()),
+                    "error" => Err(Error::new(
+                        "fixture_unavailable",
+                        "Fixture computation failed",
+                    )),
+                    "panic" => panic!("fixture producer abandoned"),
+                    _ => unreachable!(),
+                }
+            })
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let slot = cache.semantic.lock().unwrap().entries["same"].slot.clone();
+        // Map + producer local + producer guard + this observer are four refs.
+        let second_cache = cache.clone();
+        let second = thread::spawn(move || {
+            second_cache.semantic("same".into(), || {
+                panic!("identical pending query started duplicate computation")
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&slot) < 5 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let joined = Arc::strong_count(&slot) >= 5;
+        release_tx.send(()).unwrap();
+        let first = first.join();
+        let second = second.join().unwrap();
+        assert!(joined, "second caller did not join the pending slot");
+        (cache, first, second)
+    }
+
+    #[test]
+    fn simultaneous_identical_queries_share_the_pending_computation() {
+        let (_, first, second) = overlapping("success");
+        let first = first.unwrap().unwrap();
+        let second = second.unwrap();
+        assert!(Arc::ptr_eq(&first.result, &second.result));
+        assert_eq!(first.diagnostics["hit"], false);
+        assert_eq!(second.diagnostics["hit"], true);
+        assert_eq!(second.diagnostics["shared_inflight"], true);
+        assert_eq!(second.diagnostics["build_seconds"], 0.0);
+    }
+
+    #[test]
+    fn shared_failure_wakes_waiters_without_retaining_or_retrying_it() {
+        let (cache, first, second) = overlapping("error");
+        assert_eq!(first.unwrap().err().unwrap().code, "fixture_unavailable");
+        assert_eq!(second.err().unwrap().code, "fixture_unavailable");
+        let later = cache.semantic("same".into(), || Ok(result())).unwrap();
+        assert_eq!(later.diagnostics["hit"], false);
+    }
+
+    #[test]
+    fn abandoned_producer_wakes_waiter_and_releases_the_key() {
+        let (cache, first, second) = overlapping("panic");
+        assert!(first.is_err());
+        assert_eq!(
+            second.err().unwrap().code,
+            "semantic_computation_interrupted"
+        );
+        let later = cache.semantic("same".into(), || Ok(result())).unwrap();
+        assert_eq!(later.diagnostics["hit"], false);
     }
 }

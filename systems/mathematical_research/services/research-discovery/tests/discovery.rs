@@ -209,6 +209,8 @@ for line in sys.stdin:
             recipe_id: "fixture-timings".into(),
             dimensions: 2,
             vector_encoding: Default::default(),
+            reranker_recipe_id: None,
+            rerank_candidates_per_pool: None,
         })
         .unwrap();
     for matching in ["text", "literal", "description", "combined"] {
@@ -675,6 +677,8 @@ for line in sys.stdin:
         recipe_id: "fixture-population".into(),
         dimensions: 2,
         vector_encoding: Default::default(),
+        reranker_recipe_id: None,
+        rerank_candidates_per_pool: None,
     };
     f.engine.set_embedding_process(config.clone()).unwrap();
     let status = f.engine.execute(json!({"operation":"status"})).unwrap();

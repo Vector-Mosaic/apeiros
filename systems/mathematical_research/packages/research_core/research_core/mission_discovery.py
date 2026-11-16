@@ -19,6 +19,7 @@ from .research_model import deep_thaw
 from .workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
 
 MODES = frozenset({"discover", "discover_batch", "source_read", "discovery_status"})
+LEGACY_RANKING_PROFILE = "legacy_cosine_v1"
 
 
 def _error(code: str, message: str) -> None:
@@ -70,8 +71,8 @@ def _request(payload: Mapping[str, Any], *, source_read: bool = False) -> dict[s
         code = error.get("code", "reader_unavailable") if isinstance(error, dict) else "reader_unavailable"
         if not isinstance(code, str) or re.fullmatch(r"[a-z0-9_]{1,80}", code) is None:
             code = "reader_unavailable"
-        if code in {"index_identity_mismatch", "snapshot_unavailable"}:
-            _error("research_read_cursor_invalid", "The selected discovery index or generation is no longer available.")
+        if code in {"index_identity_mismatch", "snapshot_unavailable", "ranking_profile_mismatch"}:
+            _error("research_read_cursor_invalid", "The selected discovery index, generation or ranking profile is no longer available.")
         if code in {"invalid_request", "invalid_query"}:
             _error("research_discovery_request_invalid", "The local reader rejected the search expression or text filters; check the declared query syntax.")
         if code == "embedding_pressure_deferred":
@@ -146,6 +147,13 @@ def _reader_links(item: dict[str, Any], purpose: str) -> None:
 
     if isinstance(item.get("handle"), str):
         item["read"] = selection(item["handle"])
+    for basis in item.get("match_basis", []):
+        if not isinstance(basis, dict):
+            continue
+        for field in ("retrieved_passages", "representations"):
+            for representation in basis.get(field, []):
+                if isinstance(representation, dict) and isinstance(representation.get("handle"), str):
+                    representation["read"] = selection(representation["handle"])
     for notice in item.get("known_notices", []):
         if not isinstance(notice, dict):
             continue
@@ -251,12 +259,24 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
     query = normalize(selection)
     if mode != "discover":
         _error("research_discovery_request_invalid", "Discovery batches are orchestrated by the shared research reader.")
-    if position is not None and (not isinstance(position, Mapping) or set(position) != {"index_id", "snapshot", "offset", "recipe_id"}):
+    position_fields = {"index_id", "snapshot", "offset", "recipe_id"}
+    if position is not None and (not isinstance(position, Mapping)
+                                or set(position) not in (position_fields, position_fields | {"ranking_profile"})):
         _error("research_read_cursor_invalid", "Mathematical discovery continuation has an invalid index binding.")
     offset = 0 if position is None else position["offset"]
     snapshot = None if position is None else position["snapshot"]
     index_id = None if position is None else position["index_id"]
     recipe_id = None if position is None else position["recipe_id"]
+    semantic = query["matching"] in {"description", "combined"}
+    ranking_profile = None if position is None else position.get("ranking_profile")
+    if position is not None:
+        if semantic and ranking_profile is None:
+            # The old cursor predates selectable reranking. Continue its actual
+            # cosine procedure explicitly, never the newly configured default.
+            ranking_profile = LEGACY_RANKING_PROFILE
+        if ((semantic and (not isinstance(ranking_profile, str) or not ranking_profile))
+            or (not semantic and ranking_profile is not None)):
+            _error("research_read_cursor_invalid", "Discovery continuation has an invalid ranking profile.")
     if index_binding is not None:
         if (set(index_binding) != {"index_id", "snapshot"}
             or not isinstance(index_binding["index_id"], str)
@@ -280,11 +300,22 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
         for name, value in (("snapshot", snapshot), ("index_id", index_id), ("recipe_id", recipe_id)):
             if value is not None:
                 request[name] = value
+        if semantic and ranking_profile is not None:
+            request["ranking_profile"] = ranking_profile
         observed = _request(request)
-        current_binding = (observed.get("index_id"), observed.get("snapshot"), observed.get("recipe_id"))
-        if index_id is not None and current_binding != (index_id, snapshot, recipe_id):
-            _error("research_read_cursor_invalid", "The discovery index or matching recipe changed during continuation.")
-        index_id, snapshot, recipe_id = current_binding
+        observed_profile = observed.get("ranking_profile")
+        if semantic and observed_profile is None:
+            # Reader releases before the ranking extension implement only the
+            # legacy procedure. A pinned newer profile still fails comparison.
+            observed_profile = LEGACY_RANKING_PROFILE
+        if ((semantic and (not isinstance(observed_profile, str) or not observed_profile))
+            or (not semantic and observed_profile is not None)):
+            raise WorkspaceIntegrityError("discovery reader returned an invalid ranking profile")
+        current_binding = (observed.get("index_id"), observed.get("snapshot"),
+                           observed.get("recipe_id"), observed_profile)
+        if index_id is not None and current_binding != (index_id, snapshot, recipe_id, ranking_profile):
+            _error("research_read_cursor_invalid", "The discovery index, matching recipe or ranking profile changed during continuation.")
+        index_id, snapshot, recipe_id, ranking_profile = current_binding
         if not isinstance(index_id, str) or type(snapshot) is not int:
             raise WorkspaceIntegrityError("discovery reader omitted its exact index snapshot")
         for item in observed["items"]:
@@ -299,11 +330,18 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
         if type(next_offset) is not int or next_offset <= offset:
             raise WorkspaceIntegrityError("discovery continuation did not advance")
         offset = next_offset
+    candidate_scope = dict(observed.get("candidate_scope", {}))
+    if semantic:
+        if ("ranking_profile" in candidate_scope
+            and candidate_scope["ranking_profile"] != ranking_profile):
+            raise WorkspaceIntegrityError("discovery ranking attribution differs from its continuation binding")
+        candidate_scope["ranking_profile"] = ranking_profile
     result.update(state="present" if items else "none", snapshot=snapshot, recipe_id=recipe_id,
                   items=items, coverage={**_compact_coverage(observed.get("coverage", {})), "index_id": index_id,
                     "current_source_authority": "rechecked_by_core", "project_commit_cut": cut},
-                  candidate_scope=observed.get("candidate_scope", {}))
+                  candidate_scope=candidate_scope)
     continuation = None if next_offset is None else {
         "index_id": index_id, "snapshot": snapshot, "offset": next_offset, "recipe_id": recipe_id,
+        **({"ranking_profile": ranking_profile} if semantic else {}),
     }
     return result, continuation

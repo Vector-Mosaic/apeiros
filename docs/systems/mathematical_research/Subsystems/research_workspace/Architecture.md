@@ -1550,17 +1550,41 @@ embedding or reranking inference. Its lexical ordering aids finding text; it
 does not judge mathematical relevance or compatibility. Preserve existing
 exact-substring search separately.
 
-Local mathematical-description and combined matching remain explicitly selected
-additional routes, with contributing channels visible. Their future model,
-ranking and ordinary-workflow role remain for separate evaluation against total
-time to find and correctly understand useful mathematics, including agent round
-trips. Existing vectors and source representations remain useful retained work;
-their existence does not require agents to use them. No heavier model, learned
-reranker, compulsory semantic fallback, LLM-summary prerequisite or new
-description-generation project is selected. Rank combination must not present
-heterogeneous scores as probabilities or mathematical equivalence. Transparent grouping may
-reduce duplicate presentation without erasing exact versions, authorship or
-independence.
+[Private operational or separate-project material omitted.]
+
+The stronger semantic design joins candidate coverage, source-linked
+representation and joint query/passage ranking. Retrieve candidates separately
+from actual acquired publications, dataset records and internal research before
+ranking their union, so the relative size of one collection does not remove
+another's useful candidates prematurely. Preserve an explicit lane for other
+authorized external sources. This is candidate admission, not a final-result
+quota or mathematical preference among source classes. Group a dataset theorem's
+statement and generated descriptions by their exact recorded identity, exposing
+all contributing sources rather than inferring equivalence from similarity.
+Use these labeled representations together for ranking, without substituting a
+description for the statement or original.
+
+The selected first complete candidate retains the qualified Qwen3-Embedding-8B
+vectors and adds a pinned local Qwen3-Reranker-4B joint relevance model. That model
+ranks the question and candidate text together; it is not a research participant,
+proof checker or applicability authority. Exact numerical and ranking profiles
+bind configuration and continuations. Preserve an explicit original-cosine
+baseline for comparison and existing pinned reads; a selected stronger operation
+must fail explicitly if its ranker cannot run. Text search needs neither model.
+The source binding and GPU lifetime remain owned by the existing engine and
+shared host worker; no new scientific store or execution controller follows.
+
+Qualify the connected design against existing vector search using varied
+mathematical needs and the actual collection's competing material. Distinguish
+source/extraction coverage, candidate exclusion, ranking, and agent interpretation;
+measure complete latency and useful source access alongside retrieval quality.
+The incumbent model, candidate limits and representation are revisable when
+evidence supports a stronger useful design. Small previous comparisons do not
+establish the achievable ceiling. Existing vectors and originals remain useful
+retained work; no blanket regeneration, compulsory semantic fallback or
+description prerequisite follows. Rank combination must not present model
+scores as probabilities of truth or mathematical equivalence. Implementation,
+qualification and selected deployment remain separate in Status.
 
 [Private operational or separate-project material omitted.]
 

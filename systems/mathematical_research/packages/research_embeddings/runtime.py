@@ -52,6 +52,16 @@ QUERY_INSTRUCTION = (
 DOCUMENT_INSTRUCTION = (
     "Represent this mathematical passage for retrieval by a mathematical research query."
 )
+RERANK_INSTRUCTION = (
+    "Given a mathematical research need, retrieve passages that provide useful results, "
+    "constructions, proof methods, restrictions, counterexamples, or precise analogies. "
+    "Consider the mathematical relationships and stated hypotheses, not just shared terminology. "
+    "A useful partial result or an explicitly different analogous setting can be relevant."
+)
+RERANK_PREFIX = ('<|im_start|>system\nJudge whether the Document meets the requirements based on '
+                 'the Query and the Instruct provided. Note that the answer can only be "yes" '
+                 'or "no".<|im_end|>\n<|im_start|>user\n')
+RERANK_SUFFIX = '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
 
 
 class EmbeddingError(Exception):
@@ -98,6 +108,45 @@ def recipe(device: str = "cpu") -> dict[str, Any]:
 def recipe_id(value: dict[str, Any]) -> str:
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def reranker_manifest() -> dict[str, Any]:
+    try:
+        pin = json.loads(Path(__file__).with_name("reranker-model-files.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise EmbeddingError("reranker_pin_unavailable", "The source-owned reranker manifest is unavailable.") from exc
+    if (pin.get("model_id") != "Qwen/Qwen3-Reranker-4B"
+            or not isinstance(pin.get("revision"), str) or len(pin["revision"]) != 40
+            or any(c not in "0123456789abcdef" for c in pin["revision"])
+            or not isinstance(pin.get("files"), list) or not pin["files"]):
+        raise EmbeddingError("reranker_pin_invalid", "The reranker manifest does not identify the selected exact model.")
+    return pin
+
+
+def reranker_recipe(device: str = "cuda") -> dict[str, Any]:
+    pin = reranker_manifest()
+    numerical = recipe(device)
+    return {
+        "schema": "rh-mathematical-reranker-v1", "model_id": pin["model_id"],
+        "model_revision": pin["revision"], "instruction": RERANK_INSTRUCTION,
+        "format": "<Instruct>: {instruction}\n<Query>: {query}\n<Document>: {document}",
+        "prefix": RERANK_PREFIX, "suffix": RERANK_SUFFIX,
+        "max_tokens_including_instruction_and_special_tokens": MAX_TOKENS,
+        "add_special_tokens": False, "padding_side": "left", "truncation": "reject",
+        "scoring": "float32_softmax_of_last_token_no_yes_logits",
+        "score_meaning": "query-document relevance; not truth, applicability, or absence",
+        "dtype": "bfloat16", "device": device, "attention_implementation": "sdpa",
+        "libraries": numerical["libraries"],
+        **({"cuda_policy": numerical["cuda_policy"]} if device == "cuda" else {}),
+    }
+
+
+def prepare_rerank_texts(query: Any, texts: Any) -> list[str]:
+    if not isinstance(query, str) or not query.strip():
+        raise EmbeddingError("invalid_query", "Reranking requires a nonblank query.")
+    if not isinstance(texts, list) or not texts or any(not isinstance(t, str) or not t.strip() for t in texts):
+        raise EmbeddingError("invalid_texts", "Reranking texts must be a nonempty list of nonblank strings.")
+    return [f"<Instruct>: {RERANK_INSTRUCTION}\n<Query>: {query}\n<Document>: {text}" for text in texts]
 
 
 def prepare_texts(kind: Any, texts: Any) -> list[str]:
@@ -213,11 +262,14 @@ class LocalModel:
                 raise EmbeddingError("runtime_unavailable", "A pinned inference dependency is missing.", library=name) from exc
             if actual != expected:
                 raise EmbeddingError("runtime_mismatch", "An inference dependency differs from the pinned recipe.", library=name, expected=expected, actual=actual)
-        verify_model_files(self.model_dir)
+        self.verify_files()
         from transformers import AutoTokenizer
         self.tokenizer = AutoTokenizer.from_pretrained(
             str(self.model_dir), local_files_only=True, trust_remote_code=False, padding_side="left"
         )
+
+    def verify_files(self) -> None:
+        verify_model_files(self.model_dir)
 
     def load(self) -> None:
         if self.loaded:
@@ -265,10 +317,12 @@ class LocalModel:
             self.load()
             if self.device == "cuda":
                 verify_cuda_precision(self.torch)
-                self.torch.cuda.synchronize(0)
-            self.last_metrics = {"model_load_seconds": time.perf_counter() - started}
+            loaded = time.perf_counter()
+            memory = self.release_unused_cuda() if self.device == "cuda" else None
+            self.last_metrics = {"model_load_seconds": loaded - started,
+                                 "total_seconds": time.perf_counter() - started}
             if self.device == "cuda":
-                self.last_metrics["cuda_memory"] = cuda_memory(self.torch)
+                self.last_metrics["cuda_memory"] = memory
         except Exception as exc:
             if (self.device == "cuda" and hasattr(self, "torch")
                     and isinstance(exc, self.torch.cuda.OutOfMemoryError)):
@@ -280,6 +334,36 @@ class LocalModel:
                                      phase="model_load", token_counts=[], padded_tokens=0,
                                      retryable=False, cuda_memory=cuda_memory(self.torch)) from None
             raise
+
+    def release_unused_cuda(self) -> dict[str, int]:
+        """Release this process's idle allocator blocks, keeping live tensors.
+
+        Call only after the numerical operation has returned CPU results and
+        its inference frame has released GPU temporaries. Synchronization makes
+        their completion explicit. Model parameters and reranker fit state stay
+        owned by the loaded instances; empty_cache cannot free live tensors.
+        """
+        started = time.perf_counter()
+        try:
+            before = cuda_memory(self.torch)
+            self.torch.cuda.synchronize(0)
+            self.torch.cuda.empty_cache()
+            after = cuda_memory(self.torch)
+        except Exception as exc:
+            sys.stderr.write(json.dumps({"event": "cuda_allocator_release", "status": "error",
+                                         "exception_type": type(exc).__name__}) + "\n")
+            sys.stderr.flush()
+            raise EmbeddingError("cuda_allocator_release_failed",
+                                 "The numerical request reached cleanup, but releasing unused CUDA buffers did not complete; no release success or fallback was reported.",
+                                 exception_type=type(exc).__name__) from None
+        sys.stderr.write(json.dumps({"event": "cuda_allocator_release", "status": "complete",
+                                     "reserved_before_bytes": before["reserved_bytes"],
+                                     "reserved_after_bytes": after["reserved_bytes"],
+                                     "allocated_after_bytes": after["allocated_bytes"],
+                                     "released_reserved_bytes": max(0, before["reserved_bytes"] - after["reserved_bytes"]),
+                                     "elapsed_seconds": time.perf_counter() - started}) + "\n")
+        sys.stderr.flush()
+        return after
 
     def embed(self, texts: list[str]) -> tuple[Any, list[int]]:
         started = time.perf_counter()
@@ -296,11 +380,12 @@ class LocalModel:
             phase = "inference"
             vectors = self.infer(encoded)
             finished = time.perf_counter()
+            memory = self.release_unused_cuda() if self.device == "cuda" else None
             self.last_metrics = {**input_metrics(counts), "tokenization_seconds": tokenized - started,
                                  "model_load_seconds": loaded - tokenized, "inference_seconds": finished - loaded,
-                                 "total_seconds": finished - started}
+                                 "total_seconds": time.perf_counter() - started}
             if self.device == "cuda":
-                self.last_metrics["cuda_memory"] = cuda_memory(self.torch)
+                self.last_metrics["cuda_memory"] = memory
             return vectors, counts
         except Exception as exc:
             # No exception text is reflected. OOM is actionable pressure, not
@@ -348,6 +433,256 @@ def _validate_vector_lists(vectors: list[list[float]], count: int, dimensions: i
             raise EmbeddingError("invalid_vectors", "Inference output is not normalized.")
 
 
+class RerankBatchFit:
+    """Learn an allocation fit, not a model/context limit or a GPU reservation.
+
+    Work includes the linear block tensors and the dense boolean attention-mask
+    shape used for padded SDPA inputs. Neither that approximation nor a past fit
+    guarantees a future allocation: allocator state, kernels and other device
+    consumers can change. Normalize observations by actual available bytes so
+    that a learned failure does not become a fixed batch or token ceiling.
+    """
+
+    def __init__(self, linear_bytes_per_token: int) -> None:
+        self.linear_bytes_per_token = linear_bytes_per_token
+        self.proposed_load = 1.0
+        self.successful_load = 0.0
+        self.failed_load: float | None = None
+
+    def work(self, amount: int, length: int) -> int:
+        return amount * length * (self.linear_bytes_per_token + length)
+
+    def amount(self, remaining: int, length: int, available: int) -> int:
+        load = self.proposed_load
+        if self.failed_load is not None:
+            load = (self.successful_load + self.failed_load) / 2
+        return max(1, min(remaining, int(max(0, available) * load / self.work(1, length))))
+
+    def observe(self, amount: int, length: int, available: int, *, succeeded: bool,
+                allocated_peak: int = 0) -> None:
+        work = self.work(amount, length)
+        load = work / max(1, available)
+        if not succeeded:
+            self.failed_load = load if self.failed_load is None else min(self.failed_load, load)
+            # A previously successful estimate can become too large when an
+            # input shape or the allocator changes. It is evidence, not a promise.
+            if self.successful_load >= self.failed_load:
+                self.successful_load = 0.0
+            return
+        if self.failed_load is not None and load >= self.failed_load:
+            self.failed_load = None
+        self.successful_load = max(self.successful_load, load)
+        if allocated_peak > 0:
+            self.proposed_load = work / allocated_peak
+        # Do not discard an observed allocation failure merely because a smaller
+        # batch succeeded. While bracketed, amount() uses both observations.
+
+
+def rerank_memory(torch: Any) -> dict[str, int]:
+    state = cuda_memory(torch)
+    state["peak_reserved_bytes"] = torch.cuda.max_memory_reserved(0)
+    state["inactive_split_bytes"] = torch.cuda.memory_stats(0).get("inactive_split_bytes.all.current", 0)
+    return state
+
+
+class LocalReranker(LocalModel):
+    """Pinned joint scorer in the same capacity-owned process as embeddings."""
+
+    def __init__(self, model_dir: Path, device: str = "cuda") -> None:
+        super().__init__(model_dir, device)
+        self.recipe = reranker_recipe(device)
+        self.batch_fit: RerankBatchFit | None = None
+
+    def verify_files(self) -> None:
+        pin = reranker_manifest()
+        if not self.model_dir.is_dir():
+            raise EmbeddingError("reranker_unavailable", "The explicitly selected reranker directory is absent.")
+        for entry in pin["files"]:
+            relative = Path(entry["path"])
+            if relative.is_absolute() or ".." in relative.parts:
+                raise EmbeddingError("reranker_pin_invalid", "The reranker manifest contains an invalid relative path.")
+            path = self.model_dir / relative
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != entry["bytes"]:
+                raise EmbeddingError("reranker_file_mismatch", "A pinned reranker file is missing or has the wrong size.", file=str(relative))
+            digest = hashlib.sha256()
+            with path.open("rb") as source:
+                for block in iter(lambda: source.read(8 * 1024 * 1024), b""):
+                    digest.update(block)
+            if digest.hexdigest() != entry["sha256"]:
+                raise EmbeddingError("reranker_file_mismatch", "A pinned reranker file failed its checksum.", file=str(relative))
+
+    def load_tokenizer(self) -> None:
+        if hasattr(self, "tokenizer"):
+            return
+        super().load_tokenizer()
+        self.prefix_tokens = self.tokenizer.encode(RERANK_PREFIX, add_special_tokens=False)
+        self.suffix_tokens = self.tokenizer.encode(RERANK_SUFFIX, add_special_tokens=False)
+        self.no_token = self.tokenizer.encode("no", add_special_tokens=False)
+        self.yes_token = self.tokenizer.encode("yes", add_special_tokens=False)
+        if len(self.no_token) != 1 or len(self.yes_token) != 1 or self.no_token == self.yes_token:
+            raise EmbeddingError("reranker_token_mismatch", "The pinned answer tokens are not distinct single tokens.")
+
+    def load(self) -> None:
+        if self.loaded:
+            return
+        self.load_tokenizer()
+        import torch
+        from transformers import AutoModelForCausalLM
+        torch.set_num_threads(len(os.sched_getaffinity(0)))
+        self.torch = torch
+        if self.device == "cuda":
+            self.loaded_device = configure_cuda(torch)
+        self.model = AutoModelForCausalLM.from_pretrained(
+            str(self.model_dir), local_files_only=True, trust_remote_code=False,
+            use_safetensors=True, dtype=torch.bfloat16, attn_implementation="sdpa",
+        ).to("cuda:0" if self.device == "cuda" else "cpu").eval()
+        if self.device == "cuda" and any(
+            p.device != torch.device("cuda:0") or p.dtype != torch.bfloat16
+            for p in self.model.parameters()
+        ):
+            raise EmbeddingError("cuda_model_mismatch", "Reranker parameters differ from the selected CUDA device or BF16 dtype.")
+        self.batch_fit = None
+        self.loaded = True
+
+    def encode(self, texts: list[str]) -> tuple[Any, list[int]]:
+        self.load_tokenizer()
+        encoded = self.tokenizer(texts, padding=False, truncation=False, add_special_tokens=False)
+        encoded["input_ids"] = [self.prefix_tokens + row + self.suffix_tokens for row in encoded["input_ids"]]
+        encoded["attention_mask"] = [[1] * len(row) for row in encoded["input_ids"]]
+        counts = [len(row) for row in encoded["input_ids"]]
+        too_long = [i for i, count in enumerate(counts) if count > MAX_TOKENS]
+        if too_long:
+            raise EmbeddingError("input_too_long", "Query-document pair exceeds the selected reranker context; no text was truncated or scored.",
+                                 indices=too_long, token_counts=counts, max_tokens=MAX_TOKENS)
+        return encoded, counts
+
+    def infer(self, encoded: Any) -> list[float]:
+        inputs = self.tokenizer.pad(encoded, padding=True, return_tensors="pt")
+        attention_context = nullcontext()
+        if self.device == "cuda":
+            inputs = {name: tensor.to("cuda:0") for name, tensor in inputs.items()}
+            from torch.nn.attention import SDPBackend, sdpa_kernel
+            attention_context = sdpa_kernel([getattr(SDPBackend, name) for name in self.recipe["cuda_policy"]["sdpa_backends"]])
+        with self.torch.inference_mode(), attention_context:
+            # Only the last position is scored. This avoids allocating a
+            # sequence-by-vocabulary output which this task never consumes.
+            output = self.model(**inputs, use_cache=False, logits_to_keep=1)
+            logits = output.logits[:, -1, :]
+            if self.device == "cuda" and (logits.device != self.torch.device("cuda:0")
+                                           or logits.dtype != self.torch.bfloat16):
+                raise EmbeddingError("cuda_output_mismatch", "Reranker output differs from the selected CUDA device or BF16 dtype.")
+            pair = logits[:, [self.no_token[0], self.yes_token[0]]].float()
+            scores = self.torch.softmax(pair, dim=1)[:, 1].cpu().tolist()
+        return scores
+
+    def rerank(self, texts: list[str]) -> tuple[list[float], list[int]]:
+        started = time.perf_counter()
+        encoded, counts = self.encode(texts)
+        tokenized = time.perf_counter()
+        phase = "model_load"
+        try:
+            self.load()
+            if self.device == "cuda":
+                verify_cuda_precision(self.torch)
+                self.torch.cuda.synchronize(0)
+                self.torch.cuda.reset_peak_memory_stats(0)
+            loaded = time.perf_counter()
+            phase = "inference"
+            order = sorted(range(len(texts)), key=lambda i: (-counts[i], i))
+            scores = [0.0] * len(texts)
+            completed = batches = memory_retries = padded = peak_allocated = 0
+            if self.batch_fit is None:
+                config = self.model.config
+                self.batch_fit = RerankBatchFit(2 * (8 * config.hidden_size + 3 * config.intermediate_size))
+            while completed < len(order):
+                remaining = order[completed:]
+                length = counts[remaining[0]]
+                if self.device == "cuda":
+                    memory_before = rerank_memory(self.torch)
+                    available = memory_before["free_bytes"] + memory_before["reserved_bytes"] - memory_before["allocated_bytes"]
+                    amount = self.batch_fit.amount(len(remaining), length, available)
+                else:
+                    amount = len(remaining)
+                selected = remaining[:amount]
+                batch = {key: [values[i] for i in selected] for key, values in encoded.items()}
+                attempt_started = time.perf_counter()
+                try:
+                    if self.device == "cuda":
+                        self.torch.cuda.reset_peak_memory_stats(0)
+                    values = self.infer(batch)
+                except Exception as exc:
+                    if self.device != "cuda" or not isinstance(exc, self.torch.cuda.OutOfMemoryError):
+                        raise
+                    # Retry only a failed tensor microbatch after demonstrated
+                    # device pressure. Completed scores are retained in this
+                    # request; their mathematical inputs/recipe do not change.
+                    exc.__traceback__ = None
+                    memory_after = rerank_memory(self.torch)
+                    peak_allocated = max(peak_allocated, memory_after["peak_allocated_bytes"])
+                    self.batch_fit.observe(amount, length, available, succeeded=False)
+                    self.log_batch("cuda_out_of_memory", amount, length, available, memory_before,
+                                   memory_after, attempt_started)
+                    if amount == 1:
+                        raise
+                    self.torch.cuda.empty_cache()
+                    memory_retries += 1
+                    continue
+                if len(values) != amount or any(not math.isfinite(v) or not 0.0 <= v <= 1.0 for v in values):
+                    raise EmbeddingError("invalid_scores", "Reranker output has wrong count or nonfinite/out-of-range scores.")
+                for i, score in zip(selected, values):
+                    scores[i] = score
+                batch_padded = amount * counts[selected[0]]
+                padded += batch_padded
+                completed += amount
+                batches += 1
+                if self.device == "cuda":
+                    memory_after = rerank_memory(self.torch)
+                    observed_peak = memory_after["peak_allocated_bytes"]
+                    peak_allocated = max(peak_allocated, observed_peak)
+                    self.batch_fit.observe(amount, length, available, succeeded=True,
+                                           allocated_peak=max(0, observed_peak - memory_before["allocated_bytes"]))
+                    self.log_batch("complete", amount, length, available, memory_before, memory_after, attempt_started)
+                sys.stderr.write(json.dumps({"event": "rerank_progress", "completed_documents": completed,
+                                             "total_documents": len(texts), "batches": batches,
+                                             "memory_retries": memory_retries,
+                                             "peak_allocated_bytes": peak_allocated,
+                                             "elapsed_seconds": time.perf_counter() - started}) + "\n")
+                sys.stderr.flush()
+            finished = time.perf_counter()
+            memory = self.release_unused_cuda() if self.device == "cuda" else None
+            self.last_metrics = {"input_tokens": sum(counts), "padded_tokens": padded,
+                                 "tokenization_seconds": tokenized - started, "model_load_seconds": loaded - tokenized,
+                                 "inference_seconds": finished - loaded, "total_seconds": time.perf_counter() - started,
+                                 "batches": batches, "memory_retries": memory_retries}
+            if self.device == "cuda":
+                self.last_metrics["cuda_memory"] = memory
+                self.last_metrics["cuda_memory"]["peak_allocated_bytes"] = peak_allocated
+            return scores, counts
+        except Exception as exc:
+            if (self.device == "cuda" and hasattr(self, "torch")
+                    and isinstance(exc, self.torch.cuda.OutOfMemoryError)):
+                exc.__traceback__ = None
+                if phase == "model_load":
+                    self.model = None
+                    self.loaded = False
+                    self.batch_fit = None
+                self.torch.cuda.empty_cache()
+                raise EmbeddingError("cuda_out_of_memory", "The selected reranker cannot fit an indivisible input; no inputs were truncated or substituted.",
+                                     phase=phase, token_counts=counts, padded_tokens=input_metrics(counts)["padded_tokens"],
+                                     retryable=phase == "inference", cuda_memory=cuda_memory(self.torch)) from None
+            raise
+
+    def log_batch(self, outcome: str, amount: int, length: int, available: int,
+                  before: dict[str, int], after: dict[str, int], started: float) -> None:
+        sys.stderr.write(json.dumps({"event": "rerank_batch", "outcome": outcome,
+                                     "documents": amount, "max_tokens": length, "padded_tokens": amount * length,
+                                     "available_bytes": available, "memory_before": before, "memory_after": after,
+                                     "successful_fit_load": self.batch_fit.successful_load,
+                                     "failed_fit_load": self.batch_fit.failed_load,
+                                     "elapsed_seconds": time.perf_counter() - started}) + "\n")
+        sys.stderr.flush()
+
+
 def serialize_vectors(vectors: Any, count: int, dimensions: int, encoding: str) -> dict[str, Any]:
     """Represent the same CPU float32 values; never recompute or renormalize.
 
@@ -389,10 +724,15 @@ def serialize_vectors(vectors: Any, count: int, dimensions: int, encoding: str) 
 
 
 class Runtime:
-    def __init__(self, model_dir: Path, backend: Any | None = None, device: str = "cpu") -> None:
+    def __init__(self, model_dir: Path, backend: Any | None = None, device: str = "cpu",
+                 reranker_model_dir: Path | None = None, reranker_backend: Any | None = None) -> None:
         self.recipe = recipe(device)
         self.recipe_id = recipe_id(self.recipe)
         self.backend = backend if backend is not None else LocalModel(model_dir, device)
+        self.reranker = (reranker_backend if reranker_backend is not None
+                         else LocalReranker(reranker_model_dir, device) if reranker_model_dir is not None else None)
+        self.reranker_recipe = self.reranker.recipe if self.reranker is not None else None
+        self.reranker_recipe_id = recipe_id(self.reranker_recipe) if self.reranker_recipe is not None else None
 
     def prepare_texts(self, kind: str, texts: list[str]) -> list[str]:
         return prepare_texts(kind, texts)
@@ -416,10 +756,14 @@ class Runtime:
                 return {"status": "ok", "id": request_id, "recipe_id": self.recipe_id, "recipe": self.recipe,
                         "model_revision": MODEL_REVISION, "dimensions": DIMENSIONS, "device": self.recipe["device"], "dtype": "bfloat16",
                         "supported_vector_encodings": list(VECTOR_ENCODINGS),
-                        "model_loaded": self.backend.loaded, "installed_libraries": installed,
-                        "loaded_device": getattr(self.backend, "loaded_device", None)}
-            if operation not in ("embed", "tokenize", "prewarm"):
-                raise EmbeddingError("invalid_operation", "operation must be embed, tokenize, prewarm or describe.")
+                        "model_loaded": self.backend.loaded or bool(self.reranker and self.reranker.loaded),
+                        "all_models_loaded": self.backend.loaded and (self.reranker is None or self.reranker.loaded),
+                        "embedding_model_loaded": self.backend.loaded,
+                        "reranker_model_loaded": bool(self.reranker and self.reranker.loaded),
+                        "reranker_recipe_id": self.reranker_recipe_id, "reranker_recipe": self.reranker_recipe,
+                        "installed_libraries": installed, "loaded_device": getattr(self.backend, "loaded_device", None)}
+            if operation not in ("embed", "tokenize", "prewarm", "rerank"):
+                raise EmbeddingError("invalid_operation", "operation must be embed, tokenize, prewarm, rerank or describe.")
             expected = request.get("recipe_id")
             if expected is not None and expected != self.recipe_id:
                 raise EmbeddingError("recipe_mismatch", "Requested recipe differs from the configured recipe.", actual_recipe_id=self.recipe_id)
@@ -427,17 +771,43 @@ class Runtime:
                 raise EmbeddingError("recipe_mismatch", "Requested recipe differs from the configured recipe.", actual_recipe_id=self.recipe_id)
             if "dimensions" in request and request["dimensions"] != DIMENSIONS:
                 raise EmbeddingError("dimensions_mismatch", "Requested dimensions differ from the configured recipe.")
+            if operation == "rerank":
+                if self.reranker is None:
+                    raise EmbeddingError("reranker_unavailable", "No reranker is selected; no cosine-only fallback was used.")
+                if (set(request) - {"id", "operation", "recipe_id", "dimensions", "reranker_recipe_id", "query", "texts"}
+                        or request.get("recipe_id") != self.recipe_id or request.get("dimensions") != DIMENSIONS
+                        or request.get("reranker_recipe_id") != self.reranker_recipe_id):
+                    raise EmbeddingError("reranker_recipe_mismatch", "Reranking requires the exact selected embedding and reranker identities.")
+                texts = prepare_rerank_texts(request.get("query"), request.get("texts"))
+                scores, counts = self.reranker.rerank(texts)
+                if (len(scores) != len(texts) or len(counts) != len(texts)
+                        or any(type(v) not in (float, int) or not math.isfinite(v) or not 0 <= v <= 1 for v in scores)
+                        or any(type(n) is not int or not 0 < n <= MAX_TOKENS for n in counts)):
+                    raise EmbeddingError("invalid_scores", "Reranker output counts or scores violate the selected contract.")
+                return {"status": "ok", "id": request_id, "recipe_id": self.recipe_id, "dimensions": DIMENSIONS,
+                        "reranker_recipe_id": self.reranker_recipe_id, "scores": scores,
+                        "all_models_loaded": self.backend.loaded and self.reranker.loaded,
+                        "token_counts": counts, "truncated": [False] * len(texts),
+                        "metrics": getattr(self.reranker, "last_metrics", {})}
             if operation == "prewarm":
-                if (set(request) - {"id", "operation", "recipe_id", "dimensions"}
+                if (set(request) - {"id", "operation", "recipe_id", "dimensions", "reranker_recipe_id"}
                         or request.get("recipe_id") != self.recipe_id or request.get("dimensions") != DIMENSIONS):
                     raise EmbeddingError("invalid_request", "Prewarm requires only the exact recipe and dimensions; no text or vector input is accepted.")
+                if request.get("reranker_recipe_id") != self.reranker_recipe_id:
+                    raise EmbeddingError("reranker_recipe_mismatch", "Prewarm must bind the exact selected reranker, if any.")
                 self.backend.prewarm()
-                if self.backend.loaded is not True:
+                if self.reranker is not None:
+                    self.reranker.prewarm()
+                if self.backend.loaded is not True or (self.reranker is not None and self.reranker.loaded is not True):
                     raise EmbeddingError("model_unavailable", "The selected prewarm did not establish a loaded model.")
                 return {"status": "ok", "id": request_id, "recipe_id": self.recipe_id,
                         "model_revision": MODEL_REVISION, "dimensions": DIMENSIONS,
                         "prewarm_state": "warm", "model_loaded": True,
-                        "metrics": getattr(self.backend, "last_metrics", {})}
+                        "all_models_loaded": True,
+                        "reranker_recipe_id": self.reranker_recipe_id,
+                        "reranker_model_loaded": bool(self.reranker and self.reranker.loaded),
+                        "metrics": getattr(self.backend, "last_metrics", {}),
+                        "reranker_metrics": getattr(self.reranker, "last_metrics", {})}
             encoding = request.get("vector_encoding", "json")
             if operation == "embed" and encoding not in VECTOR_ENCODINGS:
                 raise EmbeddingError("unsupported_vector_encoding", "Select json or f32-le-base64 explicitly; no transport fallback is available.")
@@ -459,6 +829,7 @@ class Runtime:
             metrics = {**getattr(self.backend, "last_metrics", {}), "serialization_seconds": time.perf_counter() - started}
             return {"status": "ok", "id": request_id, "recipe_id": self.recipe_id, "model_revision": MODEL_REVISION,
                     "dimensions": DIMENSIONS, **encoded_vectors, "token_counts": counts, "truncated": [False] * len(texts),
+                    "all_models_loaded": self.backend.loaded and (self.reranker is None or self.reranker.loaded),
                     "metrics": metrics}
         except EmbeddingError as exc:
             return {"status": "error", "id": request_id, "error": {"code": exc.code, "message": exc.message, **exc.details}}
@@ -484,8 +855,9 @@ def main() -> int:
     parser.add_argument("command", choices=("serve", "describe"))
     parser.add_argument("--model-dir", type=Path, required=True, help="Explicit previously acquired local model directory; never a model URL.")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Explicit numerical recipe; CUDA never falls back to CPU. Default preserves the original CPU recipe.")
+    parser.add_argument("--reranker-model-dir", type=Path, help="Optional exact pinned local joint reranker; shares the selected device and process lifetime.")
     args = parser.parse_args()
-    runtime = Runtime(args.model_dir, device=args.device)
+    runtime = Runtime(args.model_dir, device=args.device, reranker_model_dir=args.reranker_model_dir)
     if args.command == "describe":
         print(json.dumps(runtime.handle({"operation": "describe"}), indent=2))
     else:

@@ -66,19 +66,28 @@ class DiscoveryContractTests(unittest.TestCase):
         handle = "rd1:" + "a" * 64 + ":page-3"
         target = "rd1:" + "b" * 64 + ":page-1"
         item = {"handle": handle, "read": {"operation": "read", "handle": handle, "snapshot": 2},
+                "match_basis": [{"channel": "description", "retrieved_passages": [
+                    {"handle": target, "rank": 3, "cosine_similarity": .7}]},
+                    {"channel": "joint_ranking", "representations": [
+                        {"handle": handle, "representation": "theorem_statement", "location": {"theorem_id": "t1"}}]}],
                 "known_notices": [{"target_source_id": "identified-erratum", "target_resolution": {
                     "state": "indexed", "observed_index_id": "index.test", "observed_generation": 4,
                     "read": {"operation": "read", "handle": target}}}]}
         discovery._reader_links(item, "Check the cited argument and correction")
-        for followup in (item["read"], item["known_notices"][0]["target_resolution"]["read"]):
+        for followup in (item["read"], item["known_notices"][0]["target_resolution"]["read"],
+                         item["match_basis"][0]["retrieved_passages"][0]["read"],
+                         item["match_basis"][1]["representations"][0]["read"]):
             validate_research_read_request({"mode": "retrieve", "selection": followup})
             self.assertEqual(followup["mode"], "source_read")
         self.assertEqual(item["known_notices"][0]["target_resolution"]["observed_generation"], 4)
+        self.assertEqual(item["match_basis"][0]["retrieved_passages"][0]["rank"], 3)
+        self.assertEqual(item["match_basis"][1]["representations"][0]["location"], {"theorem_id": "t1"})
 
     def test_transport_distinguishes_source_unavailability_from_reader_failure(self):
         for code, expected in (("source_not_found", None), ("source_unavailable", None),
                                ("page_render_unavailable", None),
                                ("index_identity_mismatch", "research_read_cursor_invalid"),
+                               ("ranking_profile_mismatch", "research_read_cursor_invalid"),
                                ("embedding_unavailable", "research_discovery_unavailable"),
                                ("embedding_pressure_deferred", "embedding_pressure_deferred")):
             connection = mock.MagicMock()
@@ -230,6 +239,7 @@ class DiscoveryCoreTests(unittest.TestCase):
         self.assertEqual(request["exclude"], ["signed measure"])
         self.assertEqual(request["bibliography"], {"title": "Bernstein", "year_to": 2012})
         self.assertNotIn("recipe_id", request)
+        self.assertNotIn("ranking_profile", request)
         self.assertNotIn("query_vector", request)
         self.assertIsNone(result["recipe_id"])
         self.assertIsNone(result["coverage"]["indexed_passages_in_selected_scope"])
@@ -256,6 +266,7 @@ class DiscoveryCoreTests(unittest.TestCase):
                                            cursor=first["result"]["next_cursor"])
         self.assertEqual(continued["project_commit_cut"], batch["project_commit_cut"])
         self.assertEqual(send.call_args.args[0]["offset"], 1)
+        self.assertNotIn("ranking_profile", send.call_args.args[0])
         with mock.patch.object(discovery, "_request") as send:
             response = self.service.execute_semantic_operation(
                 self.fixture._request(RETRIEVE, {**second["selection"], "cursor": first["result"]["next_cursor"]}),
@@ -313,6 +324,74 @@ class DiscoveryCoreTests(unittest.TestCase):
                 discovery.retrieve(self.service, {"mode": "discover", "purpose": "Continue exact search", "query": "retained"},
                                    cut=self.cut, position=position)
         self.assertEqual(caught.exception.code, "research_read_cursor_invalid")
+
+    def test_signed_semantic_continuation_preserves_exact_ranking_profile(self):
+        profile = "ab" * 32
+        first = {**self.response([self.hit()], offset=1), "ranking_profile": profile,
+                 "candidate_scope": {"ranking_profile": profile, "procedure": "source_grouped_joint_rerank"}}
+        with mock.patch.object(discovery, "_request", return_value=first) as send:
+            page = self.fixture._query(self.epoch, "discover", query="a useful integral representation",
+                                       matching="description", page_size=1)
+        self.assertNotIn("ranking_profile", send.call_args.args[0])
+        self.assertEqual(page["candidate_scope"]["ranking_profile"], profile)
+        self.assertIsNotNone(page["next_cursor"])
+        second = {**self.response([]), "ranking_profile": profile}
+        with mock.patch.object(discovery, "_request", return_value=second) as send:
+            continued = self.fixture._query(self.epoch, "discover", query="a useful integral representation",
+                matching="description", page_size=1, cursor=page["next_cursor"])
+        self.assertEqual(send.call_args.args[0]["ranking_profile"], profile)
+        self.assertEqual(send.call_args.args[0]["offset"], 1)
+        self.assertEqual(continued["candidate_scope"]["ranking_profile"], profile)
+        self.assertEqual(continued["project_commit_cut"], page["project_commit_cut"])
+
+    def test_changed_semantic_profile_cannot_reuse_index_recipe_or_generation(self):
+        position = {"index_id": "index.test", "snapshot": 3, "recipe_id": "recipe.test", "offset": 1,
+                    "ranking_profile": "ab" * 32}
+        for observed_profile in ("cd" * 32, "legacy_cosine_v1", None):
+            with self.subTest(observed_profile=observed_profile), self.service._store.direct_recovery_read_scope(), \
+                 mock.patch.object(discovery, "_request", return_value={
+                     **self.response([self.hit()]), "ranking_profile": observed_profile}) as send:
+                with self.assertRaises(MissionInterfaceError) as caught:
+                    discovery.retrieve(self.service, {"mode": "discover", "purpose": "Continue exact ranking",
+                        "query": "representation", "matching": "description"}, cut=self.cut, position=position)
+                self.assertEqual(caught.exception.code, "research_read_cursor_invalid")
+                self.assertEqual(send.call_args.args[0]["ranking_profile"], "ab" * 32)
+
+    def test_old_semantic_position_explicitly_preserves_legacy_cosine_order(self):
+        old = {"index_id": "index.test", "snapshot": 3, "recipe_id": "recipe.test", "offset": 1}
+        response = {**self.response([self.hit()], offset=2), "ranking_profile": "legacy_cosine_v1"}
+        for position in (old, {**old, "ranking_profile": None}):
+            with self.subTest(position=position), self.service._store.direct_recovery_read_scope(), \
+                 mock.patch.object(discovery, "_request", return_value=response) as send:
+                result, continued = discovery.retrieve(self.service,
+                    {"mode": "discover", "purpose": "Continue pre-upgrade search", "query": "representation",
+                     "matching": "description", "page_size": 1}, cut=self.cut, position=position)
+            self.assertEqual(send.call_args.args[0]["ranking_profile"], "legacy_cosine_v1")
+            self.assertEqual(result["candidate_scope"]["ranking_profile"], "legacy_cosine_v1")
+            self.assertEqual(continued["ranking_profile"], "legacy_cosine_v1")
+
+    def test_authority_refill_pins_semantic_profile_before_requesting_more_hits(self):
+        foreign = {**self.source, "mission_id": "another.mission"}
+        profile = "ab" * 32
+        responses = [{**self.response([self.hit(foreign)], offset=1), "ranking_profile": profile},
+                     {**self.response([self.hit()]), "ranking_profile": profile}]
+        with self.service._store.direct_recovery_read_scope(), \
+             mock.patch.object(discovery, "_request", side_effect=responses) as send:
+            result, _ = discovery.retrieve(self.service,
+                {"mode": "discover", "purpose": "Read own retained work", "query": "retained",
+                 "matching": "description", "page_size": 1}, cut=self.cut, position=None)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(send.call_args_list[1].args[0]["ranking_profile"], profile)
+        self.assertEqual(send.call_args_list[1].args[0]["snapshot"], 3)
+
+    def test_ranking_attribution_cannot_disagree_with_private_binding(self):
+        response = {**self.response([self.hit()]), "ranking_profile": "ab" * 32,
+                    "candidate_scope": {"ranking_profile": "cd" * 32}}
+        with self.service._store.direct_recovery_read_scope(), \
+             mock.patch.object(discovery, "_request", return_value=response):
+            with self.assertRaisesRegex(WorkspaceIntegrityError, "ranking attribution"):
+                discovery.retrieve(self.service, {"mode": "discover", "purpose": "Read exact ranking",
+                    "query": "representation", "matching": "description"}, cut=self.cut, position=None)
 
     def test_wrong_original_digest_is_integrity_failure_not_missing_result(self):
         source = {**self.source, "original": {"sha256": "ef" * 32}}

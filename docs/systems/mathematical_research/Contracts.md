@@ -742,6 +742,22 @@ or representation. Combined results preserve the literal, passage and
 description channels that contributed; a rank or score is not a probability,
 compatibility judgment or proof premise.
 
+The stronger vector profile selects semantic candidates from actual provenance
+pools before joint query/passage ranking. Each pool retains the same source,
+revision, caller and vector-recipe restrictions; no text search is silently
+substituted for semantic discovery. Exact recorded theorem identities may group
+statement and description representations, with contributing handles individually
+readable. This grouping asserts shared record identity, not agreement between
+different works or a verified mathematical equivalence. The selected joint
+ranking model and candidate/grouping procedure have their own exact profile,
+distinct from the embedding recipe. Public results identify it under
+`candidate_scope`; signed continuation preserves it. A changed or unavailable
+required profile fails explicitly. An older semantic continuation retains its
+explicit original-cosine profile rather than silently adopting the new model.
+Model relevance scores remain discovery signals even when numerically bounded
+between zero and one; they are not calibrated probabilities of usefulness,
+applicability or correctness.
+
 Each query and continuation identifies its Mission history cut and independent
 literature/index snapshot, together with the matching recipe and ranking
 generation. A library snapshot is not a scientific Store commit. Continuation

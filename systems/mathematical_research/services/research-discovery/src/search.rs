@@ -6,6 +6,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::time::Instant;
 
 pub(crate) mod cache;
+mod ranking;
 mod text;
 
 fn hamming(left: &[u8], right: &[u8]) -> u32 {
@@ -249,6 +250,7 @@ impl Engine {
         selection: &Selection,
         recipe: &str,
         vector: &[f32],
+        separate_pools: bool,
     ) -> Result<(Vec<(i64, f64)>, usize, i64, Value)> {
         let started = Instant::now();
         let signature = signature(vector);
@@ -285,11 +287,19 @@ impl Engine {
         // Heap comparison includes the unique passage id, and final ordering
         // also breaks ties by id. A whole-corpus SQL sort cannot change the
         // chosen candidates; it only materializes/copies every signature.
-        let mut heap: BinaryHeap<(u32, i64, String)> = BinaryHeap::new();
+        let mut heaps: Vec<BinaryHeap<(u32, i64, String)>> = (0..if separate_pools {
+            ranking::POOL_NAMES.len()
+        } else {
+            1
+        })
+            .map(|_| BinaryHeap::new())
+            .collect();
+        let mut pool_represented = [0usize; ranking::POOL_NAMES.len()];
         let mut represented = 0;
         let scan_started = Instant::now();
         let mut scanned_rows = 0usize;
         let mut consider = |id: i64,
+                            pool: usize,
                             dimensions: i64,
                             bits: &[u8],
                             digest: &dyn Fn() -> Result<String>|
@@ -308,6 +318,8 @@ impl Engine {
             }
             let distance = hamming(bits, &signature);
             represented += 1;
+            pool_represented[pool] += 1;
+            let heap = &mut heaps[if separate_pools { pool } else { 0 }];
             // Passage IDs are unique. The digest cannot affect a distance/id
             // tie, so allocate it only when this candidate enters the heap.
             if heap.len() < selection.candidates {
@@ -328,6 +340,7 @@ impl Engine {
                     scanned_rows += 1;
                     consider(
                         row[0].integer()?,
+                        selected_sources.pools[record],
                         row[3].integer()?,
                         row[1].blob()?,
                         &|| Ok(row[2].text()?.to_owned()),
@@ -349,6 +362,7 @@ impl Engine {
                 if membership[row.source] {
                     consider(
                         row.id,
+                        selected_sources.pools[&corpus.sources[row.source]],
                         row.dimensions,
                         &corpus.signatures[row.offset..row.offset + row.length],
                         &|| Ok(crate::hex_digest(&row.digest)),
@@ -363,11 +377,12 @@ impl Engine {
                 "No vectors for the selected exact recipe and source scope are available at this generation",
             ));
         }
-        let mut reranked = Vec::with_capacity(heap.len());
+        let pool_shortlisted: Vec<usize> = heaps.iter().map(BinaryHeap::len).collect();
+        let mut reranked = Vec::with_capacity(pool_shortlisted.iter().sum());
         let mut cache: HashMap<String, Vec<f32>> = HashMap::new();
         let mut exact_vector_fetch_decode_seconds = 0.0;
         let mut exact_cosine_scoring_seconds = 0.0;
-        for (_, id, digest) in heap {
+        for (_, id, digest) in heaps.into_iter().flatten() {
             if !cache.contains_key(&digest) {
                 let fetch_started = Instant::now();
                 let rows=self.db.rows("SELECT vector FROM vectors WHERE recipe_id=? AND text_sha256=? AND generation<=?",&[recipe.into(),digest.clone().into(),selection.snapshot.into()])?;
@@ -411,13 +426,143 @@ impl Engine {
             "reranked_passages":reranked.len(),
             "fetched_unique_vectors":cache.len()
         });
+        let mut timings = timings;
+        if separate_pools {
+            timings["provenance_pools"] = json!(ranking::POOL_NAMES.iter().enumerate().map(|(i,name)|
+                json!({"pool":name,"represented_passages":pool_represented[i],"signature_shortlist_passages":pool_shortlisted[i]})
+            ).collect::<Vec<_>>());
+        }
         Ok((reranked, represented, indexed, timings))
     }
+    fn compute_semantic(
+        &self,
+        selection: &Selection,
+        query: &str,
+        selected_recipe: &str,
+        supplied_vector: Option<&[f32]>,
+        ranking: Option<&ranking::Profile>,
+        ranking_profile: &Option<String>,
+    ) -> Result<cache::SemanticResult> {
+        let mut timings = json!({"embedding":null,"semantic_candidates":null,"joint_ranking":null,
+            "literal_candidates_seconds":null,"query_vector_preparation_seconds":null,"fusion_and_page_seconds":null});
+        let vector_started = Instant::now();
+        let query_vector = if let Some(vector) = supplied_vector {
+            vector.to_vec()
+        } else {
+            let process = self
+                .embeddings
+                .as_ref()
+                .ok_or_else(|| {
+                    Error::new(
+                        "embedding_unavailable",
+                        "Local description matching is not configured; no fallback was used",
+                    )
+                })?
+                .clone();
+            let wait_started = Instant::now();
+            let mut runtime = process.lock().map_err(|_| {
+                Error::new(
+                    "embedding_unavailable",
+                    "Local embedding owner is unavailable",
+                )
+            })?;
+            let runtime_mutex_wait_seconds = wait_started.elapsed().as_secs_f64();
+            if runtime.recipe_id() != selected_recipe {
+                return Err(Error::new(
+                    "embedding_recipe_mismatch",
+                    "Requested query recipe differs from configured runtime",
+                ));
+            }
+            let exchange_started = Instant::now();
+            let mut output = runtime.embed_detailed("query", &[query.to_owned()])?;
+            timings["embedding"] = json!({
+                "runtime_mutex_wait_seconds":runtime_mutex_wait_seconds,
+                "exchange_and_decode_seconds":exchange_started.elapsed().as_secs_f64(),
+                "runtime_metrics":output.metrics,
+                "token_counts":output.token_counts
+            });
+            output.vectors.remove(0)
+        };
+        timings["query_vector_preparation_seconds"] = json!(vector_started.elapsed().as_secs_f64());
+        let (semantic, count, indexed, semantic_timings) = self.description_candidates(
+            &selection,
+            &selected_recipe,
+            &query_vector,
+            ranking.is_some(),
+        )?;
+        timings["semantic_candidates"] = semantic_timings;
+        let ranked_semantic = if let Some(profile) = ranking {
+            let ranked = self.joint_rank(&selection, profile, query, &semantic)?;
+            timings["joint_ranking"] = ranked.diagnostics;
+            ranked.items
+        } else {
+            semantic.iter().enumerate().map(|(rank,(id,score))|(*id,*score,vec![json!({"channel":"description","rank":rank+1,"cosine_similarity":score,"meaning":"candidate mathematical relevance, not equivalence or applicability"})])).collect()
+        };
+        let fusion_started = Instant::now();
+        let mut combined_literal_seconds = 0.0;
+        let mut merged: HashMap<i64, (f64, Vec<Value>)> = HashMap::new();
+        for (rank, (id, score, basis)) in ranked_semantic.into_iter().enumerate() {
+            merged.insert(
+                id,
+                (
+                    if selection.matching == "description" {
+                        score
+                    } else {
+                        1.0 / (60.0 + (rank + 1) as f64)
+                    },
+                    basis,
+                ),
+            );
+        }
+        if selection.matching == "combined" {
+            let literal_started = Instant::now();
+            let literal = self.literal_candidates(&selection, query, selection.candidates, 0)?;
+            combined_literal_seconds = literal_started.elapsed().as_secs_f64();
+            timings["literal_candidates_seconds"] = json!(combined_literal_seconds);
+            for (rank, id) in literal.iter().enumerate() {
+                let entry = merged.entry(*id).or_insert((0.0, Vec::new()));
+                entry.0 += 1.0 / (60.0 + (rank + 1) as f64);
+                entry.1.push(json!({"channel":"literal","rank":rank+1,"meaning":"casefolded substring in identified text representation"}));
+            }
+        }
+        let mut merged: Vec<_> = merged.into_iter().collect();
+        merged.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then(a.0.cmp(&b.0)));
+        let ranked = merged
+            .into_iter()
+            .map(|(id, (_, basis))| (id, json!(basis)))
+            .collect();
+        timings["fusion_and_page_seconds"] =
+            json!((fusion_started.elapsed().as_secs_f64() - combined_literal_seconds).max(0.0));
+        Ok(cache::SemanticResult {
+            ranked,
+            represented: count,
+            indexed,
+            candidate_scope: json!({"procedure":if ranking.is_some(){"provenance_pools_exact_cosine_joint_ranking_v1"}else{"binary_sign_candidates_exact_cosine_rerank"},"candidate_limit_per_channel":selection.candidates,
+                "ranking_profile":ranking_profile,
+                "provenance_pools":ranking.as_ref().map(|profile|json!({"names":ranking::POOL_NAMES,"signature_candidates_per_pool":selection.candidates,"joint_ranked_items_per_pool":profile.candidates_per_pool,"grouping":"Exact same source revision and recorded theorem/fragment identity; no inferred equivalence"})),
+                "fusion":if selection.matching=="combined"{"reciprocal_rank_60"}else{"none"},
+                "exhaustion_meaning":"end of this declared candidate procedure, not absence of relevant mathematics"}),
+            timings,
+        })
+    }
+
     pub(crate) fn search(&mut self, request: &Value) -> Result<Value> {
         let started = Instant::now();
         let selection_started = Instant::now();
         let selection = Selection::new(self, request)?;
         let query = text(request, "query")?;
+        let ranking = ranking::select(self, request, &selection)?;
+        let ranking_profile = if matches!(selection.matching.as_str(), "description" | "combined") {
+            Some(
+                ranking
+                    .as_ref()
+                    .map(|p| p.id.as_str())
+                    .unwrap_or(ranking::LEGACY)
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
         // Private operator diagnostics. These wall durations overlap only where
         // an explicitly named total includes its component phases. They exclude
         // request admission, Engine opening, JSON serialization and transport.
@@ -425,7 +570,7 @@ impl Engine {
             "selection_seconds":selection_started.elapsed().as_secs_f64(),
             "text_candidates_seconds":null,"literal_candidates_seconds":null,
             "recipe_resolution_seconds":null,"query_vector_preparation_seconds":null,
-            "embedding":null,"semantic_candidates":null,"fusion_and_page_seconds":null
+            "embedding":null,"semantic_candidates":null,"joint_ranking":null,"fusion_and_page_seconds":null
         });
         let mut recipe = None;
         let mut represented = None;
@@ -463,112 +608,88 @@ impl Engine {
                     })?
                     .to_owned()
             } else {
-                self.embeddings
+                self.embedding_identity
                     .as_ref()
+                    .and_then(|identity| identity["recipe_id"].as_str())
                     .ok_or_else(|| {
                         Error::new(
                             "embedding_unavailable",
                             "No pinned local matching recipe is configured",
                         )
                     })?
-                    .lock()
-                    .map_err(|_| {
-                        Error::new(
-                            "embedding_unavailable",
-                            "Local embedding owner is unavailable",
-                        )
-                    })?
-                    .recipe_id()
                     .to_owned()
             };
             timings["recipe_resolution_seconds"] = json!(recipe_started.elapsed().as_secs_f64());
-            let vector_started = Instant::now();
-            let query_vector = if let Some(vector) = request.get("query_vector") {
-                let dimensions = vector
-                    .as_array()
-                    .filter(|a| !a.is_empty())
-                    .ok_or_else(|| Error::new("invalid_vector", "Query vector is empty"))?
-                    .len();
-                parse_vector(vector, dimensions)?
-            } else {
-                let process = self
-                    .embeddings
-                    .as_ref()
-                    .ok_or_else(|| {
-                        Error::new(
-                            "embedding_unavailable",
-                            "Local description matching is not configured; no fallback was used",
-                        )
-                    })?
-                    .clone();
-                let wait_started = Instant::now();
-                let mut runtime = process.lock().map_err(|_| {
-                    Error::new(
-                        "embedding_unavailable",
-                        "Local embedding owner is unavailable",
-                    )
-                })?;
-                let runtime_mutex_wait_seconds = wait_started.elapsed().as_secs_f64();
-                if runtime.recipe_id() != selected_recipe {
-                    return Err(Error::new(
-                        "embedding_recipe_mismatch",
-                        "Requested query recipe differs from configured runtime",
-                    ));
-                }
-                let exchange_started = Instant::now();
-                let mut output = runtime.embed_detailed("query", &[query.to_owned()])?;
-                timings["embedding"] = json!({
-                    "runtime_mutex_wait_seconds":runtime_mutex_wait_seconds,
-                    "exchange_and_decode_seconds":exchange_started.elapsed().as_secs_f64(),
-                    "runtime_metrics":output.metrics,
-                    "token_counts":output.token_counts
-                });
-                output.vectors.remove(0)
+            let supplied_vector = request
+                .get("query_vector")
+                .map(|vector| {
+                    let dimensions = vector
+                        .as_array()
+                        .filter(|a| !a.is_empty())
+                        .ok_or_else(|| Error::new("invalid_vector", "Query vector is empty"))?
+                        .len();
+                    parse_vector(vector, dimensions)
+                })
+                .transpose()?;
+            let build = || {
+                self.compute_semantic(
+                    &selection,
+                    query,
+                    &selected_recipe,
+                    supplied_vector.as_deref(),
+                    ranking.as_ref(),
+                    &ranking_profile,
+                )
             };
-            timings["query_vector_preparation_seconds"] =
-                json!(vector_started.elapsed().as_secs_f64());
-            let (semantic, count, indexed, semantic_timings) =
-                self.description_candidates(&selection, &selected_recipe, &query_vector)?;
-            timings["semantic_candidates"] = semantic_timings;
-            represented = Some(count);
-            indexed_scope_count = Some(indexed);
-            recipe = Some(selected_recipe);
-            let fusion_started = Instant::now();
-            let mut combined_literal_seconds = 0.0;
-            let mut merged: HashMap<i64, (f64, Vec<Value>)> = HashMap::new();
-            for (rank, (id, score)) in semantic.iter().enumerate() {
-                merged.insert(*id,(if selection.matching=="description"{*score}else{1.0/(60.0+(rank+1) as f64)},vec![json!({"channel":"description","rank":rank+1,"cosine_similarity":score,"meaning":"candidate mathematical relevance, not equivalence or applicability"})]));
-            }
-            if selection.matching == "combined" {
-                let literal_started = Instant::now();
-                let literal =
-                    self.literal_candidates(&selection, query, selection.candidates, 0)?;
-                combined_literal_seconds = literal_started.elapsed().as_secs_f64();
-                timings["literal_candidates_seconds"] = json!(combined_literal_seconds);
-                for (rank, id) in literal.iter().enumerate() {
-                    let entry = merged.entry(*id).or_insert((0.0, Vec::new()));
-                    entry.0 += 1.0 / (60.0 + (rank + 1) as f64);
-                    entry.1.push(json!({"channel":"literal","rank":rank+1,"meaning":"casefolded substring in identified text representation"}));
+            let (semantic, reused) = if ranking.is_some() {
+                let vector_identity = supplied_vector.as_ref().map(|vector| {
+                    let bytes = vector
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect::<Vec<_>>();
+                    crate::sha256(&bytes)
+                });
+                let key = json!({"schema":"semantic-order-cache-v1",
+                    "source_selection":cache::selection_key(self, &selection),
+                    "scientific_binding":[request.get("mission_id"),request.get("project_id"),request.get("root_identity"),request.get("project_commit_cut")],
+                    "snapshot":selection.snapshot,"query":query,"recipe_id":selected_recipe,
+                    "dimensions":supplied_vector.as_ref().map(Vec::len).or_else(|| self.embedding_identity.as_ref().and_then(|v|v["dimensions"].as_u64()).map(|n|n as usize)),
+                    "query_vector_sha256":vector_identity,"matching":selection.matching,
+                    "candidate_limit":selection.candidates,"ranking_profile":ranking_profile});
+                // Offset, page size and request identity do not change this
+                // ordering. Current security/notices are never part of it.
+                let reused = self
+                    .search_cache
+                    .semantic(crate::sha256(key.to_string().as_bytes()), build)?;
+                let hit = reused.diagnostics["hit"] == true;
+                timings["semantic_result_cache"] = reused.diagnostics;
+                (reused.result, hit)
+            } else {
+                (std::sync::Arc::new(build()?), false)
+            };
+            if !reused {
+                for (key, value) in semantic
+                    .timings
+                    .as_object()
+                    .expect("semantic timings object")
+                {
+                    timings[key] = value.clone();
                 }
             }
-            let mut merged: Vec<_> = merged.into_iter().collect();
-            merged.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then(a.0.cmp(&b.0)));
-            let more = merged.len() > selection.offset.saturating_add(selection.limit);
-            let ranked = merged
-                .into_iter()
+            represented = Some(semantic.represented);
+            indexed_scope_count = Some(semantic.indexed);
+            recipe = Some(selected_recipe);
+            let paging = Instant::now();
+            let more = semantic.ranked.len() > selection.offset.saturating_add(selection.limit);
+            let ranked = semantic
+                .ranked
+                .iter()
                 .skip(selection.offset)
                 .take(selection.limit)
-                .map(|(id, (_, basis))| (id, json!(basis)))
+                .cloned()
                 .collect();
-            timings["fusion_and_page_seconds"] =
-                json!((fusion_started.elapsed().as_secs_f64() - combined_literal_seconds).max(0.0));
-            (
-                ranked,
-                more,
-                json!({"procedure":"binary_sign_candidates_exact_cosine_rerank","candidate_limit_per_channel":selection.candidates,
-                "fusion":if selection.matching=="combined"{"reciprocal_rank_60"}else{"none"},
-                "exhaustion_meaning":"end of this declared candidate procedure, not absence of relevant mathematics"}),
-            )
+            timings["page_slice_seconds"] = json!(paging.elapsed().as_secs_f64());
+            (ranked, more, semantic.candidate_scope.clone())
         };
         let delivery_started = Instant::now();
         let mut items = Vec::new();
@@ -595,7 +716,7 @@ impl Engine {
         let coverage = self.scoped_coverage(request, selection.snapshot)?;
         timings["coverage_seconds"] = json!(coverage_started.elapsed().as_secs_f64());
         let response_started = Instant::now();
-        let mut response = json!({"snapshot":selection.snapshot,"recipe_id":recipe,"items":items,
+        let mut response = json!({"snapshot":selection.snapshot,"recipe_id":recipe,"ranking_profile":ranking_profile,"items":items,
             "next_offset":if more{Some(selection.offset.saturating_add(selection.limit))}else{None},
             "candidate_scope":candidate_scope,"coverage":{"indexed_passages_in_selected_scope":count,"embedded_passages_in_selected_scope":represented,
                 "matched_passages_in_selected_scope":matched_scope_count,
