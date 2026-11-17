@@ -6,13 +6,15 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::Instant;
 
 pub(crate) mod cache;
+mod groups;
 mod occurrences;
 mod ranking;
 mod text;
+mod units;
 
 /// Source alias `s`; append one snapshot argument. Shared with explicit finite
 /// internal populations so searchable and newly embedded extraction scope agree.
-pub(crate) const LATEST_INTERNAL_EXTRACTION: &str = "(s.corpus!='internal' OR NOT EXISTS (SELECT 1 FROM sources sx WHERE sx.source_id=s.source_id AND sx.corpus='internal' AND sx.mission_id=s.mission_id AND sx.source_commit=s.source_commit AND sx.generation>s.generation AND sx.generation<=? AND json_extract(sx.manifest,'$.metadata.project_id')=json_extract(s.manifest,'$.metadata.project_id') AND json_extract(sx.manifest,'$.metadata.root_identity')=json_extract(s.manifest,'$.metadata.root_identity') AND json_extract(sx.manifest,'$.original.sha256')=json_extract(s.manifest,'$.original.sha256') AND json_extract(sx.manifest,'$.metadata.source_handle')=json_extract(s.manifest,'$.metadata.source_handle') AND json_extract(sx.manifest,'$.metadata.discovery_extraction.complete')=1 AND json_extract(sx.manifest,'$.metadata.discovery_extraction.recipe')='core-authorized-semantic-units-v2' AND json_extract(sx.manifest,'$.metadata.discovery_extraction.source_projection_sha256')=json_extract(s.manifest,'$.original.sha256') AND json_extract(sx.manifest,'$.availability') IN ('available','partial') AND EXISTS (SELECT 1 FROM passages px WHERE px.record_id=sx.record_id)))";
+pub(crate) const LATEST_INTERNAL_EXTRACTION: &str = "(s.corpus!='internal' OR NOT EXISTS (SELECT 1 FROM sources sx WHERE sx.source_id=s.source_id AND sx.corpus='internal' AND sx.mission_id=s.mission_id AND sx.source_commit=s.source_commit AND sx.generation>s.generation AND sx.generation<=? AND json_extract(sx.manifest,'$.metadata.project_id')=json_extract(s.manifest,'$.metadata.project_id') AND json_extract(sx.manifest,'$.metadata.root_identity')=json_extract(s.manifest,'$.metadata.root_identity') AND json_extract(sx.manifest,'$.original.sha256')=json_extract(s.manifest,'$.original.sha256') AND json_extract(sx.manifest,'$.metadata.source_handle')=json_extract(s.manifest,'$.metadata.source_handle') AND json_extract(sx.manifest,'$.metadata.discovery_extraction.complete')=1 AND json_extract(sx.manifest,'$.metadata.discovery_extraction.recipe') IN ('core-authorized-semantic-units-v2','core-authorized-linked-semantic-units-v3') AND json_extract(sx.manifest,'$.metadata.discovery_extraction.source_projection_sha256')=json_extract(s.manifest,'$.original.sha256') AND json_extract(sx.manifest,'$.availability') IN ('available','partial') AND EXISTS (SELECT 1 FROM passages px WHERE px.record_id=sx.record_id)))";
 
 fn hamming(left: &[u8], right: &[u8]) -> u32 {
     let a = left.chunks_exact(8);
@@ -238,16 +240,22 @@ impl Engine {
     ) -> Result<Vec<i64>> {
         let query = fold(query);
         let mut args = selection.args.clone();
+        let passage_predicate = format!(
+            "({}) AND {}",
+            selection.predicate,
+            crate::source_fidelity::ELIGIBLE_AT_SNAPSHOT
+        );
+        args.push(selection.snapshot.into());
         let indexed = query.chars().count() >= 3;
         let mut sql = if indexed {
             format!(
                 "SELECT p.id FROM passages p JOIN sources s ON s.record_id=p.record_id JOIN literal_index ON literal_index.rowid=p.id WHERE {} AND literal_index MATCH ? AND instr(p.folded,?)>0",
-                selection.predicate
+                passage_predicate
             )
         } else {
             format!(
                 "SELECT p.id FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE {} AND instr(p.folded,?)>0",
-                selection.predicate
+                passage_predicate
             )
         };
         if indexed {
@@ -343,6 +351,9 @@ impl Engine {
                             bits: &[u8],
                             digest: &dyn Fn() -> Result<String>|
          -> Result<()> {
+            if selected_sources.excluded.contains(&id) {
+                return Ok(());
+            }
             if dimensions != vector.len() as i64 {
                 return Err(Error::new(
                     "embedding_recipe_mismatch",
@@ -636,6 +647,11 @@ impl Engine {
             .collect();
         timings["fusion_and_page_seconds"] =
             json!((fusion_started.elapsed().as_secs_f64() - combined_literal_seconds).max(0.0));
+        let (ranked, work_groups) = if ranking.is_some() {
+            self.group_external_works(ranked)?
+        } else {
+            (ranked, HashMap::new())
+        };
         Ok(cache::SemanticResult {
             occurrences: ranked
                 .iter()
@@ -647,12 +663,14 @@ impl Engine {
                 })
                 .collect(),
             ranked,
+            work_groups,
             represented: count,
             indexed,
-            candidate_scope: json!({"procedure":if ranking.is_some(){"provenance_pools_exact_occurrences_semantic_units_joint_ranking_v3"}else{"binary_sign_candidates_exact_cosine_rerank"},"candidate_limit_per_channel":selection.candidates,
+            candidate_scope: json!({"procedure":if ranking.is_some(){"provenance_pools_linked_units_work_groups_joint_ranking_v4"}else{"binary_sign_candidates_exact_cosine_rerank"},"candidate_limit_per_channel":selection.candidates,
                 "ranking_profile":ranking_profile,
                 "provenance_pools":ranking.as_ref().map(|profile|json!({"names":ranking::POOL_NAMES,"signature_candidates_per_pool":selection.candidates,"joint_ranked_items_per_pool":profile.candidates_per_pool,"grouping":"Exact internal same-work text/representation/qualification occurrences before candidate limits, complete source-bound semantic units, plus recorded theorem/fragment identity; no inferred equivalence"})),
                 "fusion":if selection.matching=="combined"{"reciprocal_rank_60"}else{"none"},
+                "external_pagination":if ranking.is_some(){"recorded_work_groups_with_all_mathematical_members"}else{"passages"},
                 "exhaustion_meaning":"end of this declared candidate procedure, not absence of relevant mathematics"}),
             timings,
         })
@@ -689,6 +707,7 @@ impl Engine {
         let mut indexed_scope_count = None;
         let mut matched_scope_count = None;
         let mut page_occurrences = HashMap::new();
+        let mut page_work_groups = HashMap::new();
         let (ranked, more, candidate_scope) = if selection.matching == "text" {
             let phase = Instant::now();
             let result = self.text_candidates(&selection, request, query)?;
@@ -803,12 +822,19 @@ impl Engine {
                 .cloned()
                 .collect();
             page_occurrences = semantic.occurrences.clone();
+            page_work_groups = semantic.work_groups.clone();
             timings["page_slice_seconds"] = json!(paging.elapsed().as_secs_f64());
             (ranked, more, semantic.candidate_scope.clone())
         };
         let delivery_started = Instant::now();
         let mut items = Vec::new();
         for (id, basis) in ranked {
+            if let Some(members) = page_work_groups.get(&id) {
+                if let Some(hit) = self.work_group_hit(members, selection.snapshot)? {
+                    items.push(hit);
+                }
+                continue;
+            }
             if let Some(members) = page_occurrences.get(&id) {
                 if let Some(hit) = self.occurrence_hit(members, &basis, selection.snapshot)? {
                     items.push(hit);
@@ -818,6 +844,12 @@ impl Engine {
             // Availability is reread at delivery, separately from the index snapshot.
             match self.passage(id) {
                 Ok(mut hit) => {
+                    if !crate::source_fidelity::discovery_allowed(
+                        &hit["known_notices"],
+                        &hit["passage"],
+                    )? {
+                        continue;
+                    }
                     hit["match_basis"] = basis;
                     hit["read"]["snapshot"] = json!(selection.snapshot);
                     hit["read"]["index_id"] = json!(self.index_id);
@@ -832,7 +864,11 @@ impl Engine {
         let count = match indexed_scope_count {
             Some(count) => Some(count),
             None if selection.matching == "text" => None,
-            None => Some(self.db.scalar(&format!("SELECT COUNT(*) FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE {}",selection.predicate),&selection.args)?),
+            None => {
+                let mut args = selection.args.clone();
+                args.push(selection.snapshot.into());
+                Some(self.db.scalar(&format!("SELECT COUNT(*) FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE ({}) AND {}", selection.predicate, crate::source_fidelity::ELIGIBLE_AT_SNAPSHOT), &args)?)
+            }
         };
         let coverage = self.scoped_coverage(request, selection.snapshot)?;
         timings["coverage_seconds"] = json!(coverage_started.elapsed().as_secs_f64());
@@ -864,6 +900,9 @@ impl Engine {
                 Err(error) if error.code == "source_unavailable" => continue,
                 Err(error) => return Err(error),
             };
+            if !crate::source_fidelity::discovery_allowed(&hit["known_notices"], &hit["passage"])? {
+                continue;
+            }
             hit["read"]["snapshot"] = json!(snapshot);
             hit["read"]["index_id"] = json!(self.index_id);
             // The shared numerical scores remain meaningful; source handles in
@@ -873,11 +912,11 @@ impl Engine {
             let local_representation = json!({"handle":hit["handle"],"representation":hit["passage"]["representation"],"location":hit["passage"]["location"],"qualifications":hit["passage"]["qualifications"]});
             let mut representations = vec![local_representation.clone()];
             let descriptor = &hit["passage"];
-            if descriptor["extraction_recipe"] == "core-authorized-semantic-units-v2"
+            if units::recognized(descriptor["extraction_recipe"].as_str())
                 && let Some(unit) = descriptor["location"]["semantic_unit"].as_i64()
                 && let Some(digest) = descriptor["location"]["semantic_unit_sha256"].as_str()
             {
-                let rows = self.db.rows("SELECT passage_id,descriptor FROM passages WHERE record_id=? AND representation=? AND json_extract(descriptor,'$.extraction_recipe')='core-authorized-semantic-units-v2' AND json_extract(descriptor,'$.location.semantic_unit')=? AND json_extract(descriptor,'$.location.semantic_unit_sha256')=? ORDER BY ordinal,id", &[text(&hit,"record_id")?.into(),text(descriptor,"representation")?.into(),unit.into(),digest.into()])?;
+                let rows = self.db.rows("SELECT passage_id,descriptor FROM passages WHERE record_id=? AND representation=? AND json_extract(descriptor,'$.extraction_recipe') IN ('core-authorized-semantic-units-v2','core-authorized-linked-semantic-units-v3') AND json_extract(descriptor,'$.location.semantic_unit')=? AND json_extract(descriptor,'$.location.semantic_unit_sha256')=? ORDER BY ordinal,id", &[text(&hit,"record_id")?.into(),text(descriptor,"representation")?.into(),unit.into(),digest.into()])?;
                 representations = rows.into_iter().map(|row| {
                     let descriptor: Value = serde_json::from_str(row[1].text()?)?;
                     Ok(json!({"handle":format!("rd1:{}:{}",text(&hit,"record_id")?,row[0].text()?),"representation":descriptor["representation"],"location":descriptor["location"],"qualifications":descriptor["qualifications"]}))

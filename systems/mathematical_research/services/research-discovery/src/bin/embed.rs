@@ -644,7 +644,7 @@ fn usage() -> Value {
         "syntax":"rh-discovery-embed --database ABS --embedding-config ABS --population-id ID --index-id ID --snapshot N --log ABS [--scope external_latest_representations|internal_latest_complete_representations] [--prepare-only | --status] [--scan-batch-size N] [--max-batches N] [--format text|json]",
         "default_scope":EXTERNAL_SCOPE,"scopes":{
             EXTERNAL_SCOPE:"Latest extraction of each exact acquired external original/version at the pinned index generation.",
-            INTERNAL_SCOPE:"All admitted complete internal v2 projections, latest usable extraction per immutable scientific revision at the pinned index generation. Retained revisions remain distinct; not a per-caller read authorization or current-head-only selection."
+            INTERNAL_SCOPE:"All admitted complete internal v2/v3 projections, latest usable extraction per immutable scientific revision at the pinned index generation. Retained revisions remain distinct; not a per-caller read authorization or current-head-only selection."
         },"progress":"Every completed preparation or inference batch is committed by the index, then appended to the protected JSONL log.",
         "scheduling":"Length-aware adaptive inference batches; grows until actual memory pressure or measured throughput makes larger batches unhelpful, and reprobes changed conditions. No fixed throughput ceiling.",
         "recovery":"SIGTERM/SIGINT stops the owned client; at most the in-flight batch repeats. Restart with identical identity. Exact committed vectors and enumeration progress remain in the index; scheduler sidecar is nonauthoritative.",

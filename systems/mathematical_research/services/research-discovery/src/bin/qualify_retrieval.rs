@@ -227,9 +227,9 @@ fn run(plan_path: &Path, output: &Path) -> Result<bool> {
     if plan.index_id.is_empty()
         || plan.source_ref.is_empty()
         || plan.limit == 0
-        || plan.profiles.len() < 2
+        || plan.profiles.is_empty()
     {
-        return Err("Plan needs an index, source reference, positive result limit and at least two profiles".into());
+        return Err("Plan needs an index, source reference, positive result limit and at least one profile".into());
     }
     let binding_keys = [
         "project_id",

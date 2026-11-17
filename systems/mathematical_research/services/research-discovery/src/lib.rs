@@ -7,6 +7,7 @@ pub mod ingest;
 pub mod population;
 mod prewarm;
 mod search;
+pub(crate) mod source_fidelity;
 pub use search::cache::SearchCache;
 pub mod sqlite;
 
@@ -176,6 +177,7 @@ impl Engine {
         let metadata = path.metadata()?;
         if writable {
             db.exec(include_str!("schema.sql"))?;
+            source_fidelity::migrate(&db)?;
             // Additive upgrade of predeployment derived queues. Atomic DDL and
             // backfill preserve all committed vectors and unfinished work.
             // Read-only request connections never perform this migration.
@@ -573,6 +575,12 @@ impl Engine {
             )? == 0
             {
                 self.db.run("INSERT INTO source_state(source_id,generation,availability,notices) VALUES(?,?,?,?)",&[source_id.into(),generation.into(),availability.into(),json_cell(source.get("relations").unwrap_or(&json!([])))?])?;
+                source_fidelity::project(
+                    &self.db,
+                    source_id,
+                    generation,
+                    source.get("relations").unwrap_or(&json!([])),
+                )?;
             }
             self.db.run("INSERT INTO source_current(source_id,project_commit,generation,current) VALUES(?,?,?,1)",&[source_id.into(),source.get("source_commit").and_then(Value::as_i64).unwrap_or(0).into(),generation.into()])?;
             self.db.exec("COMMIT")?;
@@ -611,6 +619,7 @@ impl Engine {
                 )
             })?;
         let previous = self.state(id)?;
+        source_fidelity::validate_notices(&self.db, id, notices)?;
         if previous.0 == availability && previous.1 == *notices {
             return Ok(json!({"generation":self.generation()?,"unchanged":true}));
         }
@@ -626,6 +635,7 @@ impl Engine {
                     json_cell(notices)?,
                 ],
             )?;
+            source_fidelity::project(&self.db, id, generation, notices)?;
             self.db.exec("COMMIT")?;
             Ok(json!({"generation":generation,"source_id":id}))
         })();
@@ -788,11 +798,11 @@ impl Engine {
         }
         let notices = self.resolve_notice_targets(notices)?;
         let handle = format!("rd1:{}:{}", row[2].text()?, text(&passage, "passage_id")?);
-        Ok(
-            json!({"handle":handle,"record_id":row[2].text()?,"source_id":row[3].text()?,"source":source,"passage":passage,
+        let mut hit = json!({"handle":handle,"record_id":row[2].text()?,"source_id":row[3].text()?,"source":source,"passage":passage,
             "availability":availability,"known_notices":notices,"notices_generation":notice_generation,
-            "read":{"operation":"read","handle":handle}}),
-        )
+            "read":{"operation":"read","handle":handle}});
+        self.attach_owner_context_navigation(&mut hit)?;
+        Ok(hit)
     }
     fn read(&self, request: &Value) -> Result<Value> {
         let snapshot = self.snapshot(request)?;

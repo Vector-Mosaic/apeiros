@@ -156,6 +156,9 @@ def _reader_links(item: dict[str, Any], purpose: str) -> None:
             item["complete_record_read"] = {**selection(item["handle"]), "representation": "original_info"}
         elif metadata.get("owner_handle"):
             item["complete_record_read"] = {"mode": "read", "purpose": purpose, "ids": [metadata["owner_handle"]]}
+    for context in item.get("owner_context_reads", []):
+        if isinstance(context, dict) and isinstance(context.get("handle"), str):
+            context["read"] = selection(context["handle"])
     for basis in item.get("match_basis", []):
         if not isinstance(basis, dict):
             continue
@@ -189,6 +192,9 @@ def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bo
     representative is replaced by an authorized occurrence; none of its source,
     notices, links or match-basis handles survives that replacement.
     """
+    if "work_matches" in item or "source_work_group" in item:
+        return _authorized_work_hit(service, item, cut=cut, current=current,
+                                    purpose=purpose, canonical_cache=canonical_cache)
     occurrences = item.get("occurrences")
     if occurrences is None:
         if not _source_authorized(service, item["source"], cut, current=current, canonical_cache=canonical_cache):
@@ -240,6 +246,49 @@ def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bo
         "meaning": "Exact repeated text within one logical work; each occurrence retains independent source authority and context."}
     for occurrence in authorized:
         occurrence.pop("occurrence_group", None)
+    return representative
+
+
+def _authorized_work_hit(service: Any, item: dict[str, Any], *, cut: int, current: bool,
+                         purpose: str, canonical_cache: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep distinct results of one recorded external work independently bound.
+
+    These members do not share mathematical text. Never copy a denied leader's
+    text, notices, provenance or count into a surviving member. Omitted member
+    text remains an explicit exact-read dependency if it becomes the leader.
+    """
+    group, members = item.get("source_work_group"), item.get("work_matches")
+    if (not isinstance(group, dict) or group.get("kind") != "recorded_external_work"
+        or not isinstance(group.get("work_id"), str) or not group["work_id"]
+        or not isinstance(members, list) or "occurrences" in item):
+        raise WorkspaceIntegrityError("discovery recorded-work group is malformed")
+    candidates = [{key: value for key, value in item.items()
+                   if key not in {"source_work_group", "work_matches"}}, *members]
+    authorized, seen = [], set()
+    for candidate in candidates:
+        if (not isinstance(candidate, dict)
+            or any(key in candidate for key in ("source_work_group", "work_matches", "occurrences"))
+            or not isinstance(candidate.get("source"), dict)
+            or candidate["source"].get("corpus") != "external"
+            or candidate["source"].get("work_id") != group["work_id"]
+            or not isinstance(candidate.get("handle"), str)):
+            raise WorkspaceIntegrityError("discovery recorded-work member differs from its exact work")
+        passage = candidate.get("passage")
+        if (not isinstance(passage, dict) or (not isinstance(passage.get("text"), str)
+            and passage.get("text_omitted") != "read_exact_passage")):
+            raise WorkspaceIntegrityError("discovery recorded-work member lacks text or exact-read dependency")
+        allowed = _authorized_hit(service, deep_thaw(candidate), cut=cut, current=current,
+                                  purpose=purpose, canonical_cache=canonical_cache)
+        if allowed is not None and allowed["handle"] not in seen:
+            authorized.append(allowed)
+            seen.add(allowed["handle"])
+    if not authorized:
+        return None
+    representative = authorized[0]
+    representative["work_matches"] = authorized[1:]
+    representative["source_work_group"] = {"kind": "recorded_external_work",
+        "work_id": representative["source"]["work_id"], "matched_units": len(authorized),
+        "meaning": "Distinct mathematical results from this recorded work; not identical statements or a mathematical equivalence"}
     return representative
 
 

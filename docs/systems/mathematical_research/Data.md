@@ -683,10 +683,22 @@ when established; unresolved exact-original/version mappings remain visible.
 Generated descriptions and extracted dependency/equivalence suggestions remain
 discovery aids, never scientific owner revisions or proof authority.
 
+Confirmed derived-representation defects belong to the source's existing
+versioned notice state. An exclusion notice binds the observed source record,
+passage identity and text digest, with a factual reason, source evidence and
+review attribution. A sparse passage/digest projection accelerates selection;
+it is rebuildable access data, not a second correction authority. Repeated
+occurrences of those same defective bytes in that source remain excluded while
+valid siblings and changed text retain their own eligibility. The original
+notice generations, source records, passages and vectors remain preserved;
+current notices accompany exact historical reads even when ordinary discovery
+excludes the affected passage.
+
 Joint semantic ranking can read a dataset theorem's statement and generated
 descriptions together through the existing exact record and theorem identity.
 Their independent passage handles, representation labels and qualifications
-remain available. Candidate pools use recorded corpus/original-kind provenance,
+remain available. Candidate pools use recorded corpus/original-kind provenance and authenticated
+canonical-record authority,
 not title heuristics or inferred mathematical categories. Pooling and grouping
 are derived query behavior; they neither merge scientific records nor require
 replacing the existing vectors. The exact ranking profile identifies its model,
@@ -707,8 +719,11 @@ paths remain navigation, not evidence that their bodies entered the index.
 Structured internal passages preserve authored fields and complete
 mathematical units with source locations and content digests. Large units may
 have explicitly linked fragments without claiming that a fragment contains the
-whole argument. Context treatments carry their inherited restrictions, while
-neighboring exposure references remain a separate navigation unit. Originals
+whole argument. Linked units retain enclosing owner fields once as their own complete context
+unit. Each authored entry or exposure-navigation unit names that exact context
+unit and digest; no context fields or inherited restrictions are discarded.
+Their independent text digests permit identical-vector reuse, while occurrence
+identity includes the context reference so changed conditions cannot coalesce. Originals
 remain unchanged and readable through the returned complete-record selection.
 
 An exact occurrence group stores no new scientific result: it presents repeated
@@ -724,11 +739,12 @@ representation, semantic-unit ordinal and full-unit digest. Its different
 fragments retain separate passage identities and source order; it is distinct
 from the shared-text key used for retained revision occurrences.
 
-The internal feed's v2 state retains the completed legacy binding and counters
-under `prior_extraction` during an explicitly selected recipe transition. Its
+The internal feed retains completed predecessor bindings, canonical checkpoints
+and cumulative counters under `prior_extraction` during an explicitly selected
+v1/v2-to-v3 recipe transition. Its
 canonical availability binding and source identities are separate from the
 resumable page cursor. The finite internal vector population pins the resulting
-index generation and complete-v2 selection; its completion describes those
+index generation and latest-complete structured selection; its completion describes those
 distinct text/recipe inputs, not all research artifacts or semantic recall.
 
 An explicitly selected source-checked transcription supplies a named single-page

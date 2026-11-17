@@ -14,7 +14,7 @@ for directory in (PACKAGE, Path(__file__).resolve().parent):
 
 from research_core.discovery_feed import (FeedStopped, LEGACY_SCHEMA, SCHEMA, advance_feed,
     source_from_selector, source_from_canonical_record, text_passages, _scope)
-from research_core.discovery_semantic import (RECIPE, LEGACY_RECIPE, canonical_records,
+from research_core.discovery_semantic import (RECIPE, PREVIOUS_RECIPE, LEGACY_RECIPE, canonical_records,
     canonical_source_document, semantic_passages)
 from research_core.json_support import canonical_json_bytes
 from research_core.workspace_store import WorkspaceIntegrityError
@@ -65,15 +65,49 @@ class PassageTests(unittest.TestCase):
             "treatments": {"a": {"account": "An upper bound", "qualifications": ["not uniform"]},
                            "b": {"account": "A lower bound", "sources": ["claim:C-1"]}}}
         passages = semantic_passages(document, kind="context", representation="semantic_owner_projection")
-        self.assertEqual(len(passages), 2)
+        self.assertEqual(len(passages), 3)
+        context = passages[0]
+        self.assertEqual(json.loads(context["text"])["owner_context"],
+                         {key: value for key, value in document.items() if key != "treatments"})
+        self.assertIn("shared_owner_context_not_a_standalone_authored_result", context["qualifications"])
         recovered = {}
-        for passage in passages:
+        for passage in passages[1:]:
             unit = json.loads(passage["text"])
-            self.assertEqual(unit["owner_context"], {key: value for key, value in document.items() if key != "treatments"})
+            self.assertNotIn("owner_context", unit)
+            self.assertEqual(passage["location"]["owner_context_ref"],
+                             {"semantic_unit": 0, "semantic_unit_sha256": hashlib.sha256(context["text"].encode()).hexdigest()})
+            self.assertIn("linked_owner_context_required_before_mathematical_reliance", passage["qualifications"])
             recovered.update(unit["authored_entry"]["treatments"])
             self.assertEqual(passage["extraction_recipe"], RECIPE)
             self.assertEqual(passage["location"]["fragment_count"], 1)
-        self.assertEqual(recovered, document["treatments"])
+        self.assertEqual({**json.loads(context["text"])["owner_context"], "treatments": recovered}, document)
+
+    def test_changed_enclosing_conditions_preserve_entry_text_but_change_its_binding(self):
+        document = {"restrictions": ["fixed degree only"],
+                    "treatments": {"estimate": {"account": "The same stated bound"}}}
+        original = semantic_passages(document, kind="context", representation="semantic_owner_projection")
+        changed = semantic_passages({**document, "restrictions": ["uniform in degree"]},
+                                    kind="context", representation="semantic_owner_projection")
+        self.assertEqual(original[1]["text"], changed[1]["text"])
+        self.assertEqual(original[1]["location"]["semantic_unit_sha256"], changed[1]["location"]["semantic_unit_sha256"])
+        self.assertNotEqual(original[1]["location"]["owner_context_ref"], changed[1]["location"]["owner_context_ref"])
+        self.assertNotEqual(original[0]["text"], changed[0]["text"])
+
+    def test_strategy_and_candidate_entries_reconstruct_ordered_collections_and_unknown_fields(self):
+        for kind, fields in (("strategy", ("serious_opportunities", "selected_bets", "attention_actions")),
+                             ("candidate", ("argument_edges", "argument_steps"))):
+            with self.subTest(kind=kind):
+                document = {"restrictions": ["conditional"], "future_field": {"retain": True},
+                            **{field: [{"ordinal": n, "account": "A distinct mathematical step"} for n in range(12)]
+                               for field in fields}}
+                passages = semantic_passages(document, kind=kind, representation="semantic_owner_projection")
+                recovered = json.loads(passages[0]["text"])["owner_context"]
+                entries = {field: {} for field in fields}
+                for passage in passages[1:]:
+                    for field, values in json.loads(passage["text"])["authored_entry"].items():
+                        entries[field].update(values)
+                recovered.update({field: [values[str(n)] for n in range(len(values))] for field, values in entries.items()})
+                self.assertEqual(recovered, document)
 
     def test_unrelated_exposure_change_does_not_change_mathematical_treatment(self):
         document = {"purpose": "Mathematical context", "restrictions": ["Conditional only"],
@@ -82,9 +116,41 @@ class PassageTests(unittest.TestCase):
         original = semantic_passages(document, kind="context", representation="semantic_owner_projection")
         revised = semantic_passages({**document, "exposed_treatments": [{"context_id": "other", "treatment_id": "b"}]},
             kind="context", representation="semantic_owner_projection")
-        self.assertEqual(original[0], revised[0])
+        self.assertEqual(original[:-1], revised[:-1])
         self.assertNotEqual(original[-1]["text"], revised[-1]["text"])
         self.assertEqual(json.loads(original[-1]["text"])["authored_entry"]["exposed_treatments"], document["exposed_treatments"])
+        self.assertEqual(original[-1]["location"]["owner_context_ref"], revised[-1]["location"]["owner_context_ref"])
+
+    def test_oversized_shared_context_and_entry_reconstruct_without_repeated_context(self):
+        document = {"restrictions": ["∀ε>0, fixed degree; do not infer uniformity. " * 1000],
+                    "treatments": {"long": {"account": "A mathematical argument ∀ε>0. " * 1000}}}
+        passages = semantic_passages(document, kind="context", representation="semantic_owner_projection")
+        units = {}
+        for passage in passages:
+            units.setdefault(passage["location"]["semantic_unit"], []).append(passage)
+            self.assertLessEqual(len(passage["text"].encode()), 16384)
+        self.assertEqual(set(units), {0, 1})
+        recovered = {}
+        for ordinal, fragments in units.items():
+            self.assertGreater(len(fragments), 1)
+            body = "".join(item["text"] for item in fragments)
+            digest = hashlib.sha256(body.encode()).hexdigest()
+            offset = 0
+            for n, fragment in enumerate(fragments):
+                location = fragment["location"]
+                self.assertEqual(location["semantic_unit_sha256"], digest)
+                self.assertEqual(location["fragment_index"], n)
+                self.assertEqual(location["fragment_count"], len(fragments))
+                self.assertEqual(location["unit_utf8_start"], offset)
+                offset += len(fragment["text"].encode())
+                self.assertEqual(location["unit_utf8_end"], offset)
+                if ordinal == 1:
+                    self.assertEqual(location["owner_context_ref"],
+                                     {"semantic_unit": 0, "semantic_unit_sha256": units[0][0]["location"]["semantic_unit_sha256"]})
+                    self.assertIn("linked_owner_context_required_before_mathematical_reliance", fragment["qualifications"])
+            value = json.loads(body)
+            recovered.update(value["owner_context"] if ordinal == 0 else value["authored_entry"])
+        self.assertEqual(recovered, document)
 
     def test_oversize_unit_is_lossless_and_changed_qualification_changes_whole_unit_digest(self):
         document = {"statement": "A long argument ∀ε>0. " * 3000, "hypotheses": ["positive measure only"]}
@@ -274,19 +340,104 @@ class InternalFeedTests(unittest.TestCase):
         self._finish(sink, upgrade_recipe_from=LEGACY_RECIPE)
         self.assertEqual(json.loads(self._state().read_text())["recipe"], RECIPE)
 
-    def test_legacy_in_progress_upgrade_refuses_without_index_effect(self):
+    def test_v2_checkpoint_upgrade_reextracts_canonical_records_and_replays_both_lost_replies(self):
+        epoch = self._start()
+        sink = AcknowledgedIndex()
+        self._finish(sink)
+        prior = json.loads(self._state().read_text())
+        prior["recipe"] = PREVIOUS_RECIPE
+        prior["canonical"].pop("recipe")  # Actual completed v2 checkpoint shape.
+        older = {"schema_version": LEGACY_SCHEMA, "recipe": LEGACY_RECIPE,
+                 "completed_binding": prior["completed_binding"], "sources_processed": 7, "pages_committed": 3}
+        prior["prior_extraction"] = older
+        self._state().write_text(json.dumps(prior))
+        originals = {key: deep_thaw(source["original"]) for key, source in sink.sources.items()}
+        canonical_before = {key: deep_thaw(source) for key, source in sink.sources.items()
+                            if source["metadata"].get("canonical_record")}
+        self.assertTrue(canonical_before)
+        with self.assertRaisesRegex(ValueError, "extraction recipe"):
+            advance_feed(self.interface, state_path=self._state(), sink=sink)
+        self.assertEqual(json.loads(self._state().read_text()), prior)
+
+        # Advance the scientific cut independently: re-extraction must not
+        # rewrite the existing canonical records' availability or originals.
+        self._branch(epoch)
+        baseline = len(sink.requests)
+        sink.fail_next_ingest = True
+        with self.assertRaises(ConnectionError):
+            advance_feed(self.interface, state_path=self._state(), sink=sink,
+                         page_size=1, upgrade_recipe_from=PREVIOUS_RECIPE)
+        interrupted = json.loads(self._state().read_text())
+        self.assertEqual(interrupted["recipe"], RECIPE)
+        self.assertEqual(interrupted["sources_processed"], prior["sources_processed"])
+        self.assertEqual(interrupted["pages_committed"], prior["pages_committed"])
+        self.assertEqual(interrupted["prior_extraction"]["prior_extraction"], older)
+        self.assertEqual(interrupted["prior_extraction"]["canonical"], prior["canonical"])
+        self.assertEqual(interrupted["prior_extraction"]["completed_binding"], prior["completed_binding"])
+        self.assertGreater(interrupted["run"]["binding"]["project_commit"], prior["completed_binding"]["project_commit"])
+        exact_owner = [r["source"] for r in sink.requests if r["operation"] == "ingest_source"][-1]
+        advance_feed(self.interface, state_path=self._state(), sink=sink,
+                     page_size=1, upgrade_recipe_from=PREVIOUS_RECIPE)
+        self.assertEqual(exact_owner, [r["source"] for r in sink.requests if r["operation"] == "ingest_source"][-1])
+        self.assertEqual(json.loads(self._state().read_text())["run"]["binding"], interrupted["run"]["binding"])
+
+        for _ in range(1000):
+            state = json.loads(self._state().read_text())
+            if state["run"]["phase"] == "canonical":
+                break
+            advance_feed(self.interface, state_path=self._state(), sink=sink,
+                         page_size=64, upgrade_recipe_from=PREVIOUS_RECIPE)
+        else:
+            self.fail("upgrade did not reach canonical re-extraction")
+        sink.fail_next_ingest = True
+        with self.assertRaises(ConnectionError):
+            advance_feed(self.interface, state_path=self._state(), sink=sink,
+                         page_size=1, upgrade_recipe_from=PREVIOUS_RECIPE)
+        lost_state = json.loads(self._state().read_text())
+        self.assertEqual(lost_state["run"], state["run"])
+        self.assertEqual(lost_state["sources_processed"], state["sources_processed"])
+        exact_canonical = [r["source"] for r in sink.requests if r["operation"] == "ingest_source"][-1]
+        self.assertIn(exact_canonical["source_id"], canonical_before)
+        advance_feed(self.interface, state_path=self._state(), sink=sink,
+                     page_size=1, upgrade_recipe_from=PREVIOUS_RECIPE)
+        self.assertEqual(exact_canonical, [r["source"] for r in sink.requests if r["operation"] == "ingest_source"][-1])
+        self._finish(sink, upgrade_recipe_from=PREVIOUS_RECIPE)
+        final = json.loads(self._state().read_text())
+        self.assertEqual(final["canonical"]["recipe"], RECIPE)
+        self.assertEqual(final["canonical"]["availability_binding"], prior["canonical"]["availability_binding"])
+        self.assertEqual(final["canonical"]["source_ids"], prior["canonical"]["source_ids"])
+        self.assertEqual(final["prior_extraction"], interrupted["prior_extraction"])
+        self.assertGreater(final["pages_committed"], prior["pages_committed"])
+        ingests = [r["source"] for r in sink.requests[baseline:] if r["operation"] == "ingest_source"]
+        reextracted = {source["source_id"]: source for source in ingests if source["metadata"].get("canonical_record")}
+        self.assertEqual(set(reextracted), set(canonical_before))
+        for identity, source in reextracted.items():
+            self.assertEqual(source["original"], canonical_before[identity]["original"])
+            self.assertEqual(source["source_commit"], canonical_before[identity]["source_commit"])
+            self.assertEqual(source["metadata"]["source_binding"], canonical_before[identity]["metadata"]["source_binding"])
+            self.assertEqual(source["metadata"]["discovery_extraction"]["recipe"], RECIPE)
+            self.assertTrue(all(p["extraction_recipe"] == RECIPE for p in source["passages"]))
+        for source in ingests:
+            if source["source_id"] in originals:
+                self.assertEqual(source["original"], originals[source["source_id"]])
+        self.assertFalse(any(r["operation"] == "set_source_current" and not r["current"]
+                             and r["source_id"] in canonical_before for r in sink.requests[baseline:]))
+
+    def test_in_progress_prior_recipe_upgrade_refuses_without_index_effect(self):
         self._start()
         sink = AcknowledgedIndex()
         advance_feed(self.interface, state_path=self._state(), sink=sink, page_size=1)
         state = json.loads(self._state().read_text())
-        state.update(schema_version=LEGACY_SCHEMA, recipe=LEGACY_RECIPE)
-        self._state().write_text(json.dumps(state))
-        before = self._state().read_bytes()
-        count = len(sink.requests)
-        with self.assertRaisesRegex(ValueError, "finish the retained legacy feed"):
-            advance_feed(self.interface, state_path=self._state(), sink=sink, upgrade_recipe_from=LEGACY_RECIPE)
-        self.assertEqual(before, self._state().read_bytes())
-        self.assertEqual([r["operation"] for r in sink.requests[count:]], ["status"])
+        for schema, recipe in ((LEGACY_SCHEMA, LEGACY_RECIPE), (SCHEMA, PREVIOUS_RECIPE)):
+            with self.subTest(recipe=recipe):
+                prior = {**state, "schema_version": schema, "recipe": recipe}
+                self._state().write_text(json.dumps(prior))
+                before = self._state().read_bytes()
+                count = len(sink.requests)
+                with self.assertRaisesRegex(ValueError, "finish the retained feed"):
+                    advance_feed(self.interface, state_path=self._state(), sink=sink, upgrade_recipe_from=recipe)
+                self.assertEqual(before, self._state().read_bytes())
+                self.assertEqual([r["operation"] for r in sink.requests[count:]], ["status"])
 
 
 if __name__ == "__main__":

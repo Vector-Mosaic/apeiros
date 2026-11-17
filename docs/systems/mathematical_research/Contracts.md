@@ -747,7 +747,9 @@ description channels that contributed; a rank or score is not a probability,
 compatibility judgment or proof premise.
 
 The stronger vector profile selects semantic candidates from actual provenance
-pools before joint query/passage ranking. Each pool retains the same source,
+pools before joint query/passage ranking. Authenticated canonical project records
+have a separate admission pool from Mission history and captures, so numerous
+retained revisions cannot exhaust their candidate allowance. Each pool retains the same source,
 revision, caller and vector-recipe restrictions; no text search is silently
 substituted for semantic discovery. Exact recorded theorem identities may group
 statement and description representations, with contributing handles individually
@@ -781,6 +783,22 @@ handles and qualifications. Different fragment texts are representations of the
 unit, not identical-text occurrences. Distinct complete units may share context
 without being merged. Combined search preserves the same unit identity.
 
+For linked internal units, enclosing owner fields are retained once as an exact
+context unit; authored entries contain their own fields and explicit context
+read selections. Entry relevance does not become relevance inherited from the
+same repeated context. The entry and enclosing-context digests both participate
+in occurrence identity. An entry is not a self-contained theorem: its linked
+conditions and complete source must remain available before mathematical reliance.
+
+Strong external results occupy one page slot per recorded nonempty `work_id`,
+with the highest-ranked surviving mathematical unit leading. Other matched units
+remain individually identified in `work_matches`, with their qualifications,
+match basis and exact reads. This groups a publication's discovery results,
+not equivalent statements: no title-based identity inference or per-work result
+cap removes distinct mathematics. Unmapped works remain separate. Every member
+is reauthorized at delivery; a denied leader contributes no body or metadata to
+its replacement. Text search retains its existing passage pagination.
+
 Each query and continuation identifies its Mission history cut and independent
 literature/index snapshot, together with the matching recipe and ranking
 generation. A library snapshot is not a scientific Store commit. Continuation
@@ -791,6 +809,17 @@ Exhaustion means no further results from that selected procedure, not absence
 of relevant mathematics or complete mathematical understanding. Current caller
 authorization and source-security dispositions still apply to pinned cuts;
 stale derived indexes must not expose a body now restricted from that caller.
+
+A source notice may record a confirmed defect in a derived representation,
+bound to its exact source record, passage identity and text digest. Its factual
+reason and attributed source evidence remain visible on historical exact reads.
+Such a representation is excluded before discovery candidate limits and from
+current delivery of cached or pinned results; valid sibling representations
+and corrected text remain independently eligible. This is selective source
+fidelity handling, not automated mathematical truth classification or proof
+rejection. Original bytes, retained source records and their exact reads are
+preserved. Candidate selection uses the notice state at its snapshot; current
+defect notices also apply at delivery, without repaginating unrelated results.
 
 Scientific revision and extraction revision are separate. Within a selected
 index snapshot, a marked-complete structured internal extraction can replace
@@ -1733,6 +1762,31 @@ Research reads retain the competent Core reader's project, Mission, root/cut,
 canonical authority, content revision, integrity and availability meanings.
 Missing private operator capability is explicit; it cannot be supplied by
 impersonating a live participant, acquiring a writer or copying the Store.
+
+Native research usage selects an operation and optional selection mode from the
+build's bundled canonical observation schema. The observer remains the schema
+validator. Safe request diagnostics contain schema pointers and declared field
+paths, never submitted values or raw validator prose; the native adapter renders
+constraints only against an identical schema digest. A schema mismatch retains
+an explicit request failure and usage route, not a guessed diagnosis.
+
+Native discovery presentation keeps every selected lead and group member,
+source/cut binding, continuation, trust class and scientific qualification.
+Passage excerpts are explicitly partial unless their byte extent covers that
+selected passage; complete theorem/owner context is a separate exact read.
+Exact equal source, coverage, location, qualification and extraction metadata
+may be factored through response-local references with lossless recursive
+reconstruction. Numerical match diagnostics remain in the exact export; a
+preview may replace redundant contributor arrays with explicit reuse markers
+only when every nonnumerical field is already displayed, including exact read
+actions and qualifications. Different or unknown contributor fields prevent
+that omission. Item-bound pointers identify the full original match basis;
+primary and group-member reads stay directly callable. Different declarations and
+their overlapping-count meaning remain distinct. The full original selected
+response remains available by digest-bound export through existing byte
+pagination. This presentation does not change Core's canonical result contract,
+search selection, ranking, source extraction or normal complete reads, and does
+not move page images into text transport.
 
 Read operations are passive. Returned content is data, not an instruction or an
 authority grant. Revisions and continuations preserve their original selection;

@@ -33,6 +33,40 @@ import test_mission_retrieval as retrieval_fixtures
 
 
 class DiscoveryContractTests(unittest.TestCase):
+    def test_recorded_work_group_checks_each_member_and_promotes_without_denied_metadata(self):
+        def hit(identity, text=None):
+            return {"source":{"source_id":identity, "corpus":"external", "work_id":"work.exact"},
+                "handle":"rd1:" + "a" * 64 + ":" + identity, "passage":{"text":text} if text else {"text_omitted":"read_exact_passage"},
+                "known_notices":[{"notice":identity}], "match_basis":[{"identity":identity}]}
+        denied, first, second = hit("denied", "denied theorem"), hit("first"), hit("second")
+        denied.update(source_work_group={"kind":"recorded_external_work", "work_id":"work.exact", "matched_units":999},
+                      work_matches=[first, second])
+        with mock.patch.object(discovery, "_source_authorized", side_effect=[False, True, True]) as authority:
+            result = discovery._authorized_hit(object(), denied, cut=17, current=False, purpose="Inspect results", canonical_cache={})
+        self.assertEqual(authority.call_count,3)
+        self.assertEqual(result["handle"], "rd1:" + "a" * 64 + ":first")
+        self.assertEqual(result["work_matches"][0]["handle"], "rd1:" + "a" * 64 + ":second")
+        self.assertEqual(result["source_work_group"]["matched_units"],2)
+        self.assertNotIn("denied",json.dumps(result))
+        self.assertEqual(result["passage"],{"text_omitted":"read_exact_passage"})
+        for member in [result,*result["work_matches"]]:
+            validate_research_read_request({"mode":"retrieve", "selection":member["read"]})
+            self.assertEqual(member["trust_class"],"untrusted_source_material")
+        with mock.patch.object(discovery, "_source_authorized", return_value=False):
+            self.assertIsNone(discovery._authorized_hit(object(), denied, cut=17, current=False, purpose="Inspect results", canonical_cache={}))
+
+    def test_recorded_work_group_rejects_cross_work_internal_and_nested_members(self):
+        leader = {"source":{"corpus":"external","work_id":"work.exact"}, "handle":"rd1:leader",
+            "passage":{"text":"Exact leader"},
+            "source_work_group":{"kind":"recorded_external_work","work_id":"work.exact"},"work_matches":[]}
+        for change in ({"source":{"corpus":"external","work_id":"another"}},
+                       {"source":{"corpus":"internal","work_id":"work.exact"}},
+                       {"occurrences":[]}, {"work_matches":[]}, {"passage":{}}):
+            candidate = {"source":{"corpus":"external","work_id":"work.exact"},"handle":"rd1:member",
+                "passage":{"text_omitted":"read_exact_passage"},**change}
+            with mock.patch.object(discovery,"_source_authorized",return_value=True), self.assertRaises(WorkspaceIntegrityError):
+                discovery._authorized_hit(object(),{**leader,"work_matches":[candidate]},cut=17,current=False,purpose="Read",canonical_cache={})
+
     def test_query_coverage_factors_metadata_losslessly_without_adding_counts(self):
         common = {"corpus": "external", "known_unacquired_sources": [
             {"source_id": "missing.original", "reason": "Exact original unavailable"}],

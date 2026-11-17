@@ -26,6 +26,7 @@ const SEMANTIC_RETENTION_BYTES: usize = 128 * 1024 * 1024;
 pub(super) struct SemanticResult {
     pub ranked: Vec<(i64, Value)>,
     pub occurrences: HashMap<i64, Vec<i64>>,
+    pub work_groups: HashMap<i64, Vec<(i64, Value)>>,
     pub represented: usize,
     pub indexed: i64,
     pub candidate_scope: Value,
@@ -106,6 +107,7 @@ pub(super) struct SourceSelection {
     pub records: HashSet<String>,
     pub pools: HashMap<String, usize>,
     pub indexed: i64,
+    pub excluded: HashSet<i64>,
 }
 
 pub(super) struct SignatureRow {
@@ -329,7 +331,7 @@ impl SearchCache {
             return Ok((current.clone(), true));
         }
         let sql = format!(
-            "SELECT s.record_id,(SELECT COUNT(*) FROM passages p WHERE p.record_id=s.record_id),s.corpus,json_extract(s.manifest,'$.original.kind') FROM sources s WHERE {}",
+            "SELECT s.record_id,(SELECT COUNT(*) FROM passages p WHERE p.record_id=s.record_id),s.corpus,json_extract(s.manifest,'$.original.kind'),json_extract(s.manifest,'$.metadata.canonical_record.authority_digest') FROM sources s WHERE {}",
             selection.predicate
         );
         let mut statement = engine.db.prepare(&sql, &selection.args)?;
@@ -340,15 +342,35 @@ impl SearchCache {
             records.insert(row[0].text()?.to_owned());
             pools.insert(
                 row[0].text()?.to_owned(),
-                super::ranking::pool(row[2].text()?, row[3].text().ok()),
+                super::ranking::pool(
+                    row[2].text()?,
+                    row[3].text().ok(),
+                    row[4].text().is_ok_and(|v| !v.is_empty()),
+                ),
             );
             indexed += row[1].integer()?;
+        }
+        let excluded =
+            crate::source_fidelity::excluded_passage_ids(&engine.db, selection.snapshot)?;
+        // Sparse exact defects, not a scan/JSON parse over millions of healthy
+        // passages. Counts use only exclusions within this source selection.
+        for id in &excluded {
+            let row = engine
+                .db
+                .rows("SELECT record_id FROM passages WHERE id=?", &[(*id).into()])?;
+            if row
+                .first()
+                .is_some_and(|r| r[0].text().is_ok_and(|v| records.contains(v)))
+            {
+                indexed -= 1;
+            }
         }
         let result = Arc::new(SourceSelection {
             key,
             records,
             pools,
             indexed,
+            excluded,
         });
         *slot = Some(result.clone());
         Ok((result, false))
@@ -469,6 +491,7 @@ mod tests {
         SemanticResult {
             ranked: vec![(7, json!([{"channel":"joint_ranking","score":0.7}]))],
             occurrences: HashMap::new(),
+            work_groups: HashMap::new(),
             represented: 1,
             indexed: 1,
             candidate_scope: json!({"fixture":true}),

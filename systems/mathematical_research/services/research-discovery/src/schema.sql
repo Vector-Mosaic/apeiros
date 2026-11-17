@@ -28,6 +28,16 @@ CREATE TABLE IF NOT EXISTS source_current (
  current INTEGER NOT NULL CHECK(current IN (0,1)),
  PRIMARY KEY(source_id,project_commit,generation)
 );
+-- Derived lookup of exact representation defects in source_state.notices.
+-- The state generation owns these entries; this table is not another authority.
+CREATE TABLE IF NOT EXISTS source_passage_fidelity (
+ source_id TEXT NOT NULL,
+ generation INTEGER NOT NULL,
+ passage_id TEXT NOT NULL,
+ text_sha256 TEXT NOT NULL,
+ PRIMARY KEY(source_id,generation,passage_id,text_sha256),
+ FOREIGN KEY(source_id,generation) REFERENCES source_state(source_id,generation)
+);
 CREATE TABLE IF NOT EXISTS passages (
  id INTEGER PRIMARY KEY,
  record_id TEXT NOT NULL REFERENCES sources(record_id),

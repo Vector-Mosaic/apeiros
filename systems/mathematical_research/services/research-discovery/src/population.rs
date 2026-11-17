@@ -15,7 +15,7 @@ fn coverage_meaning(scope: &str) -> Result<&'static str> {
             "Latest extraction of each exact external original/version at the selected generation; not all retained extractions or any internal corpus. Existing vectors are reused only for identical text and recipe.",
         ),
         INTERNAL_SCOPE => Ok(
-            "All admitted complete internal v2 source projections at the selected index generation, using the latest usable extraction of each immutable scientific source revision. Distinct retained scientific revisions remain selected; this is not current-head-only coverage or per-caller read authorization. External and older derived extraction texts are excluded. Existing vectors are reused only for identical text and recipe.",
+            "All admitted complete internal v2/v3 source projections at the selected index generation, using the latest usable extraction of each immutable scientific source revision. Distinct retained scientific revisions remain selected; this is not current-head-only coverage or per-caller read authorization. External and older derived extraction texts are excluded. Existing vectors are reused only for identical text and recipe.",
         ),
         _ => Err(Error::new(
             "invalid_request",
@@ -135,7 +135,7 @@ impl Engine {
                     let m: Value = serde_json::from_str(manifest[0][0].text()?)?;
                     let keep = if scope == INTERNAL_SCOPE {
                         let extraction = &m["metadata"]["discovery_extraction"];
-                        if extraction["recipe"] != "core-authorized-semantic-units-v2"
+                        if !matches!(extraction["recipe"].as_str(), Some("core-authorized-semantic-units-v2" | "core-authorized-linked-semantic-units-v3"))
                             || extraction["complete"] != true
                             || !m["availability"].as_str().is_some_and(source_available)
                         {

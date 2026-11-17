@@ -329,7 +329,7 @@ fn profile_changes_reject_before_inference_and_text_stays_independent() {
 }
 
 #[test]
-fn fragments_remain_exact_and_separate_source_revisions_do_not_collapse() {
+fn fragments_remain_exact_and_grouped_source_revisions_remain_individually_readable() {
     let mut f = Fixture::new();
     f.configure(8);
     let pieces = vec![
@@ -355,16 +355,18 @@ fn fragments_remain_exact_and_separate_source_revisions_do_not_collapse() {
     let mut request = query();
     request["candidate_limit"] = json!(8);
     let result = f.engine.execute(request).unwrap();
-    assert_eq!(result["items"].as_array().unwrap().len(), 2);
-    assert_ne!(
-        result["items"][0]["record_id"],
-        result["items"][1]["record_id"]
-    );
-    // Independent source revisions remain two results, but identical complete
-    // model inputs need only be scored once for each fragment.
+    assert_eq!(result["items"].as_array().unwrap().len(), 1);
+    let leader = &result["items"][0];
+    assert_eq!(leader["source_work_group"]["matched_units"], 2);
+    let mut members = vec![leader.clone()];
+    members.extend(leader["work_matches"].as_array().unwrap().iter().cloned());
+    assert_ne!(members[0]["record_id"], members[1]["record_id"]);
+    // Exact revisions share a presentation group, not a mathematical identity.
+    // Identical complete model inputs need scoring once for each fragment.
     assert_eq!(f.requests()[0]["texts"].as_array().unwrap().len(), 2);
-    for hit in result["items"].as_array().unwrap() {
-        assert_eq!(hit["passage"]["text"], "decisive second half");
+    for hit in &members {
+        let exact = f.engine.execute(hit["read"].clone()).unwrap();
+        assert_eq!(exact["passage"]["text"], "decisive second half");
         assert_eq!(
             hit["match_basis"][1]["scored_representations"]
                 .as_array()
@@ -1015,4 +1017,465 @@ fn zero_retention_recomputes_without_invalidating_the_bound_continuation() {
     assert_eq!(cache["hit"], false);
     assert_eq!(cache["retained_payload_bytes"], 0);
     assert_eq!(cache["retention_limit_bytes"], 0);
+}
+
+#[test]
+fn canonical_records_keep_admission_when_history_fills_both_candidate_limits() {
+    let mut f = Fixture::new(); // One joint-ranked item per provenance pool.
+    for revision in 1..=3 {
+        f.ingest(
+            internal_source(
+                "history",
+                revision,
+                &format!("Related history result {revision}"),
+            ),
+            [1.0, 0.0],
+        );
+    }
+    let mut canonical = internal_source(
+        "canonical-lemma",
+        1,
+        "decisive canonical mathematical conditions",
+    );
+    canonical["original"]["meaning"] =
+        json!("exact_authenticated_canonical_record_not_mission_authored_state");
+    canonical["metadata"]["source_family"] = json!("canonical.claims");
+    canonical["metadata"]["canonical_record"] = json!({"family":"claims","identity":"lemma",
+        "json_pointer":"/claims/0","authority_digest":"a".repeat(64)});
+    f.ingest(canonical, [0.6, 0.8]);
+    let mut request = internal_query();
+    request["candidate_limit"] = json!(1);
+    let mut legacy = request.clone();
+    legacy["ranking_profile"] = json!("legacy_cosine_v1");
+    let old = f.engine.execute(legacy).unwrap();
+    assert_eq!(old["items"].as_array().unwrap().len(), 1);
+    assert_eq!(old["items"][0]["source"]["work_id"], "history");
+
+    let result = f.engine.execute(request.clone()).unwrap();
+    assert_eq!(result["items"].as_array().unwrap().len(), 2);
+    assert_eq!(result["items"][0]["source"]["work_id"], "canonical-lemma");
+    assert_eq!(
+        result["items"][0]["match_basis"][0]["pool"],
+        "canonical_records"
+    );
+    assert_eq!(result["items"][1]["source"]["work_id"], "history");
+    let pools = result["timings"]["joint_ranking"]["pools"]
+        .as_array()
+        .unwrap();
+    for name in ["internal_research", "canonical_records"] {
+        let pool = pools.iter().find(|p| p["pool"] == name).unwrap();
+        assert_eq!(pool["joint_ranked_items"], 1);
+    }
+    assert_eq!(f.requests()[0]["texts"].as_array().unwrap().len(), 2);
+    // Provenance admission does not bypass the caller's exact source narrowing.
+    request["source_ids"] = json!(["history-1"]);
+    let narrowed = f.engine.execute(request).unwrap();
+    assert_eq!(narrowed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(narrowed["items"][0]["source_id"], "history-1");
+}
+
+const LINKED_RECIPE: &str = "core-authorized-linked-semantic-units-v3";
+
+fn linked_internal_source(work: &str, revision: u64, condition: &str, split: bool) -> Value {
+    let mut value = internal_source(work, revision, "unused");
+    let context = json!({"owner_context":{"restrictions":[condition]}}).to_string();
+    let entry =
+        json!({"authored_entry":{"treatments":{"bridge":{"account":"A decisive local bound"}}}})
+            .to_string();
+    let context_digest = sha256(context.as_bytes());
+    let mut passages = Vec::new();
+    for (unit, role, body) in [(0, "owner_context", context), (1, "authored_entry", entry)] {
+        let digest = sha256(body.as_bytes());
+        // These ASCII fixture bodies permit a split through a JSON token. A
+        // correct complete-unit read must join exact fragments, not parse each.
+        let parts = if split {
+            vec![&body[..body.len() / 2], &body[body.len() / 2..]]
+        } else {
+            vec![body.as_str()]
+        };
+        let mut offset = 0;
+        for (fragment, text) in parts.iter().enumerate() {
+            let mut location = json!({"json_pointer":if unit==0 {""} else {"/treatments/bridge"},
+                "semantic_unit":unit,"semantic_unit_sha256":digest,"unit_role":role,
+                "fragment_index":fragment,"fragment_count":parts.len(),
+                "unit_utf8_start":offset,"unit_utf8_end":offset+text.len()});
+            let mut qualifications = Vec::new();
+            if split {
+                qualifications
+                    .push("fragment_of_complete_authored_unit_read_full_record_before_reliance");
+            }
+            if unit == 1 {
+                location["owner_context_ref"] =
+                    json!({"semantic_unit":0,"semantic_unit_sha256":context_digest});
+                qualifications.push("linked_owner_context_required_before_mathematical_reliance");
+            } else {
+                qualifications.push("shared_owner_context_not_a_standalone_authored_result");
+            }
+            let mut p = passage(
+                &format!("unit-{unit}-part-{fragment}"),
+                passages.len() as i64,
+                text,
+                "semantic_owner_projection",
+                location,
+            );
+            p["extraction_recipe"] = json!(LINKED_RECIPE);
+            p["qualifications"] = json!(qualifications);
+            passages.push(p);
+            offset += text.len();
+        }
+    }
+    value["metadata"]["discovery_extraction"] = json!({"recipe":LINKED_RECIPE,"complete":true,
+        "source_projection_sha256":value["original"]["sha256"]});
+    value["passages"] = json!(passages);
+    value
+}
+
+#[test]
+fn linked_entries_expose_all_exact_context_fragments_without_repeating_them_in_model_inputs() {
+    let mut f = Fixture::new();
+    f.configure(8);
+    let original = linked_internal_source(
+        "linked-context",
+        1,
+        "Only fixed degree; absolute integrability is required.",
+        true,
+    );
+    f.ingest(original.clone(), [1.0, 0.0]);
+    let mut request = internal_query();
+    request["candidate_limit"] = json!(8);
+    let result = f.engine.execute(request).unwrap();
+    assert_eq!(result["items"].as_array().unwrap().len(), 2);
+    let hit = result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["passage"]["location"]["unit_role"] == "authored_entry")
+        .unwrap();
+    let contexts = hit["owner_context_reads"].as_array().unwrap();
+    assert_eq!(contexts.len(), 2);
+    let mut context = String::new();
+    for (fragment, navigation) in contexts.iter().enumerate() {
+        assert_eq!(navigation["location"]["fragment_index"], fragment);
+        assert!(navigation.get("text").is_none());
+        let read = f.engine.execute(navigation["read"].clone()).unwrap();
+        assert_eq!(read["record_id"], hit["record_id"]);
+        assert_eq!(read["source"]["original"], original["original"]);
+        context.push_str(read["passage"]["text"].as_str().unwrap());
+    }
+    assert_eq!(
+        sha256(context.as_bytes()),
+        hit["passage"]["location"]["owner_context_ref"]["semantic_unit_sha256"]
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&context).unwrap()["owner_context"]["restrictions"][0],
+        "Only fixed degree; absolute integrability is required."
+    );
+    let representations = hit["match_basis"][1]["representations"].as_array().unwrap();
+    assert_eq!(representations.len(), 2);
+    let mut entry = String::new();
+    for representation in representations {
+        let read = f
+            .engine
+            .execute(json!({"operation":"read","handle":representation["handle"]}))
+            .unwrap();
+        assert_eq!(read["owner_context_reads"], hit["owner_context_reads"]);
+        entry.push_str(read["passage"]["text"].as_str().unwrap());
+    }
+    assert_eq!(
+        serde_json::from_str::<Value>(&entry).unwrap()["authored_entry"]["treatments"]["bridge"]["account"],
+        "A decisive local bound"
+    );
+    let documents = f.requests()[0]["texts"].as_array().unwrap().clone();
+    assert_eq!(documents.len(), 4);
+    for part in original["passages"].as_array().unwrap() {
+        assert_eq!(
+            documents
+                .iter()
+                .filter(|text| text
+                    .as_str()
+                    .unwrap()
+                    .ends_with(part["text"].as_str().unwrap()))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn linked_entries_fail_explicitly_when_enclosing_context_is_missing_or_incomplete() {
+    for defect in [
+        "missing_reference",
+        "missing_context",
+        "wrong_digest",
+        "incomplete_fragments",
+    ] {
+        let mut f = Fixture::new();
+        f.configure(8);
+        let mut source =
+            linked_internal_source("broken-context", 1, "Do not infer uniformity.", false);
+        match defect {
+            "missing_reference" => {
+                source["passages"][1]["location"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("owner_context_ref");
+            }
+            "missing_context" => {
+                source["passages"].as_array_mut().unwrap().remove(0);
+            }
+            "wrong_digest" => {
+                source["passages"][1]["location"]["owner_context_ref"]["semantic_unit_sha256"] =
+                    json!(sha256(b"another context"));
+            }
+            "incomplete_fragments" => {
+                source["passages"][0]["location"]["fragment_count"] = json!(2);
+            }
+            _ => unreachable!(),
+        }
+        f.ingest(source, [1.0, 0.0]);
+        let mut request = internal_query();
+        request["candidate_limit"] = json!(8);
+        assert_eq!(
+            f.engine.execute(request).unwrap_err().code,
+            "index_corrupt",
+            "{defect}"
+        );
+    }
+}
+
+#[test]
+fn equal_entries_reuse_computation_but_different_enclosing_conditions_keep_distinct_scope() {
+    let mut f = Fixture::new();
+    f.configure(8);
+    for (revision, condition) in [
+        (1, "Fixed degree only"),
+        (2, "Uniform in degree"),
+        (3, "Fixed degree only"),
+    ] {
+        f.ingest(
+            linked_internal_source("context", revision, condition, false),
+            [1.0, 0.0],
+        );
+    }
+    let mut request = internal_query();
+    request["candidate_limit"] = json!(8);
+    let result = f.engine.execute(request).unwrap();
+    let entries: Vec<_> = result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["passage"]["location"]["unit_role"] == "authored_entry")
+        .collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["passage"]["text"], entries[1]["passage"]["text"]);
+    assert_ne!(
+        entries[0]["passage"]["location"]["owner_context_ref"],
+        entries[1]["passage"]["location"]["owner_context_ref"]
+    );
+    let repeated = entries
+        .iter()
+        .find(|item| item.get("occurrences").is_some())
+        .unwrap();
+    assert_eq!(repeated["occurrences"].as_array().unwrap().len(), 2);
+    for occurrence in repeated["occurrences"].as_array().unwrap() {
+        let exact = f.engine.execute(occurrence["read"].clone()).unwrap();
+        let owner = f
+            .engine
+            .execute(exact["owner_context_reads"][0]["read"].clone())
+            .unwrap();
+        assert_eq!(owner["record_id"], occurrence["record_id"]);
+        assert!(
+            owner["passage"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Fixed degree only")
+        );
+    }
+    // Two context texts plus one repeated entry text; this shares numerical
+    // work without sharing the independent conditions needed for reliance.
+    assert_eq!(f.requests()[0]["texts"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn external_work_paging_retains_distinct_members_and_never_infers_shared_work_identity() {
+    let mut f = Fixture::new();
+    f.configure(16);
+    for (id, work, bodies) in [
+        (
+            "paper-primary",
+            Some("recorded-work"),
+            vec![
+                "decisive first theorem",
+                "A different theorem with a stronger hypothesis",
+            ],
+        ),
+        (
+            "paper-version",
+            Some("recorded-work"),
+            vec!["A corrected theorem with a restricted domain"],
+        ),
+        (
+            "independent",
+            Some("independent-work"),
+            vec!["decisive first theorem"],
+        ),
+        (
+            "case-distinct",
+            Some("Recorded-Work"),
+            vec!["decisive first theorem"],
+        ),
+        ("unidentified-a", None, vec!["decisive first theorem"]),
+        ("unidentified-b", None, vec!["decisive first theorem"]),
+    ] {
+        let mut value = source(
+            id,
+            "acquired_publication",
+            bodies
+                .iter()
+                .enumerate()
+                .map(|(n, body)| {
+                    passage(
+                        &format!("theorem-{n}"),
+                        n as i64,
+                        body,
+                        "source_text",
+                        json!({"page":n+1}),
+                    )
+                })
+                .collect(),
+        );
+        value["title"] = json!("The same bibliographic title");
+        if let Some(work) = work {
+            value["work_id"] = json!(work);
+        } else {
+            value.as_object_mut().unwrap().remove("work_id");
+        }
+        f.ingest(value, [1.0, 0.0]);
+    }
+    let mut request = query();
+    request["candidate_limit"] = json!(16);
+    request["limit"] = json!(1);
+    let first = f.engine.execute(request.clone()).unwrap();
+    assert_eq!(first["items"].as_array().unwrap().len(), 1);
+    let group = &first["items"][0];
+    assert_eq!(group["source_work_group"]["work_id"], "recorded-work");
+    assert_eq!(group["source_work_group"]["matched_units"], 3);
+    assert_eq!(group["work_matches"].as_array().unwrap().len(), 2);
+    assert_eq!(first["next_offset"], 1);
+    let mut members = vec![group.clone()];
+    members.extend(group["work_matches"].as_array().unwrap().iter().cloned());
+    let mut read_bodies = Vec::new();
+    for (index, member) in members.iter().enumerate() {
+        assert_eq!(member["read"]["snapshot"], first["snapshot"]);
+        assert_eq!(member["read"]["index_id"], first["index_id"]);
+        if index > 0 {
+            assert!(member["passage"].get("text").is_none());
+            assert_eq!(member["passage"]["text_omitted"], "read_exact_passage");
+        }
+        let read = f.engine.execute(member["read"].clone()).unwrap();
+        assert_eq!(read["record_id"], member["record_id"]);
+        assert_eq!(read["source"]["work_id"], "recorded-work");
+        read_bodies.push(read["passage"]["text"].as_str().unwrap().to_owned());
+    }
+    read_bodies.sort();
+    assert_eq!(
+        read_bodies,
+        vec![
+            "A corrected theorem with a restricted domain",
+            "A different theorem with a stronger hypothesis",
+            "decisive first theorem"
+        ]
+    );
+    let mut next = pinned(request, &first);
+    next["offset"] = first["next_offset"].clone();
+    next["limit"] = json!(20);
+    let next = f.engine.execute(next).unwrap();
+    assert_eq!(next["items"].as_array().unwrap().len(), 4);
+    assert!(
+        next["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item.get("source_work_group").is_none())
+    );
+    assert!(next["next_offset"].is_null());
+    assert_eq!(f.calls("rerank"), 1);
+    assert_eq!(next["timings"]["semantic_result_cache"]["hit"], true);
+}
+
+#[test]
+fn cached_work_group_promotes_a_visible_member_after_distinct_security_and_fidelity_changes() {
+    let mut f = Fixture::new();
+    f.configure(8);
+    for (id, body) in [
+        ("withheld", "decisive first result"),
+        ("defective", "An extracted theorem with a lost hypothesis"),
+        ("remaining", "A separately valid conditional result"),
+    ] {
+        let mut value = source(
+            id,
+            "acquired_publication",
+            vec![passage("p", 0, body, "source_text", json!({}))],
+        );
+        value["work_id"] = json!("one-recorded-work");
+        f.ingest(value, [1.0, 0.0]);
+    }
+    let mut request = query();
+    request["candidate_limit"] = json!(8);
+    let before = f.engine.execute(request.clone()).unwrap();
+    let group = &before["items"][0];
+    assert_eq!(group["source_id"], "withheld");
+    assert_eq!(group["source_work_group"]["matched_units"], 3);
+    let defective = group["work_matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["source_id"] == "defective")
+        .unwrap();
+    let defective_handle = defective["handle"].clone();
+    let defect = json!({"kind":"derived_representation_defect","schema":"rh.source_fidelity_notice.v1",
+        "record_id":defective["record_id"],"passage_id":"p",
+        "text_sha256":sha256(b"An extracted theorem with a lost hypothesis"),"effect":"exclude_discovery",
+        "reason":"An explicit source hypothesis is missing from the derived passage.",
+        "evidence":["fixture exact original comparison"],"checked_by":"fixture","checked_at":"2026-11-17"});
+    f.engine.execute(json!({"operation":"set_source_state","source_id":"withheld","availability":"quarantined","notices":[]})).unwrap();
+    f.engine.execute(json!({"operation":"set_source_state","source_id":"defective","availability":"available","notices":[defect]})).unwrap();
+    let after = f.engine.execute(pinned(request, &before)).unwrap();
+    assert_eq!(after["timings"]["semantic_result_cache"]["hit"], true);
+    assert_eq!(f.calls("rerank"), 1);
+    assert_eq!(after["items"].as_array().unwrap().len(), 1);
+    let remaining = &after["items"][0];
+    assert_eq!(remaining["source_id"], "remaining");
+    assert_eq!(remaining["source_work_group"]["matched_units"], 1);
+    assert!(remaining["work_matches"].as_array().unwrap().is_empty());
+    assert!(
+        !remaining
+            .to_string()
+            .contains(group["handle"].as_str().unwrap())
+    );
+    assert!(
+        !remaining
+            .to_string()
+            .contains(defective_handle.as_str().unwrap())
+    );
+    let selected = f.engine.execute(remaining["read"].clone()).unwrap();
+    assert_eq!(
+        selected["passage"]["text"],
+        "A separately valid conditional result"
+    );
+    // The defect removes a discovery lead, not the exact retained evidence.
+    let historical = f
+        .engine
+        .execute(
+            json!({"operation":"read","handle":defective_handle,"snapshot":before["snapshot"]}),
+        )
+        .unwrap();
+    assert_eq!(
+        historical["passage"]["text"],
+        "An extracted theorem with a lost hypothesis"
+    );
+    assert_eq!(
+        historical["known_notices"][0]["kind"],
+        "derived_representation_defect"
+    );
 }

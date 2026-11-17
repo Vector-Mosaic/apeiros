@@ -220,6 +220,28 @@ A result has `index_id`, `snapshot`, `recipe_id`, `items`, `next_offset`,
 current security is separately rechecked before delivery, so a later quarantine
 cannot expose stale text or shift pagination past unrelated results.
 
+`set_source_state` also accepts a precisely reviewed
+`derived_representation_defect` notice. Its closed shape is
+`{kind,schema,record_id,passage_id,text_sha256,effect,reason,evidence,checked_by,checked_at}`,
+with schema `rh.source_fidelity_notice.v1` and effect `exclude_discovery`.
+`record_id` and `text_sha256` are lowercase SHA-256 values; the existing exact
+passage must belong to the selected source and match that digest. `evidence`
+is a nonempty array of source references and `reason` states the observed
+fidelity defect. Preserve the complete existing notice array and availability
+when adding a notice. A notice is not an automatic theorem-falsity decision.
+
+The source-state transaction maintains an additive sparse
+`source_passage_fidelity` projection. Writable administrative open initializes
+or backfills that projection from existing notices without changing source or
+vector generations; perform it before selecting new readonly readers on an old
+index. The latest notice state at the candidate snapshot excludes exact matching
+passages before candidate limits. Current notice checks also suppress those
+passages from cached/pinned discovery delivery without shifting offsets. Valid
+siblings and corrected bytes are not excluded. Exact reads remain available
+with the current notice, and neither original bytes nor historical records are
+rewritten. Explicit notice removal changes fresh discovery, while earlier
+notice state remains part of pinned candidate selection.
+
 Known relation notices include `target_resolution`, observed against the current
 index separately from the pinned search generation. When the target identity has
 one original byte identity and a readable indexed extraction, its resolution
@@ -470,6 +492,8 @@ holdout partitions; only each need's query and declared scope reach retrieval.
 Assessor source leads and criteria are not query expansion. The legacy control
 explicitly selects `legacy_cosine_v1`; the stronger arm uses its separately
 pinned ranking profile. Discovery text search is not an arm of this comparison.
+One profile is also supported when checking changed retrieval against adequately
+retained baseline evidence; the runner need not repeat an unchanged control arm.
 
 The runner alternates arm order, atomically saves complete request/response and
 timing evidence per case, and freezes observed profiles. SIGTERM/SIGINT finish

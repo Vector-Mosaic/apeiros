@@ -16,7 +16,8 @@ from .json_support import canonical_json_bytes
 from .research_model import deep_thaw
 from .workspace_store import WorkspaceIntegrityError
 
-RECIPE = "core-authorized-semantic-units-v2"
+RECIPE = "core-authorized-linked-semantic-units-v3"
+PREVIOUS_RECIPE = "core-authorized-semantic-units-v2"
 LEGACY_RECIPE = "core-authorized-text-utf8-contiguous-v1"
 
 
@@ -106,12 +107,13 @@ def canonical_source_document(service: Any, source: Mapping[str, Any], *, cut: i
     raise WorkspaceIntegrityError("canonical discovery selected record is absent from its exact authority")
 
 
-def _authored_units(document: Any, kind: str) -> list[tuple[str, Any]]:
-    """Separate authored entries while retaining their inherited restrictions.
+def _authored_units(document: Any, kind: str) -> list[tuple[str, Any, str]]:
+    """Separate authored entries and their exact shared enclosing context.
 
-    All other fields stay in the unit's context. Empty collections and unknown
-    fields remain in the complete record. No summaries or mathematical inferences
-    are generated. A proof edge is not promoted to a standalone theorem.
+    All other fields are retained once as a linked context unit. Entry reads must
+    resolve that context before reliance; this projection does not promote a
+    proof edge or a treatment to an independent theorem. No fields, restrictions
+    or unknown future content are discarded and no summaries are generated.
     """
     collections = {
         "context": ("treatments",),
@@ -119,20 +121,20 @@ def _authored_units(document: Any, kind: str) -> list[tuple[str, Any]]:
         "candidate": ("argument_edges", "argument_steps"),
     }.get(kind, ())
     if not isinstance(document, dict):
-        return [("", document)]
+        return [("", document, "complete_record")]
     selected = {key: document[key] for key in collections if isinstance(document.get(key), (dict, list)) and document[key]}
     if not selected:
-        return [("", document)]
+        return [("", document, "complete_record")]
     navigation = {"exposed_treatments": document["exposed_treatments"]} if kind == "context" and "exposed_treatments" in document else {}
     context = {key: value for key, value in document.items() if key not in selected and key not in navigation}
-    result = []
+    result = [("", {"owner_context": context}, "owner_context")]
     for key, values in selected.items():
         entries = sorted(values.items()) if isinstance(values, dict) else enumerate(values)
         for identity, value in entries:
             pointer = "/" + pointer_part(key) + "/" + pointer_part(str(identity))
-            result.append((pointer, {"owner_context": context, "authored_entry": {key: {str(identity): value}}}))
+            result.append((pointer, {"authored_entry": {key: {str(identity): value}}}, "authored_entry"))
     for key, value in navigation.items():
-        result.append(("/" + pointer_part(key), {"owner_context": context, "authored_entry": {key: value}}))
+        result.append(("/" + pointer_part(key), {"authored_entry": {key: value}}, "navigation"))
     return result
 
 
@@ -140,12 +142,17 @@ def semantic_passages(document: Any, *, kind: str, representation: str) -> list[
     """Render faithful authored units, qualifying any oversized fragments.
 
     Exact original JSON remains an authenticated read, independently of this
-    readable whitespace projection. The unit digest covers all included context
-    and restrictions, so equal fragments of changed arguments cannot coalesce.
+    readable whitespace projection. Unit bytes and linked enclosing-context bytes
+    have independent digests. Equal text can reuse its vector, but the context
+    digest remains in its scope to prevent coalescing changed qualifications.
     """
     passages = []
-    for unit_index, (pointer, unit) in enumerate(_authored_units(document, kind)):
+    units = _authored_units(document, kind)
+    context_digest = None
+    for unit_index, (pointer, unit, role) in enumerate(units):
         raw = json.dumps(unit, ensure_ascii=False, allow_nan=False, sort_keys=True, indent=2).encode("utf-8")
+        if role == "owner_context":
+            context_digest = digest(raw)
         chunks = []
         start = 0
         while start < len(raw):
@@ -159,11 +166,19 @@ def semantic_passages(document: Any, *, kind: str, representation: str) -> list[
             chunks.append((start, end))
             start = end
         for fragment, (start, end) in enumerate(chunks):
+            location = {"json_pointer": pointer, "semantic_unit": unit_index,
+                "semantic_unit_sha256": digest(raw), "unit_role": role,
+                "fragment_index": fragment, "fragment_count": len(chunks),
+                "unit_utf8_start": start, "unit_utf8_end": end}
+            qualifications = (["fragment_of_complete_authored_unit_read_full_record_before_reliance"] if len(chunks) > 1 else [])
+            if role in ("authored_entry", "navigation"):
+                location["owner_context_ref"] = {"semantic_unit": 0, "semantic_unit_sha256": context_digest}
+                qualifications.append("linked_owner_context_required_before_mathematical_reliance")
+            elif role == "owner_context":
+                qualifications.append("shared_owner_context_not_a_standalone_authored_result")
             passages.append({"passage_id": f"unit-{unit_index}-part-{fragment}", "ordinal": len(passages),
                 "text": raw[start:end].decode("utf-8"), "representation": representation,
-                "location": {"json_pointer": pointer, "semantic_unit": unit_index,
-                    "semantic_unit_sha256": digest(raw), "fragment_index": fragment, "fragment_count": len(chunks),
-                    "unit_utf8_start": start, "unit_utf8_end": end},
+                "location": location,
                 "extraction_recipe": RECIPE,
-                "qualifications": (["fragment_of_complete_authored_unit_read_full_record_before_reliance"] if len(chunks) > 1 else [])})
+                "qualifications": qualifications})
     return passages

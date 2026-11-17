@@ -7,18 +7,18 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 pub(super) const LEGACY: &str = "legacy_cosine_v1";
-pub(super) const POOL_NAMES: [&str; 4] = [
+pub(super) const POOL_NAMES: [&str; 5] = [
     "internal_research",
     "acquired_publications",
     "dataset_records",
     "other_external",
+    "canonical_records",
 ];
-const INPUT_POLICY: &str =
-    "source-bound-theorem-representations-exact-occurrences-semantic-units-v3";
+const INPUT_POLICY: &str = "source-bound-linked-units-canonical-pool-work-groups-fidelity-v4";
 
-pub(super) fn pool(corpus: &str, kind: Option<&str>) -> usize {
+pub(super) fn pool(corpus: &str, kind: Option<&str>, canonical: bool) -> usize {
     if corpus == "internal" {
-        0
+        if canonical { 4 } else { 0 }
     } else if kind == Some("acquired_publication") {
         1
     } else if kind == Some("dataset") {
@@ -77,7 +77,7 @@ pub(super) fn select(
                     .and_then(Value::as_u64)
                     .unwrap_or(128) as usize;
                 let identity = json!({
-                    "procedure":"provenance_pools_exact_occurrences_semantic_units_joint_ranking_v3",
+                    "procedure":"provenance_pools_linked_units_work_groups_joint_ranking_v4",
                     "reranker_recipe_id":recipe,"input_policy":INPUT_POLICY,
                     "signature_candidates_per_pool":selection.candidates,
                     "joint_ranked_items_per_pool":candidates_per_pool,
@@ -134,13 +134,14 @@ impl Engine {
         candidates: &[(i64, f64)],
     ) -> Result<Ranked> {
         let started = Instant::now();
+        let (selected_sources, _) = self.search_cache.sources(self, selection)?;
         let mut metadata = HashMap::new();
         // Read only candidate metadata, not thousands of full text bodies. The
         // bound here is SQLite parameter batching, not retrieval truncation.
         for chunk in candidates.chunks(256) {
             let marks = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT p.id,p.record_id,p.passage_id,p.representation,json_extract(p.descriptor,'$.location.theorem_id'),json_extract(p.descriptor,'$.location.record_passage_id'),s.corpus,json_extract(s.manifest,'$.original.kind'),json_extract(p.descriptor,'$.location.semantic_unit'),json_extract(p.descriptor,'$.location.semantic_unit_sha256'),json_extract(p.descriptor,'$.extraction_recipe') FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE p.id IN ({marks})"
+                "SELECT p.id,p.record_id,p.passage_id,p.representation,json_extract(p.descriptor,'$.location.theorem_id'),json_extract(p.descriptor,'$.location.record_passage_id'),s.corpus,json_extract(s.manifest,'$.original.kind'),json_extract(p.descriptor,'$.location.semantic_unit'),json_extract(p.descriptor,'$.location.semantic_unit_sha256'),json_extract(p.descriptor,'$.extraction_recipe'),json_extract(s.manifest,'$.metadata.canonical_record.authority_digest') FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE p.id IN ({marks})"
             );
             let args = chunk.iter().map(|(id, _)| (*id).into()).collect::<Vec<_>>();
             for row in self.db.rows(&sql, &args)? {
@@ -148,7 +149,11 @@ impl Engine {
                 let record = row[1].text()?.to_owned();
                 let passage = row[2].text()?.to_owned();
                 let representation = row[3].text()?;
-                let pool = pool(row[6].text()?, row[7].text().ok());
+                let pool = pool(
+                    row[6].text()?,
+                    row[7].text().ok(),
+                    row[11].text().is_ok_and(|v| !v.is_empty()),
+                );
                 let (group_kind, group) = if pool == 2
                     && matches!(
                         representation,
@@ -157,8 +162,8 @@ impl Engine {
                     && row[4].text().is_ok_and(|v| !v.is_empty())
                 {
                     ("dataset_theorem", row[4].text()?.to_owned())
-                } else if pool == 0
-                    && row[10].text().ok() == Some("core-authorized-semantic-units-v2")
+                } else if matches!(pool, 0 | 4)
+                    && super::units::recognized(row[10].text().ok())
                     && row[8].integer().is_ok_and(|unit| unit >= 0)
                     && row[9].text().is_ok_and(|digest| !digest.is_empty())
                 {
@@ -236,7 +241,7 @@ impl Engine {
                 "semantic_unit" => {
                     let unit: Value = serde_json::from_str(&seed.group)?;
                     (
-                        "json_extract(p.descriptor,'$.extraction_recipe')='core-authorized-semantic-units-v2' AND json_extract(p.descriptor,'$.location.semantic_unit')=? AND json_extract(p.descriptor,'$.location.semantic_unit_sha256')=? AND p.representation=?",
+                        "json_extract(p.descriptor,'$.extraction_recipe') IN ('core-authorized-semantic-units-v2','core-authorized-linked-semantic-units-v3') AND json_extract(p.descriptor,'$.location.semantic_unit')=? AND json_extract(p.descriptor,'$.location.semantic_unit_sha256')=? AND p.representation=?",
                         vec![
                             seed.record.clone().into(),
                             unit[0].as_i64().unwrap().into(),
@@ -260,6 +265,9 @@ impl Engine {
             let mut title = String::new();
             for row in rows {
                 let id = row[0].integer()?;
+                if selected_sources.excluded.contains(&id) {
+                    continue;
+                }
                 let descriptor: Value = serde_json::from_str(row[1].text()?)?;
                 let passage_id = crate::text(&descriptor, "passage_id")?;
                 let kind = crate::text(&descriptor, "representation")?;

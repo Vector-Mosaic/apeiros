@@ -24,6 +24,7 @@ impl OccurrenceIndex {
         // Only internal revision occurrences use this projection. Independent
         // external works and their existing statement/description grouping keep
         // their separate identities. Read metadata/digests, never whole bodies.
+        let (selected_sources, _) = engine.search_cache.sources(engine, selection)?;
         let sql = format!(
             "SELECT p.id,p.text_sha256,p.representation,json_extract(p.descriptor,'$.qualifications'),json_extract(p.descriptor,'$.location'),s.record_id,s.manifest,s.source_commit,s.generation,json_extract(p.descriptor,'$.extraction_recipe') FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE ({}) AND s.corpus='internal'",
             selection.predicate
@@ -33,6 +34,9 @@ impl OccurrenceIndex {
         let mut groups: HashMap<String, Vec<(i64, i64, i64)>> = HashMap::new();
         let mut units: HashMap<String, Vec<i64>> = HashMap::new();
         while let Some(row) = rows.next()? {
+            if selected_sources.excluded.contains(&row[0].integer()?) {
+                continue;
+            }
             if crate::STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(Error::new(
                     "operation_interrupted",
@@ -72,7 +76,7 @@ impl OccurrenceIndex {
             let fragmented = location["fragment_count"].as_u64().is_some_and(|n| n > 1);
             let unit_digest = location["semantic_unit_sha256"].as_str();
             if fragmented
-                && row[9].text().ok() == Some("core-authorized-semantic-units-v2")
+                && super::units::recognized(row[9].text().ok())
                 && let Some(unit) = location["semantic_unit"].as_u64()
                 && let Some(digest) = unit_digest.filter(|digest| !digest.is_empty())
             {
@@ -99,7 +103,8 @@ impl OccurrenceIndex {
                     row[1].text()?,
                     row[2].text()?,
                     qualifications,
-                    if fragmented { unit_digest } else { None }
+                    if fragmented { unit_digest } else { None },
+                    location.get("owner_context_ref")
                 ])
                 .to_string()
                 .as_bytes(),

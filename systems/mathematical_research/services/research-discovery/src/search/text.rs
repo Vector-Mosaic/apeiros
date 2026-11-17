@@ -342,6 +342,7 @@ impl Engine {
         raw: &str,
     ) -> Result<TextResult> {
         let query = Query::new(request, raw)?;
+        let excluded = crate::source_fidelity::excluded_passage_ids(&self.db, selection.snapshot)?;
         let fts = query.fts();
         let (sql, args) = match &fts {
             Some(value) => (
@@ -361,6 +362,9 @@ impl Engine {
         let mut matched = 0usize;
         while let Some(row) = rows.next()? {
             let id = row[0].integer()?;
+            if excluded.contains(&id) {
+                continue;
+            }
             let record = row[1].text()?;
             let allowed = if let Some(allowed) = sources.get(record) {
                 *allowed

@@ -23,7 +23,7 @@ from .json_support import canonical_json_bytes
 from .mission_retrieval import _exact_read, _owner
 from .research_model import deep_thaw
 from .workspace_store import RawCaptureArtifactUnavailableError, WorkspaceIntegrityError
-from .discovery_semantic import (RECIPE, LEGACY_RECIPE, canonical_records, canonical_handle, semantic_passages)
+from .discovery_semantic import (RECIPE, PREVIOUS_RECIPE, LEGACY_RECIPE, canonical_records, canonical_handle, semantic_passages)
 
 SCHEMA = "mathematical_research.internal_discovery_feed.v2"
 LEGACY_SCHEMA = "mathematical_research.internal_discovery_feed.v1"
@@ -286,14 +286,16 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
         with service._store.direct_recovery_read_scope():
             observed = _scope(service, service._store.read_observation_cut())
             identity = {key: observed[key] for key in ("project_id", "mission_id", "root_identity")}
-            if upgrade_recipe_from not in (None, LEGACY_RECIPE):
+            if upgrade_recipe_from not in (None, LEGACY_RECIPE, PREVIOUS_RECIPE):
                 raise ValueError("unsupported discovery feed recipe transition")
-            if (state is not None and state.get("schema_version") == LEGACY_SCHEMA
-                and state.get("recipe") == LEGACY_RECIPE and upgrade_recipe_from == LEGACY_RECIPE):
+            if (state is not None and upgrade_recipe_from is not None
+                and state.get("recipe") == upgrade_recipe_from
+                and (state.get("schema_version"), upgrade_recipe_from) in
+                    ((LEGACY_SCHEMA, LEGACY_RECIPE), (SCHEMA, PREVIOUS_RECIPE))):
                 if state.get("identity") != identity or state.get("index_id") != index_id:
                     raise ValueError("feed state belongs to another source incarnation or extraction recipe")
                 if state.get("run") is not None or state.get("completed_binding") is None:
-                    raise ValueError("finish the retained legacy feed before upgrading its extraction recipe")
+                    raise ValueError("finish the retained feed before upgrading its extraction recipe")
                 completed = state["completed_binding"]
                 if _scope(service, service._store.read_observation_cut(cut_project_commit=completed["project_commit"])) != completed:
                     raise WorkspaceIntegrityError("feed completed source cut changed")
@@ -301,7 +303,8 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
                 # explicit upgrade enumerates existing scientific revisions into
                 # a new derived recipe; it does not reset the index or vectors.
                 state["prior_extraction"] = {key: deep_thaw(state[key]) for key in
-                    ("schema_version", "recipe", "completed_binding", "sources_processed", "pages_committed")}
+                    ("schema_version", "recipe", "completed_binding", "sources_processed", "pages_committed",
+                     "canonical", "prior_extraction") if key in state}
                 state.update(schema_version=SCHEMA, recipe=RECIPE,
                     run={"binding": observed, "phase": "owners", "after": None})
             if state is not None and (state.get("schema_version") != SCHEMA or state.get("identity") != identity
@@ -355,15 +358,24 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
             canonical_complete = None
             if run["phase"] == "canonical":
                 previous = state.get("canonical")
-                if previous is not None and previous["authority_digest"] == run["binding"]["canonical_authority_digest"]:
+                same_authority = previous is not None and previous["authority_digest"] == run["binding"]["canonical_authority_digest"]
+                if same_authority and previous.get("recipe") == RECIPE:
                     canonical_complete = previous
                 else:
                     authority, records = canonical_records(service, authority_digest=run["binding"]["canonical_authority_digest"])
+                    # Re-extraction changes the derived recipe, not the exact
+                    # record's original authenticated availability cut.
+                    availability_binding = previous["availability_binding"] if same_authority else run["binding"]
+                    if (_scope(service, service._store.read_observation_cut(
+                            cut_project_commit=availability_binding["project_commit"])) != availability_binding
+                        or availability_binding["canonical_authority_digest"] != run["binding"]["canonical_authority_digest"]
+                        or availability_binding["project_commit"] > cut):
+                        raise WorkspaceIntegrityError("canonical discovery availability binding changed")
                     after = run["after"]
                     if type(after) is not int or not 0 <= after <= len(records):
                         raise WorkspaceIntegrityError("canonical discovery feed cursor is invalid")
                     for record in records[after:after + page_size]:
-                        source = source_from_canonical_record(service, record, authority=authority, binding=run["binding"])
+                        source = source_from_canonical_record(service, record, authority=authority, binding=availability_binding)
                         sources.append(source)
                         membership.append({"operation": "set_source_current", "source_id": source["source_id"],
                             "project_commit": cut, "current": True})
@@ -371,11 +383,13 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
                         next_run = {**run, "after": after + page_size}
                     else:
                         canonical_complete = {"authority_digest": run["binding"]["canonical_authority_digest"],
-                            "availability_binding": run["binding"], "record_count": len(records),
-                            "source_ids": [source_identity(run["binding"], canonical_handle(run["binding"]["canonical_authority_digest"], r["family"], r["identity"])) for r in records]}
+                            "availability_binding": availability_binding, "record_count": len(records), "recipe": RECIPE,
+                            "source_ids": [source_identity(availability_binding, canonical_handle(run["binding"]["canonical_authority_digest"], r["family"], r["identity"])) for r in records]}
                         if previous is not None:
+                            current_ids = set(canonical_complete["source_ids"])
                             membership.extend({"operation": "set_source_current", "source_id": source_id,
-                                "project_commit": cut, "current": False} for source_id in previous["source_ids"])
+                                "project_commit": cut, "current": False} for source_id in previous["source_ids"]
+                                if source_id not in current_ids)
             for selector in unique.values():
                 source = source_from_selector(service, selector, cut=cut)
                 if source is None:
@@ -447,7 +461,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--progress-log", type=Path)
     parser.add_argument("--page-size", type=int, default=64)
     parser.add_argument("--max-pages", type=int)
-    parser.add_argument("--upgrade-recipe-from", choices=(LEGACY_RECIPE,))
+    parser.add_argument("--upgrade-recipe-from", choices=(LEGACY_RECIPE, PREVIOUS_RECIPE))
     parser.add_argument("--format", choices=("text", "json"), default="text")
     args = parser.parse_args(argv)
     usage = {"tool": "research_core.discovery_feed", "source_reads": "authenticated Core readers; no writer",
@@ -457,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
              "native_runtime": "The executing source release selects its installed native descriptor and qualified compatibility; canonical-root remains the independent scientific byte root. Uninstalled staging source retains its explicit admitted native binding.",
              "signals": "SIGINT/SIGTERM stop between acknowledged operations; durable exact page replays idempotently",
              "recovery": "rerun identical source/index/state binding; changed source incarnation or index identity refuses resume",
-             "recipe_upgrade": "Select --upgrade-recipe-from " + LEGACY_RECIPE + " only for a completed legacy checkpoint; retains original sources/vectors and resumably adds v2 projections and authenticated canonical records",
+             "recipe_upgrade": "Select --upgrade-recipe-from with the exact completed prior recipe (" + LEGACY_RECIPE + " or " + PREVIOUS_RECIPE + "); retains checkpoint history, original sources/vectors and canonical availability cuts while resumably adding " + RECIPE + " projections. An unfinished prior feed must finish before transition.",
              "qualification": "signal latency and corpus-scale duration require actual staging evidence; this contract does not claim them"}
     if args.operation == "usage":
         print(json.dumps(usage, indent=2))
