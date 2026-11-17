@@ -541,15 +541,15 @@ context. The pinned native runtime restores its context reference and world-stat
 baseline on recovery; its retained-context differences do not emit that ordinary
 developer-configuration override.
 
-The native model-switch owner supplies the retained-path announcement: a changed
-model identity produces a separate developer `<model_switch>` message stating
-that the earlier model differs and carrying the complete current catalog model
-instructions. Actual model/provider/effort bindings remain separately checked;
-the message does not itself enumerate those selectors, and an effort-only change
-does not trigger a model-switch message. Qualification must verify
-the complete first-resumed payload and preserved history and custody, rather than
-equating a configured Host clarification with model-visible delivery. That
-model-identity announcement remains the native model-switch owner's behavior.
+Native Codex owns the message announcing the active model on a retained
+thread. Its representation is version-specific. The selected 0.153.4 runtime
+uses a developer `<model_switch>` message on model changes. The 0.169.0
+candidate's incremental path uses `<model_instructions>`, identifying the
+current model and adding full model-derived base instructions when their
+rendered hash changes. An identity change can use the same instruction bytes
+already in the retained window. Qualification observes what reached the next
+request and what it retained, together with model/provider/effort and custody.
+The explicit RH policy input remains the owner for effort and helper changes.
 
 [Private operational or separate-project material omitted.]
 

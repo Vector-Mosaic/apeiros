@@ -508,7 +508,7 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
   try {
     progress.phase = 'native_config'
     await fs.promises.writeFile(path.join(config.codexHome, 'config.toml'), [
-      'model = "gpt-6-astra"', 'model_provider = "openai"', 'cli_auth_credentials_store = "file"',
+      'model = ' + JSON.stringify(config.expectedModel), 'model_provider = "openai"', 'cli_auth_credentials_store = "file"',
       'project_root_markers = []', `openai_base_url = "http://127.0.0.1:${address.port}/v1"`, '',
     ].join('\n'), { flag: 'wx', mode: 0o600 })
     // Core launches the real child using this isolated process environment. The

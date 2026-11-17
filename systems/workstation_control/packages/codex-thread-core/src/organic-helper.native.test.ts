@@ -20,8 +20,8 @@ import type { ManagedParticipantMaterializedIdentity, ManagedParticipantRequest,
 
 type Wire = Record<string, any>
 type ProviderCall = { threadId: string; sequence: number; body: Wire; response: http.ServerResponse; answered: boolean }
-const MODEL = 'gpt-6-astra'
-const CATALOG = 'systems/workstation_control/services/rh-mission-host/assets/codex-model-catalog.0.153.4.json'
+const MODEL = 'gpt-6.2-astra'
+const CATALOG = 'systems/workstation_control/services/rh-mission-host/assets/codex-model-catalog.0.169.0.json'
 const ROOT_MARKER = 'ORGANIC_HELPER_BOUNDARY_ROOT'
 const CHILD_MARKER = 'ORGANIC_HELPER_BOUNDARY_CHILD'
 const PROBE = 'rh_mission_research_read'
@@ -287,7 +287,7 @@ test('actual boundary gives organic helpers inherited Ultra and separate held na
     homeChanged = true
     boundary = new ObservedBoundary(native, workspace, {
       restartOnUnexpectedExit: false,
-      goalPolicy: { permissionProfileId: 'organic-helper-fixture', expectedCliVersion: '0.153.4',
+      goalPolicy: { permissionProfileId: 'organic-helper-fixture', expectedCliVersion: '0.169.0',
         expectedModelProvider: 'openai', expectedModel: MODEL, reasoningEffort: 'ultra', organicHelperReasoningEffort: 'ultra',
         modelCatalogPath: catalog, appServerCwd, protectedRoot: codexHome,
         readOnlyRoots: [repo, path.dirname(native)], networkAccess: false },

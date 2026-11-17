@@ -56,6 +56,8 @@ struct Workflow {
     resources_released: bool,
     continuation_ref: Option<String>,
     resume: Option<Resume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    independent_successor: Option<Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,9 +84,9 @@ impl Default for State {
 }
 impl State {
     fn fenced(&self) -> bool {
-        self.workflows
-            .values()
-            .any(|w| !matches!(w.state.as_str(), "resumed" | "rejected"))
+        self.workflows.values().any(|w| {
+            w.independent_successor.is_none() && !matches!(w.state.as_str(), "resumed" | "rejected")
+        })
     }
 }
 
@@ -194,6 +196,64 @@ impl Lifecycle {
         embedding_capacity::lifetime(&self.capacity, id)
             .map_err(|_| failure("Exact capacity lifetime could not be read"))
     }
+    // The caller holds the numerical mutex from selection through recording its
+    // successor. A concurrently selected automatic resume has first ownership.
+    pub(super) fn productive_predecessor(&self) -> Result<Option<String>> {
+        let state = self.state.lock().map_err(|_| unavailable())?;
+        let mut held = state.workflows.iter().filter(|(_, w)| {
+            w.independent_successor.is_none() && !matches!(w.state.as_str(), "resumed" | "rejected")
+        });
+        let Some((id, workflow)) = held.next() else {
+            return Ok(None);
+        };
+        if held.next().is_some()
+            || workflow.state != "released"
+            || workflow.resume.is_some()
+            || !workflow.resources_released
+            || !workflow.processes_stopped
+            || !self
+                .lifetime(Some(id))?
+                .is_some_and(|v| v["phase"] == "released")
+            || !self
+                .lifetime(None)?
+                .is_some_and(|v| matches!(v["phase"].as_str(), Some("released" | "not_admitted")))
+        {
+            return Ok(None);
+        }
+        Ok(Some(id.clone()))
+    }
+    pub(super) fn observe_productive_successor(
+        &self,
+        id: &str,
+        successful_request: bool,
+    ) -> Result<()> {
+        let Some(next) = self.lifetime(None)?.filter(|v| {
+            v["productive_successor_of"] == id && v["allocation_id"] != id && v["phase"] == "active"
+        }) else {
+            return if successful_request {
+                Err(failure(
+                    "Productive request lacks its exact admitted native successor",
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        let w = state
+            .workflows
+            .get_mut(id)
+            .ok_or_else(|| failure("Original release missing"))?;
+        if w.state != "released" || w.resume.is_some() || w.independent_successor.is_some() {
+            return Err(failure(
+                "Original release ownership changed during productive demand",
+            ));
+        }
+        w.independent_successor = Some(
+            json!({"origin":"productive_request","attempt_id":next["attempt_id"],
+            "allocation_id":next["allocation_id"],"owner_ref":next["owner_ref"],"state":"started"}),
+        );
+        self.save(&mut state)
+    }
     fn inspect(&self, shared: &Shared, request: &Value, state: &State) -> Result<Value> {
         let id = request["allocation_id"]
             .as_str()
@@ -211,11 +271,18 @@ impl Lifecycle {
             && binding["phase"] == "active"
             && !state.fenced()
             && workflow.is_none();
-        let resume_eligible = state.warm_intent
-            && workflow.is_some_and(|w| {
-                w.state == "released" && w.resume.is_none() && w.resources_released
-            });
         let idle = shared.runtime.try_lock().is_ok();
+        let resume_eligible = idle
+            && state.warm_intent
+            && current
+                .as_ref()
+                .is_some_and(|v| v["phase"] == "released" || v["phase"] == "not_admitted")
+            && workflow.is_some_and(|w| {
+                w.state == "released"
+                    && w.resume.is_none()
+                    && w.resources_released
+                    && w.independent_successor.is_none()
+            });
         let pressure = workflow.map(|w| {
             json!({"request_id":w.request_id,"origin":"capacity_pressure",
             "state":w.state,"effect_started":w.effect_started,"retry_eligible":false,
@@ -232,7 +299,7 @@ impl Lifecycle {
             "resume_eligible":resume_eligible,"reclaimable_idle":release_eligible && idle && self.warm.load(Ordering::SeqCst),
             "qualification_refs":[self.config.qualification_ref],"limitation":state.limitation,
             "pressure_request":pressure,"original_attempt_state":if binding["phase"] == "released" {if workflow.is_some() {"paused"} else {"completed"}} else {"running"},
-            "independent_successor":null}))
+            "independent_successor":workflow.and_then(|w| w.independent_successor.as_ref())}))
     }
     fn control(&self, shared: &Shared, request: Value) -> Result<Value> {
         let action = request["action"].as_str().unwrap_or("");
@@ -313,6 +380,7 @@ impl Lifecycle {
                     resources_released: false,
                     continuation_ref: None,
                     resume: None,
+                    independent_successor: None,
                 },
             );
         } else {
@@ -735,6 +803,7 @@ mod tests {
                 resources_released: false,
                 continuation_ref: None,
                 resume: None,
+                independent_successor: None,
             },
         );
         for phase in ["accepted", "saving", "released", "failed"] {
@@ -810,12 +879,12 @@ for line in sys.stdin:
  r=json.loads(line); op=r['operation']
  value={'status':'ok','id':r['id'],'recipe_id':'1'*64,'dimensions':2,'model_loaded':current is not None}
  if op=='describe': value['supported_vector_encodings']=['json','f32-le-base64']
- if op=='prewarm':
+ if op=='prewarm' or 'productive_successor_of' in r:
   if not current:
    n=int((root/'generation').read_text())+1 if (root/'generation').exists() else 1; (root/'generation').write_text(str(n)); suffix=str(n)*32
    current='rh-fixture-'+suffix
    request={'allocation_id':current,'owner_ref':'fixture/stage','operation_id':'fixture-embedding','attempt_id':suffix}
-   save(root/(current+'.json'),{'schema':'rh-embedding-capacity-v1','allocation_id':current,'unit':current+'.service','step_id':'inference-'+suffix,'boot_id':'fixture','configuration_ref':'fixture','capacity_instance':'fixture','request':request,'phase':'active','launch_attempted':True})
+   save(root/(current+'.json'),{'schema':'rh-embedding-capacity-v1','allocation_id':current,'unit':current+'.service','step_id':'inference-'+suffix,'boot_id':'fixture','configuration_ref':'fixture','capacity_instance':'fixture','request':request,'phase':'active','launch_attempted':True,'productive_successor_of':r.get('productive_successor_of')})
    save(root/'current.json',{'allocation_id':current})
   value.update(model_loaded=True,prewarm_state='warm')
  if op=='embed':
@@ -961,7 +1030,10 @@ print(json.dumps({'ok':True,'data':{'source':source,'cursor':{'source':source,'r
         );
         wait_for(|| life.state.lock().unwrap().workflows[id].state == "released");
         assert_eq!(
-            call(&mut peer, query.clone())["error"]["code"],
+            call(
+                &mut peer,
+                json!({"id":"still-idle","operation":"prewarm","recipe_id":"1".repeat(64),"dimensions":2})
+            )["error"]["code"],
             "embedding_pressure_deferred"
         );
         let observed = life.control(&shared, inspect.clone()).unwrap();
@@ -971,13 +1043,45 @@ print(json.dumps({'ok':True,'data':{'source':source,'cursor':{'source':source,'r
             "pressure_request_id":"a".repeat(32),"expected_attempt":original["attempt_id"],"expected_control_revision":observed["control_revision"]});
         life.control(&shared, resume).unwrap();
         wait_for(|| !life.held());
-        assert_eq!(call(&mut peer, query)["vectors"], json!([[1.0, 0.0]]));
+        assert_eq!(
+            call(&mut peer, query.clone())["vectors"],
+            json!([[1.0, 0.0]])
+        );
         let observed = life.control(&shared, inspect).unwrap();
         assert_eq!(observed["pressure_request"]["state"], "resumed");
         assert_ne!(
             observed["pressure_request"]["resume"]["successor"]["allocation_id"],
             id
         );
+        let next = life.lifetime(None).unwrap().unwrap();
+        let next_id = next["allocation_id"].as_str().unwrap();
+        let inspect_next =
+            json!({"action":"inspect","allocation_id":next_id,"owner_ref":"fixture/stage"});
+        let obs = life.control(&shared, inspect_next.clone()).unwrap();
+        life.control(&shared,json!({"action":"request_release","allocation_id":next_id,"owner_ref":"fixture/stage",
+            "request_id":"c".repeat(32),"expected_attempt":next["attempt_id"],"expected_control_revision":obs["control_revision"]})).unwrap();
+        wait_for(|| life.state.lock().unwrap().workflows[next_id].state == "released");
+        let before_demand = life.control(&shared, inspect_next.clone()).unwrap();
+        assert_eq!(before_demand["resume_eligible"], true);
+        let mut forged = query.clone();
+        forged["productive_successor_of"] = json!(next_id);
+        assert_eq!(call(&mut peer, forged)["error"]["code"], "invalid_request");
+        assert_eq!(call(&mut peer, query)["vectors"], json!([[1.0, 0.0]]));
+        let obs = life.control(&shared, inspect_next.clone()).unwrap();
+        assert_eq!(obs["pressure_request"]["state"], "released");
+        assert!(obs["pressure_request"]["resume"].is_null());
+        assert_eq!(obs["resume_eligible"], false);
+        assert_eq!(obs["independent_successor"]["origin"], "productive_request");
+        assert_eq!(
+            obs["independent_successor"]["allocation_id"],
+            life.lifetime(None).unwrap().unwrap()["allocation_id"]
+        );
+        assert_ne!(obs["independent_successor"]["allocation_id"], next_id);
+        assert!(!life.held());
+        assert!(!Lifecycle::open(&lifecycle_config).unwrap().held());
+        assert!(life.control(&shared,json!({"action":"request_resume","allocation_id":next_id,"owner_ref":"fixture/stage",
+            "request_id":"d".repeat(32),"pressure_request_id":"c".repeat(32),"expected_attempt":next["attempt_id"],
+            "expected_control_revision":before_demand["control_revision"]})).is_err());
         STOP.store(true, Ordering::Relaxed);
         drop(peer);
         drop(second);

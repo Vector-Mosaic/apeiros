@@ -42,11 +42,11 @@ import type {
 import { managedRegistrationAdmissionReady } from './managed-participant.js'
 import { prepareNativeCoreFixture, type NativeCoreFixture } from './managed-participant-core-fixture.js'
 
-const MODEL = 'gpt-6-astra'
+const MODEL = 'gpt-6.2-astra'
 const CONTINUATION_MODEL = 'rh-fixture-synthetic-continuation-model'
 const HISTORICAL_MODEL_POLICY = 'Your current account, model and actual available resources are unchanged.'
-const CLI_VERSION = '0.153.4'
-const CATALOG = 'systems/workstation_control/services/rh-mission-host/assets/codex-model-catalog.0.153.4.json'
+const CLI_VERSION = '0.169.0'
+const CATALOG = 'systems/workstation_control/services/rh-mission-host/assets/codex-model-catalog.0.169.0.json'
 const PROBE_TOOL = 'managed_fixture_probe'
 const COMMAND_SOURCE = '/bin/sh ./command-probe.sh'
 const CELL_CALL = 'helper-background-runtime'
@@ -468,19 +468,19 @@ test('native managed roots retain commands while another Goal continues and pers
     assert.ok(pinnedModel.supported_reasoning_levels.some((level: WireObject) => level.effort === 'xhigh'))
     const expectedPinnedWireEffort = 'xhigh'
     const catalogSha256 = createHash('sha256').update(catalogBytes).digest('hex')
-    // Pinned get_model_instructions returns this entire template: there are no
-    // personality variables, and supplying model_catalog_json preserves optional
-    // update-plan instructions. ModelSwitchMessage renders one developer input_text
-    // verbatim; configuration overrides alone do not establish retained-history
-    // delivery of our custom clarification.
+    // The pinned incremental window keeps the original developer prefix. A
+    // model-name change alone does not resend identical instructions. Give
+    // the alias different instructions to exercise actual content replacement.
     const modelMessages = object(pinnedModel.model_messages)
     assert.equal(modelMessages.instructions_variables == null || Object.keys(modelMessages.instructions_variables).length === 0, true)
     assert.equal(typeof modelMessages.instructions_template, 'string')
     assert.equal(modelMessages.instructions_template.includes('{{ personality }}'), false)
-    const expectedModelSwitch = '<model_switch>\nThe user was previously using a different model. '
-      + 'Please continue the conversation according to the following instructions:\n\n'
-      + modelMessages.instructions_template + '\n</model_switch>'
-    const expectedModelSwitchSha256 = createHash('sha256').update(expectedModelSwitch).digest('hex')
+    assert.equal(pinnedModel.base_instructions, modelMessages.instructions_template)
+    const fixtureInstructionSuffix = '\n\nThis synthetic continuation uses the updated fixture model instructions.'
+    const expectedModelInstructions = `<model_instructions>\nThe current model is ${CONTINUATION_MODEL}.\n`
+      + 'The following instructions replace the previous base instructions:\n\n'
+      + modelMessages.instructions_template + fixtureInstructionSuffix + '\n</model_instructions>'
+    const expectedInstructionsSha256 = createHash('sha256').update(expectedModelInstructions).digest('hex')
     // Native catalogs contain exact i64 values beyond JavaScript's integer
     // precision. Use this fixture's existing Python boundary to preserve all
     // numeric values while adding only the synthetic alias; never round-trip
@@ -489,17 +489,19 @@ test('native managed roots retain commands while another Goal continues and pers
 import copy, json, sys
 with open(sys.argv[1], encoding='utf-8') as source:
     catalog = json.load(source)
-model, alias = sys.argv[2:]
+model, alias, instruction_suffix = sys.argv[2:]
 assert model != alias and isinstance(catalog['models'], list)
 original = [item for item in catalog['models'] if item['slug'] == model]
 assert len(original) == 1 and not any(item['slug'] == alias for item in catalog['models'])
 continuation = copy.deepcopy(original[0])
 continuation.update(slug=alias, display_name='Synthetic native continuation fixture',
     description='Private loopback protocol fixture; not an available provider model.')
+continuation['base_instructions'] += instruction_suffix
+continuation['model_messages']['instructions_template'] += instruction_suffix
 catalog['models'].append(continuation)
 sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     separators=(',', ':')).encode('utf-8'))
-`, catalog, MODEL, CONTINUATION_MODEL], { stdio: ['ignore', 'pipe', 'pipe'] })
+`, catalog, MODEL, CONTINUATION_MODEL, fixtureInstructionSuffix], { stdio: ['ignore', 'pipe', 'pipe'] })
     const continuationCatalogRoot = path.join(root, 'synthetic-continuation-model')
     fs.mkdirSync(continuationCatalogRoot, { mode: 0o700 })
     const continuationCatalog = path.join(continuationCatalogRoot, 'model-catalog.json')
@@ -611,11 +613,24 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
             writeResponse(response, message('investigation-independent-final'), `${participant.label}-${sequence}`)
             return
           }
-          // Both independent roots must be running before this actual command
-          // starts. Its first wait leaves time to steer/hold before another
-          // model request could be admitted, without a provider-side fake turn.
+          // Both independent roots must be running before this actual command starts.
           await participant.providerGate.promise
           writeResponse(response, commandCall(participant), `${participant.label}-${sequence}`)
+          return
+        }
+        if (participant.label === 'role1' && sequence === 4) {
+          // A steer yields the active exec wrapper in 0.169 while its cell and
+          // shell continue running. This request is admitted before parking.
+          assert.equal(phase, 'active_tool_wait_input')
+          assert.ok(body.input.some((item: WireObject) => item.role === 'user' &&
+            Array.isArray(item.content) && item.content.some((part: WireObject) => part.text === STEER.text)))
+          const output = outputFor(body, 'role1-command', 'custom_tool_call_output')
+          const cellId = /^Script running with cell ID ([^\r\n]+)\r?\n/m.exec(output)?.[1]
+          assert.ok(cellId, 'steering did not yield the running command cell')
+          participant.codeModeCellId = cellId
+          writeResponse(response, { type: 'function_call', namespace: 'functions', name: 'wait',
+            call_id: 'role1-command-wait', arguments: JSON.stringify({ cell_id: cellId, yield_time_ms: 120000 }) },
+          `role1-${sequence}`)
           return
         }
         if (participant.label === 'investigation') {
@@ -657,26 +672,29 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
           const currentPolicyIndex = developerMessages.indexOf(continuation.runtimePolicyText)
           assert.equal(developerMessages.slice(currentPolicyIndex + 1).some((text: string) => text.startsWith('<rh_current_runtime_policy>')), false,
             'an older policy follows the current policy in resumed context')
-          const modelSwitchMessages = developerMessages.filter((text: string) =>
-            text.trim().startsWith('<model_switch>') && text.trim().endsWith('</model_switch>'))
-          const completeModelSwitchItems = developerItems.filter((item: WireObject) =>
+          const modelInstructionItems = developerItems.filter((item: WireObject) =>
+            Array.isArray(item.content) && item.content.some((part: WireObject) =>
+              part.type === 'input_text' && part.text.startsWith('<model_instructions>')))
+          const completeReplacementItems = modelInstructionItems.filter((item: WireObject) =>
             Array.isArray(item.content) && item.content.length === 1 &&
-            item.content[0].type === 'input_text' && item.content[0].text === expectedModelSwitch)
+            item.content[0].text === expectedModelInstructions)
+          const originalPrefixIndex = developerMessages.indexOf(modelMessages.instructions_template)
           t.diagnostic(JSON.stringify({ phase: 'resumed_developer_policy',
             customClarificationPresent: developerText.includes(continuation.developerClarification),
             currentRuntimePolicyDelivered: developerMessages.includes(continuation.runtimePolicyText),
             resumedSequence: sequence,
             developerMessageCount: developerMessages.length,
-            separateDeveloperModelSwitchPresent: modelSwitchMessages.length > 0,
-            separateDeveloperModelSwitchCount: modelSwitchMessages.length,
-            completeCurrentModelInstructionsPresent: completeModelSwitchItems.length === 1,
-            completeCurrentModelInstructionsCount: completeModelSwitchItems.length,
-            expectedModelSwitchBytes: Buffer.byteLength(expectedModelSwitch), expectedModelSwitchSha256 }))
+            originalModelPrefixPresent: originalPrefixIndex !== -1,
+            developerModelUpdateCount: modelInstructionItems.length,
+            completeCurrentModelInstructionsCount: completeReplacementItems.length,
+            expectedModelUpdateBytes: Buffer.byteLength(expectedModelInstructions), expectedInstructionsSha256 }))
           if (sequence === 5) {
-            assert.equal(modelSwitchMessages.length, 1, 'model change did not produce one separate native developer message')
-            assert.equal(completeModelSwitchItems.length, 1,
+            assert.ok(originalPrefixIndex !== -1, 'resumed provider payload lost the original model instruction prefix')
+            assert.equal(modelInstructionItems.length, 1, 'model change did not produce one native model-instruction update')
+            assert.equal(completeReplacementItems.length, 1,
               'first resumed provider payload omitted the complete current model instructions at developer authority')
-          } else assert.ok(modelSwitchMessages.length <= 1, 'helper-only selection duplicated the native model-switch message')
+            assert.ok(originalPrefixIndex < developerItems.indexOf(completeReplacementItems[0]))
+          } else assert.ok(modelInstructionItems.length <= 1, 'helper-only selection duplicated the model instruction update')
           assert.equal(JSON.stringify(participant.request), continuation.originalRequestBytes,
             'model continuation mutated the original saved request')
           continuation.payloadVerified = true
@@ -852,9 +870,8 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
               participant.registrationAdmissionVerified = true
               if (commandProbe) {
                 participant.commandSourceVerified = true
-                // Keep this already admitted callback open until the owner has
-                // steered and parked. Native admission was released above; this
-                // gate prevents a new inference racing the parking assertion.
+                // The callback keeps the actual command cell alive across the
+                // steered exec yield and subsequent native wait until parking.
                 await participant.commandProbeRelease.promise
               }
             } catch (error) {
@@ -973,6 +990,11 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     assert.equal((await state(role1)).activeTurnId, before.activeTurnId)
     assert.equal(role1.boundary.methods.includes('turn/interrupt'), false)
     await heartbeatAdvances(role1)
+    await until(async () => (await state(role1)).control!.admittedToolCalls.some(call =>
+      call.handler === 'code_mode_wait' && call.callId === 'role1-command-wait' &&
+      call.turnId === before.activeTurnId && call.cellId === role1.codeModeCellId))
+    const role1RequestsBeforePark = role1.requests
+    assert.equal(role1RequestsBeforePark, 4)
 
     phase = 'noninterrupting_retirement'
     const parked = await role1.boundary.parkManagedParticipant(role1.identity!.threadId, 'operator_stop')
@@ -1003,7 +1025,7 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     })
     const held = await state(role1)
     assert.ok(held.control!.waitingInference > 0)
-    assert.equal(role1.requests, 3)
+    assert.equal(role1.requests, role1RequestsBeforePark)
     await heartbeatAdvances(role1)
     const command = held.commands.find(item => item.status === 'inProgress' && typeof item.processId === 'string')
     assert.ok(command && command.processId)
@@ -1097,7 +1119,7 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     assert.equal(fs.readFileSync(path.join(role1.workspace, 'command-completed'), 'utf8'), 'completed')
     assert.equal(fs.existsSync(path.join(role1.workspace, 'command-terminated')), false)
     assert.equal(fs.existsSync(path.join(role1.workspace, 'command-timeout')), false)
-    assert.equal(role1.requests, 3, 'command collection must not resume held cognition')
+    assert.equal(role1.requests, role1RequestsBeforePark, 'command collection must not resume held cognition')
     const nativeRows = await pages(role1)
     const inputs = nativeRows.filter(({ item }) => item.type === 'userMessage' && item.clientId === STEER.deliveryId)
     assert.equal(inputs.length, 1)
@@ -1348,7 +1370,7 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     assert.deepEqual((await pages(investigation)).slice(0, originalHistory.length), originalHistory)
     assert.equal(fs.readFileSync(catalog).equals(catalogBytes), true, 'fixture changed the original pinned model catalog')
     await investigation.boundary.assertRetainedUnarchived(originalIdentity.threadId)
-    t.diagnostic('The first resumed loopback payload selected the synthetic model with explicit catalog-mapped xhigh effort for selected Ultra, and carried the native developer model-switch message with complete current catalog instructions. The Host current runtime policy was delivered as an exact developer message before release. A subsequent helper-only Ultra-to-Max selection kept the same synthetic model, and another cold resume reconciled the original developer-policy locator without duplicate delivery; both actual first resumed provider payloads carried the current pair at developer authority. Original request bytes, history prefix, thread/execution identity and paused-to-held custody were retained. This is protocol evidence, not actual provider-account or future-model acceptance.')
+    t.diagnostic('The first resumed loopback payload selected the synthetic model with catalog-mapped xhigh for Ultra. Its retained developer prefix carried the original model instructions, followed by a native developer update naming the new model and delivering its complete changed instructions. The Host current runtime policy was delivered as an exact developer message before release. A subsequent helper-only Ultra-to-Max selection kept the same synthetic model, and another cold resume reconciled the original developer-policy locator without duplicate delivery; both first resumed provider payloads carried the current pair at developer authority. Original request bytes, history prefix, thread/execution identity and paused-to-held custody were retained. This is loopback protocol evidence.')
 
     phase = 'bounded_helper'
     const helper = create('helper')
@@ -1507,7 +1529,7 @@ sys.stdout.buffer.write(json.dumps(catalog, ensure_ascii=False, allow_nan=False,
     // further retired-Goal continuation; merely receiving pause is insufficient.
     assert.equal(safelyHeld(await state(role1)), true)
     assert.equal(safelyHeld(await state(investigation)), true)
-    assert.equal(role1.requests, 3)
+    assert.equal(role1.requests, role1RequestsBeforePark)
     assert.equal(investigation.requests, 7)
     phase = 'native_saved_calculation_delivery'
     // Exercise the real Host calculation owner at its native process/file boundary.
@@ -1776,7 +1798,7 @@ RH_NATIVE_SAVED_WORK
       (coreFixture ? 'Actual installed Core authorized exact native bindings, registration and delivery, transferred continuing ownership, denied retired control and preserved fresh-bridge readback. Fixed-program support remains fixture-authored; original Store/results retained.' : 'Core authorization/support are explicit fixture callbacks.'))
     checkProvider()
     passed = true
-    t.diagnostic('Real native 0.153.4: code-mode/Host registration lineage and original command source comparison during the admitted callback, independent continuing Goals, held cognition with live command heartbeat/custody, current owner polls, natural descendant settlement before retirement, paginated attributed input, bounded helper retaining a yielded pure-runtime cell through turn completion and durable receipt acknowledgement. Abrupt supervisor loss belongs to the separate native verifier; compaction and model understanding were not evaluated.')
+    t.diagnostic('Real native 0.169.0: code-mode/Host registration lineage and original command source comparison during the admitted callback, independent continuing Goals, held cognition with live command heartbeat/custody, current owner polls, natural descendant settlement before retirement, paginated attributed input, bounded helper retaining a yielded pure-runtime cell through turn completion and durable receipt acknowledgement. Abrupt supervisor loss belongs to the separate native verifier; compaction and model understanding were not evaluated.')
   } catch (error) {
     if (root) fs.writeFileSync(path.join(root, 'failure.json'), JSON.stringify({ phase, startupStep,
       name: error instanceof Error ? error.name : null,

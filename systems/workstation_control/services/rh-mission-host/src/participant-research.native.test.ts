@@ -1,6 +1,7 @@
 /** Actual current Participant Host/Core/native image transport, not a model
  * understanding evaluation. Run only on staging with RH_RESEARCH_NATIVE_CODEX,
- * RH_RESEARCH_PAGE_IMAGE_CASE and RH_RESEARCH_DISCOVERY_SOCKET. The case JSON
+ * RH_RESEARCH_PAGE_IMAGE_CASE, RH_RESEARCH_DISCOVERY_SOCKET and a staging
+ * RH_RESEARCH_NATIVE_FIXTURE_ROOT outside native temp roots or Git worktrees. The case JSON
  * contains selection/sourceId/sourceSha256/pageNumber/contextId/pngPath; its PNG
  * is an independently rendered exact page oracle, never supplied to the tool.
  */
@@ -103,14 +104,15 @@ test('current participant delivers exact original page through native and code m
     assert.equal(page.selection.page_number, page.pageNumber)
     const png = fs.readFileSync(page.pngPath)
     assert.ok(png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])))
-    root = fs.mkdtempSync('/tmp/rh-native-research-')
+    root = fs.mkdtempSync(path.join(requiredPath('RH_RESEARCH_NATIVE_FIXTURE_ROOT'), 'rh-native-research-'))
     const runtimeDir = path.join(root, 'runtime'), goalsRoot = path.join(root, 'goals'), codexHome = path.join(root, 'codex-home')
     for (const directory of [runtimeDir, goalsRoot, codexHome]) fs.mkdirSync(directory, { mode: 0o700 })
     const missionWorkspaceRoot = path.join(root, 'mission')
     const projectId = 'project.rh.native_research', missionId = `mission.image.${randomUUID()}`, releaseSha = 'a'.repeat(40)
     phase = 'seed'
     const seeded = spawnSync('/usr/bin/python3', [path.join(SOURCE_ROOT, 'systems/workstation_control/services/rh-mission-host/fixtures/native_research_delivery.py'),
-      SOURCE_ROOT, missionWorkspaceRoot, projectId, missionId, releaseSha, PINNED_MODEL], {
+      SOURCE_ROOT, missionWorkspaceRoot, projectId, missionId, releaseSha, PINNED_MODEL,
+      PINNED_REASONING_EFFORT, PINNED_REASONING_EFFORT], {
       cwd: SOURCE_ROOT, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024,
       env: { PATH: '/usr/bin:/bin', PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
     })

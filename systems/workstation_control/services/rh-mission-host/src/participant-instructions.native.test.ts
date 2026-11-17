@@ -28,14 +28,15 @@ import {
   type ManagedParticipantState,
   type ThreadGoal,
 } from '../../../packages/codex-thread-core/dist/index.js'
+import { readReleaseModelRuntimeProfile, RELEASE_CODEX_CLI_RELATIVE_PATH } from './config.js'
 import { effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { deliverParticipantRuntimePolicy, participantRuntimeHelperAuthorityText, participantRuntimePolicyText } from './participant-runtime-policy.js'
 import { ParticipantOperationCustody } from './participant-results.js'
 import { participantGoalObjective } from './participant-host.js'
 
-const MODEL = 'gpt-6-astra'
-const CLI_VERSION = '0.153.4'
-const CATALOG = 'systems/workstation_control/services/rh-mission-host/assets/codex-model-catalog.0.153.4.json'
+const MODEL = 'gpt-6.2-astra'
+const CLI_VERSION = '0.169.0'
+const CATALOG = 'systems/workstation_control/services/rh-mission-host/assets/codex-model-catalog.0.169.0.json'
 const INSTRUCTIONS = 'docs/systems/mathematical_research/Instructions'
 
 function object(value: unknown): Record<string, any> {
@@ -659,7 +660,10 @@ test('native held Role1 receives changed current instructions while preserving o
     await until(async () => {
       assertNoInferenceRequests()
       if (scriptedRequests !== 1) return false
-      const state = await longRecovered.boundary.readManagedParticipantState(longIdentity.threadId, t.signal)
+      // Native settles the held turn and its paginated history asynchronously.
+      // Require the park result and its custody observation at the same cut.
+      const parking = await longRecovered.boundary.parkManagedParticipant(longIdentity.threadId, 'operator_stop')
+      const state = parking.participant
       if (state.freshness === 'partial' && state.readErrors.length === 1 && state.readErrors[0]!.source === 'thread'
         && state.readErrors[0]!.reason === 'active managed thread and latest turn read do not establish one current turn') return false
       assert.equal(state.freshness, 'fresh')
@@ -673,12 +677,11 @@ test('native held Role1 receives changed current instructions while preserving o
       assert.deepEqual(state.commands, [])
       assert.equal(state.goal?.objective, carrier)
       assert.equal(state.goal?.status, 'paused')
-      return true
+      return parking.state === 'parked'
     })
     assert.deepEqual(activations, ['recover', 'resume'])
     assert.equal(longRecovered.boundary.methods.filter(method => method === 'thread/resume').length, 1)
     assert.equal(longRecovered.boundary.methods.includes('thread/inject_items'), false)
-    assert.equal((await longRecovered.boundary.parkManagedParticipant(longIdentity.threadId, 'operator_stop')).state, 'parked')
     assert.equal(await longRecovered.boundary.fixtureRolloutPath(longIdentity.threadId), longPath)
     await close(longRecovered)
     const afterActivation = fixtureContextSnapshot(longPath, codexHome, longIdentity.threadId, longContext)
@@ -749,6 +752,21 @@ class InstructionFamilyBoundary extends CodexAppServerBoundary {
     this.methods.push(method)
     return super.request(method, params, signal, phase)
   }
+
+  async originalRollout(threadId: string, codexHome: string, model: string, instructions: string): Promise<string> {
+    const reply = object(await this.request('thread/read', { threadId, includeTurns: false }))
+    const thread = object(object(reply.result ?? reply).thread)
+    assert.equal(thread.id, threadId)
+    const rollout = fs.realpathSync(thread.path)
+    const sessions = fs.realpathSync(path.join(codexHome, 'sessions'))
+    assert.ok(rollout.startsWith(sessions + path.sep))
+    const first = object(JSON.parse(fs.readFileSync(rollout, 'utf8').split('\n', 1)[0]!))
+    assert.equal(first.type, 'session_meta')
+    assert.equal(first.payload.id, threadId)
+    assert.deepEqual(first.payload.base_instructions.provenance, { type: 'model', model })
+    assert.equal(first.payload.base_instructions.text, instructions)
+    return rollout
+  }
 }
 
 function familyTool(call: FamilyProviderCall, name: string, args: Record<string, string>): Record<string, any> {
@@ -786,6 +804,23 @@ function answerFamily(call: FamilyProviderCall, item: Record<string, any> | stri
   call.response.end(bytes)
 }
 
+/** 0.169 serializes these previously absent optional fields as null. Every
+ * existing field and any newly populated value still participates in equality. */
+function assertOriginalNativeItems(actual: ManagedParticipantItemPage['data'], original: ManagedParticipantItemPage['data']): void {
+  assert.equal(actual.length, original.length)
+  const nullableTimes = ['startedAtMs', 'completedAtMs']
+  const compare = actual.map((entry, i) => {
+    const row = structuredClone(entry) as Record<string, any>
+    const old = original[i]! as Record<string, any>
+    for (const [current, prior, fields] of [[row, old, nullableTimes],
+      [row.item, old.item, [...nullableTimes, 'model', 'reasoningEffort', 'moderation']]] as const) {
+      for (const key of fields) if (current[key] === null && !Object.hasOwn(prior, key)) delete current[key]
+    }
+    return row
+  })
+  assert.deepEqual(compare, original)
+}
+
 test('first native requests after held recovery carry complete current Role1 instructions for the retained root and organic helper', {
   skip: process.env.RH_MANAGED_NATIVE_CODEX ? false : 'requires the closed staging managed-native runtime selector',
   timeout: 90_000,
@@ -808,6 +843,7 @@ test('first native requests after held recovery carry complete current Role1 ins
   const firstUpdated = new Set<string>()
   const sockets = new Set<Duplex>()
   const histories = new Map<string, ManagedParticipantItemPage['data']>()
+  const originalRollouts = new Map<string, Buffer>()
   const closedProofs = new Map<string, ManagedParticipantClosedCustody>()
   const rootContext = 'RETAINED_INSTRUCTION_ROOT_SCIENTIFIC_CONTEXT'
   const childAssignment = 'RETAINED_INSTRUCTION_CHILD_ORIGINAL_ASSIGNMENT'
@@ -838,6 +874,31 @@ test('first native requests after held recovery carry complete current Role1 ins
     assert.ok(fs.statSync(native).isFile() && fs.statSync(path.join(path.dirname(native), 'codex-code-mode-host')).isFile())
     const repo = fs.realpathSync(path.resolve(path.dirname(catalog), '../../../../..'))
     assert.equal(catalog, path.join(repo, CATALOG))
+    const selectedRuntime = { native, catalog, model: MODEL, version: CLI_VERSION }
+    let seedRuntime = selectedRuntime
+    if (process.env.RH_MANAGED_NATIVE_PREDECESSOR_RELEASE) {
+      const previous = requiredPath('RH_MANAGED_NATIVE_PREDECESSOR_RELEASE')
+      const { profile } = readReleaseModelRuntimeProfile(previous)
+      seedRuntime = {
+        native: path.join(previous, RELEASE_CODEX_CLI_RELATIVE_PATH),
+        catalog: path.join(previous, profile.catalog_relative_path),
+        model: profile.model,
+        version: profile.native_cli_version,
+      }
+      assert.notEqual(seedRuntime.version, selectedRuntime.version)
+      assert.notEqual(seedRuntime.model, selectedRuntime.model)
+    }
+    const baseInstructions = (runtime: typeof selectedRuntime): string => {
+      const models = object(JSON.parse(fs.readFileSync(runtime.catalog, 'utf8'))).models
+      const entries = models.filter((model: Record<string, any>) => model.slug === runtime.model)
+      assert.equal(entries.length, 1)
+      const text = entries[0].model_messages.instructions_template
+      assert.ok(typeof text === 'string' && text.length > 0)
+      return text
+    }
+    const originalModelBase = baseInstructions(seedRuntime)
+    const currentModelBase = baseInstructions(selectedRuntime)
+    if (seedRuntime !== selectedRuntime) assert.notEqual(originalModelBase, currentModelBase)
     root = fs.mkdtempSync(path.join(parent, 'instruction-family-'))
     const codexHome = path.join(root, 'codex-home')
     const workspace = path.join(root, 'participant-workspace')
@@ -846,7 +907,7 @@ test('first native requests after held recovery carry complete current Role1 ins
     const releaseB = path.join(root, 'release-b')
     for (const directory of [codexHome, workspace, appServerCwd]) fs.mkdirSync(directory, { mode: 0o700 })
     for (const relative of [path.join(INSTRUCTIONS, 'AGENTS.md'), path.join(INSTRUCTIONS, 'executive', 'AGENTS.md'),
-      path.join(INSTRUCTIONS, 'executive', 'role1', 'AGENTS.md'), CATALOG]) {
+      path.join(INSTRUCTIONS, 'executive', 'role1', 'AGENTS.md')]) {
       const original = path.join(repo, relative)
       assert.ok(fs.lstatSync(original).isFile() && !fs.lstatSync(original).isSymbolicLink())
       for (const release of [releaseA, releaseB]) {
@@ -854,6 +915,11 @@ test('first native requests after held recovery carry complete current Role1 ins
         fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 })
         fs.writeFileSync(destination, fs.readFileSync(original), { flag: 'wx', mode: 0o400 })
       }
+    }
+    for (const [runtime, release] of [[seedRuntime, releaseA], [selectedRuntime, releaseB]] as const) {
+      const destination = path.join(release, path.basename(runtime.catalog))
+      fs.copyFileSync(runtime.catalog, destination, fs.constants.COPYFILE_EXCL)
+      fs.chmodSync(destination, 0o400)
     }
     const originalRequest: ManagedParticipantRequest = {
       executionId: 'retained-instruction-family', mode: 'goal',
@@ -882,7 +948,7 @@ test('first native requests after held recovery carry complete current Role1 ins
         const threadId = request.headers['thread-id']
         assert.equal(typeof threadId, 'string')
         assert.equal(body.client_metadata?.thread_id, threadId)
-        assert.equal(body.model, MODEL)
+        assert.equal(body.model, phase === 'seed_original_family' ? seedRuntime.model : selectedRuntime.model)
         assert.equal(body.reasoning?.effort, 'xhigh', 'Ultra must retain the pinned explicit native mapping')
         assert.ok(identity && threadId)
         const sequence = (counts.get(threadId as string) ?? 0) + 1
@@ -915,6 +981,8 @@ test('first native requests after held recovery carry complete current Role1 ins
         assert.ok(sequence <= (threadId === rootId ? 4 : 2))
         const developerMessages = body.input.filter((item: Record<string, any>) => item.type === 'message' && item.role === 'developer')
           .map((item: Record<string, any>) => item.content.map((part: Record<string, any>) => part.text ?? '').join('\n'))
+        assert.ok(developerMessages.some((text: string) => text.includes(currentModelBase)),
+          'retained request omitted the complete selected catalog model instructions at developer authority')
         assert.equal(developerMessages.filter((text: string) => text === currentPolicyText).length, 1,
           'first retained request must carry the complete exact current policy once at developer authority')
         const policyIndex = developerMessages.indexOf(currentPolicyText)
@@ -941,19 +1009,19 @@ test('first native requests after held recovery carry complete current Role1 ins
     await new Promise<void>((resolve, reject) => { server!.once('error', reject); server!.listen(0, '127.0.0.1', resolve) })
     const address = server.address()
     assert.ok(address && typeof address !== 'string')
-    fs.writeFileSync(path.join(codexHome, 'config.toml'), [`model = "${MODEL}"`, 'model_provider = "openai"',
+    fs.writeFileSync(path.join(codexHome, 'config.toml'), [`model = "${seedRuntime.model}"`, 'model_provider = "openai"',
       'cli_auth_credentials_store = "file"', 'project_root_markers = []',
       `openai_base_url = "http://127.0.0.1:${address.port}/v1"`, ''].join('\n'), { flag: 'wx', mode: 0o600 })
     assert.equal(fs.existsSync(path.join(codexHome, 'auth.json')), false)
     priorHome = process.env.CODEX_HOME
     process.env.CODEX_HOME = codexHome
     homeChanged = true
-    const make = (release: string) => new InstructionFamilyBoundary(native, workspace, {
+    const make = (release: string, runtime: typeof selectedRuntime) => new InstructionFamilyBoundary(runtime.native, workspace, {
       restartOnUnexpectedExit: false,
-      goalPolicy: { permissionProfileId: 'managed-native-instruction-family', expectedCliVersion: CLI_VERSION,
-        expectedModelProvider: 'openai', expectedModel: MODEL, reasoningEffort: 'ultra', organicHelperReasoningEffort: 'ultra',
-        modelCatalogPath: path.join(release, CATALOG), appServerCwd, protectedRoot: codexHome,
-        readOnlyRoots: [release, path.dirname(native)], networkAccess: false },
+      goalPolicy: { permissionProfileId: 'managed-native-instruction-family', expectedCliVersion: runtime.version,
+        expectedModelProvider: 'openai', expectedModel: runtime.model, reasoningEffort: 'ultra', organicHelperReasoningEffort: 'ultra',
+        modelCatalogPath: path.join(release, path.basename(runtime.catalog)), appServerCwd, protectedRoot: codexHome,
+        readOnlyRoots: [release, path.dirname(runtime.native)], networkAccess: false },
       trustedMcpServerIds: [], trustedAppIds: [], onGoalTermination: async () => undefined, onMissionFence: async () => undefined,
       onManagedParticipantIdentityMaterialized: async value => {
         identity = value
@@ -972,7 +1040,7 @@ test('first native requests after held recovery carry complete current Role1 ins
       onExecutionObservation: event => { if (event.source_method === 'core/native_process/close') physicallyClosed++ },
     })
     phase = 'seed_original_family'
-    boundary = make(releaseA)
+    boundary = make(releaseA, seedRuntime)
     await boundary.startManagedParticipant(originalRequest, t.signal)
     await until(() => calls.some(call => call.threadId === rootId && call.sequence === 2)
       && calls.some(call => call.threadId === childId && call.sequence === 1))
@@ -986,6 +1054,8 @@ test('first native requests after held recovery carry complete current Role1 ins
     for (const member of [originalState, ...originalState.internalHelpers!]) {
       assert.ok(member.control)
       assert.deepEqual(member.commands, [])
+      const rollout = await boundary.originalRollout(member.threadId, codexHome, seedRuntime.model, originalModelBase)
+      originalRollouts.set(rollout, fs.readFileSync(rollout))
       histories.set(member.threadId, await history(boundary, member.threadId, t.signal))
     }
     phase = 'closed_instruction_update'
@@ -1015,19 +1085,19 @@ test('first native requests after held recovery carry complete current Role1 ins
     assert.equal(rendered.instructionSources.length, 3)
     for (const source of rendered.instructionSources) assert.ok(rendered.developerInstructions.includes(source.content))
     const policy = { expectedModelProvider: 'openai', expectedModel: MODEL, reasoningEffort: 'ultra',
-      helperReasoningEffort: 'ultra', policyRevision: 'fixture-mission@1:unchanged-mission-selection', allowInternalHelpers: true,
+      helperReasoningEffort: 'ultra', policyRevision: seedRuntime === selectedRuntime ? 'fixture-mission@1:unchanged-mission-selection' : 'fixture-mission@2:updated-mission-selection', allowInternalHelpers: true,
       developerInstructions: rendered.developerInstructions } as const
     currentPolicyText = participantRuntimePolicyText(policy)
     assert.ok(currentPolicyText.includes(rendered.developerInstructions))
     const operations = new ParticipantOperationCustody(path.join(root, 'policy-operations'))
     const requestsBeforeRecovery = calls.length
-    boundary = make(releaseB)
+    boundary = make(releaseB, selectedRuntime)
     const recovered = await boundary.recoverManagedParticipant(rootId, effective, t.signal)
     assert.equal(recovered.threadId, rootId)
     assert.deepEqual(recovered.goal, originalGoal)
     assert.equal(calls.length, requestsBeforeRecovery)
     assert.equal(await settled(), true)
-    for (const [threadId, originalHistory] of histories) assert.deepEqual(await history(boundary, threadId, t.signal), originalHistory)
+    for (const [threadId, originalHistory] of histories) assertOriginalNativeItems(await history(boundary, threadId, t.signal), originalHistory)
     assert.equal(boundary.methods.filter(method => method === 'thread/resume').length, 1)
     assert.equal(boundary.methods.some(method => ['thread/start', 'thread/inject_items', 'turn/start', 'thread/goal/set',
       'thread/goal/clear', 'thread/archive', 'turn/interrupt'].includes(method)), false)
@@ -1038,7 +1108,7 @@ test('first native requests after held recovery carry complete current Role1 ins
     assert.equal(calls.length, requestsBeforeRecovery, 'policy application must not admit cognition')
     for (const [threadId, originalHistory] of histories) {
       const updated = await history(boundary, threadId, t.signal)
-      assert.deepEqual(updated.slice(0, originalHistory.length), originalHistory)
+      assertOriginalNativeItems(updated.slice(0, originalHistory.length), originalHistory)
     }
     phase = 'first_updated_requests'
     await boundary.resumeManagedParticipant(rootId, effective, t.signal)
@@ -1050,15 +1120,20 @@ test('first native requests after held recovery carry complete current Role1 ins
     assert.deepEqual([...firstUpdated].sort(), [rootId, childId].sort())
     assert.equal(JSON.stringify(originalRequest), originalRequestBytes)
     for (const [threadId, originalHistory] of histories) {
-      assert.deepEqual((await history(boundary, threadId, t.signal)).slice(0, originalHistory.length), originalHistory)
+      assertOriginalNativeItems((await history(boundary, threadId, t.signal)).slice(0, originalHistory.length), originalHistory)
     }
+    for (const [rollout, prefix] of originalRollouts) assert.ok(fs.readFileSync(rollout).subarray(0, prefix.length).equals(prefix),
+      'retained native rollout bytes changed during recovery')
     assert.equal(boundary.methods.some(method => ['thread/start', 'thread/inject_items', 'turn/start', 'thread/archive', 'turn/interrupt'].includes(method)), false)
     assert.equal((await boundary.parkManagedParticipant(rootId, 'operator_stop')).state, 'parked')
     await boundary.stop()
     await until(() => physicallyClosed === 2)
     passed = true
     t.diagnostic(JSON.stringify({ scope: 'Credentialless scripted native first-request instruction delivery; no model understanding or production claim.',
+      original_model: seedRuntime.model, original_native: seedRuntime.version, recovered_model: MODEL, recovered_native: CLI_VERSION,
       retained_root_and_organic_helper: true, exact_current_full_developer_instructions: true, original_history_preserved: true,
+      original_model_base_sha256: createHash('sha256').update(originalModelBase).digest('hex'),
+      current_model_base_sha256: createHash('sha256').update(currentModelBase).digest('hex'),
       duplicate_delivery_count_per_request: 1, provider_requests: calls.length, requested_effort: 'ultra', wire_effort: 'xhigh',
       full_instructions_sha256: createHash('sha256').update(rendered.developerInstructions).digest('hex'),
       policy_sha256: createHash('sha256').update(currentPolicyText).digest('hex') }))

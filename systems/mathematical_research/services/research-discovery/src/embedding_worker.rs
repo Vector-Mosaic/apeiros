@@ -444,7 +444,7 @@ impl Shared {
         }
         Ok(())
     }
-    fn execute(&self, request: Value, stream: &UnixStream) -> Result<Value> {
+    fn execute(&self, mut request: Value, stream: &UnixStream) -> Result<Value> {
         validate_request(&request, &self.config)?;
         let gpu = matches!(
             request["operation"].as_str(),
@@ -459,19 +459,30 @@ impl Shared {
             if cancelled(stream) {
                 return Err(interrupted());
             }
-            if gpu && self.lifecycle.as_ref().is_some_and(|l| l.held()) {
-                return Ok(json!({"status":"error","id":request["id"],"error":{
-                    "code":"embedding_pressure_deferred","message":"The exact embedding instance has yielded to shared capacity pressure; retry after its owner resumes it.","retryable":true}}));
-            }
             match self.runtime.try_lock() {
                 Ok(guard) => break guard,
+                Err(TryLockError::WouldBlock)
+                    if gpu && self.lifecycle.as_ref().is_some_and(|l| l.held()) =>
+                {
+                    return Ok(pressure_deferred(&request));
+                }
                 Err(TryLockError::WouldBlock) => pause(),
                 Err(TryLockError::Poisoned(_)) => return Err(unavailable()),
             }
         };
-        if gpu && self.lifecycle.as_ref().is_some_and(|l| l.held()) {
-            return Ok(json!({"status":"error","id":request["id"],"error":{
-                "code":"embedding_pressure_deferred","message":"The exact embedding instance has yielded to shared capacity pressure; retry after its owner resumes it.","retryable":true}}));
+        if let Some(lifecycle) = self.lifecycle.as_ref().filter(|l| gpu && l.held()) {
+            if request["operation"] != "prewarm" {
+                if let Some(id) = lifecycle.productive_predecessor()? {
+                    request["productive_successor_of"] = json!(id);
+                    let response = self.execute_locked(request, stream, &mut runtime);
+                    lifecycle.observe_productive_successor(
+                        &id,
+                        response.as_ref().is_ok_and(|v| v["status"] == "ok"),
+                    )?;
+                    return response;
+                }
+            }
+            return Ok(pressure_deferred(&request));
         }
         self.execute_locked(request, stream, &mut runtime)
     }
@@ -529,6 +540,10 @@ impl Shared {
             }
         }
     }
+}
+fn pressure_deferred(request: &Value) -> Value {
+    json!({"status":"error","id":request["id"],"error":{"code":"embedding_pressure_deferred",
+        "message":"The selected embedding instance is yielding GPU capacity; its current pressure transition cannot serve this request yet.","retryable":true}})
 }
 fn validate_request(request: &Value, config: &WorkerConfig) -> Result<()> {
     let object = request

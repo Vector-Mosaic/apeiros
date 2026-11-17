@@ -40,7 +40,8 @@ from systems.workstation_control.packages.research_attempt_adapter import (
 from systems.workstation_control.packages.research_attempt_adapter.provider import LaunchRequest
 
 
-MODEL = "gpt-6-astra"
+ASSETS = Path(__file__).resolve().parents[3] / "services/rh-mission-host/assets"
+LEGACY_MODEL = "gpt-6-astra"
 ROOT_MARKER = "FORMAL_REASONING_FIXTURE_ROOT"
 CHILD_MARKER = "FORMAL_REASONING_FIXTURE_CHILD"
 CHILD_FINAL = "FORMAL_REASONING_CHILD_COMPLETE"
@@ -119,8 +120,9 @@ def _offered_functions(body):
 
 
 class _Loopback(http.server.ThreadingHTTPServer):
-    def __init__(self) -> None:
+    def __init__(self, model: str) -> None:
         super().__init__(("127.0.0.1", 0), _Response)
+        self.model = model
         self.requests: list[dict[str, object]] = []
         self.failures: list[str] = []
         self.websocket_attempts = 0
@@ -178,7 +180,7 @@ class _Loopback(http.server.ThreadingHTTPServer):
                         "effort": body.get("reasoning", {}).get("effort")}
             self.requests.append(observed)
             expected = self.root_effort if actor == "root" else self.helper_effort
-            if actor is None or observed["model"] != MODEL or observed["effort"] != (
+            if actor is None or observed["model"] != self.model or observed["effort"] != (
                     "xhigh" if expected == "ultra" else expected):
                 raise ValueError("Actual request differs from the selected actor/model/reasoning policy")
             if len(self.requests) > 24:
@@ -287,8 +289,13 @@ class _Response(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if (self.path == "/v1/responses" and self.headers.get("Upgrade", "").lower() == "websocket"
-                and not self.headers.get("Authorization")):
-            # The pinned built-in provider supports this 426 fallback to SSE.
+                and not self.headers.get("Authorization")
+                and not self.headers.get("Proxy-Authorization")
+                and not self.headers.get("Transfer-Encoding")
+                and self.headers.get("Content-Length") in (None, "0")):
+            # 0.169 may open transport while validating the turn. This bodyless,
+            # credentialless handshake is refused before any frame can be sent;
+            # all inference bodies must pass the separately checked SSE handler.
             self.server.websocket_attempts += 1
             self.send_response(426)
             self.send_header("Content-Length", "0")
@@ -348,7 +355,11 @@ class CodexUltraNativeTests(unittest.TestCase):
         self.assertRegex(self.source_ref, r"\A[0-9a-f]{40}\Z")
         self.root = Path(tempfile.mkdtemp(prefix=self._testMethodName + "-",
                             dir=Path(os.environ["RH_FORMAL_NATIVE_FIXTURE_ROOT"])))
-        self.server = _Loopback()
+        self.profile_path = ASSETS / "model-runtime-profile.v2.json"
+        self.profile = json.loads(self.profile_path.read_bytes())
+        self.source_catalog = self.catalog
+        self.assertEqual(self.profile["catalog_sha256"], sha256_bytes(self.catalog.read_bytes()))
+        self.server = _Loopback(self.profile["model"])
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
         self.workers: list[subprocess.Popen] = []
@@ -397,7 +408,8 @@ class CodexUltraNativeTests(unittest.TestCase):
                 "native_sha256": sha256_bytes(self.selected_native.read_bytes()),
                 "catalog_sha256": (sha256_bytes(self.selected_catalog.read_bytes())
                                    if self.selected_catalog is not None else None),
-                "source_catalog_sha256": sha256_bytes(self.catalog.read_bytes()),
+                "qualification_profile_sha256": sha256_bytes(self.profile_path.read_bytes()),
+                "source_catalog_sha256": sha256_bytes(self.source_catalog.read_bytes()),
                 "source_ref": self.source_ref,
                 "worker_exit_codes": [worker.returncode for worker in self.workers],
                 "app_server_owner": app_owner, "cleanup_errors": cleanup_errors,
@@ -422,8 +434,17 @@ class CodexUltraNativeTests(unittest.TestCase):
         codex_home = self.root / "codex-home"
         for path in (source, scratch, output, staged, codex_home):
             path.mkdir(mode=0o700, parents=True)
-        catalog = json.loads(self.catalog.read_bytes())
-        selected = [item for item in catalog["models"] if item["slug"] == MODEL]
+        if release_bound:
+            catalog_source = self.catalog
+            model = self.profile["model"]
+        else:
+            # Immutable v2 Attempts use the original formal model set and catalog.
+            catalog_source = ASSETS / "codex-model-catalog.0.153.4.json"
+            model = LEGACY_MODEL
+        self.server.model = model
+        self.source_catalog = catalog_source
+        catalog = json.loads(catalog_source.read_bytes())
+        selected = [item for item in catalog["models"] if item["slug"] == model]
         self.assertEqual(len(selected), 1)
         self.assertEqual(selected[0].get("multi_agent_version"), "v2")
         self.assertEqual(selected[0].get("multi_agent_reasoning_effort"), "xhigh")
@@ -431,18 +452,20 @@ class CodexUltraNativeTests(unittest.TestCase):
         self.assertIn("xhigh", [item["effort"] for item in selected[0]["supported_reasoning_levels"]])
         if invalid_mapping:
             selected[0].pop("multi_agent_reasoning_effort")
-        catalog_path = source / "model-catalog.json"
+        catalog_path = source / (self.profile["catalog_relative_path"] if release_bound
+                                 else "model-catalog.json")
+        catalog_path.parent.mkdir(exist_ok=True, parents=True)
         catalog_path.write_bytes(canonical_json_bytes(catalog) if invalid_mapping
-                                 else self.catalog.read_bytes())
+                                 else catalog_source.read_bytes())
         self.selected_catalog = catalog_path
         self.selected_native = native or self.native
-        profile_path = source / "fixture-model-profile.json"
-        profile_path.write_bytes(canonical_json_bytes({
-            "fixture": "formal-native-wire-policy", "model": MODEL,
-            "reasoning_effort": binding_root_effort or root_effort,
-            "helper_reasoning_effort": helper_effort if release_bound else None,
-            "catalog_sha256": sha256_bytes(catalog_path.read_bytes()),
-        }))
+        profile_path = catalog_path.with_name(self.profile_path.name)
+        if release_bound:
+            profile = {**self.profile, "reasoning_effort": binding_root_effort or root_effort,
+                       "helper_reasoning_effort": helper_effort,
+                       "catalog_sha256": sha256_bytes(catalog_path.read_bytes())}
+            profile_path.write_bytes(self.profile_path.read_bytes() if profile == self.profile
+                                     else canonical_json_bytes(profile))
         manifest = staged / "bootstrap.manifest.json"
         manifest.write_bytes(b'{"fixture":"formal-native-ultra"}')
         config = f'''cli_auth_credentials_store = "file"
@@ -456,7 +479,7 @@ project_root_markers = []
             attempt_id=attempt_id, session_id="session-native",
             session_digest="1" * 64, fence_id="fence-native", provider_id="codex_exec",
             provider_profile="codex-provider.v3" if release_bound else "codex-provider.v2",
-            model_profile=MODEL, reasoning_effort=root_effort,
+            model_profile=model, reasoning_effort=root_effort,
             helper_reasoning_effort=helper_effort if release_bound else None,
             sandbox_policy=SandboxPolicy.FORMAL_WORKSPACE,
             network_policy=NetworkPolicy.DENIED, outer_containment=None,
@@ -477,7 +500,7 @@ project_root_markers = []
         binding = CodexReleaseModelBinding(
             release_root=str(source), release_commit=self.source_ref,
             profile_path=str(profile_path), profile_sha256=sha256_bytes(profile_path.read_bytes()),
-            model=MODEL, reasoning_effort=binding_root_effort or root_effort,
+            model=model, reasoning_effort=binding_root_effort or root_effort,
             helper_reasoning_effort=helper_effort,
             catalog_path=str(catalog_path),
             catalog_sha256=sha256_bytes(catalog_path.read_bytes()),
@@ -548,12 +571,12 @@ project_root_markers = []
     def test_v2_detached_worker_uses_explicit_ultra_mapping(self) -> None:
         result = self._run(release_bound=False)
         self.assertEqual(result["state"], "succeeded", result)
-        self.assertEqual(self.server.requests, [{"actor": "root", "model": MODEL, "effort": "xhigh"}])
+        self.assertEqual(self.server.requests, [{"actor": "root", "model": LEGACY_MODEL, "effort": "xhigh"}])
 
     def test_v3_detached_worker_uses_explicit_ultra_mapping(self) -> None:
         result = self._run(release_bound=True)
         self.assertEqual(result["state"], "succeeded", result)
-        self.assertEqual(self.server.requests, [{"actor": "root", "model": MODEL, "effort": "xhigh"}])
+        self.assertEqual(self.server.requests, [{"actor": "root", "model": self.profile["model"], "effort": "xhigh"}])
 
     def _assert_completed_delegation(self, result, *, root_wire: str, helper_wire: str) -> None:
         self.assertEqual(result["state"], "succeeded", result)
@@ -563,7 +586,7 @@ project_root_markers = []
         children = [row for row in self.server.requests if row["actor"] == "child"]
         self.assertGreaterEqual(len(roots), 3)
         self.assertTrue(all(row["effort"] == root_wire for row in roots))
-        self.assertEqual(children, [{"actor": "child", "model": MODEL, "effort": helper_wire}])
+        self.assertEqual(children, [{"actor": "child", "model": self.profile["model"], "effort": helper_wire}])
         finals = list(Path(self.provider_request.output_directory).glob("provider-descendant-final-*.txt"))
         self.assertEqual(len(finals), 1, "formal worker lost or duplicated the native descendant result")
         self.assertIn(CHILD_FINAL, finals[0].read_text())
@@ -572,11 +595,10 @@ project_root_markers = []
         result = self._run(release_bound=True, delegate=True)
         self._assert_completed_delegation(result, root_wire="xhigh", helper_wire="xhigh")
 
-    def test_v3_ultra_without_native_delegation_fails_before_http(self) -> None:
+    def test_v3_ultra_without_native_delegation_fails_before_inference(self) -> None:
         result = self._run(release_bound=True, native_delegation=False)
         self.assertEqual(result["state"], "failed", result)
         self.assertEqual(self.server.requests, [])
-        self.assertEqual(self.server.websocket_attempts, 0)
         self.assertEqual(self.server.tool_offers, [])
         self._assert_native_error(
             "RH required reasoning policy: Ultra requires enabled native V2 proactive delegation; no fallback is permitted")
@@ -599,8 +621,8 @@ project_root_markers = []
         # The fixture then deliberately completes the root after that denial.
         self.assertEqual(result["state"], "succeeded", result)
         self.assertEqual(self.server.requests, [
-            {"actor": "root", "model": MODEL, "effort": "xhigh"},
-            {"actor": "root", "model": MODEL, "effort": "xhigh"},
+            {"actor": "root", "model": self.profile["model"], "effort": "xhigh"},
+            {"actor": "root", "model": self.profile["model"], "effort": "xhigh"},
         ])
         self.assertEqual(self.server.child_denial,
                          "RH required reasoning policy expects max for native helpers; explicit or role overrides cannot change it")
@@ -616,18 +638,16 @@ project_root_markers = []
         self.assertEqual(self.server.requests, [])
         self.assertEqual(self.server.websocket_attempts, 0)
 
-    def test_v2_missing_mapping_fails_before_http(self) -> None:
+    def test_v2_missing_mapping_fails_before_inference(self) -> None:
         result = self._run(release_bound=False, invalid_mapping=True)
         self.assertEqual(result["state"], "failed", result)
         self.assertEqual(self.server.requests, [])
-        self.assertEqual(self.server.websocket_attempts, 0)
         self._assert_missing_mapping_error()
 
-    def test_v3_missing_mapping_fails_before_http(self) -> None:
+    def test_v3_missing_mapping_fails_before_inference(self) -> None:
         result = self._run(release_bound=True, invalid_mapping=True)
         self.assertEqual(result["state"], "failed", result)
         self.assertEqual(self.server.requests, [])
-        self.assertEqual(self.server.websocket_attempts, 0)
         self._assert_missing_mapping_error()
 
     @unittest.skipUnless(os.environ.get("RH_FORMAL_NATIVE_LEGACY_CODEX"),

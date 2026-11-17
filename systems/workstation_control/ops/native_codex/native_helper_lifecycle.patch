@@ -1,448 +1,19 @@
-diff --git a/codex-rs/app-server/src/request_processors/initialize_processor.rs b/codex-rs/app-server/src/request_processors/initialize_processor.rs
---- a/codex-rs/app-server/src/request_processors/initialize_processor.rs
-+++ b/codex-rs/app-server/src/request_processors/initialize_processor.rs
-@@ -144,6 +144,7 @@
-         let user_agent = get_codex_user_agent();
-         let response = InitializeResponse {
-             rh_ultra_effort_policy: "explicit_catalog_mapping_no_fallback_v1".to_string(),
-+                    rh_native_helper_policy: "parent_owned_family_custody_v1".to_string(),
-             rh_reasoning_policy,
-             user_agent,
-             codex_home,
-diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
---- a/codex-rs/app-server/src/request_processors/thread_processor.rs
-+++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
-@@ -827,10 +827,20 @@
-         params: ThreadManagedControlParams,
-     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-         let (_, thread) = self.load_thread(&params.thread_id).await?;
--        let snapshot = thread
--            .managed_participant_control(&params.execution_id, &params.action)
--            .await
--            .map_err(invalid_request)?;
-+        let snapshot = if matches!(params.action.as_str(), "retire_helper" | "read_helper_retirement") {
-+            thread.managed_helper_retirement(
-+                &params.execution_id,
-+                params.helper_thread_id.as_deref().ok_or_else(|| invalid_request("helperThreadId is required"))?,
-+                params.expected_custody_id.as_deref().ok_or_else(|| invalid_request("expectedCustodyId is required"))?,
-+                params.operation_id.as_deref().ok_or_else(|| invalid_request("operationId is required"))?,
-+                params.action == "read_helper_retirement",
-+            ).await.map_err(invalid_request)?
-+        } else {
-+            if params.helper_thread_id.is_some() || params.expected_custody_id.is_some() || params.operation_id.is_some() {
-+                return Err(invalid_request("helper retirement operands require their exact action"));
-+            }
-+            thread.managed_participant_control(&params.execution_id, &params.action).await.map_err(invalid_request)?
-+        };
-         let value = serde_json::to_value(snapshot)
-             .map_err(|err| internal_error(format!("managed control response: {err}")))?;
-         let response: ThreadManagedControlResponse = serde_json::from_value(value)
-diff --git a/codex-rs/app-server-protocol/src/protocol/v1.rs b/codex-rs/app-server-protocol/src/protocol/v1.rs
---- a/codex-rs/app-server-protocol/src/protocol/v1.rs
-+++ b/codex-rs/app-server-protocol/src/protocol/v1.rs
-@@ -71,6 +71,8 @@
-     /// Actual native request-mapping policy, not a claim about a provider reply.
-     #[serde(default)]
-     pub rh_ultra_effort_policy: String,
-+    #[serde(default)]
-+    pub rh_native_helper_policy: String,
-     /// Immutable configured root/helper selections; roles use native provenance.
-     #[serde(default)]
-     pub rh_reasoning_policy: Option<codex_protocol::rh_reasoning_policy::RhReasoningPolicy>,
-diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
---- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-+++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-@@ -1163,8 +1163,17 @@
- pub struct ThreadManagedControlParams {
-     pub thread_id: String,
-     pub execution_id: String,
--    /// bind, hold, release, or read. Rebinding cannot change execution identity.
-+    /// bind, hold, release, read, recover_helpers, retire_helper, or read_helper_retirement.
-     pub action: String,
-+    #[serde(default, skip_serializing_if = "Option::is_none")]
-+    #[ts(optional = nullable)]
-+    pub helper_thread_id: Option<String>,
-+    #[serde(default, skip_serializing_if = "Option::is_none")]
-+    #[ts(optional = nullable)]
-+    pub expected_custody_id: Option<String>,
-+    #[serde(default, skip_serializing_if = "Option::is_none")]
-+    #[ts(optional = nullable)]
-+    pub operation_id: Option<String>,
- }
- 
- #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-@@ -1173,6 +1182,16 @@
- pub struct ThreadManagedControlResponse {
-     pub execution_id: String,
-     pub custody_id: String,
-+    pub helper_members: Vec<ThreadManagedHelperMember>,
-+    #[serde(skip_serializing_if = "Option::is_none")]
-+    #[ts(optional = nullable)]
-+    pub helper_retirement: Option<ThreadManagedHelperRetirement>,
-+    pub helper_generation: u64,
-+    pub helpers_coverage: String,
-+    pub family_admitted_tools: u64,
-+    pub family_active_inference: u64,
-+    pub family_waiting_inference: u64,
-+    pub family_active_owner_operations: u64,
-     pub command_sequence: u64,
-     pub held: bool,
-     pub admitted_tools: usize,
-@@ -1185,6 +1204,35 @@
-     #[serde(skip_serializing_if = "Option::is_none")]
-     #[ts(optional = nullable)]
-     pub unsupported_reason: Option<String>,
-+}
-+
-+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-+#[serde(rename_all = "camelCase")]
-+#[ts(export_to = "v2/")]
-+pub struct ThreadManagedHelperMember {
-+    pub thread_id: String,
-+    pub parent_thread_id: String,
-+    pub custody_id: String,
-+    pub closed: bool,
-+    #[serde(skip_serializing_if = "Option::is_none")]
-+    #[ts(optional = nullable)]
-+    pub retirement_operation_id: Option<String>,
-+    #[serde(skip_serializing_if = "Option::is_none")]
-+    #[ts(optional = nullable)]
-+    pub final_command_sequence: Option<u64>,
-+}
-+
-+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-+#[serde(rename_all = "camelCase")]
-+#[ts(export_to = "v2/")]
-+pub struct ThreadManagedHelperRetirement {
-+    pub operation_id: String,
-+    pub thread_id: String,
-+    pub parent_thread_id: String,
-+    pub custody_id: String,
-+    pub final_command_sequence: u64,
-+    pub state: String,
-+    pub closed: bool,
- }
- 
- #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-diff --git a/codex-rs/app-server-transport/src/transport/mod.rs b/codex-rs/app-server-transport/src/transport/mod.rs
---- a/codex-rs/app-server-transport/src/transport/mod.rs
-+++ b/codex-rs/app-server-transport/src/transport/mod.rs
-@@ -371,6 +371,7 @@
-             result: Box::new(ClientResponsePayload::Initialize(
-                 codex_app_server_protocol::InitializeResponse {
-                     rh_ultra_effort_policy: "explicit_catalog_mapping_no_fallback_v1".to_string(),
-+                    rh_native_helper_policy: "parent_owned_family_custody_v1".to_string(),
-                     rh_reasoning_policy: None,
-                     user_agent: "codex-test-agent".to_string(),
-                     codex_home,
-diff --git a/codex-rs/app-server-transport/src/transport/remote_control/segment_tests.rs b/codex-rs/app-server-transport/src/transport/remote_control/segment_tests.rs
---- a/codex-rs/app-server-transport/src/transport/remote_control/segment_tests.rs
-+++ b/codex-rs/app-server-transport/src/transport/remote_control/segment_tests.rs
-@@ -137,6 +137,7 @@
-                 id: RequestId::Integer(7),
-                 result: Box::new(ClientResponsePayload::Initialize(InitializeResponse {
-                     rh_ultra_effort_policy: "explicit_catalog_mapping_no_fallback_v1".to_string(),
-+                    rh_native_helper_policy: "parent_owned_family_custody_v1".to_string(),
-                     rh_reasoning_policy: None,
-                     user_agent: "codex-test-agent".to_string(),
-                     codex_home,
-diff --git a/codex-rs/app-server-transport/src/transport/remote_control/tests.rs b/codex-rs/app-server-transport/src/transport/remote_control/tests.rs
---- a/codex-rs/app-server-transport/src/transport/remote_control/tests.rs
-+++ b/codex-rs/app-server-transport/src/transport/remote_control/tests.rs
-@@ -1624,6 +1624,7 @@
-                     codex_app_server_protocol::ClientResponsePayload::Initialize(
-                         codex_app_server_protocol::InitializeResponse {
-                             rh_ultra_effort_policy: "explicit_catalog_mapping_no_fallback_v1".to_string(),
-+                    rh_native_helper_policy: "parent_owned_family_custody_v1".to_string(),
-                             rh_reasoning_policy: None,
-                             user_agent: "codex-test-agent".to_string(),
-                             codex_home: codex_home.path().abs(),
-diff --git a/codex-rs/core/src/agent/control/legacy.rs b/codex-rs/core/src/agent/control/legacy.rs
---- a/codex-rs/core/src/agent/control/legacy.rs
-+++ b/codex-rs/core/src/agent/control/legacy.rs
-@@ -47,6 +47,13 @@
-     /// agent and any live descendants reached from the in-memory tree.
-     pub(crate) async fn close_agent(&self, agent_id: ThreadId) -> CodexResult<String> {
-         let state = self.upgrade()?;
-+        if self
-+            .managed_participant_family
-+            .is_bound_member(&agent_id.to_string())
-+        {
-+            return Err(CodexErr::InvalidRequest(
-+                "managed native helper custody remains with its Host; interrupt the helper without discarding its commands or output".to_string()));
-+        }
-         let known_agent = self.state.agent_metadata_for_thread(agent_id).is_some();
-         match state.get_thread(agent_id).await {
-             Ok(thread) => {
-diff --git a/codex-rs/core/src/agent/control/residency.rs b/codex-rs/core/src/agent/control/residency.rs
---- a/codex-rs/core/src/agent/control/residency.rs
-+++ b/codex-rs/core/src/agent/control/residency.rs
-@@ -32,7 +32,7 @@
- 
- impl V2ResidencySlot {
-     pub(super) fn commit(mut self, thread_id: ThreadId) {
--        self.residency.commit_slot(thread_id);
-+        if self.active { self.residency.commit_slot(thread_id); }
-         self.active = false;
-     }
- }
-@@ -52,6 +52,11 @@
-         config: &Config,
-         protected_thread_id: Option<ThreadId>,
-     ) -> CodexResult<V2ResidencySlot> {
-+        if self.managed_participant_family.is_bound() {
-+            // The Host owns useful-custody retention and exact retirement. Do
-+            // not charge these members against an LRU that may not evict them.
-+            return Ok(V2ResidencySlot { residency: Arc::clone(&self.v2_residency), active: false });
-+        }
-         let capacity = config
-             .effective_agent_max_threads(MultiAgentVersion::V2)
-             .unwrap_or(usize::MAX);
-@@ -222,7 +227,11 @@
- }
- 
- fn is_resident_candidate(thread: &CodexThread) -> bool {
--    thread.multi_agent_version() == Some(MultiAgentVersion::V2)
-+    // Managed helpers retain native command/cell custody until their parent
-+    // Host closes it. They are not residency-LRU slots and are not silently
-+    // evicted because the model turn happens to be idle.
-+    !thread.session.managed_participant.is_bound()
-+        && thread.multi_agent_version() == Some(MultiAgentVersion::V2)
-         && is_v2_resident_session_source(&thread.session_source)
- }
- 
-@@ -231,6 +240,9 @@
- }
- 
- async fn is_unloadable(thread: &CodexThread) -> bool {
-+    if thread.session.managed_participant.is_bound() {
-+        return false;
-+    }
-     matches!(
-         thread.agent_status().await,
-         AgentStatus::Completed(_) | AgentStatus::Errored(_) | AgentStatus::Interrupted
-diff --git a/codex-rs/core/src/agent/control/spawn.rs b/codex-rs/core/src/agent/control/spawn.rs
---- a/codex-rs/core/src/agent/control/spawn.rs
-+++ b/codex-rs/core/src/agent/control/spawn.rs
-@@ -159,6 +159,20 @@
-         config: &Config,
-         root_thread_id: ThreadId,
-     ) {
-+        self.restore_v2_agent_metadata_with_status(
-+            config,
-+            root_thread_id,
-+            Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
-+        )
-+        .await;
-+    }
-+
-+    async fn restore_v2_agent_metadata_with_status(
-+        &self,
-+        config: &Config,
-+        root_thread_id: ThreadId,
-+        edge_status: Option<codex_agent_graph_store::ThreadSpawnEdgeStatus>,
-+    ) {
-         self.state.register_root_thread(root_thread_id);
- 
-         let Ok(state) = self.upgrade() else {
-@@ -168,10 +182,7 @@
-             return;
-         };
-         let descendant_ids = match agent_graph_store
--            .list_thread_spawn_descendants(
--                root_thread_id,
--                Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
--            )
-+            .list_thread_spawn_descendants(root_thread_id, edge_status)
-             .await
-         {
-             Ok(descendant_ids) => descendant_ids,
-@@ -224,6 +235,62 @@
-         }
-     }
- 
-+    /// Reconstruct original helpers under their current root's held admission.
-+    /// This never supplies new input or recovers a dead Session custody token.
-+    /// Native stored parentage, not caller-supplied lineage, selects each member.
-+    pub(crate) async fn recover_managed_helpers(
-+        &self,
-+        config: Config,
-+        root_thread_id: ThreadId,
-+    ) -> CodexResult<()> {
-+        let state = self.upgrade()?;
-+        let root = state.get_thread(root_thread_id).await?;
-+        if !root.session.managed_participant.is_root_member()
-+            || !root.session.managed_participant.is_bound()
-+            || !Arc::ptr_eq(&self.state, &root.session.services.agent_control.state)
-+        {
-+            return Err(CodexErr::InvalidRequest(
-+                "managed helper recovery requires the original root owner".to_string(),
-+            ));
-+        }
-+        let Some(graph) = state.agent_graph_store() else {
-+            return Err(CodexErr::InvalidRequest(
-+                "managed helper recovery requires durable native lineage".to_string(),
-+            ));
-+        };
-+        self.restore_v2_agent_metadata_with_status(&config, root_thread_id, None)
-+            .await;
-+        let mut queue = VecDeque::from([root_thread_id]);
-+        let mut seen = std::collections::HashSet::from([root_thread_id]);
-+        while let Some(parent_id) = queue.pop_front() {
-+            let parent = state.get_thread(parent_id).await?;
-+            let children = graph
-+                .list_thread_spawn_children(
-+                    parent_id,
-+                    Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
-+                )
-+                .await
-+                .map_err(|error| {
-+                    CodexErr::InvalidRequest(format!("managed helper lineage unavailable: {error}"))
-+                })?;
-+            for child_id in children {
-+                if !seen.insert(child_id) {
-+                    return Err(CodexErr::InvalidRequest(
-+                        "managed helper native lineage contains a repeated child".to_string(),
-+                    ));
-+                }
-+                Box::pin(self.ensure_v2_agent_loaded(
-+                    config.clone(),
-+                    child_id,
-+                    Some(Arc::clone(&parent)),
-+                ))
-+                .await?;
-+                queue.push_back(child_id);
-+            }
-+        }
-+        Ok(())
-+    }
-+
-     /// Spawn a new agent thread and submit the initial prompt.
-     #[cfg(test)]
-     pub(crate) async fn spawn_agent(
-@@ -343,8 +410,22 @@
-                 include_history: false,
-             })
-             .await?;
--        let stored_model = stored_thread.model.clone();
--        let stored_model_provider = stored_thread.model_provider.clone();
-+        // An RH internal helper continues under the parent's explicitly selected
-+        // runtime policy. Native history remains historical provenance; it does
-+        // not silently choose a superseded provider/model for the next request.
-+        let managed_parent = parent
-+            .as_ref()
-+            .is_some_and(|(parent, _)| parent.session.managed_participant.is_bound());
-+        let stored_model = if managed_parent {
-+            config.model.clone()
-+        } else {
-+            stored_thread.model.clone()
-+        };
-+        let stored_model_provider = if managed_parent {
-+            config.model_provider_id.clone()
-+        } else {
-+            stored_thread.model_provider.clone()
-+        };
-         let stored_reasoning_effort = stored_thread.reasoning_effort.clone();
-         let stored_source = stored_thread.source.clone();
-         let stored_parent_thread_id = stored_thread.parent_thread_id;
-@@ -380,7 +461,11 @@
-                 return Ok(());
-             }
-         }
--        config.model_reasoning_effort = stored_reasoning_effort;
-+        let required_helper_effort =
-+            codex_protocol::rh_reasoning_policy::required_reasoning_effort_for_source(
-+                &session_source,
-+            )?;
-+        config.model_reasoning_effort = required_helper_effort.clone().or(stored_reasoning_effort);
-         if let Some(role_name) = session_source.get_agent_role() {
-             let runtime_approval_policy = config.permissions.approval_policy.value();
-             let runtime_approvals_reviewer = config.approvals_reviewer;
-@@ -416,6 +501,13 @@
-                 .map_err(|err| {
-                     CodexErr::InvalidRequest(format!("permission_profile is invalid: {err}"))
-                 })?;
-+        }
-+        if required_helper_effort.is_some()
-+            && config.model_reasoning_effort != required_helper_effort
-+        {
-+            return Err(CodexErr::InvalidRequest(
-+                "native helper role overrides the configured reasoning policy".to_string(),
-+            ));
-         }
-         config.service_tier = self.root_service_tier();
-         if let Some(model) = stored_model {
-@@ -563,6 +655,25 @@
-                 if let Some(parent_thread_id) = owner_thread_id {
-                     self.validate_loaded_v2_child(&reloaded_thread.thread, parent_thread_id)?;
-                 }
-+                if reloaded_thread
-+                    .thread
-+                    .session
-+                    .managed_participant
-+                    .is_bound()
-+                {
-+                    let graph = state.agent_graph_store().ok_or_else(|| {
-+                        CodexErr::InvalidRequest(
-+                            "managed helper native lineage owner is unavailable".to_string(),
-+                        )
-+                    })?;
-+                    graph
-+                        .set_thread_spawn_edge_status(
-+                            thread_id,
-+                            codex_agent_graph_store::ThreadSpawnEdgeStatus::Open,
-+                        )
-+                        .await
-+                        .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
-+                }
-                 self.state.clear_evicted_environments(thread_id);
-                 residency_slot.commit(reloaded_thread.thread_id);
-                 state.notify_thread_created(reloaded_thread.thread_id);
-@@ -1163,7 +1274,7 @@
- 
-     async fn resume_single_agent_from_rollout(
-         &self,
--        config: Config,
-+        mut config: Config,
-         thread_id: ThreadId,
-         session_source: SessionSource,
-     ) -> CodexResult<(ThreadId, MultiAgentVersion)> {
-@@ -1221,6 +1332,13 @@
-             )?,
-             other => (other, AgentMetadata::default()),
-         };
-+        if let Some(required) =
-+            codex_protocol::rh_reasoning_policy::required_reasoning_effort_for_source(
-+                &session_source,
-+            )?
-+        {
-+            config.model_reasoning_effort = Some(required);
-+        }
-         let notification_source = session_source.clone();
-         let inherited_environments = self
-             .inherited_environments_for_source(&state, Some(&session_source))
 diff --git a/codex-rs/core/src/agent/control.rs b/codex-rs/core/src/agent/control.rs
+index 6ef9c31d7f6bf485bf9568801f0b203974c0c9f3..34d9623971d1fa7b7a1a0d49774779628a552be8 100644
 --- a/codex-rs/core/src/agent/control.rs
 +++ b/codex-rs/core/src/agent/control.rs
-@@ -131,6 +131,8 @@
-     rollout_budget: Arc<RolloutBudget>,
-     /// The user-selected root routing tier, shared by the entire agent tree.
-     root_service_tier: Arc<ArcSwapOption<String>>,
-+    /// One admission owner for an RH participant and its internal native helpers.
-+    managed_participant_family: crate::managed_participant::ManagedParticipantFamily,
- }
- 
- impl Default for AgentControl {
-@@ -159,11 +161,181 @@
-             agent_execution_limiter: Arc::default(),
-             rollout_budget: Arc::default(),
-             root_service_tier: Arc::new(ArcSwapOption::from(None)),
-+            managed_participant_family: Default::default(),
-         };
-         if let Some(rollout_budget) = rollout_budget {
-             control.rollout_budget.configure(rollout_budget);
+@@ -122,6 +122,218 @@ impl LocalAgentControl {
+             runtime: LocalAgentRuntime::new(manager, thread_id_generator, rollout_budget),
          }
-         control
+     }
++}
++
++impl LocalAgentRuntime {
++    pub(crate) fn managed_control(&self, session_id: SessionId) -> LocalAgentControl {
++        LocalAgentControl {
++            session_id,
++            runtime: self.clone(),
++        }
 +    }
 +
 +    pub(crate) fn managed_participant_member(
@@ -460,7 +31,7 @@ diff --git a/codex-rs/core/src/agent/control.rs b/codex-rs/core/src/agent/contro
 +    /// Session can emit its first turn. Role text is not a model/account override.
 +    pub(crate) async fn validate_managed_helper_policy(
 +        &self,
-+        snapshot: &ThreadConfigSnapshot,
++        snapshot: &crate::codex_thread::ThreadConfigSnapshot,
 +    ) -> CodexResult<()> {
 +        let Some(parent_id) = snapshot.parent_thread_id else {
 +            return Ok(());
@@ -483,24 +54,52 @@ diff --git a/codex-rs/core/src/agent/control.rs b/codex-rs/core/src/agent/contro
 +                &snapshot.session_source,
 +            )?
 +            .or(expected.reasoning_effort.clone());
-+        if snapshot.model != expected.model
-+            || snapshot.model_provider_id != expected.model_provider_id
-+            || snapshot.reasoning_effort != expected_effort
-+            || snapshot.permission_profile != expected.permission_profile
-+            || snapshot.approval_policy != expected.approval_policy
-+            || snapshot.approvals_reviewer != expected.approvals_reviewer
-+            || snapshot.cwd() != expected.cwd()
-+            || snapshot.workspace_roots != expected.workspace_roots
-+            || snapshot.profile_workspace_roots != expected.profile_workspace_roots
-+            || snapshot.service_tier != expected.service_tier
-+        {
-+            return Err(CodexErr::InvalidRequest(
-+                "managed native helper cannot override its parent runtime policy".to_string(),
-+            ));
++        let mismatches = [
++            ("model", snapshot.model != expected.model),
++            (
++                "model_provider",
++                snapshot.model_provider_id != expected.model_provider_id,
++            ),
++            (
++                "reasoning_effort",
++                snapshot.reasoning_effort != expected_effort,
++            ),
++            (
++                "permission_profile",
++                snapshot.permission_profile != expected.permission_profile,
++            ),
++            (
++                "approval_policy",
++                snapshot.approval_policy != expected.approval_policy,
++            ),
++            (
++                "approvals_reviewer",
++                snapshot.approvals_reviewer != expected.approvals_reviewer,
++            ),
++            ("cwd", snapshot.cwd() != expected.cwd()),
++            (
++                "workspace_roots",
++                snapshot.workspace_roots != expected.workspace_roots,
++            ),
++            (
++                "profile_workspace_roots",
++                snapshot.profile_workspace_roots != expected.profile_workspace_roots,
++            ),
++            (
++                "service_tier",
++                snapshot.service_tier != expected.service_tier,
++            ),
++        ];
++        if let Some((field, _)) = mismatches.iter().find(|(_, differs)| *differs) {
++            return Err(CodexErr::InvalidRequest(format!(
++                "managed native helper cannot override its parent runtime policy: {field}"
++            )));
 +        }
 +        Ok(())
 +    }
++}
 +
++impl LocalAgentControl {
 +    /// The root Host acknowledges retained output; the native owner proves the
 +    /// exact member can close without terminating another member's resources.
 +    pub(crate) async fn retire_managed_helper(
@@ -512,13 +111,16 @@ diff --git a/codex-rs/core/src/agent/control.rs b/codex-rs/core/src/agent/contro
 +        operation_id: &str,
 +        read_only: bool,
 +    ) -> Result<crate::managed_participant::ManagedHelperRetirement, String> {
-+        let manager = self.upgrade().map_err(|error| error.to_string())?;
++        let manager = self.runtime.upgrade().map_err(|error| error.to_string())?;
 +        let root = manager
 +            .get_thread(root_thread_id)
 +            .await
 +            .map_err(|error| error.to_string())?;
 +        if !root.session.managed_participant.is_root_member()
-+            || !Arc::ptr_eq(&self.state, &root.session.services.agent_control.state)
++            || !Arc::ptr_eq(
++                &self.runtime.registry,
++                &root.session.services.local_agent_runtime.registry,
++            )
 +        {
 +            return Err("helper retirement requires the original root owner".to_string());
 +        }
@@ -528,7 +130,7 @@ diff --git a/codex-rs/core/src/agent/control.rs b/codex-rs/core/src/agent/contro
 +        // This existing owner serializer also prevents a replacement root input
 +        // from racing the retirement acknowledgment and exact Session close.
 +        let _serial = root.session.managed_input_serial.lock().await;
-+        if let Some(receipt) = self.managed_participant_family.helper_retirement(
++        if let Some(receipt) = self.runtime.managed_participant_family.helper_retirement(
 +            operation_id,
 +            &helper_thread_id.to_string(),
 +            expected_custody_id,
@@ -539,11 +141,14 @@ diff --git a/codex-rs/core/src/agent/control.rs b/codex-rs/core/src/agent/contro
 +            return Err("original helper retirement has no completed receipt".to_string());
 +        }
 +        let _owner = root.session.managed_participant.admit_owner(execution_id)?;
-+        let mut retirement = self.managed_participant_family.reserve_helper_retirement(
-+            operation_id,
-+            &helper_thread_id.to_string(),
-+            expected_custody_id,
-+        )?;
++        let mut retirement = self
++            .runtime
++            .managed_participant_family
++            .reserve_helper_retirement(
++                operation_id,
++                &helper_thread_id.to_string(),
++                expected_custody_id,
++            )?;
 +        let helper = manager
 +            .get_thread(helper_thread_id)
 +            .await
@@ -612,1877 +217,374 @@ diff --git a/codex-rs/core/src/agent/control.rs b/codex-rs/core/src/agent/contro
 +        // Keep agent identity/creation lineage: later explicit follow-up reloads
 +        // this same conversation with new custody instead of creating a new task.
 +        Ok(receipt)
-     }
++    }
  
      pub(crate) fn with_session_id(mut self, session_id: SessionId, max_threads: usize) -> Self {
-diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
---- a/codex-rs/core/src/codex_thread.rs
-+++ b/codex-rs/core/src/codex_thread.rs
-@@ -480,6 +480,38 @@
-         execution_id: &str,
-         action: &str,
-     ) -> Result<crate::managed_participant::ManagedParticipantSnapshot, String> {
-+        if action == "recover_helpers" {
-+            let _serial = self.session.managed_input_serial.lock().await;
-+            let current = self
-+                .session
-+                .managed_participant
-+                .control(execution_id, "read")?;
-+            if !self.session.managed_participant.is_root_member()
-+                || !current.held
-+                || current.family_admitted_tools != 0
-+                || current.family_active_inference != 0
-+                || current.family_active_owner_operations != 0
-+            {
-+                return Err(
-+                    "managed helper recovery requires settled held root admission".to_string(),
-+                );
-+            }
-+            // The owner guard keeps root release blocked throughout graph
-+            // inspection and child Session creation, including late replies.
-+            let _recovery = self.session.managed_participant.admit_input_owner(execution_id)?;
-+            let config = self.session.get_config().await;
-+            self.session
-+                .services
-+                .agent_control
-+                .recover_managed_helpers((*config).clone(), self.session.thread_id)
-+                .await
-+                .map_err(|error| error.to_string())?;
-+        }
-+        let action = if action == "recover_helpers" {
-+            "read"
-+        } else {
-+            action
-+        };
-         let mut snapshot = if action == "bind" && !self.session.managed_participant.is_bound() {
-             let config = self.config_snapshot().await;
-             if config.parent_thread_id.is_some() || config.ephemeral {
-@@ -487,10 +519,33 @@
-             }
-             self.session.bind_managed_participant(execution_id).await?
-         } else {
--            self.session.managed_participant.control(execution_id, action)?
-+            self.session
-+                .managed_participant
-+                .control(execution_id, action)?
-         };
--        snapshot.command_sequence = self.session.services.unified_exec_manager
--            .current_command_sequence().await;
-+        snapshot.command_sequence = self
-+            .session
-+            .services
-+            .unified_exec_manager
-+            .current_command_sequence()
-+            .await;
-+        Ok(snapshot)
-+    }
-+
-+    pub async fn managed_helper_retirement(
-+        &self,
-+        execution_id: &str,
-+        helper_thread_id: &str,
-+        expected_custody_id: &str,
-+        operation_id: &str,
-+        read_only: bool,
-+    ) -> Result<crate::managed_participant::ManagedParticipantSnapshot, String> {
-+        let helper = ThreadId::from_string(helper_thread_id)
-+            .map_err(|_| "invalid native helper identity".to_string())?;
-+        let receipt = self.session.services.agent_control.retire_managed_helper(
-+            self.session.thread_id, execution_id, helper, expected_custody_id, operation_id, read_only).await?;
-+        let mut snapshot = self.managed_participant_control(execution_id, "read").await?;
-+        snapshot.helper_retirement = Some(receipt);
-         Ok(snapshot)
-     }
- 
-diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
---- a/codex-rs/core/src/managed_participant.rs
-+++ b/codex-rs/core/src/managed_participant.rs
-@@ -26,8 +26,43 @@
-     pub blocked_tools: u64,
-     pub waiting_inference: u64,
-     pub active_owner_operations: u64,
-+    pub helper_members: Vec<ManagedHelperMember>,
-+    pub helper_generation: u64,
-+    pub helpers_coverage: &'static str,
-+    pub helper_retirement: Option<ManagedHelperRetirement>,
-+    pub family_admitted_tools: u64,
-+    pub family_active_inference: u64,
-+    pub family_waiting_inference: u64,
-+    pub family_active_owner_operations: u64,
-     #[serde(skip_serializing_if = "Option::is_none")]
-     pub unsupported_reason: Option<String>,
-+}
-+
-+/// Actual native lineage and original Session custody, not a new participant.
-+#[derive(Debug, Clone, Serialize)]
-+#[serde(rename_all = "camelCase")]
-+pub struct ManagedHelperMember {
-+    pub thread_id: String,
-+    pub parent_thread_id: Option<String>,
-+    pub custody_id: String,
-+    pub closed: bool,
-+    #[serde(skip_serializing_if = "Option::is_none")]
-+    pub retirement_operation_id: Option<String>,
-+    #[serde(skip_serializing_if = "Option::is_none")]
-+    pub final_command_sequence: Option<u64>,
-+}
-+
-+/// Original native shutdown outcome; replay never closes a replacement Session.
-+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-+#[serde(rename_all = "camelCase")]
-+pub struct ManagedHelperRetirement {
-+    pub operation_id: String,
-+    pub thread_id: String,
-+    pub custody_id: String,
-+    pub parent_thread_id: Option<String>,
-+    pub closed: bool,
-+    pub state: &'static str,
-+    pub final_command_sequence: u64,
- }
- 
- /// Classification is supplied by the resolved native handler, never inferred
-@@ -95,15 +130,555 @@
-     unsupported_reason: Option<String>,
- }
- 
-+struct Member {
-+    incarnation: u64,
-+    parent_thread_id: Option<String>,
-+    closed: bool,
-+    retirement_operation_id: Option<String>,
-+    final_command_sequence: Option<u64>,
-+    retiring: Option<Retiring>,
-+    state: State,
-+}
-+
-+struct Retiring {
-+    operation_id: String,
-+    active: bool,
-+    shutdown_attempted: bool,
-+}
-+
-+#[derive(Default)]
-+struct FamilyState {
-+    root_thread_id: Option<String>,
-+    members: BTreeMap<String, Member>,
-+    closed_members: BTreeMap<(String, u64), Member>,
-+    helper_retirements: BTreeMap<String, ManagedHelperRetirement>,
-+    generation: u64,
-+}
-+
-+impl FamilyState {
-+    fn count(&self, select: impl Fn(&State) -> u64) -> u64 {
-+        self.members
-+            .values()
-+            .filter(|member| !member.closed)
-+            .fold(0_u64, |total, member| {
-+                total
-+                    .checked_add(select(&member.state))
-+                    .expect("managed family count overflow")
-+            })
-+    }
-+
-+    fn member(&self, thread_id: &str, incarnation: u64) -> &Member {
-+        self.members
-+            .get(thread_id)
-+            .filter(|member| member.incarnation == incarnation)
-+            .or_else(|| {
-+                self.closed_members
-+                    .get(&(thread_id.to_string(), incarnation))
-+            })
-+            .expect("original managed member custody remains retained")
-+    }
-+
-+    fn member_mut(&mut self, thread_id: &str, incarnation: u64) -> &mut Member {
+         self.session_id = session_id;
+diff --git a/codex-rs/core/src/agent/control/legacy.rs b/codex-rs/core/src/agent/control/legacy.rs
+index 743bb752b0e57b628ffd54be68d57d64addae255..7071266467a7df1c656fed1a0e2edaa84af9db85 100644
+--- a/codex-rs/core/src/agent/control/legacy.rs
++++ b/codex-rs/core/src/agent/control/legacy.rs
+@@ -51,6 +51,14 @@ impl LocalAgentControl {
+     /// agent and any live descendants reached from the in-memory tree.
+     pub(crate) async fn close_agent(&self, agent_id: ThreadId) -> CodexResult<AgentInfo> {
+         let state = self.runtime.upgrade()?;
 +        if self
-+            .members
-+            .get(thread_id)
-+            .is_some_and(|member| member.incarnation == incarnation)
++            .runtime
++            .managed_participant_family
++            .is_bound_member(&agent_id.to_string())
 +        {
-+            self.members
-+                .get_mut(thread_id)
-+                .expect("current managed member custody")
-+        } else {
-+            self.closed_members
-+                .get_mut(&(thread_id.to_string(), incarnation))
-+                .expect("original closed managed member custody remains retained")
++            return Err(CodexErr::InvalidRequest(
++                "managed native helper custody remains with its Host; interrupt the helper without discarding its commands or output".to_string()));
 +        }
-+    }
-+
-+    fn retirement(
-+        &self,
-+        operation_id: &str,
-+        thread_id: &str,
-+        custody_id: &str,
-+    ) -> Result<Option<ManagedHelperRetirement>, String> {
-+        for value in [operation_id, thread_id, custody_id] {
-+            if value.is_empty() || value.trim() != value {
-+                return Err("helper retirement identity is not exact".to_string());
-+            }
-+        }
-+        let Some(receipt) = self.helper_retirements.get(operation_id) else {
-+            return Ok(None);
-+        };
-+        if receipt.thread_id != thread_id || receipt.custody_id != custody_id {
-+            return Err("helper retirement operation has different original operands".to_string());
-+        }
-+        Ok(Some(receipt.clone()))
-+    }
-+
-+    fn validate_retirement(&self, thread_id: &str, custody_id: &str) -> Result<(), String> {
-+        let member = self
-+            .members
-+            .get(thread_id)
-+            .ok_or_else(|| "helper retirement member is not in current custody".to_string())?;
-+        if self.root_thread_id.as_deref() == Some(thread_id)
-+            || member.parent_thread_id.is_none()
-+            || member.state.execution_id.is_none()
-+            || member.state.custody_id.as_deref() != Some(custody_id)
-+            || member.closed
-+        {
-+            return Err(
-+                "helper retirement requires the exact live managed child custody".to_string(),
-+            );
-+        }
-+        if self
-+            .members
-+            .values()
-+            .any(|item| item.state.execution_id.is_some() && !item.state.held)
-+        {
-+            return Err("helper retirement requires held family admission".to_string());
-+        }
-+        let state = &member.state;
-+        if state.admitted_tools != 0
-+            || state.active_inference != 0
-+            || state.waiting_inference != 0
-+            || state.active_owner_operations != 0
-+            || !state.admitted_tool_calls.is_empty()
-+            || !state.unresolved_code_mode_executions.is_empty()
-+            || !state.code_mode_collections.is_empty()
-+            || !state.code_mode_terminal_received.is_empty()
-+        {
-+            return Err(
-+                "helper retirement has unsettled native admission or output custody".to_string(),
-+            );
-+        }
-+        for (candidate_id, candidate) in &self.members {
-+            if candidate_id == thread_id || candidate.closed {
-+                continue;
-+            }
-+            let mut ancestor = candidate.parent_thread_id.as_deref();
-+            while let Some(parent) = ancestor {
-+                if parent == thread_id {
-+                    return Err("helper retirement requires closed descendants first".to_string());
-+                }
-+                ancestor = self
-+                    .members
-+                    .get(parent)
-+                    .and_then(|item| item.parent_thread_id.as_deref());
-+            }
-+        }
-+        Ok(())
-+    }
-+}
-+
- #[derive(Default)]
- struct Inner {
--    state: Mutex<State>,
-+    state: Mutex<FamilyState>,
-     changed: Notify,
- }
+         let metadata = self.get_agent_metadata(agent_id);
+         let known_agent = metadata.is_some();
+         let snapshot = match state.get_thread(agent_id).await {
+diff --git a/codex-rs/core/src/agent/control/residency.rs b/codex-rs/core/src/agent/control/residency.rs
+index e16b1ccab468677ef3ee69d756c07afee8d09934..5220c85706fa250847eebd23b800cbc83b3dae7c 100644
+--- a/codex-rs/core/src/agent/control/residency.rs
++++ b/codex-rs/core/src/agent/control/residency.rs
+@@ -138,7 +138,9 @@ pub(super) struct V2ResidencySlot {
  
-+/// Shared by the existing native AgentControl tree before any Session starts.
-+/// The registry retains custody even after a model turn or parent context ends.
- #[derive(Clone, Default)]
-+pub struct ManagedParticipantFamily {
-+    inner: Arc<Inner>,
-+}
-+
-+impl ManagedParticipantFamily {
-+    /// Fence this exact child's admissions before any destructive await. An
-+    /// already admitted owner makes reservation fail without stopping its work.
-+    pub fn reserve_helper_retirement(
-+        &self,
-+        operation_id: &str,
-+        thread_id: &str,
-+        custody_id: &str,
-+    ) -> Result<ManagedHelperRetirementReservation, String> {
-+        let mut family = self
-+            .inner
-+            .state
-+            .lock()
-+            .expect("managed participant lock poisoned");
-+        if family
-+            .retirement(operation_id, thread_id, custody_id)?
-+            .is_some()
-+        {
-+            return Err("original helper retirement is already recorded".to_string());
+ impl V2ResidencySlot {
+     pub(super) fn commit(mut self, thread_id: ThreadId) {
+-        self.residency.commit_slot(thread_id);
++        if self.active {
++            self.residency.commit_slot(thread_id);
 +        }
-+        if family.members.iter().any(|(id, member)| {
-+            id != thread_id
-+                && member
-+                    .retiring
-+                    .as_ref()
-+                    .is_some_and(|value| value.operation_id == operation_id)
-+        }) {
-+            return Err("helper retirement operation has different original operands".to_string());
-+        }
-+        family.validate_retirement(thread_id, custody_id)?;
-+        let member = family
-+            .members
-+            .get_mut(thread_id)
-+            .expect("validated helper custody");
-+        if let Some(pending) = member.retiring.as_ref() {
-+            if pending.operation_id != operation_id || pending.active {
-+                return Err("original helper retirement is still pending".to_string());
-+            }
-+        }
-+        let pending = member.retiring.get_or_insert_with(|| Retiring {
-+            operation_id: operation_id.to_string(),
-+            active: false,
-+            shutdown_attempted: false,
-+        });
-+        pending.active = true;
-+        Ok(ManagedHelperRetirementReservation {
-+            family: self.clone(),
-+            thread_id: thread_id.to_string(),
-+            custody_id: custody_id.to_string(),
-+            operation_id: operation_id.to_string(),
-+            incarnation: member.incarnation,
-+        })
-+    }
-+
-+    pub fn is_bound(&self) -> bool {
-+        self.inner
-+            .state
-+            .lock()
-+            .expect("managed participant lock poisoned")
-+            .members
-+            .values()
-+            .any(|member| member.state.execution_id.is_some())
-+    }
-+
-+    pub fn helper_retirement(
-+        &self,
-+        operation_id: &str,
-+        thread_id: &str,
-+        custody_id: &str,
-+    ) -> Result<Option<ManagedHelperRetirement>, String> {
-+        self.inner
-+            .state
-+            .lock()
-+            .expect("managed participant lock poisoned")
-+            .retirement(operation_id, thread_id, custody_id)
-+    }
-+
-+    pub fn validate_helper_retirement(
-+        &self,
-+        thread_id: &str,
-+        custody_id: &str,
-+    ) -> Result<(), String> {
-+        self.inner
-+            .state
-+            .lock()
-+            .expect("managed participant lock poisoned")
-+            .validate_retirement(thread_id, custody_id)
-+    }
-+
-+    /// The caller has actually shut down the exact Session and acknowledged its
-+    /// retained commands/output. This records that outcome, never performs it.
-+    fn record_helper_retirement(
-+        &self,
-+        operation_id: &str,
-+        thread_id: &str,
-+        custody_id: &str,
-+        final_command_sequence: u64,
-+    ) -> Result<ManagedHelperRetirement, String> {
-+        let mut family = self
-+            .inner
-+            .state
-+            .lock()
-+            .expect("managed participant lock poisoned");
-+        if let Some(receipt) = family.retirement(operation_id, thread_id, custody_id)? {
-+            if receipt.final_command_sequence != final_command_sequence {
-+                return Err(
-+                    "helper retirement operation has a different final command sequence"
-+                        .to_string(),
-+                );
-+            }
-+            return Ok(receipt);
-+        }
-+        let already_closed = family.members.get(thread_id).is_some_and(|member| {
-+            member.closed && member.state.custody_id.as_deref() == Some(custody_id)
-+        });
-+        if !already_closed {
-+            family.validate_retirement(thread_id, custody_id)?;
-+            let pending = family
-+                .members
-+                .get(thread_id)
-+                .and_then(|member| member.retiring.as_ref());
-+            if !pending.is_some_and(|value| {
-+                value.operation_id == operation_id && value.active && value.shutdown_attempted
-+            }) {
-+                return Err(
-+                    "helper retirement requires its original fenced shutdown owner".to_string(),
-+                );
-+            }
-+        }
-+        let member = family
-+            .members
-+            .get_mut(thread_id)
-+            .expect("validated helper custody");
-+        if already_closed && member.final_command_sequence != Some(final_command_sequence) {
-+            return Err("closed helper has a different final command sequence".to_string());
-+        }
-+        let receipt = ManagedHelperRetirement {
-+            operation_id: operation_id.to_string(),
-+            thread_id: thread_id.to_string(),
-+            custody_id: custody_id.to_string(),
-+            parent_thread_id: member.parent_thread_id.clone(),
-+            closed: true,
-+            state: "closed",
-+            final_command_sequence,
-+        };
-+        member.closed = true;
-+        member.retiring = None;
-+        member
-+            .retirement_operation_id
-+            .get_or_insert_with(|| operation_id.to_string());
-+        member.state.held = true;
-+        member.final_command_sequence = Some(final_command_sequence);
-+        if !already_closed {
-+            family.generation = family
-+                .generation
-+                .checked_add(1)
-+                .expect("managed family generation overflow");
-+        }
-+        family
-+            .helper_retirements
-+            .insert(operation_id.to_string(), receipt.clone());
-+        Ok(receipt)
-+    }
-+
-+    /// Retained custody is independent of whether ThreadManager still has a
-+    /// loaded Session. A missing native process must not erase its obligations.
-+    pub fn is_bound_member(&self, thread_id: &str) -> bool {
-+        self.inner
-+            .state
-+            .lock()
-+            .expect("managed participant lock poisoned")
-+            .members
-+            .get(thread_id)
-+            .is_some_and(|member| member.state.execution_id.is_some())
-+    }
-+
-+    pub fn member(
-+        &self,
-+        thread_id: String,
-+        parent_thread_id: Option<String>,
-+    ) -> Result<ManagedParticipantControl, String> {
-+        if thread_id.is_empty()
-+            || thread_id.trim() != thread_id
-+            || parent_thread_id
-+                .as_ref()
-+                .is_some_and(|id| id.is_empty() || id.trim() != id)
-+        {
-+            return Err("managed member identity is not exact".to_string());
-+        }
-+        let mut family = self
-+            .inner
-+            .state
-+            .lock()
-+            .expect("managed participant lock poisoned");
-+        if let Some(existing) = family.members.get(&thread_id) {
-+            if existing.parent_thread_id != parent_thread_id {
-+                return Err("native member creation lineage changed".to_string());
-+            }
-+            // Reusing a Session token after reconstruction would make empty
-+            // command/output caches look like the original custody owner.
-+            if existing.state.execution_id.is_some() && !existing.closed {
-+                return Err("native member already has retained Session custody".to_string());
-+            }
-+            // Ordinary nonmanaged Codex residency keeps its existing lifecycle.
-+            // It has no managed custody token or retained command/output owner.
-+            if !existing.closed {
-+                return Ok(ManagedParticipantControl {
-+                    inner: Arc::clone(&self.inner),
-+                    incarnation: existing.incarnation,
-+                    thread_id,
-+                });
-+            }
-+        }
-+        let state = if let Some(parent) = parent_thread_id.as_ref() {
-+            if let Some(parent) = family.members.get(parent) {
-+                if parent.closed || parent.retiring.is_some() {
-+                    return Err("native helper parent custody is closed or retiring".to_string());
-+                }
-+                State {
-+                    execution_id: parent.state.execution_id.clone(),
-+                    custody_id: parent
-+                        .state
-+                        .execution_id
-+                        .as_ref()
-+                        .map(|_| uuid::Uuid::new_v4().to_string()),
-+                    held: parent.state.held,
-+                    unsupported_reason: parent.state.unsupported_reason.clone(),
-+                    ..Default::default()
-+                }
-+            } else {
-+                if family
-+                    .members
-+                    .values()
-+                    .any(|member| member.state.execution_id.is_some())
-+                {
-+                    return Err("native helper parent is not in this managed family".to_string());
-+                }
-+                // Standalone native child resume may construct a new ordinary
-+                // AgentControl without loading its historical parent. Retain
-+                // that lineage; it grants no managed participant binding.
-+                if family.root_thread_id.is_none() {
-+                    family.root_thread_id = Some(thread_id.clone());
-+                }
-+                State::default()
-+            }
-+        } else {
-+            if family
-+                .members
-+                .values()
-+                .any(|member| member.state.execution_id.is_some())
-+            {
-+                return Err("managed family already has an original native root".to_string());
-+            }
-+            // Generic AgentControl also supports source-less test/native roots.
-+            // Keep its behavior while retaining one designated control root;
-+            // the ambiguous multi-root family cannot subsequently bind.
-+            if family.root_thread_id.is_none() {
-+                family.root_thread_id = Some(thread_id.clone());
-+            }
-+            State::default()
-+        };
-+        if let Some(previous) = family.members.remove(&thread_id) {
-+            assert!(previous.closed, "only closed custody can be replaced");
-+            family
-+                .closed_members
-+                .insert((thread_id.clone(), previous.incarnation), previous);
-+        }
-+        let incarnation = family
-+            .generation
-+            .checked_add(1)
-+            .expect("managed family generation overflow");
-+        family.members.insert(
-+            thread_id.clone(),
-+            Member {
-+                incarnation,
-+                parent_thread_id,
-+                closed: false,
-+                retirement_operation_id: None,
-+                final_command_sequence: None,
-+                retiring: None,
-+                state,
-+            },
-+        );
-+        family.generation = incarnation;
-+        Ok(ManagedParticipantControl {
-+            inner: Arc::clone(&self.inner),
-+            incarnation,
-+            thread_id,
-+        })
-+    }
-+}
-+
-+pub struct ManagedHelperRetirementReservation {
-+    family: ManagedParticipantFamily,
-+    thread_id: String,
-+    custody_id: String,
-+    operation_id: String,
-+    incarnation: u64,
-+}
-+
-+impl ManagedHelperRetirementReservation {
-+    fn validate_owner(&self, family: &FamilyState) -> Result<(), String> {
-+        let member = family
-+            .members
-+            .get(&self.thread_id)
-+            .ok_or_else(|| "original helper retirement custody is unavailable".to_string())?;
-+        if member.incarnation != self.incarnation
-+            || !member
-+                .retiring
-+                .as_ref()
-+                .is_some_and(|pending| pending.active && pending.operation_id == self.operation_id)
-+        {
-+            return Err("original helper retirement owner no longer matches".to_string());
-+        }
-+        family.validate_retirement(&self.thread_id, &self.custody_id)
-+    }
-+
-+    pub fn validate(&self) -> Result<(), String> {
-+        self.validate_owner(
-+            &self
-+                .family
-+                .inner
-+                .state
-+                .lock()
-+                .expect("managed participant lock poisoned"),
-+        )
-+    }
-+
-+    pub fn retain_after_shutdown_attempt(&mut self) -> Result<(), String> {
-+        let mut family = self
-+            .family
-+            .inner
-+            .state
-+            .lock()
-+            .expect("managed participant lock poisoned");
-+        self.validate_owner(&family)?;
-+        family
-+            .members
-+            .get_mut(&self.thread_id)
-+            .expect("validated helper custody")
-+            .retiring
-+            .as_mut()
-+            .expect("validated retirement owner")
-+            .shutdown_attempted = true;
-+        Ok(())
-+    }
-+
-+    pub fn record(
-+        &mut self,
-+        final_command_sequence: u64,
-+    ) -> Result<ManagedHelperRetirement, String> {
-+        self.family.record_helper_retirement(
-+            &self.operation_id,
-+            &self.thread_id,
-+            &self.custody_id,
-+            final_command_sequence,
-+        )
-+    }
-+}
-+
-+impl Drop for ManagedHelperRetirementReservation {
-+    fn drop(&mut self) {
-+        let mut family = self
-+            .family
-+            .inner
-+            .state
-+            .lock()
-+            .expect("managed participant lock poisoned");
-+        if let Some(member) = family.members.get_mut(&self.thread_id)
-+            && member.incarnation == self.incarnation
-+            && let Some(pending) = member.retiring.as_mut()
-+            && pending.operation_id == self.operation_id
-+        {
-+            if pending.shutdown_attempted {
-+                pending.active = false;
-+            } else {
-+                member.retiring = None;
-+            }
-+        }
-+        drop(family);
-+        self.family.inner.changed.notify_waiters();
-+    }
-+}
-+
-+#[derive(Clone)]
- pub struct ManagedParticipantControl {
-     inner: Arc<Inner>,
-+    thread_id: String,
-+    incarnation: u64,
-+}
-+
-+impl Default for ManagedParticipantControl {
-+    fn default() -> Self {
-+        ManagedParticipantFamily::default()
-+            .member(uuid::Uuid::new_v4().to_string(), None)
-+            .expect("new isolated managed control")
-+    }
- }
- 
- #[derive(Clone, Copy)]
-@@ -117,6 +692,8 @@
- /// Releases only this admission; never stops an agent or its subprocesses.
- pub struct ManagedActionGuard {
-     inner: Option<Arc<Inner>>,
-+    thread_id: String,
-+    incarnation: u64,
-     admission: Admission,
-     tool_key: Option<(String, String)>,
- }
-@@ -128,10 +705,11 @@
-         let Some(inner) = self.inner.as_ref() else {
-             return;
-         };
--        let mut state = inner
-+        let mut family = inner
-             .state
-             .lock()
-             .expect("managed participant lock poisoned");
-+        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
-         let count = match self.admission {
-             Admission::Tool => &mut state.admitted_tools,
-             Admission::Inference => &mut state.active_inference,
-@@ -145,15 +723,49 @@
-                 .remove(key)
-                 .expect("managed admitted tool identity");
-         }
--        drop(state);
-+        drop(family);
-         inner.changed.notify_waiters();
+         self.active = false;
      }
  }
+@@ -159,6 +161,14 @@ impl LocalAgentControl {
+         membership: &AgentTreeMembership,
+         protected_thread_id: Option<ThreadId>,
+     ) -> CodexResult<V2ResidencySlot> {
++        if self.runtime.managed_participant_family.is_bound() {
++            // The Host owns useful-custody retention and exact retirement. Do
++            // not charge these members against an LRU that may not evict them.
++            return Ok(V2ResidencySlot {
++                residency: Arc::clone(&self.runtime.residency),
++                active: false,
++            });
++        }
+         let capacity = config
+             .effective_agent_max_threads(MultiAgentVersion::V2)
+             .unwrap_or(usize::MAX);
+@@ -321,7 +331,11 @@ fn touch_resident(residents: &mut VecDeque<ThreadId>, thread_id: ThreadId) {
+ }
  
- impl ManagedParticipantControl {
-+    fn ensure_member_live(&self, family: &FamilyState) -> Result<(), String> {
-+        let member = family.member(&self.thread_id, self.incarnation);
-+        if member.closed || member.retiring.is_some() {
-+            return Err("original native helper Session custody is closed or retiring".to_string());
-+        }
-+        Ok(())
-+    }
-+
-+    pub fn native_thread_id(&self) -> &str {
-+        &self.thread_id
-+    }
-+
-+    pub fn root_thread_id(&self) -> String {
-+        self.inner
-+            .state
-+            .lock()
-+            .expect("managed participant lock poisoned")
-+            .root_thread_id
-+            .clone()
-+            .expect("managed family root")
-+    }
-+
-+    pub fn is_root_member(&self) -> bool {
-+        self.inner
-+            .state
-+            .lock()
-+            .expect("managed participant lock poisoned")
-+            .root_thread_id
-+            .as_deref()
-+            == Some(self.thread_id.as_str())
-+    }
-+
-     fn guard(&self, admission: Admission, managed: bool) -> ManagedActionGuard {
-         ManagedActionGuard {
-             inner: managed.then(|| Arc::clone(&self.inner)),
-+            thread_id: self.thread_id.clone(),
-+            incarnation: self.incarnation,
-             admission,
-             tool_key: None,
-         }
-@@ -169,11 +781,12 @@
-         if execution_id.trim().is_empty() {
-             return Err("managed execution identity must be nonempty".to_string());
-         }
--        let mut state = self
-+        let mut family = self
-             .inner
-             .state
-             .lock()
-             .expect("managed participant lock poisoned");
-+        let state = &family.member(&self.thread_id, self.incarnation).state;
-         match state.execution_id.as_deref() {
-             Some(current) if current != execution_id => {
-                 return Err("managed execution identity does not match".to_string());
-@@ -183,9 +796,25 @@
-             }
-             _ => {}
-         }
-+        if action != "read" && family.root_thread_id.as_deref() != Some(self.thread_id.as_str()) {
-+            return Err("only the original managed root controls family admission".to_string());
-+        }
-         match action {
-             "bind" => {
-                 if state.execution_id.is_none() {
-+                    if family
-+                        .member(&self.thread_id, self.incarnation)
-+                        .parent_thread_id
-+                        .is_some()
-+                    {
-+                        return Err("managed binding requires an original native root".to_string());
-+                    }
-+                    if family.members.len() != 1 {
-+                        return Err(
-+                            "managed root must bind before native helper creation".to_string()
-+                        );
-+                    }
-+                    let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
-                     state.execution_id = Some(execution_id.to_string());
-                     // Process-local custody is distinct from the durable
-                     // execution identity. A reconstructed Session gets a new
-@@ -194,19 +823,35 @@
-                     state.held = true;
-                 }
-             }
--            "hold" => state.held = true,
-+            "hold" => {
-+                for member in family.members.values_mut() {
-+                    member.state.held = true;
-+                }
-+            }
-             "release" => {
-                 if let Some(reason) = state.unsupported_reason.as_ref() {
-                     return Err(reason.clone());
-                 }
--                if state.active_owner_operations != 0 {
-+                if family.count(|state| state.active_owner_operations) != 0 {
-                     return Err("managed owner operation is still active".to_string());
-                 }
--                state.held = false;
-+                if family
-+                    .members
-+                    .values()
-+                    .any(|member| member.retiring.is_some())
-+                {
-+                    return Err("original helper retirement is still pending".to_string());
-+                }
-+                for member in family.members.values_mut() {
-+                    if !member.closed {
-+                        member.state.held = false;
-+                    }
-+                }
-             }
-             "read" => {}
-             _ => return Err("unsupported managed participant control action".to_string()),
-         }
-+        let state = &family.member(&self.thread_id, self.incarnation).state;
-         let snapshot = ManagedParticipantSnapshot {
-             execution_id: execution_id.to_string(),
-             custody_id: state.custody_id.clone().expect("bound custody identity"),
-@@ -223,9 +868,33 @@
-             blocked_tools: state.blocked_tools,
-             waiting_inference: state.waiting_inference,
-             active_owner_operations: state.active_owner_operations,
-+            helper_members: family
-+                .members
-+                .iter()
-+                .filter(|(_, member)| member.parent_thread_id.is_some())
-+                .map(|(thread_id, member)| ManagedHelperMember {
-+                    thread_id: thread_id.clone(),
-+                    parent_thread_id: member.parent_thread_id.clone(),
-+                    custody_id: member
-+                        .state
-+                        .custody_id
-+                        .clone()
-+                        .expect("inherited member custody"),
-+                    closed: member.closed,
-+                    retirement_operation_id: member.retirement_operation_id.clone(),
-+                    final_command_sequence: member.final_command_sequence,
-+                })
-+                .collect(),
-+            helper_generation: family.generation,
-+            helpers_coverage: "current_family_incarnation",
-+            helper_retirement: None,
-+            family_admitted_tools: family.count(|state| state.admitted_tools),
-+            family_active_inference: family.count(|state| state.active_inference),
-+            family_waiting_inference: family.count(|state| state.waiting_inference),
-+            family_active_owner_operations: family.count(|state| state.active_owner_operations),
-             unsupported_reason: state.unsupported_reason.clone(),
-         };
--        drop(state);
-+        drop(family);
-         if action == "release" {
-             self.inner.changed.notify_waiters();
-         }
-@@ -237,6 +906,8 @@
-             .state
-             .lock()
-             .expect("managed participant lock poisoned")
-+            .member(&self.thread_id, self.incarnation)
-+            .state
-             .execution_id
-             .is_some()
-     }
-@@ -244,29 +915,37 @@
-     /// A capability violation holds future admission without cancelling
-     /// accepted work. This binding cannot silently resume after the violation.
-     pub fn fault(&self, reason: &str) {
--        let mut state = self
-+        let mut family = self
-             .inner
-             .state
-             .lock()
-             .expect("managed participant lock poisoned");
--        if state.execution_id.is_some() {
--            state.held = true;
--            state
--                .unsupported_reason
--                .get_or_insert_with(|| reason.to_string());
--        }
--        drop(state);
-+        if self.ensure_member_live(&family).is_err() {
-+            return;
-+        }
-+        for member in family.members.values_mut() {
-+            if member.state.execution_id.is_some() {
-+                member.state.held = true;
-+                member
-+                    .state
-+                    .unsupported_reason
-+                    .get_or_insert_with(|| reason.to_string());
-+            }
-+        }
-+        drop(family);
-         self.inner.changed.notify_waiters();
-     }
+ fn is_resident_candidate(thread: &CodexThread) -> bool {
+-    thread.multi_agent_version() == Some(MultiAgentVersion::V2)
++    // Managed helpers retain native command/cell custody until their parent
++    // Host closes it. They are not residency-LRU slots and are not silently
++    // evicted because the model turn happens to be idle.
++    !thread.session.managed_participant.is_bound()
++        && thread.multi_agent_version() == Some(MultiAgentVersion::V2)
+         && is_v2_resident_session_source(&thread.session_source)
+ }
  
-     /// A check for externally submitted activation/compaction, not an admission
-     /// permit. Inference and tool dispatch still take their atomic admissions.
-     pub fn ensure_unheld(&self) -> Result<(), String> {
--        let state = self
-+        let family = self
-             .inner
-             .state
-             .lock()
-             .expect("managed participant lock poisoned");
-+        self.ensure_member_live(&family)?;
-+        let state = &family.member(&self.thread_id, self.incarnation).state;
-         if let Some(reason) = state.unsupported_reason.as_ref() {
-             return Err(reason.clone());
-         }
-@@ -280,11 +959,13 @@
+@@ -330,6 +344,9 @@ pub(super) fn is_v2_resident_session_source(session_source: &SessionSource) -> b
+ }
+ 
+ async fn is_unloadable(thread: &CodexThread) -> bool {
++    if thread.session.managed_participant.is_bound() {
++        return false;
++    }
+     matches!(
+         thread.agent_status().await,
+         AgentStatus::PendingInit
+diff --git a/codex-rs/core/src/agent/control/runtime.rs b/codex-rs/core/src/agent/control/runtime.rs
+index b48740f4aa341be98bf39b356a73c17eb4bdf000..be4f8414ff0486ad6ac00681fa7c6ce6df78c50c 100644
+--- a/codex-rs/core/src/agent/control/runtime.rs
++++ b/codex-rs/core/src/agent/control/runtime.rs
+@@ -205,6 +205,8 @@ pub(crate) struct LocalAgentRuntime {
+     /// Retains the root's opt-in instruction provider even when the root is unloaded.
+     pub(super) shared_thread_instructions_provider:
+         Arc<OnceLock<Arc<dyn ThreadInstructionsProvider>>>,
++    /// Custody shared only within this native participant tree.
++    pub(super) managed_participant_family: crate::managed_participant::ManagedParticipantFamily,
+     pub(super) registry: Arc<AgentRegistry>,
+     pub(super) residency: Arc<V2Residency>,
+     pub(super) mailboxes: Arc<super::mailbox::Mailboxes>,
+@@ -224,6 +226,7 @@ impl LocalAgentRuntime {
+             thread_id_generator,
+             item_id_generator: Session::new_item_id_generator(),
+             context_window_id_generator: Arc::new(codex_protocol::ContextWindowId::new_uuid_v7),
++            managed_participant_family: Default::default(),
+             registry: Arc::default(),
+             residency: Arc::default(),
+             mailboxes: Arc::default(),
+diff --git a/codex-rs/core/src/agent/control/spawn.rs b/codex-rs/core/src/agent/control/spawn.rs
+index ab0887aa36cc3ceb4cc91a19330325467d404c70..4aba4238c33d31820a9c3c4aa68f53c4e0f13a91 100644
+--- a/codex-rs/core/src/agent/control/spawn.rs
++++ b/codex-rs/core/src/agent/control/spawn.rs
+@@ -122,6 +122,20 @@ impl LocalAgentControl {
          &self,
-         call: ManagedAdmittedToolCall,
-     ) -> Result<ManagedActionGuard, String> {
--        let mut state = self
-+        let mut family = self
-             .inner
-             .state
-             .lock()
-             .expect("managed participant lock poisoned");
-+        self.ensure_member_live(&family)?;
-+        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
-         let managed = state.execution_id.is_some();
-         if managed && state.held {
-             state.blocked_tools = state.blocked_tools.saturating_add(1);
-@@ -304,6 +985,8 @@
-             state.admitted_tool_calls.insert(key.clone(), call);
-             return Ok(ManagedActionGuard {
-                 inner: Some(Arc::clone(&self.inner)),
-+                thread_id: self.thread_id.clone(),
-+                incarnation: self.incarnation,
-                 admission: Admission::Tool,
-                 tool_key: Some(key),
-             });
-@@ -314,11 +997,15 @@
-     /// Retain start uncertainty even if the backend fails after receiving work
-     /// but before returning its cell identity. Failed parsing never reaches here.
-     pub(crate) fn begin_code_mode_execution(&self, turn_id: &str, call_id: &str) {
--        let mut state = self
-+        let mut family = self
-             .inner
-             .state
-             .lock()
-             .expect("managed participant lock poisoned");
-+        if self.ensure_member_live(&family).is_err() {
-+            return;
-+        }
-+        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
-         if state.execution_id.is_none() {
-             return;
-         }
-@@ -337,11 +1024,15 @@
-     /// Called by the actual execute handler before that cell is allowed to
-     /// dispatch nested calls. This is the only registration of wrapper lineage.
-     pub(crate) fn record_code_mode_cell(&self, turn_id: &str, call_id: &str, cell_id: &str) {
--        let mut state = self
-+        let mut family = self
-             .inner
-             .state
-             .lock()
-             .expect("managed participant lock poisoned");
-+        if self.ensure_member_live(&family).is_err() {
-+            return;
-+        }
-+        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
-         if state.execution_id.is_none() {
-             return;
-         }
-@@ -361,18 +1052,22 @@
-     /// Only actual collected terminal responses call this. Dispatch cancellation,
-     /// transport closure and synthetic MissingCell results are not settlement.
-     pub(crate) fn finish_code_mode_execution(&self, cell_id: &str) {
--        let mut state = self
-+        let mut family = self
-             .inner
-             .state
-             .lock()
-             .expect("managed participant lock poisoned");
-+        if self.ensure_member_live(&family).is_err() {
-+            return;
-+        }
-+        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
-         if state.execution_id.is_none() {
-             return;
-         }
-         state
-             .code_mode_terminal_received
-             .insert(cell_id.to_string());
--        Self::clear_settled_code_mode_cell(&mut state, cell_id);
-+        Self::clear_settled_code_mode_cell(state, cell_id);
-     }
- 
-     fn clear_settled_code_mode_cell(state: &mut State, cell_id: &str) {
-@@ -398,11 +1093,13 @@
-         cell_id: &str,
-         operation_id: &str,
-     ) -> Result<(), String> {
--        let mut state = self
-+        let mut family = self
-             .inner
-             .state
-             .lock()
-             .expect("managed participant lock poisoned");
-+        self.ensure_member_live(&family)?;
-+        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
-         let key = (turn_id.to_string(), call_id.to_string());
-         let execution = state
-             .unresolved_code_mode_executions
-@@ -444,11 +1141,13 @@
-         operation_id: &str,
-         terminal: bool,
-     ) -> Result<(), String> {
--        let mut state = self
-+        let mut family = self
-             .inner
-             .state
-             .lock()
-             .expect("managed participant lock poisoned");
-+        self.ensure_member_live(&family)?;
-+        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
-         let expected = (
-             turn_id.to_string(),
-             call_id.to_string(),
-@@ -463,22 +1162,25 @@
-                 .code_mode_terminal_received
-                 .insert(cell_id.to_string());
-         }
--        Self::clear_settled_code_mode_cell(&mut state, cell_id);
-+        Self::clear_settled_code_mode_cell(state, cell_id);
-         Ok(())
-     }
- 
-     /// The Host can control original retained processes only after model-side
-     /// tool admission is held and all previously admitted tools have settled.
-     pub fn admit_owner(&self, execution_id: &str) -> Result<ManagedOwnerGuard, String> {
--        let mut state = self
-+        let mut family = self
-             .inner
-             .state
-             .lock()
-             .expect("managed participant lock poisoned");
-+        self.ensure_member_live(&family)?;
-+        let family_admitted_tools = family.count(|state| state.admitted_tools);
-+        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
-         if state.execution_id.as_deref() != Some(execution_id) {
-             return Err("managed execution identity does not match".to_string());
-         }
--        if !state.held || state.admitted_tools != 0 {
-+        if !state.held || family_admitted_tools != 0 {
-             return Err("managed owner control requires held, settled tool admission".to_string());
-         }
-         state.active_owner_operations = state
-@@ -490,15 +1192,30 @@
- 
-     /// Record attributed context without admitting cognition or an unrelated tool.
-     /// Active inference/compaction must settle so its earlier snapshot cannot overwrite input.
--    pub(crate) fn admit_input_owner(&self, execution_id: &str) -> Result<ManagedOwnerGuard, String> {
--        let mut state = self.inner.state.lock().expect("managed participant lock poisoned");
-+    pub(crate) fn admit_input_owner(
-+        &self,
-+        execution_id: &str,
-+    ) -> Result<ManagedOwnerGuard, String> {
-+        let mut family = self
-+            .inner
-+            .state
-+            .lock()
-+            .expect("managed participant lock poisoned");
-+        self.ensure_member_live(&family)?;
-+        let family_admitted_tools = family.count(|state| state.admitted_tools);
-+        let family_active_inference = family.count(|state| state.active_inference);
-+        let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
-         if state.execution_id.as_deref() != Some(execution_id) {
-             return Err("managed execution identity does not match".to_string());
-         }
--        if !state.held || state.admitted_tools != 0 || state.active_inference != 0 {
--            return Err("managed input requires held, settled tool and inference admission".to_string());
--        }
--        state.active_owner_operations = state.active_owner_operations.checked_add(1)
-+        if !state.held || family_admitted_tools != 0 || family_active_inference != 0 {
-+            return Err(
-+                "managed input requires held, settled tool and inference admission".to_string(),
-+            );
-+        }
-+        state.active_owner_operations = state
-+            .active_owner_operations
-+            .checked_add(1)
-             .expect("managed owner count overflow");
-         Ok(self.guard(Admission::Owner, true))
-     }
-@@ -518,11 +1235,13 @@
-             tokio::pin!(notified);
-             notified.as_mut().enable();
-             let admitted = {
--                let mut state = self
-+                let mut family = self
-                     .inner
-                     .state
-                     .lock()
-                     .expect("managed participant lock poisoned");
-+                self.ensure_member_live(&family)?;
-+                let state = &mut family.member_mut(&self.thread_id, self.incarnation).state;
-                 let managed = state.execution_id.is_some();
-                 if let Some(reason) = state.unsupported_reason.as_ref() {
-                     return Err(reason.clone());
-@@ -563,3 +1282,685 @@
-         }
-     }
- }
-+
-+#[cfg(test)]
-+mod family_tests {
-+    use super::*;
-+    use std::future::Future;
-+
-+    fn tool(handler: ManagedToolHandler) -> ManagedAdmittedToolCall {
-+        ManagedAdmittedToolCall {
-+            turn_id: "turn".to_string(),
-+            call_id: "call".to_string(),
-+            tool_name: "test".to_string(),
-+            handler,
-+            source_cell_id: None,
-+            source_runtime_tool_call_id: None,
-+            cell_id: None,
-+            terminates_cell: None,
-+        }
-+    }
-+
-+    fn bound_family() -> (ManagedParticipantFamily, ManagedParticipantControl) {
-+        let family = ManagedParticipantFamily::default();
-+        let root = family.member("root".to_string(), None).unwrap();
-+        root.control("execution", "bind").unwrap();
-+        (family, root)
-+    }
-+
-+    #[test]
-+    fn managed_family_late_spawn_inherits_hold_without_losing_admitted_work() {
-+        let (family, root) = bound_family();
-+        root.control("execution", "release").unwrap();
-+        let spawn = root
-+            .try_admit_tool(tool(ManagedToolHandler::Other))
-+            .unwrap();
-+        root.control("execution", "hold").unwrap();
-+        let child = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        assert!(child.is_bound());
-+        assert!(
-+            child
-+                .try_admit_tool(tool(ManagedToolHandler::Other))
-+                .is_err()
-+        );
-+        let state = root.control("execution", "read").unwrap();
-+        assert_eq!(state.family_admitted_tools, 1);
-+        assert_eq!(state.helper_members.len(), 1);
-+        assert_eq!(state.helper_members[0].thread_id, "child");
-+        assert_ne!(state.custody_id, state.helper_members[0].custody_id);
-+        assert!(child.admit_owner("execution").is_err());
-+        drop(spawn);
-+        assert_eq!(
-+            root.control("execution", "read")
-+                .unwrap()
-+                .family_admitted_tools,
-+            0
-+        );
-+        let owner = child.admit_owner("execution").unwrap();
-+        assert!(root.control("execution", "release").is_err());
-+        drop(owner);
-+        root.control("execution", "release").unwrap();
-+        assert!(!child.control("execution", "read").unwrap().held);
-+    }
-+
-+    #[test]
-+    fn managed_family_keeps_identical_tool_and_cell_ids_in_original_member_custody() {
-+        let (family, root) = bound_family();
-+        let child = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        root.control("execution", "release").unwrap();
-+        let root_call = root
-+            .try_admit_tool(tool(ManagedToolHandler::CodeModeExecute))
-+            .unwrap();
-+        let child_call = child
-+            .try_admit_tool(tool(ManagedToolHandler::CodeModeExecute))
-+            .unwrap();
-+        for member in [&root, &child] {
-+            member.begin_code_mode_execution("turn", "call");
-+            member.record_code_mode_cell("turn", "call", "cell");
-+        }
-+        assert_eq!(
-+            root.control("execution", "read")
-+                .unwrap()
-+                .family_admitted_tools,
-+            2
-+        );
-+        drop(root_call);
-+        drop(child_call);
-+        root.finish_code_mode_execution("cell");
-+        assert!(
-+            root.control("execution", "read")
-+                .unwrap()
-+                .unresolved_code_mode_executions
-+                .is_empty()
-+        );
-+        assert_eq!(
-+            child
-+                .control("execution", "read")
-+                .unwrap()
-+                .unresolved_code_mode_executions
-+                .len(),
-+            1
-+        );
-+        child
-+            .begin_code_mode_collection("turn", "call", "cell", "collect")
-+            .unwrap();
-+        child.finish_code_mode_execution("cell");
-+        assert_eq!(
-+            child
-+                .control("execution", "read")
-+                .unwrap()
-+                .unresolved_code_mode_executions
-+                .len(),
-+            1
-+        );
-+        child
-+            .acknowledge_code_mode_collection("turn", "call", "cell", "collect", true)
-+            .unwrap();
-+        assert!(
-+            child
-+                .control("execution", "read")
-+                .unwrap()
-+                .unresolved_code_mode_executions
-+                .is_empty()
-+        );
-+    }
-+
-+    #[test]
-+    fn managed_family_cannot_rebind_release_or_replace_child_custody() {
-+        let (family, root) = bound_family();
-+        let child = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        let previous = root.control("execution", "read").unwrap();
-+        assert!(family.is_bound_member("root"));
-+        assert!(family.is_bound_member("child"));
-+        assert!(!family.is_bound_member("absent"));
-+        for action in ["bind", "hold", "release"] {
-+            assert!(child.control("execution", action).is_err());
-+        }
-+        assert!(
-+            family
-+                .member("child".to_string(), Some("root".to_string()))
-+                .is_err()
-+        );
-+        assert!(
-+            family
-+                .member("other".to_string(), Some("absent".to_string()))
-+                .is_err()
-+        );
-+        assert!(family.member("another-root".to_string(), None).is_err());
-+        let current = root.control("execution", "read").unwrap();
-+        assert_eq!(current.helper_generation, previous.helper_generation);
-+        assert_eq!(
-+            current.helper_members[0].custody_id,
-+            previous.helper_members[0].custody_id
-+        );
-+    }
-+
-+    #[test]
-+    fn managed_family_child_fault_holds_existing_and_late_members() {
-+        let (family, root) = bound_family();
-+        let child = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        root.control("execution", "release").unwrap();
-+        child.fault("unsupported helper hook");
-+        let late = family
-+            .member("late".to_string(), Some("child".to_string()))
-+            .unwrap();
-+        for member in [&root, &child, &late] {
-+            assert_eq!(
-+                member.ensure_unheld().unwrap_err(),
-+                "unsupported helper hook"
-+            );
-+            assert!(member.control("execution", "read").unwrap().held);
-+        }
-+        assert!(root.control("execution", "release").is_err());
-+    }
-+
-+    #[tokio::test]
-+    async fn managed_family_hold_blocks_child_inference_and_reports_original_inflight_requests() {
-+        let (family, root) = bound_family();
-+        let child = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        root.control("execution", "release").unwrap();
-+        let inference = child.admit_inference(None).await.unwrap();
-+        root.control("execution", "hold").unwrap();
-+        assert_eq!(
-+            root.control("execution", "read")
-+                .unwrap()
-+                .family_active_inference,
-+            1
-+        );
-+        assert!(root.admit_input_owner("execution").is_err());
-+        drop(inference);
-+        let cancellation = CancellationToken::new();
-+        let waiting = child.admit_inference(Some(&cancellation));
-+        tokio::pin!(waiting);
-+        // Poll explicitly so admission is known to be waiting before cancellation.
-+        let polled = std::future::poll_fn(|cx| {
-+            assert!(waiting.as_mut().poll(cx).is_pending());
-+            std::task::Poll::Ready(())
-+        });
-+        polled.await;
-+        assert_eq!(
-+            root.control("execution", "read")
-+                .unwrap()
-+                .family_waiting_inference,
-+            1
-+        );
-+        cancellation.cancel();
-+        assert!(waiting.await.is_err());
-+        assert_eq!(
-+            root.control("execution", "read")
-+                .unwrap()
-+                .family_waiting_inference,
-+            0
-+        );
-+        root.control("execution", "release").unwrap();
-+        let _next = child.admit_inference(None).await.unwrap();
-+    }
-+
-+    #[test]
-+    fn managed_family_does_not_retroactively_claim_unmanaged_children() {
-+        let family = ManagedParticipantFamily::default();
-+        let root = family.member("root".to_string(), None).unwrap();
-+        let child = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        assert!(!root.is_bound());
-+        assert!(!child.is_bound());
-+        assert!(
-+            child
-+                .try_admit_tool(tool(ManagedToolHandler::Other))
-+                .is_ok()
-+        );
-+        assert!(root.control("execution", "bind").is_err());
-+    }
-+
-+    #[test]
-+    fn managed_family_preserves_standalone_unmanaged_child_resume_without_adopting_it() {
-+        let family = ManagedParticipantFamily::default();
-+        let child = family
-+            .member("child".to_string(), Some("historical-parent".to_string()))
-+            .unwrap();
-+        assert!(!child.is_bound());
-+        assert_eq!(child.root_thread_id(), "child");
-+        assert!(child.ensure_unheld().is_ok());
-+        assert!(
-+            child
-+                .try_admit_tool(tool(ManagedToolHandler::Other))
-+                .is_ok()
-+        );
-+        let resumed = family
-+            .member("child".to_string(), Some("historical-parent".to_string()))
-+            .unwrap();
-+        assert!(!resumed.is_bound());
-+        assert!(resumed.control("execution", "bind").is_err());
-+        assert!(family.member("child".to_string(), None).is_err());
-+
-+        let (managed, _) = bound_family();
-+        assert!(
-+            managed
-+                .member(
-+                    "foreign-child".to_string(),
-+                    Some("historical-parent".to_string())
-+                )
-+                .is_err()
-+        );
-+    }
-+
-+    #[test]
-+    fn managed_family_preserves_multiple_generic_roots_without_adopting_ambiguous_tree() {
-+        let family = ManagedParticipantFamily::default();
-+        let first = family.member("first".to_string(), None).unwrap();
-+        let second = family.member("second".to_string(), None).unwrap();
-+        assert!(first.is_root_member());
-+        assert!(!second.is_root_member());
-+        assert_eq!(second.root_thread_id(), "first");
-+        for member in [&first, &second] {
-+            assert!(!member.is_bound());
-+            assert!(member.ensure_unheld().is_ok());
-+            assert!(
-+                member
-+                    .try_admit_tool(tool(ManagedToolHandler::Other))
-+                    .is_ok()
-+            );
-+            assert!(member.control("execution", "bind").is_err());
-+        }
-+        let (managed, _) = bound_family();
-+        assert!(managed.member("second".to_string(), None).is_err());
-+    }
-+
-+    #[test]
-+    fn managed_family_retires_leaf_first_and_preserves_old_receipt_after_reopen() {
-+        let (family, root) = bound_family();
-+        let child = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        let leaf = family
-+            .member("leaf".to_string(), Some("child".to_string()))
-+            .unwrap();
-+        let child_custody = child.control("execution", "read").unwrap().custody_id;
-+        let leaf_custody = leaf.control("execution", "read").unwrap().custody_id;
-+        let generation = root.control("execution", "read").unwrap().helper_generation;
-+        assert!(
-+            family
-+                .validate_helper_retirement(
-+                    "root",
-+                    &root.control("execution", "read").unwrap().custody_id
-+                )
-+                .is_err()
-+        );
-+        assert!(
-+            family
-+                .validate_helper_retirement("child", &child_custody)
-+                .is_err()
-+        );
-+        assert!(
-+            family
-+                .validate_helper_retirement("leaf", "wrong-custody")
-+                .is_err()
-+        );
-+        family
-+            .validate_helper_retirement("leaf", &leaf_custody)
-+            .unwrap();
-+        let mut leaf_retirement = family
-+            .reserve_helper_retirement("close-leaf", "leaf", &leaf_custody)
-+            .unwrap();
-+        leaf_retirement.retain_after_shutdown_attempt().unwrap();
-+        let leaf_receipt = leaf_retirement.record(0).unwrap();
-+        assert!(leaf_receipt.closed);
-+        assert_eq!(leaf_receipt.state, "closed");
-+        assert_eq!(leaf_receipt.parent_thread_id.as_deref(), Some("child"));
-+        family
-+            .validate_helper_retirement("child", &child_custody)
-+            .unwrap();
-+        let mut child_retirement = family
-+            .reserve_helper_retirement("close-child", "child", &child_custody)
-+            .unwrap();
-+        child_retirement.retain_after_shutdown_attempt().unwrap();
-+        let receipt = child_retirement.record(17).unwrap();
-+        let closed = root.control("execution", "read").unwrap();
-+        assert_eq!(closed.helper_generation, generation + 2);
-+        assert!(closed.helper_members.iter().all(|member| member.closed));
-+        assert_eq!(closed.family_admitted_tools, 0);
-+        assert!(
-+            family
-+                .member("leaf".to_string(), Some("child".to_string()))
-+                .is_err()
-+        );
-+
-+        let reopened = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        let next_custody = reopened.control("execution", "read").unwrap().custody_id;
-+        assert_ne!(next_custody, child_custody);
-+        assert_eq!(receipt.final_command_sequence, 17);
-+        assert_eq!(
-+            root.control("execution", "read")
-+                .unwrap()
-+                .helper_members
-+                .iter()
-+                .find(|member| member.thread_id == "child")
-+                .unwrap()
-+                .final_command_sequence,
-+            None
-+        );
-+        assert_eq!(
-+            root.control("execution", "read").unwrap().helper_generation,
-+            generation + 3
-+        );
-+        assert_eq!(
-+            child.control("execution", "read").unwrap().custody_id,
-+            child_custody
-+        );
-+        assert_eq!(
-+            family
-+                .helper_retirement("close-child", "child", &child_custody)
-+                .unwrap(),
-+            Some(receipt.clone())
-+        );
-+        assert_eq!(
-+            family
-+                .record_helper_retirement("close-child", "child", &child_custody, 17)
-+                .unwrap(),
-+            receipt
-+        );
-+        assert!(
-+            family
-+                .helper_retirement("close-child", "child", &next_custody)
-+                .is_err()
-+        );
-+        assert!(
-+            family
-+                .validate_helper_retirement("child", &child_custody)
-+                .is_err()
-+        );
-+        assert!(
-+            family
-+                .record_helper_retirement("new-close-old-custody", "child", &child_custody, 0)
-+                .is_err()
-+        );
-+        root.control("execution", "release").unwrap();
-+        assert!(child.ensure_unheld().is_err());
-+        assert!(
-+            child
-+                .try_admit_tool(tool(ManagedToolHandler::Other))
-+                .is_err()
-+        );
-+        assert!(child.admit_owner("execution").is_err());
-+        let _new_call = reopened
-+            .try_admit_tool(tool(ManagedToolHandler::Other))
-+            .unwrap();
-+    }
-+
-+    #[test]
-+    fn managed_family_retirement_waits_for_tool_and_original_output_custody() {
-+        let (family, root) = bound_family();
-+        let child = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        let custody = child.control("execution", "read").unwrap().custody_id;
-+        root.control("execution", "release").unwrap();
-+        assert!(
-+            family
-+                .validate_helper_retirement("child", &custody)
-+                .is_err()
-+        );
-+        let call = child
-+            .try_admit_tool(tool(ManagedToolHandler::CodeModeExecute))
-+            .unwrap();
-+        child.begin_code_mode_execution("turn", "call");
-+        child.record_code_mode_cell("turn", "call", "cell");
-+        root.control("execution", "hold").unwrap();
-+        assert!(
-+            family
-+                .validate_helper_retirement("child", &custody)
-+                .is_err()
-+        );
-+        drop(call);
-+        assert!(
-+            family
-+                .validate_helper_retirement("child", &custody)
-+                .is_err()
-+        );
-+        child
-+            .begin_code_mode_collection("turn", "call", "cell", "collect")
-+            .unwrap();
-+        child.finish_code_mode_execution("cell");
-+        assert!(
-+            family
-+                .validate_helper_retirement("child", &custody)
-+                .is_err()
-+        );
-+        child
-+            .acknowledge_code_mode_collection("turn", "call", "cell", "collect", true)
-+            .unwrap();
-+        let owner = child.admit_owner("execution").unwrap();
-+        assert!(
-+            family
-+                .validate_helper_retirement("child", &custody)
-+                .is_err()
-+        );
-+        drop(owner);
-+        family
-+            .validate_helper_retirement("child", &custody)
-+            .unwrap();
-+    }
-+
-+    #[test]
-+    fn managed_family_closed_alias_preserves_original_retirement_and_generation() {
-+        let (family, root) = bound_family();
-+        let child = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        let custody = child.control("execution", "read").unwrap().custody_id;
-+        let mut retirement = family
-+            .reserve_helper_retirement("original", "child", &custody)
-+            .unwrap();
-+        retirement.retain_after_shutdown_attempt().unwrap();
-+        let original = retirement.record(37).unwrap();
-+        let generation = root.control("execution", "read").unwrap().helper_generation;
-+        assert_eq!(
-+            family
-+                .record_helper_retirement("original", "child", &custody, 37)
-+                .unwrap(),
-+            original
-+        );
-+        let alias = family
-+            .record_helper_retirement("same-closed-custody", "child", &custody, 37)
-+            .unwrap();
-+        assert_eq!(alias.custody_id, original.custody_id);
-+        assert_eq!(alias.operation_id, "same-closed-custody");
-+        assert_eq!(alias.final_command_sequence, 37);
-+        assert!(
-+            family
-+                .record_helper_retirement("original", "child", &custody, 38)
-+                .is_err()
-+        );
-+        assert!(
-+            family
-+                .record_helper_retirement("wrong-final", "child", &custody, 38)
-+                .is_err()
-+        );
-+        let state = root.control("execution", "read").unwrap();
-+        assert_eq!(state.helper_generation, generation);
-+        assert_eq!(state.helper_members[0].final_command_sequence, Some(37));
-+        assert_eq!(
-+            state.helper_members[0].retirement_operation_id.as_deref(),
-+            Some("original")
-+        );
-+        assert!(state.helper_members[0].closed);
-+        assert!(
-+            family
-+                .record_helper_retirement("original", "other", &custody, 0)
-+                .is_err()
-+        );
-+    }
-+
-+    #[tokio::test]
-+    async fn managed_family_retirement_does_not_discard_waiting_inference() {
-+        let (family, root) = bound_family();
-+        let child = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        let custody = child.control("execution", "read").unwrap().custody_id;
-+        let cancellation = CancellationToken::new();
-+        let waiting = child.admit_inference(Some(&cancellation));
-+        tokio::pin!(waiting);
-+        std::future::poll_fn(|cx| {
-+            assert!(waiting.as_mut().poll(cx).is_pending());
-+            std::task::Poll::Ready(())
-+        })
+         config: &Config,
+         root_thread_id: ThreadId,
++    ) {
++        self.restore_v2_agent_metadata_with_status(
++            config,
++            root_thread_id,
++            Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
++        )
 +        .await;
-+        assert!(
-+            family
-+                .validate_helper_retirement("child", &custody)
-+                .is_err()
-+        );
-+        cancellation.cancel();
-+        assert!(waiting.await.is_err());
-+        let mut retirement = family
-+            .reserve_helper_retirement("close", "child", &custody)
-+            .unwrap();
-+        retirement.retain_after_shutdown_attempt().unwrap();
-+        retirement.record(0).unwrap();
-+        root.control("execution", "release").unwrap();
-+        assert!(child.admit_inference(None).await.is_err());
-+        assert_eq!(
-+            root.control("execution", "read")
-+                .unwrap()
-+                .family_waiting_inference,
-+            0
-+        );
 +    }
 +
-+    #[tokio::test]
-+    async fn managed_family_retirement_excludes_concurrent_input_admission() {
-+        let (family, root) = bound_family();
-+        let child = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        let custody = child.control("execution", "read").unwrap().custody_id;
-+        let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel();
-+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
-+        let writer = child.clone();
-+        let input = tokio::spawn(async move {
-+            let _owner = writer.admit_input_owner("execution").unwrap();
-+            admitted_tx.send(()).unwrap();
-+            finish_rx.await.unwrap();
-+        });
-+        admitted_rx.await.unwrap();
-+        assert!(
-+            family
-+                .reserve_helper_retirement("close", "child", &custody)
-+                .is_err()
-+        );
-+        assert_eq!(
-+            child
-+                .control("execution", "read")
-+                .unwrap()
-+                .active_owner_operations,
-+            1
-+        );
-+        finish_tx.send(()).unwrap();
-+        input.await.unwrap();
-+
-+        let retirement = family
-+            .reserve_helper_retirement("close", "child", &custody)
-+            .unwrap();
-+        let writer = child.clone();
-+        tokio::spawn(async move {
-+            assert!(writer.admit_input_owner("execution").is_err());
-+            assert!(writer.admit_owner("execution").is_err());
-+            assert!(writer.admit_inference(None).await.is_err());
-+            assert!(
-+                writer
-+                    .try_admit_tool(tool(ManagedToolHandler::Other))
-+                    .is_err()
-+            );
-+        })
-+        .await
-+        .unwrap();
-+        assert!(
-+            family
-+                .member("late-child".to_string(), Some("child".to_string()))
-+                .is_err()
-+        );
-+        assert!(root.control("execution", "release").is_err());
-+        let sibling = family
-+            .member("sibling".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        drop(sibling.admit_input_owner("execution").unwrap());
-+        retirement.validate().unwrap();
-+        // An error before shutdown restores admission without releasing holds.
-+        drop(retirement);
-+        drop(child.admit_input_owner("execution").unwrap());
-+        assert!(root.control("execution", "read").unwrap().held);
-+    }
-+
-+    #[test]
-+    fn managed_family_unknown_shutdown_keeps_original_retirement_fenced() {
-+        let (family, root) = bound_family();
-+        let child = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        let custody = child.control("execution", "read").unwrap().custody_id;
-+        let mut retirement = family
-+            .reserve_helper_retirement("close", "child", &custody)
-+            .unwrap();
-+        assert!(retirement.record(11).is_err());
-+        retirement.retain_after_shutdown_attempt().unwrap();
-+        drop(retirement);
-+        assert!(child.admit_input_owner("execution").is_err());
-+        assert!(root.control("execution", "release").is_err());
-+        assert!(
-+            family
-+                .reserve_helper_retirement("other-close", "child", &custody)
-+                .is_err()
-+        );
-+        assert!(
-+            family
-+                .reserve_helper_retirement("close", "child", "wrong")
-+                .is_err()
-+        );
-+        assert_eq!(
-+            family
-+                .helper_retirement("close", "child", &custody)
-+                .unwrap(),
-+            None
-+        );
-+        let mut original = family
-+            .reserve_helper_retirement("close", "child", &custody)
-+            .unwrap();
-+        assert!(
-+            family
-+                .reserve_helper_retirement("close", "child", &custody)
-+                .is_err()
-+        );
-+        original.validate().unwrap();
-+        let receipt = original.record(11).unwrap();
-+        assert_eq!(
-+            family
-+                .helper_retirement("close", "child", &custody)
-+                .unwrap(),
-+            Some(receipt)
-+        );
-+        drop(original);
-+        root.control("execution", "release").unwrap();
-+        assert!(child.admit_input_owner("execution").is_err());
-+        let reopened = family
-+            .member("child".to_string(), Some("root".to_string()))
-+            .unwrap();
-+        assert_ne!(
-+            reopened.control("execution", "read").unwrap().custody_id,
-+            custody
-+        );
-+    }
-+}
-diff --git a/codex-rs/core/src/session/session.rs b/codex-rs/core/src/session/session.rs
---- a/codex-rs/core/src/session/session.rs
-+++ b/codex-rs/core/src/session/session.rs
-@@ -1398,6 +1398,17 @@
-                 .features
-                 .enabled(Feature::ExecutedToolCallMetadata)
-                 .then(|| Arc::new(crate::state::ExecutedToolCallRecorder::default()));
-+            // Validate effective child policy before registering a new managed
-+            // custody member. Failed overrides cannot leave an invented Session.
-+            let helper_snapshot = session_configuration.thread_config_snapshot(turn_environments.selections());
-+            agent_control.validate_managed_helper_policy(&helper_snapshot).await?;
-+            let managed_participant = agent_control.managed_participant_member(
-+                thread_id, parent_thread_id).map_err(anyhow::Error::msg)?;
-+            if managed_participant.is_bound() && hooks.has_configured_handlers() {
-+                let reason = "managed native helper does not support configured hooks or legacy notify";
-+                managed_participant.fault(reason);
-+                anyhow::bail!(reason);
-+            }
-             let services = SessionServices {
-                 // Start with an empty connection set. The initialized set is
-                 // published after SessionConfigured so MCP events follow it.
-@@ -1510,7 +1521,7 @@
-                     && services.live_thread.is_some())
-                 .then(|| Mutex::new(Default::default())),
-                 active_turn: Mutex::new(None),
--                managed_participant: Default::default(),
-+                managed_participant,
-                 managed_code_mode: Default::default(),
-                 managed_input_serial: Default::default(),
-                 async_hook_results,
-@@ -1522,6 +1533,9 @@
-                 forked_from_ordinal_exclusive,
-                 next_internal_sub_id: AtomicU64::new(0),
-             });
-+            if sess.managed_participant.is_bound() {
-+                sess.services.unified_exec_manager.enable_managed_custody();
-+            }
-             if let Some(network_policy_decider_session) = network_policy_decider_session {
-                 let mut guard = network_policy_decider_session.write().await;
-                 *guard = Arc::downgrade(&sess);
-diff --git a/codex-rs/core/src/unified_exec/process_manager.rs b/codex-rs/core/src/unified_exec/process_manager.rs
---- a/codex-rs/core/src/unified_exec/process_manager.rs
-+++ b/codex-rs/core/src/unified_exec/process_manager.rs
-@@ -909,6 +909,21 @@
-         }))
++    async fn restore_v2_agent_metadata_with_status(
++        &self,
++        config: &Config,
++        root_thread_id: ThreadId,
++        edge_status: Option<codex_agent_graph_store::ThreadSpawnEdgeStatus>,
+     ) {
+         let registry = &self.runtime.registry;
+         registry.register_root_thread(root_thread_id);
+@@ -133,10 +147,7 @@ impl LocalAgentControl {
+             return;
+         };
+         let descendant_ids = match agent_graph_store
+-            .list_thread_spawn_descendants(
+-                root_thread_id,
+-                Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
+-            )
++            .list_thread_spawn_descendants(root_thread_id, edge_status)
+             .await
+         {
+             Ok(descendant_ids) => descendant_ids,
+@@ -202,6 +213,65 @@ impl LocalAgentControl {
+         }
      }
  
-+    /// The Host has retained needed output before this owner acknowledgment.
-+    /// Native closure still independently proves that no process/descendant or
-+    /// original control operation can lose its live custody at Session retirement.
-+    pub(crate) async fn ensure_managed_retirement_settled(&self) -> Result<(), String> {
-+        let store = self.managed_store.lock().await;
-+        if store.commands_by_sequence.values().any(|entry|
-+            !entry.process.has_exited() || entry.process.descendant_status() != "settled")
-+            || store.operations.values().any(|operation|
-+                operation.response.get("state").and_then(serde_json::Value::as_str) == Some("pending"))
++    /// Reconstruct original helpers under their current root's held admission.
++    /// This never supplies new input or recovers a dead Session custody token.
++    /// Native stored parentage, not caller-supplied lineage, selects each member.
++    pub(crate) async fn recover_managed_helpers(
++        &self,
++        config: Config,
++        root_thread_id: ThreadId,
++    ) -> CodexResult<()> {
++        let state = self.runtime.upgrade()?;
++        let root = state.get_thread(root_thread_id).await?;
++        if !root.session.managed_participant.is_root_member()
++            || !root.session.managed_participant.is_bound()
++            || !Arc::ptr_eq(
++                &self.runtime.registry,
++                &root.session.services.local_agent_runtime.registry,
++            )
 +        {
-+            return Err("managed helper retains unsettled native command custody".to_string());
++            return Err(CodexErr::InvalidRequest(
++                "managed helper recovery requires the original root owner".to_string(),
++            ));
++        }
++        let Some(graph) = state.agent_graph_store() else {
++            return Err(CodexErr::InvalidRequest(
++                "managed helper recovery requires durable native lineage".to_string(),
++            ));
++        };
++        self.restore_v2_agent_metadata_with_status(&config, root_thread_id, None)
++            .await;
++        let mut queue = VecDeque::from([root_thread_id]);
++        let mut seen = std::collections::HashSet::from([root_thread_id]);
++        while let Some(parent_id) = queue.pop_front() {
++            let parent = state.get_thread(parent_id).await?;
++            let children = graph
++                .list_thread_spawn_children(
++                    parent_id,
++                    Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
++                )
++                .await
++                .map_err(|error| {
++                    CodexErr::InvalidRequest(format!("managed helper lineage unavailable: {error}"))
++                })?;
++            for child_id in children {
++                if !seen.insert(child_id) {
++                    return Err(CodexErr::InvalidRequest(
++                        "managed helper native lineage contains a repeated child".to_string(),
++                    ));
++                }
++                Box::pin(self.ensure_v2_agent_loaded(
++                    config.clone(),
++                    child_id,
++                    Some(Arc::clone(&parent)),
++                ))
++                .await?;
++                queue.push_back(child_id);
++            }
 +        }
 +        Ok(())
 +    }
 +
-     /// This counter shares the original-process registration lock. It cannot
-     /// advance before the corresponding command becomes available to census.
-     pub(crate) async fn current_command_sequence(&self) -> u64 {
+     /// Spawn a new agent thread and submit the initial prompt.
+     #[cfg(test)]
+     pub(crate) async fn spawn_agent(
+@@ -308,8 +378,6 @@ impl LocalAgentControl {
+                 include_history: false,
+             })
+             .await?;
+-        let stored_model = stored_thread.model.clone();
+-        let stored_model_provider = stored_thread.model_provider.clone();
+         let stored_reasoning_effort = stored_thread.reasoning_effort.clone();
+         let stored_source = stored_thread.source.clone();
+         let stored_parent_thread_id = stored_thread.parent_thread_id;
+@@ -360,7 +428,27 @@ impl LocalAgentControl {
+         } else {
+             None
+         };
+-        config.model_reasoning_effort = stored_reasoning_effort;
++        // An RH internal helper continues under the parent's explicitly selected
++        // runtime policy. Native history remains historical provenance; it does
++        // not silently choose a superseded provider/model for the next request.
++        let managed_parent = parent
++            .as_ref()
++            .is_some_and(|(parent, _)| parent.session.managed_participant.is_bound());
++        let stored_model = if managed_parent {
++            config.model.clone()
++        } else {
++            stored_thread.model.clone()
++        };
++        let stored_model_provider = if managed_parent {
++            config.model_provider_id.clone()
++        } else {
++            stored_thread.model_provider.clone()
++        };
++        let required_helper_effort =
++            codex_protocol::rh_reasoning_policy::required_reasoning_effort_for_source(
++                &session_source,
++            )?;
++        config.model_reasoning_effort = required_helper_effort.clone().or(stored_reasoning_effort);
+         if let Some(role_name) = session_source.get_agent_role() {
+             let runtime_approval_policy = config.permissions.approval_policy.value();
+             let runtime_approvals_reviewer = config.approvals_reviewer;
+@@ -397,6 +485,13 @@ impl LocalAgentControl {
+                     CodexErr::InvalidRequest(format!("permission_profile is invalid: {err}"))
+                 })?;
+         }
++        if required_helper_effort.is_some()
++            && config.model_reasoning_effort != required_helper_effort
++        {
++            return Err(CodexErr::InvalidRequest(
++                "native helper role overrides the configured reasoning policy".to_string(),
++            ));
++        }
+         config.service_tier = independent_service_tier.unwrap_or_else(|| self.root_service_tier());
+         if let Some(model) = stored_model {
+             config.model = Some(model);
+@@ -603,6 +698,25 @@ impl LocalAgentControl {
+                 // Finish registration even if the sender is cancelled while acquiring its pin.
+                 tokio::spawn(async move {
+                     let _membership = membership;
++                    if reloaded_thread
++                        .thread
++                        .session
++                        .managed_participant
++                        .is_bound()
++                    {
++                        let graph = state.agent_graph_store().ok_or_else(|| {
++                            CodexErr::InvalidRequest(
++                                "managed helper native lineage owner is unavailable".to_string(),
++                            )
++                        })?;
++                        graph
++                            .set_thread_spawn_edge_status(
++                                thread_id,
++                                codex_agent_graph_store::ThreadSpawnEdgeStatus::Open,
++                            )
++                            .await
++                            .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
++                    }
+                     let residency_pin = runtime.pin_v2_residency(&reloaded_thread.thread).await?;
+                     runtime.registry.clear_evicted_environments(thread_id);
+                     residency_slot.commit(reloaded_thread.thread_id);
+@@ -1074,7 +1188,7 @@ impl LocalAgentControl {
+ 
+     async fn resume_single_agent_from_rollout(
+         &self,
+-        config: Config,
++        mut config: Config,
+         thread_id: ThreadId,
+         session_source: SessionSource,
+     ) -> CodexResult<(ThreadId, MultiAgentVersion)> {
+@@ -1136,6 +1250,13 @@ impl LocalAgentControl {
+             )?,
+             other => (other, AgentMetadata::default()),
+         };
++        if let Some(required) =
++            codex_protocol::rh_reasoning_policy::required_reasoning_effort_for_source(
++                &session_source,
++            )?
++        {
++            config.model_reasoning_effort = Some(required);
++        }
+         let notification_source = session_source.clone();
+         let inherited_environments = self
+             .inherited_environments_for_source(&state, Some(&session_source))
+diff --git a/codex-rs/core/src/session/multi_agents.rs b/codex-rs/core/src/session/multi_agents.rs
+index 3b24a9c34f76effa0f0726395fc16f4d4560c697..3a38427f178078d816a1aa57ffa89a7a1b67c097 100644
+--- a/codex-rs/core/src/session/multi_agents.rs
++++ b/codex-rs/core/src/session/multi_agents.rs
+@@ -2,6 +2,8 @@ use crate::agent::types::ResolvedMultiAgentV2UsageHints;
+ use crate::config::MultiAgentV2Config;
+ use crate::context::MultiAgentRoleInstructions;
+ use crate::session::step_context::StepContext;
++use crate::session::step_settings::ResolvedStepSettings;
++use crate::session::turn_context::TurnContext;
+ use codex_prompts::ResolvedMessage;
+ use codex_prompts::ResolvedModelMessages;
+ use codex_prompts::ResolvedMultiAgentMessages;
+@@ -80,8 +82,13 @@ pub(crate) fn resolve_usage_hints(
+ }
+ 
+ pub(crate) fn effective_multi_agent_mode(step_context: &StepContext) -> Option<MultiAgentMode> {
+-    let turn_context = step_context.turn.as_ref();
+-    let settings = &step_context.settings;
++    effective_mode_for_settings(&step_context.turn, &step_context.settings)
++}
++
++pub(crate) fn effective_mode_for_settings(
++    turn_context: &TurnContext,
++    settings: &ResolvedStepSettings,
++) -> Option<MultiAgentMode> {
+     if turn_context.multi_agent_version != MultiAgentVersion::V2 {
+         return None;
+     }
+diff --git a/codex-rs/core/src/thread_manager.rs b/codex-rs/core/src/thread_manager.rs
+index b7d841c3990960f706b6a004910c495a7f6d84e9..d8423e8a7beb28b9918675f0e4959f688a1dc4bf 100644
+--- a/codex-rs/core/src/thread_manager.rs
++++ b/codex-rs/core/src/thread_manager.rs
+@@ -2385,7 +2385,15 @@ impl ThreadManagerState {
+         let client_mcp_extensions = client_mcp_extensions.unwrap_or(parent_client_mcp_extensions);
+         let prompt_cache_key = prompt_cache_key.unwrap_or(inherited_prompt_cache_key);
+         let thread_source = initial_history.get_resumed_thread_source();
++        let dynamic_tools = if let SessionSource::SubAgent(SubAgentSource::ThreadSpawn { parent_thread_id, .. }) = &session_source
++            && let Ok(parent) = self.get_thread(*parent_thread_id).await
++        {
++            parent.session.dynamic_tools().await.to_vec()
++        } else {
++            Vec::new()
++        };
+         let options = StartThreadOptions {
++            dynamic_tools,
+             prompt_cache_key,
+             initial_history,
+             session_source: Some(session_source),
+diff --git a/codex-rs/core/src/tools/handlers/dynamic.rs b/codex-rs/core/src/tools/handlers/dynamic.rs
+index 0eac846e05187ab469d9ecc33f295b75e06f7a48..1489893f2895e0aea4e66b3db7142b710d0f3170 100644
+--- a/codex-rs/core/src/tools/handlers/dynamic.rs
++++ b/codex-rs/core/src/tools/handlers/dynamic.rs
+@@ -181,6 +181,16 @@ impl CoreToolRuntime for DynamicToolHandler {
+     fn is_third_party_tool(&self) -> bool {
+         true
+     }
++
++    fn managed_tool_details(
++        &self,
++        _invocation: &ToolInvocation,
++    ) -> crate::managed_participant::ManagedToolDetails {
++        crate::managed_participant::ManagedToolDetails {
++            handler: crate::managed_participant::ManagedToolHandler::Dynamic,
++            ..Default::default()
++        }
++    }
+ }
+ 
+ #[expect(

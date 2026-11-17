@@ -1608,14 +1608,17 @@ not a promised retained-context delta: the pinned native runtime can accept that
 configuration while preserving a context reference whose next-turn differences
 omit the ordinary developer override.
 
-For a changed model, retained-path delivery uses the existing native
-`<model_switch>` developer message, including the complete current catalog model
-instructions and its explicit statement that the previous model differs.
-Qualification checks that complete message in the first resumed provider input,
-alongside exact model/provider/effort selection, original history and held
-custody. A matching substring, successful configuration reply or inferred
-comprehension does not replace those observations. This model-identity announcement
-retains its existing native owner; it does not deliver effort-only policy changes.
+For a changed model, authenticate the native announcement and the effective
+model-derived instructions in the first resumed request. The selected 0.153.4
+`<model_switch>` developer message carries the current catalog instructions and
+states that the previous model differs. On the 0.169.0 candidate's incremental
+recovery path, `<model_instructions>` identifies the current model. It includes
+the full model-derived base instructions when the rendered instruction hash
+changes. With unchanged instructions an identity-only announcement relies
+on those identical bytes in the retained window. Check the actual applicable
+case against its version's catalog, window provenance and original history,
+alongside model/provider/effort and held custody. Effort-only policy has its
+own explicit delivery path.
 
 The Host separately delivers the current checked runtime policy, actual
 assigned purpose and complete effective developer instructions to the held

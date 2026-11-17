@@ -1,98 +1,63 @@
-diff --git a/codex-rs/app-server/src/request_processors/thread_processor.rs b/codex-rs/app-server/src/request_processors/thread_processor.rs
---- a/codex-rs/app-server/src/request_processors/thread_processor.rs
-+++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
-@@ -802,7 +802,8 @@
-         let (_, thread) = self.load_thread(&params.thread_id).await?;
-         let value = thread.managed_participant_input(
-             &params.execution_id, &params.custody_id, &params.delivery_id,
--            &params.action, &params.text, params.locator, params.cursor, params.limit,
-+            &params.action, &params.text, params.input_kind.as_ref().map(|kind| kind.as_str()),
-+            params.locator, params.cursor, params.limit,
-         ).await.map_err(invalid_request)?;
-         let response: ThreadManagedInputResponse = serde_json::from_value(value)
-             .map_err(|err| internal_error(format!("managed input response: {err}")))?;
-diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
---- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-+++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
-@@ -1266,6 +1266,23 @@
+diff --git a/codex-rs/app-server/src/request_processors/thread_input.rs b/codex-rs/app-server/src/request_processors/thread_input.rs
+index 13f7dbe72bb96d4e6ac405b22f89a91ffa3d0727..0bcc371bd56532720ba122a04936196690ae0f1b 100644
+--- a/codex-rs/app-server/src/request_processors/thread_input.rs
++++ b/codex-rs/app-server/src/request_processors/thread_input.rs
+@@ -22,6 +22,17 @@ pub(super) fn can_accept_direct_input(
  
- /// Original canonical owner-input operation. It does not start or steer a turn.
- #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-+#[serde(rename_all = "snake_case")]
-+#[ts(export_to = "v2/")]
-+pub enum ThreadManagedInputKind {
-+    RuntimePolicy,
+ pub(super) async fn ensure_direct_input_allowed(
+     thread: &CodexThread,
++) -> Result<(), JSONRPCErrorError> {
++    thread
++        .ensure_managed_input_allowed()
++        .map_err(invalid_request)?;
++    ensure_direct_input_ownership_allowed(thread).await
 +}
 +
-+impl ThreadManagedInputKind {
-+    pub fn as_str(&self) -> &'static str {
-+        match self {
-+            Self::RuntimePolicy => "runtime_policy",
-+        }
-+    }
-+}
-+
-+/// Omitted inputKind retains the original user-input contract. Runtime policy
-+/// is a distinct, trusted owner input recorded at developer authority.
-+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
- #[serde(rename_all = "camelCase", deny_unknown_fields)]
- #[ts(export_to = "v2/")]
- pub struct ThreadManagedInputParams {
-@@ -1277,6 +1294,8 @@
-     pub action: String,
-     pub text: String,
-     #[ts(optional = nullable)]
-+    pub input_kind: Option<ThreadManagedInputKind>,
-+    #[ts(optional = nullable)]
-     pub locator: Option<JsonValue>,
-     #[ts(optional = nullable)]
-     pub cursor: Option<JsonValue>,
-@@ -1289,6 +1308,9 @@
- #[ts(export_to = "v2/")]
- pub struct ThreadManagedInputResponse {
-     pub state: String,
-+    #[serde(skip_serializing_if = "Option::is_none")]
-+    #[ts(optional = nullable)]
-+    pub input_kind: Option<ThreadManagedInputKind>,
-     #[serde(skip_serializing_if = "Option::is_none")]
-     #[ts(optional = nullable)]
-     pub locator: Option<JsonValue>,
-diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
---- a/codex-rs/core/src/codex_thread.rs
-+++ b/codex-rs/core/src/codex_thread.rs
-@@ -609,21 +609,21 @@
-     #[allow(clippy::too_many_arguments)]
-     pub async fn managed_participant_input(
-         &self, execution_id: &str, custody_id: &str, delivery_id: &str,
--        action: &str, text: &str, locator: Option<serde_json::Value>,
-+        action: &str, text: &str, input_kind: Option<&str>, locator: Option<serde_json::Value>,
-         cursor: Option<serde_json::Value>, limit: Option<usize>,
-     ) -> Result<serde_json::Value, String> {
-         match action {
-             "prepare" if locator.is_none() && cursor.is_none() => {
--                self.session.prepare_managed_input(execution_id, custody_id, delivery_id, text).await
-+                self.session.prepare_managed_input(execution_id, custody_id, delivery_id, text, input_kind).await
-             }
-             "append" if cursor.is_none() => {
-                 self.session.append_managed_input(execution_id, custody_id, delivery_id,
--                    locator.ok_or_else(|| "append requires its prepared locator".to_string())?, text).await
-+                    locator.ok_or_else(|| "append requires its prepared locator".to_string())?, text, input_kind).await
-             }
-             "read" | "reconcile" => {
-                 self.session.read_managed_input(execution_id, custody_id, delivery_id,
-                     locator.ok_or_else(|| "input read requires its original locator".to_string())?,
--                    text, cursor, limit.unwrap_or(64), action == "reconcile").await
-+                    text, input_kind, cursor, limit.unwrap_or(64), action == "reconcile").await
-             }
-             _ => Err("unsupported managed input action or operands".to_string()),
-         }
++/// Preserve native sub-agent ownership when a managed owner supplies context
++/// through its separate held-admission guard.
++pub(super) async fn ensure_direct_input_ownership_allowed(
++    thread: &CodexThread,
+ ) -> Result<(), JSONRPCErrorError> {
+     let config_snapshot = thread.config_snapshot().await;
+     if !can_accept_direct_input(
 diff --git a/codex-rs/core/src/managed_input.rs b/codex-rs/core/src/managed_input.rs
---- a/codex-rs/core/src/managed_input.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bd6382e19a812c9718761e01e48e91c9ebd080e
+--- /dev/null
 +++ b/codex-rs/core/src/managed_input.rs
-@@ -30,10 +30,34 @@
- 
- use crate::session::session::Session;
- 
+@@ -0,0 +1,521 @@
++//! Attributed owner input recorded at an original canonical-history boundary.
++//!
++//! The Host retains the prepared locator before dispatching append. Reconciliation never
++//! searches history preceding that boundary and never starts or steers a model turn.
++
++use std::io::BufRead;
++use std::io::BufReader;
++use std::io::Read;
++use std::io::Seek;
++use std::io::SeekFrom;
++use std::path::Path;
++use std::path::PathBuf;
++use std::sync::Arc;
++
++use codex_history::CodexHarnessMetadata;
++use codex_history::ManagedInputMetadata;
++use codex_history::ResponseItemEnvelope;
++use codex_protocol::ResponseItemId;
++use codex_protocol::items::UserMessageItem;
++use codex_protocol::models::ContentItem;
++use codex_protocol::models::ResponseItem;
++use codex_protocol::user_input::UserInput;
++use codex_rollout::CanonicalRolloutPosition;
++use codex_rollout::RolloutItem;
++use serde::Deserialize;
++use serde::Serialize;
++use serde_json::Value;
++use serde_json::json;
++use tokio::sync::oneshot;
++
++use crate::session::session::Session;
++
 +#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 +#[serde(rename_all = "snake_case")]
 +enum InputKind {
@@ -115,41 +80,59 @@ diff --git a/codex-rs/core/src/managed_input.rs b/codex-rs/core/src/managed_inpu
 +    }
 +}
 +
- #[derive(Clone, Deserialize, Serialize)]
- #[serde(rename_all = "camelCase", deny_unknown_fields)]
- struct InputLocator {
-     version: u8,
++#[derive(Clone, Deserialize, Serialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++struct InputLocator {
++    version: u8,
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    input_kind: Option<InputKind>,
-     thread_id: String,
-     execution_id: String,
-     custody_id: String,
-@@ -48,6 +72,8 @@
- #[serde(rename_all = "camelCase", deny_unknown_fields)]
- struct InputCursor {
-     version: u8,
++    thread_id: String,
++    execution_id: String,
++    custody_id: String,
++    delivery_id: String,
++    native_item_id: String,
++    source_name: String,
++    byte_offset: u64,
++    next_ordinal: u64,
++}
++
++#[derive(Clone, Deserialize, Serialize)]
++#[serde(rename_all = "camelCase", deny_unknown_fields)]
++struct InputCursor {
++    version: u8,
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    input_kind: Option<InputKind>,
-     native_item_id: String,
-     source_name: String,
-     byte_offset: u64,
-@@ -70,29 +96,40 @@
-         custody_id: &str,
-         delivery_id: &str,
-         text: &str,
++    native_item_id: String,
++    source_name: String,
++    byte_offset: u64,
++    next_ordinal: u64,
++    end_byte_offset: u64,
++    end_ordinal: u64,
++}
++
++enum InputScan {
++    Found { byte_offset: u64, end_byte_offset: u64, ordinal: u64, envelope: Box<ResponseItemEnvelope> },
++    Absent,
++    More(InputCursor),
++    Unknown(String),
++}
++
++impl Session {
++    pub(crate) async fn prepare_managed_input(
++        self: &Arc<Self>,
++        execution_id: &str,
++        custody_id: &str,
++        delivery_id: &str,
++        text: &str,
 +        input_kind: Option<&str>,
-     ) -> Result<Value, String> {
++    ) -> Result<Value, String> {
 +        let input_kind = parse_input_kind(input_kind)?;
-         validate_nonempty(delivery_id, "deliveryId")?;
-         validate_nonempty(text, "text")?;
-         self.validate_managed_input_custody(execution_id, custody_id)?;
-         let _owner = self.managed_participant.admit_input_owner(execution_id)?;
-         let _serial = self.managed_input_serial.lock().await;
-         let (path, position) = self.managed_input_source().await?;
--        let native_item = UserMessageItem::new(&[UserInput::Text {
--            text: text.to_string(),
--            text_elements: Vec::new(),
--        }]);
++        validate_nonempty(delivery_id, "deliveryId")?;
++        validate_nonempty(text, "text")?;
++        self.validate_managed_input_custody(execution_id, custody_id)?;
++        let _owner = self.managed_participant.admit_input_owner(execution_id)?;
++        let _serial = self.managed_input_serial.lock().await;
++        let (path, position) = self.managed_input_source().await?;
 +        let native_item_id = if input_kind == Some(InputKind::RuntimePolicy) {
 +            uuid::Uuid::new_v4().to_string()
 +        } else {
@@ -158,114 +141,215 @@ diff --git a/codex-rs/core/src/managed_input.rs b/codex-rs/core/src/managed_inpu
 +                text_elements: Vec::new(),
 +            }]).id
 +        };
-         let locator = InputLocator {
-             version: 1,
++        let locator = InputLocator {
++            version: 1,
 +            input_kind,
-             thread_id: self.thread_id.to_string(),
-             execution_id: execution_id.to_string(),
-             custody_id: custody_id.to_string(),
-             delivery_id: delivery_id.to_string(),
--            native_item_id: native_item.id,
++            thread_id: self.thread_id.to_string(),
++            execution_id: execution_id.to_string(),
++            custody_id: custody_id.to_string(),
++            delivery_id: delivery_id.to_string(),
 +            native_item_id,
-             source_name: source_name(&path)?,
-             byte_offset: position.byte_offset,
-             next_ordinal: paginated_ordinal(&position)?,
-         };
--        Ok(json!({ "state": "prepared", "locator": locator }))
++            source_name: source_name(&path)?,
++            byte_offset: position.byte_offset,
++            next_ordinal: paginated_ordinal(&position)?,
++        };
 +        let mut response = json!({ "state": "prepared", "locator": locator });
 +        if let Some(kind) = input_kind {
 +            response["inputKind"] = json!(kind);
 +        }
 +        Ok(response)
-     }
- 
-     pub(crate) async fn append_managed_input(
-@@ -102,9 +139,10 @@
-         delivery_id: &str,
-         locator: Value,
-         text: &str,
++    }
++
++    pub(crate) async fn append_managed_input(
++        self: &Arc<Self>,
++        execution_id: &str,
++        custody_id: &str,
++        delivery_id: &str,
++        locator: Value,
++        text: &str,
 +        input_kind: Option<&str>,
-     ) -> Result<Value, String> {
-         let locator = self.validate_managed_input_locator(
--            execution_id, custody_id, delivery_id, locator, text,
++    ) -> Result<Value, String> {
++        let locator = self.validate_managed_input_locator(
 +            execution_id, custody_id, delivery_id, locator, text, input_kind,
-         )?;
-         if locator.custody_id != custody_id {
-             return Err("input append requires its original native custody".to_string());
-@@ -132,6 +170,7 @@
-         delivery_id: &str,
-         locator: Value,
-         text: &str,
++        )?;
++        if locator.custody_id != custody_id {
++            return Err("input append requires its original native custody".to_string());
++        }
++        let owner = self.managed_participant.admit_input_owner(execution_id)?;
++        let serial = Arc::clone(&self.managed_input_serial).lock_owned().await;
++        let session = Arc::clone(self);
++        let text = text.to_string();
++        let (reply_tx, reply_rx) = oneshot::channel();
++        // The admitted owner finishes persistence and in-memory application even when its RPC
++        // disappears. Native process loss is reconciled from the original canonical locator.
++        tokio::spawn(async move {
++            let _owner = owner;
++            let _serial = serial;
++            let result = session.append_managed_input_inner(&locator, &text).await;
++            let _ = reply_tx.send(result);
++        });
++        reply_rx.await.map_err(|_| "managed input owner ended without a reply".to_string())?
++    }
++
++    pub(crate) async fn read_managed_input(
++        self: &Arc<Self>,
++        execution_id: &str,
++        custody_id: &str,
++        delivery_id: &str,
++        locator: Value,
++        text: &str,
 +        input_kind: Option<&str>,
-         cursor: Option<Value>,
-         limit: usize,
-         reconcile: bool,
-@@ -140,7 +179,7 @@
-             return Err("input read limit must be positive".to_string());
-         }
-         let locator = self.validate_managed_input_locator(
--            execution_id, custody_id, delivery_id, locator, text,
++        cursor: Option<Value>,
++        limit: usize,
++        reconcile: bool,
++    ) -> Result<Value, String> {
++        if limit == 0 {
++            return Err("input read limit must be positive".to_string());
++        }
++        let locator = self.validate_managed_input_locator(
 +            execution_id, custody_id, delivery_id, locator, text, input_kind,
-         )?;
-         let _owner = if reconcile {
-             Some(self.managed_participant.admit_input_owner(execution_id)?)
-@@ -168,9 +207,9 @@
-         if found {
-             let envelope = self.managed_input_envelope(&locator, text);
-             if reconcile {
--                self.record_managed_input_for_model(&envelope).await;
-+                self.record_managed_input_for_model(&envelope).await?;
-             }
--            response["contextApplied"] = json!(self.managed_input_is_in_model(&envelope).await);
-+            response["contextApplied"] = json!(self.managed_input_is_in_model(&envelope).await?);
-         }
-         Ok(response)
-     }
-@@ -192,13 +231,16 @@
-         delivery_id: &str,
-         value: Value,
-         text: &str,
++        )?;
++        let _owner = if reconcile {
++            Some(self.managed_participant.admit_input_owner(execution_id)?)
++        } else { None };
++        let _serial = self.managed_input_serial.lock().await;
++        let (path, end) = self.managed_input_source().await?;
++        validate_source(&locator, &path, &end)?;
++        let mut cursor = match cursor {
++            Some(value) => serde_json::from_value::<InputCursor>(value)
++                .map_err(|err| format!("invalid managed input cursor: {err}"))?,
++            None => initial_cursor(&locator, &end)?,
++        };
++        validate_cursor(&locator, &cursor, &end)?;
++        // Another exact append can finish between paginated reads. Continue from
++        // the already examined boundary, but absence must reach the current
++        // canonical endpoint observed under this same append-serialization lock.
++        cursor.end_byte_offset = end.byte_offset;
++        cursor.end_ordinal = paginated_ordinal(&end)?;
++        let scan = scan_input_page(&path, &locator, text, cursor, limit).await?;
++        let context_applied = if let InputScan::Found { envelope, .. } = &scan {
++            if reconcile {
++                self.record_managed_input_for_model(envelope).await?;
++            }
++            Some(self.managed_input_is_in_model(envelope).await?)
++        } else {
++            None
++        };
++        let original_append_absent = matches!(&scan, InputScan::Absent)
++            && locator.custody_id == custody_id;
++        let mut response = scan_response(&locator, scan);
++        response["originalAppendAbsent"] = json!(original_append_absent);
++        response["contextApplied"] = json!(context_applied);
++        Ok(response)
++    }
++
++    fn validate_managed_input_custody(
++        &self, execution_id: &str, custody_id: &str,
++    ) -> Result<(), String> {
++        let state = self.managed_participant.control(execution_id, "read")?;
++        if state.custody_id != custody_id {
++            return Err("managed input custody does not match the original Session".to_string());
++        }
++        Ok(())
++    }
++
++    fn validate_managed_input_locator(
++        &self,
++        execution_id: &str,
++        custody_id: &str,
++        delivery_id: &str,
++        value: Value,
++        text: &str,
 +        input_kind: Option<&str>,
-     ) -> Result<InputLocator, String> {
++    ) -> Result<InputLocator, String> {
 +        let input_kind = parse_input_kind(input_kind)?;
-         self.validate_managed_input_custody(execution_id, custody_id)?;
-         validate_nonempty(delivery_id, "deliveryId")?;
-         validate_nonempty(text, "text")?;
-         let locator: InputLocator = serde_json::from_value(value)
-             .map_err(|err| format!("invalid managed input locator: {err}"))?;
-         if locator.version != 1
++        self.validate_managed_input_custody(execution_id, custody_id)?;
++        validate_nonempty(delivery_id, "deliveryId")?;
++        validate_nonempty(text, "text")?;
++        let locator: InputLocator = serde_json::from_value(value)
++            .map_err(|err| format!("invalid managed input locator: {err}"))?;
++        if locator.version != 1
 +            || locator.input_kind != input_kind
-             || locator.thread_id != self.thread_id.to_string()
-             || locator.execution_id != execution_id
-             || locator.delivery_id != delivery_id
-@@ -239,7 +281,7 @@
-                     // A previous checked append may have reached canonical history before a
-                     // later metadata or flush error. The hold remains until this exact original
-                     // operation is resolved; apply by native item identity without writing again.
--                    self.record_managed_input_for_model(&self.managed_input_envelope(locator, text)).await;
-+                    self.record_managed_input_for_model(&self.managed_input_envelope(locator, text)).await?;
-                     let mut response = scan_response(locator, found);
-                     response["contextApplied"] = json!(true);
-                     return Ok(response);
-@@ -260,7 +302,7 @@
-                 "canonical flush outcome requires reconciliation: {err}"
-             ))));
-         }
--        self.record_managed_input_for_model(&envelope).await;
-+        self.record_managed_input_for_model(&envelope).await?;
-         let (path, after) = self.managed_input_source().await?;
-         validate_source(locator, &path, &after)?;
-         let mut cursor = InputCursor {
-@@ -284,19 +326,31 @@
-     }
- 
-     fn managed_input_envelope(&self, locator: &InputLocator, text: &str) -> ResponseItemEnvelope {
--        let mut item = self.response_item_from_user_input(vec![UserInput::Text {
--            text: text.to_string(),
--            text_elements: Vec::new(),
--        }]);
++            || locator.thread_id != self.thread_id.to_string()
++            || locator.execution_id != execution_id
++            || locator.delivery_id != delivery_id
++            || uuid::Uuid::parse_str(&locator.native_item_id).is_err()
++            || locator.custody_id.is_empty()
++        {
++            return Err("managed input locator identity does not match the request".to_string());
++        }
++        Ok(locator)
++    }
++
++    async fn managed_input_source(&self) -> Result<(PathBuf, CanonicalRolloutPosition), String> {
++        let live = self.live_thread_for_persistence("managed input")
++            .map_err(|err| err.to_string())?;
++        let position = live.canonical_position().await.map_err(|err| err.to_string())?;
++        let path = live.local_rollout_path().await.map_err(|err| err.to_string())?
++            .ok_or_else(|| "managed input requires its original local canonical source".to_string())?;
++        let meta = codex_rollout::read_session_meta_line(&path).await
++            .map_err(|err| format!("cannot verify managed input source: {err}"))?;
++        if meta.meta.id != self.thread_id {
++            return Err("managed input source thread identity changed".to_string());
++        }
++        paginated_ordinal(&position)?;
++        Ok((path, position))
++    }
++
++    async fn append_managed_input_inner(
++        &self, locator: &InputLocator, text: &str,
++    ) -> Result<Value, String> {
++        let (path, before) = self.managed_input_source().await?;
++        validate_source(locator, &path, &before)?;
++        let mut cursor = initial_cursor(locator, &before)?;
++        loop {
++            let scan = scan_input_page(&path, locator, text, cursor, 64).await?;
++            match scan {
++                InputScan::More(next) => cursor = next,
++                InputScan::Absent => break,
++                InputScan::Found { ref envelope, .. } => {
++                    // A previous checked append may have reached canonical history before a
++                    // later metadata or flush error. The hold remains until this exact original
++                    // operation is resolved; apply by native item identity without writing again.
++                    self.record_managed_input_for_model(envelope).await?;
++                    let mut response = scan_response(locator, scan);
++                    response["contextApplied"] = json!(true);
++                    return Ok(response);
++                }
++                result => return Ok(scan_response(locator, result)),
++            }
++        }
++        let envelope = self.managed_input_envelope(locator, text);
++        if let Err(err) = self.persist_managed_input_for_model(envelope).await {
++            return Ok(scan_response(locator, InputScan::Unknown(err)));
++        }
++        let (path, after) = self.managed_input_source().await?;
++        validate_source(locator, &path, &after)?;
++        let mut cursor = InputCursor {
++            byte_offset: before.byte_offset,
++            next_ordinal: paginated_ordinal(&before)?,
++            ..initial_cursor(locator, &after)?
++        };
++        loop {
++            match scan_input_page(&path, locator, text, cursor, 64).await? {
++                InputScan::More(next) => cursor = next,
++                InputScan::Absent => return Ok(scan_response(locator, InputScan::Unknown(
++                    "appended input was not found in its canonical suffix".to_string(),
++                ))),
++                result => {
++                    let mut response = scan_response(locator, result);
++                    response["contextApplied"] = json!(true);
++                    return Ok(response);
++                }
++            }
++        }
++    }
++
++    fn managed_input_envelope(&self, locator: &InputLocator, text: &str) -> ResponseItemEnvelope {
 +        let mut item = if locator.input_kind == Some(InputKind::RuntimePolicy) {
 +            ResponseItem::Message {
++                encrypted_content: None,
++                status: None,
 +                id: None,
 +                role: "developer".to_string(),
 +                content: vec![ContentItem::InputText { text: text.to_string() }],
@@ -278,148 +362,552 @@ diff --git a/codex-rs/core/src/managed_input.rs b/codex-rs/core/src/managed_inpu
 +                text_elements: Vec::new(),
 +            }])
 +        };
-         item.set_id(Some(ResponseItemId::with_suffix("msg", &locator.native_item_id)));
-         ResponseItemEnvelope {
-             item,
-             metadata: Some(CodexHarnessMetadata {
++        item.set_id(Some(ResponseItemId::with_suffix("msg", &locator.native_item_id)));
++        ResponseItemEnvelope {
++            item,
++            metadata: Some(CodexHarnessMetadata {
 +                client_authored: locator.input_kind == Some(InputKind::RuntimePolicy),
-                 managed_input: Some(ManagedInputMetadata {
-                     execution_id: locator.execution_id.clone(),
-                     custody_id: locator.custody_id.clone(),
-                     delivery_id: locator.delivery_id.clone(),
-                     native_item_id: locator.native_item_id.clone(),
++                managed_input: Some(ManagedInputMetadata {
++                    execution_id: locator.execution_id.clone(),
++                    custody_id: locator.custody_id.clone(),
++                    delivery_id: locator.delivery_id.clone(),
++                    native_item_id: locator.native_item_id.clone(),
 +                    input_kind: locator.input_kind.map(|kind| kind.as_str().to_string()),
-                 }),
-                 ..Default::default()
-             }),
-@@ -334,6 +388,7 @@
- fn initial_cursor(locator: &InputLocator, end: &CanonicalRolloutPosition) -> Result<InputCursor, String> {
-     Ok(InputCursor {
-         version: 1,
++                }),
++                ..Default::default()
++            }),
++        }
++    }
++}
++
++fn validate_nonempty(value: &str, name: &str) -> Result<(), String> {
++    if value.trim().is_empty() {
++        Err(format!("managed input {name} must not be empty"))
++    } else {
++        Ok(())
++    }
++}
++
++fn paginated_ordinal(position: &CanonicalRolloutPosition) -> Result<u64, String> {
++    position.next_ordinal.ok_or_else(|| "managed input requires paginated canonical history".to_string())
++}
++
++fn source_name(path: &Path) -> Result<String, String> {
++    codex_rollout::plain_rollout_path(path).file_name().and_then(|name| name.to_str()).map(str::to_string)
++        .ok_or_else(|| "managed input source has no UTF-8 filename".to_string())
++}
++
++fn validate_source(locator: &InputLocator, path: &Path, end: &CanonicalRolloutPosition) -> Result<(), String> {
++    // Older locators may name the compressed sibling. Compression preserves
++    // the original JSONL bytes and does not create a new logical rollout.
++    let stored_name = Path::new(&locator.source_name);
++    if stored_name.file_name().and_then(|name| name.to_str()) != Some(locator.source_name.as_str())
++        || source_name(path)? != source_name(stored_name)?
++        || end.byte_offset < locator.byte_offset
++        || paginated_ordinal(end)? < locator.next_ordinal
++    {
++        return Err("managed input original source or prepared boundary changed".to_string());
++    }
++    Ok(())
++}
++
++fn initial_cursor(locator: &InputLocator, end: &CanonicalRolloutPosition) -> Result<InputCursor, String> {
++    Ok(InputCursor {
++        version: 1,
 +        input_kind: locator.input_kind,
-         native_item_id: locator.native_item_id.clone(),
-         source_name: locator.source_name.clone(),
-         byte_offset: locator.byte_offset,
-@@ -345,6 +400,7 @@
- 
- fn validate_cursor(locator: &InputLocator, cursor: &InputCursor, current: &CanonicalRolloutPosition) -> Result<(), String> {
-     if cursor.version != 1
++        native_item_id: locator.native_item_id.clone(),
++        source_name: locator.source_name.clone(),
++        byte_offset: locator.byte_offset,
++        next_ordinal: locator.next_ordinal,
++        end_byte_offset: end.byte_offset,
++        end_ordinal: paginated_ordinal(end)?,
++    })
++}
++
++fn validate_cursor(locator: &InputLocator, cursor: &InputCursor, current: &CanonicalRolloutPosition) -> Result<(), String> {
++    if cursor.version != 1
 +        || cursor.input_kind != locator.input_kind
-         || cursor.native_item_id != locator.native_item_id
-         || cursor.source_name != locator.source_name
-         || cursor.byte_offset < locator.byte_offset
-@@ -405,10 +461,11 @@
-             let exact_identity = binding.execution_id == locator.execution_id
-                 && binding.custody_id == locator.custody_id
-                 && binding.delivery_id == locator.delivery_id
--                && binding.native_item_id == locator.native_item_id;
++        || cursor.native_item_id != locator.native_item_id
++        || cursor.source_name != locator.source_name
++        || cursor.byte_offset < locator.byte_offset
++        || cursor.next_ordinal < locator.next_ordinal
++        || cursor.byte_offset > cursor.end_byte_offset
++        || cursor.next_ordinal > cursor.end_ordinal
++        || cursor.end_byte_offset > current.byte_offset
++        || cursor.end_ordinal > paginated_ordinal(current)?
++    {
++        return Err("managed input cursor is outside its original canonical suffix".to_string());
++    }
++    Ok(())
++}
++
++async fn scan_input_page(
++    path: &Path, locator: &InputLocator, text: &str, cursor: InputCursor, limit: usize,
++) -> Result<InputScan, String> {
++    let path = path.to_path_buf();
++    let locator = locator.clone();
++    let text = text.to_owned();
++    let (stop, keep_running) = oneshot::channel::<()>();
++    let result = tokio::task::spawn_blocking(move || {
++        let file = codex_rollout::open_rollout_seekable_reader(&path, || stop.is_closed())
++            .map_err(|err| err.to_string())?;
++        scan_input_records(file, &locator, &text, cursor, limit)
++    }).await;
++    drop(keep_running);
++    result.map_err(|err| err.to_string())?
++}
++
++fn scan_input_records(
++    mut file: impl Read + Seek, locator: &InputLocator, text: &str, mut cursor: InputCursor, limit: usize,
++) -> Result<InputScan, String> {
++    file.seek(SeekFrom::Start(cursor.byte_offset)).map_err(|err| err.to_string())?;
++    let mut reader = BufReader::new(file.take(cursor.end_byte_offset - cursor.byte_offset));
++    for _ in 0..limit {
++        if cursor.byte_offset == cursor.end_byte_offset {
++            return Ok(if cursor.next_ordinal == cursor.end_ordinal {
++                InputScan::Absent
++            } else {
++                InputScan::Unknown("canonical suffix ended at a different ordinal".to_string())
++            });
++        }
++        let start = cursor.byte_offset;
++        let mut bytes = Vec::new();
++        let read = reader.read_until(b'\n', &mut bytes).map_err(|err| err.to_string())?;
++        if read == 0 || bytes.last() != Some(&b'\n') {
++            return Ok(InputScan::Unknown("canonical suffix has an incomplete record".to_string()));
++        }
++        cursor.byte_offset = cursor.byte_offset.checked_add(read as u64)
++            .ok_or_else(|| "canonical input offset overflow".to_string())?;
++        let value: Value = match serde_json::from_slice(&bytes) {
++            Ok(value) => value,
++            Err(err) => return Ok(InputScan::Unknown(format!("canonical input record cannot be decoded: {err}"))),
++        };
++        let line = match codex_rollout::decode_rollout_line(value) {
++            Ok(line) => line,
++            Err(err) => return Ok(InputScan::Unknown(format!("canonical input record cannot be interpreted: {err}"))),
++        };
++        let ordinal = cursor.next_ordinal;
++        if line.ordinal != Some(ordinal) {
++            return Ok(InputScan::Unknown("canonical input suffix has an ordinal gap".to_string()));
++        }
++        cursor.next_ordinal = ordinal.checked_add(1)
++            .ok_or_else(|| "canonical input ordinal overflow".to_string())?;
++        if let RolloutItem::ResponseItem(envelope) = line.item
++            && let Some(binding) = envelope.metadata.as_ref().and_then(|metadata| metadata.managed_input.as_ref())
++            && (binding.delivery_id == locator.delivery_id || binding.native_item_id == locator.native_item_id)
++        {
++            let exact_identity = binding.execution_id == locator.execution_id
++                && binding.custody_id == locator.custody_id
++                && binding.delivery_id == locator.delivery_id
 +                && binding.native_item_id == locator.native_item_id
 +                && binding.input_kind.as_deref() == locator.input_kind.map(InputKind::as_str);
-             let exact_text = matches!(&envelope.item, ResponseItem::Message { id: Some(id), role, content, .. }
-                 if id == &ResponseItemId::with_suffix("msg", &locator.native_item_id)
--                    && role == "user"
++            let exact_text = matches!(&envelope.item, ResponseItem::Message { id: Some(id), role, content, .. }
++                if id == &ResponseItemId::with_suffix("msg", &locator.native_item_id)
 +                    && role == (if locator.input_kind.is_some() { "developer" } else { "user" })
-                     && matches!(content.as_slice(), [ContentItem::InputText { text: actual }] if actual == text));
-             if !exact_identity || !exact_text {
-                 return Ok(InputScan::Unknown("canonical delivery identity or text conflicts with the request".to_string()));
-@@ -432,6 +489,9 @@
-         // A read proves canonical receipt, not application to the current model context.
-         "contextApplied": null,
-     });
++                    && matches!(content.as_slice(), [ContentItem::InputText { text: actual }] if actual == text));
++            if !exact_identity || !exact_text {
++                return Ok(InputScan::Unknown("canonical delivery identity or text conflicts with the request".to_string()));
++            }
++            return Ok(InputScan::Found { byte_offset: start, end_byte_offset: cursor.byte_offset, ordinal, envelope: Box::new(envelope) });
++        }
++    }
++    Ok(InputScan::More(cursor))
++}
++
++fn scan_response(locator: &InputLocator, scan: InputScan) -> Value {
++    let mut response = json!({
++        "threadId": locator.thread_id,
++        "executionId": locator.execution_id,
++        "custodyId": locator.custody_id,
++        "deliveryId": locator.delivery_id,
++        "nativeItemId": locator.native_item_id,
++        "clientId": locator.delivery_id,
++        "turnId": null,
++        "source": "canonical_history",
++        // A read proves canonical receipt, not application to the current model context.
++        "contextApplied": null,
++    });
 +    if let Some(kind) = locator.input_kind {
 +        response["inputKind"] = json!(kind);
 +    }
-     match scan {
-         InputScan::Found { byte_offset, end_byte_offset, ordinal } => {
-             response["state"] = json!("accepted");
-diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
---- a/codex-rs/core/src/session/mod.rs
-+++ b/codex-rs/core/src/session/mod.rs
-@@ -3402,26 +3402,63 @@
- 
-     /// Apply an already persisted, exactly attributed owner item to model context only once.
-     /// The caller holds input admission; canonical history was established separately.
--    pub(crate) async fn record_managed_input_for_model(&self, envelope: &ResponseItemEnvelope) {
-+    pub(crate) async fn record_managed_input_for_model(
-+        &self,
-+        envelope: &ResponseItemEnvelope,
-+    ) -> Result<(), String> {
-         let mut state = self.state.lock().await;
--        if state.history.annotated_items().iter().any(|item| item == envelope) {
--            return;
--        }
--        // This path admits only the exact plain-text user item. ContextManager's
--        // fallback policy applies to tool output, never truncates this user text.
-+        if Self::managed_input_in_history(state.history.annotated_items(), envelope)? {
-+            return Ok(());
++    match scan {
++        InputScan::Found { byte_offset, end_byte_offset, ordinal, .. } => {
++            response["state"] = json!("accepted");
++            response["record"] = json!({ "byteOffset": byte_offset, "endByteOffset": end_byte_offset, "ordinal": ordinal });
 +        }
-+        // This path admits only attributed plain-text owner input. Runtime policy
-+        // retains developer authority; ordinary owner input retains user role.
-+        // ContextManager's fallback policy applies to tool output, not this text.
-         let text_bytes = match &envelope.item {
--            ResponseItem::Message { role, content, .. } if role == "user" => content.iter()
-+            ResponseItem::Message { role, content, .. } if role == "user" || role == "developer" => content.iter()
-                 .map(|item| match item { ContentItem::InputText { text } => text.len(), _ => 0 })
-                 .sum(),
--            _ => unreachable!("managed input is a user message"),
-+            _ => unreachable!("managed input is an attributed owner message"),
-         };
-         let policy = codex_utils_output_truncation::TruncationPolicy::Bytes(text_bytes);
-         state.current_time_reminder.note_recorded_items(std::slice::from_ref(&envelope.item));
-         state.history.record_annotated_items(std::slice::from_ref(envelope), policy);
--    }
--
--    pub(crate) async fn managed_input_is_in_model(&self, envelope: &ResponseItemEnvelope) -> bool {
--        self.state.lock().await.history.annotated_items().iter().any(|item| item == envelope)
++        InputScan::Absent => response["state"] = json!("absent"),
++        InputScan::More(cursor) => {
++            response["state"] = json!("more");
++            response["cursor"] = json!(cursor);
++        }
++        InputScan::Unknown(reason) => {
++            response["state"] = json!("unknown");
++            response["reason"] = json!(reason);
++        }
++    }
++    response
++}
+diff --git a/codex-rs/core/src/session/inject.rs b/codex-rs/core/src/session/inject.rs
+index 0d2fed11db745623319b9bf5edc0faab3170ce6c..4ee57f657e9f6836780d8fb6639afcac7746454d 100644
+--- a/codex-rs/core/src/session/inject.rs
++++ b/codex-rs/core/src/session/inject.rs
+@@ -114,6 +114,97 @@ impl Session {
+             .await;
+     }
+ 
++    /// The caller retains managed input admission and append serialization.
++    /// Commit required first-context records and supplied assistant items as one
++    /// strict append, then flush, before changing any model-visible baseline.
++    pub(crate) async fn record_managed_assistant_context(
++        &self,
++        items: Vec<ResponseItem>,
++        turn_context: &TurnContext,
++        initial_step: Option<&crate::session::step_context::StepContext>,
++    ) -> codex_protocol::error::Result<()> {
++        let mut prefix_items = Vec::new();
++        let mut prefix_images = Vec::new();
++        let mut initial_baseline = None;
++        if let Some(step_context) = initial_step {
++            let world_state = self.build_world_state_for_step(step_context, true).await?;
++            let (updates, snapshot) = self.build_initial_context_with_world_state(
++                step_context, &world_state,
++            ).await;
++            let context_items = crate::context_manager::updates::merge_world_state_updates(updates);
++            let (prepared, images) = self.prepare_conversation_items_for_history(
++                turn_context, &step_context.settings.model_info, &context_items,
++            ).await;
++            prefix_items = prepared;
++            prefix_images = images;
++            initial_baseline = Some((snapshot, step_context.to_turn_context_item()));
++        }
++        let (response_items, images) = self.prepare_conversation_items_for_history(
++            turn_context, turn_context.model_info(), &items,
++        ).await;
++        debug_assert!(images.is_empty(), "managed context accepts plain assistant text only");
++        let mut envelopes = response_items.iter().cloned()
++            .map(ResponseItemEnvelope::new)
++            .map(|envelope| self.annotate_client_response_item(envelope)).collect::<Vec<_>>();
++        // Preserve the supplied assistant bytes without using a tool-output
++        // budget; ordinary generated prefix preparation/policy remains intact.
++        let text_bytes = response_items.iter().map(|item| match item {
++            ResponseItem::Message { content, .. } => content.iter().map(|part| match part {
++                codex_protocol::models::ContentItem::OutputText { text, .. } => text.len(),
++                _ => unreachable!("managed context accepts assistant text only"),
++            }).sum::<usize>(),
++            _ => unreachable!("managed context accepts assistant messages only"),
++        }).sum();
++        {
++            let mut state = self.state.lock().await;
++            // Prepare canonical native envelopes, including their sequence, source
++            // revision and order, without exposing them before durable acceptance.
++            let mut history = state.history.clone();
++            let mut rollout_items = Vec::new();
++            if let Some((snapshot, reference)) = &initial_baseline {
++                history.set_world_state_baseline(snapshot.clone());
++                let mut prefix = prefix_items.iter().cloned()
++                    .map(ResponseItemEnvelope::new).collect::<Vec<_>>();
++                history.record_annotated_items(
++                    &mut prefix, turn_context.model_info().truncation_policy.into(),
++                );
++                rollout_items.extend(prefix.into_iter().map(codex_history::RolloutItem::ResponseItem));
++                rollout_items.push(codex_history::RolloutItem::WorldState(
++                    codex_protocol::protocol::WorldStateItem::full(snapshot.clone().into_object()),
++                ));
++                rollout_items.push(codex_history::RolloutItem::TurnContext(reference.clone()));
++            }
++            for envelope in &mut envelopes {
++                envelope.metadata.get_or_insert_default().user_input_order =
++                    Some(history.reserve_input_order());
++            }
++            history.record_annotated_items(
++                &mut envelopes, codex_utils_output_truncation::TruncationPolicy::Bytes(text_bytes),
++            );
++            rollout_items.extend(envelopes.into_iter().map(codex_history::RolloutItem::ResponseItem));
++            let live = self.live_thread_for_persistence("append managed assistant context")
++                .map_err(std::io::Error::other)?;
++            live.append_items(&rollout_items).await.map_err(std::io::Error::other)?;
++            live.flush().await.map_err(std::io::Error::other)?;
++            state.history = history;
++            if let Some((_, reference)) = initial_baseline {
++                state.set_reference_context_item(Some(reference));
++                state.current_time_reminder.note_recorded_items(&prefix_items);
++            }
++            state.current_time_reminder.note_recorded_items(&response_items);
++        }
++        for image in prefix_images {
++            self.services.analytics_events_client.track_image_preparation(
++                codex_analytics::ImagePreparationFact {
++                    turn_id: turn_context.sub_id.clone(), metadata: image,
++                },
++            );
++        }
++        self.send_raw_response_items(turn_context, &prefix_items).await;
++        self.send_raw_response_items(turn_context, &response_items).await;
 +        Ok(())
 +    }
 +
-+    pub(crate) async fn managed_input_is_in_model(
-+        &self,
-+        envelope: &ResponseItemEnvelope,
-+    ) -> Result<bool, String> {
-+        Self::managed_input_in_history(self.state.lock().await.history.annotated_items(), envelope)
-+    }
-+
-+    fn managed_input_in_history(
-+        history: &[ResponseItemEnvelope],
-+        envelope: &ResponseItemEnvelope,
-+    ) -> Result<bool, String> {
-+        let ResponseItem::Message { id: Some(expected_id), role: expected_role,
-+            content: expected_content, phase: expected_phase, .. } = &envelope.item else {
-+            return Err("managed input has no original message identity".to_string());
-+        };
-+        // The canonical scan already authenticates custody, kind and exact text.
-+        // Model-context presence is the original native ID and authoritative
-+        // message payload, not equality of incidental harness annotations.
-+        let mut found = false;
-+        for item in history {
-+            if item.item.id() != Some(expected_id) {
-+                continue;
-+            }
-+            if !matches!(&item.item, ResponseItem::Message { role, content, phase, .. }
-+                if role == expected_role && content == expected_content && phase == expected_phase)
-+            {
-+                return Err("managed input native identity conflicts with its model-context payload".to_string());
-+            }
-+            if found {
-+                return Err("managed input native identity is duplicated in model context".to_string());
-+            }
-+            found = true;
-+        }
-+        Ok(found)
-     }
- 
-     async fn record_prepared_conversation_items(
+     pub(crate) fn annotate_client_response_item(
+         &self,
+         mut envelope: ResponseItemEnvelope,
 diff --git a/codex-rs/history/src/lib.rs b/codex-rs/history/src/lib.rs
+index 28ad371cde7737e9b5a924d4b2da4dfdde9e10e9..d5520ed2062789b12fa90b1a0a855d1831b4b730 100644
 --- a/codex-rs/history/src/lib.rs
 +++ b/codex-rs/history/src/lib.rs
-@@ -67,6 +67,8 @@
-     pub custody_id: String,
-     pub delivery_id: String,
-     pub native_item_id: String,
+@@ -158,6 +158,21 @@ pub struct CodexHarnessMetadata {
+     /// Sender context captured by the host when this task message was accepted.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub sender_user_messages: Option<Box<SenderUserMessages>>,
++
++    /// Original owner attribution for an input recorded while a managed participant is held.
++    /// Persisted beside the response item, never sent as Responses API metadata.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub managed_input: Option<ManagedInputMetadata>,
++}
++
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
++pub struct ManagedInputMetadata {
++    pub execution_id: String,
++    pub custody_id: String,
++    pub delivery_id: String,
++    pub native_item_id: String,
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    pub input_kind: Option<String>,
  }
  
- impl ResponseItemEnvelope {
+ fn deserialize_mcp_attribution_checkpoint<'de, D>(
+diff --git a/codex-rs/rollout/src/lib.rs b/codex-rs/rollout/src/lib.rs
+index 9f640a526ceb2ae4e789390e6fd6a312796eaef0..b8a07e02a5cb856f1a1fdbf43e02410cf3af9a4f 100644
+--- a/codex-rs/rollout/src/lib.rs
++++ b/codex-rs/rollout/src/lib.rs
+@@ -152,6 +152,7 @@ pub use policy::persisted_rollout_item;
+ pub use policy::persisted_rollout_items;
+ pub use policy::should_persist_response_item;
+ pub use policy::should_persist_response_item_for_memories;
++pub use recorder::CanonicalRolloutPosition;
+ pub use recorder::RolloutRecorder;
+ pub use recorder::RolloutRecorderParams;
+ pub use recorder::append_rollout_item_to_path;
+diff --git a/codex-rs/rollout/src/recorder.rs b/codex-rs/rollout/src/recorder.rs
+index abee7efcfad67ce23d37a7478433db69b89e893c..5548a5c4f4b7f0fd6f5f4e7cb52d2c64878a1fbe 100644
+--- a/codex-rs/rollout/src/recorder.rs
++++ b/codex-rs/rollout/src/recorder.rs
+@@ -20,6 +20,8 @@ use codex_protocol::ThreadId;
+ use codex_protocol::capabilities::SelectedCapabilityRoot;
+ use codex_protocol::dynamic_tools::DynamicToolSpec;
+ use codex_protocol::models::BaseInstructions;
++use serde::Deserialize;
++use serde::Serialize;
+ use serde_json::Value;
+ use time::OffsetDateTime;
+ use time::format_description::FormatItem;
+@@ -86,6 +88,15 @@ pub struct RolloutRecorder {
+     pub(crate) rollout_path: PathBuf,
+ }
+ 
++/// A canonical history boundary captured by the serialized rollout writer after persistence.
++#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
++pub struct CanonicalRolloutPosition {
++    /// The next record ordinal for paginated history, or `None` for legacy history.
++    pub next_ordinal: Option<u64>,
++    /// The byte length of the original JSONL file at this boundary.
++    pub byte_offset: u64,
++}
++
+ #[derive(Clone)]
+ #[allow(clippy::large_enum_variant)]
+ pub enum RolloutRecorderParams {
+@@ -136,6 +147,9 @@ enum RolloutCmd {
+     Flush {
+         ack: oneshot::Sender<std::io::Result<()>>,
+     },
++    CanonicalPosition {
++        ack: oneshot::Sender<std::io::Result<CanonicalRolloutPosition>>,
++    },
+     Shutdown {
+         ack: oneshot::Sender<std::io::Result<()>>,
+     },
+@@ -1140,6 +1154,27 @@ impl RolloutRecorder {
+         })?
+     }
+ 
++    /// Persist preceding records and capture their canonical boundary in writer order.
++    ///
++    /// Later appends may advance the file after this returns. The returned byte offset and
++    /// ordinal describe the same completed prefix, rather than a separate filesystem observation.
++    pub async fn canonical_position(&self) -> std::io::Result<CanonicalRolloutPosition> {
++        let (tx, rx) = oneshot::channel();
++        self.tx
++            .send(RolloutCmd::CanonicalPosition { ack: tx })
++            .await
++            .map_err(|e| {
++                self.writer_task.terminal_failure().unwrap_or_else(|| {
++                    IoError::other(format!("failed to queue canonical rollout position: {e}"))
++                })
++            })?;
++        rx.await.map_err(|e| {
++            self.writer_task.terminal_failure().unwrap_or_else(|| {
++                IoError::other(format!("failed waiting for canonical rollout position: {e}"))
++            })
++        })?
++    }
++
+     pub async fn load_rollout_items(
+         path: &Path,
+     ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
+@@ -1779,6 +1814,20 @@ impl RolloutWriterState {
+         self.write_pending_with_recovery("flush").await
+     }
+ 
++    async fn canonical_position(&mut self) -> std::io::Result<CanonicalRolloutPosition> {
++        // Unlike an empty flush, this also materializes a deferred SessionMeta-only rollout.
++        self.persist().await?;
++        let writer = self
++            .writer
++            .as_ref()
++            .ok_or_else(|| IoError::other("canonical rollout writer is not open"))?;
++        let byte_offset = writer.file.metadata().await?.len();
++        Ok(CanonicalRolloutPosition {
++            next_ordinal: self.ordinal_state.current()?,
++            byte_offset,
++        })
++    }
++
+     async fn shutdown(&mut self) -> std::io::Result<()> {
+         if self.is_deferred() && self.pending_items.is_empty() {
+             return Ok(());
+@@ -1929,6 +1978,9 @@ async fn rollout_writer(
+             RolloutCmd::Flush { ack } => {
+                 let _ = ack.send(state.flush().await);
+             }
++            RolloutCmd::CanonicalPosition { ack } => {
++                let _ = ack.send(state.canonical_position().await);
++            }
+             RolloutCmd::Discard { ack } => {
+                 let _ = ack.send(());
+                 break;
+diff --git a/codex-rs/thread-store/src/live_thread.rs b/codex-rs/thread-store/src/live_thread.rs
+index a104a15ab5e82ab1035467f2a4a09c5101fff378..bcda587358701ba8ed3d3e665a055fe77a5de24f 100644
+--- a/codex-rs/thread-store/src/live_thread.rs
++++ b/codex-rs/thread-store/src/live_thread.rs
+@@ -5,6 +5,7 @@ use std::sync::Arc;
+ use codex_protocol::ThreadId;
+ use codex_protocol::protocol::ThreadHistoryMode;
+ use codex_protocol::protocol::ThreadMemoryMode;
++use codex_rollout::CanonicalRolloutPosition;
+ use codex_rollout::RolloutItem;
+ use codex_rollout::RolloutPersistenceTelemetry;
+ use codex_rollout::measure_and_filter_rollout_items;
+@@ -311,6 +312,14 @@ impl LiveThread {
+             .await
+     }
+ 
++    /// Captures the current canonical history boundary through this thread's live writer.
++    pub async fn canonical_position(&self) -> ThreadStoreResult<CanonicalRolloutPosition> {
++        let position = self.thread_store.canonical_position(self.thread_id).await?;
++        self.flush_pending_metadata_update_for_existing_history()
++            .await?;
++        Ok(position)
++    }
++
+     pub async fn shutdown(&self) -> ThreadStoreResult<()> {
+         let metadata_result = self
+             .flush_pending_metadata_update_for_existing_history()
+diff --git a/codex-rs/thread-store/src/local/live_writer.rs b/codex-rs/thread-store/src/local/live_writer.rs
+index 04a623930d001766bf94c163f13447c0a037abdb..aa3de628438f535c03f22acbaf13c5bab648171a 100644
+--- a/codex-rs/thread-store/src/local/live_writer.rs
++++ b/codex-rs/thread-store/src/local/live_writer.rs
+@@ -5,6 +5,7 @@ use codex_protocol::ThreadId;
+ use codex_protocol::protocol::SessionMeta;
+ use codex_protocol::protocol::ThreadHistoryMode;
+ use codex_protocol::protocol::ThreadMemoryMode;
++use codex_rollout::CanonicalRolloutPosition;
+ use codex_rollout::RolloutConfig;
+ use codex_rollout::RolloutItem;
+ use codex_rollout::RolloutRecorder;
+@@ -201,6 +202,30 @@ pub(super) async fn flush_thread(
+     write_and_project(store, thread_id, RolloutWriteOp::Flush).await
+ }
+ 
++pub(super) async fn canonical_position(
++    store: &LocalThreadStore,
++    thread_id: ThreadId,
++) -> ThreadStoreResult<CanonicalRolloutPosition> {
++    let _live_writer_guard = store.live_writer_locks.lock(thread_id).await;
++    let (recorder, rollout_id, history_mode) = live_writer_parts(store, thread_id).await?;
++    let position = recorder
++        .canonical_position()
++        .await
++        .map_err(thread_store_io_error)?;
++    if matches!(history_mode, ThreadHistoryMode::Paginated)
++        && let Err(err) = super::thread_history_materialization::materialize_to_sqlite(
++            store,
++            rollout_id,
++            recorder.rollout_path(),
++        )
++        .await
++    {
++        warn!("failed to project canonical rollout position for {thread_id}: {err}");
++    }
++    sync_materialized_rollout_path(store, thread_id, recorder.rollout_path()).await?;
++    Ok(position)
++}
++
+ pub(super) async fn shutdown_thread(
+     store: &LocalThreadStore,
+     thread_id: ThreadId,
+diff --git a/codex-rs/thread-store/src/local/mod.rs b/codex-rs/thread-store/src/local/mod.rs
+index 680a9de531e75ec411012d0f18f6db2ba8be8774..bb861e9aa51a5cc08b6e54ec56dfc1f7650e1a3b 100644
+--- a/codex-rs/thread-store/src/local/mod.rs
++++ b/codex-rs/thread-store/src/local/mod.rs
+@@ -46,6 +46,7 @@ mod timestamp_metadata_tests;
+ 
+ use codex_protocol::ThreadId;
+ use codex_protocol::protocol::ThreadHistoryMode;
++use codex_rollout::CanonicalRolloutPosition;
+ use codex_rollout::RolloutItem;
+ use codex_rollout::RolloutRecorder;
+ use codex_rollout::StateDbHandle;
+@@ -600,6 +601,13 @@ impl ThreadStore for LocalThreadStore {
+         Box::pin(async move { live_writer::flush_thread(self, thread_id).await })
+     }
+ 
++    fn canonical_position(
++        &self,
++        thread_id: ThreadId,
++    ) -> ThreadStoreFuture<'_, CanonicalRolloutPosition> {
++        Box::pin(async move { live_writer::canonical_position(self, thread_id).await })
++    }
++
+     fn shutdown_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {
+         Box::pin(async move { live_writer::shutdown_thread(self, thread_id).await })
+     }
+diff --git a/codex-rs/thread-store/src/store.rs b/codex-rs/thread-store/src/store.rs
+index ac0089b1661d70506c8393d0728e81df924dd073..dfea05b219a0137aea00d0be2117a0b81e87c6cf 100644
+--- a/codex-rs/thread-store/src/store.rs
++++ b/codex-rs/thread-store/src/store.rs
+@@ -1,5 +1,6 @@
+ use codex_protocol::ThreadId;
+ use codex_protocol::protocol::ThreadHistoryMode;
++use codex_rollout::CanonicalRolloutPosition;
+ use codex_rollout::RolloutItem;
+ use std::any::Any;
+ use std::fmt;
+@@ -253,6 +254,18 @@ pub trait ThreadStore: Any + Send + Sync {
+     /// Flushes all queued items and returns once they are durable/readable.
+     fn flush_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()>;
+ 
++    /// Persists preceding writes and returns a boundary captured by the canonical writer.
++    fn canonical_position(
++        &self,
++        _thread_id: ThreadId,
++    ) -> ThreadStoreFuture<'_, CanonicalRolloutPosition> {
++        Box::pin(async {
++            Err(ThreadStoreError::Unsupported {
++                operation: "canonical_position",
++            })
++        })
++    }
++
+     /// Flushes pending items and closes the live thread writer.
+     /// Stores with opt-in disposable preparations may discard an unactivated preparation.
+     fn shutdown_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()>;
