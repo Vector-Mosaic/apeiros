@@ -1558,9 +1558,12 @@ Extend the existing shared reader and its thin native-development consumer.
 Keep existing exact search and historical search semantics. New discovery
 defaults to retained authorized material, with explicit current-only,
 historical and source narrowing. Fast text search and exact source navigation
-are the primary path. Agents choose terms, phrases, alternative formulations,
+remain directly available without inference. Agents choose text, vector or both
+for the mathematical need, in any useful order; the text API default imposes no
+text-first prerequisite or requirement to use both. Agents choose terms, phrases,
+alternative formulations,
 bibliographic narrowing and batches of independent queries, then read and judge
-the returned mathematics themselves. Ordinary discovery must not invoke
+the returned mathematics themselves. Text discovery must not invoke
 embedding or reranking inference. Its lexical ordering aids finding text; it
 does not judge mathematical relevance or compatibility. Preserve existing
 exact-substring search separately.
@@ -1587,7 +1590,7 @@ identity. Each occurrence retains its exact revision, surrounding context,
 qualifications and independent access check. Better extraction of one immutable
 source supersedes its older derived chunks in fresh searches, while earlier
 scientific revisions and exact extraction handles remain available. Neither
-operation discards research history or changes the primary text ranking.
+operation discards research history or changes text-search ranking.
 Recorded fragments of one complete authored unit also share a candidate slot,
 with every fragment available for relevance scoring and exact reading. This
 prevents a large unit from crowding out other mathematics without pretending its

@@ -852,7 +852,7 @@ def _root_query_schema(mode: str, properties: Mapping[str, Any], *, required: Se
 
 _DISCOVERY_QUERY_PROPERTIES = {
     "query": {**_TEXT, "description": "Text matching defaults to whitespace-separated literal terms; double quotes group an exact phrase. No synonym inference. Inspect original mathematics before reliance."},
-    "matching": {**_enum("text", "literal", "description", "combined"), "description": "Defaults to text: indexed lexical matching without embedding inference. Literal preserves whole-query substring semantics. Description and combined explicitly request the optional local vector route."},
+    "matching": {**_enum("text", "literal", "description", "combined"), "description": "Defaults to text: indexed lexical matching without embedding inference. Literal preserves whole-query substring semantics. Choose text, vector (description) or both (combined or separate queries) according to the mathematical need, in any useful order. Vector may be the first or only search; neither route is mandatory."},
     "text_mode": {**_enum("all", "any"), "description": "Text only. Require all clauses (default) or any clause; ranking exposes matched clauses and proximity, not mathematical applicability."},
     "exclude": {**_array(_TEXT, nonempty=True), "description": "Text only. Exclude passages containing any of these literal phrases."},
     "bibliography": {**_closed({
@@ -2141,7 +2141,9 @@ _OPERATIONS = (
             "matching: whitespace terms or double-quoted phrases, text_mode all/any, optional "
             "literal exclusions and bibliography filters. discover_batch returns independent "
             "text/literal first pages at one cut with ordinary per-query continuations. "
-            "Description/combined vector matching is explicitly selected, never mandatory. "
+            "Choose text, description/vector or combined matching according to the mathematical need, "
+            "in any useful order. Use vector search for promising cross-wording mathematical descriptions "
+            "or connections; no prior text query is required, and neither route is mandatory. "
             "Use source_read for exact context and original pages; search ranking is not "
             "mathematical applicability or proof."
         ),

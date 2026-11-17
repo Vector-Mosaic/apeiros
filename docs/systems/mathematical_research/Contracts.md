@@ -716,8 +716,10 @@ Existing current `search` and `history_search` retain their present semantics.
 Ordinary `discover` defaults to `matching:"text"`, without embedding or reranking
 inference: **discovery text search**. Explicit `description` is **discovery
 vector search**; `combined` is **combined discovery search**. These names identify
-methods over the **discovery index**, not separate scientific databases. Its
-text query consists of whitespace-separated literal terms and
+methods over the **discovery index**, not separate scientific databases. The
+default does not require text search before vector search: agents may select
+either route or combine them in any useful order, without a prerequisite query
+or a requirement to use both. A text query consists of whitespace-separated literal terms and
 double-quoted literal phrases, normalized by Unicode casefolding. `text_mode`
 selects all positive clauses (default) or any positive clause; `exclude` removes
 passages containing any selected literal phrase. There is no inferred stemming,

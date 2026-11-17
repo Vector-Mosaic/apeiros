@@ -84,7 +84,7 @@ The selected host lifecycle may reclaim the idle model under shared capacity
 pressure without closing the discovery daemon or its cache. While that exact
 pressure transition is unresolved, semantic requests fail explicitly with
 `embedding_pressure_deferred`; the healthy connection is retained. Text search
-remains available and primary. No semantic request silently becomes a text query,
+remains available. No semantic request silently becomes a text query,
 changes numerical recipe, or bypasses the host's release/resume ownership.
 
 ## Source and ingestion protocol
@@ -206,7 +206,11 @@ The unchanged embedding recipe and existing vectors are not relabeled.
 
 Combined search retains its explicitly selected literal contribution and
 reciprocal-rank fusion with constant 60. Neither combined nor vector matching
-changes the independent primary text matcher. All procedures return discovery
+changes the independent text matcher. Agents choose text, vector or both for the
+mathematical need, in any useful order. The text default is not a text-first
+prerequisite; use vector search when a mathematical description or a possible
+cross-wording connection makes it promising, without requiring either route on
+every inquiry. All procedures return discovery
 leads, not probabilities of mathematical applicability, proof or complete
 recall. Coverage reports indexed and represented passages separately; missing
 vectors are not silently treated as completed semantic coverage. A configured
@@ -322,7 +326,7 @@ complete; in-flight computations and active readers retain their own references.
 Reported payload bytes exclude allocator overhead and active/in-flight work.
 Eviction or daemon exit causes ordinary recomputation of the same pinned
 procedure, not a new cursor invalidation or a new persistent/scientific authority.
-The primary text matcher and explicit legacy-cosine procedure are unchanged.
+The text matcher and explicit legacy-cosine procedure are unchanged.
 
 Private engine search responses include a `timings` object for operator diagnosis.
 `timings.semantic_result_cache` reports hits, shared in-flight work, retained and

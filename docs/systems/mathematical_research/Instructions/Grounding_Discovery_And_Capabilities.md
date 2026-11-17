@@ -48,6 +48,9 @@ The [shared-source discovery extension](../Contracts.md#shared-mathematical-sour
 has a staging implementation; use only modes actually advertised by the selected
 reader's `usage`. Use the
 [shared retrieval names](../Vocabulary.md#research-storage-and-retrieval-names).
+Choose text, vector or both according to the mathematical need and expected
+usefulness, in any order. Text is the inference-free default when matching is
+omitted, not a mandatory first step; neither route must be used on every inquiry.
 Where available, **discovery text search** is ordinary `discover` with fast text matching:
 choose useful terms, quote exact phrases, and select all/any clauses, exclusions
 or recorded bibliographic filters as needed. `discover_batch` tries independent
@@ -55,11 +58,14 @@ text/literal formulations in one call; each result has its own continuation.
 You choose the searches and assess the mathematics. Follow promising results,
 reformulate unhelpful queries and use exact source navigation. Explicit `literal`
 preserves whole-query substring matching. **Discovery vector search**
-(`description`) and **combined discovery search** (`combined`) are optional
-additional routes, not required steps or automatic fallbacks.
-Discovery vector search proposes source
-passages worth examining across differences in wording or representation; you
-determine their meaning and usefulness. Treat text matches and semantic rankings
+(`description`) proposes source passages worth examining across differences in
+wording or representation. Use it when you can describe the needed mathematics
+without knowing its conventional name, or when related mechanisms or unexpected
+connections could help; it may be the first or only search. **Combined discovery
+search** (`combined`) brings both match bases into one explicitly selected query.
+Use either route again, switch routes or combine their findings when useful;
+there is no fixed sequence, required fallback or requirement to try both.
+You determine their mathematical meaning and usefulness. Treat text matches and semantic rankings
 as leads, not mathematical warrant or applicability judgments. Judge this route
 by useful discovery and total time, not an obligation to use the available model.
 

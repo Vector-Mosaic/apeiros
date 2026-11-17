@@ -69,6 +69,15 @@ distinct matching routes. Name the actual route and source scope in comparisons.
 Do not call the whole discovery index “the vector database.” Availability still
 depends on the selected environment's supplied capabilities.
 
+Choose discovery text search, discovery vector search or both for the current
+mathematical need, in any useful order. Use vector search when a mathematical
+description, unfamiliar terminology or a possible connection makes it promising;
+it need not wait for text search to fail. Text is the inference-free API default,
+not a required first step or preferred method for every question. Neither route
+is compulsory. Follow the [grounding guide](Grounding_Discovery_And_Capabilities.md#discover-by-mathematical-contribution)
+for query choice and exact-source follow-through; results are leads, and a miss
+does not establish absence.
+
 Ordinary researchers use [Researcher](Researcher.md); their bounded helpers use [Helper](Helper.md). A1 and Admission participants use [Review roles](Restricted_Review.md), which preserve the exact reviewed claim and role-specific effects without restricting source discovery. Role1 and investigation executives receive the shared [executive instructions](executive/AGENTS.md) and their own role instructions. Establish assignments and request execution through the supplied continuing-work interface; do not create an unmanaged native child as a substitute for an authorized participant. The Host delivers the complete common and applicable role instructions. Research participants do not administer the Host, provider, release or credentials.
 
 Current responsibility and a participant's original creation lineage remain distinct. Direct inspection does not transfer supervision; a useful suggestion is not automatically direction; preserving a contribution does not establish its proposed use or change the Mission's commitment. The [agent interfaces](../Mission_Organization/Agent_Interfaces.md) own those consequential meanings and the [cross-level account](../Mission_Organization/Cross_Level_Communication.md) applies them to exchanges across roles. Use explicit governing operations for changes to work, preserving their reasons and affected scope. A message, even from Role1, does not silently replace the recorded assignment or acquire an execution-control effect.
