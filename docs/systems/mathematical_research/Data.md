@@ -693,6 +693,44 @@ replacing the existing vectors. The exact ranking profile identifies its model,
 input assembly and candidate-selection configuration independently of the
 unchanged embedding recipe.
 
+Internal discovery sources distinguish stable work identity, exact scientific
+revision or canonical authority identity, and derived extraction identity.
+Canonical records retain the authenticated project-state digest and their exact
+record location; Mission cut metadata describes availability, not invented
+authorship. Their independent authority vector, record-family/identity and JSON
+pointer remain in source metadata. The readable record's digest authenticates
+that exact deterministic JSON projection; it is distinct from the byte digest
+of the entire canonical state file. Canonical availability remains fixed while
+that authority is unchanged, so an ordinary feed catch-up does not create
+duplicate canonical sources at each Mission commit. Referenced source/proof
+paths remain navigation, not evidence that their bodies entered the index.
+Structured internal passages preserve authored fields and complete
+mathematical units with source locations and content digests. Large units may
+have explicitly linked fragments without claiming that a fragment contains the
+whole argument. Context treatments carry their inherited restrictions, while
+neighboring exposure references remain a separate navigation unit. Originals
+remain unchanged and readable through the returned complete-record selection.
+
+An exact occurrence group stores no new scientific result: it presents repeated
+eligible text within one work, with each contributing immutable source and its
+qualifications. Complete-unit identity prevents equal fragments of different
+arguments from being mistaken for identical units. A marked-complete successor
+extraction may become the discovery representation for the same original;
+older extraction records and vectors remain useful for pinned reads. Vector
+reuse requires identical text and the unchanged embedding recipe, independently
+of occurrence grouping or joint-ranking score reuse.
+The complete-unit grouping key additionally binds the source record,
+representation, semantic-unit ordinal and full-unit digest. Its different
+fragments retain separate passage identities and source order; it is distinct
+from the shared-text key used for retained revision occurrences.
+
+The internal feed's v2 state retains the completed legacy binding and counters
+under `prior_extraction` during an explicitly selected recipe transition. Its
+canonical availability binding and source identities are separate from the
+resumable page cursor. The finite internal vector population pins the resulting
+index generation and complete-v2 selection; its completion describes those
+distinct text/recipe inputs, not all research artifacts or semantic recall.
+
 An explicitly selected source-checked transcription supplies a named single-page
 scope, clean mathematical page or complete mathematical unit alongside raw
 extraction. It records the exact original digest, physical anchor page,

@@ -897,7 +897,7 @@ pub fn usage() -> Value {
         "operations":{"status":{},"prewarm":{"authority":"administrative endpoint or explicit startup flag","effects":"Prepare disposable signatures and request opportunistic exact-model residency; no scientific/index write","outcome":"warm or explicitly deferred; pressure owner retains release/resume"},"ingest_source":{"source":"immutable source manifest with source-linked passages"},
             "put_embeddings":{"recipe_id":"exact local recipe","items":"[{text_sha256,vector}]"},
             "embed_pending":{"recipe_id":"exact configured recipe","batch_size":"actual fitting inference batch; legacy all-retained scope"},
-            "population_prepare":{"population_id":"explicit finite computation identity","index_id":"exact index","snapshot":"fixed generation","scope":"external_latest_representations","recipe_id":"exact recipe","dimensions":"exact dimensions","scan_batch_size":"bounded resumable enumeration chunk"},
+            "population_prepare":{"population_id":"explicit finite computation identity","index_id":"exact index","snapshot":"fixed generation","scope":"external_latest_representations|internal_latest_complete_representations (explicit; internal retains distinct scientific revisions and is not per-caller read authorization)","recipe_id":"exact recipe","dimensions":"exact dimensions","scan_batch_size":"bounded resumable enumeration chunk"},
             "population_status":{"population_id":"exact finite population"},
             "population_embed":{"population_id":"prepared population","batch_size":"measured useful same-recipe batch"},
             "set_source_state":{"source_id":"identity","availability":"available|partial|unavailable|quarantined|disposed","notices":"identified relation array"},

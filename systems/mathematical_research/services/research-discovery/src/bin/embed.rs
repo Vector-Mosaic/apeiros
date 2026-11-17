@@ -1,6 +1,7 @@
 //! Resumable, fixed-population embedding driver. The index owns durable work;
 //! this small sidecar only remembers scheduling measurements between invocations.
 use rh_research_discovery::embeddings::EmbeddingConfig;
+use rh_research_discovery::population::{EXTERNAL_SCOPE, INTERNAL_SCOPE};
 use rh_research_discovery::{Engine, Error, Result, STOP_REQUESTED, request_error, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const SCOPE: &str = "external_latest_representations";
 // Whole-batch measurements with compact lossless float32 vector transport.
 const THROUGHPUT_BASIS_VERSION: u32 = 4;
 extern "C" fn stop(_: i32) {
@@ -523,6 +523,7 @@ struct Options {
     population: String,
     index: String,
     snapshot: u64,
+    scope: String,
     prepare_only: bool,
     status: bool,
     scan_batch: u64,
@@ -542,6 +543,7 @@ fn options(args: &[String]) -> Result<Options> {
                 | "--population-id"
                 | "--index-id"
                 | "--snapshot"
+                | "--scope"
                 | "--log"
                 | "--scan-batch-size"
                 | "--max-batches"
@@ -594,6 +596,15 @@ fn options(args: &[String]) -> Result<Options> {
     if status && (values.contains_key("--prepare-only") || values.contains_key("--max-batches")) {
         return Err(invalid("--status cannot request work"));
     }
+    let scope = values
+        .get("--scope")
+        .map(String::as_str)
+        .unwrap_or(EXTERNAL_SCOPE);
+    if !matches!(scope, EXTERNAL_SCOPE | INTERNAL_SCOPE) {
+        return Err(invalid(
+            "--scope must select external_latest_representations or internal_latest_complete_representations",
+        ));
+    }
     Ok(Options {
         database: path("--database")?,
         config: if status && !values.contains_key("--embedding-config") {
@@ -613,6 +624,7 @@ fn options(args: &[String]) -> Result<Options> {
             .ok()
             .filter(|n| *n <= i64::MAX as u64)
             .ok_or_else(|| invalid("--snapshot must be a nonnegative integer"))?,
+        scope: scope.into(),
         prepare_only: values.contains_key("--prepare-only"),
         status,
         scan_batch: values
@@ -628,9 +640,12 @@ fn options(args: &[String]) -> Result<Options> {
     })
 }
 fn usage() -> Value {
-    json!({"purpose":"Durably populate one fixed external-source discovery generation using the exact configured embedding recipe.",
-        "syntax":"rh-discovery-embed --database ABS --embedding-config ABS --population-id ID --index-id ID --snapshot N --log ABS [--prepare-only | --status] [--scan-batch-size N] [--max-batches N] [--format text|json]",
-        "scope":SCOPE,"progress":"Every completed preparation or inference batch is committed by the index, then appended to the protected JSONL log.",
+    json!({"purpose":"Durably populate one explicitly scoped fixed discovery generation using the exact configured embedding recipe.",
+        "syntax":"rh-discovery-embed --database ABS --embedding-config ABS --population-id ID --index-id ID --snapshot N --log ABS [--scope external_latest_representations|internal_latest_complete_representations] [--prepare-only | --status] [--scan-batch-size N] [--max-batches N] [--format text|json]",
+        "default_scope":EXTERNAL_SCOPE,"scopes":{
+            EXTERNAL_SCOPE:"Latest extraction of each exact acquired external original/version at the pinned index generation.",
+            INTERNAL_SCOPE:"All admitted complete internal v2 projections, latest usable extraction per immutable scientific revision at the pinned index generation. Retained revisions remain distinct; not a per-caller read authorization or current-head-only selection."
+        },"progress":"Every completed preparation or inference batch is committed by the index, then appended to the protected JSONL log.",
         "scheduling":"Length-aware adaptive inference batches; grows until actual memory pressure or measured throughput makes larger batches unhelpful, and reprobes changed conditions. No fixed throughput ceiling.",
         "recovery":"SIGTERM/SIGINT stops the owned client; at most the in-flight batch repeats. Restart with identical identity. Exact committed vectors and enumeration progress remain in the index; scheduler sidecar is nonauthoritative.",
         "qualification":"--max-batches explicitly bounds this invocation's inference batches; it is absent for an unrestricted full run. --prepare-only performs no inference. --status opens the index read-only and does not create a runtime, log or scheduler; --embedding-config and --log are optional for status.",
@@ -645,7 +660,7 @@ fn work(options: Options) -> Result<i32> {
         if status["index_id"] != options.index
             || status["population_id"] != options.population
             || status["snapshot"] != options.snapshot
-            || status["scope"] != SCOPE
+            || status["scope"] != options.scope
         {
             return Err(Error::new(
                 "population_identity_mismatch",
@@ -673,7 +688,7 @@ fn work(options: Options) -> Result<i32> {
         recipe_id: config.recipe_id.clone(),
         dimensions: config.dimensions,
         snapshot: options.snapshot,
-        scope: SCOPE.into(),
+        scope: options.scope,
     };
     let mut files = Files::open(
         &database,
@@ -864,7 +879,7 @@ mod tests {
             recipe_id: "recipe-a".into(),
             dimensions: 4,
             snapshot: 7,
-            scope: SCOPE.into(),
+            scope: EXTERNAL_SCOPE.into(),
         }
     }
     #[test]
@@ -1178,6 +1193,38 @@ mod tests {
         let mut bad = args;
         bad.push("--surprise".into());
         assert!(options(&bad).is_err());
+    }
+    #[test]
+    fn internal_population_scope_is_explicit_and_part_of_resume_identity() {
+        let mut args = [
+            "--database",
+            "/tmp/index",
+            "--population-id",
+            "p",
+            "--index-id",
+            "i",
+            "--snapshot",
+            "3",
+            "--status",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert_eq!(options(&args).unwrap().scope, EXTERNAL_SCOPE);
+        args.extend(["--scope".into(), INTERNAL_SCOPE.into()]);
+        assert_eq!(options(&args).unwrap().scope, INTERNAL_SCOPE);
+        args.pop();
+        args.push("internal".into());
+        assert!(options(&args).is_err());
+
+        let mut internal = identity();
+        internal.scope = INTERNAL_SCOPE.into();
+        let mut response = internal.request("population_status");
+        assert!(internal.check(&response).is_ok());
+        response["scope"] = json!(EXTERNAL_SCOPE);
+        assert_eq!(
+            internal.check(&response).unwrap_err().code,
+            "population_identity_mismatch"
+        );
     }
     #[test]
     fn index_lock_excludes_other_populations_and_checkpoint_rejects_recipe_change() {

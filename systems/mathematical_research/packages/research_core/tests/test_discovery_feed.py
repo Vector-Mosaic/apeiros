@@ -12,7 +12,12 @@ for directory in (PACKAGE, Path(__file__).resolve().parent):
     if str(directory) not in sys.path:
         sys.path.insert(0, str(directory))
 
-from research_core.discovery_feed import FeedStopped, advance_feed, source_from_selector, text_passages
+from research_core.discovery_feed import (FeedStopped, LEGACY_SCHEMA, SCHEMA, advance_feed,
+    source_from_selector, source_from_canonical_record, text_passages, _scope)
+from research_core.discovery_semantic import (RECIPE, LEGACY_RECIPE, canonical_records,
+    canonical_source_document, semantic_passages)
+from research_core.json_support import canonical_json_bytes
+from research_core.workspace_store import WorkspaceIntegrityError
 from research_core.mission_operation_contract import RECORD_BRANCH
 from research_core.research_model import deep_thaw
 from research_core import workspace_store as store_module
@@ -54,6 +59,49 @@ class PassageTests(unittest.TestCase):
             self.assertLessEqual(len(item["text"].encode("utf-8")), 16384)
         self.assertEqual(offset, len(raw))
 
+    def test_context_entries_keep_every_authored_field_and_inherited_qualification(self):
+        document = {"question": "Can the tail be controlled?", "restrictions": ["Only fixed degree."],
+            "unknown_future_field": {"literal": "must not disappear"},
+            "treatments": {"a": {"account": "An upper bound", "qualifications": ["not uniform"]},
+                           "b": {"account": "A lower bound", "sources": ["claim:C-1"]}}}
+        passages = semantic_passages(document, kind="context", representation="semantic_owner_projection")
+        self.assertEqual(len(passages), 2)
+        recovered = {}
+        for passage in passages:
+            unit = json.loads(passage["text"])
+            self.assertEqual(unit["owner_context"], {key: value for key, value in document.items() if key != "treatments"})
+            recovered.update(unit["authored_entry"]["treatments"])
+            self.assertEqual(passage["extraction_recipe"], RECIPE)
+            self.assertEqual(passage["location"]["fragment_count"], 1)
+        self.assertEqual(recovered, document["treatments"])
+
+    def test_unrelated_exposure_change_does_not_change_mathematical_treatment(self):
+        document = {"purpose": "Mathematical context", "restrictions": ["Conditional only"],
+            "treatments": {"bridge": {"question": "What remains?", "account": "Need a uniform estimate", "qualifications": [], "sources": []}},
+            "exposed_treatments": [{"context_id": "other", "treatment_id": "a"}]}
+        original = semantic_passages(document, kind="context", representation="semantic_owner_projection")
+        revised = semantic_passages({**document, "exposed_treatments": [{"context_id": "other", "treatment_id": "b"}]},
+            kind="context", representation="semantic_owner_projection")
+        self.assertEqual(original[0], revised[0])
+        self.assertNotEqual(original[-1]["text"], revised[-1]["text"])
+        self.assertEqual(json.loads(original[-1]["text"])["authored_entry"]["exposed_treatments"], document["exposed_treatments"])
+
+    def test_oversize_unit_is_lossless_and_changed_qualification_changes_whole_unit_digest(self):
+        document = {"statement": "A long argument ∀ε>0. " * 3000, "hypotheses": ["positive measure only"]}
+        passages = semantic_passages(document, kind="canonical", representation="canonical_record_projection")
+        self.assertGreater(len(passages), 1)
+        self.assertEqual(json.loads("".join(p["text"] for p in passages)), document)
+        digest = hashlib.sha256("".join(p["text"] for p in passages).encode()).hexdigest()
+        for index, passage in enumerate(passages):
+            self.assertEqual(passage["location"]["semantic_unit_sha256"], digest)
+            self.assertEqual(passage["location"]["fragment_index"], index)
+            self.assertEqual(passage["location"]["fragment_count"], len(passages))
+            self.assertTrue(passage["qualifications"])
+            self.assertLessEqual(len(passage["text"].encode()), 16384)
+        changed = semantic_passages({**document, "hypotheses": ["signed measure"]},
+                                    kind="canonical", representation="canonical_record_projection")
+        self.assertNotEqual(changed[-1]["location"]["semantic_unit_sha256"], digest)
+
 
 class InternalFeedTests(unittest.TestCase):
     setUpClass = classmethod(retrieval_fixtures.RootRetrievalTests.setUpClass.__func__)
@@ -68,9 +116,9 @@ class InternalFeedTests(unittest.TestCase):
     def _state(self):
         return Path(self.temporary.name) / "feed" / "progress.json"
 
-    def _finish(self, sink, *, page_size=2):
-        for _ in range(100):
-            result = advance_feed(self.interface, state_path=self._state(), sink=sink, page_size=page_size)
+    def _finish(self, sink, *, page_size=64, **kwargs):
+        for _ in range(1000):
+            result = advance_feed(self.interface, state_path=self._state(), sink=sink, page_size=page_size, **kwargs)
             if result["complete"]:
                 return result
         self.fail("bounded fixture feed failed to finish")
@@ -164,6 +212,81 @@ class InternalFeedTests(unittest.TestCase):
         self.assertEqual(json.loads(self._state().read_text())["pages_committed"], 0)
         self.assertFalse(any(item["operation"] == "ingest_source" for item in sink.requests))
         self._finish(sink)
+
+    def test_complete_canonical_families_are_bound_to_independent_authority_and_exact_reads(self):
+        self._start()
+        sink = AcknowledgedIndex()
+        before = self.store.read_metadata()["current_project_commit"]
+        self._finish(sink)
+        sources = [s for s in sink.sources.values() if s["metadata"].get("canonical_record")]
+        with self.store.direct_recovery_read_scope():
+            binding = _scope(self.interface, self.store.read_observation_cut())
+            authority, records = canonical_records(self.interface, authority_digest=binding["canonical_authority_digest"])
+            self.assertEqual(len(sources), len(records))
+            self.assertEqual({s["metadata"]["canonical_record"]["family"] for s in sources}, set(self.canonical.state))
+            cache = {}
+            for source in sources:
+                document = canonical_source_document(self.interface, source, cut=binding["project_commit"], cache=cache)
+                self.assertEqual(source["original"]["sha256"], hashlib.sha256(canonical_json_bytes(document)).hexdigest())
+                self.assertEqual(source["metadata"]["canonical_authority"], authority)
+                self.assertEqual(source["metadata"]["source_commit_meaning"], "authenticated_availability_cut_not_authorship")
+                self.assertTrue(source["metadata"]["discovery_extraction"]["complete"])
+            corrupted = deep_thaw(sources[0])
+            corrupted["original"]["sha256"] = "0" * 64
+            with self.assertRaisesRegex(WorkspaceIntegrityError, "differs from its exact"):
+                canonical_source_document(self.interface, corrupted, cut=binding["project_commit"], cache=cache)
+        self.assertEqual(self.store.read_metadata()["current_project_commit"], before)
+
+    def test_canonical_identity_and_availability_cut_stay_stable_on_ordinary_catchup(self):
+        epoch = self._start()
+        sink = AcknowledgedIndex()
+        self._finish(sink)
+        canonical = json.loads(self._state().read_text())["canonical"]
+        baseline = len(sink.requests)
+        self._branch(epoch)
+        self._finish(sink)
+        self.assertEqual(json.loads(self._state().read_text())["canonical"], canonical)
+        self.assertFalse(any(r["operation"] == "ingest_source" and r["source"]["metadata"].get("canonical_record")
+                             for r in sink.requests[baseline:]))
+
+    def test_explicit_finished_recipe_upgrade_preserves_checkpoint_and_replays_interruption(self):
+        self._start()
+        sink = AcknowledgedIndex()
+        self._finish(sink)
+        state = json.loads(self._state().read_text())
+        state.update(schema_version=LEGACY_SCHEMA, recipe=LEGACY_RECIPE)
+        state.pop("canonical")
+        self._state().write_text(json.dumps(state))
+        with self.assertRaisesRegex(ValueError, "extraction recipe"):
+            advance_feed(self.interface, state_path=self._state(), sink=sink)
+        sink.fail_next_ingest = True
+        with self.assertRaises(ConnectionError):
+            advance_feed(self.interface, state_path=self._state(), sink=sink, page_size=1,
+                         upgrade_recipe_from=LEGACY_RECIPE)
+        interrupted = json.loads(self._state().read_text())
+        self.assertEqual(interrupted["schema_version"], SCHEMA)
+        self.assertEqual(interrupted["prior_extraction"]["completed_binding"], state["completed_binding"])
+        self.assertEqual(interrupted["sources_processed"], state["sources_processed"])
+        exact = [r["source"] for r in sink.requests if r["operation"] == "ingest_source"][-1]
+        advance_feed(self.interface, state_path=self._state(), sink=sink, page_size=1,
+                     upgrade_recipe_from=LEGACY_RECIPE)
+        self.assertEqual(exact, [r["source"] for r in sink.requests if r["operation"] == "ingest_source"][-1])
+        self._finish(sink, upgrade_recipe_from=LEGACY_RECIPE)
+        self.assertEqual(json.loads(self._state().read_text())["recipe"], RECIPE)
+
+    def test_legacy_in_progress_upgrade_refuses_without_index_effect(self):
+        self._start()
+        sink = AcknowledgedIndex()
+        advance_feed(self.interface, state_path=self._state(), sink=sink, page_size=1)
+        state = json.loads(self._state().read_text())
+        state.update(schema_version=LEGACY_SCHEMA, recipe=LEGACY_RECIPE)
+        self._state().write_text(json.dumps(state))
+        before = self._state().read_bytes()
+        count = len(sink.requests)
+        with self.assertRaisesRegex(ValueError, "finish the retained legacy feed"):
+            advance_feed(self.interface, state_path=self._state(), sink=sink, upgrade_recipe_from=LEGACY_RECIPE)
+        self.assertEqual(before, self._state().read_bytes())
+        self.assertEqual([r["operation"] for r in sink.requests[count:]], ["status"])
 
 
 if __name__ == "__main__":

@@ -1539,6 +1539,21 @@ No requirement follows to import every paper into the scientific Store, create
 a Capture/Evidence/Attempt per paper, summarize every source, or select one
 physical database for both collections.
 
+Internal coverage includes the applicable canonical project-record family,
+authenticated through the selected Workspace authority, alongside Mission
+owners and authorized captures. A checkout containing a claim is not sufficient
+source authority. Preserve the complete canonical records and their exact
+navigation, including claims, objects, obligations, dependency relationships,
+counterexamples, sources and audit qualifications; a referenced proof or paper
+is not thereby acquired or expanded. Derive coherent authored units from these
+records and Mission owners, retaining statements with their conditions and
+source structure. Unit boundaries follow authored records and entries, not an
+automatic theorem/proof interpretation. Oversized units retain qualified
+fragments, their complete-unit identity and an exact full-record read; a short
+hit cannot be presumed to contain all conditions. Context treatments retain
+inherited restrictions while neighboring exposure references remain separately
+navigable. This is faithful extraction, not generated mathematical interpretation.
+
 Extend the existing shared reader and its thin native-development consumer.
 Keep existing exact search and historical search semantics. New discovery
 defaults to retained authorized material, with explicit current-only,
@@ -1563,6 +1578,29 @@ statement and generated descriptions by their exact recorded identity, exposing
 all contributing sources rather than inferring equivalence from similarity.
 Use these labeled representations together for ranking, without substituting a
 description for the statement or original.
+
+For internal history, group exact repeated occurrences before semantic
+candidate and reranker limits, so repeated revisions cannot consume the slots
+intended to discover different mathematics. Group only within the same recorded
+work and compatible complete unit identity; similarity does not establish
+identity. Each occurrence retains its exact revision, surrounding context,
+qualifications and independent access check. Better extraction of one immutable
+source supersedes its older derived chunks in fresh searches, while earlier
+scientific revisions and exact extraction handles remain available. Neither
+operation discards research history or changes the primary text ranking.
+Recorded fragments of one complete authored unit also share a candidate slot,
+with every fragment available for relevance scoring and exact reading. This
+prevents a large unit from crowding out other mathematics without pretending its
+fragments have identical content or merging different qualified units.
+
+Canonical source availability is bound through the existing persisted authority
+reader, independently of runtime-code selection and Mission authorship. The
+complete-record follow-up returns the exact authenticated record, not an index
+summary; it reports unavailability if that authority can no longer supply it.
+An explicit feed recipe transition adds the complete successor projection in
+place while retaining its predecessor checkpoint and exact reads. Finite vector
+completion selects only the intended new representations and reuses matching
+text/recipe vectors; it does not require rebuilding the external collection.
 
 The selected first complete candidate retains the qualified Qwen3-Embedding-8B
 vectors and adds a pinned local Qwen3-Reranker-4B joint relevance model. That model

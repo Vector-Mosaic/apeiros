@@ -218,6 +218,80 @@ class DiscoveryCoreTests(unittest.TestCase):
         return {"source": source or self.source, "handle": "rd1:" + "a" * 64 + ":p1",
                 "passage": {"text": "An exact retained mathematical passage."}}
 
+    def grouped_hit(self):
+        denied = self.hit({**self.source, "mission_id": "foreign.mission"})
+        denied["known_notices"] = [{"secret": "denied source metadata"}]
+        denied["match_basis"] = [{"retrieved_passages": [{"handle": "denied-source-handle"}]}]
+        denied["passage"]["text_sha256"] = hashlib.sha256(denied["passage"]["text"].encode()).hexdigest()
+        allowed = self.hit()
+        allowed["handle"] = "rd1:" + "b" * 64 + ":p2"
+        allowed["passage"] = {"text_sha256": denied["passage"]["text_sha256"]}
+        allowed["match_basis"] = [{"retrieved_passages": [{"handle": allowed["handle"]}]}]
+        denied["occurrences"] = [allowed]
+        return denied
+
+    def test_group_promotes_authorized_occurrence_without_denied_metadata_or_handles(self):
+        grouped = self.grouped_hit()
+        with self.service._store.direct_recovery_read_scope(), \
+             mock.patch.object(discovery, "_request", return_value=self.response([grouped])):
+            result, _ = discovery.retrieve(self.service,
+                {"mode": "discover", "purpose": "Inspect exact occurrences", "query": "retained"}, cut=self.cut, position=None)
+        item = result["items"][0]
+        self.assertEqual(item["source"], self.source)
+        self.assertEqual(item["handle"], grouped["occurrences"][0]["handle"])
+        self.assertEqual(item["passage"]["text"], grouped["passage"]["text"])
+        self.assertEqual(len(item["occurrences"]), 1)
+        self.assertEqual(item["occurrence_group"]["visible_occurrences"], 1)
+        self.assertNotIn("text", item["occurrences"][0]["passage"])
+        self.assertNotIn("denied", json.dumps(item))
+        self.assertEqual(item["read"]["mode"], "source_read")
+
+    def test_group_rechecks_custody_for_every_occurrence_and_drops_fully_denied_group(self):
+        grouped = self.grouped_hit()
+        denied = RawCaptureArtifactUnavailableError(capture_id=self.capture_id, artifact_ordinal=0, disposition="quarantined")
+        with self.service._store.direct_recovery_read_scope(), \
+             mock.patch.object(discovery, "_request", return_value=self.response([grouped])), \
+             mock.patch.object(self.service._store, "read_raw_capture_artifact_binding", side_effect=denied) as custody:
+            result, _ = discovery.retrieve(self.service,
+                {"mode": "discover", "purpose": "Inspect exact occurrences", "query": "retained"}, cut=self.cut, position=None)
+        self.assertEqual(result["items"], [])
+        custody.assert_called_once()
+
+    def test_group_rejects_changed_shared_text_and_nested_occurrences(self):
+        for defect in ("digest", "nested"):
+            grouped = self.grouped_hit()
+            if defect == "digest":
+                grouped["occurrences"][0]["passage"]["text_sha256"] = "0" * 64
+            else:
+                grouped["occurrences"][0]["occurrences"] = []
+            with self.service._store.direct_recovery_read_scope(), self.assertRaises(WorkspaceIntegrityError):
+                discovery._authorized_hit(self.service, grouped, cut=self.cut, current=False,
+                    purpose="Inspect exact occurrences", canonical_cache={})
+
+    def test_canonical_discovery_exposes_complete_authenticated_record_read(self):
+        from research_core.discovery_feed import _scope, source_from_canonical_record
+        from research_core.discovery_semantic import canonical_records
+        from research_core.json_support import canonical_json_bytes
+        with self.service._store.direct_recovery_read_scope():
+            binding = _scope(self.service, self.service._store.read_observation_cut())
+            authority, records = canonical_records(self.service, authority_digest=binding["canonical_authority_digest"])
+            record = next(r for r in records if r["family"] == "claims")
+            source = source_from_canonical_record(self.service, record, authority=authority, binding=binding)
+            hit = self.hit(source)
+            with mock.patch.object(discovery, "_request", return_value=self.response([hit])):
+                result, _ = discovery.retrieve(self.service, {"mode": "discover", "purpose": "Read canonical mathematics",
+                    "query": "claim"}, cut=self.cut, position=None)
+            selection = result["items"][0]["complete_record_read"]
+            self.assertEqual(selection["representation"], "original_info")
+            with mock.patch.object(discovery, "_request", return_value={"status": "ok", "index_id": "index.test",
+                    "snapshot": 3, **hit}):
+                exact, _ = discovery.retrieve(self.service, selection, cut=self.cut, position=None)
+            item = exact["items"][0]
+            self.assertEqual(item["authenticated_record"]["readable_content"], canonical_json_bytes(record["document"]).decode())
+            self.assertEqual(item["authenticated_record"]["sha256"], source["original"]["sha256"])
+            self.assertEqual(item["trust_class"], "authenticated_canonical_record")
+            self.assertNotIn("passage", item)
+
     def test_actual_capture_binding_and_root_route_preserve_exact_source_and_no_writes(self):
         before = self.service._store.read_metadata()["current_project_commit"]
         with mock.patch.object(discovery, "_request", return_value=self.response([self.hit()])):
@@ -444,7 +518,7 @@ class DiscoveryEngineIntegrationTests(unittest.TestCase):
 
                     def feed():
                         for _ in range(100):
-                            page = advance_feed(service, state_path=root / "feed.json", sink=sink, page_size=3)
+                            page = advance_feed(service, state_path=root / "feed.json", sink=sink, page_size=64)
                             if page["complete"]:
                                 return page
                         self.fail("bounded fixture feed failed to complete")

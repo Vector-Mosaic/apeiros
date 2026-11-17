@@ -23,9 +23,10 @@ from .json_support import canonical_json_bytes
 from .mission_retrieval import _exact_read, _owner
 from .research_model import deep_thaw
 from .workspace_store import RawCaptureArtifactUnavailableError, WorkspaceIntegrityError
+from .discovery_semantic import (RECIPE, LEGACY_RECIPE, canonical_records, canonical_handle, semantic_passages)
 
-SCHEMA = "mathematical_research.internal_discovery_feed.v1"
-RECIPE = "core-authorized-text-utf8-contiguous-v1"
+SCHEMA = "mathematical_research.internal_discovery_feed.v2"
+LEGACY_SCHEMA = "mathematical_research.internal_discovery_feed.v1"
 REPO_ROOT = Path(__file__).resolve().parents[5]
 OWNER_KINDS = ("mission", "strategy", "branch", "candidate", "context", "evidence", "session", "capture-annotation")
 FAMILIES = {"mission": "missions", "strategy": "strategies", "branch": "branches",
@@ -81,7 +82,7 @@ def text_passages(text: str, *, representation: str) -> list[dict[str, Any]]:
         result.append({"passage_id": f"text-{ordinal}", "ordinal": ordinal,
                        "text": body, "representation": representation,
                        "location": {"utf8_start": start, "utf8_end": end},
-                       "extraction_recipe": RECIPE, "qualifications": []})
+                       "extraction_recipe": LEGACY_RECIPE, "qualifications": []})
         start = end
     return result
 
@@ -173,12 +174,41 @@ def source_from_selector(service: Any, selector: Mapping[str, Any], *, cut: int)
                     "meaning": "exact_authorized_semantic_projection_not_private_owner_payload"}
         representation = "semantic_owner_projection"
     metadata["qualifications"] = qualifications
+    passages = text_passages(text, representation=representation)
+    if kind != "capture-artifact" and availability == "available":
+        passages = semantic_passages(json.loads(text), kind=kind, representation=representation)
+        metadata["discovery_extraction"] = {"recipe": RECIPE, "complete": True,
+            "source_projection_sha256": original["sha256"]}
     return {"source_id": source_identity(binding, handle), "work_id": source_identity(binding, handle, work=True),
             "version": original["sha256"] if revision is None else str(revision),
             "title": title, "corpus": "internal", "mission_id": service._mission_id,
             "source_commit": origin, "original": original, "metadata": metadata,
             "availability": availability, "relations": [],
-            "passages": text_passages(text, representation=representation)}
+            "passages": passages}
+
+
+def source_from_canonical_record(service: Any, record: Mapping[str, Any], *,
+                                 authority: Mapping[str, Any], binding: Mapping[str, Any]) -> dict[str, Any]:
+    """Canonical records have independent scientific authority, not Store authorship."""
+    authority_digest = binding["canonical_authority_digest"]
+    handle = canonical_handle(authority_digest, record["family"], record["identity"])
+    original_digest = _digest(canonical_json_bytes(record["document"]))
+    title = record["document"].get("title", record["identity"]) if isinstance(record["document"], dict) else record["family"]
+    return {"source_id": source_identity(binding, handle), "work_id": source_identity(binding, handle, work=True),
+        "version": authority_digest, "title": str(title), "corpus": "internal", "mission_id": service._mission_id,
+        "source_commit": binding["project_commit"],
+        "original": {"sha256": original_digest, "media_type": "application/json", "encoding": "utf-8",
+            "locator": handle, "meaning": "exact_authenticated_canonical_record_not_mission_authored_state"},
+        "metadata": {"project_id": service.project_id, "root_identity": binding["root_identity"],
+            "source_handle": handle, "source_family": "canonical." + record["family"],
+            "source_binding": dict(binding), "source_commit_meaning": "authenticated_availability_cut_not_authorship",
+            "canonical_authority": deep_thaw(authority),
+            "canonical_record": {key: record[key] for key in ("family", "identity", "json_pointer")}
+                | {"authority_digest": authority_digest},
+            "discovery_extraction": {"recipe": RECIPE, "complete": True, "source_projection_sha256": original_digest},
+            "qualifications": ["schema_owned_record_body_only_referenced_artifacts_not_expanded"]},
+        "availability": "available", "relations": [],
+        "passages": semantic_passages(record["document"], kind="canonical", representation="canonical_record_projection")}
 
 
 def _current(service: Any, source: Mapping[str, Any], cut: int) -> bool:
@@ -236,7 +266,8 @@ def _ack(sink: Callable[[dict[str, Any]], Mapping[str, Any]], request: dict[str,
 
 def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, Any]], Mapping[str, Any]],
                  page_size: int = 64, prepare_original: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
-                 stop_requested: Callable[[], bool] = lambda: False) -> dict[str, Any]:
+                 stop_requested: Callable[[], bool] = lambda: False,
+                 upgrade_recipe_from: str | None = None) -> dict[str, Any]:
     """Commit one resumable indexing page, never one scientific transaction.
 
     Stop between calls on SIGTERM/SIGINT. A failed/stopped call replays at most
@@ -255,6 +286,24 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
         with service._store.direct_recovery_read_scope():
             observed = _scope(service, service._store.read_observation_cut())
             identity = {key: observed[key] for key in ("project_id", "mission_id", "root_identity")}
+            if upgrade_recipe_from not in (None, LEGACY_RECIPE):
+                raise ValueError("unsupported discovery feed recipe transition")
+            if (state is not None and state.get("schema_version") == LEGACY_SCHEMA
+                and state.get("recipe") == LEGACY_RECIPE and upgrade_recipe_from == LEGACY_RECIPE):
+                if state.get("identity") != identity or state.get("index_id") != index_id:
+                    raise ValueError("feed state belongs to another source incarnation or extraction recipe")
+                if state.get("run") is not None or state.get("completed_binding") is None:
+                    raise ValueError("finish the retained legacy feed before upgrading its extraction recipe")
+                completed = state["completed_binding"]
+                if _scope(service, service._store.read_observation_cut(cut_project_commit=completed["project_commit"])) != completed:
+                    raise WorkspaceIntegrityError("feed completed source cut changed")
+                # Preserve the finished checkpoint and accumulated effects. The
+                # explicit upgrade enumerates existing scientific revisions into
+                # a new derived recipe; it does not reset the index or vectors.
+                state["prior_extraction"] = {key: deep_thaw(state[key]) for key in
+                    ("schema_version", "recipe", "completed_binding", "sources_processed", "pages_committed")}
+                state.update(schema_version=SCHEMA, recipe=RECIPE,
+                    run={"binding": observed, "phase": "owners", "after": None})
             if state is not None and (state.get("schema_version") != SCHEMA or state.get("identity") != identity
                                       or state.get("recipe") != RECIPE or state.get("index_id") != index_id):
                 raise ValueError("feed state belongs to another source incarnation or extraction recipe")
@@ -288,12 +337,14 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
                 batch = service._store.read_retained_history_page(source_families=("capture_artifacts",),
                     cut_project_commit=cut, after=run["after"], limit=page_size)
                 selectors = list(batch["records"])
-                next_run = {**run, "after": deep_thaw(batch["next_after"])} if batch["next_after"] is not None else None
+                next_run = {**run, "after": deep_thaw(batch["next_after"])} if batch["next_after"] is not None else {**run, "phase": "canonical", "after": 0}
             elif run["phase"] == "delta":
                 batch = service._store.read_discovery_change_page(mission_id=service._mission_id,
                     after_project_commit=run["after"], cut_project_commit=cut, limit=page_size)
                 selectors = [selector for entry in batch["entries"] for selector in entry["selectors"]]
-                next_run = {**run, "after": batch["next_after"]} if batch["next_after"] is not None else None
+                next_run = {**run, "after": batch["next_after"]} if batch["next_after"] is not None else {**run, "phase": "canonical", "after": 0}
+            elif run["phase"] == "canonical":
+                next_run = None
             else:
                 raise ValueError("unknown internal feed phase")
             # Duplicate selectors within one changed-commit page need one exact
@@ -301,6 +352,30 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
             unique = {(item["source_family"], item["identity"], item.get("revision")): item for item in selectors}
             sources = []
             membership = []
+            canonical_complete = None
+            if run["phase"] == "canonical":
+                previous = state.get("canonical")
+                if previous is not None and previous["authority_digest"] == run["binding"]["canonical_authority_digest"]:
+                    canonical_complete = previous
+                else:
+                    authority, records = canonical_records(service, authority_digest=run["binding"]["canonical_authority_digest"])
+                    after = run["after"]
+                    if type(after) is not int or not 0 <= after <= len(records):
+                        raise WorkspaceIntegrityError("canonical discovery feed cursor is invalid")
+                    for record in records[after:after + page_size]:
+                        source = source_from_canonical_record(service, record, authority=authority, binding=run["binding"])
+                        sources.append(source)
+                        membership.append({"operation": "set_source_current", "source_id": source["source_id"],
+                            "project_commit": cut, "current": True})
+                    if after + page_size < len(records):
+                        next_run = {**run, "after": after + page_size}
+                    else:
+                        canonical_complete = {"authority_digest": run["binding"]["canonical_authority_digest"],
+                            "availability_binding": run["binding"], "record_count": len(records),
+                            "source_ids": [source_identity(run["binding"], canonical_handle(run["binding"]["canonical_authority_digest"], r["family"], r["identity"])) for r in records]}
+                        if previous is not None:
+                            membership.extend({"operation": "set_source_current", "source_id": source_id,
+                                "project_commit": cut, "current": False} for source_id in previous["source_ids"])
             for selector in unique.values():
                 source = source_from_selector(service, selector, cut=cut)
                 if source is None:
@@ -338,8 +413,12 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
             _ack(sink, {"operation": "set_coverage", "scope": "internal:" + _digest(canonical_json_bytes(identity)),
                        "coverage": {"corpus": "internal", **run["binding"], "indexed_project_commit": cut,
                                     "source_security": "rechecked_by_core_on_every_read",
-                                    "extraction_completeness": "per_source_qualified", "recipe": RECIPE}}, index_id)
+                                    "extraction_completeness": "per_source_qualified", "recipe": RECIPE,
+                                    "included_source_families": [*FAMILIES.values(), "authenticated_canonical_state_records"],
+                                    "canonical_coverage": "all_schema_owned_record_bodies_referenced_artifacts_not_expanded"}}, index_id)
             state["completed_binding"] = run["binding"]
+            if canonical_complete is not None:
+                state["canonical"] = canonical_complete
         state["run"] = next_run
         state["sources_processed"] += len(sources)
         state["pages_committed"] += 1
@@ -368,6 +447,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--progress-log", type=Path)
     parser.add_argument("--page-size", type=int, default=64)
     parser.add_argument("--max-pages", type=int)
+    parser.add_argument("--upgrade-recipe-from", choices=(LEGACY_RECIPE,))
     parser.add_argument("--format", choices=("text", "json"), default="text")
     args = parser.parse_args(argv)
     usage = {"tool": "research_core.discovery_feed", "source_reads": "authenticated Core readers; no writer",
@@ -377,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
              "native_runtime": "The executing source release selects its installed native descriptor and qualified compatibility; canonical-root remains the independent scientific byte root. Uninstalled staging source retains its explicit admitted native binding.",
              "signals": "SIGINT/SIGTERM stop between acknowledged operations; durable exact page replays idempotently",
              "recovery": "rerun identical source/index/state binding; changed source incarnation or index identity refuses resume",
+             "recipe_upgrade": "Select --upgrade-recipe-from " + LEGACY_RECIPE + " only for a completed legacy checkpoint; retains original sources/vectors and resumably adds v2 projections and authenticated canonical records",
              "qualification": "signal latency and corpus-scale duration require actual staging evidence; this contract does not claim them"}
     if args.operation == "usage":
         print(json.dumps(usage, indent=2))
@@ -453,7 +534,8 @@ def _run(args: Any) -> int:
             try:
                 while not stopped and (args.max_pages is None or pages < args.max_pages):
                     result = advance_feed(service, state_path=args.state, sink=sink, page_size=args.page_size,
-                                          prepare_original=prepare, stop_requested=lambda: stopped)
+                                          prepare_original=prepare, stop_requested=lambda: stopped,
+                                          upgrade_recipe_from=args.upgrade_recipe_from)
                     pages += 1
                     report(result)
                     if result["complete"]:

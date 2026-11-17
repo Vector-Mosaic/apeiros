@@ -2,12 +2,17 @@ use crate::embeddings::{decode, parse_vector, signature};
 use crate::sqlite::Cell;
 use crate::{Engine, Error, Result, fold, text};
 use serde_json::{Value, json};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::Instant;
 
 pub(crate) mod cache;
+mod occurrences;
 mod ranking;
 mod text;
+
+/// Source alias `s`; append one snapshot argument. Shared with explicit finite
+/// internal populations so searchable and newly embedded extraction scope agree.
+pub(crate) const LATEST_INTERNAL_EXTRACTION: &str = "(s.corpus!='internal' OR NOT EXISTS (SELECT 1 FROM sources sx WHERE sx.source_id=s.source_id AND sx.corpus='internal' AND sx.mission_id=s.mission_id AND sx.source_commit=s.source_commit AND sx.generation>s.generation AND sx.generation<=? AND json_extract(sx.manifest,'$.metadata.project_id')=json_extract(s.manifest,'$.metadata.project_id') AND json_extract(sx.manifest,'$.metadata.root_identity')=json_extract(s.manifest,'$.metadata.root_identity') AND json_extract(sx.manifest,'$.original.sha256')=json_extract(s.manifest,'$.original.sha256') AND json_extract(sx.manifest,'$.metadata.source_handle')=json_extract(s.manifest,'$.metadata.source_handle') AND json_extract(sx.manifest,'$.metadata.discovery_extraction.complete')=1 AND json_extract(sx.manifest,'$.metadata.discovery_extraction.recipe')='core-authorized-semantic-units-v2' AND json_extract(sx.manifest,'$.metadata.discovery_extraction.source_projection_sha256')=json_extract(s.manifest,'$.original.sha256') AND json_extract(sx.manifest,'$.availability') IN ('available','partial') AND EXISTS (SELECT 1 FROM passages px WHERE px.record_id=sx.record_id)))";
 
 fn hamming(left: &[u8], right: &[u8]) -> u32 {
     let a = left.chunks_exact(8);
@@ -128,8 +133,19 @@ impl Selection {
         // unrelated later results during a continuation.
         predicate.push_str(") AND (SELECT availability FROM source_state WHERE source_id=s.source_id AND generation<=? ORDER BY generation DESC LIMIT 1) IN ('available','partial')");
         args.push(snapshot.into());
+        // A complete newer projection of the same immutable internal source
+        // supersedes its older extraction, not its scientific history. Distinct
+        // scientific revisions have their own source IDs. Exact old handles and
+        // queries pinned before the successor remain readable. Partial/missing
+        // extraction and external supplements cannot erase retained content.
+        predicate.push_str(" AND ");
+        predicate.push_str(LATEST_INTERNAL_EXTRACTION);
+        args.push(snapshot.into());
         if scope == "current" {
-            predicate.push_str(" AND s.generation=(SELECT MAX(s2.generation) FROM sources s2 WHERE s2.source_id=s.source_id AND s2.generation<=? AND (s2.corpus='external' OR s2.source_commit<=?))");
+            // Internal currentness belongs to the immutable scientific source,
+            // not whichever extraction was appended last. A later partial
+            // extraction must not hide its usable complete predecessor.
+            predicate.push_str(" AND (s.corpus='internal' OR s.generation=(SELECT MAX(s2.generation) FROM sources s2 WHERE s2.source_id=s.source_id AND s2.generation<=? AND (s2.corpus='external' OR s2.source_commit<=?)))");
             args.extend([
                 snapshot.into(),
                 request
@@ -218,6 +234,7 @@ impl Engine {
         query: &str,
         limit: usize,
         offset: usize,
+        occurrences: Option<&occurrences::OccurrenceIndex>,
     ) -> Result<Vec<i64>> {
         let query = fold(query);
         let mut args = selection.args.clone();
@@ -237,7 +254,26 @@ impl Engine {
             args.push(format!("\"{}\"", query.replace('"', "\"\"")).into());
         }
         args.push(query.into());
-        sql.push_str(" ORDER BY p.id LIMIT ? OFFSET ?");
+        sql.push_str(" ORDER BY p.id");
+        if let Some(groups) = occurrences {
+            // Combined discovery must not restore duplicate occurrence slots
+            // through its literal channel after semantic candidate grouping.
+            let mut statement = self.db.prepare(&sql, &args)?;
+            let mut seen = HashSet::new();
+            let mut result = Vec::new();
+            while let Some(row) = statement.next()? {
+                let id = row[0].integer()?;
+                let id = groups.representative.get(&id).copied().unwrap_or(id);
+                if seen.insert(groups.item(id)) && seen.len() > offset {
+                    result.push(id);
+                    if result.len() == limit {
+                        break;
+                    }
+                }
+            }
+            return Ok(result);
+        }
+        sql.push_str(" LIMIT ? OFFSET ?");
         args.extend([(limit as i64).into(), (offset as i64).into()]);
         self.db
             .rows(&sql, &args)?
@@ -251,6 +287,7 @@ impl Engine {
         recipe: &str,
         vector: &[f32],
         separate_pools: bool,
+        occurrences: Option<&occurrences::OccurrenceIndex>,
     ) -> Result<(Vec<(i64, f64)>, usize, i64, Value)> {
         let started = Instant::now();
         let signature = signature(vector);
@@ -298,6 +335,8 @@ impl Engine {
         let mut represented = 0;
         let scan_started = Instant::now();
         let mut scanned_rows = 0usize;
+        let mut seen_occurrences = HashSet::new();
+        let mut unit_candidates: HashMap<i64, (usize, u32, i64, String)> = HashMap::new();
         let mut consider = |id: i64,
                             pool: usize,
                             dimensions: i64,
@@ -319,6 +358,29 @@ impl Engine {
             let distance = hamming(bits, &signature);
             represented += 1;
             pool_represented[pool] += 1;
+            let id = if let Some(representative) = occurrences
+                .and_then(|groups| groups.representative.get(&id))
+                .copied()
+            {
+                if !seen_occurrences.insert(representative) {
+                    return Ok(());
+                }
+                representative
+            } else {
+                id
+            };
+            if let Some(unit) = occurrences.and_then(|groups| groups.units.get(&id)) {
+                // One complete authored unit consumes one shortlist slot. Its
+                // best real fragment keeps its own vector/digest and handle;
+                // the joint scorer subsequently expands all recorded fragments.
+                if unit_candidates
+                    .get(unit)
+                    .is_none_or(|(_, best, best_id, _)| (distance, id) < (*best, *best_id))
+                {
+                    unit_candidates.insert(*unit, (pool, distance, id, digest()?));
+                }
+                return Ok(());
+            }
             let heap = &mut heaps[if separate_pools { pool } else { 0 }];
             // Passage IDs are unique. The digest cannot affect a distance/id
             // tie, so allocate it only when this candidate enters the heap.
@@ -368,6 +430,20 @@ impl Engine {
                         &|| Ok(crate::hex_digest(&row.digest)),
                     )?;
                 }
+            }
+        }
+        drop(consider);
+        let grouped_semantic_units = unit_candidates.len();
+        for (pool, distance, id, digest) in unit_candidates.into_values() {
+            let heap = &mut heaps[if separate_pools { pool } else { 0 }];
+            if heap.len() < selection.candidates {
+                heap.push((distance, id, digest));
+            } else if heap
+                .peek()
+                .is_some_and(|worst| (distance, id) < (worst.0, worst.1))
+            {
+                heap.pop();
+                heap.push((distance, id, digest));
             }
         }
         let signature_scan_and_selection_seconds = scan_started.elapsed().as_secs_f64();
@@ -423,6 +499,7 @@ impl Engine {
             "selected_source_records":selected_sources.records.len(),
             "scanned_rows":scanned_rows,
             "represented_passages":represented,
+            "grouped_semantic_units":grouped_semantic_units,
             "reranked_passages":reranked.len(),
             "fetched_unique_vectors":cache.len()
         });
@@ -445,6 +522,14 @@ impl Engine {
     ) -> Result<cache::SemanticResult> {
         let mut timings = json!({"embedding":null,"semantic_candidates":null,"joint_ranking":null,
             "literal_candidates_seconds":null,"query_vector_preparation_seconds":null,"fusion_and_page_seconds":null});
+        let occurrence_started = Instant::now();
+        let occurrences = if ranking.is_some() {
+            Some(self.search_cache.occurrences(self, selection)?)
+        } else {
+            None
+        };
+        timings["occurrence_preparation_seconds"] =
+            json!(occurrence_started.elapsed().as_secs_f64());
         let vector_started = Instant::now();
         let query_vector = if let Some(vector) = supplied_vector {
             vector.to_vec()
@@ -489,6 +574,7 @@ impl Engine {
             &selected_recipe,
             &query_vector,
             ranking.is_some(),
+            occurrences.as_deref(),
         )?;
         timings["semantic_candidates"] = semantic_timings;
         let ranked_semantic = if let Some(profile) = ranking {
@@ -500,11 +586,13 @@ impl Engine {
         };
         let fusion_started = Instant::now();
         let mut combined_literal_seconds = 0.0;
-        let mut merged: HashMap<i64, (f64, Vec<Value>)> = HashMap::new();
+        let item = |id| occurrences.as_ref().map_or(id, |groups| groups.item(id));
+        let mut merged: HashMap<i64, (i64, f64, Vec<Value>)> = HashMap::new();
         for (rank, (id, score, basis)) in ranked_semantic.into_iter().enumerate() {
             merged.insert(
-                id,
+                item(id),
                 (
+                    id,
                     if selection.matching == "description" {
                         score
                     } else {
@@ -516,30 +604,54 @@ impl Engine {
         }
         if selection.matching == "combined" {
             let literal_started = Instant::now();
-            let literal = self.literal_candidates(&selection, query, selection.candidates, 0)?;
+            let literal = self.literal_candidates(
+                &selection,
+                query,
+                selection.candidates,
+                0,
+                occurrences.as_deref(),
+            )?;
             combined_literal_seconds = literal_started.elapsed().as_secs_f64();
             timings["literal_candidates_seconds"] = json!(combined_literal_seconds);
             for (rank, id) in literal.iter().enumerate() {
-                let entry = merged.entry(*id).or_insert((0.0, Vec::new()));
-                entry.0 += 1.0 / (60.0 + (rank + 1) as f64);
-                entry.1.push(json!({"channel":"literal","rank":rank+1,"meaning":"casefolded substring in identified text representation"}));
+                let entry = merged.entry(item(*id)).or_insert((*id, 0.0, Vec::new()));
+                entry.1 += 1.0 / (60.0 + (rank + 1) as f64);
+                if occurrences.is_some() {
+                    let handle = self.db.rows(
+                        "SELECT record_id,passage_id FROM passages WHERE id=?",
+                        &[(*id).into()],
+                    )?;
+                    let handle = &handle[0];
+                    entry.2.push(json!({"channel":"literal","rank":rank+1,"matched_passage":format!("rd1:{}:{}",handle[0].text()?,handle[1].text()?),"meaning":"casefolded substring in the identified fragment of this source-bound item"}));
+                } else {
+                    entry.2.push(json!({"channel":"literal","rank":rank+1,"meaning":"casefolded substring in identified text representation"}));
+                }
             }
         }
         let mut merged: Vec<_> = merged.into_iter().collect();
-        merged.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then(a.0.cmp(&b.0)));
-        let ranked = merged
+        merged.sort_by(|a, b| b.1.1.total_cmp(&a.1.1).then(a.1.0.cmp(&b.1.0)));
+        let ranked: Vec<_> = merged
             .into_iter()
-            .map(|(id, (_, basis))| (id, json!(basis)))
+            .map(|(_, (id, _, basis))| (id, json!(basis)))
             .collect();
         timings["fusion_and_page_seconds"] =
             json!((fusion_started.elapsed().as_secs_f64() - combined_literal_seconds).max(0.0));
         Ok(cache::SemanticResult {
+            occurrences: ranked
+                .iter()
+                .filter_map(|(id, _)| {
+                    occurrences
+                        .as_ref()
+                        .and_then(|groups| groups.members.get(id))
+                        .map(|members| (*id, members.clone()))
+                })
+                .collect(),
             ranked,
             represented: count,
             indexed,
-            candidate_scope: json!({"procedure":if ranking.is_some(){"provenance_pools_exact_cosine_joint_ranking_v1"}else{"binary_sign_candidates_exact_cosine_rerank"},"candidate_limit_per_channel":selection.candidates,
+            candidate_scope: json!({"procedure":if ranking.is_some(){"provenance_pools_exact_occurrences_semantic_units_joint_ranking_v3"}else{"binary_sign_candidates_exact_cosine_rerank"},"candidate_limit_per_channel":selection.candidates,
                 "ranking_profile":ranking_profile,
-                "provenance_pools":ranking.as_ref().map(|profile|json!({"names":ranking::POOL_NAMES,"signature_candidates_per_pool":selection.candidates,"joint_ranked_items_per_pool":profile.candidates_per_pool,"grouping":"Exact same source revision and recorded theorem/fragment identity; no inferred equivalence"})),
+                "provenance_pools":ranking.as_ref().map(|profile|json!({"names":ranking::POOL_NAMES,"signature_candidates_per_pool":selection.candidates,"joint_ranked_items_per_pool":profile.candidates_per_pool,"grouping":"Exact internal same-work text/representation/qualification occurrences before candidate limits, complete source-bound semantic units, plus recorded theorem/fragment identity; no inferred equivalence"})),
                 "fusion":if selection.matching=="combined"{"reciprocal_rank_60"}else{"none"},
                 "exhaustion_meaning":"end of this declared candidate procedure, not absence of relevant mathematics"}),
             timings,
@@ -576,6 +688,7 @@ impl Engine {
         let mut represented = None;
         let mut indexed_scope_count = None;
         let mut matched_scope_count = None;
+        let mut page_occurrences = HashMap::new();
         let (ranked, more, candidate_scope) = if selection.matching == "text" {
             let phase = Instant::now();
             let result = self.text_candidates(&selection, request, query)?;
@@ -589,6 +702,7 @@ impl Engine {
                 query,
                 selection.limit.saturating_add(1),
                 selection.offset,
+                None,
             )?;
             let more = ids.len() > selection.limit;
             if more {
@@ -688,12 +802,19 @@ impl Engine {
                 .take(selection.limit)
                 .cloned()
                 .collect();
+            page_occurrences = semantic.occurrences.clone();
             timings["page_slice_seconds"] = json!(paging.elapsed().as_secs_f64());
             (ranked, more, semantic.candidate_scope.clone())
         };
         let delivery_started = Instant::now();
         let mut items = Vec::new();
         for (id, basis) in ranked {
+            if let Some(members) = page_occurrences.get(&id) {
+                if let Some(hit) = self.occurrence_hit(members, &basis, selection.snapshot)? {
+                    items.push(hit);
+                }
+                continue;
+            }
             // Availability is reread at delivery, separately from the index snapshot.
             match self.passage(id) {
                 Ok(mut hit) => {
@@ -728,5 +849,85 @@ impl Engine {
         timings["engine_search_seconds"] = json!(started.elapsed().as_secs_f64());
         response["timings"] = timings;
         Ok(response)
+    }
+
+    fn occurrence_hit(
+        &self,
+        members: &[i64],
+        basis: &Value,
+        snapshot: i64,
+    ) -> Result<Option<Value>> {
+        let mut visible = Vec::new();
+        for id in members {
+            let mut hit = match self.passage(*id) {
+                Ok(hit) => hit,
+                Err(error) if error.code == "source_unavailable" => continue,
+                Err(error) => return Err(error),
+            };
+            hit["read"]["snapshot"] = json!(snapshot);
+            hit["read"]["index_id"] = json!(self.index_id);
+            // The shared numerical scores remain meaningful; source handles in
+            // the original representative's basis must not leak through another
+            // occurrence if that representative becomes restricted.
+            let mut occurrence_basis = basis.clone();
+            let local_representation = json!({"handle":hit["handle"],"representation":hit["passage"]["representation"],"location":hit["passage"]["location"],"qualifications":hit["passage"]["qualifications"]});
+            let mut representations = vec![local_representation.clone()];
+            let descriptor = &hit["passage"];
+            if descriptor["extraction_recipe"] == "core-authorized-semantic-units-v2"
+                && let Some(unit) = descriptor["location"]["semantic_unit"].as_i64()
+                && let Some(digest) = descriptor["location"]["semantic_unit_sha256"].as_str()
+            {
+                let rows = self.db.rows("SELECT passage_id,descriptor FROM passages WHERE record_id=? AND representation=? AND json_extract(descriptor,'$.extraction_recipe')='core-authorized-semantic-units-v2' AND json_extract(descriptor,'$.location.semantic_unit')=? AND json_extract(descriptor,'$.location.semantic_unit_sha256')=? ORDER BY ordinal,id", &[text(&hit,"record_id")?.into(),text(descriptor,"representation")?.into(),unit.into(),digest.into()])?;
+                representations = rows.into_iter().map(|row| {
+                    let descriptor: Value = serde_json::from_str(row[1].text()?)?;
+                    Ok(json!({"handle":format!("rd1:{}:{}",text(&hit,"record_id")?,row[0].text()?),"representation":descriptor["representation"],"location":descriptor["location"],"qualifications":descriptor["qualifications"]}))
+                }).collect::<Result<Vec<_>>>()?;
+            }
+            if let Some(channels) = occurrence_basis.as_array_mut() {
+                for channel in channels {
+                    if let Some(fields) = channel.as_object_mut() {
+                        for key in [
+                            "retrieved_passages",
+                            "representations",
+                            "scored_representations",
+                            "matched_passage",
+                        ] {
+                            fields.remove(key);
+                        }
+                    }
+                    if channel["channel"] == "joint_ranking" {
+                        channel["representations"] = json!(representations);
+                        channel["scored_representations"] = json!([local_representation]);
+                    }
+                }
+            }
+            hit["match_basis"] = occurrence_basis;
+            let digest = crate::sha256(text(&hit["passage"], "text")?.as_bytes());
+            hit["passage"]["text_sha256"] = json!(digest);
+            visible.push(hit);
+        }
+        let Some(mut result) = visible.first().cloned() else {
+            return Ok(None);
+        };
+        let expected = result["passage"]["text_sha256"].clone();
+        for occurrence in &mut visible {
+            if occurrence["passage"]["text_sha256"] != expected {
+                return Err(Error::new(
+                    "index_corrupt",
+                    "Exact occurrence group changed its text identity",
+                ));
+            }
+            occurrence["passage"]
+                .as_object_mut()
+                .unwrap()
+                .remove("text");
+        }
+        result["occurrence_group"] = json!({
+            "kind":"same_work_exact_internal_text", "text_sha256":expected,
+            "visible_occurrences":visible.len(),
+            "meaning":"Repeated identical passage text with individually qualified source occurrences; not independent evidence or mathematical equivalence"
+        });
+        result["occurrences"] = json!(visible);
+        Ok(Some(result))
     }
 }

@@ -83,7 +83,8 @@ def _request(payload: Mapping[str, Any], *, source_read: bool = False) -> dict[s
     return result
 
 
-def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, current: bool = False) -> bool:
+def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, current: bool = False,
+                       canonical_cache: dict[str, Any] | None = None) -> bool:
     """Recheck live source custody before exposing any cached internal body."""
     if source.get("corpus") == "external":
         return True
@@ -107,6 +108,9 @@ def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, cur
         raise WorkspaceIntegrityError("internal discovery source lacks its original digest")
     from .mission_retrieval import _exact_read, _owner
     try:
+        if handle.startswith("canonical:"):
+            from .discovery_semantic import canonical_source_document
+            return canonical_source_document(service, source, cut=cut, cache=canonical_cache) is not None
         if handle.startswith("capture-artifact:"):
             identity = handle.removeprefix("capture-artifact:")
             capture_id, separator, ordinal_text = identity.rpartition("#")
@@ -147,6 +151,11 @@ def _reader_links(item: dict[str, Any], purpose: str) -> None:
 
     if isinstance(item.get("handle"), str):
         item["read"] = selection(item["handle"])
+        metadata = item.get("source", {}).get("metadata", {})
+        if metadata.get("canonical_record"):
+            item["complete_record_read"] = {**selection(item["handle"]), "representation": "original_info"}
+        elif metadata.get("owner_handle"):
+            item["complete_record_read"] = {"mode": "read", "purpose": purpose, "ids": [metadata["owner_handle"]]}
     for basis in item.get("match_basis", []):
         if not isinstance(basis, dict):
             continue
@@ -163,6 +172,75 @@ def _reader_links(item: dict[str, Any], purpose: str) -> None:
         target = resolution.get("read")
         if isinstance(target, dict) and isinstance(target.get("handle"), str):
             resolution["read"] = selection(target["handle"])
+
+
+def _trust_class(source: Mapping[str, Any]) -> str:
+    metadata = source.get("metadata", {})
+    if metadata.get("canonical_record"):
+        return "authenticated_canonical_record"
+    return "semantic_owner_projection" if metadata.get("owner_handle") else "untrusted_source_material"
+
+
+def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bool,
+                    purpose: str, canonical_cache: dict[str, Any]) -> dict[str, Any] | None:
+    """Authorize every exact occurrence before exposing a grouped lead.
+
+    Children omit the shared text only when its verified digest agrees. A denied
+    representative is replaced by an authorized occurrence; none of its source,
+    notices, links or match-basis handles survives that replacement.
+    """
+    occurrences = item.get("occurrences")
+    if occurrences is None:
+        if not _source_authorized(service, item["source"], cut, current=current, canonical_cache=canonical_cache):
+            return None
+        _reader_links(item, purpose)
+        item["trust_class"] = _trust_class(item["source"])
+        return item
+    if not isinstance(occurrences, list) or not occurrences:
+        raise WorkspaceIntegrityError("discovery occurrence group is empty or malformed")
+    passage = item.get("passage", {})
+    text = passage.get("text")
+    if not isinstance(text, str):
+        raise WorkspaceIntegrityError("discovery occurrence group lacks shared exact text")
+    shared_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if passage.get("text_sha256") != shared_digest:
+        raise WorkspaceIntegrityError("discovery occurrence group text digest differs")
+    candidates = [{key: value for key, value in item.items() if key != "occurrences"}, *occurrences]
+    authorized = []
+    seen = set()
+    for occurrence in candidates:
+        if not isinstance(occurrence, dict) or "occurrences" in occurrence:
+            raise WorkspaceIntegrityError("discovery occurrence is malformed or nested")
+        body = occurrence.get("passage", {})
+        if (body.get("text_sha256") != shared_digest
+            or ("text" in body and body["text"] != text)):
+            raise WorkspaceIntegrityError("discovery occurrence text differs from its group")
+        if not _source_authorized(service, occurrence["source"], cut, current=current, canonical_cache=canonical_cache):
+            continue
+        handle = occurrence.get("handle")
+        if not isinstance(handle, str):
+            raise WorkspaceIntegrityError("discovery occurrence lacks its exact read handle")
+        if handle in seen:
+            continue
+        seen.add(handle)
+        occurrence = deep_thaw(occurrence)
+        _reader_links(occurrence, purpose)
+        occurrence["trust_class"] = _trust_class(occurrence["source"])
+        occurrence["passage"].pop("text", None)
+        authorized.append(occurrence)
+    if not authorized:
+        return None
+    representative = deep_thaw(authorized[0])
+    representative["passage"]["text"] = text
+    representative["occurrences"] = authorized
+    # Recompute the only group metadata after authority filtering. A count from
+    # the index must not reveal hidden occurrences or survive source promotion.
+    representative["occurrence_group"] = {"kind": "same_work_exact_internal_text",
+        "text_sha256": shared_digest, "visible_occurrences": len(authorized),
+        "meaning": "Exact repeated text within one logical work; each occurrence retains independent source authority and context."}
+    for occurrence in authorized:
+        occurrence.pop("occurrence_group", None)
+    return representative
 
 
 def _compact_coverage(coverage: Mapping[str, Any]) -> dict[str, Any]:
@@ -205,6 +283,9 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
              index_binding: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Return a qualified page and a private position for Core's signed cursor."""
     mode = selection["mode"]
+    # This cache lives only within this authenticated held read operation. It
+    # avoids reloading one canonical file for every occurrence, not custody checks.
+    canonical_cache: dict[str, Any] = {}
     result: dict[str, Any] = {
         "mode": mode, "purpose": selection["purpose"], "project_commit_cut": cut,
         "state": "none", "snapshot": None, "recipe_id": None,
@@ -228,7 +309,7 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
         if observed.get("status") == "unavailable":
             result.update(state="unavailable", coverage={"reason": observed["reason"]})
             return result, None
-        if not _source_authorized(service, observed["source"], cut):
+        if not _source_authorized(service, observed["source"], cut, canonical_cache=canonical_cache):
             result.update(state="unavailable", coverage={"reason": "source_not_available_to_this_reader"})
             return result, None
         result.update(state="present", snapshot=observed.get("snapshot"),
@@ -236,6 +317,14 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
         representation = selection.get("representation", "text")
         if representation == "original_info":
             observed = {k: v for k, v in observed.items() if k not in {"passage", "passages"}}
+            if observed["source"].get("metadata", {}).get("canonical_record"):
+                from .discovery_semantic import canonical_source_document
+                from .json_support import canonical_json_bytes
+                document = canonical_source_document(service, observed["source"], cut=cut, cache=canonical_cache)
+                observed["authenticated_record"] = {"media_type": "application/json",
+                    "sha256": observed["source"]["original"]["sha256"],
+                    "scope": "complete_schema_owned_canonical_record_referenced_artifacts_not_expanded",
+                    "readable_content": canonical_json_bytes(document).decode("utf-8")}
         elif representation == "page_image":
             if type(selection.get("page_number")) is not int or selection["page_number"] < 1:
                 _error("research_discovery_request_invalid", "A page-image read requires an exact positive page number.")
@@ -253,8 +342,7 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
         _reader_links(observed, selection["purpose"])
         _compact_source_context(observed)
         result["items"] = [observed]
-        observed["trust_class"] = ("semantic_owner_projection" if observed["source"].get("metadata", {}).get("owner_handle")
-                                   else "untrusted_source_material")
+        observed["trust_class"] = _trust_class(observed["source"])
         return result, None
     query = normalize(selection)
     if mode != "discover":
@@ -319,11 +407,10 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
         if not isinstance(index_id, str) or type(snapshot) is not int:
             raise WorkspaceIntegrityError("discovery reader omitted its exact index snapshot")
         for item in observed["items"]:
-            if _source_authorized(service, item["source"], cut, current=query["revision_scope"] == "current"):
-                _reader_links(item, query["purpose"])
-                item["trust_class"] = ("semantic_owner_projection" if item["source"].get("metadata", {}).get("owner_handle")
-                                       else "untrusted_source_material")
-                items.append(item)
+            authorized = _authorized_hit(service, item, cut=cut, current=query["revision_scope"] == "current",
+                purpose=query["purpose"], canonical_cache=canonical_cache)
+            if authorized is not None:
+                items.append(authorized)
         next_offset = observed.get("next_offset")
         if next_offset is None:
             break

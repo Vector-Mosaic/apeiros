@@ -693,8 +693,9 @@ owns the coordinated replacement rationale.
 
 ## Shared mathematical-source discovery
 
-This is the accepted successor capability contract under implementation and
-qualification, not a claim about the selected production reader. The
+This is the accepted shared capability contract. Its local staging
+implementation does not establish availability through the selected production
+reader. The
 [Workspace design](Subsystems/research_workspace/Architecture.md#shared-mathematical-source-discovery)
 owns its purpose and relationships. Exact wire names and schemas remain with
 `mission_operation_contract.py`; additions extend the existing `retrieve` and
@@ -705,8 +706,11 @@ deployment or require the collections to share one database.
 
 ### Query and result meaning
 
-New discovery covers authorized retained owner mathematics, captured bodies
-and acquired external sources. Its default is retained authorized material;
+Discovery covers authorized retained owner mathematics, authenticated
+canonical project records, captured bodies and acquired external sources.
+Canonical records are bound to the selected Workspace's persisted authority,
+not the current runtime checkout. Their availability at a scientific cut does
+not assert Mission authorship at that cut. Its default is retained authorized material;
 current-only, historical and source filters narrow that selection explicitly.
 Existing current `search` and `history_search` retain their present semantics.
 Ordinary `discover` defaults to `matching:"text"`, without embedding or reranking
@@ -758,6 +762,25 @@ Model relevance scores remain discovery signals even when numerically bounded
 between zero and one; they are not calibrated probabilities of usefulness,
 applicability or correctness.
 
+Internal exact-occurrence grouping precedes semantic shortlist and joint-ranking
+limits. Its members share recorded work identity and identical eligible text
+and complete unit identity; it does not merge independent works or merely
+similar conclusions. Return the contributing exact occurrences with their own
+source context, notices and navigation. The shared reader authorizes each
+member against the actual caller/cut, removes inaccessible members and their
+metadata, and selects a surviving representative. A grouped hit is a discovery
+convenience, not permission to transfer one revision's surrounding assumptions
+or qualifications to another. Identical actual joint-model inputs may reuse a
+score without merging their independent provenance.
+
+Fragments of one recorded complete internal semantic unit likewise consume one
+candidate slot before both signature and joint-ranking limits. The unit is bound
+to its source record, representation, ordinal and full-unit digest. Score every
+recorded fragment and use the best fragment's relevance score; expose all fragment
+handles and qualifications. Different fragment texts are representations of the
+unit, not identical-text occurrences. Distinct complete units may share context
+without being merged. Combined search preserves the same unit identity.
+
 Each query and continuation identifies its Mission history cut and independent
 literature/index snapshot, together with the matching recipe and ranking
 generation. A library snapshot is not a scientific Store commit. Continuation
@@ -768,6 +791,14 @@ Exhaustion means no further results from that selected procedure, not absence
 of relevant mathematics or complete mathematical understanding. Current caller
 authorization and source-security dispositions still apply to pinned cuts;
 stale derived indexes must not expose a body now restricted from that caller.
+
+Scientific revision and extraction revision are separate. Within a selected
+index snapshot, a marked-complete structured internal extraction can replace
+older derived chunks of that same immutable source projection for discovery.
+It does not suppress distinct scientific revisions or rewrite old exact reads.
+An incomplete extraction cannot claim that replacement. Queries pinned before
+the new extraction retain their earlier selection. Text matching and lexical
+ordering remain unchanged over the selected passages.
 
 Ordinary discovery factors identical acquisition-declaration fields once per
 corpus in `coverage.declared_input_groups`. Each declaration inherits its group's
@@ -798,6 +829,17 @@ expansion to definitions, hypotheses, neighboring argument and original page
 images, preserving the exact source relationship across text and image views.
 Whole-original access remains available beyond theorem extractions and
 summaries, subject to actual source availability and security.
+
+Canonical and semantic-owner hits supply `complete_record_read` for their
+complete source record; Capture artifacts retain their exact artifact reads.
+For canonical records this uses existing `source_read` with
+`representation:"original_info"`, preserving original metadata and adding the
+reauthenticated JSON record in `authenticated_record`, with its digest, media
+type and explicit record-only scope. Semantic-owner selections use the existing
+exact owner `read` operation.
+It does not expand referenced proof files or publications. A canonical record
+that the selected authenticated canonical reader can no longer supply is
+unavailable; an old derived copy cannot substitute for that authority.
 
 Hits show concise identified correction, withdrawal and newer-version notices
 with exact follow-up. Preserve the notice's own source and scope: a new version

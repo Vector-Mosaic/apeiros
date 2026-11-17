@@ -360,7 +360,9 @@ fn fragments_remain_exact_and_separate_source_revisions_do_not_collapse() {
         result["items"][0]["record_id"],
         result["items"][1]["record_id"]
     );
-    assert_eq!(f.requests()[0]["texts"].as_array().unwrap().len(), 4);
+    // Independent source revisions remain two results, but identical complete
+    // model inputs need only be scored once for each fragment.
+    assert_eq!(f.requests()[0]["texts"].as_array().unwrap().len(), 2);
     for hit in result["items"].as_array().unwrap() {
         assert_eq!(hit["passage"]["text"], "decisive second half");
         assert_eq!(
@@ -389,6 +391,384 @@ fn fragments_remain_exact_and_separate_source_revisions_do_not_collapse() {
             assert_eq!(read["record_id"], hit["record_id"]);
         }
     }
+}
+
+fn internal_source(work: &str, revision: u64, body: &str) -> Value {
+    let mut value = source(
+        &format!("{work}-{revision}"),
+        "semantic_owner",
+        vec![passage(
+            "p",
+            0,
+            body,
+            "semantic_projection",
+            json!({"field_path":"/treatments/0"}),
+        )],
+    );
+    value["work_id"] = json!(work);
+    value["title"] = json!(work);
+    value["version"] = json!(revision.to_string());
+    value["corpus"] = json!("internal");
+    value["mission_id"] = json!("mission6");
+    value["source_commit"] = json!(revision);
+    value["metadata"] = json!({"project_id":"project","root_identity":"root1",
+        "source_family":"contexts","source_handle":format!("context:{work}@{revision}")});
+    value
+}
+
+fn internal_query() -> Value {
+    let mut request = query();
+    request["corpora"] = json!(["internal"]);
+    request["mission_id"] = json!("mission6");
+    request["project_id"] = json!("project");
+    request["root_identity"] = json!("root1");
+    request["project_commit_cut"] = json!(100);
+    request
+}
+
+#[test]
+fn repeated_internal_occurrences_leave_candidate_slots_for_distinct_mathematics() {
+    let mut f = Fixture::new();
+    f.configure(2);
+    for revision in 1..=7 {
+        f.ingest(
+            internal_source("context", revision, "Repeated mathematical passage"),
+            [1.0, 0.0],
+        );
+    }
+    f.ingest(
+        internal_source("other", 8, "A decisive different mechanism"),
+        [0.6, 0.8],
+    );
+    let mut old = internal_query();
+    old["ranking_profile"] = json!("legacy_cosine_v1");
+    let baseline = f.engine.execute(old).unwrap();
+    assert_eq!(baseline["items"].as_array().unwrap().len(), 2);
+    assert!(
+        baseline["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["source"]["work_id"] == "context")
+    );
+
+    let result = f.engine.execute(internal_query()).unwrap();
+    assert_eq!(result["items"].as_array().unwrap().len(), 2);
+    assert_eq!(result["items"][0]["source"]["work_id"], "other");
+    let group = &result["items"][1];
+    assert_eq!(group["source"]["version"], "7");
+    assert_eq!(group["occurrences"].as_array().unwrap().len(), 7);
+    assert_eq!(group["occurrence_group"]["visible_occurrences"], 7);
+    for occurrence in group["occurrences"].as_array().unwrap() {
+        assert!(occurrence["passage"].get("text").is_none());
+        assert_eq!(
+            occurrence["passage"]["text_sha256"],
+            group["passage"]["text_sha256"]
+        );
+        let read = f.engine.execute(json!({"operation":"read","handle":occurrence["handle"],"snapshot":result["snapshot"]})).unwrap();
+        assert_eq!(read["passage"]["text"], group["passage"]["text"]);
+    }
+    assert_eq!(f.requests()[0]["texts"].as_array().unwrap().len(), 2);
+    assert_eq!(result["coverage"]["embedded_passages_in_selected_scope"], 8);
+    let mut combined = internal_query();
+    combined["matching"] = json!("combined");
+    combined["query"] = json!("mathematical");
+    let combined = f.engine.execute(combined).unwrap();
+    assert_eq!(combined["items"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn cached_occurrences_recheck_each_source_and_keep_remaining_exact_versions() {
+    let mut f = Fixture::new();
+    f.configure(4);
+    f.ingest(
+        internal_source("context", 1, "decisive shared proof"),
+        [1.0, 0.0],
+    );
+    f.ingest(
+        internal_source("context", 2, "decisive shared proof"),
+        [1.0, 0.0],
+    );
+    let first = f.engine.execute(internal_query()).unwrap();
+    let hidden = first["items"][0]["handle"].as_str().unwrap().to_owned();
+    f.engine.execute(json!({"operation":"set_source_state","source_id":"context-2","availability":"quarantined","notices":[]})).unwrap();
+    f.engine.execute(json!({"operation":"set_source_state","source_id":"context-1","availability":"available","notices":[{"kind":"has_correction","target_source_id":"correction"}]})).unwrap();
+    let next = f.engine.execute(pinned(internal_query(), &first)).unwrap();
+    assert_eq!(f.calls("rerank"), 1);
+    let hit = &next["items"][0];
+    assert_eq!(hit["source"]["version"], "1");
+    assert_eq!(hit["occurrences"].as_array().unwrap().len(), 1);
+    assert_eq!(hit["known_notices"][0]["target_source_id"], "correction");
+    assert!(!hit.to_string().contains(&hidden));
+    assert_eq!(hit["occurrences"][0]["handle"], hit["handle"]);
+}
+
+#[test]
+fn changed_qualifications_independent_works_and_cut_boundaries_remain_distinct() {
+    let mut f = Fixture::new();
+    f.configure(16);
+    let body = "decisive result with a source qualification";
+    f.ingest(internal_source("context", 1, body), [1.0, 0.0]);
+    f.ingest(internal_source("context", 2, body), [1.0, 0.0]);
+    let mut qualified = internal_source("context", 3, body);
+    qualified["passages"][0]["qualifications"] = json!(["conditional on the stated bound"]);
+    f.ingest(qualified, [1.0, 0.0]);
+    f.ingest(internal_source("independent", 4, body), [1.0, 0.0]);
+    f.ingest(
+        internal_source("context", 5, "decisive changed hypothesis"),
+        [1.0, 0.0],
+    );
+    f.ingest(internal_source("context", 20, body), [1.0, 0.0]);
+    let mut foreign = internal_source("context", 6, body);
+    foreign["metadata"]["root_identity"] = json!("other-root");
+    f.ingest(foreign, [1.0, 0.0]);
+    let mut request = internal_query();
+    request["candidate_limit"] = json!(16);
+    request["project_commit_cut"] = json!(6);
+    let result = f.engine.execute(request.clone()).unwrap();
+    assert_eq!(result["items"].as_array().unwrap().len(), 4);
+    let grouped = result["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item.get("occurrences").is_some())
+        .unwrap();
+    assert_eq!(grouped["occurrences"].as_array().unwrap().len(), 2);
+    assert!(!result["items"].to_string().contains("other-root"));
+    assert!(!result["items"].to_string().contains("context-20"));
+    request["source_ids"] = json!(["context-1"]);
+    let narrow = f.engine.execute(request).unwrap();
+    assert_eq!(narrow["items"].as_array().unwrap().len(), 1);
+    assert!(narrow["items"][0].get("occurrences").is_none());
+}
+
+#[test]
+fn shared_fragments_do_not_hide_changed_complete_unit_hypotheses() {
+    let mut f = Fixture::new();
+    f.configure(8);
+    for (revision, hypothesis) in [(1, "finite positive measure"), (2, "signed distribution")] {
+        let mut source = internal_source("context", revision, "unused");
+        let unit_digest = sha256(format!("{hypothesis}\ndecisive common implication").as_bytes());
+        source["passages"] = json!([
+            passage(
+                "a",
+                0,
+                hypothesis,
+                "semantic_projection",
+                json!({"semantic_unit":0,"fragment_count":2,"fragment_index":0,"semantic_unit_sha256":unit_digest})
+            ),
+            passage(
+                "b",
+                1,
+                "decisive common implication",
+                "semantic_projection",
+                json!({"semantic_unit":0,"fragment_count":2,"fragment_index":1,"semantic_unit_sha256":unit_digest})
+            )
+        ]);
+        for passage in source["passages"].as_array_mut().unwrap() {
+            passage["extraction_recipe"] = json!("core-authorized-semantic-units-v2");
+        }
+        f.ingest(source, [1.0, 0.0]);
+    }
+    let mut request = internal_query();
+    request["candidate_limit"] = json!(8);
+    let result = f.engine.execute(request).unwrap();
+    assert_eq!(result["items"].as_array().unwrap().len(), 2);
+    for hit in result["items"].as_array().unwrap() {
+        assert_eq!(hit["passage"]["text"], "decisive common implication");
+        assert!(hit.get("occurrences").is_none());
+        assert_eq!(
+            hit["match_basis"][1]["representations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    // Byte-identical scorer input can share computation even when its distinct
+    // source-bound unit/hypotheses must remain separate scientific candidates.
+    assert_eq!(f.requests()[0]["texts"].as_array().unwrap().len(), 3);
+}
+
+fn five_fragment_unit(revision: u64) -> Value {
+    let mut source = internal_source("complete-unit", revision, "unused");
+    let bodies = [
+        "common statement",
+        "common assumptions",
+        "common construction",
+        "common estimates",
+        "common decisive conclusion",
+    ];
+    let digest = sha256(bodies.join("\n").as_bytes());
+    source["passages"] = json!(
+        bodies
+            .iter()
+            .enumerate()
+            .map(|(index, body)| {
+                let mut value = passage(
+                    &format!("unit-0-part-{index}"),
+                    index as i64,
+                    body,
+                    "canonical_record_projection",
+                    json!({"semantic_unit":0,"semantic_unit_sha256":digest,
+                "fragment_count":5,"fragment_index":index}),
+                );
+                value["extraction_recipe"] = json!("core-authorized-semantic-units-v2");
+                value["qualifications"] =
+                    json!(["fragment_of_complete_authored_unit_read_full_record_before_reliance"]);
+                value
+            })
+            .collect::<Vec<_>>()
+    );
+    source
+}
+
+#[test]
+fn complete_semantic_units_fill_shortlist_and_joint_slots_once_and_expand_all_fragments() {
+    let mut f = Fixture::new();
+    f.configure(2);
+    f.ingest(five_fragment_unit(1), [1.0, 0.0]);
+    f.ingest(
+        internal_source("separate", 2, "another decisive mechanism"),
+        [0.6, 0.8],
+    );
+    let mut legacy = internal_query();
+    legacy["ranking_profile"] = json!("legacy_cosine_v1");
+    let legacy = f.engine.execute(legacy).unwrap();
+    assert_eq!(legacy["items"].as_array().unwrap().len(), 2);
+    assert!(
+        legacy["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|hit| hit["source"]["work_id"] == "complete-unit")
+    );
+
+    let request = internal_query();
+    let result = f.engine.execute(request.clone()).unwrap();
+    assert_eq!(result["items"].as_array().unwrap().len(), 2);
+    let hit = &result["items"][0];
+    assert_eq!(hit["passage"]["passage_id"], "unit-0-part-4");
+    assert!(hit.get("occurrences").is_none());
+    assert_eq!(result["items"][1]["source"]["work_id"], "separate");
+    assert_eq!(
+        hit["match_basis"][1]["representation_grouping"],
+        "semantic_unit"
+    );
+    let representations = hit["match_basis"][1]["representations"].as_array().unwrap();
+    assert_eq!(representations.len(), 5);
+    for representation in representations {
+        let read = f
+            .engine
+            .execute(json!({"operation":"read","handle":representation["handle"]}))
+            .unwrap();
+        assert_eq!(read["record_id"], hit["record_id"]);
+        assert_eq!(
+            representation["qualifications"],
+            read["passage"]["qualifications"]
+        );
+    }
+    assert_eq!(f.requests()[0]["texts"].as_array().unwrap().len(), 6);
+    let mut combined = request;
+    combined["matching"] = json!("combined");
+    combined["query"] = json!("common");
+    let combined = f.engine.execute(combined).unwrap();
+    assert_eq!(combined["items"].as_array().unwrap().len(), 2);
+    let literal = combined["items"][0]["match_basis"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|basis| basis["channel"] == "literal")
+        .unwrap();
+    let matched = f
+        .engine
+        .execute(json!({"operation":"read","handle":literal["matched_passage"]}))
+        .unwrap();
+    assert_eq!(matched["passage"]["passage_id"], "unit-0-part-0");
+}
+
+#[test]
+fn exact_revision_occurrences_keep_their_own_complete_unit_fragment_handles() {
+    let mut f = Fixture::new();
+    f.configure(2);
+    f.ingest(five_fragment_unit(1), [1.0, 0.0]);
+    f.ingest(five_fragment_unit(2), [1.0, 0.0]);
+    let result = f.engine.execute(internal_query()).unwrap();
+    assert_eq!(result["items"].as_array().unwrap().len(), 1);
+    let hit = &result["items"][0];
+    assert_eq!(hit["passage"]["passage_id"], "unit-0-part-4");
+    let occurrences = hit["occurrences"].as_array().unwrap();
+    assert_eq!(occurrences.len(), 2);
+    for occurrence in occurrences {
+        let representations = occurrence["match_basis"][1]["representations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(representations.len(), 5);
+        assert!(representations.iter().all(|item| {
+            item["handle"]
+                .as_str()
+                .unwrap()
+                .contains(occurrence["record_id"].as_str().unwrap())
+        }));
+        assert_eq!(
+            occurrence["match_basis"][1]["scored_representations"][0]["handle"],
+            occurrence["handle"]
+        );
+    }
+    assert_eq!(f.requests()[0]["texts"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn complete_internal_extraction_supersedes_only_same_original_and_keeps_exact_old_reads() {
+    let mut f = Fixture::new();
+    let old = internal_source("context", 1, "decisive old serialized projection");
+    f.ingest(old.clone(), [1.0, 0.0]);
+    let first = f.engine.execute(internal_query()).unwrap();
+    let old_handle = first["items"][0]["handle"].clone();
+    let mut complete = old.clone();
+    complete["metadata"]["discovery_extraction"] = json!({"recipe":"core-authorized-semantic-units-v2","complete":true,"source_projection_sha256":old["original"]["sha256"]});
+    complete["passages"][0]["text"] = json!("decisive complete authored treatment");
+    f.ingest(complete, [1.0, 0.0]);
+    let mut partial = old.clone();
+    partial["metadata"]["discovery_extraction"] = json!({"recipe":"core-authorized-semantic-units-v2","complete":false,"source_projection_sha256":old["original"]["sha256"]});
+    partial["passages"][0]["text"] = json!("partial useful extraction");
+    f.ingest(partial, [0.6, 0.8]);
+    for scope in ["retained", "current"] {
+        let mut request = internal_query();
+        request["revision_scope"] = json!(scope);
+        request["candidate_limit"] = json!(16);
+        let result = f.engine.execute(request).unwrap();
+        assert_eq!(result["coverage"]["indexed_passages_in_selected_scope"], 2);
+        assert!(
+            result["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["passage"]["text"] == "decisive complete authored treatment")
+        );
+        assert!(
+            !result["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["handle"] == old_handle)
+        );
+    }
+    let retained = f
+        .engine
+        .execute(json!({"operation":"read","handle":old_handle}))
+        .unwrap();
+    assert_eq!(retained["passage"]["text"], old["passages"][0]["text"]);
+    let pinned = f.engine.execute(pinned(internal_query(), &first)).unwrap();
+    assert_eq!(pinned["items"][0]["handle"], old_handle);
+    // A claim of completeness cannot supersede a different exact original.
+    let mut different = old.clone();
+    different["original"]["sha256"] = json!(sha256(b"different original"));
+    different["metadata"]["discovery_extraction"] = json!({"recipe":"core-authorized-semantic-units-v2","complete":true,"source_projection_sha256":different["original"]["sha256"]});
+    different["passages"][0]["text"] = json!("different original projection");
+    f.ingest(different, [0.8, 0.6]);
+    let result = f.engine.execute(internal_query()).unwrap();
+    assert_eq!(result["coverage"]["indexed_passages_in_selected_scope"], 3);
 }
 
 #[test]

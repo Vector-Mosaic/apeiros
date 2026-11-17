@@ -13,7 +13,8 @@ pub(super) const POOL_NAMES: [&str; 4] = [
     "dataset_records",
     "other_external",
 ];
-const INPUT_POLICY: &str = "source-bound-theorem-representations-v1";
+const INPUT_POLICY: &str =
+    "source-bound-theorem-representations-exact-occurrences-semantic-units-v3";
 
 pub(super) fn pool(corpus: &str, kind: Option<&str>) -> usize {
     if corpus == "internal" {
@@ -76,7 +77,7 @@ pub(super) fn select(
                     .and_then(Value::as_u64)
                     .unwrap_or(128) as usize;
                 let identity = json!({
-                    "procedure":"provenance_pools_exact_cosine_joint_ranking_v1",
+                    "procedure":"provenance_pools_exact_occurrences_semantic_units_joint_ranking_v3",
                     "reranker_recipe_id":recipe,"input_policy":INPUT_POLICY,
                     "signature_candidates_per_pool":selection.candidates,
                     "joint_ranked_items_per_pool":candidates_per_pool,
@@ -139,7 +140,7 @@ impl Engine {
         for chunk in candidates.chunks(256) {
             let marks = vec!["?"; chunk.len()].join(",");
             let sql = format!(
-                "SELECT p.id,p.record_id,p.passage_id,p.representation,json_extract(p.descriptor,'$.location.theorem_id'),json_extract(p.descriptor,'$.location.record_passage_id'),s.corpus,json_extract(s.manifest,'$.original.kind') FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE p.id IN ({marks})"
+                "SELECT p.id,p.record_id,p.passage_id,p.representation,json_extract(p.descriptor,'$.location.theorem_id'),json_extract(p.descriptor,'$.location.record_passage_id'),s.corpus,json_extract(s.manifest,'$.original.kind'),json_extract(p.descriptor,'$.location.semantic_unit'),json_extract(p.descriptor,'$.location.semantic_unit_sha256'),json_extract(p.descriptor,'$.extraction_recipe') FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE p.id IN ({marks})"
             );
             let args = chunk.iter().map(|(id, _)| (*id).into()).collect::<Vec<_>>();
             for row in self.db.rows(&sql, &args)? {
@@ -156,6 +157,15 @@ impl Engine {
                     && row[4].text().is_ok_and(|v| !v.is_empty())
                 {
                     ("dataset_theorem", row[4].text()?.to_owned())
+                } else if pool == 0
+                    && row[10].text().ok() == Some("core-authorized-semantic-units-v2")
+                    && row[8].integer().is_ok_and(|unit| unit >= 0)
+                    && row[9].text().is_ok_and(|digest| !digest.is_empty())
+                {
+                    (
+                        "semantic_unit",
+                        json!([row[8].integer()?, row[9].text()?, representation]).to_string(),
+                    )
                 } else if row[5].text().is_ok_and(|v| !v.is_empty()) {
                     ("record_fragments", row[5].text()?.to_owned())
                 } else {
@@ -223,6 +233,18 @@ impl Engine {
                     "json_extract(p.descriptor,'$.location.record_passage_id')=?",
                     vec![seed.record.clone().into(), seed.group.clone().into()],
                 ),
+                "semantic_unit" => {
+                    let unit: Value = serde_json::from_str(&seed.group)?;
+                    (
+                        "json_extract(p.descriptor,'$.extraction_recipe')='core-authorized-semantic-units-v2' AND json_extract(p.descriptor,'$.location.semantic_unit')=? AND json_extract(p.descriptor,'$.location.semantic_unit_sha256')=? AND p.representation=?",
+                        vec![
+                            seed.record.clone().into(),
+                            unit[0].as_i64().unwrap().into(),
+                            unit[1].as_str().unwrap().into(),
+                            unit[2].as_str().unwrap().into(),
+                        ],
+                    )
+                }
                 _ => ("p.id=?", vec![seed.record.clone().into(), seed.id.into()]),
             };
             let sql = format!(
@@ -250,7 +272,7 @@ impl Engine {
                     .as_u64()
                     .is_some_and(|n| n > 1);
                 title = row[2].text().unwrap_or("").to_owned();
-                representations.push(json!({"handle":format!("rd1:{}:{}",seed.record,passage_id),"representation":kind,"location":descriptor["location"]}));
+                representations.push(json!({"handle":format!("rd1:{}:{}",seed.record,passage_id),"representation":kind,"location":descriptor["location"],"qualifications":descriptor["qualifications"]}));
                 bodies.push(format!("Representation: {kind}\n{text}"));
                 body_ids.push(id);
             }
@@ -311,9 +333,28 @@ impl Engine {
                 "Selected semantic ranker changed before scoring",
             ));
         }
-        let scores = runtime.rerank(query, &documents)?;
+        // Equal model input may share computation without merging independent
+        // source results. Titles and representation labels are already in the
+        // strings; equal embeddings alone never establish equal ranker input.
+        let mut unique_inputs = Vec::new();
+        let mut input_indices = HashMap::new();
+        let mut document_inputs = Vec::with_capacity(documents.len());
+        for document in &documents {
+            let index = if let Some(index) = input_indices.get(document.as_str()) {
+                *index
+            } else {
+                let index = unique_inputs.len();
+                unique_inputs.push(document.clone());
+                input_indices.insert(document.as_str(), index);
+                index
+            };
+            document_inputs.push(index);
+        }
+        let scores = runtime.rerank(query, &unique_inputs)?;
         drop(runtime);
-        if scores.scores.len() != documents.len() || scores.scores.iter().any(|v| !v.is_finite()) {
+        if scores.scores.len() != unique_inputs.len()
+            || scores.scores.iter().any(|v| !v.is_finite())
+        {
             return Err(Error::new(
                 "reranking_protocol_error",
                 "Joint ranking returned invalid or incomplete scores",
@@ -321,7 +362,11 @@ impl Engine {
         }
         let mut best = vec![f64::NEG_INFINITY; groups.len()];
         let mut winners = vec![0usize; groups.len()];
-        for (document, (group, score)) in document_groups.into_iter().zip(scores.scores).enumerate()
+        let document_scores = document_inputs
+            .into_iter()
+            .map(|input| scores.scores[input]);
+        for (document, (group, score)) in
+            document_groups.into_iter().zip(document_scores).enumerate()
         {
             if score > best[group] {
                 best[group] = score;
@@ -338,7 +383,9 @@ impl Engine {
             items,
             diagnostics: json!({
                 "preparation_seconds":preparation_seconds,"exchange_seconds":exchange_started.elapsed().as_secs_f64(),
-                "documents":documents.len(),"items":groups.len(),"token_counts":scores.token_counts,"runtime_metrics":scores.metrics,
+                "documents":documents.len(),"unique_model_inputs":unique_inputs.len(),
+                "reused_model_inputs":documents.len()-unique_inputs.len(),
+                "items":groups.len(),"token_counts":scores.token_counts,"runtime_metrics":scores.metrics,
                 "pools":POOL_NAMES.iter().enumerate().map(|(i,name)|json!({"pool":name,"candidate_items":eligible_groups[i],"joint_ranked_items":counts[i],"joint_ranked_item_limit":profile.candidates_per_pool})).collect::<Vec<_>>(),
                 "source_context":"Exact same-record theorem representations; other passages retain their own scope. No inferred cross-publication equivalence or missing definitions supplied.",
                 "input_policy":INPUT_POLICY,"snapshot":selection.snapshot,

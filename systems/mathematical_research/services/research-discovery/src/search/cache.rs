@@ -14,6 +14,7 @@ use std::time::Instant;
 pub struct SearchCache {
     corpus: Mutex<Option<Arc<SignatureCorpus>>>,
     sources: Mutex<Option<Arc<SourceSelection>>>,
+    occurrences: Mutex<Option<(Value, Arc<super::occurrences::OccurrenceIndex>)>>,
     semantic: Mutex<SemanticEntries>,
 }
 
@@ -24,6 +25,7 @@ const SEMANTIC_RETENTION_BYTES: usize = 128 * 1024 * 1024;
 #[derive(serde::Serialize)]
 pub(super) struct SemanticResult {
     pub ranked: Vec<(i64, Value)>,
+    pub occurrences: HashMap<i64, Vec<i64>>,
     pub represented: usize,
     pub indexed: i64,
     pub candidate_scope: Value,
@@ -151,6 +153,25 @@ fn digest(value: &str) -> Result<[u8; 32]> {
 }
 
 impl SearchCache {
+    pub(super) fn occurrences(
+        &self,
+        engine: &Engine,
+        selection: &Selection,
+    ) -> Result<Arc<super::occurrences::OccurrenceIndex>> {
+        let key = selection_key(engine, selection);
+        let mut cached = self.occurrences.lock().map_err(|_| cache_error())?;
+        if let Some((existing, value)) = cached.as_ref() {
+            if existing == &key {
+                return Ok(value.clone());
+            }
+        }
+        let value = Arc::new(super::occurrences::OccurrenceIndex::load(
+            engine, selection,
+        )?);
+        *cached = Some((key, value.clone()));
+        Ok(value)
+    }
+
     pub fn with_semantic_retention_bytes(bytes: usize) -> Self {
         Self {
             semantic: Mutex::new(SemanticEntries {
@@ -447,6 +468,7 @@ mod tests {
     fn result() -> SemanticResult {
         SemanticResult {
             ranked: vec![(7, json!([{"channel":"joint_ranking","score":0.7}]))],
+            occurrences: HashMap::new(),
             represented: 1,
             indexed: 1,
             candidate_scope: json!({"fixture":true}),

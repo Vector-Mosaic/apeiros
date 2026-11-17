@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS coverage (
  PRIMARY KEY(scope,generation)
 );
 
--- Explicit finite external populations. This is computation state, not scientific authority.
+-- Explicit finite populations. This is computation state, not scientific authority.
 CREATE TABLE IF NOT EXISTS embedding_populations (
  population_id TEXT PRIMARY KEY,
  recipe_id TEXT NOT NULL REFERENCES embedding_recipes(recipe_id),
