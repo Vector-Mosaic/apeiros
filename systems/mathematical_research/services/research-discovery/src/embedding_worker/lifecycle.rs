@@ -608,22 +608,55 @@ pub(super) fn connection(mut stream: UnixStream, shared: Arc<Shared>) -> Result<
 }
 
 pub fn control_client(path: &Path) -> Result<()> {
+    control_clients(&[path])
+}
+
+// The installed domain callback may cover several independently owned RH
+// instances. Routes come only from protected operator-selected configurations;
+// the request cannot supply a path, endpoint or command. The selected worker
+// still validates its exact allocation, attempt and control revision.
+fn select_control_route(routes: Vec<(String, PathBuf)>, owner: &str) -> Result<PathBuf> {
+    let mut owners = std::collections::BTreeSet::new();
+    let mut selected = None;
+    for (configured_owner, socket) in routes {
+        if !owners.insert(configured_owner.clone()) {
+            return Err(failure("Lifecycle control has duplicate configured owners"));
+        }
+        if configured_owner == owner {
+            selected = Some(socket);
+        }
+    }
+    selected.ok_or_else(|| failure("Pressure owner has no selected lifecycle route"))
+}
+
+pub fn control_clients(paths: &[&Path]) -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Err(failure(
             "Lifecycle control is reserved for its installed root owner",
         ));
     }
-    let config = read_config(path)?;
-    let lifecycle = config
-        .lifecycle
-        .ok_or_else(|| failure("This instance has no lifecycle control selection"))?;
     let mut input = Vec::new();
     std::io::stdin().take(65537).read_to_end(&mut input)?;
     if input.len() > 65536 {
         return Err(failure("Control input exceeds its closed request extent"));
     }
     let request: Value = serde_json::from_slice(&input)?;
-    let mut stream = UnixStream::connect(lifecycle.control_socket_path)?;
+    let owner = request["owner_ref"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| failure("Exact pressure owner is required"))?;
+    let mut routes = Vec::new();
+    for path in paths {
+        let config = read_config(path)?;
+        let lifecycle = config
+            .lifecycle
+            .ok_or_else(|| failure("This instance has no lifecycle control selection"))?;
+        let capacity = embedding_capacity::lifecycle_config(&lifecycle.capacity_config_path)
+            .map_err(|_| failure("Protected lifecycle capacity configuration is unavailable"))?;
+        routes.push((capacity.owner_ref, lifecycle.control_socket_path));
+    }
+    let socket = select_control_route(routes, owner)?;
+    let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(Duration::from_secs(4)))?;
     stream.set_write_timeout(Some(Duration::from_secs(4)))?;
     serde_json::to_writer(&mut stream, &request)?;
@@ -641,6 +674,36 @@ pub fn control_client(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_routes_exact_owner_without_first_route_fallback() {
+        let routes = || {
+            vec![
+                ("rh/stage".into(), "/private/stage.sock".into()),
+                ("rh/candidate".into(), "/private/candidate.sock".into()),
+            ]
+        };
+        assert_eq!(
+            select_control_route(routes(), "rh/stage").unwrap(),
+            Path::new("/private/stage.sock")
+        );
+        assert_eq!(
+            select_control_route(routes(), "rh/candidate").unwrap(),
+            Path::new("/private/candidate.sock")
+        );
+        assert!(select_control_route(routes(), "rh/unknown").is_err());
+        assert!(select_control_route(Vec::new(), "rh/stage").is_err());
+    }
+
+    #[test]
+    fn control_rejects_duplicate_owner_even_when_another_route_matches() {
+        let routes = vec![
+            ("rh/stage".into(), "/private/stage.sock".into()),
+            ("rh/stage".into(), "/private/other.sock".into()),
+            ("rh/candidate".into(), "/private/candidate.sock".into()),
+        ];
+        assert!(select_control_route(routes, "rh/candidate").is_err());
+    }
 
     fn wait_for(mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);

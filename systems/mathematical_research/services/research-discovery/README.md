@@ -33,6 +33,8 @@ failure is `status:"error",error:{code,message}`. Errors do not expose source
 bodies or provider credentials. Socket paths must be absent, absolute and in a
 private owner-only directory; an occupied path is never unlinked speculatively.
 
+[Private operational or separate-project material omitted.]
+
 Concurrent connections use separate SQLite connections. Ingestion commits a
 bounded source or embedding batch; inference happens outside database write
 transactions. The one configured embedding subprocess is shared and serializes
@@ -43,6 +45,57 @@ batch has no partially committed vectors; its uncompleted texts remain pending.
 Indexing callers must log batch acknowledgments and useful remaining work before
 corpus-scale operations. Signal timing, recovery bounds and scale performance
 require their actual staging qualification.
+
+### Fork a completed derived index for an independent deployment
+
+`fork-index` is a local operator command, never a reader/admin-socket request:
+
+```text
+rh-research-discovery fork-index \
+  --source /private/current/discovery.sqlite \
+  --destination /private/selected-deployment/discovery.sqlite \
+  --progress-log /private/selected-deployment/fork.jsonl \
+  --expected-index-id EXACT_OBSERVED_INDEX_ID \
+  --expected-generation EXACT_OBSERVED_GENERATION --format json
+```
+
+The source opens read-only and holds a single SQLite snapshot. Online backup
+copies its committed main/WAL view while subsequent source writers may proceed.
+The destination, its `.fork-partial` sibling and the progress log must all be
+absent, with exact absolute private parent directories. Existing files or
+sidecars are never overwritten. The fork preserves source records, vectors,
+notices, coverage and historical computation records, then assigns a fresh
+index incarnation and records its parent index/generation and page extent in
+`meta` under `fork_provenance:<new-index-id>`. Exact source handles survive;
+earlier index-bound cursors fail. Inherited completion records are retained
+evidence of the original computation, not a claim that inference ran again.
+
+Only the finalized standalone index is linked atomically at the destination,
+without replacing an intervening file. Its copied connection is closed and
+has no WAL dependency before publication. A future writable daemon may select
+WAL normally. This does not transfer or configure originals, Core state, feed
+cursors, service selection or GPU models. Enroll exact originals separately and
+start a new root/index-bound internal feed; never relabel the staging feed as
+production coverage.
+
+Progress JSONL is file-synced at each SQLite copy step and reports total,
+copied and remaining pages, elapsed time and terminal publication state.
+`--pages-per-step` defaults to `4096`; it selects a progress/interruption work
+unit, not a rate limit. SIGTERM/SIGINT is checked between steps and before final
+publication. An interrupted or failed unpublished partial is **not usable or
+resumable**. Its recovery is an explicit fresh full pass after reconciling the
+exact partial/log; at most the selected source page extent repeats. Preserve
+needed evidence and never treat a leftover partial as completion. A failure
+after publication reports `published:true`; inspect the completed target and
+its provenance before considering any retry.
+
+Establish credible sub-hour end-to-end copy/transfer feasibility from actual
+scale and throughput before launching a substantial fork. This command does
+not provide durable mid-copy resume and must not be used for an operation
+expected to exceed one hour. A long held snapshot can retain subsequent WAL
+growth; include concurrent writes and available storage in that judgment.
+Original data, shared state and independent workload lifetimes remain protected.
+This deployment operation creates no backup schedule or disk-failure policy.
 
 The trusted source configuration is:
 

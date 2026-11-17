@@ -3,6 +3,7 @@
 pub mod embedding_capacity;
 pub mod embedding_worker;
 pub mod embeddings;
+pub mod fork;
 pub mod ingest;
 pub mod population;
 mod prewarm;
@@ -901,8 +902,9 @@ pub fn usage() -> Value {
     json!({"schema_version":"tool_usage.v1","tool_id":"rh.research_discovery","status":"ok",
         "purpose":"Derived source-preserving mathematical discovery; no scientific writing or authority",
         "entrypoint":"rh-research-discovery","safe_first_calls":["rh-research-discovery usage --format json"],
-        "verbs":[{"name":"usage","effects":"none"},{"name":"serve","effects":"Read selected index over stdio or a private Unix socket; --writable admits administrative stdio mutations only"}],
-        "selectors":["--database <absolute private SQLite path>","--socket <absolute private Unix socket> (read-only operations)","--writable (stdio administrative owner only)","--embedding-config <trusted local JSON argv/config>","--prewarm (explicit daemon startup preparation; text remains available while warming)"],
+        "verbs":[{"name":"usage","effects":"none"},{"name":"serve","effects":"Read selected index over stdio or a private Unix socket; --writable admits administrative stdio mutations only"},{"name":"fork-index","effects":"Copy one held derived-index snapshot into an exclusive unpublished target, assign a fresh incarnation, then publish its file without overwriting; never copies originals or scientific state"}],
+        "selectors":["--database <absolute private SQLite path>","--socket <absolute private Unix socket> (read-only operations)","--reader-group <numeric GID> (optional; explicit owned setgid2750 reader directory,0660 socket; admin remains private)","--writable (stdio administrative owner only)","--embedding-config <trusted local JSON argv/config>","--prewarm (explicit daemon startup preparation; text remains available while warming)"],
+        "fork_index":{"required":["--source <exact absolute index>","--destination <absent absolute index>","--progress-log <absent private JSONL file>","--expected-index-id <observed source incarnation>","--expected-generation <observed source generation>"],"optional":["--pages-per-step <positive SQLite page batch; default4096>","--format text|json"],"progress":"Durable total/copied/remaining pages, elapsed time and terminal publication state; output includes the same fields in both formats","signals":"SIGTERM/SIGINT stop between copy steps; a completed file is published only after standalone finalization and a new index identity","recovery":"Unpublished .fork-partial is not resumable or usable. Existing output/partial/log refuses overwrite. Reconcile exact owned partials before an explicit fresh full copy; at most the selected source page extent repeats. A post-publication failure has published=true and requires readback, not a blind retry.","duration":"Establish actual sub-hour end-to-end feasibility before a substantial copy; this operation does not provide durable mid-copy resume and must not be used for an operation expected to exceed one hour","preservation":"All derived records, vectors, notices and historical completion records copied exactly except fresh incarnation/provenance. Original file custody, Core feed state, scientific roots and deployment selection remain separate."},
         "output_formats":["text","json"],"side_effects":{"network_access":"none; Unix sockets only","scientific_writes":false},
         "operations":{"status":{},"prewarm":{"authority":"administrative endpoint or explicit startup flag","effects":"Prepare disposable signatures and request opportunistic exact-model residency; no scientific/index write","outcome":"warm or explicitly deferred; pressure owner retains release/resume"},"ingest_source":{"source":"immutable source manifest with source-linked passages"},
             "put_embeddings":{"recipe_id":"exact local recipe","items":"[{text_sha256,vector}]"},

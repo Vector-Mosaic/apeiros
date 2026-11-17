@@ -55,6 +55,74 @@ unsafe extern "C" {
         error: *mut *mut c_char,
     ) -> c_int;
     fn sqlite3_last_insert_rowid(db: *mut c_void) -> i64;
+    fn sqlite3_backup_init(
+        destination: *mut c_void,
+        destination_name: *const c_char,
+        source: *mut c_void,
+        source_name: *const c_char,
+    ) -> *mut c_void;
+    fn sqlite3_backup_step(backup: *mut c_void, pages: c_int) -> c_int;
+    fn sqlite3_backup_remaining(backup: *mut c_void) -> c_int;
+    fn sqlite3_backup_pagecount(backup: *mut c_void) -> c_int;
+    fn sqlite3_backup_finish(backup: *mut c_void) -> c_int;
+}
+
+/// SQLite owns the copy transaction; both connections outlive its handle.
+pub struct Backup<'a> {
+    raw: *mut c_void,
+    _destination: &'a Db,
+    _source: &'a Db,
+}
+pub struct BackupProgress {
+    pub complete: bool,
+    pub remaining: i64,
+    pub total: i64,
+}
+impl Backup<'_> {
+    pub fn step(&mut self, pages: i32) -> Result<BackupProgress> {
+        if pages <= 0 {
+            return Err(Error::new(
+                "invalid_arguments",
+                "Copy step requires a positive page count",
+            ));
+        }
+        let code = unsafe { sqlite3_backup_step(self.raw, pages) };
+        if code != 0 && code != 101 {
+            return Err(Error::new(
+                if code == 5 || code == 6 {
+                    "index_fork_busy"
+                } else {
+                    "index_fork_copy_failed"
+                },
+                "SQLite could not complete this copy step; preserve the unpublished partial and inspect its progress",
+            ));
+        }
+        Ok(BackupProgress {
+            complete: code == 101,
+            remaining: unsafe { sqlite3_backup_remaining(self.raw) }.into(),
+            total: unsafe { sqlite3_backup_pagecount(self.raw) }.into(),
+        })
+    }
+    pub fn finish(mut self) -> Result<()> {
+        let code = unsafe { sqlite3_backup_finish(self.raw) };
+        self.raw = ptr::null_mut();
+        if code != 0 {
+            return Err(Error::new(
+                "index_fork_copy_failed",
+                "SQLite copy finalization failed",
+            ));
+        }
+        Ok(())
+    }
+}
+impl Drop for Backup<'_> {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                sqlite3_backup_finish(self.raw);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +194,22 @@ impl Drop for Statement<'_> {
 }
 
 impl Db {
+    pub fn backup_from<'a>(&'a self, source: &'a Db) -> Result<Backup<'a>> {
+        let main = c"main";
+        let raw =
+            unsafe { sqlite3_backup_init(self.raw, main.as_ptr(), source.raw, main.as_ptr()) };
+        if raw.is_null() {
+            return Err(Error::new(
+                "index_fork_copy_failed",
+                "SQLite could not initialize the index copy",
+            ));
+        }
+        Ok(Backup {
+            raw,
+            _destination: self,
+            _source: source,
+        })
+    }
     pub fn open(path: &Path, writable: bool) -> Result<Self> {
         use std::os::unix::ffi::OsStrExt;
         let name = CString::new(path.as_os_str().as_bytes())

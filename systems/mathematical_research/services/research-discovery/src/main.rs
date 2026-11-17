@@ -68,7 +68,7 @@ impl Drop for SocketGuard {
         }
     }
 }
-fn bind(path: &Path) -> Result<(UnixListener, SocketGuard)> {
+fn bind(path: &Path, reader_group: Option<u32>) -> Result<(UnixListener, SocketGuard)> {
     if !path.is_absolute() {
         return Err(Error::new(
             "invalid_path",
@@ -78,19 +78,44 @@ fn bind(path: &Path) -> Result<(UnixListener, SocketGuard)> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::new("invalid_path", "Socket parent is absent"))?;
-    if parent.metadata()?.permissions().mode() & 0o077 != 0 {
+    let directory = parent.symlink_metadata()?;
+    let permissions = directory.permissions().mode() & 0o7777;
+    if let Some(group) = reader_group {
+        if parent.canonicalize()? != parent
+            || !directory.is_dir()
+            || directory.uid() != unsafe { libc::geteuid() }
+            || directory.gid() != group
+            || permissions != 0o2750
+        {
+            return Err(Error::new(
+                "socket_permissions",
+                "Explicit reader group requires an owned exact setgid2750 directory with that group",
+            ));
+        }
+    } else if permissions & 0o077 != 0 {
         return Err(Error::new(
             "socket_permissions",
             "Socket directory must be private to its owner",
         ));
     }
     let listener = UnixListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    listener.set_nonblocking(true)?;
     let guard = SocketGuard {
         path: path.to_owned(),
         inode: fs::symlink_metadata(path)?.ino(),
     };
+    if let Some(group) = reader_group {
+        if fs::symlink_metadata(path)?.gid() != group {
+            return Err(Error::new(
+                "socket_permissions",
+                "Reader socket did not inherit its selected group",
+            ));
+        }
+    }
+    fs::set_permissions(
+        path,
+        fs::Permissions::from_mode(if reader_group.is_some() { 0o660 } else { 0o600 }),
+    )?;
+    listener.set_nonblocking(true)?;
     Ok((listener, guard))
 }
 fn execute(engine: &mut Engine, request: Value, admin: bool) -> Value {
@@ -230,8 +255,89 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    if args[0] == "fork-index" {
+        let permitted = [
+            "--source",
+            "--destination",
+            "--progress-log",
+            "--expected-index-id",
+            "--expected-generation",
+            "--pages-per-step",
+            "--format",
+        ];
+        if (args.len() - 1) % 2 != 0
+            || args[1..]
+                .chunks(2)
+                .any(|pair| !permitted.contains(&pair[0].as_str()))
+        {
+            return Err(Error::new(
+                "invalid_arguments",
+                "Unknown or incomplete fork-index option; read usage",
+            ));
+        }
+        let required = |key: &str| {
+            arg(&args, key)?
+                .ok_or_else(|| Error::new("invalid_arguments", &format!("{key} is required")))
+        };
+        let format = arg(&args, "--format")?.unwrap_or_else(|| "text".into());
+        if !matches!(format.as_str(), "text" | "json") {
+            return Err(Error::new(
+                "invalid_arguments",
+                "Format must be text or json",
+            ));
+        }
+        let options = rh_research_discovery::fork::ForkOptions {
+            source: required("--source")?.into(),
+            destination: required("--destination")?.into(),
+            progress_log: required("--progress-log")?.into(),
+            expected_index_id: required("--expected-index-id")?,
+            expected_generation: required("--expected-generation")?.parse().map_err(|_| {
+                Error::new(
+                    "invalid_arguments",
+                    "Expected generation must be an integer",
+                )
+            })?,
+            pages_per_step: arg(&args, "--pages-per-step")?
+                .unwrap_or_else(|| "4096".into())
+                .parse()
+                .map_err(|_| {
+                    Error::new(
+                        "invalid_arguments",
+                        "Copy step pages must be a positive integer",
+                    )
+                })?,
+        };
+        unsafe {
+            libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+        }
+        rh_research_discovery::fork::fork_index(
+            &options,
+            || STOP.load(Ordering::Relaxed),
+            |event| {
+                if format == "json" {
+                    println!("{event}");
+                } else {
+                    println!(
+                        "{}: copied={} remaining={} total={} pages; {}",
+                        event["state"].as_str().unwrap_or("unknown"),
+                        event["copied_pages"],
+                        event["remaining_pages"],
+                        event["total_pages"],
+                        event
+                    );
+                }
+                std::io::stdout().flush()?;
+                Ok(())
+            },
+        )?;
+        return Ok(());
+    }
     if args[0] != "serve" {
-        return Err(Error::new("invalid_arguments", "Use usage or serve"));
+        return Err(Error::new(
+            "invalid_arguments",
+            "Use usage, serve or fork-index",
+        ));
     }
     let database = PathBuf::from(
         arg(&args, "--database")?
@@ -240,6 +346,22 @@ fn run() -> Result<()> {
     let writable = args.iter().any(|v| v == "--writable");
     let socket = arg(&args, "--socket")?;
     let admin_socket = arg(&args, "--admin-socket")?;
+    let reader_group = arg(&args, "--reader-group")?
+        .map(|value| {
+            value.parse::<u32>().map_err(|_| {
+                Error::new(
+                    "invalid_arguments",
+                    "Reader group must be an exact numeric GID",
+                )
+            })
+        })
+        .transpose()?;
+    if reader_group.is_some() && socket.is_none() {
+        return Err(Error::new(
+            "invalid_arguments",
+            "Reader group requires a daemon reader socket",
+        ));
+    }
     let prewarm = args.iter().any(|v| v == "--prewarm");
     if prewarm && (socket.is_none() || arg(&args, "--embedding-config")?.is_none()) {
         return Err(Error::new(
@@ -286,10 +408,10 @@ fn run() -> Result<()> {
             embedding_identity: engine.embedding_identity(),
             search_cache: engine.shared_search_cache(),
         };
-        let (reader, reader_guard) = bind(Path::new(&path))?;
+        let (reader, reader_guard) = bind(Path::new(&path), reader_group)?;
         let administrative = admin_socket
             .as_ref()
-            .map(|path| bind(Path::new(path)))
+            .map(|path| bind(Path::new(path), None))
             .transpose()?;
         let mut workers = Vec::new();
         if prewarm {
@@ -351,5 +473,66 @@ fn main() {
             json!({"status":"error","error":{"code":error.code,"message":error.message}})
         );
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    struct Directory(PathBuf);
+    impl Directory {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "rh-reader-group-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&p).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn explicit_reader_group_uses_inherited_gid_and_restricted_mode() {
+        let dir = Directory::new();
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o2750)).unwrap();
+        let group = dir.0.metadata().unwrap().gid();
+        let socket = dir.0.join("reader.sock");
+        let (_listener, guard) = bind(&socket, Some(group)).unwrap();
+        let metadata = socket.metadata().unwrap();
+        assert_eq!(metadata.gid(), group);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
+        UnixStream::connect(&socket).unwrap();
+        drop(guard);
+        assert!(!socket.exists());
+    }
+    #[test]
+    fn group_access_needs_exact_selection_and_never_applies_to_private_admin() {
+        let dir = Directory::new();
+        let group = dir.0.metadata().unwrap().gid();
+        let socket = dir.0.join("reader.sock");
+        for mode in [0o700, 0o750, 0o2770, 0o2755] {
+            fs::set_permissions(&dir.0, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(matches!(bind(&socket,Some(group)),Err(e) if e.code=="socket_permissions"));
+            assert!(!socket.exists());
+        }
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o2750)).unwrap();
+        assert!(
+            matches!(bind(&socket,Some(group.wrapping_add(1))),Err(e) if e.code=="socket_permissions")
+        );
+        assert!(matches!(bind(&socket,None),Err(e) if e.code=="socket_permissions"));
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+        let (_listener, _guard) = bind(&socket, None).unwrap();
+        assert_eq!(
+            socket.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

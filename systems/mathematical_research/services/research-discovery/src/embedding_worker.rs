@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 mod lifecycle;
-pub use lifecycle::control_client;
+pub use lifecycle::{control_client, control_clients};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_: libc::c_int) {
