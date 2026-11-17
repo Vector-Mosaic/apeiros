@@ -48,6 +48,9 @@ pub struct EmbeddingProcess {
     output: Option<ChildStdout>,
     counter: u64,
     frame_limits: Option<(u64, u64, u64)>,
+    productive_operations: usize,
+    worker_supports_operation: bool,
+    worker_operation_active: bool,
 }
 fn runtime_error(response: &Value) -> Error {
     let error = &response["error"];
@@ -157,6 +160,40 @@ pub struct RerankedBatch {
     pub metrics: Value,
     pub recipe_id: String,
 }
+/// A finite caller's actual work. Cache hits, CPU-only queries and idle
+/// processes never signal the worker: only a real numerical request does.
+pub struct ProductiveOperation(std::sync::Arc<std::sync::Mutex<EmbeddingProcess>>);
+impl ProductiveOperation {
+    pub fn begin(
+        process: Option<std::sync::Arc<std::sync::Mutex<EmbeddingProcess>>>,
+    ) -> Result<Option<Self>> {
+        let Some(process) = process else {
+            return Ok(None);
+        };
+        process
+            .lock()
+            .map_err(|_| Error::new("embedding_unavailable", "Embedding owner unavailable"))?
+            .productive_operations += 1;
+        Ok(Some(Self(process)))
+    }
+}
+impl Drop for ProductiveOperation {
+    fn drop(&mut self) {
+        let mut runtime = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        runtime.productive_operations -= 1;
+        if runtime.productive_operations == 0 && runtime.worker_operation_active {
+            if runtime
+                .exchange_once(json!({"operation":"finish_productive_work"}))
+                .is_ok_and(|v| v["productive_work"] == false)
+            {
+                runtime.worker_operation_active = false;
+            } else {
+                // EOF also ends the native connection's scope if its acknowledgement was lost.
+                runtime.reset();
+            }
+        }
+    }
+}
 impl Drop for EmbeddingProcess {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -193,6 +230,9 @@ impl EmbeddingProcess {
             output: None,
             counter: 0,
             frame_limits: None,
+            productive_operations: 0,
+            worker_supports_operation: false,
+            worker_operation_active: false,
         })
     }
     pub fn recipe_id(&self) -> &str {
@@ -262,6 +302,7 @@ impl EmbeddingProcess {
                     return Err(Error::new("embedding_encoding_unavailable", "Runtime does not advertise the explicitly selected compact encoding; no array fallback was attempted"));
                 }
                 if let Some(worker) = response.get("worker") {
+                    self.worker_supports_operation = worker["productive_work_lifetime"] == true;
                     let request = worker["max_request_bytes"].as_u64().filter(|n| *n > 0);
                     let reply = worker["max_response_bytes"].as_u64().filter(|n| *n > 0);
                     let (Some(request), Some(reply)) = (request, reply) else {
@@ -294,6 +335,8 @@ impl EmbeddingProcess {
     }
     fn reset(&mut self) {
         self.frame_limits = None;
+        self.worker_supports_operation = false;
+        self.worker_operation_active = false;
         self.input = None;
         self.output = None;
         if let Some(mut child) = self.child.take() {
@@ -393,6 +436,13 @@ impl EmbeddingProcess {
         self.counter += 1;
         let id = format!("discovery-{}", self.counter);
         request["id"] = json!(id);
+        let begin_work = self.productive_operations > 0
+            && self.worker_supports_operation
+            && !self.worker_operation_active
+            && matches!(request["operation"].as_str(), Some("embed" | "rerank"));
+        if begin_work {
+            request["productive_operation"] = json!(true);
+        }
         self.check_frame(&request)?;
         let input = self.input.as_mut().ok_or_else(|| {
             Error::new(
@@ -490,6 +540,9 @@ impl EmbeddingProcess {
         }
         if response.get("status").and_then(Value::as_str) != Some("ok") {
             return Err(runtime_error(&response));
+        }
+        if begin_work {
+            self.worker_operation_active = true;
         }
         Ok(response)
     }

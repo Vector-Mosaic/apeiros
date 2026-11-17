@@ -44,10 +44,13 @@ This is the executive's own scientific grounding, not a required Scout/Historian
 
 ## Discover by mathematical contribution
 
-The [shared-source discovery extension](../Contracts.md#shared-mathematical-source-discovery)
-has a staging implementation; use only modes actually advertised by the selected
-reader's `usage`. Use the
-[shared retrieval names](../Vocabulary.md#research-storage-and-retrieval-names).
+Use the [shared-source discovery contract](../Contracts.md#shared-mathematical-source-discovery)
+and [shared retrieval names](../Vocabulary.md#research-storage-and-retrieval-names).
+The production Mission and staging both have Discovery readers. Check the selected
+reader's `usage` for its available modes and `discovery_status` for source coverage.
+For recent internal work, compare your `project_commit_cut` with the
+`indexed_project_commit` declared for your Mission and Store root. If the feed lags, Mission search and
+exact Mission Store reads can reach work newer than the Discovery watermark.
 Choose text, vector or both according to the mathematical need and expected
 usefulness, in any order. Text is the inference-free default when matching is
 omitted, not a mandatory first step; neither route must be used on every inquiry.
@@ -70,7 +73,7 @@ as leads, not mathematical warrant or applicability judgments. Judge this route
 by useful discovery and total time, not an obligation to use the available model.
 
 `source_read` follows exact passage/context, original identity or page-image
-selections; `discovery_status` exposes configured coverage.
+selections.
 **Mission search** retains the existing `search` and `history_search` routes over
 Mission Store owner fields and Capture metadata, not raw bodies.
 Local acquired literature is not automatically a Mission-visible source. Keep

@@ -542,6 +542,11 @@ impl Engine {
         timings["occurrence_preparation_seconds"] =
             json!(occurrence_started.elapsed().as_secs_f64());
         let vector_started = Instant::now();
+        let work = if supplied_vector.is_some() && ranking.is_none() {
+            None
+        } else {
+            crate::embeddings::ProductiveOperation::begin(self.shared_embedding_process())?
+        };
         let query_vector = if let Some(vector) = supplied_vector {
             vector.to_vec()
         } else {
@@ -595,6 +600,7 @@ impl Engine {
         } else {
             semantic.iter().enumerate().map(|(rank,(id,score))|(*id,*score,vec![json!({"channel":"description","rank":rank+1,"cosine_similarity":score,"meaning":"candidate mathematical relevance, not equivalence or applicability"})])).collect()
         };
+        drop(work);
         let fusion_started = Instant::now();
         let mut combined_literal_seconds = 0.0;
         let item = |id| occurrences.as_ref().map_or(id, |groups| groups.item(id));

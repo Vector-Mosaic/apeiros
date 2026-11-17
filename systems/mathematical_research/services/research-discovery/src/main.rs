@@ -1,4 +1,4 @@
-use rh_research_discovery::embeddings::{EmbeddingConfig, EmbeddingProcess};
+use rh_research_discovery::embeddings::{EmbeddingConfig, EmbeddingProcess, ProductiveOperation};
 use rh_research_discovery::{
     Engine, Error, Result, SearchCache, SourceConfig, request_error, usage,
 };
@@ -144,6 +144,7 @@ fn execute(engine: &mut Engine, request: Value, admin: bool) -> Value {
 }
 fn connection(mut stream: UnixStream, binding: Binding, admin: bool) -> Result<()> {
     let mut engine = binding.engine(admin)?;
+    let mut population_work = None;
     stream.set_read_timeout(Some(Duration::from_millis(200)))?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 65536];
@@ -155,11 +156,33 @@ fn connection(mut stream: UnixStream, binding: Binding, admin: bool) -> Result<(
                 while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
                     let line: Vec<u8> = buffer.drain(..=end).collect();
                     let response = match serde_json::from_slice::<Value>(&line) {
-                        Ok(request) => execute(&mut engine, request, admin),
-                        Err(_) => request_error(
-                            None,
-                            &Error::new("invalid_json", "Request must be one JSON object per line"),
-                        ),
+                        Ok(request) => {
+                            let continued = admin
+                                && request["operation"] == "embed_pending"
+                                && request["population_continues"] == true;
+                            if !continued && request["operation"] != "embed_pending" {
+                                population_work.take();
+                            }
+                            if continued && population_work.is_none() {
+                                population_work =
+                                    ProductiveOperation::begin(engine.shared_embedding_process())?;
+                            }
+                            let reply = execute(&mut engine, request, admin);
+                            if !continued || reply["status"] != "ok" || reply["remaining"] == 0 {
+                                population_work.take();
+                            }
+                            reply
+                        }
+                        Err(_) => {
+                            population_work.take();
+                            request_error(
+                                None,
+                                &Error::new(
+                                    "invalid_json",
+                                    "Request must be one JSON object per line",
+                                ),
+                            )
+                        }
                     };
                     serde_json::to_writer(&mut stream, &response)?;
                     stream.write_all(b"\n")?;

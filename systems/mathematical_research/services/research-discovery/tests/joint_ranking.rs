@@ -947,7 +947,7 @@ fn shared_connections_reuse_one_computation_for_identical_searches() {
 }
 
 #[test]
-fn cached_page_does_not_wait_for_an_unrelated_numerical_request() {
+fn cached_page_and_uncached_cpu_only_query_do_not_wait_for_unrelated_inference() {
     let mut f = Fixture::new();
     f.collection();
     let request = runtime_query();
@@ -961,16 +961,25 @@ fn cached_page_does_not_wait_for_an_unrelated_numerical_request() {
     let other = thread::spawn(move || other_reader.execute(different));
     f.wait_for_reranker();
     let (tx, rx) = mpsc::channel();
-    let cached_worker = thread::spawn(move || tx.send(reader.execute(cached_request)).unwrap());
+    let worker = thread::spawn(move || {
+        let mut cpu_only = query();
+        cpu_only["ranking_profile"] = Value::Null;
+        tx.send((reader.execute(cached_request), reader.execute(cpu_only)))
+            .unwrap()
+    });
     // This is a liveness assertion while the other computation is deliberately
     // blocked, not a machine-speed benchmark. Always release it before asserting.
     let observed = rx.recv_timeout(Duration::from_secs(5));
     drop(hold);
     let unrelated = other.join().unwrap().unwrap();
-    cached_worker.join().unwrap();
-    let observed = observed
-        .expect("cached page waited for unrelated inference")
-        .unwrap();
+    worker.join().unwrap();
+    let (cached_result, cpu_result) = observed.expect("GPU-independent search waited for inference");
+    let observed = cached_result.unwrap();
+    let cpu_result = cpu_result.unwrap();
+    assert!(!hit_handles(&cpu_result).is_empty());
+    assert!(cpu_result["timings"]["semantic_result_cache"].is_null());
+    assert!(cpu_result["timings"]["embedding"].is_null());
+    assert!(cpu_result["timings"]["joint_ranking"].is_null());
     assert_eq!(hit_handles(&observed), hit_handles(&cached));
     assert_eq!(observed["timings"]["semantic_result_cache"]["hit"], true);
     assert_eq!(unrelated["timings"]["semantic_result_cache"]["hit"], false);

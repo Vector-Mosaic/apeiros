@@ -735,6 +735,9 @@ fn work(options: Options) -> Result<i32> {
             files.event(json!({"event":"prepared","population":population}))?;
             return Ok(0);
         }
+        let _work = rh_research_discovery::embeddings::ProductiveOperation::begin(
+            engine.shared_embedding_process(),
+        )?;
         let initial_batches = scheduler.completed_batches;
         while population["phase"] != "complete" {
             if STOP_REQUESTED.load(Ordering::Relaxed) {

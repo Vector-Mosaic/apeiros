@@ -529,7 +529,7 @@ impl Shared {
                         lifecycle.set_warm(true);
                     }
                 }
-                value["worker"] = json!({"instance_id":self.config.instance_id,"runtime_generation":self.generation.load(Ordering::Relaxed),
+                value["worker"] = json!({"instance_id":self.config.instance_id,"productive_work_lifetime":self.lifecycle.is_some(),"runtime_generation":self.generation.load(Ordering::Relaxed),
                     "runtime_pid":runtime.as_ref().unwrap().child.id(),"connected_clients":self.clients.load(Ordering::Relaxed),
                     "max_request_bytes":self.config.max_request_bytes,"max_response_bytes":self.config.max_response_bytes});
                 Ok(value)
@@ -708,6 +708,7 @@ impl Drop for Session {
 }
 fn connection(mut stream: UnixStream, shared: Arc<Shared>) -> Result<()> {
     let _session = Session(shared.clone());
+    let mut productive = None;
     stream.set_nonblocking(true)?;
     let mut pending = Vec::new();
     while !STOP.load(Ordering::Relaxed) {
@@ -730,7 +731,7 @@ fn connection(mut stream: UnixStream, shared: Arc<Shared>) -> Result<()> {
                 break;
             }
         };
-        let request: Value = match serde_json::from_slice(&line) {
+        let mut request: Value = match serde_json::from_slice(&line) {
             Ok(value) => value,
             Err(_) => {
                 write_bytes(&mut stream, b"{\"status\":\"error\",\"id\":null,\"error\":{\"code\":\"invalid_json\",\"message\":\"Request must be one JSON object per line\"}}\n", || STOP.load(Ordering::Relaxed))?;
@@ -738,7 +739,47 @@ fn connection(mut stream: UnixStream, shared: Arc<Shared>) -> Result<()> {
             }
         };
         let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let response = match shared.execute(request, &stream) {
+        let result = (|| -> Result<Value> {
+            if request["operation"] == "finish_productive_work" {
+                if request
+                    .as_object()
+                    .is_none_or(|o| o.len() != 2 || !o.contains_key("id"))
+                {
+                    return Err(Error::new(
+                        "invalid_request",
+                        "Ending productive work accepts only the operation and frame identity",
+                    ));
+                }
+                productive.take();
+                return Ok(json!({"status":"ok","id":id,"productive_work":false}));
+            }
+            let mut fresh = false;
+            if let Some(marker) = request
+                .as_object_mut()
+                .and_then(|o| o.remove("productive_operation"))
+            {
+                if marker != true
+                    || !matches!(request["operation"].as_str(), Some("embed" | "rerank"))
+                {
+                    return Err(Error::new(
+                        "invalid_request",
+                        "Only actual embedding or reranking may declare continuing productive work",
+                    ));
+                }
+                validate_request(&request, &shared.config)?;
+                if productive.is_none() {
+                    let lifecycle = shared.lifecycle.as_ref().ok_or_else(|| unavailable())?;
+                    productive = Some(lifecycle.begin_work()?);
+                    fresh = true;
+                }
+            }
+            let value = shared.execute(request, &stream);
+            if fresh && !value.as_ref().is_ok_and(|v| v["status"] == "ok") {
+                productive.take();
+            }
+            value
+        })();
+        let response = match result {
             Ok(value) => value,
             Err(error) => {
                 json!({"status":"error","id":id,"error":{"code":error.code,"message":error.message}})

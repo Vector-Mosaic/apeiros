@@ -67,6 +67,10 @@ struct State {
     owner_ref: String,
     revision: u64,
     warm_intent: bool,
+    // Like the current runtime mutex state, productive activity is sampled by
+    // Capacity. A disconnected worker retains no client activity after restart.
+    #[serde(skip)]
+    productive_sessions: usize,
     limitation: Option<String>,
     workflows: BTreeMap<String, Workflow>,
 }
@@ -77,6 +81,7 @@ impl Default for State {
             owner_ref: String::new(),
             revision: 1,
             warm_intent: false,
+            productive_sessions: 0,
             limitation: None,
             workflows: BTreeMap::new(),
         }
@@ -97,6 +102,14 @@ pub(super) struct Lifecycle {
     wake: Condvar,
     fenced: AtomicBool,
     warm: AtomicBool,
+}
+pub(super) struct ConnectedWork<'a>(&'a Lifecycle);
+impl Drop for ConnectedWork<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.productive_sessions -= 1;
+        self.0.wake.notify_all();
+    }
 }
 fn failure(message: &str) -> Error {
     Error::new("embedding_lifecycle_unavailable", message)
@@ -171,6 +184,11 @@ impl Lifecycle {
         self.fenced.store(state.fenced(), Ordering::SeqCst);
         self.wake.notify_all();
         Ok(())
+    }
+    pub(super) fn begin_work(&self) -> Result<ConnectedWork<'_>> {
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        state.productive_sessions += 1;
+        Ok(ConnectedWork(self))
     }
     pub(super) fn held(&self) -> bool {
         self.fenced.load(Ordering::SeqCst)
@@ -296,7 +314,8 @@ impl Lifecycle {
         Ok(json!({"allocation_id":id,"owner_ref":binding["owner_ref"],
             "operation_id":binding["operation_id"],"attempt_id":binding["attempt_id"],
             "control_revision":state.revision,"release_eligible":release_eligible,
-            "resume_eligible":resume_eligible,"reclaimable_idle":release_eligible && idle && self.warm.load(Ordering::SeqCst),
+            "resume_eligible":resume_eligible,"reclaimable_idle":release_eligible && idle && state.productive_sessions == 0 && self.warm.load(Ordering::SeqCst),
+            "productive_sessions":state.productive_sessions,
             "qualification_refs":[self.config.qualification_ref],"limitation":state.limitation,
             "pressure_request":pressure,"original_attempt_state":if binding["phase"] == "released" {if workflow.is_some() {"paused"} else {"completed"}} else {"running"},
             "independent_successor":workflow.and_then(|w| w.independent_successor.as_ref())}))
@@ -993,6 +1012,41 @@ print(json.dumps({'ok':True,'data':{'source':source,'cursor':{'source':source,'r
         let inspect = json!({"action":"inspect","allocation_id":id,"owner_ref":"fixture/stage","request_id":"a".repeat(32)});
         let observed = life.control(&shared, inspect.clone()).unwrap();
         assert_eq!(observed["reclaimable_idle"], true);
+        let ongoing = json!({"id":"batch","operation":"embed","kind":"document","texts":["first"],"recipe_id":"1".repeat(64),"dimensions":2,"productive_operation":true});
+        assert_eq!(call(&mut peer, ongoing.clone())["status"], "ok");
+        let between_batches = life.control(&shared, inspect.clone()).unwrap();
+        assert_eq!(between_batches["productive_sessions"], 1);
+        assert_eq!(between_batches["reclaimable_idle"], false);
+        assert_eq!(
+            between_batches["release_eligible"], true,
+            "Capacity can still select a real pressure release"
+        );
+        assert_eq!(
+            call(
+                &mut peer,
+                json!({"id":"end","operation":"finish_productive_work"})
+            )["productive_work"],
+            false
+        );
+        assert_eq!(
+            life.control(&shared, inspect.clone()).unwrap()["reclaimable_idle"],
+            true
+        );
+        let (mut cancelled_peer, serving_peer) = UnixStream::pair().unwrap();
+        shared.clients.fetch_add(1, Ordering::SeqCst);
+        let conn = shared.clone();
+        let serving_cancelled = thread::spawn(move || super::super::connection(serving_peer, conn));
+        assert_eq!(call(&mut cancelled_peer, ongoing.clone())["status"], "ok");
+        assert_eq!(
+            life.control(&shared, inspect.clone()).unwrap()["reclaimable_idle"],
+            false
+        );
+        drop(cancelled_peer);
+        serving_cancelled.join().unwrap().unwrap();
+        assert_eq!(
+            life.control(&shared, inspect.clone()).unwrap()["reclaimable_idle"],
+            true
+        );
         let request = json!({"id":"in-flight","operation":"embed","kind":"query","texts":["blocking"],"recipe_id":"1".repeat(64),"dimensions":2});
         serde_json::to_writer(&mut peer, &request).unwrap();
         peer.write_all(b"\n").unwrap();
