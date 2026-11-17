@@ -88,6 +88,20 @@ class CUDAFitFixture:
 
 
 class RerankerTests(unittest.TestCase):
+    def test_packed_cuda_has_its_own_recipe_without_changing_embedding_recipe(self):
+        embedding = r.recipe("cuda")
+        identity = r.recipe_id(embedding)
+        selected = r.reranker_recipe("cuda")
+        self.assertEqual(selected["schema"], "rh-mathematical-reranker-v2")
+        self.assertEqual(selected["attention_implementation"], "rh_qwen3_varlen_v1")
+        self.assertEqual(selected["cuda_policy"]["causal_window"], [-1, 0])
+        self.assertEqual(selected["cuda_policy"]["fallback"], "forbidden")
+        self.assertNotIn("sdpa_backends", selected["cuda_policy"])
+        self.assertEqual(embedding["attention_implementation"], "sdpa")
+        self.assertIn("sdpa_backends", embedding["cuda_policy"])
+        self.assertEqual(r.recipe_id(r.recipe("cuda")), identity)
+        self.assertEqual(r.reranker_recipe("cpu")["schema"], "rh-mathematical-reranker-v1")
+
     def setUp(self):
         self.embedding = Embeddings()
         self.reranker = Reranker()
@@ -283,6 +297,21 @@ class RerankerTests(unittest.TestCase):
         fit.observe(11, 10, 11_000, succeeded=True, allocated_peak=5_000)
         self.assertIsNone(fit.failed_load)
         self.assertGreater(fit.amount(100, 10, 22_000), 11)
+
+    def test_packed_fit_uses_all_actual_tokens_instead_of_longest_input_padding(self):
+        fit = r.RerankBatchFit(100, packed=True)
+        self.assertEqual(fit.amount(3, 10, 1300, lengths=[10, 2, 1]), 3)
+        self.assertEqual(fit.amount(3, 10, 1200, lengths=[10, 2, 1]), 2)
+        self.assertEqual(fit.work(3, 10, tokens=13), 1300)
+        fit.observe(3, 10, 1300, succeeded=False, tokens=13)
+        self.assertLess(fit.amount(3, 10, 1300, lengths=[10, 2, 1]), 3)
+
+    def test_packed_request_metrics_count_real_tokens_and_restore_original_score_order(self):
+        backend, cuda = self.fit_backend()
+        self.run_fit_request(backend, cuda, [1, 10, 2])
+        self.assertEqual(backend.last_metrics["input_tokens"], 13)
+        self.assertEqual(backend.last_metrics["padded_tokens"], 13)
+        self.assertEqual(backend.last_metrics["execution_layout"], "packed_independent_sequences")
 
 
 if __name__ == "__main__":

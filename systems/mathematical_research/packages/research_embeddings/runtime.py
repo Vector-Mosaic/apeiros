@@ -21,6 +21,11 @@ import sys
 import time
 from typing import Any, TextIO
 
+if __package__:
+    from . import packed_attention
+else:  # Direct invocation of the installed runtime.py remains supported.
+    import packed_attention
+
 
 MODEL_ID = "Qwen/Qwen3-Embedding-8B"
 MODEL_REVISION = "0000000000000000000000000000000000000000"
@@ -126,7 +131,7 @@ def reranker_manifest() -> dict[str, Any]:
 def reranker_recipe(device: str = "cuda") -> dict[str, Any]:
     pin = reranker_manifest()
     numerical = recipe(device)
-    return {
+    value = {
         "schema": "rh-mathematical-reranker-v1", "model_id": pin["model_id"],
         "model_revision": pin["revision"], "instruction": RERANK_INSTRUCTION,
         "format": "<Instruct>: {instruction}\n<Query>: {query}\n<Document>: {document}",
@@ -139,6 +144,26 @@ def reranker_recipe(device: str = "cuda") -> dict[str, Any]:
         "libraries": numerical["libraries"],
         **({"cuda_policy": numerical["cuda_policy"]} if device == "cuda" else {}),
     }
+    if device == "cuda":
+        value.update({
+            "schema": "rh-mathematical-reranker-v2",
+            "attention_implementation": packed_attention.ATTENTION_IMPLEMENTATION,
+            "padding_side": "none_packed_sequences",
+            "input_layout": "complete_independent_sequences_packed_in_token_order",
+            "position_ids": "zero_based_within_each_sequence_default_rope",
+            "scoring": "float32_softmax_of_each_sequence_final_token_no_yes_logits",
+        })
+        value["cuda_policy"] = {
+            key: val for key, val in numerical["cuda_policy"].items()
+            if key not in ("sdpa_backends", "sdpa_priority")
+        }
+        value["cuda_policy"].update({
+            "attention_kernel": "torch.nn.attention.varlen.varlen_attn",
+            "causal_window": [-1, 0], "native_grouped_query_heads": True,
+            "sequence_isolation": "explicit_int32_cumulative_sequence_boundaries",
+            "fallback": "forbidden",
+        })
+    return value
 
 
 def prepare_rerank_texts(query: Any, texts: Any) -> list[str]:
@@ -436,31 +461,44 @@ def _validate_vector_lists(vectors: list[list[float]], count: int, dimensions: i
 class RerankBatchFit:
     """Learn an allocation fit, not a model/context limit or a GPU reservation.
 
-    Work includes the linear block tensors and the dense boolean attention-mask
-    shape used for padded SDPA inputs. Neither that approximation nor a past fit
+    Packed work uses actual token totals without padding or a dense mask term;
+    the CPU padded path retains its corresponding estimate. Neither a past fit
     guarantees a future allocation: allocator state, kernels and other device
     consumers can change. Normalize observations by actual available bytes so
     that a learned failure does not become a fixed batch or token ceiling.
     """
 
-    def __init__(self, linear_bytes_per_token: int) -> None:
+    def __init__(self, linear_bytes_per_token: int, *, packed: bool = False) -> None:
         self.linear_bytes_per_token = linear_bytes_per_token
+        self.packed = packed
         self.proposed_load = 1.0
         self.successful_load = 0.0
         self.failed_load: float | None = None
 
-    def work(self, amount: int, length: int) -> int:
+    def work(self, amount: int, length: int, tokens: int | None = None) -> int:
+        if self.packed:
+            return (amount * length if tokens is None else tokens) * self.linear_bytes_per_token
         return amount * length * (self.linear_bytes_per_token + length)
 
-    def amount(self, remaining: int, length: int, available: int) -> int:
+    def amount(self, remaining: int, length: int, available: int,
+               *, lengths: list[int] | None = None) -> int:
         load = self.proposed_load
         if self.failed_load is not None:
             load = (self.successful_load + self.failed_load) / 2
+        if self.packed and lengths is not None:
+            budget = max(0, available) * load
+            tokens = amount = 0
+            for size in lengths[:remaining]:
+                tokens += size
+                if self.work(amount + 1, length, tokens) > budget:
+                    break
+                amount += 1
+            return max(1, amount)
         return max(1, min(remaining, int(max(0, available) * load / self.work(1, length))))
 
     def observe(self, amount: int, length: int, available: int, *, succeeded: bool,
-                allocated_peak: int = 0) -> None:
-        work = self.work(amount, length)
+                allocated_peak: int = 0, tokens: int | None = None) -> None:
+        work = self.work(amount, length, tokens)
         load = work / max(1, available)
         if not succeeded:
             self.failed_load = load if self.failed_load is None else min(self.failed_load, load)
@@ -532,15 +570,19 @@ class LocalReranker(LocalModel):
         self.torch = torch
         if self.device == "cuda":
             self.loaded_device = configure_cuda(torch)
+            packed_attention.register_attention()
         self.model = AutoModelForCausalLM.from_pretrained(
             str(self.model_dir), local_files_only=True, trust_remote_code=False,
-            use_safetensors=True, dtype=torch.bfloat16, attn_implementation="sdpa",
+            use_safetensors=True, dtype=torch.bfloat16,
+            attn_implementation=self.recipe["attention_implementation"],
         ).to("cuda:0" if self.device == "cuda" else "cpu").eval()
         if self.device == "cuda" and any(
             p.device != torch.device("cuda:0") or p.dtype != torch.bfloat16
             for p in self.model.parameters()
         ):
             raise EmbeddingError("cuda_model_mismatch", "Reranker parameters differ from the selected CUDA device or BF16 dtype.")
+        if self.device == "cuda":
+            packed_attention.validate_model(self.model)
         self.batch_fit = None
         self.loaded = True
 
@@ -557,17 +599,13 @@ class LocalReranker(LocalModel):
         return encoded, counts
 
     def infer(self, encoded: Any) -> list[float]:
-        inputs = self.tokenizer.pad(encoded, padding=True, return_tensors="pt")
-        attention_context = nullcontext()
-        if self.device == "cuda":
-            inputs = {name: tensor.to("cuda:0") for name, tensor in inputs.items()}
-            from torch.nn.attention import SDPBackend, sdpa_kernel
-            attention_context = sdpa_kernel([getattr(SDPBackend, name) for name in self.recipe["cuda_policy"]["sdpa_backends"]])
-        with self.torch.inference_mode(), attention_context:
-            # Only the last position is scored. This avoids allocating a
-            # sequence-by-vocabulary output which this task never consumes.
-            output = self.model(**inputs, use_cache=False, logits_to_keep=1)
-            logits = output.logits[:, -1, :]
+        with self.torch.inference_mode():
+            if self.device == "cuda":
+                logits = packed_attention.infer_logits(self.model, encoded, self.torch)
+            else:
+                inputs = self.tokenizer.pad(encoded, padding=True, return_tensors="pt")
+                output = self.model(**inputs, use_cache=False, logits_to_keep=1)
+                logits = output.logits[:, -1, :]
             if self.device == "cuda" and (logits.device != self.torch.device("cuda:0")
                                            or logits.dtype != self.torch.bfloat16):
                 raise EmbeddingError("cuda_output_mismatch", "Reranker output differs from the selected CUDA device or BF16 dtype.")
@@ -593,17 +631,20 @@ class LocalReranker(LocalModel):
             completed = batches = memory_retries = padded = peak_allocated = 0
             if self.batch_fit is None:
                 config = self.model.config
-                self.batch_fit = RerankBatchFit(2 * (8 * config.hidden_size + 3 * config.intermediate_size))
+                self.batch_fit = RerankBatchFit(2 * (8 * config.hidden_size + 3 * config.intermediate_size),
+                                               packed=self.device == "cuda")
             while completed < len(order):
                 remaining = order[completed:]
                 length = counts[remaining[0]]
                 if self.device == "cuda":
                     memory_before = rerank_memory(self.torch)
                     available = memory_before["free_bytes"] + memory_before["reserved_bytes"] - memory_before["allocated_bytes"]
-                    amount = self.batch_fit.amount(len(remaining), length, available)
+                    amount = self.batch_fit.amount(len(remaining), length, available,
+                                                   lengths=[counts[i] for i in remaining])
                 else:
                     amount = len(remaining)
                 selected = remaining[:amount]
+                batch_tokens = sum(counts[i] for i in selected)
                 batch = {key: [values[i] for i in selected] for key, values in encoded.items()}
                 attempt_started = time.perf_counter()
                 try:
@@ -619,9 +660,9 @@ class LocalReranker(LocalModel):
                     exc.__traceback__ = None
                     memory_after = rerank_memory(self.torch)
                     peak_allocated = max(peak_allocated, memory_after["peak_allocated_bytes"])
-                    self.batch_fit.observe(amount, length, available, succeeded=False)
+                    self.batch_fit.observe(amount, length, available, succeeded=False, tokens=batch_tokens)
                     self.log_batch("cuda_out_of_memory", amount, length, available, memory_before,
-                                   memory_after, attempt_started)
+                                   memory_after, attempt_started, tokens=batch_tokens)
                     if amount == 1:
                         raise
                     self.torch.cuda.empty_cache()
@@ -631,7 +672,7 @@ class LocalReranker(LocalModel):
                     raise EmbeddingError("invalid_scores", "Reranker output has wrong count or nonfinite/out-of-range scores.")
                 for i, score in zip(selected, values):
                     scores[i] = score
-                batch_padded = amount * counts[selected[0]]
+                batch_padded = batch_tokens if self.device == "cuda" else amount * counts[selected[0]]
                 padded += batch_padded
                 completed += amount
                 batches += 1
@@ -640,8 +681,10 @@ class LocalReranker(LocalModel):
                     observed_peak = memory_after["peak_allocated_bytes"]
                     peak_allocated = max(peak_allocated, observed_peak)
                     self.batch_fit.observe(amount, length, available, succeeded=True,
-                                           allocated_peak=max(0, observed_peak - memory_before["allocated_bytes"]))
-                    self.log_batch("complete", amount, length, available, memory_before, memory_after, attempt_started)
+                                           allocated_peak=max(0, observed_peak - memory_before["allocated_bytes"]),
+                                           tokens=batch_tokens)
+                    self.log_batch("complete", amount, length, available, memory_before, memory_after, attempt_started,
+                                   tokens=batch_tokens)
                 sys.stderr.write(json.dumps({"event": "rerank_progress", "completed_documents": completed,
                                              "total_documents": len(texts), "batches": batches,
                                              "memory_retries": memory_retries,
@@ -654,6 +697,7 @@ class LocalReranker(LocalModel):
                                  "tokenization_seconds": tokenized - started, "model_load_seconds": loaded - tokenized,
                                  "inference_seconds": finished - loaded, "total_seconds": time.perf_counter() - started,
                                  "batches": batches, "memory_retries": memory_retries}
+            self.last_metrics["execution_layout"] = "packed_independent_sequences" if self.device == "cuda" else "left_padded"
             if self.device == "cuda":
                 self.last_metrics["cuda_memory"] = memory
                 self.last_metrics["cuda_memory"]["peak_allocated_bytes"] = peak_allocated
@@ -673,9 +717,11 @@ class LocalReranker(LocalModel):
             raise
 
     def log_batch(self, outcome: str, amount: int, length: int, available: int,
-                  before: dict[str, int], after: dict[str, int], started: float) -> None:
+                  before: dict[str, int], after: dict[str, int], started: float, *, tokens: int) -> None:
         sys.stderr.write(json.dumps({"event": "rerank_batch", "outcome": outcome,
-                                     "documents": amount, "max_tokens": length, "padded_tokens": amount * length,
+                                     "documents": amount, "max_tokens": length,
+                                     "input_tokens": tokens, "padded_tokens": tokens if self.device == "cuda" else amount * length,
+                                     "execution_layout": "packed_independent_sequences" if self.device == "cuda" else "left_padded",
                                      "available_bytes": available, "memory_before": before, "memory_after": after,
                                      "successful_fit_load": self.batch_fit.successful_load,
                                      "failed_fit_load": self.batch_fit.failed_load,

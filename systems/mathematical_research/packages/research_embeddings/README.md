@@ -164,9 +164,25 @@ model selection fails explicitly. Full pairs exceeding 32768 tokens are rejected
 the runtime never silently truncates a statement or drops a candidate. Source
 grouping, fragment formation and result provenance belong to the Rust engine.
 
+CUDA reranking packs complete query-document pairs into independent sequences,
+without padding or a dense attention mask. The source-owned `packed_attention`
+adapter uses the installed PyTorch `varlen_attn` primitive through Transformers'
+registered attention interface. Exact cumulative sequence boundaries and a
+causal window `(-1,0)` prevent cross-document attention. Position IDs restart at
+zero for each sequence under the pinned Qwen3 default RoPE. Qwen3 still owns
+its original weights, projections, normalization, RoPE, MLP and vocabulary head;
+native grouped-query attention retains the original KV heads. The vocabulary
+head receives only each sequence's final hidden state. Every token and candidate
+is preserved, including the existing prompt prefix/suffix and no/yes scoring.
+There is no kernel, model, precision or device fallback. The CUDA reranker v2
+recipe names this numerical path; it leaves the embedding recipe and stored
+vectors unchanged. Explicit CPU reranking retains its independently identified
+padded SDPA path and is never a CUDA fallback.
+
 Reranking sorts work by input length and sizes microbatches from actual free and
-reusable device memory. Its work estimate includes linear block tensors and the
-padded attention-mask shape. An actual CUDA OOM supplies a failed fit; smaller
+reusable device memory. CUDA work estimates use actual packed token totals and
+linear block tensors, without charging padding or a dense mask. An actual CUDA
+OOM supplies a failed fit; smaller
 successful attempts supply successful fits. Subsequent batches refine the
 interval between those observations instead of forgetting the failure after a
 successful retry. The loaded model retains this learning across requests.
@@ -178,6 +194,16 @@ failed input fails the request. This differs from the embedding operation's
 caller-owned batching; neither path returns partial success or changes model,
 precision or device. Progress and per-attempt diagnostics report counts, shapes,
 timings, allocated/reserved peaks and allocator split bytes without source text.
+`execution_layout` distinguishes packed CUDA from padded CPU. `padded_tokens`
+records the executed token count and equals `input_tokens` for packed execution.
+
+Qualification compares the same complete inputs and selected model against the
+previous numerical path. Check real kernel dispatch, sequence isolation under
+regrouping and permutation, per-input score differences, resulting retrieval
+order, useful throughput and memory. Default RoPE makes per-sequence position
+translation mathematically invariant, but changed kernels, padding and batch
+shapes can change floating-point results; do not require or claim bit identity.
+The active selected recipe and completed evidence belong in system Status.
 
 Both models share the existing capacity-owned numerical process. Description and
 tokenization do not initialize CUDA; `all_models_loaded` distinguishes complete
@@ -238,6 +264,9 @@ the actual shapes/masks. GPU math SDPA remains CUDA execution. The recipe names
 this dispatch policy; it does not falsely claim every shape uses one fused
 kernel. Qualify actual kernel choice and useful throughput on real passage
 lengths. No extra FlashAttention package or model compiler is introduced.
+This SDPA dispatch policy remains the embedding recipe. The CUDA reranker's
+separately identified packed attention path is described above; it uses the
+same pinned PyTorch dependency rather than a new FlashAttention package.
 
 PyTorch documents that CPU/GPU, batch shape and SDPA kernel choices may change
 floating-point results. The separate CUDA recipe therefore requires numerical
