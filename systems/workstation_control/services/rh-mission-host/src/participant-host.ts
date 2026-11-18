@@ -563,12 +563,6 @@ export class ParticipantMissionHost {
     })
   }
 
-  private replaceOrganization(value: JsonObject): void {
-    if (value.mission_id !== this.config.missionId) throw new Error('Organization belongs to another Mission')
-    this.organization.clear()
-    for (const row of records(value)) this.organization.set(`${row.record_kind}:${row.record_id}`, row)
-  }
-
   private async reloadOrganization(): Promise<void> {
     const collected: RecordRead[] = []
     let after: [string, string] | undefined
@@ -584,20 +578,30 @@ export class ParticipantMissionHost {
       seen.add(key)
       after = page.next_after as [string, string]
     } while (true)
-    this.replaceOrganization({ mission_id: this.config.missionId, records: collected })
+    // Core retains organization identities across completion, withdrawal and succession.
+    // A cold Host observes each head once; a later list can overlap newer point reads.
+    this.applyOrganizationRows(collected)
   }
 
   private applyChanges(value: JsonObject): void {
-    if (!Array.isArray(value.changes)) return
-    for (const row of records({ records: value.changes })) {
+    if (Array.isArray(value.changes)) this.applyOrganizationRows(records({ records: value.changes }))
+  }
+
+  private applyOrganizationRows(rows: RecordRead[]): void {
+    let changed = false
+    for (const row of rows) {
       const key = `${row.record_kind}:${row.record_id}`
       const prior = this.organization.get(key)
       if (prior && prior.revision > row.revision) continue
-      if (prior && prior.revision === row.revision && prior.payload_digest !== row.payload_digest) throw new Error('Organization revision changed content')
+      if (prior && prior.revision === row.revision) {
+        if (prior.payload_digest !== row.payload_digest) throw new Error('Organization revision changed content')
+        continue
+      }
       this.organization.set(key, row)
+      changed = true
       if (row.record_kind === 'responsibility') void this.toolOwners?.responsibilityChanged(row.record_id).catch(error => this.fail(error))
     }
-    this.wake()
+    if (changed) this.wake()
   }
 
   private row(kind: string, id: string): RecordRead {

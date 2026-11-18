@@ -218,7 +218,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     },
     retireManagedParticipant: async () => { calls.push({ operation: 'retire', execution: id }); return { state: live.get(id)!.commands.length ? 'retained_execution' : 'retired', participant: live.get(id)!, stopResult: null } },
   } as unknown as ParticipantNativeExecution)
-  function createHost() {
+  function createHost(responsibilityChanged: ParticipantToolOwners['responsibilityChanged'] = async () => undefined) {
     const host = new ParticipantMissionHost(config, bridge, { create(workspace, callback) {
       const id = path.basename(workspace).replace(/^participant-/, '')
       callbacks.set(id, callback)
@@ -226,7 +226,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     } }, null, store)
     const stopCalculations = calculationStop?.(host, directory)
     host.installOwners({ inspect: async () => ({}), communicate: async () => ({}), formal: async () => ({}), formalTools: () => [],
-      inputOpportunity: async () => undefined, reconcileInput: async executionId => { calls.push({ operation: 'reconcile-input', execution: executionId }) }, responsibilityChanged: async () => undefined, organizationChanged: async () => [...directionDeliveries.values()], calculation: async () => ({}),
+      inputOpportunity: async () => undefined, reconcileInput: async executionId => { calls.push({ operation: 'reconcile-input', execution: executionId }) }, responsibilityChanged, organizationChanged: async () => [...directionDeliveries.values()], calculation: async () => ({}),
       stopCalculations: async (executionId, pauseId, closedCustodyId) => {
         calls.push({ operation: 'stop-calculations', execution: executionId })
         return stopCalculations ? stopCalculations(executionId, pauseId, closedCustodyId) : { status: 'ready' }
@@ -262,6 +262,59 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     get semanticCalls() { return semanticCalls }, loseSemanticReply() { semanticFailure = true },
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
+
+test('cold organization reconciles an offline holder change once; repeated or stale reads never enqueue correspondence', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  const target = { kind: 'responsibility' as const, id: 'mission.role1' }
+  const key = `responsibility:${target.id}`
+  const holder = (id: string) => ({ participantId: id, executionId: `execution-${id}`, nativeThreadId: `thread-${id}` })
+  let available = true
+  const deliveries: string[] = []
+  const owners: ParticipantCommunicationOwners = {
+    authorize: async () => undefined,
+    resolve: async () => ({ ...holder(String(h.rows.get(key)!.document.current_holder_participant_id)), acceptsInput: available }),
+    present: async recipient => { deliveries.push(recipient.participantId); return { state: 'accepted' } },
+    reconcile: async () => { throw new Error('An accepted original cannot need reconciliation') },
+  }
+  const directory = path.join(h.directory, 'participant-communications')
+  const before = row('responsibility', target.id, { current_holder_participant_id: 'before' })
+  h.rows.set(key, before)
+  const old = new ParticipantCommunications(directory, owners)
+  await old.execute({ operation: 'send', operation_id: 'original', target, attention: 'next_input', body: 'Carry the corrected bound.' }, holder('author'))
+  assert.deepEqual(deliveries, ['before'])
+
+  const after = { ...before, revision: 2, payload_digest: 'b'.repeat(64), document: { current_holder_participant_id: 'after' } }
+  h.rows.set(key, after)
+  available = false
+  const recovered = new ParticipantCommunications(directory, owners)
+  const notified: string[] = []
+  const host = h.createHost(async id => { notified.push(id); await recovered.onResponsibilityChanged(id) })
+  await host.initialize()
+  const opportunity = { ...holder('after'), responsibilityId: target.id }
+  await recovered.onParticipantInputOpportunity(opportunity)
+  assert.deepEqual(deliveries, ['before'], 'the unavailable successor must wait')
+  available = true
+  await recovered.onParticipantInputOpportunity(opportunity)
+  assert.deepEqual(deliveries, ['before', 'after'], 'cold reconciliation preserved the original message for the new holder')
+  const read = () => host.freshOrganization({ mode: 'read', ...target })
+  await Promise.all(Array.from({ length: 81 }, read))
+  await host.prepareResume()
+  assert.deepEqual(notified, [target.id])
+
+  h.rows.set(key, { ...after, revision: 3, payload_digest: 'c'.repeat(64), document: { current_holder_participant_id: 'third' } })
+  await host.prepareResume()
+  await read()
+  await recovered.reconcileExecutionDeliveries(opportunity.executionId)
+  assert.deepEqual(deliveries, ['before', 'after', 'third'])
+  h.rows.set(key, after)
+  await host.prepareResume()
+  await read()
+  assert.deepEqual(notified, [target.id, target.id], 'a stale reload cannot regress the cached responsibility')
+  h.rows.set(key, { ...after, revision: 3, payload_digest: 'd'.repeat(64) })
+  await assert.rejects(read(), /Organization revision changed content/)
+  await assert.rejects(host.prepareResume(), /Organization revision changed content/)
+})
 
 test('participant research and root retrieve deliver attributed page images outside text paging', async () => {
   const h = await harness()
