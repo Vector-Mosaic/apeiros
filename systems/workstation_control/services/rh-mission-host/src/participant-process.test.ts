@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
@@ -9,7 +9,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import type { ManagedParticipantRequest, ManagedParticipantState, ManagedParticipantIdentity, ManagedParticipantClosedCustody,
-  ManagedParticipantCommand, GoalEpochOperationContext } from '../../../packages/codex-thread-core/dist/index.js'
+  ManagedParticipantAdmittedToolCall, ManagedParticipantCommand, GoalEpochOperationContext } from '../../../packages/codex-thread-core/dist/index.js'
 import { projectNativeObservation } from '../../../packages/codex-thread-core/dist/native-observation.js'
 import { PINNED_MODEL, PINNED_MODEL_PROVIDER, PINNED_REASONING_EFFORT, PINNED_CODEX_CLI_VERSION, PINNED_MODEL_CATALOG_RELATIVE_PATH,
   acquireRuntimeLock, type MissionHostConfig, type MissionModelProjection } from './config.js'
@@ -56,6 +56,7 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
   readonly cellAcknowledgments: string[] = []
   nativeStateReads = 0
   private readonly callbacks = new Map<string, ParticipantBoundaryCallbacks>()
+  private readonly admittedRegistrations = new Map<string, ManagedParticipantAdmittedToolCall>()
   private threadSequence = 0
 
   settle(): void { this.leaderExited = true; this.descendantsSettled = true; this.cellFinished = true }
@@ -66,23 +67,38 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
     this.callbacks.get(executionId)!.onParticipantInputOpportunity({ executionId, threadId: entry.threadId, mode: entry.request.mode })
   }
 
-  async invokeCalculation(executionId: string, input: JsonObject) {
+  async invokeTool(executionId: string, tool: 'rh_mission_calculation' | 'rh_mission_organization', input: JsonObject,
+    callId: string = randomUUID()) {
     const entry = this.records.get(executionId)
     assert.ok(entry)
     const turnId = 'fixture-calculation-turn'
     const context = { signal: new AbortController().signal, rootThreadId: entry.threadId, callerThreadId: entry.threadId,
       parentThreadId: null, depth: 0, turnId, status: 'root', grantId: null, assignmentId: null,
       executionId, mode: entry.request.mode } as GoalEpochOperationContext
-    const output = await this.callbacks.get(executionId)!.onDynamicToolCall({ threadId: entry.threadId, turnId,
-      callId: randomUUID(), tool: 'rh_mission_calculation', namespace: null, arguments: input }, context)
-    assert.equal(output.contentItems.length, 1)
-    return { success: output.success, body: object(JSON.parse(output.contentItems[0]!.text)) }
+    const registering = tool === 'rh_mission_calculation' && input.action === 'register'
+    if (registering) {
+      assert.equal(this.admittedRegistrations.has(executionId), false)
+      this.admittedRegistrations.set(executionId, { turnId, callId, toolName: tool, handler: 'dynamic' })
+    }
+    try {
+      const output = await this.callbacks.get(executionId)!.onDynamicToolCall({ threadId: entry.threadId, turnId,
+        callId, tool, namespace: null, arguments: input }, context)
+      assert.equal(output.contentItems.length, 1)
+      return { success: output.success, body: object(JSON.parse(output.contentItems[0]!.text)) }
+    } finally {
+      if (registering) this.admittedRegistrations.delete(executionId)
+    }
   }
 
   private state(executionId: string): ManagedParticipantState {
     const entry = this.records.get(executionId)
     assert.ok(entry, 'native execution must have its original materialization')
     const unresolved = this.commandAdmitted && (!this.leaderExited || !this.descendantsSettled)
+    const registration = this.admittedRegistrations.get(executionId)
+    const admittedToolCalls: ManagedParticipantAdmittedToolCall[] = []
+    if (unresolved) admittedToolCalls.push({ turnId: 'original-turn', callId: 'original-command', toolName: 'exec_command', handler: 'other' })
+    if (registration) admittedToolCalls.push(registration)
+    const parked = entry.held && !registration
     const commands: ManagedParticipantCommand[] = this.commandAdmitted ? [{ itemId: 'original-command', turnId: 'original-turn', processId: 'original-process',
       status: this.leaderExited ? 'completed' : 'inProgress', exitCode: this.leaderExited ? 0 : null,
       descendantStatus: this.descendantsSettled ? 'settled' : 'unestablished' }] : []
@@ -90,16 +106,15 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
       status: 'declined', exitCode: null, descendantStatus: 'unestablished' })
     return {
       executionId, threadId: entry.threadId, mode: entry.request.mode,
-      goal: { threadId: entry.threadId, objective: entry.request.objective, status: this.goalComplete ? 'complete' : entry.held ? 'paused' : 'active',
+      goal: { threadId: entry.threadId, objective: entry.request.objective, status: this.goalComplete ? 'complete' : parked ? 'paused' : 'active',
         tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 1 },
       threadStatus: 'idle', activeTurnId: entry.held && this.heldUnfinishedTurn ? 'held-unfinished-turn' : null, descendants: [], nativeMaterialObservations: [],
       freshness: 'fresh', observedAt: new Date().toISOString(), readErrors: [],
-      lifecycle: entry.held ? unresolved || this.uncollectedCell ? 'parking' : 'suspended' : 'active', pendingOwnerOperations: 0, uncertainInputs: [],
+      lifecycle: parked ? unresolved || this.uncollectedCell ? 'parking' : 'suspended' : 'active', pendingOwnerOperations: 0, uncertainInputs: [],
       commandCoverage: 'connection_lifetime', latestTurn: null,
       commands,
       control: { executionId, custodyId: entry.custodyId, commandSequence: this.commandAdmitted ? 1 : 0,
-        held: entry.held, admittedTools: unresolved ? 1 : 0, activeInference: 0,
-        admittedToolCalls: unresolved ? [{ turnId: 'original-turn', callId: 'original-command', toolName: 'exec_command', handler: 'other' }] : [],
+        held: entry.held, admittedTools: admittedToolCalls.length, activeInference: 0, admittedToolCalls,
         unresolvedCodeModeExecutions: this.uncollectedCell ? [{ turnId: 'original-turn', callId: 'original-cell-call', cellId: 'original-cell' }] : [],
         activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0 },
     }
@@ -658,23 +673,96 @@ test('actual calculation dispatcher accepts the prepared zero revision and rejec
   assert.ok(tool)
   assert.equal(object(object(object(tool.inputSchema).properties).expected_revision).minimum, 0)
   for (const action of ['delivery_advance', 'delivery_run']) {
-    const prepared = await h.native.invokeCalculation(executionId, { action: 'delivery_prepare', source_execution_id: executionId,
+    const prepared = await h.native.invokeTool(executionId, 'rh_mission_calculation', { action: 'delivery_prepare', source_execution_id: executionId,
       calculation_id: action })
     assert.equal(prepared.success, true, JSON.stringify(prepared.body))
     const delivery = object(prepared.body.delivery)
     assert.equal(delivery.revision, 0)
-    const accepted = await h.native.invokeCalculation(executionId, { action, delivery_id: delivery.deliveryId, expected_revision: delivery.revision })
+    const accepted = await h.native.invokeTool(executionId, 'rh_mission_calculation', { action, delivery_id: delivery.deliveryId, expected_revision: delivery.revision })
     assert.equal(accepted.success, true, JSON.stringify(accepted.body))
     assert.equal(object(accepted.body.delivery).state, 'completed')
     assert.deepEqual(dispatched.at(-1), { action, executionId, deliveryId: delivery.deliveryId, revision: 0 })
     const before = dispatched.length
-    const rejected = await h.native.invokeCalculation(executionId, { action, delivery_id: delivery.deliveryId, expected_revision: -1 })
+    const rejected = await h.native.invokeTool(executionId, 'rh_mission_calculation', { action, delivery_id: delivery.deliveryId, expected_revision: -1 })
     assert.equal(rejected.success, false)
     assert.equal(rejected.body.status, 'not_confirmed')
     assert.deepEqual(rejected.body.error, { error_class: 'Error', outcome: 'unresolved' })
     assert.equal(dispatched.length, before, 'invalid revisions must not reach the calculation owner')
   }
   assert.equal(dispatched.length, 2)
+  h.signalStop()
+  await h.finish(running)
+})
+
+test('calculation registration explains a missing command token and recovers the exact rejected operation', processOptions, async context => {
+  const h = await fixture(context)
+  const running = h.start()
+  const live = await h.awaitStatus(running, value => executions(value).some(item => item.phase === 'running'))
+  const executionId = String(executions(live)[0]!.executionId)
+  const workspace = String(executions(live)[0]!.workspaceRoot)
+  const runToken = randomUUID()
+  const privateCommand = 'echo private-command-marker'
+  const source = { reference: 'fixture-program', identity: 'program-revision' }
+  const plan = {
+    calculationId: 'registration-observation', runToken, purpose: 'Exercise registration diagnostics.',
+    command: privateCommand, cwd: workspace, source, parameters: {}, inputs: [],
+    progress: { reference: 'count-complete', identity: 'progress-v1' }, stop: { action: 'interrupt' },
+    qualification: { sourceIdentity: source.identity, evidence: [{ reference: 'fixture-demonstration', identity: 'demonstration-revision' }],
+      stoppingMechanism: 'Save the last complete batch.', resumptionMechanism: 'Read the retained batch.',
+      repeatedWorkBound: 'One batch.', compatibility: 'Same program revision.' },
+    stateReceiptPath: path.join(workspace, 'fixture-receipt.json'),
+    resume: { owner: 'current participant', instructions: 'Read the original receipt.', needed: [] },
+  }
+  const register = context.mock.method(ParticipantCalculations.prototype, 'register')
+  const request = { action: 'register', plan }
+  const callId = randomUUID()
+  const originalId = createHash('sha256').update(`${executionId}\0${callId}`).digest('hex')
+  const first = await h.native.invokeTool(executionId, 'rh_mission_calculation', request, callId)
+  assert.equal(first.success, false)
+  assert.equal(first.body.operation_id, originalId)
+  assert.equal(first.body.status, 'rejected')
+  assert.equal(first.body.registration_effect, 'none')
+  assert.equal(first.body.stage, 'plan_validation')
+  assert.equal(object(first.body.error).code, 'calculation_launch_token_required')
+  assert.equal(JSON.stringify(first.body).includes(runToken), false)
+  assert.equal(JSON.stringify(first.body).includes(privateCommand), false)
+  const dispatches = register.mock.callCount()
+  assert.deepEqual(await h.native.invokeTool(executionId, 'rh_mission_calculation', request, callId), first)
+  const recovered = await h.native.invokeTool(executionId, 'rh_mission_organization',
+    { operation: 'original_operation', input: { operation_id: originalId } })
+  assert.equal(recovered.success, true)
+  assert.equal(recovered.body.operation_id, originalId)
+  assert.equal(recovered.body.original_success, false)
+  assert.deepEqual(recovered.body.original_response, first.body)
+  const custody = object(recovered.body.custody_reference)
+  assert.equal(custody.reference, `participant-operation:${executionId}#${originalId}`)
+  assert.match(String(custody.identity), /^sha256:[0-9a-f]{64}$/)
+  assert.equal(register.mock.callCount(), dispatches, 'neither exact replay nor original-operation lookup may repeat registration')
+
+  // Fail one actual authority read before the publication boundary. A new,
+  // independently identified call reaches this branch with a valid command token.
+  const originalRead = PythonMissionBridge.prototype.readOrganization
+  let rejectedChecks = 0
+  context.mock.method(PythonMissionBridge.prototype, 'readOrganization', function (this: PythonMissionBridge,
+    ...args: Parameters<typeof originalRead>) {
+    if (args[0].mode === 'authorize_execution_control' && args[0].action === 'interrupt') {
+      rejectedChecks++
+      throw new Error('private authority detail at /private/fixture/check')
+    }
+    return originalRead.apply(this, args)
+  })
+  const opaque = await h.native.invokeTool(executionId, 'rh_mission_calculation',
+    { action: 'register', plan: { ...plan, command: `${privateCommand} ${runToken}` } })
+  assert.equal(rejectedChecks, 1)
+  assert.equal(opaque.success, false)
+  assert.equal(opaque.body.status, 'rejected')
+  assert.equal(opaque.body.registration_effect, 'none')
+  assert.equal(object(opaque.body.error).code, 'calculation_registration_check_failed')
+  assert.doesNotMatch(JSON.stringify(opaque.body), /private-command-marker|private authority detail|\/private\/fixture\/check/)
+  assert.equal(JSON.stringify(opaque.body).includes(runToken), false)
+  const listed = await h.native.invokeTool(executionId, 'rh_mission_calculation', { action: 'list', execution_id: executionId })
+  assert.equal(listed.success, true)
+  assert.deepEqual(listed.body.calculations, [])
   h.signalStop()
   await h.finish(running)
 })

@@ -4,7 +4,7 @@ import path from 'node:path'
 import { TextDecoder } from 'node:util'
 
 import type { ManagedParticipantCommandOperation, ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
-import type { JsonObject, ParticipantBinding } from './mission-bridge.js'
+import { MissionBridgeError, type JsonObject, type ParticipantBinding } from './mission-bridge.js'
 import { ParticipantOperationCustody, type ParticipantOperationState } from './participant-results.js'
 import type { ParticipantClosedNativeCustody } from './participant-state.js'
 
@@ -405,6 +405,51 @@ export function parseCalculationPlan(value: unknown): CalculationPlan {
   if (Buffer.byteLength(canonical(plan)) > RECEIPT_LIMIT) throw new Error('calculation_descriptor_too_large_use_material_references')
   return plan
 }
+// Only stable owner codes cross the participant boundary. An exception may otherwise contain
+// command text, a private path, provider output or implementation details.
+const registrationCodes = new Set([
+  'participant_calculation_fields_invalid', 'calculation_object_required', 'calculation_string_required',
+  'calculation_fields_invalid', 'calculation_materials_required', 'calculation_saved_basis_invalid',
+  'calculation_saved_basis_file_invalid', 'calculation_resume_materials_invalid', 'calculation_stop_action_invalid',
+  'calculation_stop_input_required', 'calculation_qualification_source_mismatch', 'calculation_launch_token_required',
+  'calculation_absolute_path_required', 'calculation_resume_materials_without_basis', 'calculation_descriptor_too_large_use_material_references',
+  'calculation_source_owner_unavailable', 'calculation_exact_inline_source_unavailable', 'calculation_inline_source_invalid',
+  'calculation_registration_reused', 'calculation_receipt_outside_workspace', 'calculation_registration_requires_native_hold',
+  'calculation_source_support_binding_changed', 'calculation_resume_materials_binding_changed',
+  'calculation_resume_materials_required_for_current_workspace', 'calculation_delivery_incomplete', 'calculation_delivered_material_changed',
+  'calculation_launch_scope_invalid', 'calculation_prelaunch_coverage_incomplete', 'calculation_registration_must_precede_launch',
+  'calculation_launch_binding_reused', 'calculation_registration_original_owner_unavailable', 'calculation_registration_hold_not_current',
+  'calculation_custody_not_private', 'calculation_execution_directory_invalid', 'calculation_custody_metadata_too_large',
+  'participant_calculation_execution_not_retained', 'participant_calculation_native_member_not_retained',
+  'participant_calculation_authorization_binding_changed', 'calculation_scope_native_owner_unavailable',
+  'calculation_scope_admission_not_drained', 'calculation_scope_custody_changed',
+])
+
+export class CalculationRegistrationAttempt {
+  stage: 'request' | 'native_admission' | 'inline_source' | 'plan_validation' | 'existing_registration'
+    | 'authorization' | 'plan_support' | 'resume_materials' | 'launch_scope' | 'publication_admission'
+    | 'publication' | 'native_hold_release' = 'request'
+  effect: 'none' | 'unconfirmed' | 'registered' = 'none'
+
+  failure(operationId: string, error: unknown): JsonObject {
+    let code = 'calculation_registration_check_failed'
+    if (error instanceof MissionBridgeError && error.ownerErrors.some(row => row !== null && typeof row === 'object'
+        && (row as JsonObject).code === 'mission_organization_permission_denied')) code = 'mission_organization_permission_denied'
+    else if (error instanceof Error && registrationCodes.has(error.message)) code = error.message
+    return {
+      status: { none: 'rejected', registered: 'registered_with_error', unconfirmed: 'not_confirmed' }[this.effect], operation_id: operationId,
+      stage: this.stage, registration_effect: this.effect, error: { code },
+      ...(code === 'calculation_launch_token_required' ? {
+        guidance: 'Use a runToken of at least 16 characters without whitespace. An explicit command must contain that exact token. Omit command to have the Host derive it from bound inline source.',
+      } : {}),
+      owner_read: { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: operationId } } },
+      meaning: this.effect === 'none' ? 'This call did not publish a calculation registration.'
+        : this.effect === 'registered' ? 'The registration exists. Subsequent handling failed. Read the original operation and registration before acting.'
+        : 'Publication may have occurred. Read the original operation and exact calculation record; match registrationOperationId before relying on it. Do not repeat the effect.',
+    }
+  }
+}
+
 function pending(reason: string, actual: CalculationTarget | null = null): CalculationDisposition {
   return { state: 'pending', reason, disposition: 'unresolved', target: actual, receipt: null, files: [], settlement: null, nativeOutcome: null }
 }
@@ -448,7 +493,7 @@ export class ParticipantCalculations {
     const file = await fs.promises.open(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY)
     try { await file.sync() } finally { await file.close() }
   }
-  private async writePrivate(executionId: string, filename: string, value: unknown): Promise<void> {
+  private async writePrivate(executionId: string, filename: string, value: unknown, registration?: CalculationRegistrationAttempt): Promise<void> {
     await this.directory()
     const executionDirectory = path.dirname(filename)
     if (executionDirectory !== path.join(this.options.directory, digest(executionId))) throw new Error('calculation_private_path_invalid')
@@ -463,13 +508,15 @@ export class ParticipantCalculations {
     if (Buffer.byteLength(bytes) > RECORD_LIMIT) throw new Error('calculation_custody_metadata_too_large')
     const file = await fs.promises.open(temporary, 'wx', 0o600)
     try { await file.writeFile(bytes, 'utf8'); await file.sync() } finally { await file.close() }
+    if (registration) registration.effect = 'unconfirmed'
     await fs.promises.rename(temporary, filename)
     await this.syncDirectory(executionDirectory)
+    if (registration) registration.effect = 'registered'
     // No in-memory publication cache: an uncertain rename is reconciled by
     // reading the actual original record before another action.
   }
-  private async write(record: CalculationRecord): Promise<void> {
-    await this.writePrivate(record.registeredBy.executionId, this.filename(record.registeredBy.executionId, record.plan.calculationId), record)
+  private async write(record: CalculationRecord, registration?: CalculationRegistrationAttempt): Promise<void> {
+    await this.writePrivate(record.registeredBy.executionId, this.filename(record.registeredBy.executionId, record.plan.calculationId), record, registration)
   }
   private async readJson(filename: string, limit: number, privateFile: boolean, confinementRoot?: string): Promise<unknown> {
     const file = await fs.promises.open(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
@@ -515,24 +562,31 @@ export class ParticipantCalculations {
     if (record.admission.planDigest !== digest(record.plan)) throw new Error('calculation_admitted_plan_changed')
     return record
   }
-  async register(operationId: string, caller: ParticipantBinding, value: unknown): Promise<CalculationRecord> {
+  async register(operationId: string, caller: ParticipantBinding, value: unknown,
+    attempt = new CalculationRegistrationAttempt()): Promise<CalculationRecord> {
+    attempt.stage = 'plan_validation'
     string(operationId)
     binding(caller)
     const plan = parseCalculationPlan(value)
     return this.locked(caller.executionId, async () => {
+      attempt.stage = 'existing_registration'
       const previous = await this.read(caller.executionId, plan.calculationId)
       if (previous) {
         if (previous.registrationOperationId !== operationId || !sameBinding(previous.registeredBy, caller) ||
             canonical(previous.plan) !== canonical(plan)) throw new Error('calculation_registration_reused')
+        attempt.effect = 'registered'
         return previous
       }
+      attempt.stage = 'authorization'
       const workspaceRoot = this.options.owners.workspaceRoot(caller)
       if (!path.isAbsolute(workspaceRoot) || !inside(workspaceRoot, plan.stateReceiptPath)) throw new Error('calculation_receipt_outside_workspace')
       await this.options.owners.authorizeRegistration(caller, plan.stop.action)
       if (!(await this.options.owners.admissionHeld(caller))) throw new Error('calculation_registration_requires_native_hold')
+      attempt.stage = 'plan_support'
       const admission = await this.options.owners.readPlanSupport(caller, plan)
       if (!['supported', 'unverified'].includes(admission.state) || admission.planDigest !== digest(plan)) throw new Error('calculation_source_support_binding_changed')
       if (plan.resumeFrom) {
+        attempt.stage = 'resume_materials'
         const prior = await this.read(plan.resumeFrom.executionId, plan.resumeFrom.calculationId)
         if (!prior?.retainedTerminal || prior.retainedTerminal.receipt.disposition !== 'saved' ||
             canonical(calculationSavedBasis(prior.retainedTerminal.receipt, prior.registeredBy.executionId)) !== canonical(plan.resumeFrom)) {
@@ -548,6 +602,7 @@ export class ParticipantCalculations {
           await this.receipt(prior)
         }
       }
+      attempt.stage = 'launch_scope'
       const scope = launchScope(await this.options.owners.captureLaunchScope(caller))
       const launched = await this.options.owners.findOriginal(caller, plan, scope)
       if (!launched.fresh || !launched.complete) throw new Error('calculation_prelaunch_coverage_incomplete')
@@ -560,7 +615,11 @@ export class ParticipantCalculations {
         registrationOperationId: operationId, registeredBy: structuredClone(caller), workspaceRoot, plan, launchScope: scope, scopeTransitions: [],
         target: null, createdAt: new Date().toISOString(), admission: structuredClone(admission),
         stop: null, observation: null, retainedTerminal: null }
-      await this.options.owners.publishRegistration(caller, plan.stop.action, async () => this.write(record))
+      attempt.stage = 'publication_admission'
+      await this.options.owners.publishRegistration(caller, plan.stop.action, async () => {
+        attempt.stage = 'publication'
+        await this.write(record, attempt)
+      })
       return record
     })
   }
@@ -1257,9 +1316,10 @@ export class ParticipantCalculations {
 export function participantCalculationCustodyUsage(): JsonObject {
   return {
     actions: ['register', 'read', 'list', 'continuation', 'delivery_prepare', 'delivery_read', 'delivery_advance', 'delivery_run'],
-    register: { required: ['action', 'plan'], plan_fields: ['calculationId', 'runToken', 'purpose', 'command', 'cwd',
+    register: { required: ['action', 'plan'], plan_fields: ['calculationId', 'runToken', 'purpose', 'cwd',
       'source', 'parameters', 'inputs', 'progress', 'stop', 'qualification', 'stateReceiptPath', 'resume'],
-      optional_plan_fields: ['resumeFrom', 'resumeMaterials'],
+      optional_plan_fields: ['command', 'resumeFrom', 'resumeMaterials'],
+      failure: 'A rejected registration reports its stage and safe owner code. registration_effect=none means this call did not publish a registration. With an unconfirmed publication, recover the original operation and read the exact record before acting.',
       source_and_input: { reference: 'exact source/owner reference', identity: 'immutable source/input identity' },
       stop: { action: 'write with explicit chars, or interrupt; no automatic terminate fallback' },
       qualification: { required: ['sourceIdentity', 'evidence', 'stoppingMechanism', 'resumptionMechanism', 'repeatedWorkBound', 'compatibility'],

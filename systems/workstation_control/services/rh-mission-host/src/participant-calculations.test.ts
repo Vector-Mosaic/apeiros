@@ -7,7 +7,7 @@ import path from 'node:path'
 import test from 'node:test'
 
 import type { ManagedParticipantCommandOutcome } from '../../../packages/codex-thread-core/dist/index.js'
-import { ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, verifyCalculationPlanSupport,
+import { CalculationRegistrationAttempt, ParticipantCalculations, calculationPlanDigest, calculationInlineCommand, calculationSavedBasis, verifyCalculationPlanSupport,
   type CalculationOwners, type CalculationPlan, type CalculationOriginal, type CalculationTarget, type CalculationDemonstrationWitness } from './participant-calculations.js'
 import { ParticipantOperationCustody } from './participant-results.js'
 import { createParticipantCalculationStop } from './participant-runtime.js'
@@ -300,8 +300,53 @@ test('registration refreshes current authority at final publication after materi
     f.authorize(false)
     return { state: 'supported', planDigest: calculationPlanDigest(plan), evidence: {} }
   }
-  await assert.rejects(f.store.register('register-one', caller, f.plan), /not_authorized/)
+  const attempt = new CalculationRegistrationAttempt()
+  await assert.rejects(f.store.register('register-one', caller, f.plan, attempt), /not_authorized/)
+  assert.equal(attempt.stage, 'publication_admission')
+  assert.equal(attempt.effect, 'none')
   assert.equal(await f.store.read(caller.executionId, f.plan.calculationId), null)
+})
+
+test('registration distinguishes a failed private write from a lost publication result', async t => {
+  const f = await fixture(t)
+  const open = fs.promises.open.bind(fs.promises)
+  const prepare = t.mock.method(fs.promises, 'open', async (...args: Parameters<typeof fs.promises.open>) => {
+    if (args[1] === 'wx' && String(args[0]).endsWith('.tmp')) throw Error('private write interrupted')
+    return open(...args)
+  })
+  const beforeRename = new CalculationRegistrationAttempt()
+  await assert.rejects(f.store.register('first', caller, f.plan, beforeRename), /private write interrupted/)
+  assert.equal(beforeRename.stage, 'publication')
+  assert.equal(beforeRename.effect, 'none')
+  assert.equal(await f.store.read(caller.executionId, f.plan.calculationId), null)
+  prepare.mock.restore()
+
+  const rename = fs.promises.rename.bind(fs.promises)
+  const lost = t.mock.method(fs.promises, 'rename', async (...args: Parameters<typeof fs.promises.rename>) => {
+    await rename(...args)
+    throw new Error('reply lost after rename')
+  })
+  const duringRename = new CalculationRegistrationAttempt()
+  await assert.rejects(f.store.register('second', caller, f.plan, duringRename), /reply lost after rename/)
+  lost.mock.restore()
+  assert.equal(duringRename.stage, 'publication')
+  assert.equal(duringRename.effect, 'unconfirmed')
+  assert.equal(duringRename.failure('second', Error('private path')).status, 'not_confirmed')
+  assert.equal((await f.store.read(caller.executionId, f.plan.calculationId))?.registrationOperationId, 'second')
+})
+
+test('registration preserves confirmed publication when later owner handling fails', async t => {
+  const f = await fixture(t)
+  const publish = f.owners.publishRegistration
+  f.owners.publishRegistration = async (actor, action, write) => {
+    await publish(actor, action, write)
+    throw new Error('postpublication failure')
+  }
+  const attempt = new CalculationRegistrationAttempt()
+  await assert.rejects(f.store.register('exact-registration', caller, f.plan, attempt), /postpublication failure/)
+  assert.equal(attempt.effect, 'registered')
+  assert.equal(attempt.failure('exact-registration', Error('private detail')).status, 'registered_with_error')
+  assert.equal((await f.store.read(caller.executionId, f.plan.calculationId))?.registrationOperationId, 'exact-registration')
 })
 
 test('leader exit alone cannot resolve the pause; final completion is preserved instead of resumed', async t => {
