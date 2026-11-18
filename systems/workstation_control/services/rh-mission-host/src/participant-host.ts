@@ -296,8 +296,9 @@ export class ParticipantMissionHost {
     boundaryClosed: boolean; originalCustodyParked: boolean;
   }>()
   private readonly nativeChanged = new Set<string>()
-  /** Only holds this Host introduced for original helper retirement reconciliation. */
-  private readonly helperRetirementHolds = new Set<string>()
+  /** Pending retirement survives an ordinary poll without a native notification.
+   * Only an admission hold introduced here may be released here. */
+  private readonly helperRetirementsPending = new Map<string, 'owned' | 'preexisting'>()
   private readonly nativeCloseProofs = new Map<string, { basis: Omit<ParticipantClosedNativeCustody, 'closedAt'>;
     helpers: Array<Omit<ParticipantClosedNativeCustody, 'closedAt'>>; completed: ParticipantClosedNativeCustody | null }>()
   private readonly calculationRegistrationHolds = new Map<string, Set<string>>()
@@ -427,6 +428,7 @@ export class ParticipantMissionHost {
         const native = await boundary.readManagedParticipantState(execution.nativeThreadId!)
         if (native.freshness === 'fresh' && native.lifecycle === 'active'
             && !this.requireControl().blocked() && !this.stopping && ['continue', 'prepare'].includes(this.disposition(execution))
+            && this.helperRetirementsPending.get(execution.executionId) !== 'owned'
             && !this.directionBlocks(execution) && !this.calculationRegistrationHolds.has(execution.executionId)) {
           await boundary.releaseManagedParticipant(execution.nativeThreadId!)
         }
@@ -938,7 +940,7 @@ export class ParticipantMissionHost {
       },
     })
     this.boundaries.set(execution.executionId, boundary)
-    this.helperRetirementHolds.delete(execution.executionId)
+    this.helperRetirementsPending.delete(execution.executionId)
     this.modelPolicyRebindings.delete(execution.executionId)
     let boundaryStarted = false
     let preparationStage = 'request_binding'
@@ -1412,6 +1414,7 @@ export class ParticipantMissionHost {
         if (native.freshness !== 'fresh') return
         if (!this.requireControl().blocked() && !this.stopping
             && !this.directionBlocks(execution, record.operation_id) && !this.calculationRegistrationHolds.has(id)
+            && this.helperRetirementsPending.get(id) !== 'owned'
             && native.lifecycle === 'active') await boundary.releaseManagedParticipant(execution.nativeThreadId)
         // A scope-suspended participant receives the noncognitive owner notice
         // while held. Its ordinary resume follows after this direction settles;
@@ -1453,6 +1456,7 @@ export class ParticipantMissionHost {
           const native = await boundary.readManagedParticipantState(execution.nativeThreadId)
           if (native.freshness !== 'fresh') return
           if (native.lifecycle === 'active' && !this.requireControl().blocked() && !this.stopping
+              && this.helperRetirementsPending.get(id) !== 'owned'
               && !this.directionBlocks(execution, record.operation_id) && !this.calculationRegistrationHolds.has(id)) {
             await boundary.releaseManagedParticipant(execution.nativeThreadId)
           }
@@ -1816,6 +1820,42 @@ export class ParticipantMissionHost {
     return participant.status === 'preparing' ? 'prepare' : 'continue'
   }
 
+  private async settleHelperRetirement(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
+    actual: ManagedParticipantState): Promise<ManagedParticipantState | null> {
+    const id = execution.executionId
+    const pending = this.helperRetirementsPending.get(id)
+    const control = actual.control
+    if (!boundary.retireManagedHelper || actual.freshness !== 'fresh' || control?.helpersCoverage !== 'current_family_incarnation'
+        || control.familyAdmittedTools !== 0 || control.familyActiveInference !== 0 || control.familyActiveOwnerOperations !== 0) {
+      return pending ? null : actual
+    }
+    if (!pending && !actual.internalHelpers?.some(helper => helper.internalHelperClosed || (helper.activeTurnId === null
+        && helper.latestTurn !== null && ['completed', 'failed', 'interrupted'].includes(helper.latestTurn.status)))) return actual
+
+    const ownership = pending ?? (control.held ? 'preexisting' : 'owned')
+    this.helperRetirementsPending.set(id, ownership)
+    const retirement = await this.helperRetirement.reconcile(id)
+    let held = await boundary.readManagedParticipantState(actual.threadId)
+    if (retirement.releaseBlocked === true) {
+      await this.updateExecution(id, { lastNativeState: { ...operationalNativeReadback(held), helper_retirement: retirement } })
+      return null
+    }
+    if (held.freshness !== 'fresh' || !held.control || held.control.custodyId !== control.custodyId) return null
+    if (ownership === 'owned' && held.control.held && held.lifecycle === 'active') {
+      const current = this.lookupExecution(id)!
+      if (this.stopping || this.closing || this.requireControl().blocked() || this.directionBlocks(current)
+          || this.calculationRegistrationHolds.has(id) || this.disposition(current) !== 'continue'
+          || this.boundaries.get(id) !== boundary || current.nativeCustodyId !== held.control.custodyId) return null
+      await boundary.releaseManagedParticipant(held.threadId)
+      held = await boundary.readManagedParticipantState(held.threadId)
+    }
+    // A parked participant's ordinary resume owns activation. A preexisting
+    // native hold remains with its original owner.
+    this.helperRetirementsPending.delete(id)
+    if (execution.lastNativeState?.helper_retirement) await this.updateExecution(id, { lastNativeState: operationalNativeReadback(held) })
+    return held
+  }
+
   private async reconcileExecution(execution: ParticipantExecutionRecord): Promise<void> {
     if (execution.phase === 'dispatch_prepared') {
       if (this.requireControl().blocked()) return
@@ -1862,35 +1902,12 @@ export class ParticipantMissionHost {
     if (!boundary) {
       if (execution.phase === 'completed') return
       await this.startExecution(execution, true)
-    } else if (execution.phase === 'suspended' || execution.phase === 'suspending') {
+    } else if ((execution.phase === 'suspended' || execution.phase === 'suspending') && !this.helperRetirementsPending.has(execution.executionId)) {
       await this.resumeExistingExecution(execution, boundary)
-    } else if (this.nativeChanged.delete(execution.executionId)) {
-      let actual = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'native state identity'))
-      if (boundary.retireManagedHelper && actual.control?.helpersCoverage === 'current_family_incarnation'
-          && actual.internalHelpers?.some(helper => helper.internalHelperClosed || (helper.activeTurnId === null
-            && helper.latestTurn !== null && ['completed', 'failed', 'interrupted'].includes(helper.latestTurn.status)))
-          && (actual.control.familyAdmittedTools ?? 0) === 0 && (actual.control.familyActiveInference ?? 0) === 0
-          && (actual.control.familyActiveOwnerOperations ?? 0) === 0) {
-        const wasHeld = actual.control.held
-        if (!wasHeld) this.helperRetirementHolds.add(execution.executionId)
-        const retirement = await this.helperRetirement.reconcile(execution.executionId)
-        if (retirement.releaseBlocked === true) this.nativeChanged.add(execution.executionId)
-        const current = this.lookupExecution(execution.executionId)!
-        if (retirement.releaseBlocked !== true && this.helperRetirementHolds.has(execution.executionId)
-            && !this.stopping && !this.requireControl().blocked() && !this.directionBlocks(current)
-            && !this.calculationRegistrationHolds.has(current.executionId) && this.disposition(current) === 'continue') {
-          const held = await boundary.readManagedParticipantState(text(current.nativeThreadId, 'retirement parent identity'))
-          if (held.freshness === 'fresh' && held.lifecycle === 'active') {
-            await boundary.releaseManagedParticipant(held.threadId)
-            this.helperRetirementHolds.delete(execution.executionId)
-          }
-        }
-        actual = await boundary.readManagedParticipantState(text(current.nativeThreadId, 'retirement parent identity'))
-        if (retirement.releaseBlocked === true) {
-          await this.updateExecution(execution.executionId, { lastNativeState: { ...operationalNativeReadback(actual), helper_retirement: retirement } })
-          return
-        }
-      }
+    } else if (this.nativeChanged.delete(execution.executionId) || this.helperRetirementsPending.has(execution.executionId)) {
+      const before = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'native state identity'))
+      const actual = await this.settleHelperRetirement(execution, boundary, before)
+      if (!actual) return
       if (await this.recordNativeCompletion(execution, actual)) return
       if (actual.freshness === 'fresh' && nativeCompletionHasWork(actual) && execution.phase === 'completed') {
         await this.updateExecution(execution.executionId, { phase: 'running', lastNativeState: operationalNativeReadback(actual) })

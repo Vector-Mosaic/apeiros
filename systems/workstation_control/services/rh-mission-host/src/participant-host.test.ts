@@ -455,10 +455,117 @@ test('Host schedules interrupted and failed helpers through existing retirement 
       assert.deepEqual(retirements, ['root'])
       assert.equal(h.live.get('root')!.control!.held, true)
       assert.equal(h.calls.some(call => call.operation === 'release-native'), false)
-      assert.equal(owner.nativeChanged.has('root'), true, 'pending original output lost its continuation')
       assert.equal(h.host.lookupExecution('root')!.lastNativeState?.helper_retirement !== undefined, true)
     } finally { await h.cleanup() }
   })
+})
+
+test('Host settles a silently drained helper family and releases only its own unrestricted hold', async context => {
+  for (const scenario of ['continue', 'pause during read', 'direction during read', 'previously held'] as const) {
+    await context.test(scenario, async () => {
+      let paused = false
+      const h = await harness(undefined, undefined, () => paused)
+      try {
+        await h.add('root', 'investigation-A', 'executive')
+        await h.add('director', 'mission.role1', 'role1')
+        await h.host.initialize()
+        const owner = h.host as unknown as {
+          startExecution(execution: ParticipantExecutionRecord, recovery: boolean): Promise<void>
+          reconcileExecution(execution: ParticipantExecutionRecord): Promise<void>
+          directions: ParticipantDirectionCustody
+          pendingDirections: Map<string, ParticipantDirectionRecord>
+        }
+        const execution = () => h.host.lookupExecution('root')!
+        await owner.startExecution(execution(), true)
+        const native = h.host.boundaryForExecution('root')!
+        const root = h.live.get('root')!
+        let held = scenario === 'previously held', firstHold = true, activeInference = 0, waitingInference = 0
+        let retirementId: string | null = null, releases = 0
+        const helperState = (): ManagedParticipantState => ({ ...root, threadId: 'thread-helper', mode: 'turn',
+          goal: null, activeTurnId: null, internalHelperParentThreadId: root.threadId,
+          internalHelperClosed: retirementId !== null, latestTurn: { id: 'helper-turn', status: 'completed' },
+          control: { ...root.control!, held, custodyId: 'custody-helper' } })
+        const rootState = (): ManagedParticipantState => ({ ...root, internalHelpers: [helperState()],
+          control: { ...root.control!, held, helpersCoverage: 'current_family_incarnation', helperGeneration: retirementId ? 2 : 1,
+            helperMembers: [{ threadId: 'thread-helper', parentThreadId: root.threadId, custodyId: 'custody-helper',
+              ...(retirementId ? { closed: true, retirementOperationId: retirementId, finalCommandSequence: 0 } : {}) }],
+            activeInference, waitingInference, familyActiveInference: activeInference, familyWaitingInference: waitingInference,
+            familyActiveOwnerOperations: 0, familyAdmittedTools: 0 } })
+        const target = { operation_id: 'direction-arriving-during-retirement', operation: 'revise_investigation',
+          input: { investigation_id: 'investigation-A', expected_revision: 1, expected_payload_digest: 'a'.repeat(64),
+            mandate: 'Review the changed premise.', reason: 'A new restriction affects the current investigation.' } }
+        let appliedRestriction = false
+        native.readManagedParticipantState = async threadId => {
+          if (threadId === 'thread-helper') return helperState()
+          assert.equal(threadId, root.threadId)
+          const snapshot = rootState()
+          // The last native read is asynchronous. A valid snapshot of held family
+          // custody can return after an independent restriction takes effect.
+          if (!appliedRestriction && execution().nativeHelpers?.['thread-helper']?.closedNativeCustodies['custody-helper']) {
+            if (scenario === 'pause during read') {
+              await Promise.resolve()
+              paused = true
+              appliedRestriction = true
+            } else if (scenario === 'direction during read') {
+              await owner.directions.admit(target, { participantId: 'participant-director', executionId: 'director', nativeThreadId: 'thread-director' })
+              const direction = await owner.directions.planned(target.operation_id, { execution_ids: ['root'],
+                preflight: { affected_targets: [{ kind: 'responsibility', id: 'investigation-A' }] } })
+              owner.pendingDirections.set(direction.operation_id, direction)
+              appliedRestriction = true
+            }
+          }
+          return snapshot
+        }
+        native.holdManagedParticipant = async () => {
+          // Inference was admitted between the initial family read and this hold.
+          if (firstHold && !held) activeInference = 1
+          held = true
+          firstHold = false
+          return rootState().control!
+        }
+        native.retireManagedHelper = async (threadId, request) => {
+          assert.equal(threadId, root.threadId)
+          assert.equal(held, true)
+          assert.equal(activeInference, 0)
+          assert.equal(retirementId, null, 'native retirement repeated')
+          assert.equal(request.helperThreadId, 'thread-helper')
+          assert.equal(request.expectedCustodyId, 'custody-helper')
+          retirementId = request.operationId
+          return { operationId: retirementId, threadId: request.helperThreadId, parentThreadId: threadId,
+            custodyId: request.expectedCustodyId, finalCommandSequence: 0, closed: true, state: 'closed' }
+        }
+        native.readManagedHelperRetirement = async () => { throw new Error('the original native receipt was acknowledged') }
+        native.releaseManagedParticipant = async () => {
+          assert.equal(held, true)
+          releases++
+          held = false
+          waitingInference = 0
+          return rootState().control!
+        }
+        const reconcile = () => owner.reconcileExecution(execution())
+        // One real callback schedules examination. Subsequent calls are the same
+        // reconciliation invoked by ordinary Host ticks without any native event.
+        h.callbacks.get('root')!.onParticipantInputOpportunity({ threadId: root.threadId, executionId: 'root', mode: 'goal' })
+        await reconcile()
+        if (scenario !== 'previously held') {
+          assert.equal(held, true)
+          assert.equal(activeInference, 1)
+          await reconcile()
+          assert.equal(retirementId, null)
+          assert.equal(releases, 0)
+          activeInference = 0
+          waitingInference = 1
+          await reconcile()
+        }
+        assert.ok(execution().nativeHelpers?.['thread-helper']?.closedNativeCustodies['custody-helper'],
+          'ordinary Host reconciliation must finish the original helper closure after the family drains')
+        assert.equal(appliedRestriction, scenario === 'pause during read' || scenario === 'direction during read')
+        if (scenario === 'continue') await reconcile()
+        assert.equal(releases, scenario === 'continue' ? 1 : 0)
+        assert.equal(held, scenario !== 'continue')
+      } finally { await h.cleanup() }
+    })
+  }
 })
 
 test('Host release delivers complete current instructions and assignment to the held family and blocks unconfirmed application', async () => {
