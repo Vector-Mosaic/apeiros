@@ -263,6 +263,20 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
 
+test('live allowance selects the attached participant connection and never materializes a parked family', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.add('root', 'mission.role1', 'role1')
+  assert.equal(h.host.attachedAccountBoundary(), null)
+  await h.host.initialize()
+  assert.equal(h.host.attachedAccountBoundary(), null)
+  const owner = h.host as unknown as { startExecution(execution: ParticipantExecutionRecord, recovery: boolean): Promise<void> }
+  await owner.startExecution(h.host.lookupExecution('root')!, true)
+  const serving = h.host.boundaryForExecution('root')
+  assert.ok(serving)
+  assert.equal(h.host.attachedAccountBoundary(), serving)
+})
+
 test('cold organization reconciles an offline holder change once; repeated or stale reads never enqueue correspondence', async t => {
   const h = await harness()
   t.after(() => h.cleanup())
@@ -1456,7 +1470,8 @@ test('overlapping stop reports share admitted Core writes and cannot revive a la
     binding: { mission_id: 'mission', release_sha: 'a'.repeat(40), workspace_root: h.directory }, accountBinding: 'fixture-account',
     owners: { stop: async () => ({ state: 'completed', result: {} }), prepareResume: async () => ({ ready: true, result: {} }),
       prepareRecoverySource: async () => ({ state: 'completed', result: {} }), reconcileOperation: async () => ({ state: 'unknown', result: {} }),
-      readCapacity: async () => { throw new Error('capacity is outside this fixture') } } })
+      readCapacity: async () => { throw new Error('capacity is outside this fixture') },
+      readAllowance: async () => { throw new Error('allowance is outside this fixture') } } })
   try {
     await h.add('root', 'mission.role1', 'role1')
     await h.add('executive', 'investigation-A', 'executive')

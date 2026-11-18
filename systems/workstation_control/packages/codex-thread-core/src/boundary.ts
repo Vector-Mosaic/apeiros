@@ -5023,10 +5023,19 @@ export class CodexAppServerBoundary
     return { data: result.data, nextCursor: result.nextCursor ?? null, backwardsCursor: result.backwardsCursor ?? null }
   }
 
-  async readCapacity(signal?: AbortSignal): Promise<ManagedCapacityObservation> {
-    await this.ensureReady(signal)
-    const reply = await this.request('account/rateLimits/read', {}, signal, 'managed account capacity')
-    return projectManagedCapacity(extractResult(reply), new Date().toISOString())
+  async readCapacity(signal?: AbortSignal, options?: { liveAllowance: true }): Promise<ManagedCapacityObservation> {
+    // Monitoring may use an existing native transport only. request() rejects
+    // closed transports without starting/restarting a participant process.
+    if (!options?.liveAllowance) await this.ensureReady(signal)
+    let signedInEmail: string | null = null
+    if (options?.liveAllowance) {
+      const identity = extractResult(await this.request('account/read', { refreshToken: false }, signal, 'managed account identity'))
+      if (identity?.account?.type === 'chatgpt' && typeof identity.account.email === 'string') signedInEmail = identity.account.email
+    }
+    const params = options?.liveAllowance ? { excludeResetCreditDetails: true } : {}
+    const reply = await this.request('account/rateLimits/read', params, signal, 'managed account capacity')
+    const observed = projectManagedCapacity(extractResult(reply), new Date().toISOString())
+    return options?.liveAllowance ? { ...observed, signedInEmail } : observed
   }
 
   private async nativeManagedControl(managed: ManagedParticipantRecord, action: 'bind' | 'hold' | 'release' | 'read' | 'recover_helpers', signal?: AbortSignal): Promise<ManagedParticipantControl> {

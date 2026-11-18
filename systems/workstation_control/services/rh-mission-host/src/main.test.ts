@@ -47,7 +47,7 @@ test('startup owns runtime before account and sandbox checks, and releases on ei
         if (name === failureAt) throw failure
       }
       const pending = acquireMissionStartupLock(config, true, {
-        account: () => enter('account'), sandbox: async () => enter('sandbox'),
+        account: () => { enter('account'); return null }, sandbox: async () => enter('sandbox'),
       })
       if (failureAt === null) {
         const lock = await pending
@@ -63,7 +63,7 @@ test('startup owns runtime before account and sandbox checks, and releases on ei
       assert.equal(fs.existsSync(config.lockPath), false)
     }
     const lock = await acquireMissionStartupLock(config, false, {
-      account: () => assert.equal(fs.existsSync(config.lockPath), true),
+      account: () => { assert.equal(fs.existsSync(config.lockPath), true); return null },
       sandbox: async () => assert.fail('stopped reconciliation ran the startup probe'),
     })
     await lock.release()

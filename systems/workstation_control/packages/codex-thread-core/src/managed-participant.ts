@@ -313,7 +313,10 @@ export type ManagedCapacityBucket = Readonly<{
 export type ManagedCapacityObservation = Readonly<{
   observedAt: string
   accountId: string | null
+  /** Available only when the observer requested the signed-in identity on this same connection. */
+  signedInEmail?: string | null
   buckets: readonly ManagedCapacityBucket[]
+  resetCreditCount?: number | null
   /** Capacity readback is not a successful model invocation or an account change. */
   modelAcceptance: 'unverified'
 }>
@@ -330,7 +333,7 @@ export interface CodexManagedParticipantBoundary {
   listRetainedInternalHelperItems?(rootThreadId: string, threadId: string, request: ManagedParticipantRequest, page?: ManagedParticipantItemPageRequest, signal?: AbortSignal): Promise<ManagedParticipantItemPage>
   presentParticipantInput(threadId: string, input: ManagedParticipantInput, options?: ManagedParticipantInputOptions): Promise<ManagedParticipantInputResult>
   reconcileParticipantInput(threadId: string, deliveryId: string, cursor?: string | null, prepared?: ManagedParticipantPreparedInput): Promise<ManagedParticipantInputReconciliation>
-  readCapacity(signal?: AbortSignal): Promise<ManagedCapacityObservation>
+  readCapacity(signal?: AbortSignal, options?: { liveAllowance: true }): Promise<ManagedCapacityObservation>
   holdManagedParticipant(threadId: string): Promise<ManagedParticipantControl>
   releaseManagedParticipant(threadId: string): Promise<ManagedParticipantControl>
   retireManagedHelper?(threadId: string, request: ManagedParticipantHelperRetirementRequest): Promise<ManagedParticipantHelperRetirement>
@@ -406,5 +409,11 @@ export function projectManagedCapacity(value: unknown, observedAt: string): Mana
     }
   })
   if (result.accountId != null && (typeof result.accountId !== 'string' || result.accountId === '')) throw new Error('invalid native capacity account identity')
-  return { observedAt, accountId: result.accountId as string | null | undefined ?? null, buckets, modelAcceptance: 'unverified' }
+  // Banked resets are informational. An absent or unreadable count must not
+  // discard independently valid rate-limit windows used for quota recovery.
+  const resets = result.rateLimitResetCredits
+  const count = resets && typeof resets === 'object' && !Array.isArray(resets)
+    ? (resets as Record<string, unknown>).availableCount : null
+  const resetCreditCount = typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : null
+  return { observedAt, accountId: result.accountId as string | null | undefined ?? null, buckets, resetCreditCount, modelAcceptance: 'unverified' }
 }

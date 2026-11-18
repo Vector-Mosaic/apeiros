@@ -138,6 +138,7 @@ async function fixture(t: test.TestContext, keepProcesses = false, settledInput 
       async prepareRecoverySource() { throw new Error('cold recovery may not prepare a backup') },
       async reconcileOperation() { throw new Error('cold recovery must preserve the original pending pause') },
       async readCapacity() { throw new Error('cold recovery may not query the account') },
+      async readAllowance() { throw new Error('cold recovery may not query live allowance') },
     } })
   await control.execute({ operation: 'pause', operation_id: pauseId, binding: controlBinding,
     input: { reason: 'operator', detail: 'Preserve exact work while the stopped owners reconcile.' } })

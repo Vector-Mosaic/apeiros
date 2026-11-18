@@ -347,6 +347,17 @@ export class ParticipantMissionHost {
   executions(): ParticipantExecutionRecord[] { return Object.values(this.state.snapshot().executions) }
   boundaryForExecution(executionId: string): ParticipantNativeExecution | null { return this.boundaries.get(executionId) ?? null }
 
+  attachedAccountBoundary(): ParticipantNativeExecution | null {
+    if (!this.initialized || this.stopping || this.closing || this.boundaries.size === 0) return null
+    const executions = this.state.snapshot().executions
+    for (const [id, boundary] of this.boundaries) {
+      const execution = executions[id]
+      if (!this.starts.has(id) && execution?.nativeThreadId
+          && ['materialized', 'running', 'suspended'].includes(execution.phase)) return boundary
+    }
+    return null
+  }
+
   collectNativeCodeMode(executionId: string): Promise<JsonObject> { return this.nativeOutputs.collect(executionId) }
 
   nativeCodeModeCollections(executionId: string, after: string | null = null, pageSize = 64): JsonObject {
