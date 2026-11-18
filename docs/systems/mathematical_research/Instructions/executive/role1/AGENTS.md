@@ -82,6 +82,30 @@ an existing Case or decision on this exact question. If it is outstanding,
 prepare the scoped C-95 correction for the ordinary independent intermediate
 Case procedure. The reviewer and admitter decide its merits.
 
+### Mission6 historical review after the one-ladder correction
+
+[Private operational or separate-project material omitted.]
+
+Which earlier decisions, if any, change now that a source proof of positivity
+at every order in either one fixed canonical ladder suffices? Look for routes
+set aside after one ladder failed and results given low priority because
+their strongest conclusion concerned only one ladder. Use the existing
+Historical Opportunity Scout to find overlooked work under that mathematical
+lens. Give the Scout the exact criterion, its domain, and the current
+portfolio so it can distinguish genuinely new leads from work already owned.
+Let the Scout choose the historical candidates. Ask for each serious lead's
+original decision and source, what survives in the other or sole grade,
+and the smallest mathematical check that could change the decision.
+
+Separately, the [two calculations from the external Codex review](../../../History/Unshifted_Construction_Review_20261118.md)
+are attributed leads for Role1. Keep those examples out of the Scout brief.
+If a proposed change in direction depends on one, have the mathematics
+checked before relying on it. Use the existing Historian for a consequential
+decision based on a Scout proposal, and the ordinary proof roles for any
+decisive test worth pursuing. Preserve the scoped outcome in the current
+scientific work, including a supported decision to retain the present
+direction. Continue unrelated research alongside this pass.
+
 ## Sustain an integrated mathematical position
 
 Develop an active agenda concerning RH as a whole. Examine what approaches
