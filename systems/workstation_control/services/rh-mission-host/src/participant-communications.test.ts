@@ -12,6 +12,9 @@ import type { ParticipantRecoveryReference } from './participant-state.js'
 
 const caller: ParticipantCaller = { participantId: 'author', executionId: 'author-execution', nativeThreadId: 'author-thread' }
 const target = { kind: 'responsibility' as const, id: 'mission.role1' }
+const beforeOpportunity = { participantId: 'role1-before', executionId: 'before-execution', responsibilityId: target.id }
+const afterOpportunity = { participantId: 'role1-after', executionId: 'after-execution', responsibilityId: target.id }
+const successorOpportunity = { participantId: 'successor', executionId: 'successor-execution', responsibilityId: target.id }
 
 async function fixture(t: { after(fn: () => Promise<void>): void }) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'rh-participant-messages-'))
@@ -49,19 +52,117 @@ test('durable exact operation replay does not duplicate native input; changed bo
   assert.deepEqual(read.communication, result.communication)
 })
 
+test('95 pending messages across 58 recipients rebuild once and only matching opportunities spend owner reads', async t => {
+  const f = await fixture(t)
+  let reachable = false
+  const resolved: string[] = []
+  f.owners.resolve = async destination => {
+    resolved.push(destination.id)
+    return reachable ? { participantId: destination.id, executionId: `exec-${destination.id}`,
+      nativeThreadId: `thread-${destination.id}`, acceptsInput: true } : null
+  }
+  f.setOutcome({ state: 'unavailable' })
+  for (let i = 0; i < 95; i++) {
+    reachable = i >= 91
+    await f.instance.execute({ operation: 'send', operation_id: `pending-${i}`,
+      target: { kind: 'participant', id: `researcher-${i % 58}` }, body: `Retained result ${i}` }, caller)
+  }
+  assert.equal(f.calls.length, 4)
+  f.calls.length = 0
+  resolved.length = 0
+  f.setOutcome({ state: 'accepted' })
+
+  const open = fs.open.bind(fs)
+  let recordReads = 0
+  t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+    if (path.dirname(String(args[0])) === f.directory && /^communication\.[a-f0-9]{64}\.json$/.test(path.basename(String(args[0])))) recordReads++
+    return open(...args)
+  })
+  const restarted = new ParticipantCommunications(f.directory, f.owners)
+  const other = { participantId: 'other', executionId: 'exec-other', responsibilityId: null }
+  await restarted.onParticipantInputOpportunity(other)
+  assert.equal(recordReads, 95, 'cold startup loads each original once')
+  assert.deepEqual(resolved, [])
+  recordReads = 0
+  await Promise.all(Array.from({ length: 12 }, () => restarted.onParticipantInputOpportunity(other)))
+  assert.equal(recordReads, 0, 'unrelated warm opportunities open no communication records')
+  assert.deepEqual(resolved, [])
+
+  const selected = { participantId: 'researcher-0', executionId: 'exec-researcher-0', responsibilityId: null }
+  await Promise.all([restarted.onParticipantInputOpportunity(selected), restarted.onParticipantInputOpportunity(selected)])
+  assert.equal(recordReads, 2)
+  assert.deepEqual(resolved, ['researcher-0', 'researcher-0'])
+  assert.deepEqual(f.calls.map(call => JSON.parse(call.text).body).sort(), ['Retained result 0', 'Retained result 58'])
+
+  const send = (body: string) => restarted.execute({ operation: 'send', operation_id: body,
+    target: { kind: 'participant', id: 'other' }, body }, caller)
+  await Promise.all([restarted.onParticipantInputOpportunity(other), send('first new message'),
+    restarted.onParticipantInputOpportunity(selected), send('second new message')])
+  assert.deepEqual(resolved, ['researcher-0', 'researcher-0', 'other', 'other'])
+  assert.deepEqual(f.calls.slice(2).map(call => JSON.parse(call.text).body), ['first new message', 'second new message'])
+})
+
+test('opportunities select exact and governing targets in order and recheck the current execution', async t => {
+  const f = await fixture(t)
+  let reachable = false
+  const resolutions: string[] = []
+  f.owners.resolve = async destination => {
+    resolutions.push(destination.id)
+    return reachable ? { ...successorOpportunity, nativeThreadId: 'successor-thread', acceptsInput: true } : null
+  }
+  const direct = { kind: 'participant', id: successorOpportunity.participantId }
+  for (const [id, destination] of [['first', target], ['second', direct], ['third', target]] as const) {
+    await f.instance.execute({ operation: 'send', operation_id: id, target: destination, body: id }, caller)
+  }
+  reachable = true
+  resolutions.length = 0
+  await f.instance.onParticipantInputOpportunity({ ...beforeOpportunity, responsibilityId: null })
+  assert.deepEqual(resolutions, [], 'an attached researcher does not use the executive responsibility channel')
+  await f.instance.onParticipantInputOpportunity(beforeOpportunity)
+  assert.deepEqual(resolutions, [target.id, target.id])
+  assert.equal(f.calls.length, 0, 'the former holder cannot trigger presentation to its successor')
+  resolutions.length = 0
+  await f.instance.onParticipantInputOpportunity(successorOpportunity)
+  assert.deepEqual(resolutions, [target.id, direct.id, target.id])
+  assert.deepEqual(f.calls.map(call => JSON.parse(call.text).body), ['first', 'second', 'third'])
+})
+
 test('unknown native reply is reconciled, never replayed on absence', async (t) => {
   const f = await fixture(t)
   f.setOutcome({ state: 'uncertain', reason: 'reply_lost' })
   await f.instance.execute({ operation: 'send', operation_id: 'uncertain', target, body: 'Inspect the original derivation.' }, caller)
   const restarted = new ParticipantCommunications(f.directory, f.owners)
-  await restarted.onParticipantInputOpportunity('before-execution')
+  await restarted.onParticipantInputOpportunity(beforeOpportunity)
   assert.equal(f.calls.length, 1)
   assert.equal(f.reconciles(), 1)
   f.setReconcile({ state: 'accepted', nativeInputId: f.calls[0].deliveryId })
-  await restarted.onParticipantInputOpportunity('before-execution')
-  await restarted.onParticipantInputOpportunity('before-execution')
+  await restarted.onParticipantInputOpportunity(beforeOpportunity)
+  await restarted.onParticipantInputOpportunity(beforeOpportunity)
   assert.equal(f.calls.length, 1)
   assert.equal(f.reconciles(), 2)
+})
+
+test('a carried message with two uncertain attempts settles only the original execution selected', async t => {
+  const f = await fixture(t)
+  f.setOutcome({ state: 'uncertain' })
+  const sent = await f.instance.execute({ operation: 'send', operation_id: 'carried', target,
+    body: 'The original input still needs reconciliation.', attention: 'next_input' }, caller)
+  f.setCurrent({ ...successorOpportunity, nativeThreadId: 'successor-thread', acceptsInput: true })
+  await f.instance.onResponsibilityChanged(target.id)
+  assert.equal(f.calls.length, 2)
+  const recovered: string[] = []
+  f.owners.reconcile = async original => { recovered.push(original.executionId); return { state: 'accepted' } }
+  const restarted = new ParticipantCommunications(f.directory, f.owners)
+  await restarted.reconcileExecutionDeliveries('unrelated-execution')
+  await restarted.reconcileExecutionDeliveries(beforeOpportunity.executionId)
+  await restarted.reconcileExecutionDeliveries(beforeOpportunity.executionId)
+  assert.deepEqual(recovered, [beforeOpportunity.executionId])
+  await restarted.onParticipantInputOpportunity(successorOpportunity)
+  assert.deepEqual(recovered, [beforeOpportunity.executionId, successorOpportunity.executionId])
+  assert.equal(f.calls.length, 2, 'reconciliation of either execution never re-presents an accepted input')
+  const message = sent.communication as ParticipantCommunication
+  const final = (await restarted.execute({ operation: 'read', message_id: message.message_id }, caller)).communication as ParticipantCommunication
+  assert.deepEqual(final.deliveries.map(attempt => participantEffectiveInputOutcome(attempt).state), ['accepted', 'accepted'])
 })
 
 test('held native input preparation is durable before append and survives a missing append reply', async t => {
@@ -93,8 +194,8 @@ test('held native input preparation is durable before append and survives a miss
     return { state: 'accepted', nativeInputId: locator.nativeItemId, deliveryId }
   }
   const restarted = new ParticipantCommunications(f.directory, f.owners)
-  await restarted.onParticipantInputOpportunity('before-execution')
-  await restarted.onParticipantInputOpportunity('before-execution')
+  await restarted.onParticipantInputOpportunity(beforeOpportunity)
+  await restarted.onParticipantInputOpportunity(beforeOpportunity)
   assert.equal(presentations, 1, 'recovery reads the exact original instead of appending the correction twice')
 })
 
@@ -117,7 +218,7 @@ test('pause and changed responsibility do not block original input recovery or a
   }
   const restarted = new ParticipantCommunications(f.directory, f.owners)
   await restarted.reconcileExecutionDeliveries('before-execution')
-  await restarted.onParticipantInputOpportunity('successor-execution')
+  await restarted.onParticipantInputOpportunity(successorOpportunity)
   assert.equal(reconciled, 1)
   assert.equal(f.calls.length, 1, 'original reconciliation under pause cannot present new input to either execution')
   const recovered = (await restarted.execute({ operation: 'read', message_id: message.message_id }, caller)).communication as {
@@ -163,7 +264,7 @@ test('ordinary accepted correspondence stays retained without perpetual successo
   assert.ok((await f.instance.execute({ operation: 'list', target }, caller)).communications)
   const message = result.communication as { message_id: string }
   await f.instance.execute({ operation: 'attention_note', message_id: message.message_id, text: 'Please retain this unresolved question in succession.', carry_forward: true }, caller)
-  await f.instance.onParticipantInputOpportunity('after-execution')
+  await f.instance.onParticipantInputOpportunity(afterOpportunity)
   assert.equal(f.calls.length, 2)
 })
 
@@ -183,7 +284,7 @@ test('known not-submitted delivery can proceed at a later supported input opport
   f.setOutcome({ state: 'unavailable', reason: 'native_input_not_submitted' })
   await f.instance.execute({ operation: 'send', operation_id: 'busy-input', target, body: 'Await a supported input boundary.' }, caller)
   f.setOutcome({ state: 'accepted' })
-  await f.instance.onParticipantInputOpportunity('before-execution')
+  await f.instance.onParticipantInputOpportunity(beforeOpportunity)
   assert.equal(f.calls.length, 2)
   assert.equal(f.calls[0].deliveryId, f.calls[1].deliveryId)
 })
@@ -197,8 +298,8 @@ test('timely predecessor acceptance does not lose delivery to a temporarily rest
   assert.equal(f.calls.length, 1)
   const restarted = new ParticipantCommunications(f.directory, f.owners)
   f.setCurrent({ participantId: 'successor', executionId: 'successor-execution', nativeThreadId: 'successor-thread', acceptsInput: true })
-  await restarted.onParticipantInputOpportunity('successor-execution')
-  await restarted.onParticipantInputOpportunity('successor-execution')
+  await restarted.onParticipantInputOpportunity(successorOpportunity)
+  await restarted.onParticipantInputOpportunity(successorOpportunity)
   assert.equal(f.calls.length, 2)
   assert.equal(f.calls[1].recipient.participantId, 'successor')
 })
@@ -329,14 +430,14 @@ test('stopped negative preparation preserves its uncertain original and only a l
   await restarted.reconcileStoppedPreparation(exact)
   assert.equal(await fs.readFile(filename, 'utf8'), published, 'exact restart replay does not republish the retained attempt')
   await restarted.reconcileExecutionDeliveries(originalAttempt.target.executionId)
-  await restarted.onParticipantInputOpportunity(originalAttempt.target.executionId)
+  await restarted.onParticipantInputOpportunity({ ...originalAttempt.target, responsibilityId: target.id })
   assert.equal(f.calls.length, 1, 'a restricted participant remains restricted after recovery')
   assert.equal(f.reconciles(), 0, 'the settled original is never sent back to native reconciliation')
   f.setCurrent(originalAttempt.target)
   f.owners.present = present
   f.setOutcome({ state: 'accepted', nativeInputId: 'newly-admitted-input' })
-  await restarted.onParticipantInputOpportunity(originalAttempt.target.executionId)
-  await restarted.onParticipantInputOpportunity(originalAttempt.target.executionId)
+  await restarted.onParticipantInputOpportunity({ ...originalAttempt.target, responsibilityId: target.id })
+  await restarted.onParticipantInputOpportunity({ ...originalAttempt.target, responsibilityId: target.id })
   assert.equal(f.calls.length, 2)
   assert.equal(f.calls[1]!.deliveryId, originalAttempt.delivery_id, 'ordinary retry retains the message and recipient identity')
   const final = (await restarted.execute({ operation: 'read', message_id: original.message_id }, caller)).communication as ParticipantCommunication
@@ -427,7 +528,7 @@ test('unknown original reconciliation preserves exact uncertainty and a restrict
   const restarted = new ParticipantCommunications(f.directory, f.owners)
   await restarted.reconcileExecutionDeliveries('before-execution')
   assert.equal(await fs.readFile(filename, 'utf8'), before, 'a failed evidence read cannot replace the original retained uncertainty')
-  await restarted.onParticipantInputOpportunity('successor-execution')
+  await restarted.onParticipantInputOpportunity(successorOpportunity)
   const retained = JSON.parse(await fs.readFile(filename, 'utf8')) as ParticipantCommunication
   assert.deepEqual(retained.deliveries, original.deliveries)
   assert.equal(retained.awaiting_current_recipient, true)
@@ -497,8 +598,8 @@ for (const recoveryPath of ['execution reconciliation', 'owner event re-entry'] 
     assert.equal(f.reconciles(), 1)
     f.setOutcome({ state: 'accepted', nativeInputId: 'later-input' })
     const resumed = new ParticipantCommunications(f.directory, f.owners)
-    await resumed.onParticipantInputOpportunity('before-execution')
-    await resumed.onParticipantInputOpportunity('before-execution')
+    await resumed.onParticipantInputOpportunity(beforeOpportunity)
+    await resumed.onParticipantInputOpportunity(beforeOpportunity)
     assert.equal(f.calls.length, 2)
     assert.equal(f.reconciles(), 1, 'the durable known-unavailable outcome does not need another original read')
     const final = JSON.parse(await fs.readFile(filename, 'utf8')) as ParticipantCommunication

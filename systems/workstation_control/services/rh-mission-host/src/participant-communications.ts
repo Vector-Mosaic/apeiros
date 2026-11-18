@@ -12,6 +12,13 @@ export interface ParticipantCaller {
 }
 
 export type ParticipantTarget = { kind: 'participant' | 'responsibility'; id: string }
+/** Only a responsibility holder's execution can receive responsibility-addressed input.
+ * An assignment still receives its own participant-addressed correspondence. */
+export interface ParticipantInputOpportunity {
+  executionId: string
+  participantId: string
+  responsibilityId: string | null
+}
 export interface ParticipantDeliveryTarget {
   participantId: string
   executionId: string
@@ -251,13 +258,37 @@ export function participantCommunicationUsage(): Record<string, unknown> {
   }
 }
 
+/** Each group preserves pending insertion order, including across a recipient's two target kinds. */
+class CommunicationIndex {
+  private readonly groups = new Map<string, Map<string, number>>()
+  private nextOrder = 0
+
+  update(key: string, id: string, include: boolean): void {
+    let entries = this.groups.get(key)
+    if (include) {
+      if (!entries) { entries = new Map(); this.groups.set(key, entries) }
+      if (!entries.has(id)) entries.set(id, this.nextOrder++)
+    } else if (entries?.delete(id) && entries.size === 0) {
+      this.groups.delete(key)
+    }
+  }
+
+  ids(key: string, otherKey?: string): string[] {
+    const first = this.groups.get(key)
+    const second = otherKey === undefined ? undefined : this.groups.get(otherKey)
+    if (!first || !second) return [...((first ?? second)?.keys() ?? [])]
+    return [...first, ...second].sort((a, b) => a[1] - b[1]).map(([id]) => id)
+  }
+}
+
 /** Admission and delivery are serialized, but no model/tool execution is cancelled or awaited here. */
 export class ParticipantCommunications {
   private queue: Promise<void> = Promise.resolve()
   private readonly records: ParticipantRecordDirectory<ParticipantCommunication>
   private initialized = false
-  private readonly pending = new Set<string>()
-  private readonly continuing = new Map<string, Set<string>>()
+  private readonly pendingByTarget = new CommunicationIndex()
+  private readonly uncertainByExecution = new CommunicationIndex()
+  private readonly continuingByResponsibility = new CommunicationIndex()
   constructor(
     directory: string,
     private readonly owners: ParticipantCommunicationOwners,
@@ -282,19 +313,17 @@ export class ParticipantCommunications {
     const handling = message.attention_notes.at(-1)
     const carry = handling?.carry_forward !== false && (handling?.carry_forward === true || message.attention === 'next_input')
     const latest = message.deliveries.at(-1)
-    const pending = message.deliveries.some(delivery => participantEffectiveInputOutcome(delivery).state === 'uncertain')
+    const uncertain = new Set(message.deliveries.filter(delivery => participantEffectiveInputOutcome(delivery).state === 'uncertain')
+      .map(delivery => delivery.target.executionId))
+    for (const delivery of message.deliveries) {
+      const executionId = delivery.target.executionId
+      this.uncertainByExecution.update(executionId, message.message_id, uncertain.has(executionId))
+    }
+    const pending = uncertain.size > 0
       || (handling?.carry_forward !== false && (message.awaiting_current_recipient === true || !latest || participantEffectiveInputOutcome(latest).state !== 'accepted'))
-    if (pending) this.pending.add(message.message_id)
-    else this.pending.delete(message.message_id)
+    this.pendingByTarget.update(`${message.target.kind}:${message.target.id}`, message.message_id, pending)
     if (message.target.kind === 'responsibility') {
-      let ids = this.continuing.get(message.target.id)
-      if (carry || pending) {
-        if (!ids) { ids = new Set(); this.continuing.set(message.target.id, ids) }
-        ids.add(message.message_id)
-      } else {
-        ids?.delete(message.message_id)
-        if (ids?.size === 0) this.continuing.delete(message.target.id)
-      }
+      this.continuingByResponsibility.update(message.target.id, message.message_id, carry || pending)
     }
   }
 
@@ -399,8 +428,9 @@ export class ParticipantCommunications {
     })
   }
 
-  private async deliver(message: ParticipantCommunication, reconcileOriginal = true): Promise<void> {
+  private async deliver(message: ParticipantCommunication, opportunityExecutionId?: string): Promise<void> {
     const recipient = await this.owners.resolve(message.target)
+    if (opportunityExecutionId !== undefined && recipient?.executionId !== opportunityExecutionId) return
     if (message.attention_notes.at(-1)?.carry_forward === false) return
     const prior = recipient ? message.deliveries.filter((item) => item.target.executionId === recipient.executionId).at(-1) : undefined
     if (prior && participantEffectiveInputOutcome(prior).state === 'accepted') {
@@ -417,7 +447,7 @@ export class ParticipantCommunications {
       return
     }
     if (prior && participantEffectiveInputOutcome(prior).state === 'uncertain') {
-      if (!reconcileOriginal) return
+      if (opportunityExecutionId !== undefined) return
       const outcome = await this.owners.reconcile(prior.target, prior.delivery_id,
         prior.native_prepared === undefined ? undefined : { text: prior.presentation!, locator: prior.native_prepared })
       // Persist a known rejection as well as acceptance before a later opportunity
@@ -456,19 +486,21 @@ export class ParticipantCommunications {
    * attempt after responsibility moved. Pause and attention disposition cannot
    * erase that outcome or require fresh cognitive presentation to recover it. */
   async reconcileExecutionDeliveries(executionId: string): Promise<void> {
-    await this.serial(async () => {
-      for (const id of [...this.pending]) {
-        const message = await this.load(id)
-        let changed = false
-        for (const attempt of message.deliveries) {
-          if (attempt.target.executionId !== executionId || participantEffectiveInputOutcome(attempt).state !== 'uncertain') continue
-          const result = await this.owners.reconcile(attempt.target, attempt.delivery_id,
-            attempt.native_prepared === undefined ? undefined : { text: attempt.presentation!, locator: attempt.native_prepared })
-          if (result.state !== 'uncertain') { attempt.outcome = result; changed = true }
-        }
-        if (changed) await this.save(message)
+    await this.serial(() => this.reconcileOriginals(executionId))
+  }
+
+  private async reconcileOriginals(executionId: string): Promise<void> {
+    for (const id of this.uncertainByExecution.ids(executionId)) {
+      const message = await this.load(id)
+      let changed = false
+      for (const attempt of message.deliveries) {
+        if (attempt.target.executionId !== executionId || participantEffectiveInputOutcome(attempt).state !== 'uncertain') continue
+        const result = await this.owners.reconcile(attempt.target, attempt.delivery_id,
+          attempt.native_prepared === undefined ? undefined : { text: attempt.presentation!, locator: attempt.native_prepared })
+        if (result.state !== 'uncertain') { attempt.outcome = result; changed = true }
       }
-    })
+      if (changed) await this.save(message)
+    }
   }
 
   /** Called only by the stopped recovery owner after joining the actual negative PREPARE response.
@@ -535,20 +567,19 @@ export class ParticipantCommunications {
     return attempts
   }
 
-  async onParticipantInputOpportunity(executionId: string): Promise<void> {
-    await this.reconcileExecutionDeliveries(executionId)
+  async onParticipantInputOpportunity(opportunity: ParticipantInputOpportunity): Promise<void> {
     await this.serial(async () => {
-      for (const id of [...this.pending]) {
-        const message = await this.load(id)
-        const recipient = await this.owners.resolve(message.target)
-        if (recipient?.executionId === executionId) await this.deliver(message, false)
+      await this.reconcileOriginals(opportunity.executionId)
+      const responsibility = opportunity.responsibilityId === null ? undefined : `responsibility:${opportunity.responsibilityId}`
+      for (const id of this.pendingByTarget.ids(`participant:${opportunity.participantId}`, responsibility)) {
+        await this.deliver(await this.load(id), opportunity.executionId)
       }
     })
   }
 
   async onResponsibilityChanged(responsibilityId: string): Promise<void> {
     await this.serial(async () => {
-      for (const id of [...(this.continuing.get(responsibilityId) ?? [])]) {
+      for (const id of this.continuingByResponsibility.ids(responsibilityId)) {
         const message = await this.load(id)
         if (message.target.kind === 'responsibility' && message.target.id === responsibilityId) {
           // Preserve the pending transition before resolution. A temporarily

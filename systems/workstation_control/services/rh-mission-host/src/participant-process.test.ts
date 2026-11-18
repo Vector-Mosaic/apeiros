@@ -251,17 +251,31 @@ function initializeWorkspace(python: string, workspace: string, projectId: strin
     'from research_core.mission_interface import MissionInterface',
     'from research_core.mission_operation_contract import project_mission_host_model_projection',
     'from research_core.research_model import deep_thaw',
+    'from research_core.workspace_paths import WorkspacePaths,attest_current_principal',
+    'from research_core.workspace_schema import IdentityKind,TypedWorkspaceId',
+    'from research_core.workspace_store import WorkspaceStore',
     'from test_mission_interface_direct import _direct_genesis_fixture',
     'loaded=load_canonical_snapshot(repo,source_commit=sys.argv[5])',
     'assert loaded.ok and loaded.value is not None, loaded.failure',
     'seed=_direct_genesis_fixture(project_id=sys.argv[3],mission_id=sys.argv[4])',
-    "seed['mission']['execution_policy']['model']=sys.argv[6]",
-    'MissionInterface.initialize_from_owner(Path(sys.argv[2]),project_id=sys.argv[3],mission_id=sys.argv[4],canonical_snapshot=loaded.value,genesis_seed=seed,owner_command_id="participant-process.fixture.bootstrap")',
+    'owner=MissionInterface.initialize_from_owner(Path(sys.argv[2]),project_id=sys.argv[3],mission_id=sys.argv[4],canonical_snapshot=loaded.value,genesis_seed=seed,owner_command_id="participant-process.fixture.bootstrap")',
+    // Historical genesis and the current Host policy are separate real owner operations.
+    'store=WorkspaceStore.open(WorkspacePaths.from_root(owner.workspace_root),expected_project_id=owner.project_id)',
+    'metadata=store.read_metadata()',
+    'store.release_writer(store.reissue_writer_lease(attest_current_principal()),expected_project_commit=metadata["current_project_commit"],expected_root_digest=metadata["current_root_digest"],expected_canonical_authority_digest=metadata["canonical_authority_digest"])',
+    'metadata=store.read_metadata()',
+    'cut={key:metadata[key] for key in ("current_root_digest","transition_head_digest","canonical_authority_digest")}',
+    'cut["project_commit"]=metadata["current_project_commit"]',
+    'mission=store.get_head(TypedWorkspaceId(IdentityKind.MISSION,owner.mission_id))',
+    'selection=json.loads(sys.argv[6])',
+    'transition=owner.transition_model_policy_from_owner(expected_mission_revision=mission.reference.revision,expected_mission_payload_sha256=mission.payload_digest,expected_canonical_authority_digest=cut["canonical_authority_digest"],expected_store_cut=cut,target_selection=selection)',
+    'assert transition["target_selection"]==selection and transition["writer_lifecycle"]=="quiesced",transition',
     'projection=Path(sys.argv[7])',
     'projection.write_text(json.dumps(deep_thaw(project_mission_host_model_projection())),encoding="utf-8")',
     'projection.chmod(0o600)',
   ].join('\n')
-  const done = spawnSync(python, ['-X', 'utf8', '-c', source, SOURCE_ROOT, workspace, projectId, missionId, releaseSha, PINNED_MODEL, projectionPath], {
+  const selection = { model: PINNED_MODEL, reasoning_effort: PINNED_REASONING_EFFORT, helper_reasoning_effort: PINNED_REASONING_EFFORT }
+  const done = spawnSync(python, ['-X', 'utf8', '-c', source, SOURCE_ROOT, workspace, projectId, missionId, releaseSha, JSON.stringify(selection), projectionPath], {
     cwd: SOURCE_ROOT, encoding: 'utf8', windowsHide: true,
     env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
   })
@@ -375,6 +389,16 @@ async function fixture(context: test.TestContext, blockInitialization = false) {
     return last
   }
   const signalStop = () => { assert.ok(process.listenerCount('SIGTERM') > baselineSignals); process.emit('SIGTERM') }
+  const awaitPendingStop = (run: Running, stopId: string) => waitFor(async () => {
+    const read = object((await request('operation', { operation_id: stopId })).result)
+    assert.equal(read.status, 'found')
+    const record = object(read.operation)
+    assert.equal(object(record.request).operation_id, stopId)
+    // The Host writes suspending before its stop effect returns to the control owner.
+    if (record.state === 'prepared') return false
+    assert.equal(record.state, 'pending')
+    return true
+  }, 'the original control operation to record its pending stop', () => run.error)
   const finish = async (run: Running) => { await waitFor(() => run.done, 'process collection', () => run.error); await run.result; if (run.error) throw run.error }
   cleanup = async () => {
     native.settle()
@@ -388,7 +412,7 @@ async function fixture(context: test.TestContext, blockInitialization = false) {
     assert.equal(process.listenerCount('SIGTERM'), baselineSignals)
     await fs.promises.rm(root, { recursive: true, force: true })
   }
-  return { root, config, native, socketPath, proofPath, entered, release, binding, start, request, status, awaitStatus, signalStop, finish }
+  return { root, config, native, socketPath, proofPath, entered, release, binding, start, request, status, awaitStatus, awaitPendingStop, signalStop, finish }
 }
 
 function executions(status: JsonObject): JsonObject[] {
@@ -521,8 +545,7 @@ test('actual process bootstrap and stop retain the socket and lease through comm
   const pauses = object(waiting.state).pauses as JsonObject[]
   assert.equal(pauses.length, 1)
   const stopId = String(pauses[0]!.operation_id)
-  const pending = object(object((await h.request('operation', { operation_id: stopId })).result).operation)
-  assert.equal(pending.state, 'pending')
+  await h.awaitPendingStop(run, stopId)
   assert.equal(run.done, false)
   assert.equal(h.native.closed.length, 0)
   await missing(h.proofPath)
@@ -595,8 +618,7 @@ test('a complete Goal with an uncollected Code Mode result cannot become complet
   h.signalStop()
   const waiting = await h.awaitStatus(run, value => executions(value).some(item => item.phase === 'suspending'))
   const pauses = object(waiting.state).pauses as JsonObject[]
-  const pending = object(object((await h.request('operation', { operation_id: pauses[0]!.operation_id })).result).operation)
-  assert.equal(pending.state, 'pending')
+  await h.awaitPendingStop(run, String(pauses[0]!.operation_id))
   assert.equal(h.native.closed.length, 0)
   assert.equal(run.done, false)
   await missing(h.proofPath)

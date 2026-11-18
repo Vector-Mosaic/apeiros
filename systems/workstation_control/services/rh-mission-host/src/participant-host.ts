@@ -16,6 +16,7 @@ import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } fr
 import { MissionBridgeError } from './mission-bridge.js'
 import { missionLaunchContract, modelMissionCall, modelMissionUsage, requireMissionHostSnapshot } from './mission-host.js'
 import { planOpeningDelivery } from './opening-delivery.js'
+import type { ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { deliverParticipantRuntimePolicy } from './participant-runtime-policy.js'
@@ -70,7 +71,7 @@ export interface ParticipantOperationalControl {
 export interface ParticipantToolOwners {
   inspect(request: unknown, caller: ParticipantBinding): Promise<JsonObject>
   communicate(request: unknown, caller: ParticipantBinding): Promise<JsonObject>
-  inputOpportunity(executionId: string): Promise<void>
+  inputOpportunity(opportunity: ParticipantInputOpportunity): Promise<void>
   reconcileInput(executionId: string): Promise<void>
   responsibilityChanged(responsibilityId: string): Promise<void>
   organizationChanged(event: { operationId: string; operation: string; changes: unknown[] }): Promise<JsonObject[]>
@@ -843,7 +844,8 @@ export class ParticipantMissionHost {
     return activation
   }
 
-  private callbacks(executionId: string): ParticipantBoundaryCallbacks {
+  private callbacks({ executionId, participantId, responsibilityId, assignmentId }: ParticipantExecutionRecord): ParticipantBoundaryCallbacks {
+    const opportunity = { executionId, participantId, responsibilityId: assignmentId === null ? responsibilityId : null }
     return {
       onGoalEpochDiagnostic: event => { void this.diagnostic(executionId, event).catch(error => this.fail(error)) },
       onExecutionObservation: event => this.observer?.observe(event, executionId),
@@ -854,7 +856,7 @@ export class ParticipantMissionHost {
       onMissionFence: async context => { await this.updateExecution(executionId, { phase: 'unknown', failure: { reason: context.reason } }); this.fail(new Error('Participant boundary reported a shared Mission fence')) },
       onManagedParticipantIdentityMaterialized: identity => this.materialized(executionId, identity),
       onManagedParticipantBeforeRelease: identity => this.deliverCurrentRuntimePolicy(executionId, identity),
-      onParticipantInputOpportunity: () => { this.nativeChanged.add(executionId); void this.toolOwners?.inputOpportunity(executionId).catch(error => this.fail(error)); this.wake() },
+      onParticipantInputOpportunity: () => { this.nativeChanged.add(executionId); void this.toolOwners?.inputOpportunity(opportunity).catch(error => this.fail(error)); this.wake() },
     }
   }
 
@@ -926,7 +928,7 @@ export class ParticipantMissionHost {
     if (this.observer && !execution.observationIncarnations.includes(this.observer.incarnation)) {
       await this.updateExecution(execution.executionId, { observationIncarnations: [...execution.observationIncarnations, this.observer.incarnation] })
     }
-    const callbacks = this.callbacks(execution.executionId)
+    const callbacks = this.callbacks(execution)
     const boundary = this.boundaryFactory.create(execution.workspaceRoot, { ...callbacks,
       onManagedParticipantIdentityMaterialized: async identity => {
         const content = await callbacks.onManagedParticipantIdentityMaterialized(identity)
