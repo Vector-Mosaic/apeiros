@@ -22,6 +22,18 @@ When a purported complete proof or disproof emerges, preserve the exact target a
 
 ## Compose by interfaces, not resemblance
 
+For the canonical xi-derived moments, a source argument establishing every
+finite quadratic form in one fixed Hankel ladder warrants review for its full
+RH reach. To check the shifted normalization in Conrey §11, take
+`Y(z)=xi(1/2)h(-z)`. The coefficients of `-Y'/Y` are `s_{n+1}=m_n`,
+so Conrey's matrix starting at `s_2` is `B1`. For either ladder the
+Hamburger measure has compact real support by the analytic coefficient
+bounds. Its moment integral excludes nonreal poles of `h'/h`, and C-02
+gives `h(x)>0` for `x>=0`. The unresolved step is proving positivity from
+independent source facts on the whole chosen ladder. Check the argument's
+actual object, domains and all-order reach before interpreting a component
+sign or a finite test. [Conrey, §11](https://aimath.org/~kaur/publications/90.pdf#page=20) · [Scientific derivation and proposed correction](../Scientific_Results.md#single-ladder-criterion)
+
 A useful composition has a real producer result and a real consumer obligation. Recover both in full where the bridge depends on them. Align definitions, domain, quantifiers, normalization, assumptions, strength, and exceptional cases; derive any conversion or missing implication rather than assuming that matching labels make the pieces interchangeable. Preserve where independent premises or evidence are still required.
 
 Use a substitute when it preserves what the actual consumer needs. This can be a legitimate local replacement without being globally equivalent, faster in every setting, or sufficient for every other use of the replaced ingredient. Where a stronger ingredient bears on an actual or proposed use, derive the consequences that use can justify. This is not a duty to rederive every possible downstream result. Do not inherit a now-obsolete limitation merely because it appeared in the old proof, and do not discard a consumer's independent premise because another part improved. The complete [composition and correction account](../Research_Method/Composition_And_Correction.md) preserves the distinction between correcting unsupported current reliance and investigating further opportunities.

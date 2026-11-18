@@ -22,7 +22,6 @@ from .complete_claim_admission import (
     AdmissionEvidenceRef,
     admission_case_evidence_id,
     admission_decision_evidence_id,
-    admission_review_evidence_id,
 )
 from .context_revision import (
     _validate_first_class_context_document,
@@ -37,7 +36,7 @@ from .mission_frontier import (
     read_strategy_revision,
 )
 from .json_support import canonical_json_bytes
-from .mission_operation_contract import ROOT_RETRIEVE_MODES
+from .mission_operation_contract import PUBLICATION_QUALIFICATION_FIELDS, ROOT_RETRIEVE_MODES
 from .research_model import deep_thaw
 from .workspace_schema import IdentityKind, TypedWorkspaceId
 from .workspace_store import (
@@ -196,6 +195,8 @@ _RESERVED_EVIDENCE_SUBJECT_FIELDS = {
         "review_finding",
         "objections",
         "cited_basis",
+        "prior_review_ref",
+        "objection_resolutions",
     ),
     "complete_claim_admission_decision": (
         "candidate_ref",
@@ -213,6 +214,7 @@ _EVIDENCE_SUBJECT_TYPED_REFERENCE_FIELDS = frozenset({
 })
 _EVIDENCE_QUALIFICATION_SUBJECT_FIELDS = {
     "evidence_meaning": ("statement", "semantic_role", "decision_consequence"),
+    "intermediate_canonical_claim": PUBLICATION_QUALIFICATION_FIELDS,
     # The unverified artifact remains in CAS; routing and digest facts are private.
     "purported_complete_route": ("kind", "candidate_id", "claimed_scope"),
     **_RESERVED_EVIDENCE_SUBJECT_FIELDS,
@@ -485,15 +487,13 @@ def _non_context_source_qualification_document(
             raise WorkspaceIntegrityError(
                 "executive_orientation_evidence_subtype_invalid"
             )
-        document = {
-            field: (
-                {key: subject[key] for key in fields if key in subject}
-                if field == "subject"
-                else document[field]
-            )
-            for field in _EVIDENCE_FIELDS
-            if field in document
-        }
+        projected_subject = {key: subject[key] for key in fields if key in subject}
+        if document["subtype"] == "intermediate_canonical_claim":
+            projected_subject["claim"] = {
+                key: subject["claim"][key] for key in _CANDIDATE_QUALIFICATION_FIELDS if key in subject["claim"]
+            }
+        document = {field: projected_subject if field == "subject" else document[field]
+                    for field in _EVIDENCE_FIELDS if field in document}
     return semantic_owner_document(kind, document)
 
 
@@ -613,13 +613,10 @@ def proof_attention_in_snapshot(
                     "decision": None,
                 }
                 item["stage"] = "awaiting_admission_review"
-                review_ref = _admission_reference(
-                    service._store, admission_review_evidence_id(case_ref)
-                )
-                if review_ref is not None:
-                    review = service._store.read_complete_claim_admission_review(
-                        review_ref
-                    )
+                reviews = service._store.read_admission_case_reviews(case_ref)
+                if reviews:
+                    review = reviews[-1]
+                    review_ref = review.ref
                     item["admission"]["review"] = {
                         **_admission_handle(review_ref),
                         "disposition": review.disposition,
@@ -1084,7 +1081,7 @@ def scientific_context_in_snapshot(
     are read. There is no inventory, historical fallback, transitive expansion,
     refresh write, checkpoint prerequisite or scientific truth inference.
     """
-    service._store.read_metadata()
+    metadata = service._store.read_metadata()
     identity = mission_owner["document"].get("scientific_context_id")
     result: dict[str, Any] = {
         "state": "unbound", "binding": None, "root_reference": None,
@@ -1221,6 +1218,7 @@ def scientific_context_in_snapshot(
         sources[key] = value
         return value
 
+    canonical_cache: dict = {}
     for use in uses.values():
         source = use["source"]
         reference, selection = source["reference"], source["selection"]
@@ -1273,12 +1271,34 @@ def scientific_context_in_snapshot(
             if not any(key in current["document"]["treatments"] for key in selection["treatment_ids"]):
                 result["source_changes"].append(change)
                 continue
-        if reference_key(reference) == reference_key(current_reference):
+        is_published = reference["kind"] == "evidence" and current["document"].get("subtype") == "intermediate_canonical_claim"
+        changed_head = reference_key(reference) != reference_key(current_reference)
+        if not changed_head and not is_published:
             continue
+        conflicts = ()
+        if is_published:
+            from .canonical_items import publication_status_for_evidence
+
+            try:
+                standing = publication_status_for_evidence(
+                    service, evidence_id=current_reference["identity"], revision=current_reference["revision"],
+                    payload_sha256=current_reference["payload_sha256"],
+                    cut=int(metadata["current_project_commit"]), cache=canonical_cache)
+            except (PermissionError, StaleCommandError) as error:
+                source_unavailable(current_reference, _local_scientific_read_failure(service, error))
+                result["source_changes"].append(change)
+                continue
+            if standing is None:
+                raise WorkspaceIntegrityError("Scientific Context publication is outside its Mission")
+            conflicts = standing["premise_conflicts"]
+            if not changed_head and not conflicts:
+                continue
         try:
             qualification = source_qualification_document(
                 str(reference["kind"]), current["document"], selection
             )
+            if conflicts:
+                qualification["subject"]["premise_conflicts"] = deep_thaw(conflicts)
         except WorkspaceIntegrityError as error:
             if str(error) != "executive_orientation_evidence_subtype_invalid":
                 raise
@@ -1286,7 +1306,7 @@ def scientific_context_in_snapshot(
                                readable_reference=current_reference)
             result["source_changes"].append(change)
             continue
-        change["state"] = "advanced_same_identity"
+        change["state"] = "advanced_same_identity" if changed_head else "premises_require_reconciliation"
         qualification_key = (
             *reference_key(current_reference), canonical_json_bytes(selection)
         )
@@ -1309,7 +1329,7 @@ def scientific_context_in_snapshot(
 def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
     canonical_snapshot = canonical_snapshot_in_snapshot(service)
     # Authenticate the current root6 boundary before operation-local reads.
-    service._store.read_metadata()
+    metadata = service._store.read_metadata()
     checkpoint = service._store.read_current_mission_checkpoint_summary(
         service._mission_id
     )
@@ -1409,6 +1429,17 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
         continuity["checkpoint_attention"]["retrieve_call"] = None
     recommended = []
     if not closeout:
+        # The release seed and the live scientific revisions are distinct
+        # sources of one effective claim. Offer a direct read when a published
+        # head exists even if the derived discovery index has yet to ingest it.
+        if (int(metadata["schema_version"]) >= 12
+                and service._store.may_have_intermediate_publications(
+                    service._mission_id, project_commit=int(metadata["current_project_commit"]))):
+            recommended.append(_call(
+                "canonical_items",
+                "Find the effective intermediate mathematical claims, corrections and exact earlier revisions.",
+                page_size=25,
+            ))
         # A discovery entry, not a claim that any output exists or requires
         # promotion. Pending means already saved, not queued for preservation.
         # No checkpoint filter: earlier failed work may remain unincorporated.

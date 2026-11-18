@@ -1927,20 +1927,39 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             [name for name in removed if hasattr(MissionInterface, name)]
         )
 
+    def _initialize_retained_epoch_admission(
+        self, root: Path, *, project_id: str, owner_command_id: str
+    ) -> MissionInterface:
+        from test_workspace_schema13_native_transition import _initialize_schema12_fixture
+
+        # Epoch authorization belongs to the retained Store. Use its registered
+        # genesis, then exercise the real authority, Admission and replay paths.
+        with mock.patch.object(
+            WorkspaceStore, "initialize_direct_mission_workspace",
+            side_effect=_initialize_schema12_fixture,
+        ):
+            return MissionInterface.initialize_from_owner(
+                root, project_id=project_id, mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+                genesis_seed=_direct_genesis_fixture(project_id=project_id),
+                owner_command_id=owner_command_id,
+            )
+
     def test_admission_decisions_survive_successor_epoch_roots(self) -> None:
         for split_decision_epoch in (False, True):
-            for disposition in ("authorize_exact_delta", "reject"):
+            cases = [("authorize_exact_delta", False), ("reject", False)]
+            if split_decision_epoch:
+                cases.append(("authorize_exact_delta", True))
+            for disposition, resolve_objection in cases:
                 with self.subTest(
                     split_decision_epoch=split_decision_epoch,
                     disposition=disposition,
+                    resolve_objection=resolve_objection,
                 ):
-                    suffix = f"{disposition}-{int(split_decision_epoch)}"
-                    self.interface = MissionInterface.initialize_from_owner(
+                    suffix = f"{disposition}-{int(split_decision_epoch)}-{int(resolve_objection)}"
+                    self.interface = self._initialize_retained_epoch_admission(
                         Path(self.temporary.name) / f"admission-{suffix}",
                         project_id="project.rh",
-                        mission_id="mission.1",
-                        canonical_snapshot=self.canonical,
-                        genesis_seed=_direct_genesis_fixture(),
                         owner_command_id=f"admission.{suffix}.bootstrap",
                     )
                     self.store = self.interface._store
@@ -1975,7 +1994,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         {
                             "candidate_id": f"candidate:{candidate_id}",
                             "proposal_kind": "mathematical_statement",
-                            "exact_statement": "The synthetic exact argument proves RH.",
+                            "exact_statement": (
+                                "The synthetic exact argument proves RH. In its finite-sum "
+                                "step, for n=0 the empty sum and n(n+1)/2 both equal zero."
+                            ),
                             "complete_target_claim": {
                                 "target": "riemann_hypothesis",
                                 "disposition": "proof",
@@ -2118,16 +2140,64 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         "revision": candidate_ref["revision"],
                         "payload_sha256": candidate_ref["payload_sha256"],
                     }]
+                    review_request = {
+                        "mode": "submit",
+                        "disposition": "no_material_objection",
+                        "review_finding": "The exact frozen claim survives review.",
+                        "cited_basis": cited_basis,
+                    }
+                    if resolve_objection:
+                        review_request.update({
+                            "disposition": "material_objection",
+                            "review_finding": "The reviewer cannot find the stated endpoint case.",
+                            "objections": [{
+                                "exact_objection": "The endpoint case is missing.",
+                                "affected_scope": "The complete frozen implication.",
+                                "materiality_basis": "An omitted endpoint would defeat the conclusion.",
+                            }],
+                        })
                     reviewed = self.interface.execute_admission_review(
-                        {
-                            "mode": "submit",
-                            "disposition": "no_material_objection",
-                            "review_finding": "The exact frozen claim survives review.",
-                            "cited_basis": cited_basis,
-                        },
-                        grant=review_grant,
-                        binding=reviewer_binding,
+                        review_request, grant=review_grant, binding=reviewer_binding
                     )
+                    review_threads = [reviewer_thread]
+                    if resolve_objection:
+                        original_review = reviewed["record_ref"]
+                        correction_thread = f"child:{suffix}:correction-b"
+                        correction_binding = child_binding(correction_thread)
+                        correction_grant = self.interface.issue_admission_review_grant(
+                            {**grant_request, "child_thread_id": correction_thread},
+                            binding=correction_binding,
+                        )
+                        self.assertEqual(correction_grant["review_ref"]["payload_sha256"], original_review["payload_sha256"])
+                        prior_admitter = f"child:{suffix}:prior-admitter-b"
+                        prior_binding = child_binding(prior_admitter)
+                        prior_grant = self.interface.issue_admission_decision_grant(
+                            {**grant_request, "child_thread_id": prior_admitter}, binding=prior_binding
+                        )
+                        reviewed = self.interface.execute_admission_review(
+                            {
+                                "mode": "submit", "disposition": "no_material_objection",
+                                "review_finding": "The endpoint is included in the same frozen argument.",
+                                "objection_resolutions": [{
+                                    "objection_index": 0,
+                                    "resolution": "The frozen finite-sum step treats n=0 explicitly: "
+                                                  "both the empty sum and n(n+1)/2 equal zero.",
+                                    "cited_basis": cited_basis,
+                                }],
+                            },
+                            grant=correction_grant, binding=correction_binding,
+                        )
+                        replay = self.interface.execute_admission_review(
+                            review_request, grant=review_grant, binding=reviewer_binding
+                        )
+                        self.assertTrue(replay["replayed"])
+                        self.assertEqual(replay["record_ref"], original_review)
+                        with self.assertRaises(MissionInterfaceError) as stale:
+                            self.interface.execute_admission_decision(
+                                {"mode": "retrieve"}, grant=prior_grant, binding=prior_binding
+                            )
+                        self.assertEqual(stale.exception.code, "admission_grant_invalid")
+                        review_threads.append(correction_thread)
                     if split_decision_epoch:
                         checkpoint = self._execute(
                             CHECKPOINT, {}, executive_epoch_id=epoch_id
@@ -2142,9 +2212,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                                 grant=review_grant,
                                 binding=reviewer_binding,
                             )
-                    for conflicting_thread in (
-                        author_root, triage_thread, reviewer_thread
-                    ):
+                    for conflicting_thread in (author_root, triage_thread, *review_threads):
                         with self.assertRaises(MissionInterfaceError) as conflict:
                             self.interface.issue_admission_decision_grant(
                                 {
@@ -2163,6 +2231,15 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         {**grant_request, "child_thread_id": admitter_thread},
                         binding=admitter_binding,
                     )
+                    if resolve_objection:
+                        packet = self.interface.execute_admission_decision(
+                            {"mode": "retrieve"}, grant=decision_grant, binding=admitter_binding
+                        )
+                        self.assertEqual(
+                            [item["reference"]["payload_sha256"] for item in packet["items"]
+                             if item["role"] == "independent_admission_review"],
+                            [original_review["payload_sha256"], reviewed["record_ref"]["payload_sha256"]],
+                        )
                     request = {
                         "mode": "submit",
                         "disposition": disposition,
@@ -2309,13 +2386,9 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self,
     ) -> None:
         project_id = str(self.canonical.state["project"]["id"])
-        self.genesis_seed = _direct_genesis_fixture(project_id=project_id)
-        self.interface = MissionInterface.initialize_from_owner(
+        self.interface = self._initialize_retained_epoch_admission(
             Path(self.temporary.name) / "admission-mission",
             project_id=project_id,
-            mission_id="mission.1",
-            canonical_snapshot=self.canonical,
-            genesis_seed=self.genesis_seed,
             owner_command_id="direct-mission-interface.admission-bootstrap",
         )
         self.store = self.interface._store

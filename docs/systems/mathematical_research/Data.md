@@ -894,6 +894,14 @@ on. The closure supports Evidence, Context, Branch, and Candidate revisions;
 unrelated heads, captures, formal output, or Workspace neighbors never enter by
 association.
 
+A same-case objection correction has the existing Admission Review subtype and
+a new immutable Evidence identity derived from the Case and original Review.
+Its `prior_review_ref` preserves the exact predecessor. Each
+`objection_resolutions` row binds one original objection index to its mathematical
+resolution and exact cited owner revisions. An ordinary Review retains its
+original payload and identity. The effective Review and its predecessor, when
+present, travel with the exact authorizing Decision in inactive readback.
+
 The independent Admission Review and Admission Decision are separate reserved
 immutable Evidence revisions. Each carries exact Case/Candidate references,
 direct-child role and Context/grant provenance, its captured submission,
@@ -934,6 +942,23 @@ while its Candidate, triage, Case, Review, Decision, and prior OPEN history
 remain exact-readable. A subsequent closeout-only epoch records ordinary
 Strategy/checkpoint owners; those downstream records do not alter the admitted
 result.
+
+### Intermediate claims at a Mission cut
+
+For intermediate claims the Store and the release have complementary roles.
+The authenticated release supplies revision zero for claims already present.
+The Store retains the protected publication and its predecessor when a live
+admission succeeds. A claim introduced during research begins with its first
+publication. Its dependencies identify exact records. A historical read
+preserves those selections even after a premise changes.
+
+The publication and its authorizing Decision belong to one atomic Store
+operation. Review and Decision evidence remain available separately from the
+published mathematical item. Two publications about the same claim must
+respect the current predecessor. A superseding publication does not rewrite
+old Cases, Evidence, or the release file. The Store cut identifies which
+publication a reader may use. A discovery index can lag that cut, so its
+passages must resolve back to the effective item before current reliance.
 
 ## Formal Session and Attempt data
 

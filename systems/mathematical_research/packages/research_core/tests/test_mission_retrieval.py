@@ -5754,12 +5754,14 @@ class RootRetrievalContractTests(unittest.TestCase):
         # belong to the root interface; shared reads have their own selections.
         for selection in (
             {"mode": "read", "purpose": "Read shared research.", "ids": ["branch:branch.theta.1@1"]},
+            {"mode": "read", "purpose": "Read the exact release claim.", "ids": ["canonical:claims/claim.T-001@0"]},
+            {"mode": "canonical_items", "purpose": "Find adjudicated claim publications."},
             {"mode": "search", "purpose": "Search shared research.", "query": "theta"},
             {"mode": "history_search", "purpose": "Search retained research.", "query": "theta", "fields": ["content"]},
         ):
             request = {"mode": "retrieve", "selection": selection}
             self.assertEqual(deep_thaw(validate_research_read_request(request)), request)
-        for mode in set(ROOT_RETRIEVE_MODES) - {"read", "search", *HISTORICAL_RETRIEVE_MODES, *DISCOVERY_RETRIEVE_MODES}:
+        for mode in set(ROOT_RETRIEVE_MODES) - {"read", "search", "canonical_items", *HISTORICAL_RETRIEVE_MODES, *DISCOVERY_RETRIEVE_MODES}:
             selection = {"mode": mode, "purpose": "Root-only bounded discovery."}
             if mode == "checkpoint":
                 selection["section"] = "summary"

@@ -25,9 +25,13 @@ from research_core.complete_claim_admission import (  # noqa: E402
     ADMISSION_ADMITTER_ROLE,
     ADMISSION_DECISION_AUTHORIZE,
     ADMISSION_REVIEWER_ROLE,
+    ADMISSION_REVIEW_MATERIAL_OBJECTION,
     ADMISSION_REVIEW_NO_MATERIAL_OBJECTION,
     AdmissionActorProvenance,
     AdmissionEvidenceRef,
+    AdmissionMaterialObjection,
+    AdmissionObjectionResolution,
+    AdmissionOwnerRevisionRef,
     prepare_admission_case,
     prepare_admission_decision,
     prepare_admission_review,
@@ -90,7 +94,9 @@ def _evidence_readback(record: EvidenceItemRevision, digest: str) -> dict[str, o
 
 
 def _authorizing_fetch(
-    *, candidate_readback_kind: str = "current_owner_document"
+    *,
+    candidate_readback_kind: str = "current_owner_document",
+    prior_reviewer_thread: str | None = None,
 ) -> tuple[dict[str, object], object]:
     exact_claim = (
         "Every nontrivial zero of the Riemann zeta function has real part 1/2."
@@ -139,12 +145,33 @@ def _authorizing_fetch(
     case_ref = AdmissionEvidenceRef(
         case.evidence.evidence_id, 1, case.payload_digest
     )
+    prior_review = None
+    resolutions = ()
+    if prior_reviewer_thread is not None:
+        prior_review = prepare_admission_review(
+            candidate_ref=candidate, case_ref=case_ref,
+            reviewer=_actor(ADMISSION_REVIEWER_ROLE, prior_reviewer_thread),
+            disposition=ADMISSION_REVIEW_MATERIAL_OBJECTION,
+            review_finding="The reviewer objects to the stated domain.",
+            objections=(AdmissionMaterialObjection(
+                "Trivial zeros appear to be included.", "Domain of zeros",
+                "Including a trivial zero would contradict the statement.",
+            ),),
+        )
+        resolutions = (AdmissionObjectionResolution(
+            0, "The frozen statement explicitly restricts the domain to nontrivial zeros.",
+            (AdmissionOwnerRevisionRef(
+                "candidate", candidate.candidate_id, candidate.revision, candidate.digest_sha256
+            ),),
+        ),)
     review = prepare_admission_review(
         candidate_ref=candidate,
         case_ref=case_ref,
         reviewer=_actor(ADMISSION_REVIEWER_ROLE, "thread:review"),
         disposition=ADMISSION_REVIEW_NO_MATERIAL_OBJECTION,
         review_finding="The exact frozen proof has no remaining material objection.",
+        prior_review_ref=None if prior_review is None else prior_review.ref,
+        objection_resolutions=resolutions,
     )
     review_ref = AdmissionEvidenceRef(
         review.evidence.evidence_id, 1, review.payload_digest
@@ -204,6 +231,8 @@ def _authorizing_fetch(
             },
         },
     ]
+    if prior_review is not None:
+        selected.append(_evidence_readback(prior_review.evidence, prior_review.payload_digest))
     payload = {
         "schema": TOOL.FETCH_SCHEMA,
         "mission_id": MISSION_ID,
@@ -723,6 +752,34 @@ class RhAdmissionCliTests(unittest.TestCase):
                 source_commit=RELEASE_SHA,
             )
         self.assertEqual(actual, expected)
+
+    def test_inactive_fetch_requires_original_objection_and_independent_admitter(self) -> None:
+        def consume(payload, decision):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory, "readback.json")
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                return TOOL._read_authorizing_decision_from_readback(
+                    str(path),
+                    decision_ref=AdmissionEvidenceRef(
+                        decision.evidence.evidence_id, 1, decision.payload_digest
+                    ),
+                    project_id=TOOL.PROJECT_ID, mission_id=MISSION_ID, source_commit=RELEASE_SHA,
+                )
+
+        payload, decision = _authorizing_fetch(prior_reviewer_thread="thread:original-review")
+        self.assertEqual(consume(payload, decision), decision)
+        selected = payload["mission_reconstruction"]["selected_readback"]
+        selected[:] = [item for item in selected
+                       if item["document"].get("subject", {}).get("disposition")
+                       != ADMISSION_REVIEW_MATERIAL_OBJECTION]
+        with self.assertRaises(TOOL.AdmissionToolError) as missing:
+            consume(payload, decision)
+        self.assertEqual(missing.exception.code, "admission_readback_invalid")
+
+        payload, decision = _authorizing_fetch(prior_reviewer_thread="thread:admit")
+        with self.assertRaises(TOOL.AdmissionToolError) as conflict:
+            consume(payload, decision)
+        self.assertEqual(conflict.exception.code, "admission_decision_invalid")
 
     def test_inactive_fetch_accepts_frozen_open_a1_after_owner_advances(
         self,

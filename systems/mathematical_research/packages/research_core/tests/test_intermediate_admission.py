@@ -1,0 +1,119 @@
+"""Exact intermediate mathematical scope and versioned publication semantics."""
+from __future__ import annotations
+
+import sys
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+if str(PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_ROOT))
+
+from research_core.candidate_a1_triage import CandidateA1Ref
+from research_core.complete_claim_admission import (
+    ADMISSION_ADMITTER_ROLE, ADMISSION_REVIEWER_ROLE, AdmissionActorProvenance,
+    AdmissionMaterialObjection, AdmissionObjectionResolution, AdmissionOwnerRevisionRef,
+)
+from research_core.intermediate_admission import (
+    ClaimRevisionRef, IntermediateCase, IntermediateDecision, IntermediateReview, PublishedClaim,
+    candidate_claim, intermediate_from_evidence, published_claim_prefix,
+)
+
+
+def actor(role, name):
+    binding = {"participant_id": name, "execution_id": "execution." + name, "native_thread_id": "thread." + name,
+               "responsibility_id": "investigation.1", "assignment_id": "assignment." + name,
+               "assignment_revision": 1}
+    return AdmissionActorProvenance(role=role, identity="actor." + name, thread_id=binding["native_thread_id"],
+        root_thread_id=None, parent_thread_id=None, assignment_id=binding["assignment_id"],
+        context_id="context.review", context_revision=1, context_digest_sha256="9" * 64,
+        grant_id="grant." + name, grant_digest_sha256="8" * 64, participant_binding=binding)
+
+
+class IntermediateAdmissionDomainTests(unittest.TestCase):
+    def setUp(self):
+        self.prior = ClaimRevisionRef("claims", "claim.fixture", 0, "a" * 64)
+        self.document = {"schema_version": 5, "exact_statement": "A uniform bound holds on the closed interval.",
+                         "proposal_kind": "lemma", "domain": "[0,1]", "hypotheses": ["The derivative is bounded."],
+                         "limitations": ["No conclusion for the open half-line."]}
+        self.candidate = CandidateA1Ref("mission.1", "candidate.uniform_bound", 4, "c" * 64)
+        self.citation = AdmissionOwnerRevisionRef("evidence", "evidence.bound", 2, "b" * 64)
+        self.case = IntermediateCase(project_id="project.riemann_hypothesis", candidate_ref=self.candidate,
+            opened_by={"participant_id": "role1", "execution_id": "open.1", "native_thread_id": "thread.open"},
+            baseline_authority_digest="a" * 64, claim_id=self.prior.identity, expected_head=self.prior,
+            dependencies=(), change_basis="The closed interval has a finite derivative bound.",
+            claim=candidate_claim(self.document), source_closure=(self.citation,),
+            contributors=({"participant_id": "author", "native_thread_id": "thread.author"},))
+        self.review = IntermediateReview(self.candidate, self.case.ref, actor(ADMISSION_REVIEWER_ROLE, "reviewer"),
+            "no_material_objection", "Recovered the uniform estimate from the specified derivative bound.",
+            limitations=("The proof uses the same derivative bound throughout the interval.",))
+        self.decision = IntermediateDecision(self.candidate, self.case.ref, self.review.ref,
+            actor(ADMISSION_ADMITTER_ROLE, "admitter"), "authorize_exact_delta",
+            "I checked the derivative and interval hypotheses.", cited_basis=(self.citation,))
+
+    def test_exact_roundtrip_and_contiguous_item_versions(self):
+        published = PublishedClaim.from_authorization(self.case, self.review, self.decision)
+        for record in (self.case, self.review, self.decision, published):
+            self.assertEqual(record, intermediate_from_evidence(record.evidence))
+            record.verify_prepared()
+        self.assertEqual(published.revision, 1)
+        self.assertEqual(published.claim["domain"], "[0,1]")
+        self.assertEqual(published.claim["limitations"], ("No conclusion for the open half-line.",))
+        self.assertEqual(published.review_limitations, self.review.limitations)
+        self.assertEqual(published.claim_ref.payload_sha256, published.ref.payload_sha256)
+        self.assertTrue(published.evidence_id.startswith(published_claim_prefix("mission.1")))
+        self.assertFalse(published.evidence_id.startswith(published_claim_prefix("mission.2")))
+        successor_case = replace(self.case, expected_head=published.claim_ref)
+        successor_review = replace(self.review, case_ref=successor_case.ref)
+        successor_decision = replace(self.decision, case_ref=successor_case.ref, review_ref=successor_review.ref)
+        successor = PublishedClaim.from_authorization(successor_case, successor_review, successor_decision)
+        self.assertEqual(successor.revision, 2)
+        self.assertEqual(successor.evidence_id, published.evidence_id)
+        self.assertEqual(successor.expected_head, published.claim_ref)
+
+    def test_contributor_separation_and_case_replay(self):
+        reopened = replace(self.case, change_basis="Different wording about the same Candidate.")
+        self.assertEqual(reopened.evidence_id, self.case.evidence_id)
+        self.assertNotEqual(reopened.payload_digest, self.case.payload_digest)
+        for participant in ("author", "role1", "reviewer"):
+            decision = replace(self.decision, admitter=actor(ADMISSION_ADMITTER_ROLE, participant))
+            with self.subTest(participant=participant), self.assertRaises(ValueError):
+                PublishedClaim.from_authorization(self.case, self.review, decision)
+        with self.assertRaises(ValueError):
+            PublishedClaim.from_authorization(reopened, self.review, self.decision)
+
+    def test_scope_protection_and_integrity(self):
+        with self.assertRaises(ValueError):
+            candidate_claim({**self.document, "complete_target_claim": {
+                "target": "riemann_hypothesis", "disposition": "proof"}})
+        with self.assertRaises(ValueError):
+            replace(self.case, claim_id="claim.T-001", expected_head=None)
+        self.assertEqual(ClaimRevisionRef("claims", "claim.T-001", 0, "d" * 64).identity, "claim.T-001")
+        with self.assertRaises(ValueError):
+            replace(self.case, dependencies=(self.prior,))
+        with self.assertRaises(ValueError):
+            intermediate_from_evidence(replace(self.case.evidence, revision=2))
+        with self.assertRaises(ValueError):
+            intermediate_from_evidence(replace(self.review.evidence, security_classification="public"))
+        with self.assertRaises(ValueError):
+            intermediate_from_evidence(replace(self.case.evidence, subject={**self.case.subject_payload(), "effective": True}))
+
+    def test_every_frozen_objection_must_receive_a_source_backed_answer(self):
+        objection = AdmissionMaterialObjection("The bound may change with the point.",
+            "The uniform conclusion on [0,1].", "A pointwise bound would not imply the conclusion.")
+        original = replace(self.review, disposition="material_objection", objections=(objection,))
+        resolution = AdmissionObjectionResolution(0, "The proof fixes one bound for the full interval.", (self.citation,))
+        resolved = replace(self.review, prior_review_ref=original.ref, objection_resolutions=(resolution,))
+        resolved.check_prior_review(original)
+        self.assertEqual(resolved, intermediate_from_evidence(resolved.evidence))
+        with self.assertRaisesRegex(ValueError, "must resolve"):
+            replace(original, prior_review_ref=original.ref, objection_resolutions=(resolution,))
+        with self.assertRaises(ValueError):
+            replace(resolved, objection_resolutions=(replace(resolution, objection_index=7),)).check_prior_review(original)
+        with self.assertRaises(ValueError):
+            PublishedClaim.from_authorization(self.case, original, replace(self.decision, review_ref=original.ref))
+
+
+if __name__ == "__main__":
+    unittest.main()

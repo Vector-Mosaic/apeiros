@@ -57,6 +57,9 @@ from .complete_claim_admission import (
     admission_decision_from_evidence,
     admission_review_evidence_id,
     admission_review_from_evidence,
+    ADMISSION_REVIEW_MATERIAL_OBJECTION,
+    admission_lineage_authority_violation,
+    validate_objection_resolution,
 )
 from .evidence_store import (
     BlobRecord,
@@ -1068,11 +1071,16 @@ _ADMISSION_COMMAND_KINDS = frozenset(
         _ADMISSION_DECISION_COMMAND_KIND,
     }
 )
+_INTERMEDIATE_COMMAND_KINDS = frozenset({
+    "commit_intermediate_case", "commit_intermediate_review",
+    "commit_intermediate_decision", "publish_intermediate_claim",
+})
 _EVIDENCE_REVISION_COMMAND_KINDS = frozenset(
     {
         _EVIDENCE_MEANING_COMMAND_KIND,
         _CANDIDATE_A1_TRIAGE_COMMAND_KIND,
         *_ADMISSION_COMMAND_KINDS,
+        *_INTERMEDIATE_COMMAND_KINDS,
     }
 )
 _SUCCESSOR_STORAGE_COMMAND_KINDS = frozenset(
@@ -1407,6 +1415,9 @@ class _SuccessorStorageCommandSource:
     participant_authority: Mapping[str, Any] | None = None
     participant_preparation_authority: Mapping[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
     organization_entrustment: Mapping[str, Any] | None = None
+    # The immutable bytes underlying the independently checked authority digest.
+    # This read capability is never copied into a command receipt.
+    baseline_snapshot: CanonicalStateSnapshot | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "family", RevisionCommandFamily(self.family))
@@ -1422,6 +1433,11 @@ class _SuccessorStorageCommandSource:
             RevisionCommandFamily.EVIDENCE,
         }:
             raise ValueError("successor storage command has the wrong owner family")
+        if self.command_kind in _INTERMEDIATE_COMMAND_KINDS:
+            if self.participant_authority is None or self.baseline_snapshot is None:
+                raise ValueError("intermediate Admission requires a participant and the selected canonical baseline")
+        elif self.baseline_snapshot is not None:
+            raise ValueError("a canonical input snapshot is reserved to intermediate Admission")
         if self.command_kind not in _SUCCESSOR_STORAGE_COMMAND_KINDS:
             raise ValueError("successor storage command kind is not closed")
         if self.participant_authority is not None:
@@ -4350,13 +4366,17 @@ def _resolve_direct_checkpoint_owner_from_connection(
         document["revision"] = reference.revision
         payload = canonical_payload(document)
         subject = document.get("subject")
+        published = _authenticate_published_evidence_source(
+            connection, evidence_id=reference.identity, revision=reference.revision,
+            digest=reference.payload_sha256, record=document, cas=cas,
+        )
         if (
-            document.get("subtype") != "evidence_meaning"
+            (document.get("subtype") != "evidence_meaning" and not published)
             or payload.sha256 != reference.payload_sha256
             or not isinstance(subject, Mapping)
         ):
             raise WorkspaceIntegrityError(
-                "checkpoint Evidence owner is not an exact Evidence-meaning revision"
+                "checkpoint Evidence owner requires an exact meaning or published claim"
             )
         owner_mission_id = subject.get("mission_id")
         outgoing = (
@@ -4366,7 +4386,7 @@ def _resolve_direct_checkpoint_owner_from_connection(
                     subject.get("dependencies", ()),
                 )
             )
-            if include_outgoing
+            if include_outgoing and not published
             else ()
         )
         head = _validated_evidence_head_from_connection(connection, reference.identity)
@@ -5052,15 +5072,19 @@ def _scientific_exact_source(
                 raise WorkspaceIntegrityError("historical scientific source Evidence crosses its Mission")
             origin = _require_historical_evidence_revision_origin(connection, project_id=store.project_id, row=row)
             return document, origin
+        cas = EvidenceCAS(store.paths)
         exact = _require_exact_ordinary_evidence_dependency(
             connection, project_id=store.project_id,
             root_digest_version=int(store._metadata(connection)["root_digest_version"]),
             evidence_id=identity, revision=revision, payload_digest=digest,
-            label="scientific source Evidence", cas=EvidenceCAS(store.paths),
+            label="scientific source Evidence", cas=cas,
         )
         document = exact["record"]
         if document.get("subject", {}).get("mission_id") != mission_id:
             raise StaleCommandError("scientific source Evidence belongs to another Mission")
+        _authenticate_published_evidence_source(
+            connection, evidence_id=identity, revision=revision, digest=digest, record=document, cas=cas,
+        )
         row = connection.execute("SELECT * FROM evidence_item_revision WHERE evidence_id = ? AND revision = ?",
                                  (identity, revision)).fetchone()
         origin = _require_historical_evidence_revision_origin(connection, project_id=store.project_id, row=row)
@@ -6886,6 +6910,12 @@ def _validate_participant_scientific_authority(
     mission_document = loads_strict_json_object(str(mission["payload_json"]))
     if not mission_document.get("effective") or mission_document.get("lifecycle") != "active":
         raise StaleCommandError("participant Mission is not effective")
+    if source.command_kind in _INTERMEDIATE_COMMAND_KINDS:
+        # The exact assignment, author independence, sources and claim preimages
+        # are checked by validate_intermediate_inputs inside this transaction.
+        if admitted is not None:
+            raise StaleCommandError("complete RH Admission fences intermediate publication")
+        return mission_id
     semantic = {**deep_thaw(source.semantic_payload),
                 "organization_effects": _participant_scientific_effect_scopes(connection, source)}
     if source.command_kind == "commit_capture_scope_annotation_revision":
@@ -9010,6 +9040,10 @@ def _require_replayed_successor_effect(
 ) -> None:
     """Authenticate the exact persisted effect selected by replay or no-op."""
 
+    if source.command_kind in _INTERMEDIATE_COMMAND_KINDS:
+        from .intermediate_admission_store import verify_intermediate_replay
+        verify_intermediate_replay(store, connection, source, project_commit)
+        return
     if source.command_kind == _MODEL_POLICY_TRANSITION_COMMAND_KIND:
         journal = _validated_commit_envelope(connection, project_id=project_id, commit_no=project_commit)
         if journal is None:
@@ -9427,6 +9461,7 @@ def _resolve_successor_auxiliary_semantics(
     if (
         source is None
         or source.family is RevisionCommandFamily.HOST
+        or source.command_kind in _INTERMEDIATE_COMMAND_KINDS
         or source.command_kind
         in {
             "commit_context_revision",
@@ -15026,6 +15061,30 @@ def _validate_candidate_a1_triage_inputs(
         )
 
 
+def _authenticate_published_evidence_source(
+    connection: sqlite3.Connection, *, evidence_id: str, revision: int, digest: str,
+    record: Mapping[str, Any], cas: EvidenceCAS | None,
+) -> bool:
+    """Require the publication owner and its operative source custody for an exact citation."""
+    from .intermediate_admission import (
+        INTERMEDIATE_PUBLICATION_SUBTYPE, claim_id_from_published_evidence, is_published_claim_id,
+    )
+
+    if record.get("subtype") != INTERMEDIATE_PUBLICATION_SUBTYPE and not is_published_claim_id(evidence_id):
+        return False
+    from .intermediate_admission_store_read import read_publication
+
+    try:
+        mission_id = record["subject"]["mission_id"]
+        claim_id = claim_id_from_published_evidence(mission_id, evidence_id)
+        published = read_publication(connection, mission_id=mission_id, claim_id=claim_id, revision=revision, cas=cas)
+        if record.get("subtype") != INTERMEDIATE_PUBLICATION_SUBTYPE or published is None or published.payload_digest != digest:
+            raise WorkspaceIntegrityError("Selected Evidence differs from its exact intermediate publication")
+    except (TypeError, ValueError, KeyError) as exc:
+        raise WorkspaceIntegrityError("Invalid intermediate publication citation") from exc
+    return True
+
+
 def _require_review_cited_owner_from_connection(
     connection: sqlite3.Connection,
     *,
@@ -15077,6 +15136,8 @@ def _require_review_cited_owner_from_connection(
         or record.get("subject", {}).get("mission_id") != mission_id
     ):
         raise StaleCommandError("Review cited Evidence is stale or cross-Mission")
+    _authenticate_published_evidence_source(connection, evidence_id=reference.identity, revision=reference.revision,
+                                           digest=reference.payload_sha256, record=record, cas=cas)
 
 
 def _admission_evidence_from_connection(
@@ -15133,7 +15194,9 @@ def _candidate_admission_source_closure_from_connection(
 ) -> tuple[AdmissionOwnerRevisionRef, ...]:
     """Reconstruct only the exact owner graph authored by the Candidate."""
 
-    from .mission_executive import OwnerRevisionRef
+    from .candidate_revision import candidate_mathematical_source_closure
+    from .mission_executive import OwnerRevisionRef, ResolvedOwnerRevision
+    from .intermediate_admission import INTERMEDIATE_RESERVED_SUBTYPES, INTERMEDIATE_PUBLICATION_SUBTYPE
 
     metadata = connection.execute(
         "SELECT project_id, root_digest_version FROM workspace_metadata "
@@ -15145,45 +15208,16 @@ def _candidate_admission_source_closure_from_connection(
         )
     project_id = str(metadata["project_id"])
     root_digest_version = int(metadata["root_digest_version"])
-    allowed = {"evidence", "context", "branch", "candidate"}
     root = OwnerRevisionRef(
         "candidate",
         candidate_ref.candidate_id,
         candidate_ref.revision,
         candidate_ref.digest_sha256,
     )
-    def outgoing(reference: Any) -> tuple[Any, ...]:
+
+    def resolve(reference: OwnerRevisionRef) -> ResolvedOwnerRevision:
         if reference.kind != "evidence":
-            resolved = _resolve_direct_checkpoint_owner_from_connection(
-                connection,
-                reference,
-                mission_id=mission_id,
-                cas=cas,
-            )
-            if reference.kind == "candidate":
-                document = resolved.validated_document
-                rows = list(document.get("supporting_refs", ()))
-                for edge in document.get("argument_edges", ()):
-                    rows.extend(edge["authority"].get("refs", ()))
-                return tuple(
-                    OwnerRevisionRef(
-                        kind=str(item["kind"]),
-                        identity=str(item["id"]),
-                        revision=int(item["revision"]),
-                        payload_sha256=str(item["digest_sha256"]),
-                    )
-                    for item in rows
-                    if item["kind"] in allowed
-                )
-            if reference.kind == "branch":
-                return tuple(
-                    item
-                    for item in _direct_checkpoint_exact_owner_refs(
-                        resolved.validated_document.get("owner_refs", ())
-                    )
-                    if item.kind in allowed
-                )
-            return tuple(resolved.outgoing_refs)
+            return _resolve_direct_checkpoint_owner_from_connection(connection, reference, mission_id=mission_id, cas=cas)
         payload = _require_exact_ordinary_evidence_dependency(
             connection,
             project_id=project_id,
@@ -15205,49 +15239,22 @@ def _candidate_admission_source_closure_from_connection(
             or record.get("subject", {}).get("mission_id") != mission_id
             or record.get("subtype") in ADMISSION_RESERVED_SUBTYPES
             or record.get("subtype") == CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE
+            or (record.get("subtype") in INTERMEDIATE_RESERVED_SUBTYPES and record.get("subtype") != INTERMEDIATE_PUBLICATION_SUBTYPE)
         ):
             raise WorkspaceIntegrityError(
                 "Admission Evidence basis is stale, cross-Mission, or reserved"
             )
-        refs = _direct_checkpoint_exact_owner_refs(
-            (
-                record.get("subject", {}).get("interpreted_owner_inputs", ()),
-                record.get("subject", {}).get("dependencies", ()),
-            )
-        )
-        return tuple(refs)
+        published = _authenticate_published_evidence_source(connection, evidence_id=reference.identity,
+            revision=reference.revision, digest=reference.payload_sha256, record=record, cas=cas)
+        refs = () if published else _direct_checkpoint_exact_owner_refs((
+            record.get("subject", {}).get("interpreted_owner_inputs", ()),
+            record.get("subject", {}).get("dependencies", ()),
+        ))
+        return ResolvedOwnerRevision(reference=reference, mission_id=mission_id,
+            validated_document=full_record, outgoing_refs=refs)
 
-    root_outgoing = outgoing(root)
-    pending = {
-        canonical_json_bytes(item.to_mapping()): item
-        for item in root_outgoing
-        if item.kind in allowed and item != root
-    }
-    closure: dict[bytes, object] = {}
-    root_key = canonical_json_bytes(root.to_mapping())
-    while pending:
-        key = min(pending)
-        reference = pending.pop(key)
-        if key in closure or key == root_key:
-            continue
-        closure[key] = reference
-        for nested in outgoing(reference):
-            nested_key = canonical_json_bytes(nested.to_mapping())
-            if (
-                nested.kind in allowed
-                and nested_key != root_key
-                and nested_key not in closure
-            ):
-                pending[nested_key] = nested
-    return tuple(
-        AdmissionOwnerRevisionRef(
-            kind=closure[key].kind,
-            identity=closure[key].identity,
-            revision=closure[key].revision,
-            payload_sha256=closure[key].payload_sha256,
-        )
-        for key in sorted(closure)
-    )
+    basis = candidate_mathematical_source_closure(root, resolve, _direct_checkpoint_exact_owner_refs)
+    return tuple(sorted(AdmissionOwnerRevisionRef.from_payload(item.to_mapping()) for item in basis))
 
 
 def _admission_case_from_connection(
@@ -15294,54 +15301,32 @@ def _admission_review_from_connection(
     return record
 
 
-def _admission_lineage_authority_violation(
-    *,
-    case: AdmissionCaseRecord,
-    review: AdmissionReviewRecord,
-    decision: AdmissionDecisionRecord,
-    candidate_ref: CandidateA1Ref,
-) -> str | None:
-    """Return the first exact persisted Admission lineage-authority defect."""
+def _admission_case_reviews_from_connection(
+    connection: sqlite3.Connection, case_ref: AdmissionEvidenceRef, *,
+    cas: EvidenceCAS | None = None, journal_index: _ValidatedJournalIndex | None = None,
+) -> tuple[AdmissionReviewRecord, ...]:
+    """Read the original and any source-bound resolution in this transaction."""
+    def read(prior: AdmissionEvidenceRef | None = None) -> AdmissionReviewRecord | None:
+        evidence = _admission_evidence_from_connection(connection,
+            evidence_id=admission_review_evidence_id(case_ref, prior),
+            subtype=ADMISSION_REVIEW_EVIDENCE_SUBTYPE, cas=cas, journal_index=journal_index)
+        if evidence is None:
+            return None
+        record = admission_review_from_evidence(evidence)
+        if record.case_ref != case_ref or record.prior_review_ref != prior:
+            raise WorkspaceIntegrityError("Admission Review differs from its exact Case or predecessor")
+        return record
 
-    case_ref = AdmissionEvidenceRef(
-        case.evidence.evidence_id,
-        case.evidence.revision,
-        case.payload_digest,
-    )
-    review_ref = AdmissionEvidenceRef(
-        review.evidence.evidence_id,
-        review.evidence.revision,
-        review.payload_digest,
-    )
-    if case.candidate_ref != candidate_ref:
-        return "Case Candidate differs"
-    if review.candidate_ref != candidate_ref or review.case_ref != case_ref:
-        return "Review lineage differs"
-    if (
-        decision.candidate_ref != candidate_ref
-        or decision.case_ref != case_ref
-        or decision.review_ref != review_ref
-    ):
-        return "Decision lineage differs"
-    if (review.reviewer.participant_binding is not None
-        and decision.admitter.participant_binding is not None
-        and review.reviewer.participant_binding["participant_id"]
-            == decision.admitter.participant_binding["participant_id"]):
-        return "Admission reviewer and admitter are the same participant across executions"
-    candidate_author_thread_id = case.candidate_author_thread_id
-    if (
-        case.triage_reviewer_thread_id == candidate_author_thread_id
-        or review.reviewer.thread_id
-        in {candidate_author_thread_id, case.triage_reviewer_thread_id}
-        or decision.admitter.thread_id
-        in {
-            candidate_author_thread_id,
-            case.triage_reviewer_thread_id,
-            review.reviewer.thread_id,
-        }
-    ):
-        return "Admission roles are not thread-disjoint from the exact Candidate lineage"
-    return None
+    original = read()
+    if original is None:
+        return ()
+    if original.disposition != ADMISSION_REVIEW_MATERIAL_OBJECTION:
+        return (original,)
+    corrected = read(original.ref)
+    if corrected is None:
+        return (original,)
+    validate_objection_resolution(original, corrected)
+    return original, corrected
 
 
 def _authorizing_admission_chain_from_connection(
@@ -15351,24 +15336,25 @@ def _authorizing_admission_chain_from_connection(
     decision: AdmissionDecisionRecord,
     cas: EvidenceCAS | None = None,
     journal_index: _ValidatedJournalIndex | None = None,
-) -> tuple[AdmissionCaseRecord, AdmissionReviewRecord]:
+    require_current_premises: bool = False,
+    source_release_root: Path | None = None,
+) -> tuple[AdmissionCaseRecord, AdmissionReviewRecord, AdmissionReviewRecord | None]:
     """Resolve exact persisted authority, including on original rebind replay."""
     case_evidence = _admission_evidence_from_connection(
         connection, evidence_id=decision.case_ref.evidence_id,
         subtype=ADMISSION_CASE_EVIDENCE_SUBTYPE, cas=cas, journal_index=journal_index,
     )
-    review_evidence = _admission_evidence_from_connection(
-        connection, evidence_id=decision.review_ref.evidence_id,
-        subtype=ADMISSION_REVIEW_EVIDENCE_SUBTYPE, cas=cas, journal_index=journal_index,
-    )
-    if case_evidence is None or review_evidence is None:
+    reviews = _admission_case_reviews_from_connection(connection, decision.case_ref,
+        cas=cas, journal_index=journal_index)
+    if case_evidence is None or not reviews:
         raise WorkspaceIntegrityError("authorizing Admission Case or Review is absent")
     case = admission_case_from_evidence(case_evidence)
-    review = admission_review_from_evidence(review_evidence)
+    review = reviews[-1]
+    prior = reviews[0] if len(reviews) == 2 else None
     binding = decision.canonical_result_binding
     if (case.project_id != project_id
-        or _admission_lineage_authority_violation(
-            case=case, review=review, decision=decision,
+        or admission_lineage_authority_violation(
+            case=case, review=review, decision=decision, prior_review=prior,
             candidate_ref=decision.candidate_ref) is not None
         or decision.disposition != ADMISSION_DECISION_AUTHORIZE
         or review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
@@ -15377,7 +15363,12 @@ def _authorizing_admission_chain_from_connection(
         or binding.get("exact_claim") != case.exact_claim
         or binding.get("candidate_disposition") != case.candidate_disposition):
         raise WorkspaceIntegrityError("Admission does not retain its exact role-disjoint authorizing chain")
-    return case, review
+    if require_current_premises:
+        from .intermediate_admission_authority import assert_publication_premises_current
+
+        assert_publication_premises_current(connection, mission_id=decision.candidate_ref.mission_id,
+            evidence_refs=case.source_closure, cas=cas, source_release_root=source_release_root)
+    return case, review, prior
 
 
 def _candidate_a1_admission_rejection_from_connection(
@@ -15407,25 +15398,13 @@ def _candidate_a1_admission_rejection_from_connection(
         case.evidence.revision,
         case.payload_digest,
     )
-    review_evidence = _admission_evidence_from_connection(
-        connection,
-        evidence_id=admission_review_evidence_id(case_ref),
-        subtype=ADMISSION_REVIEW_EVIDENCE_SUBTYPE,
-        cas=cas,
-        journal_index=journal_index,
-    )
-    if review_evidence is None:
+    reviews = _admission_case_reviews_from_connection(connection, case_ref, cas=cas, journal_index=journal_index)
+    if not reviews:
         return None
-    review = admission_review_from_evidence(review_evidence)
-    if review.case_ref != case_ref or review.candidate_ref != candidate_ref:
-        raise WorkspaceIntegrityError(
-            "Admission Review differs from its exact Candidate A1 Case"
-        )
-    review_ref = AdmissionEvidenceRef(
-        review.evidence.evidence_id,
-        review.evidence.revision,
-        review.payload_digest,
-    )
+    review = reviews[-1]
+    if review.candidate_ref != candidate_ref:
+        raise WorkspaceIntegrityError("Admission Review differs from its exact Candidate A1 Case")
+    review_ref = review.ref
     decision_evidence = _admission_evidence_from_connection(
         connection,
         evidence_id=admission_decision_evidence_id(case_ref, review_ref),
@@ -15436,10 +15415,11 @@ def _candidate_a1_admission_rejection_from_connection(
     if decision_evidence is None:
         return None
     decision = admission_decision_from_evidence(decision_evidence)
-    lineage_violation = _admission_lineage_authority_violation(
+    lineage_violation = admission_lineage_authority_violation(
         case=case,
         review=review,
         decision=decision,
+        prior_review=reviews[0] if len(reviews) == 2 else None,
         candidate_ref=candidate_ref,
     )
     if lineage_violation is not None:
@@ -15667,7 +15647,13 @@ def _validate_complete_claim_admission_inputs(
         case.triage_reviewer_thread_id,
         record.reviewer.root_thread_id if isinstance(record, AdmissionReviewRecord) else record.admitter.root_thread_id,
     }
-    for reference in record.cited_basis:
+    citations = set(record.cited_basis)
+    if isinstance(record, AdmissionReviewRecord) and record.prior_review_ref is not None:
+        original = _admission_review_from_connection(connection, record.prior_review_ref, cas=cas, journal_index=journal_index)
+        validate_objection_resolution(original, record)
+        for resolution in record.objection_resolutions:
+            citations.update(resolution.cited_basis)
+    for reference in sorted(citations):
         _require_review_cited_owner_from_connection(
             connection,
             reference=reference,
@@ -15687,14 +15673,13 @@ def _validate_complete_claim_admission_inputs(
         )
         return
 
-    review = _admission_review_from_connection(
-        connection, record.review_ref, cas=cas, journal_index=journal_index
-    )
-    lineage_violation = _admission_lineage_authority_violation(
-        case=case,
-        review=review,
-        decision=record,
-        candidate_ref=candidate_ref,
+    reviews = _admission_case_reviews_from_connection(connection, case_ref, cas=cas, journal_index=journal_index)
+    if not reviews or reviews[-1].ref != record.review_ref:
+        raise StaleCommandError("Admission Decision requires the latest Review of its exact Case")
+    review = reviews[-1]
+    lineage_violation = admission_lineage_authority_violation(
+        case=case, review=review, decision=record, candidate_ref=candidate_ref,
+        prior_review=reviews[0] if len(reviews) == 2 else None,
     )
     if lineage_violation is not None:
         raise StaleCommandError(
@@ -15712,6 +15697,11 @@ def _validate_complete_claim_admission_inputs(
         or record.canonical_result_binding["exact_claim"] != case.exact_claim
     ):
         raise StaleCommandError("Admission canonical-result binding differs from its Case")
+    if record.disposition == ADMISSION_DECISION_AUTHORIZE and not replay:
+        from .intermediate_admission_authority import assert_publication_premises_current
+
+        assert_publication_premises_current(connection, mission_id=candidate_ref.mission_id,
+            evidence_refs=case.source_closure, cas=cas)
     _admission_capture_matches_actor(
         connection,
         source_rows=prepared_auxiliary,
@@ -15753,6 +15743,13 @@ def _validate_family_scope(
         raise ValueError(
             f"{command_kind!r} is not a closed {family.value} command kind"
         )
+    if command_kind not in _INTERMEDIATE_COMMAND_KINDS and (
+        any(_reserved_intermediate_evidence(advance.evidence_id, "") for advance in evidence_head_advances)
+        or any(item.table is AuxiliaryTable.EVIDENCE_ITEM_REVISION
+               and _reserved_intermediate_evidence(item.values["evidence_id"], item.values["subtype"])
+               for item in auxiliary_writes)
+    ):
+        raise ValueError("intermediate Admission records require their dedicated participant command")
     if command_kind == _SCIENTIFIC_INITIALIZATION_COMMAND_KIND:
         if (family is not RevisionCommandFamily.MISSION
             or tuple(write.object_id.kind for write in writes) != (IdentityKind.MISSION, IdentityKind.CONTEXT)
@@ -15968,7 +15965,7 @@ def _validate_family_scope(
                 AuxiliaryTable.EVIDENCE_ITEM_REVISION,
                 AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE,
             }
-            or len(evidence_head_advances) != 1
+            or len(evidence_head_advances) != (2 if command_kind == "publish_intermediate_claim" else 1)
         ):
             raise ValueError(
                 "Evidence command exceeds its exact owner projection"
@@ -15993,9 +15990,12 @@ def _validate_typed_source_command_binding(
 ) -> None:
     """Bind an exact successor source to this local command envelope."""
 
-    del source_digest, project_id, root_identity, actor, command_id
+    del source_digest, project_id, root_identity, command_id
     if type(source) is not _SuccessorStorageCommandSource:
         raise TypeError("current storage commands require an exact successor source")
+    if source.command_kind in _INTERMEDIATE_COMMAND_KINDS:
+        from .intermediate_admission_store import validate_intermediate_actor
+        validate_intermediate_actor(source, actor)
     canonical_authority_is_valid = (
         expected_canonical_authority_digest
         == _RAW_CAPTURE_CANONICAL_AUTHORITY_SENTINEL
@@ -16156,6 +16156,13 @@ def _requires_candidate_a1_evidence_route(
     )
 
 
+def _reserved_intermediate_evidence(evidence_id: str, subtype: str) -> bool:
+    from .intermediate_admission import INTERMEDIATE_RESERVED_PREFIXES, INTERMEDIATE_RESERVED_SUBTYPES, is_published_claim_id
+
+    return (evidence_id.startswith(INTERMEDIATE_RESERVED_PREFIXES) or is_published_claim_id(evidence_id)
+            or subtype in INTERMEDIATE_RESERVED_SUBTYPES)
+
+
 def _requires_dedicated_role_evidence_route(
     *,
     evidence_id: str,
@@ -16168,6 +16175,7 @@ def _requires_dedicated_role_evidence_route(
             evidence_id=evidence_id,
             subtype=subtype,
         )
+        or _reserved_intermediate_evidence(evidence_id, subtype)
         or subtype in ADMISSION_RESERVED_SUBTYPES
         or evidence_id.startswith(ADMISSION_RESERVED_PREFIXES)
     )
@@ -17803,6 +17811,65 @@ def _require_exact_auxiliary_rows(
 
 
 
+def _evidence_revision_projection(
+    record: EvidenceItemRevision, evidence_subject: Mapping[str, Any],
+    ordered_sources: Sequence[Mapping[str, Any]], input_rows: Sequence[Mapping[str, Any]],
+    expected_head_revision: int | None, expected_head_payload_digest: str | None,
+) -> tuple[Mapping[str, Any], tuple[AuxiliaryWrite, ...], EvidenceHeadAdvance]:
+    """Render already validated Evidence into an exact semantic payload, row and head."""
+    evidence_payload = record.to_payload()
+    evidence_payload["subject"] = evidence_subject
+    evidence_digest = canonical_payload(evidence_payload).sha256
+    auxiliary: list[AuxiliaryWrite] = [
+        AuxiliaryWrite(
+            AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+            {
+                "evidence_id": record.evidence_id,
+                "revision": record.revision,
+                "subtype": record.subtype,
+                "subject_json": evidence_subject,
+                "exact_scope_json": {"scope": record.exact_scope},
+                "rigor": record.rigor,
+                "limitations_json": list(record.limitations),
+                "non_inferences_json": list(record.non_inferences),
+                "security_json": {"classification": record.security_classification},
+                "retention_json": {"policy": record.retention},
+                "availability_state": record.availability_state,
+                "payload_digest": evidence_digest,
+            },
+        )
+    ]
+    auxiliary.extend(
+        AuxiliaryWrite(
+            AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE,
+            {
+                "evidence_id": record.evidence_id,
+                "evidence_revision": record.revision,
+                "source_ordinal": int(item["source_ordinal"]),
+                "capture_id": str(item["capture_id"]),
+                "artifact_ordinal": int(item["artifact_ordinal"]),
+                "exact_scope_json": item["exact_scope"],
+            },
+        )
+        for item in ordered_sources
+    )
+    semantic_record = dict(evidence_payload)
+    semantic_record.pop("revision")
+    semantic_payload = {
+        "record": semantic_record,
+        "sources": list(ordered_sources),
+        "interpreted_inputs": list(input_rows),
+    }
+    advance = EvidenceHeadAdvance(
+        evidence_id=record.evidence_id,
+        target_revision=record.revision,
+        target_payload_digest=evidence_digest,
+        expected_revision=expected_head_revision,
+        expected_payload_digest=expected_head_payload_digest,
+    )
+    return deep_freeze(semantic_payload), tuple(auxiliary), advance
+
+
 def _evidence_revision_payload_from_values(
     values: Mapping[str, Any],
     roles: Sequence[tuple[int, str, str]],
@@ -18158,6 +18225,9 @@ def _validate_source_to_writes(
         raise ValueError(
             "successor storage rows differ from their exact typed projection"
         )
+    if source.command_kind in _INTERMEDIATE_COMMAND_KINDS:
+        from .intermediate_admission_store import validate_intermediate_projection
+        validate_intermediate_projection(source)
     if source.command_kind == "reauthorize_mission_revision" and (
         len(writes) != 1
         or canonical_payload(writes[0].payload).sha256
@@ -18781,11 +18851,72 @@ def _command_canonical_effect(command_kind: str) -> str:
         in {
             "persist_admission_canonical_receipt",
             "complete_admission_canonical_rebind",
+            "publish_intermediate_claim",
             "upgrade_dot6_successor",
             _ADMITTED_RESULT_REBIND_COMMAND_KIND,
         }
         else "none"
     )
+
+
+def _validate_intermediate_publication_result(
+    connection: sqlite3.Connection, *, journal: _ValidatedTransitionJournalRow,
+    result: Mapping[str, Any], previous_authority: str, committed_authority: str,
+) -> None:
+    """Bind an intermediate receipt to exactly one claim and its atomic Decision."""
+    from .intermediate_admission import ClaimRevisionRef, published_claim_id
+    from .intermediate_admission_store import publication_from_payload
+
+    try:
+        ref = ClaimRevisionRef.from_payload(result["published_claim"])
+        mission_id = result["participant_operation"]["mission_id"]
+        publication_id = published_claim_id(mission_id, ref.identity)
+        row = connection.execute(
+            "SELECT * FROM evidence_item_revision WHERE evidence_id = ? AND revision = ?",
+            (publication_id, ref.revision),
+        ).fetchone()
+        if row is None:
+            raise WorkspaceIntegrityError("intermediate publication lacks its exact claim revision")
+        published = publication_from_payload(_validated_evidence_payload_from_row(connection, row, journal=journal))
+        decision = published.decision_ref
+        prior = published.expected_head
+        # Revision zero is the release-bound seed. Its first live successor
+        # creates this Mission's protected Evidence head.
+        prior_publication = prior if prior is not None and prior.revision > 0 else None
+        expected_advances = {
+            publication_id: {
+                "evidence_id": publication_id,
+                "expected_revision": None if prior_publication is None else prior_publication.revision,
+                "expected_payload_digest": None if prior_publication is None else prior_publication.payload_sha256,
+                "target_revision": ref.revision, "target_payload_digest": ref.payload_sha256,
+            },
+            decision.evidence_id: {
+                "evidence_id": decision.evidence_id, "expected_revision": None, "expected_payload_digest": None,
+                "target_revision": decision.revision, "target_payload_digest": decision.payload_sha256,
+            },
+        }
+        if (
+            journal.row["canonical_effect"] != "exact_authorized_delta"
+            or journal.result_payload_digest is None or journal.changed_heads
+            or previous_authority != committed_authority or published.baseline_authority_digest != committed_authority
+            or published.project_id != journal.row["project_id"] or published.claim_ref != ref
+            or published.mission_id != mission_id
+            or journal.evidence_head_advances_by_id != expected_advances
+            or result.get("accepted") is not True or result.get("stage") != "publish_intermediate_claim"
+            or result.get("canonical_effect") != "published_intermediate_claim"
+            or result.get("mathematical_effect") != "admitted_intermediate_claim"
+            or any(result.get(key) != "none" for key in ("mission_effect", "strategy_effect", "public_effect"))
+        ):
+            raise WorkspaceIntegrityError("intermediate publication result differs from its exact claim delta")
+        decision_row = connection.execute(
+            "SELECT * FROM evidence_item_revision WHERE evidence_id = ? AND revision = ?",
+            (decision.evidence_id, decision.revision),
+        ).fetchone()
+        if decision_row is None or decision_row["payload_digest"] != decision.payload_sha256:
+            raise WorkspaceIntegrityError("intermediate publication lacks its exact authorizing Decision")
+        _require_auxiliary_reference(journal, AuxiliaryTable.EVIDENCE_ITEM_REVISION, decision_row)
+    except (TypeError, ValueError, KeyError, IndexError) as exc:
+        raise WorkspaceIntegrityError("invalid intermediate publication receipt") from exc
 
 
 def _validated_historical_admission_transactions(
@@ -19492,6 +19623,12 @@ def _validated_commit_envelope(
         or any(document.get(key) != value for key, value in expected_result.items())
     ):
         raise WorkspaceIntegrityError("exact command result or commit binding is stale")
+    if journal["command_kind"] == "publish_intermediate_claim":
+        _validate_intermediate_publication_result(
+            connection, journal=validated, result=document["result"],
+            previous_authority=str(previous["canonical_authority_digest"]),
+            committed_authority=str(commit["canonical_authority_digest"]),
+        )
     _validated_exact_writer(connection, project_id=project_id,
         epoch=int(journal["writer_epoch"]), error="exact transition writer row is corrupt")
     if _validate_root6_generation:
@@ -35532,6 +35669,7 @@ class WorkspaceStore:
         scientific_publication_receipt: Mapping[str, Any] | None = None,
         organization_receipt: Mapping[str, Any] | None = None,
         participant_authority: Mapping[str, Any] | None = None,
+        baseline_snapshot: CanonicalStateSnapshot | None = None,
     ) -> CommandOutcome:
         """Use the sole command transaction with direct Mission target-local preconditions."""
 
@@ -35580,6 +35718,7 @@ class WorkspaceStore:
         source = _SuccessorStorageCommandSource(
             participant_authority=participant_authority,
             organization_entrustment=entrustment,
+            baseline_snapshot=baseline_snapshot,
             family=family,
             command_kind=command_kind,
             request_digest=canonical_payload(request).sha256,
@@ -35602,6 +35741,17 @@ class WorkspaceStore:
             "mathematical_effect": "none",
             "strategy_effect": "none",
         }
+        if command_kind == "publish_intermediate_claim":
+            from .intermediate_admission_store import publication_from_payload
+
+            published = publication_from_payload(semantic_payload["publication"])
+            result.update({
+                "published_claim": published.claim_ref.to_payload(),
+                "canonical_effect": "published_intermediate_claim",
+                "mathematical_effect": "admitted_intermediate_claim",
+                "mission_effect": "none",
+                "public_effect": "none",
+            })
         if organization_receipt is not None:
             if command_kind != "commit_mission_organization_operation":
                 raise ValueError("organization receipt belongs only to its typed owner operation")
@@ -36710,56 +36860,8 @@ class WorkspaceStore:
             raise ValueError(
                 "capture interpretation cannot carry derived interpreted-owner inputs"
             )
-        evidence_payload["subject"] = evidence_subject
-        evidence_digest = canonical_payload(evidence_payload).sha256
-        auxiliary: list[AuxiliaryWrite] = [
-            AuxiliaryWrite(
-                AuxiliaryTable.EVIDENCE_ITEM_REVISION,
-                {
-                    "evidence_id": record.evidence_id,
-                    "revision": record.revision,
-                    "subtype": record.subtype,
-                    "subject_json": evidence_subject,
-                    "exact_scope_json": {"scope": record.exact_scope},
-                    "rigor": record.rigor,
-                    "limitations_json": list(record.limitations),
-                    "non_inferences_json": list(record.non_inferences),
-                    "security_json": {"classification": record.security_classification},
-                    "retention_json": {"policy": record.retention},
-                    "availability_state": record.availability_state,
-                    "payload_digest": evidence_digest,
-                },
-            )
-        ]
-        auxiliary.extend(
-            AuxiliaryWrite(
-                AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE,
-                {
-                    "evidence_id": record.evidence_id,
-                    "evidence_revision": record.revision,
-                    "source_ordinal": int(item["source_ordinal"]),
-                    "capture_id": str(item["capture_id"]),
-                    "artifact_ordinal": int(item["artifact_ordinal"]),
-                    "exact_scope_json": item["exact_scope"],
-                },
-            )
-            for item in ordered_sources
-        )
-        semantic_record = dict(evidence_payload)
-        semantic_record.pop("revision")
-        semantic_payload = {
-            "record": semantic_record,
-            "sources": list(ordered_sources),
-            "interpreted_inputs": list(input_rows),
-        }
-        advance = EvidenceHeadAdvance(
-            evidence_id=record.evidence_id,
-            target_revision=record.revision,
-            target_payload_digest=evidence_digest,
-            expected_revision=expected_head_revision,
-            expected_payload_digest=expected_head_payload_digest,
-        )
-        return deep_freeze(semantic_payload), tuple(auxiliary), advance
+        return _evidence_revision_projection(record, evidence_subject, ordered_sources, input_rows,
+            expected_head_revision, expected_head_payload_digest)
 
     def commit_evidence_meaning_revision(
         self,
@@ -37110,6 +37212,27 @@ class WorkspaceStore:
             expected_canonical_authority_digest=expected_canonical_authority_digest,
         )
 
+    def commit_intermediate_case(self, *, record, participant_authority, lease, actor,
+                                 command_id, expected_canonical_authority_digest, baseline_snapshot):
+        from .intermediate_admission import IntermediateCase
+        from .intermediate_admission_store import commit_intermediate
+        return commit_intermediate(self, IntermediateCase, record, None, participant_authority,
+            lease, actor, command_id, expected_canonical_authority_digest, baseline_snapshot)
+
+    def commit_intermediate_review(self, *, record, source, participant_authority, lease, actor,
+                                   command_id, expected_canonical_authority_digest, baseline_snapshot):
+        from .intermediate_admission import IntermediateReview
+        from .intermediate_admission_store import commit_intermediate
+        return commit_intermediate(self, IntermediateReview, record, source, participant_authority,
+            lease, actor, command_id, expected_canonical_authority_digest, baseline_snapshot)
+
+    def commit_intermediate_decision(self, *, record, source, participant_authority, lease, actor,
+                                     command_id, expected_canonical_authority_digest, baseline_snapshot):
+        from .intermediate_admission import IntermediateDecision
+        from .intermediate_admission_store import commit_intermediate
+        return commit_intermediate(self, IntermediateDecision, record, source, participant_authority,
+            lease, actor, command_id, expected_canonical_authority_digest, baseline_snapshot)
+
     def commit_complete_claim_admission_case(
         self,
         *,
@@ -37190,6 +37313,14 @@ class WorkspaceStore:
             return _admission_case_from_connection(
                 connection, case_ref, cas=EvidenceCAS(self.paths)
             )
+
+    def read_admission_case_reviews(self, case_ref: AdmissionEvidenceRef) -> tuple[AdmissionReviewRecord, ...]:
+        with self._connection(read_only=True) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            if int(self._metadata(connection)["root_digest_version"]) == 6:
+                self._verify_current_boundary(connection)
+            return _admission_case_reviews_from_connection(connection, case_ref, cas=EvidenceCAS(self.paths))
 
     def read_complete_claim_admission_review(
         self,
@@ -37330,8 +37461,9 @@ class WorkspaceStore:
                     raise StaleCommandError("participant Admission already has a canonical result")
                 decision = self.read_complete_claim_admission_decision(admission_decision_ref)
                 cas = EvidenceCAS(self.paths)
-                case, review = _authorizing_admission_chain_from_connection(
+                case, review, prior_review = _authorizing_admission_chain_from_connection(
                     connection, project_id=self.project_id, decision=decision, cas=cas,
+                    require_current_premises=True,
                 )
                 if decision.candidate_ref.mission_id != mission_id:
                     raise StaleCommandError("participant Admission lacks one exact role-disjoint authorizing chain")
@@ -37354,7 +37486,10 @@ class WorkspaceStore:
                         mission_id=mission_id, candidate_ref=candidate_ref, cas=cas)):
                     raise StaleCommandError("participant Admission differs from its exact frozen admission-ready A1")
                 selected = []
-                for evidence in (case.evidence, review.evidence, decision.evidence, triage):
+                records = [case.evidence, review.evidence, decision.evidence, triage]
+                if prior_review is not None:
+                    records.append(prior_review.evidence)
+                for evidence in records:
                     selected.append({"retrieval_handle": f"evidence:{evidence.evidence_id}@{evidence.revision}",
                         "readback_kind": "current_owner_document",
                         "current_reference": {"kind": "evidence", "identity": evidence.evidence_id,
@@ -37384,6 +37519,7 @@ class WorkspaceStore:
         target_canonical_snapshot: CanonicalStateSnapshot,
         selected_release_sha: str,
         dry_run: bool = False,
+        source_release_root: Path | None = None,
         predecessor_cut: Mapping[str, Any] | None = None,
     ) -> AdmittedResultRebindResult:
         """Bind one admitted result at its exact inactive owner boundary.
@@ -37616,9 +37752,10 @@ class WorkspaceStore:
                             "admitted-result rebind requires one exact authorizing Decision"
                         )
 
-                    if participant_cut is not None:
+                    if participant_cut is not None or decision.admitter.participant_binding is not None:
                         _authorizing_admission_chain_from_connection(
                             connection, project_id=self.project_id, decision=decision, cas=cas,
+                            require_current_premises=True, source_release_root=source_release_root,
                         )
 
                     candidate_ref = decision.candidate_ref
@@ -38058,6 +38195,65 @@ class WorkspaceStore:
             else deep_freeze(deep_thaw(terminal["admitted_result"]))
         )
 
+    @contextmanager
+    def _intermediate_read_snapshot(self):
+        with self._connection(read_only=True) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            if int(self._metadata(connection)["root_digest_version"]) == 6:
+                self._verify_current_boundary(connection)
+            yield connection, EvidenceCAS(self.paths)
+
+    def read_intermediate_case(self, ref: AdmissionEvidenceRef):
+        from .intermediate_admission_store_read import IntermediateCase, read_record
+
+        with self._intermediate_read_snapshot() as (connection, cas):
+            return read_record(connection, ref, IntermediateCase, cas=cas)
+
+    def read_intermediate_case_reviews(self, case_ref: AdmissionEvidenceRef):
+        from .intermediate_admission_store_read import read_case_reviews
+
+        with self._intermediate_read_snapshot() as (connection, cas):
+            return read_case_reviews(connection, case_ref, cas=cas)
+
+    def read_intermediate_review(self, ref: AdmissionEvidenceRef):
+        from .intermediate_admission_store_read import IntermediateReview, read_record
+
+        with self._intermediate_read_snapshot() as (connection, cas):
+            return read_record(connection, ref, IntermediateReview, cas=cas)
+
+    def read_intermediate_decision(self, ref: AdmissionEvidenceRef):
+        from .intermediate_admission_store_read import IntermediateDecision, read_record
+
+        with self._intermediate_read_snapshot() as (connection, cas):
+            return read_record(connection, ref, IntermediateDecision, cas=cas)
+
+    def read_intermediate_publication_with_origin(self, mission_id: str, claim_id: str,
+                                                  revision: int | None = None, *, project_commit: int | None = None):
+        from .intermediate_admission_store_read import read_publication_with_origin
+
+        with self._intermediate_read_snapshot() as (connection, cas):
+            return read_publication_with_origin(connection, mission_id=mission_id, claim_id=claim_id, revision=revision,
+                                                project_commit=project_commit, cas=cas)
+
+    def read_intermediate_publication(self, mission_id: str, claim_id: str,
+                                      revision: int | None = None, *, project_commit: int | None = None):
+        row = self.read_intermediate_publication_with_origin(mission_id, claim_id, revision, project_commit=project_commit)
+        return None if row is None else row[0]
+
+    def may_have_intermediate_publications(self, mission_id: str, *, project_commit: int) -> bool:
+        from .intermediate_admission_store_read import may_have_publications
+
+        with self._intermediate_read_snapshot() as (connection, _):
+            return may_have_publications(connection, mission_id, project_commit=project_commit)
+
+    def list_intermediate_publications(self, mission_id: str, *, project_commit: int,
+                                       after: str | None = None, limit: int = 25):
+        from .intermediate_admission_store_read import list_publications
+
+        with self._intermediate_read_snapshot() as (connection, cas):
+            return list_publications(connection, mission_id, project_commit=project_commit, after=after, limit=limit, cas=cas)
+
     def read_evidence_meaning_revision(
         self,
         evidence_id: str,
@@ -38164,6 +38360,11 @@ class WorkspaceStore:
                 raise WorkspaceIntegrityError(
                     "Evidence meaning revision disappeared from its read snapshot"
                 )
+            cas = EvidenceCAS(self.paths)
+            _authenticate_published_evidence_source(
+                connection, evidence_id=evidence_id, revision=selected_revision,
+                digest=str(row["payload_digest"]), record=payload["record"], cas=cas,
+            )
             indexed_origin = None
             if source_project_commit is not None:
                 subject = payload["record"].get("subject")
@@ -38285,7 +38486,7 @@ class WorkspaceStore:
             )
             selected_bytes = _require_selected_blob_physical_availability(
                 connection,
-                cas=EvidenceCAS(self.paths),
+                cas=cas,
                 blob_sha256s=selected_blob_sha256s,
                 label=f"Evidence meaning {evidence_id}@{selected_revision}",
                 selected_range=selected_range,
@@ -40662,7 +40863,7 @@ class WorkspaceStore:
         command_id = _require_text(command_id, "command_id")
         actor = _require_text(actor, "actor")
         command_kind = _require_text(command_kind, "command_kind")
-        canonical_effect = "none"
+        canonical_effect = _command_canonical_effect(command_kind)
         observation_started = perf_counter()
         if type(command_authority) is not RevisionCommandAuthority:
             raise WorkspaceIntegrityError(
@@ -41106,6 +41307,11 @@ class WorkspaceStore:
                     frozen_auxiliary,
                     cas=validation_cas,
                 )
+                if successor_source.command_kind in _INTERMEDIATE_COMMAND_KINDS:
+                    from .intermediate_admission_authority import validate_intermediate_inputs
+                    if int(metadata["schema_version"]) < 12 or int(metadata["root_digest_version"]) != 6:
+                        raise WorkspaceIntegrityError("intermediate Admission requires an indexed root6 Mission workspace")
+                    validate_intermediate_inputs(self, connection, successor_source, frozen_auxiliary, cas=validation_cas)
                 _require_current_strategy_continuation_authority(
                     connection,
                     project_id=self.project_id,
@@ -41269,6 +41475,8 @@ class WorkspaceStore:
                     and not planned and not prepared_auxiliary
                 )
                 _validate_scientific_publication_transaction(self, connection, successor_source)
+                if successor_semantic_noop and command_kind == "publish_intermediate_claim":
+                    raise StaleCommandError("intermediate publication requires its exact Decision and a new claim revision")
                 if successor_semantic_noop and command_kind not in {"commit_scientific_context_publication", "commit_mission_organization_operation"}:
                     self._validate_current_successor_candidate_a1(
                         connection,
@@ -42315,6 +42523,13 @@ class WorkspaceStore:
                         )
                     ):
                         closureless_derived_evidence.add(identity)
+                    if successor_source is not None and successor_source.command_kind in _INTERMEDIATE_COMMAND_KINDS:
+                        from .intermediate_admission import INTERMEDIATE_CASE_SUBTYPE, INTERMEDIATE_PUBLICATION_SUBTYPE
+                        if (successor_source.command_kind, item.values["subtype"]) in {
+                            ("commit_intermediate_case", INTERMEDIATE_CASE_SUBTYPE),
+                            ("publish_intermediate_claim", INTERMEDIATE_PUBLICATION_SUBTYPE),
+                        }:
+                            closureless_derived_evidence.add(identity)
             elif item.table is AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE:
                 identity = (
                     str(item.values["evidence_id"]),
@@ -44681,6 +44896,37 @@ class WorkspaceStore:
             self._require_checkpoint_source_safe_in_live_store(source)
             return source
 
+    def cancel_checkpoint_source_claim(
+        self, *, mission_id: str, claim_id: str, expected_file_identity: list[int] | None,
+    ) -> str:
+        """Release the interrupted backup's exact immutable slot under its source lease.
+
+        The source-domain owner has frozen the matching unpublished generation.
+        The latest unclaimed snapshot, live Store and all evidence stay in custody.
+        A claim can precede the first durable preparation file.
+        """
+        if not _CHECKPOINT_SOURCE_CLAIM_RE.fullmatch(claim_id):
+            raise ValueError("invalid cancelled checkpoint source identity")
+        if expected_file_identity is not None and (
+            type(expected_file_identity) is not list or len(expected_file_identity) != 7
+            or any(type(part) is not int for part in expected_file_identity)
+        ):
+            raise ValueError("invalid cancelled checkpoint file identity")
+        with self._checkpoint_source_operation():
+            claimed = self._checkpoint_source_path(claimed=True)
+            if not os.path.lexists(claimed):
+                self._fsync_checkpoint_source_directory(self.paths.recovery)
+                return "already_absent"
+            admission = self._inspect_claimed_checkpoint_source_admission_locked(
+                mission_id=mission_id, claim_id=claim_id)
+            if (expected_file_identity is not None and tuple(expected_file_identity) != admission.file_identity
+                    or self._checkpoint_source_pin(claimed) != admission.file_identity):
+                raise CheckpointSourceError("checkpoint_source_changed",
+                    "cancelled backup differs from the exact claimed source")
+            claimed.unlink()
+            self._fsync_checkpoint_source_directory(self.paths.recovery)
+            return "cancelled"
+
     def finalize_claimed_checkpoint_source(
         self,
         *,
@@ -45224,6 +45470,7 @@ class WorkspaceStore:
                     }
                 )
             elif kind == "evidence":
+                cas = EvidenceCAS(self.paths)
                 payload = _require_exact_ordinary_evidence_dependency(
                     connection,
                     project_id=self.project_id,
@@ -45232,7 +45479,7 @@ class WorkspaceStore:
                     revision=revision,
                     payload_digest=payload_sha256,
                     label=f"selected Evidence revision {identity}@{revision}",
-                    cas=EvidenceCAS(self.paths),
+                    cas=cas,
                 )
                 document = deep_thaw(payload["record"])
                 document["revision"] = revision
@@ -45240,6 +45487,10 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError(
                         "selected Evidence payload differs from its exact digest"
                     )
+                _authenticate_published_evidence_source(
+                    connection, evidence_id=identity, revision=revision, digest=payload_sha256,
+                    record=document, cas=cas,
+                )
                 head = _validated_evidence_head_from_connection(connection, identity)
                 subject = document.get("subject")
                 mission_id = (
@@ -48167,6 +48418,12 @@ class WorkspaceStore:
                             "historical commit is absent from the validated journal chain"
                         )
                     command_kind = str(journal_row["command_kind"])
+                    if command_kind == "publish_intermediate_claim":
+                        _validate_intermediate_publication_result(
+                            connection, journal=validated_journal,
+                            result=loads_strict_json_object(str(result_row["result_json"]))["result"],
+                            previous_authority=authority_at_commit, committed_authority=historical_authority,
+                        )
                     if command_kind == _SCIENTIFIC_INITIALIZATION_COMMAND_KIND:
                         _validate_scientific_initialization_history(connection, store=self, journal=validated_journal)
                     if command_kind == _SCIENTIFIC_REVISION_COMMAND_KIND:

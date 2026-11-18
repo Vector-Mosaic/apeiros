@@ -1,8 +1,8 @@
 """Proof-neutral Admission values for one frozen complete-target Candidate.
 
 The three immutable Evidence subtypes in this module are the Mathematical
-Research-owned Admission plane.  They preserve an exact case, one independent
-review, and one role-disjoint decision.  None of them changes canonical truth,
+Research-owned Admission plane. They preserve an exact Case, its independent
+Review and any source-bound objection correction, and a role-disjoint Decision.  None of them changes canonical truth,
 Strategy, Mission lifecycle, or public state.  An ``authorize_exact_delta``
 decision only prepares the exact symmetric result binding consumed by the
 separately authorized canonical writer.  A ``reject`` decision carries the
@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .candidate_a1_triage import CandidateA1Ref
 from .evidence_store import EvidenceItemRevision
@@ -311,6 +311,49 @@ class AdmissionMaterialObjection:
         return cls(**payload)
 
 
+@dataclass(frozen=True, slots=True)
+class AdmissionObjectionResolution:
+    """A source-bound answer to one indexed objection in the frozen prior Review."""
+
+    objection_index: int
+    resolution: str
+    cited_basis: tuple[AdmissionOwnerRevisionRef, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.objection_index) is not int or self.objection_index < 0:
+            raise ValueError("objection_index must be a nonnegative integer")
+        _text(self.resolution, "mathematical objection resolution")
+        cited = _normalized_owner_refs(self.cited_basis, "objection resolution cited_basis")
+        if not cited:
+            raise ValueError("an objection resolution requires exact supporting sources")
+        object.__setattr__(self, "cited_basis", cited)
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "objection_index": self.objection_index,
+            "resolution": self.resolution,
+            "cited_basis": [ref.to_payload() for ref in self.cited_basis],
+        }
+
+
+def parse_objection_resolutions(
+    rows: Sequence[Mapping[str, Any]],
+    resolve_citation: Callable[[Mapping[str, Any]], AdmissionOwnerRevisionRef],
+) -> tuple[AdmissionObjectionResolution, ...]:
+    result = []
+    for row in rows:
+        row = _closed(
+            row, frozenset({"objection_index", "resolution", "cited_basis"}),
+            "Admission objection resolution",
+        )
+        result.append(AdmissionObjectionResolution(
+            objection_index=row["objection_index"],
+            resolution=row["resolution"],
+            cited_basis=tuple(resolve_citation(item) for item in row["cited_basis"]),
+        ))
+    return tuple(result)
+
+
 def _evidence_id(prefix: str, material: Mapping[str, Any]) -> str:
     return prefix + hashlib.sha256(canonical_json_bytes(material)).hexdigest()
 
@@ -325,8 +368,13 @@ def admission_case_evidence_id(project_id: str, candidate_ref: CandidateA1Ref) -
     )
 
 
-def admission_review_evidence_id(case_ref: AdmissionEvidenceRef) -> str:
-    return _evidence_id(ADMISSION_REVIEW_EVIDENCE_ID_PREFIX, case_ref.to_payload())
+def admission_review_evidence_id(
+    case_ref: AdmissionEvidenceRef, prior_review_ref: AdmissionEvidenceRef | None = None,
+) -> str:
+    material = case_ref.to_payload()
+    if prior_review_ref is not None:
+        material = {"case_ref": material, "prior_review_ref": prior_review_ref.to_payload()}
+    return _evidence_id(ADMISSION_REVIEW_EVIDENCE_ID_PREFIX, material)
 
 
 def admission_decision_evidence_id(
@@ -563,6 +611,12 @@ class AdmissionReviewRecord:
     limitations: tuple[str, ...]
     non_inferences: tuple[str, ...]
     payload_digest: str
+    prior_review_ref: AdmissionEvidenceRef | None = None
+    objection_resolutions: tuple[AdmissionObjectionResolution, ...] = ()
+
+    @property
+    def ref(self) -> AdmissionEvidenceRef:
+        return AdmissionEvidenceRef(self.evidence.evidence_id, self.evidence.revision, self.payload_digest)
 
     def __post_init__(self) -> None:
         if self.reviewer.role != ADMISSION_REVIEWER_ROLE:
@@ -577,6 +631,21 @@ class AdmissionReviewRecord:
             raise ValueError("no_material_objection cannot carry objections")
         if self.disposition == ADMISSION_REVIEW_MATERIAL_OBJECTION and not objections:
             raise ValueError("material_objection requires a concrete objection")
+        resolutions = tuple(self.objection_resolutions)
+        if bool(resolutions) != (self.prior_review_ref is not None):
+            raise ValueError("a corrected Review requires its exact prior Review and objection resolutions")
+        if self.prior_review_ref is not None:
+            if (type(self.prior_review_ref) is not AdmissionEvidenceRef
+                or self.prior_review_ref.evidence_id != admission_review_evidence_id(self.case_ref)
+                or self.prior_review_ref.revision != 1
+                or self.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION):
+                raise ValueError("correction must resolve the exact original Review with no remaining material objection")
+            if any(type(row) is not AdmissionObjectionResolution for row in resolutions):
+                raise TypeError("objection resolutions require exact values")
+            resolutions = tuple(sorted(resolutions, key=lambda row: row.objection_index))
+            if tuple(row.objection_index for row in resolutions) != tuple(range(len(resolutions))):
+                raise ValueError("objection indices must be unique and contiguous from zero")
+        object.__setattr__(self, "objection_resolutions", resolutions)
         cited = _normalized_owner_refs(self.cited_basis, "cited_basis")
         limits = _texts(self.limitations, "limitations")
         non = _texts(self.non_inferences, "non_inferences")
@@ -588,7 +657,7 @@ class AdmissionReviewRecord:
         object.__setattr__(self, "non_inferences", non)
         _verify_record_evidence(
             self.evidence,
-            evidence_id=admission_review_evidence_id(self.case_ref),
+            evidence_id=admission_review_evidence_id(self.case_ref, self.prior_review_ref),
             subtype=ADMISSION_REVIEW_EVIDENCE_SUBTYPE,
             subject=self.subject_payload(),
             exact_scope=f"independent Admission Review of {self.case_ref.evidence_id}@1:{self.case_ref.payload_sha256}",
@@ -606,6 +675,9 @@ class AdmissionReviewRecord:
             "reviewer": self.reviewer.to_payload(),
             "disposition": self.disposition,
             "review_finding": self.review_finding,
+            **({"prior_review_ref": self.prior_review_ref.to_payload(),
+                "objection_resolutions": [row.to_payload() for row in self.objection_resolutions]}
+               if self.prior_review_ref is not None else {}),
             "objections": [item.to_payload() for item in self.objections],
             "cited_basis": [item.to_payload() for item in self.cited_basis],
             "canonical_effect": "none",
@@ -621,6 +693,17 @@ class AdmissionReviewRecord:
         self.__post_init__()
 
 
+def validate_objection_resolution(original_review: AdmissionReviewRecord, corrected_review: AdmissionReviewRecord) -> None:
+    """Verify the exact review, case and coverage. Mathematical sufficiency belongs to the reviewer."""
+    if (original_review.prior_review_ref is not None
+        or original_review.disposition != ADMISSION_REVIEW_MATERIAL_OBJECTION
+        or corrected_review.prior_review_ref != original_review.ref
+        or corrected_review.case_ref != original_review.case_ref
+        or corrected_review.candidate_ref != original_review.candidate_ref
+        or len(corrected_review.objection_resolutions) != len(original_review.objections)):
+        raise ValueError("correction must answer every objection in the exact prior Review of this Case")
+
+
 def prepare_admission_review(
     *,
     candidate_ref: CandidateA1Ref,
@@ -628,11 +711,14 @@ def prepare_admission_review(
     reviewer: AdmissionActorProvenance,
     disposition: str,
     review_finding: str,
+    prior_review_ref: AdmissionEvidenceRef | None = None,
+    objection_resolutions: Sequence[AdmissionObjectionResolution] = (),
     objections: Sequence[AdmissionMaterialObjection] = (),
     cited_basis: Sequence[AdmissionOwnerRevisionRef] = (),
     limitations: Sequence[str] = (),
     non_inferences: Sequence[str] = (),
 ) -> AdmissionReviewRecord:
+    resolutions = tuple(sorted(objection_resolutions, key=lambda row: row.objection_index))
     obs = tuple(sorted(objections))
     cited = _normalized_owner_refs(cited_basis, "cited_basis")
     limits = _texts(limitations, "limitations")
@@ -651,6 +737,9 @@ def prepare_admission_review(
         "reviewer": reviewer.to_payload(),
         "disposition": disposition,
         "review_finding": review_finding,
+        **({"prior_review_ref": prior_review_ref.to_payload(),
+            "objection_resolutions": [row.to_payload() for row in resolutions]}
+           if prior_review_ref is not None else {}),
         "objections": [item.to_payload() for item in obs],
         "cited_basis": [item.to_payload() for item in cited],
         "canonical_effect": "none",
@@ -660,7 +749,7 @@ def prepare_admission_review(
         "public_effect": "none",
     }
     evidence = _record_evidence(
-        evidence_id=admission_review_evidence_id(case_ref),
+        evidence_id=admission_review_evidence_id(case_ref, prior_review_ref),
         subtype=ADMISSION_REVIEW_EVIDENCE_SUBTYPE,
         subject=subject,
         exact_scope=f"independent Admission Review of {case_ref.evidence_id}@1:{case_ref.payload_sha256}",
@@ -675,6 +764,8 @@ def prepare_admission_review(
         reviewer=reviewer,
         disposition=disposition,
         review_finding=review_finding,
+        prior_review_ref=prior_review_ref,
+        objection_resolutions=resolutions,
         objections=obs,
         cited_basis=cited,
         limitations=limits,
@@ -953,11 +1044,13 @@ def admission_case_from_evidence(evidence: EvidenceItemRevision) -> AdmissionCas
 def admission_review_from_evidence(
     evidence: EvidenceItemRevision,
 ) -> AdmissionReviewRecord:
+    raw = _evidence_from_subject(evidence, ADMISSION_REVIEW_EVIDENCE_SUBTYPE)
+    correction_keys = {"prior_review_ref", "objection_resolutions"} if "prior_review_ref" in raw else set()
     subject = _closed(
-        _evidence_from_subject(evidence, ADMISSION_REVIEW_EVIDENCE_SUBTYPE),
+        raw,
         frozenset(
             {
-                "mission_id",
+                *correction_keys, "mission_id",
                 "candidate_ref",
                 "case_ref",
                 "reviewer",
@@ -979,6 +1072,8 @@ def admission_review_from_evidence(
         candidate_ref=CandidateA1Ref.from_payload(subject["candidate_ref"]),
         case_ref=AdmissionEvidenceRef.from_payload(subject["case_ref"]),
         reviewer=AdmissionActorProvenance.from_payload(subject["reviewer"]),
+        prior_review_ref=AdmissionEvidenceRef.from_payload(subject["prior_review_ref"]) if correction_keys else None,
+        objection_resolutions=parse_objection_resolutions(subject.get("objection_resolutions", ()), AdmissionOwnerRevisionRef.from_payload),
         disposition=subject["disposition"],
         review_finding=subject["review_finding"],
         objections=tuple(
@@ -1070,3 +1165,56 @@ __all__ = [
     or name.startswith("admission_")
     or name.startswith("prepare_admission_")
 ]
+
+
+def admission_lineage_authority_violation(
+    *,
+    case: AdmissionCaseRecord,
+    review: AdmissionReviewRecord,
+    decision: AdmissionDecisionRecord,
+    candidate_ref: CandidateA1Ref,
+    prior_review: AdmissionReviewRecord | None = None,
+) -> str | None:
+    """Return the first exact persisted Admission lineage-authority defect."""
+
+    case_ref = AdmissionEvidenceRef(
+        case.evidence.evidence_id,
+        case.evidence.revision,
+        case.payload_digest,
+    )
+    review_ref = AdmissionEvidenceRef(
+        review.evidence.evidence_id,
+        review.evidence.revision,
+        review.payload_digest,
+    )
+    if case.candidate_ref != candidate_ref:
+        return "Case Candidate differs"
+    if review.candidate_ref != candidate_ref or review.case_ref != case_ref:
+        return "Review lineage differs"
+    if (
+        decision.candidate_ref != candidate_ref
+        or decision.case_ref != case_ref
+        or decision.review_ref != review_ref
+    ):
+        return "Decision lineage differs"
+    if review.prior_review_ref is not None:
+        if prior_review is None:
+            return "corrected Review lacks its exact prior Review"
+        try:
+            validate_objection_resolution(prior_review, review)
+        except ValueError as exc:
+            return str(exc)
+    elif prior_review is not None:
+        return "original Review cannot rely on another Review"
+    excluded = {case.candidate_author_thread_id, case.triage_reviewer_thread_id}
+    if len(excluded) != 2 or decision.admitter.thread_id in excluded:
+        return "Admission actors are not disjoint from the exact Candidate lineage"
+    reviewed_by = (review,) if prior_review is None else (prior_review, review)
+    for item in reviewed_by:
+        if item.reviewer.thread_id in excluded or item.reviewer.thread_id == decision.admitter.thread_id:
+            return "Admission roles are not thread-disjoint from the exact Candidate lineage"
+        if (item.reviewer.participant_binding is not None
+            and decision.admitter.participant_binding is not None
+            and item.reviewer.participant_binding["participant_id"] == decision.admitter.participant_binding["participant_id"]):
+            return "Admission reviewer and admitter are the same participant across executions"
+    return None

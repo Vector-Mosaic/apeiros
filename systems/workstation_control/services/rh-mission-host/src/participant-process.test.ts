@@ -355,6 +355,7 @@ async function fixture(context: test.TestContext, blockInitialization = false) {
     candidateA1ReviewGrantInputSchema: object(object(ownerProjection.candidate_a1_review_tool).grant_input_schema),
     candidateA1ReviewRequestSchema: object(object(ownerProjection.candidate_a1_review_tool).request_schema),
     admissionCaseInputSchema: object(object(ownerProjection.admission_tool).case_input_schema),
+    participantAdmissionCaseInputSchema: object(object(ownerProjection.admission_tool).participant_case_input_schema),
     admissionGrantInputSchema: object(object(ownerProjection.admission_tool).grant_input_schema),
     admissionRequestSchema: object(object(ownerProjection.admission_tool).request_schema),
     projectId, missionId, pollIntervalMs: 50, permissionProfileId: 'isolated-process-fixture', trustedMcpServerIds: [], trustedAppIds: [],

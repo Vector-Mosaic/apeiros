@@ -193,6 +193,7 @@ LIFECYCLE_STATUSES = {"active", "paused", "superseded", "archived"}
 RH_CHAIN_STATUSES = {"usable", "conditional_only", "diagnostic", "excluded"}
 BLOCKING_VERDICTS = {"false", "duplicate_downstream_only", "unproved_gap"}
 NON_ALL_ORDER_TYPES = {"finite_certificate", "numerical_observation"}
+THETA_BRIDGE_OBLIGATIONS = {"obligation.stieltjes", "obligation.B0", "obligation.B1"}
 COUNTEREXAMPLE_KINDS = {
     "exact_counterexample",
     "mechanism_exclusion",
@@ -1221,16 +1222,13 @@ def validate_state(state: Mapping[str, Any]) -> ValidationResult:
         )
         if claim.get("claim_type") in NON_ALL_ORDER_TYPES and "all_order_exclusion" not in restrictions:
             _error(findings, location, "finite or numerical claims require all_order_exclusion")
-        if claim.get("claim_type") == "candidate_bridge":
-            implication_set = set(implies)
-            if "obligation.stieltjes" not in implication_set and not {
-                "obligation.B0",
-                "obligation.B1",
-            }.issubset(implication_set):
+        is_immediate_target = claim.get("dag_role") == "immediate_target" and claim.get("status") == "active"
+        if claim.get("claim_type") == "candidate_bridge" or is_immediate_target:
+            if THETA_BRIDGE_OBLIGATIONS.isdisjoint(implies):
                 _error(
                     findings,
-                    location,
-                    "candidate_bridge must imply Stieltjes or both B0 and B1 obligations",
+                    f"{location}.implies",
+                    "a theta bridge or immediate target must imply Stieltjes or a complete Hankel ladder (B0 or B1)",
                 )
         if claim.get("audit_verdict") in BLOCKING_VERDICTS and claim.get("rh_chain_status") == "usable":
             _error(findings, location, "a blocking verdict cannot be RH-chain usable")
@@ -1250,7 +1248,7 @@ def validate_state(state: Mapping[str, Any]) -> ValidationResult:
                 self_id=str(claim.get("id") or ""),
                 findings=findings,
             )
-        if claim.get("dag_role") == "immediate_target" and claim.get("status") == "active":
+        if is_immediate_target:
             immediate_claims.append(claim)
 
     if len(immediate_claims) != 1:
@@ -1264,9 +1262,6 @@ def validate_state(state: Mapping[str, Any]) -> ValidationResult:
             _error(findings, "dag.immediate_target", "must reference the sole active immediate target")
         if target.get("audit_verdict") != "unproved_gap":
             _error(findings, "dag.immediate_target", "immediate target must remain unproved_gap")
-        target_implications = set(target.get("implies") or [])
-        if not {"obligation.B0", "obligation.B1"}.issubset(target_implications):
-            _error(findings, "dag.immediate_target", "immediate target must explicitly imply both B0 and B1")
 
     for index, source in enumerate(sources):
         sha = source.get("sha256")

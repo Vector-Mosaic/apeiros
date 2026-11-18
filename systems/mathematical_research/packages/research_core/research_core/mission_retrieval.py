@@ -23,6 +23,7 @@ from .workspace_store import (
     RawCaptureArtifactUnavailableError,
     StaleCommandError,
     WorkspaceIntegrityError,
+    _OrdinarySecurityDispositionError,
     _ROOT_HOOK_FIELD_CLASSES,
 )
 
@@ -165,11 +166,22 @@ def evidence_source_navigation(sources: Any) -> dict[str, Any]:
 
 def _exact_read(
     service: Any, requested: str, *, source_project_commit: int | None = None,
+    canonical_cut: int | None = None, include_publication_standing: bool = True,
 ) -> dict[str, Any]:
     from .mission_interface import _RetainedStrategyFormatUnavailable
 
-    kind, identity, revision = service._parse_retrieval_id(requested)
     try:
+        if requested.startswith("canonical:"):
+            from .canonical_items import canonical_item_read
+            if canonical_cut is None:
+                canonical_cut = source_project_commit
+            if canonical_cut is None:
+                canonical_cut = int(service._store.read_root_retrieval_cut()["project_commit"])
+            item = canonical_item_read(service, requested, cut=canonical_cut)
+            if item is None:
+                _error("mission_retrieval_invalid_handle", "The canonical claim handle is malformed.")
+            return item
+        kind, identity, revision = service._parse_retrieval_id(requested)
         if kind in OWNER_KINDS or kind == "capture-annotation":
             if kind == "strategy":
                 if source_project_commit is not None:
@@ -218,6 +230,15 @@ def _exact_read(
                 if owner is not None and "evidence_sources" in owner:
                     assert document is not None
                     document["source_navigation"] = evidence_source_navigation(owner["evidence_sources"])
+                if kind == "evidence" and include_publication_standing and owner is not None:
+                    from .canonical_items import publication_status_for_evidence
+                    assert document is not None
+                    reference = owner["reference"]
+                    status = publication_status_for_evidence(service, evidence_id=reference["identity"],
+                        revision=reference["revision"], payload_sha256=reference["payload_sha256"],
+                        cut=canonical_cut if canonical_cut is not None else source_project_commit)
+                    if status is not None:
+                        document["canonical_item"] = status
             item = None if owner is None else {
                 "id": _ref_handle(owner["reference"]), "kind": kind, "title": identity,
                 "readable_content": canonical_json_bytes(document).decode("utf-8"),
@@ -241,7 +262,13 @@ def _exact_read(
         return {"requested_id": requested, "status": "unavailable", "reason": str(exc.disposition), "correction": "This exact artifact is unavailable; keep its dependent decision unresolved and select other available material deliberately."}
     except _RetainedStrategyFormatUnavailable:
         return {"requested_id": requested, "status": "unavailable", "reason": "retained_format_unavailable", "correction": "This exact retained Strategy format is not supported by the scientific reader; keep its gap explicit without substituting the current Strategy."}
-    except (StaleCommandError, LookupError):
+    except (StaleCommandError, LookupError) as exc:
+        if isinstance(exc.__cause__, _OrdinarySecurityDispositionError):
+            return {"requested_id": requested, "status": "unavailable", "reason": "security_disposed",
+                    "correction": "The selected research or its supporting Evidence is unavailable for ordinary use. Keep the dependent judgment unresolved."}
+        if requested.startswith("canonical:") and isinstance(exc, StaleCommandError):
+            return {"requested_id": requested, "status": "unavailable", "reason": "canonical_basis_unavailable",
+                    "correction": "The selected publication could not establish its required Evidence at this cut."}
         return {"requested_id": requested, "status": "not_found", "reason": "not_found_in_mission", "correction": "Select an exact handle from this Mission's bounded discovery."}
 
 
@@ -1549,7 +1576,7 @@ def research_retrieve(
                                      "continuation": "Use each returned selection and result.next_cursor with discover."},
                  "items": pages, "next_cursor": None}, cut)
     from .mission_discovery import MODES as DISCOVERY_MODES
-    if mode == "search" or mode in DISCOVERY_MODES:
+    if mode in {"search", "canonical_items"} or mode in DISCOVERY_MODES:
         query = _normalized(query)
     elif mode in HISTORICAL_RETRIEVE_MODES:
         query = _normalized(query)
@@ -1576,12 +1603,21 @@ def research_retrieve(
         from .mission_discovery import retrieve
         result, continuation = retrieve(service, query, cut=cut, position=continuation,
                                         index_binding=_discovery_index_binding)
+    elif mode == "canonical_items":
+        from .canonical_items import canonical_item_page
+        page = canonical_item_page(service, cut=cut, after=continuation, limit=query["page_size"])
+        continuation = page["next_after"]
+        result = {"mode": mode, "purpose": query["purpose"],
+                  "scope": {"basis": "current_at_first_page", "checkpoint_id": None, "selection": query},
+                  "completeness": "exhausted" if continuation is None else "page",
+                  "state": "present" if page["items"] else "none",
+                  "items": page["items"], "next_cursor": None}
     elif mode == "read":
         indexed_cut = cut if service._store.read_metadata()["schema_version"] in {12, 13} else None
         result = {"mode": mode, "purpose": query["purpose"],
                   "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": query},
                   "completeness": "exhausted", "state": "present",
-                  "items": [_exact_read(service, handle, source_project_commit=indexed_cut) for handle in query["ids"]],
+                  "items": [_exact_read(service, handle, source_project_commit=indexed_cut, canonical_cut=cut) for handle in query["ids"]],
                   "next_cursor": None}
     elif mode == "selected_context":
         result = _research_selected_context(service, query, cut=cut)
@@ -1635,9 +1671,9 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
         if authority is None:
             _error("executive_epoch_unavailable", "No current Executive Epoch authorizes retrieval.")
         from .mission_discovery import MODES as DISCOVERY_MODES
-        if mode in DISCOVERY_MODES:
+        if mode == "canonical_items" or mode in DISCOVERY_MODES:
             if key is None:
-                _error("mission_retrieval_context_required", "Source discovery requires its private Host query context.")
+                _error("mission_retrieval_context_required", "This cut-bound research query requires its private Host query context.")
             caller = ({"participant_binding": deep_thaw(authority.binding)}
                       if participant_authority is not None else
                       {"epoch_id": authority.executive_epoch_id, "root_thread_id": authority.goal_thread_id})
@@ -1662,7 +1698,7 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 if service._store.read_metadata()["schema_version"] in {12, 13}
                 else None
             )
-            return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value, source_project_commit=indexed_cut) for value in selection["ids"]], "next_cursor": None}
+            return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value, source_project_commit=indexed_cut, canonical_cut=int(cut_profile["project_commit"])) for value in selection["ids"]], "next_cursor": None}
         if mode in HISTORICAL_RETRIEVE_MODES and key is None:
             _error("mission_retrieval_context_required", "Root history retrieval requires its private Host signing context.")
         query = _normalized(selection)

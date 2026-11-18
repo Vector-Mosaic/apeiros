@@ -333,6 +333,39 @@ class DiscoveryCoreTests(unittest.TestCase):
         self.assertEqual(result["items"][0]["source"]["metadata"]["source_handle"], self.handle)
         self.assertEqual(self.service._store.read_metadata()["current_project_commit"], before)
 
+    def test_publication_supersedes_the_indexed_seed_at_its_cut_without_reindexing(self):
+        from research_core import canonical_items
+        from research_core.discovery_feed import _scope, source_from_canonical_record
+        from research_core.discovery_semantic import canonical_records
+        before = self.cut - 1
+        with self.service._store.direct_recovery_read_scope():
+            binding = _scope(self.service, self.service._store.read_observation_cut(cut_project_commit=before))
+            authority, records = canonical_records(self.service, authority_digest=binding["canonical_authority_digest"])
+            original = next(row for row in records if row["family"] == "claims")
+            seed = source_from_canonical_record(self.service, original, authority=authority, binding=binding)
+            publication = {"revision": 1, "handle": "fixture-current-claim"}
+            def head(_service, *, family, identity, cut, revision, include_seed, cache):
+                self.assertEqual((family, identity, revision, include_seed), ("claims", original["identity"], None, False))
+                return publication if cut >= self.cut else None
+            query = {"mode": "discover", "purpose": "Find the claim", "query": "claim", "revision_scope": "current"}
+            with (mock.patch.object(canonical_items, "resolve_canonical_item", side_effect=head),
+                  mock.patch.object(canonical_items, "canonical_premise_conflicts", return_value=()),
+                  mock.patch.object(discovery, "_request", side_effect=lambda _: self.response([self.hit(seed)]))):
+                old, _ = discovery.retrieve(self.service, query, cut=before, position=None)
+                self.assertEqual(len(old["items"]), 1)
+                self.assertNotIn("canonical_standing", old["items"][0])
+                current, _ = discovery.retrieve(self.service, query, cut=self.cut, position=None)
+                self.assertEqual(current["items"], [])
+                retained, _ = discovery.retrieve(self.service, {**query, "revision_scope": "retained"},
+                                                  cut=self.cut, position=None)
+                item = retained["items"][0]
+                self.assertEqual(item["canonical_standing"]["current_read"]["ids"], [publication["handle"]])
+                with mock.patch.object(discovery, "_request", return_value={"status": "ok", **self.hit(seed)}):
+                    result, _ = discovery.retrieve(self.service, item["complete_record_read"], cut=self.cut, position=None)
+                exact = result["items"][0]
+                self.assertEqual(exact["canonical_standing"]["status"], "superseded")
+                self.assertEqual(json.loads(exact["authenticated_record"]["readable_content"]), original["document"])
+
     def test_default_text_and_filters_reach_engine_without_semantic_recipe(self):
         response = {**self.response([self.hit()]), "recipe_id": None,
                     "coverage": {"indexed_passages_in_selected_scope": None,

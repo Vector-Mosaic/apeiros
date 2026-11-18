@@ -272,6 +272,7 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
     candidateA1ReviewGrantInputSchema: projection.candidate_a1_review_tool.grant_input_schema,
     candidateA1ReviewRequestSchema: projection.candidate_a1_review_tool.request_schema,
     admissionCaseInputSchema: projection.admission_tool.case_input_schema,
+    participantAdmissionCaseInputSchema: projection.admission_tool.participant_case_input_schema,
     admissionGrantInputSchema: projection.admission_tool.grant_input_schema,
     admissionRequestSchema: projection.admission_tool.request_schema }
   let requests = 0

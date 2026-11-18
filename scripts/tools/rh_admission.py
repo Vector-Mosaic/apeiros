@@ -54,6 +54,7 @@ from research_core.complete_claim_admission import (  # noqa: E402
     AdmissionReviewRecord,
     admission_case_from_evidence,
     admission_decision_from_evidence,
+    admission_lineage_authority_violation,
     admission_review_from_evidence,
 )
 from research_core.evidence_store import EvidenceItemRevision  # noqa: E402
@@ -184,7 +185,7 @@ def _usage_contract() -> dict[str, Any]:
                 "required": "write-canonical-result",
                 "summary": (
                     "Exact private read-inactive JSON (or retained historical fetch) containing the persisted "
-                    "Admission Case, Review, Decision, and Candidate readback."
+                    "Admission Case, Review history, Decision, triage, and frozen Candidate."
                 ),
             },
             {
@@ -694,38 +695,22 @@ def _validate_authorizing_chain(
     *,
     case: AdmissionCaseRecord,
     review: AdmissionReviewRecord,
+    prior_review: AdmissionReviewRecord | None,
     decision: AdmissionDecisionRecord,
     mission_id: str,
 ) -> AdmissionDecisionRecord:
-    case_ref = AdmissionEvidenceRef(
-        case.evidence.evidence_id, case.evidence.revision, case.payload_digest
+    lineage_violation = admission_lineage_authority_violation(
+        case=case, review=review, prior_review=prior_review,
+        decision=decision, candidate_ref=decision.candidate_ref,
     )
-    review_ref = AdmissionEvidenceRef(
-        review.evidence.evidence_id, review.evidence.revision, review.payload_digest
-    )
+    if lineage_violation is not None:
+        raise AdmissionToolError("admission_decision_invalid", lineage_violation)
     if (
         case.project_id != PROJECT_ID
         or case.candidate_ref.mission_id != mission_id
-        or case.candidate_author_thread_id == case.triage_reviewer_thread_id
-        or review.candidate_ref != case.candidate_ref
-        or review.case_ref != case_ref
         or review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
         or review.objections
-        or decision.candidate_ref != case.candidate_ref
-        or decision.case_ref != case_ref
-        or decision.review_ref != review_ref
         or decision.disposition != ADMISSION_DECISION_AUTHORIZE
-        or review.reviewer.thread_id
-        in {
-            case.candidate_author_thread_id,
-            case.triage_reviewer_thread_id,
-        }
-        or decision.admitter.thread_id
-        in {
-            case.candidate_author_thread_id,
-            case.triage_reviewer_thread_id,
-            review.reviewer.thread_id,
-        }
         or not isinstance(decision.canonical_result_binding, Mapping)
         or decision.canonical_result_binding.get("exact_claim") != case.exact_claim
         or decision.canonical_result_binding.get("candidate_disposition")
@@ -736,6 +721,42 @@ def _validate_authorizing_chain(
             "inactive fetch does not preserve one exact role-disjoint authorizing Admission chain",
         )
     return decision
+
+
+def _authorizing_chain_from_selected(
+    selected: object, *, decision_ref: AdmissionEvidenceRef, mission_id: str
+) -> AdmissionDecisionRecord:
+    try:
+        decision = admission_decision_from_evidence(
+            _readback_evidence(selected, decision_ref)
+        )
+        case = admission_case_from_evidence(
+            _readback_evidence(selected, decision.case_ref)
+        )
+        review = admission_review_from_evidence(
+            _readback_evidence(selected, decision.review_ref)
+        )
+        prior_review = None
+        if review.prior_review_ref is not None:
+            prior_review = admission_review_from_evidence(
+                _readback_evidence(selected, review.prior_review_ref)
+            )
+    except AdmissionToolError:
+        raise
+    except (TypeError, ValueError) as exc:
+        raise AdmissionToolError(
+            "admission_readback_invalid",
+            "fetched Admission chain failed exact reconstruction",
+        ) from exc
+    _readback_evidence(selected, case.triage_ref)
+    _require_frozen_candidate_readback(selected, case=case)
+    return _validate_authorizing_chain(
+        case=case,
+        review=review,
+        prior_review=prior_review,
+        decision=decision,
+        mission_id=mission_id,
+    )
 
 
 def _participant_cut(value: object) -> Mapping[str, Any]:
@@ -774,13 +795,9 @@ def _read_participant_authorization(payload, *, decision_ref, project_id, missio
     _require_digest(payload["quiescence_sha256"], "quiescence_sha256")
     _require_commit(payload["source_release_sha"], "source_release_sha")
     _participant_cut(cut["cut"])
-    selected = cut["selected_readback"]
-    decision = admission_decision_from_evidence(_readback_evidence(selected, decision_ref))
-    case = admission_case_from_evidence(_readback_evidence(selected, decision.case_ref))
-    review = admission_review_from_evidence(_readback_evidence(selected, decision.review_ref))
-    _readback_evidence(selected, case.triage_ref)
-    _require_frozen_candidate_readback(selected, case=case)
-    return _validate_authorizing_chain(case=case, review=review, decision=decision, mission_id=mission_id)
+    return _authorizing_chain_from_selected(
+        cut["selected_readback"], decision_ref=decision_ref, mission_id=mission_id
+    )
 
 
 def _prepare_inactive(arguments: argparse.Namespace, repo_root: Path, *, dry_run: bool) -> Mapping[str, Any]:
@@ -893,31 +910,8 @@ def _read_authorizing_decision_from_readback(
             "admission_readback_invalid",
             "Admission write requires the latest durable checkpoint before canonical result",
         )
-    selected = reconstruction.get("selected_readback")
-    try:
-        decision = admission_decision_from_evidence(
-            _readback_evidence(selected, decision_ref)
-        )
-        case = admission_case_from_evidence(
-            _readback_evidence(selected, decision.case_ref)
-        )
-        review = admission_review_from_evidence(
-            _readback_evidence(selected, decision.review_ref)
-        )
-    except AdmissionToolError:
-        raise
-    except (TypeError, ValueError) as exc:
-        raise AdmissionToolError(
-            "admission_readback_invalid",
-            "fetched Admission chain failed exact reconstruction",
-        ) from exc
-    _readback_evidence(selected, case.triage_ref)
-    _require_frozen_candidate_readback(selected, case=case)
-    return _validate_authorizing_chain(
-        case=case,
-        review=review,
-        decision=decision,
-        mission_id=mission_id,
+    return _authorizing_chain_from_selected(
+        reconstruction.get("selected_readback"), decision_ref=decision_ref, mission_id=mission_id
     )
 
 
@@ -1080,7 +1074,7 @@ def _rebind_canonical_result(
         raw_reference.get("id"), raw_reference.get("digest_sha256")
     )
     target_snapshot = _verify_selected_release(repo_root, selected_release_sha)
-    def apply():
+    def apply(source_release_root: Path | None = None):
         store = _open_store(arguments.workspace_root, project_id)
         _read_authorizing_decision(store, decision_ref=reference, mission_id=mission_id)
         return store.rebind_admitted_result(
@@ -1088,7 +1082,7 @@ def _rebind_canonical_result(
             source_canonical_authority_digest=source_authority_digest,
             target_canonical_snapshot=target_snapshot, selected_release_sha=selected_release_sha,
             dry_run=dry_run,
-            **({"predecessor_cut": request["predecessor_cut"]}
+            **({"predecessor_cut": request["predecessor_cut"], "source_release_root": source_release_root}
                if request["schema_version"] == PARTICIPANT_REBIND_REQUEST_SCHEMA else {}),
         )
     if request["schema_version"] == PARTICIPANT_REBIND_REQUEST_SCHEMA:
@@ -1097,7 +1091,7 @@ def _rebind_canonical_result(
                 mission_id=mission_id, source_release_sha=request["source_release_sha"]) as boundary:
             if boundary["proof"]["binding"]["workspace_root"] != arguments.workspace_root:
                 raise AdmissionToolError("invalid_invocation", "request Workspace differs from the installed Mission binding")
-            result = apply()
+            result = apply(boundary["source_root"])
             boundary["assert_held"]()
     else:
         result = apply()

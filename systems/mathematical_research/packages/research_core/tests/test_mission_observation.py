@@ -2174,6 +2174,31 @@ class MissionOperatorResearchQueryTests(CurrentParticipantReadFixture, unittest.
         })
         self.assertEqual(result["status"], "completed", result)
 
+    def test_canonical_seed_read_and_operator_byte_pages_bind_the_same_exact_cut(self):
+        handle = "canonical:claims/claim.T-001"
+        observed = self._research("read", ids=[handle, handle + "@0", handle + "@1"])
+        binding = observed["source_binding"]
+        current, exact, absent = observed["items"][0]["result"]["items"]
+        self.assertEqual(current["id"], handle + "@0")
+        self.assertEqual(current["readable_content"], exact["readable_content"])
+        self.assertEqual(absent["status"], "not_found")
+        self.assertEqual(current["trust_class"], "authenticated_canonical_item")
+        raw = current["readable_content"].encode("utf-8")
+        document = json.loads(raw)
+        self.assertEqual(document["revision"], 0)
+        first = self._observe("exact_record", handle=handle, source_binding=binding, max_bytes=17)["items"][0]
+        self.assertEqual(first["reference"], document["current_ref"])
+        self.assertEqual(first["trust_class"], current["trust_class"])
+        self.assertEqual(first["next_offset_bytes"], 17)
+        self._candidate("operator-after-canonical-read")
+        next_page = self._observe("exact_record", handle=handle + "@0", source_binding=binding,
+                                  offset_bytes=17, max_bytes=13)["items"][0]
+        self.assertEqual(next_page["sha256"], first["sha256"])
+        self.assertEqual(base64.b64decode(first["content_base64"]), raw[:17])
+        self.assertEqual(base64.b64decode(next_page["content_base64"]), raw[17:30])
+        inventory = self._research("canonical_items", source_binding=binding)
+        self.assertEqual(inventory["items"][0]["result"]["items"], [])
+
     def test_stopped_operator_reuses_current_history_search_and_trace_without_writer(self):
         first = self._context("operator-history", "Original operator investigation fixture.")
         self._context("operator-history", "Second operator investigation fixture.", previous=first)

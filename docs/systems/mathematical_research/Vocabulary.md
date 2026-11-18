@@ -197,9 +197,12 @@ own the current record contract. [Data](Data.md) owns the current transaction
 and storage representation. [Status](Status.md) owns current item and project
 state.
 
-**Intentionally deferred.** Any physical split, replacement, or migration of
-the current whole-document mathematical authority requires its own accepted
-architecture and migration decision. This term does not choose that design.
+**Effective version.** For intermediate claims the release-bound record, if
+present, is the initial version. An authorized live publication gives the
+claim a successor at a particular Mission Store cut. A historical citation
+keeps its exact version even when its downstream applicability changes.
+[Intermediate mathematical publication](Architecture.md#intermediate-mathematical-publication)
+owns this scoped change. The terminal project verdict remains release-bound.
 
 ### Proof Program
 
@@ -281,6 +284,11 @@ decision inputs rather than a second canonical verdict store. A Candidate
 author cannot admit that Candidate, and the independent reviewer cannot admit
 the same Candidate it reviewed.
 
+An objection to a complete-target Case can itself be mistaken. A corrected
+Review preserves the original objection, the independently established resolution
+for the unchanged Case, and its exact sources. The admitter remains separate
+from everyone who authored either Review.
+
 **Truth and non-claim boundary.** Only the final independently grounded
 Admission Decision may authorize canonical change, and the canonical
 transaction must still succeed. Case preparation, simulation, shadow replay,
@@ -323,7 +331,11 @@ not writes to the retained legacy Admission tables. Exact direct-child reviewer
 and admitter assignments provide the exact target packet and one captured
 submission each. Every role also has full shared research reads; the formal
 packet fixes the reviewed claim, not the readable universe.
-The controller-owned canonical writer can apply only the exact symmetric
+For an intermediate claim, publication can accompany its independently
+authorized Decision in one Store transaction. The published claim has its
+own identity and version. The Case, Review and Decision remain inspectable
+as the basis for that publication. For a complete-target claim, the
+controller-owned canonical writer can apply only the exact symmetric
 `proved` or `disproved` project delta authorized by a persisted Decision, after
 which an inactive retained Workspace can be rebound to the exact selected
 canonical release and one same-Mission closeout successor can react. The

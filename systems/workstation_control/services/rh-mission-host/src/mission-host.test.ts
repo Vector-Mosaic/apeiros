@@ -1232,6 +1232,7 @@ type EpochScenario =
   | Readonly<{
       kind: 'complete_claim_admission'
       decisionDisposition?: 'authorize_exact_delta' | 'reject'
+      correctingObjection?: boolean
     }>
   | Readonly<{ kind: 'blocked_without_checkpoint' }>
   | Readonly<{ kind: 'usage_limited'; captureRecovery?: boolean }>
@@ -1396,9 +1397,16 @@ const MISSION_PURPOSE: JsonObject = {
     semantic_effect: 'Closeout is a Strategy coordination decision, not a proof verdict.',
   },
 }
+// The Epoch fixtures exercise their retained unversioned Mission policy.
+const EPOCH_FIXTURE_CLI_VERSION = '0.153.4'
+const EPOCH_FIXTURE_MODEL = 'gpt-6-astra'
+const EPOCH_FIXTURE_CATALOG = path.join(
+  'systems/workstation_control/services/rh-mission-host/assets',
+  `codex-model-catalog.${EPOCH_FIXTURE_CLI_VERSION}.json`,
+)
 const MISSION_EXECUTION_POLICY: JsonObject = {
   provider: 'openai',
-  model: 'gpt-6-astra',
+  model: EPOCH_FIXTURE_MODEL,
   reasoning_effort: 'ultra',
   model_fallback: false,
   baseline_capabilities: ['rh_mission', 'shell', 'web_search', 'native_delegation'],
@@ -1787,6 +1795,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     request: unknown
     binding: AdmissionGrantBinding
   }> = []
+  priorAdmissionReviewRef: JsonObject | null = null
   readonly admissionReviews: Array<{
     request: unknown
     grant: JsonObject
@@ -2837,7 +2846,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
         payload_sha256: caseRef.payload_sha256,
       },
       review_ref: isReviewer
-        ? null
+        ? this.priorAdmissionReviewRef
         : {
             evidence_id: 'complete-claim-admission-review-test',
             revision: 1,
@@ -3634,6 +3643,12 @@ class ScriptedBoundary {
         'admission-review-wrong-role',
       )
       assert.equal(wrongRole.success, false)
+      const citedBasis = [{
+        kind: 'candidate',
+        identity: 'complete-rh',
+        revision: 2,
+        payload_sha256: 'a'.repeat(64),
+      }]
       const reviewSubmission = await callAs(
         reviewerThreadId,
         reviewGrant,
@@ -3641,12 +3656,14 @@ class ScriptedBoundary {
           mode: 'submit',
           disposition: 'no_material_objection',
           review_finding: 'Independent reconstruction found no remaining material objection.',
-          cited_basis: [{
-            kind: 'candidate',
-            identity: 'complete-rh',
-            revision: 2,
-            payload_sha256: 'a'.repeat(64),
-          }],
+          cited_basis: citedBasis,
+          ...(this.scenario.correctingObjection ? {
+            objection_resolutions: [{
+              objection_index: 0,
+              resolution: 'Lemma 2 on the frozen Candidate supplies the uniform bound on the full integration domain.',
+              cited_basis: citedBasis,
+            }],
+          } : {}),
         },
         'admission-review-submit',
       )
@@ -5637,9 +5654,9 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     path.join(repoRoot, RH_INSTRUCTION_RELATIVE_PATH),
     { recursive: true },
   )
-  const modelCatalogPath = path.join(repoRoot, PINNED_MODEL_CATALOG_RELATIVE_PATH)
+  const modelCatalogPath = path.join(repoRoot, EPOCH_FIXTURE_CATALOG)
   await fs.promises.mkdir(path.dirname(modelCatalogPath), { recursive: true })
-  await fs.promises.copyFile(path.join(SOURCE_REPO_ROOT, PINNED_MODEL_CATALOG_RELATIVE_PATH), modelCatalogPath)
+  await fs.promises.copyFile(path.join(SOURCE_REPO_ROOT, EPOCH_FIXTURE_CATALOG), modelCatalogPath)
   immutableCatalogFixtures.add(modelCatalogPath)
   const operationGuides = Object.fromEntries(
     SEMANTIC_OPERATIONS.map((operation) => [
@@ -5870,6 +5887,8 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
         },
       ],
     },
+    // This fixture exercises the historical Epoch Host, which has no participant case-open tool.
+    participantAdmissionCaseInputSchema: { not: {} },
     admissionCaseInputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -5944,6 +5963,7 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
               enum: ['no_material_objection', 'material_objection'],
             },
             review_finding: { type: 'string', minLength: 1 },
+            objection_resolutions: { type: 'array', minItems: 1 },
             objections: { type: 'array' },
             cited_basis: { type: 'array' },
             limitations: { type: 'array' },
@@ -5985,9 +6005,9 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     permissionProfileId: 'rh_mission_host',
     trustedMcpServerIds: [],
     trustedAppIds: [],
-    expectedCliVersion: '0.153.4',
+    expectedCliVersion: EPOCH_FIXTURE_CLI_VERSION,
     expectedModelProvider: 'openai',
-    expectedModel: 'gpt-6-astra',
+    expectedModel: EPOCH_FIXTURE_MODEL,
     reasoningEffort: 'ultra',
   }
   let workspaceSequence = 0
@@ -10607,6 +10627,35 @@ test('Admission reaches one persisted Decision through exact disjoint child gran
       JSON.stringify(harness.store.saves),
       /complete_claim_admission_grant|grant_id|assignment_id/,
     )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('Admission routes a source-backed correction bound to the original Review and a separate Decision on the effective Review', async () => {
+  const harness = await createHarness([{ kind: 'complete_claim_admission', correctingObjection: true }])
+  const original = { evidence_id: 'complete-claim-admission-review-initial-test', revision: 1, payload_sha256: 'b'.repeat(64) }
+  harness.bridge.priorAdmissionReviewRef = original
+  try {
+    const result = await createHost(harness).run()
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.boundaryFactory.boundaries[0]?.actFailure, null)
+    const submitted = harness.bridge.admissionReviews.find(({ request }) => (request as JsonObject).mode === 'submit')
+    assert.ok(submitted)
+    assert.deepEqual(submitted.grant.review_ref, original)
+    assert.deepEqual((submitted.request as JsonObject).objection_resolutions, [{
+      objection_index: 0,
+      resolution: 'Lemma 2 on the frozen Candidate supplies the uniform bound on the full integration domain.',
+      cited_basis: [{ kind: 'candidate', identity: 'complete-rh', revision: 2, payload_sha256: 'a'.repeat(64) }],
+    }])
+    const decision = harness.bridge.admissionDecisions[0]
+    assert.ok(decision)
+    assert.equal((decision.request as JsonObject).disposition, 'authorize_exact_delta')
+    assert.deepEqual(decision.grant.case_ref, submitted.grant.case_ref)
+    assert.deepEqual(decision.grant.review_ref, {
+      evidence_id: 'complete-claim-admission-review-test', revision: 1, payload_sha256: '6'.repeat(64),
+    })
+    assert.notEqual(decision.binding.callerThreadId, submitted.binding.callerThreadId)
   } finally {
     await cleanup(harness)
   }

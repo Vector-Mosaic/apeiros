@@ -137,6 +137,7 @@ test('current participant delivers exact original page through native and code m
       candidateA1ReviewGrantInputSchema: p.candidate_a1_review_tool.grant_input_schema,
       candidateA1ReviewRequestSchema: p.candidate_a1_review_tool.request_schema,
       admissionCaseInputSchema: p.admission_tool.case_input_schema, admissionGrantInputSchema: p.admission_tool.grant_input_schema,
+      participantAdmissionCaseInputSchema: p.admission_tool.participant_case_input_schema,
       admissionRequestSchema: p.admission_tool.request_schema,
       projectId, missionId, pollIntervalMs: 20, permissionProfileId: 'isolated-native-research-fixture', trustedMcpServerIds: [], trustedAppIds: [],
       expectedCliVersion: PINNED_CODEX_CLI_VERSION, expectedModelProvider: PINNED_MODEL_PROVIDER, expectedModel: PINNED_MODEL,

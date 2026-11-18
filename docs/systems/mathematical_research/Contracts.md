@@ -264,6 +264,27 @@ The current canonical schema version is `2`. Unknown authority-bearing fields
 or vocabulary values are rejected. A validator pass is read-only and cannot
 change a verdict, admit a Candidate, or establish RH.
 
+The live intermediate claim interface adds effective versions to this
+release-bound state. Role1 selects an exact non-complete-target Candidate
+and a scoped claim identity. A new claim requires absence of a predecessor.
+A correction names the exact prior version. The case also binds its
+dependencies and the reason for the change. An independent reviewer and a
+separate admitter use their assigned personal grants. On authorization,
+the Store commits the Decision and exact publication together after
+checking the current predecessor and premises. A rejection changes no claim.
+The complete-target process below retains A1 and the inactive project writer.
+
+The `canonical_items` query enumerates published claim heads in pages. A
+normal read of `canonical:claims/<claim-id>` selects the effective claim
+at the requested cut. Appending `@<revision>` selects the retained version.
+Revision zero designates the claim supplied by the release. The returned
+record names its current head and identifies any changed premises. A
+publication also returns the exact Evidence reference that a researcher can
+cite in a Candidate. At a favorable complete-target Decision and at final
+application, the Store rechecks published claims in the Candidate's
+authored source closure and their declared dependencies. Prior Decisions
+remain reconstructible by original operation.
+
 ## Owner separation
 
 Both supported authority paths reuse one owner per scientific job. The
@@ -1242,6 +1263,17 @@ failure rather than rewriting it as an originally successful run. Only that
 exact operation's safe reconciliation can clear its source-continuation failure;
 unrelated restrictions remain.
 
+For a production update, the private Host control operation
+`preempt_recovery_source_for_update` takes the exact saved
+`prepare_recovery_source` request with only its operation name changed. Before
+dispatch, the Host records a terminal `safe_skip` under the original request so
+delayed delivery cannot start a backup. For a running copy, it requests a
+cooperative stop of that specific worker after Core has acquired the protected
+source and installed its signal handler. The original demand retains the actual
+finalizer disposition, including publication that finished before cancellation,
+or its unresolved state pending original-owner reconciliation. A preemption
+request itself never establishes writer safety or backup acceptance.
+
 The source uses the existing single writer, protected snapshot and publication
 owners. Acquired source work and its terminal are tracked independently of an
 agent's scientific lifetime. The ordinary receiver still has to accept the
@@ -1362,6 +1394,19 @@ requires one or more concrete preserved material mathematical objections.
 Generic uncertainty, incomplete review, confidence, operational readiness, or
 a desire for more checking is neither an objection nor a basis for `reject`;
 it leaves the exact A1 live and persists no rejecting Decision.
+
+While the exact A1 remains open, a concrete challenge to a material-objection
+Review may justify its independent correction. The reviewer grant's `review_ref`
+binds that original Evidence revision. An eligible original or successor reviewer
+must re-examine the unchanged Case, establish `no_material_objection`, and supply
+one `objection_resolutions` row per original zero-based objection index. Each row
+retains the mathematical resolution and exact cited owner revisions. The Store
+authenticates those sources, indices and predecessor under the committing
+transaction. It preserves the original Review and the corrected Review as
+separate immutable Evidence. A changed claim, relied premise or proof requires
+a new Candidate revision. The admitter is disjoint from both reviewers and
+can act only on the effective Review. The same lineage must survive inactive
+readback, canonical writing and rebind.
 
 One different direct-child Admission Decision binds the exact Case, Candidate,
 and relied review and preserves `reject` or `authorize_exact_delta` plus its

@@ -24,6 +24,41 @@ from research_core import workspace_store as store_module
 import test_mission_retrieval as retrieval_fixtures
 
 
+def assert_published_discovery(test, service, *, claim_id, seed_ref, published):
+    """Exercise discovery on the live publication in the participant Admission fixture."""
+    from research_core.discovery_feed import _published_claim_source
+    from research_core.intermediate_admission import published_claim_id
+    from research_core.mission_discovery import _authorized_hit
+    with service._store.direct_recovery_read_scope():
+        origin = published["origin_project_commit"]
+        cut = service._store.read_observation_cut()["project_commit"]
+        selector = {"source_family": "evidence", "identity": published_claim_id(service._mission_id, claim_id),
+                    "revision": published["revision"]}
+        evidence = source_from_selector(service, selector, cut=cut)
+        current, item = _published_claim_source(service, selector, evidence, cut=cut)
+        test.assertEqual(item["payload_sha256"], published["payload_sha256"])
+        test.assertEqual(deep_thaw(canonical_source_document(service, current, cut=cut)), published["document"])
+        old_binding = _scope(service, service._store.read_observation_cut(cut_project_commit=origin - 1))
+        authority, records = canonical_records(service, authority_digest=old_binding["canonical_authority_digest"])
+        original = next(r for r in records if (r["family"], r["identity"]) == ("claims", claim_id))
+        seed = source_from_canonical_record(service, original, authority=authority, binding=old_binding)
+        test.assertEqual(seed["original"]["sha256"], seed_ref["payload_sha256"])
+        test.assertEqual(seed["work_id"], current["work_id"])
+        seed_hit = {"source": seed, "handle": "rd1:fixture-seed"}
+        kwargs = {"cut": cut, "purpose": "Read the corrected canonical premise", "canonical_cache": {}}
+        test.assertIsNone(_authorized_hit(service, seed_hit, current=True, **kwargs))
+        retained = _authorized_hit(service, seed_hit, current=False, **kwargs)
+        test.assertEqual(retained["canonical_standing"]["current_read"]["ids"], [published["handle"]])
+        qualifications = {key: published[key] for key in
+                          ("review_limitations", "review_non_inferences", "decision_limitations", "decision_non_inferences")
+                          if published.get(key)}
+        for source in (evidence, current):
+            hit = _authorized_hit(service, {"source": source, "handle": "rd1:fixture-published"},
+                                  current=True, **kwargs)
+            test.assertEqual(hit["qualified_item_read"]["ids"], [published["handle"]])
+            test.assertEqual(hit.get("admission_qualifications", {}), qualifications)
+
+
 class AcknowledgedIndex:
     """Deterministic sink models an effect acknowledged before local crash."""
 
@@ -178,6 +213,29 @@ class InternalFeedTests(unittest.TestCase):
     _execute = retrieval_fixtures.RootRetrievalTests._execute
     _start = retrieval_fixtures.RootRetrievalTests._start
     _capture = retrieval_fixtures.RootRetrievalTests._capture
+
+    def test_published_claim_source_binds_its_own_bytes_and_not_the_evidence_projection(self):
+        from research_core import canonical_items, discovery_feed
+        from research_core.intermediate_admission import published_claim_id
+        self._start()
+        claim_id = "claim.local"
+        claim = {"id": claim_id, "title": "A corrected intermediate claim", "statement": "The original sign is reversed."}
+        with self.store.direct_recovery_read_scope():
+            binding = _scope(self.interface, self.store.read_observation_cut())
+            cut = binding["project_commit"]
+            item = {"handle": "canonical-claim:fixture@1", "revision": 1, "decision_ref": {"id": "reviewed"},
+                    "document": claim, "payload_sha256": "b" * 64, "origin_project_commit": cut}
+            evidence_id = published_claim_id(self.interface._mission_id, claim_id)
+            selector = {"source_family": "evidence", "identity": evidence_id, "revision": 1}
+            source = {"source_commit": cut, "metadata": {"source_binding": binding, "payload_sha256": item["payload_sha256"]}}
+            with mock.patch.object(canonical_items, "resolve_canonical_item", return_value=item):
+                projected, _ = discovery_feed._published_claim_source(self.interface, selector, source, cut=cut)
+                self.assertEqual(projected["metadata"]["canonical_record"]["identity"], claim_id)
+                self.assertNotEqual(projected["original"]["sha256"], item["payload_sha256"])
+                self.assertEqual(canonical_source_document(self.interface, projected, cut=cut), claim)
+                projected["original"]["sha256"] = item["payload_sha256"]
+                with self.assertRaisesRegex(WorkspaceIntegrityError, "differs from its published item"):
+                    canonical_source_document(self.interface, projected, cut=cut)
 
     def _state(self):
         return Path(self.temporary.name) / "feed" / "progress.json"

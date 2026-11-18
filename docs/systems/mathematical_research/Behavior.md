@@ -40,8 +40,8 @@ evidence, remaining migrated/retained gates and deployment status.
 The current source has five different jobs and keeps them separate:
 
 1. Review tracked canonical RH state against its owning contracts and evidence.
-2. `rh_mission.py` is the sole Mathematical Research facade for one
-   noncanonical Mission workspace.
+2. `rh_mission.py` is the Mathematical Research facade for the Mission
+   workspace and its role-scoped intermediate claim operations.
 3. `mathematical-research-mcp` projects two read-only validation tools over
    fixed repository inputs.
 4. The remote RH interpreters classify retained finite-computation evidence;
@@ -50,10 +50,7 @@ The current source has five different jobs and keeps them separate:
    inactive retained-Workspace rebind owner for one exact persisted
    authorizing Admission Decision.
 
-Only the fifth surface can change canonical mathematics, and only by applying
-the exact closed delta authorized by a qualifying persisted Decision. It cannot
-decide mathematics, commit or push Git, start a Mission, react in Strategy, or
-authorize public disclosure. No green check or other surface establishes RH.
+[Private operational or separate-project material omitted.]
 
 ## Store current trust and explicit integrity audit
 
@@ -533,6 +530,13 @@ existing Store/CAS path. A valid reject atomically resolves only the bound A1 as
 independently invalidated while preserving its immutable `admission_ready`
 triage; every Admission record has `canonical_effect=none` and creates no
 Strategy, Mission, or public effect.
+
+If a preserved material objection is challenged on mathematical grounds, an
+eligible reviewer can obtain a fresh grant over the original Review. The reviewer
+may resolve it only when the unchanged frozen argument answers every indexed
+objection, with the exact sources used. A successful correction retains both
+Reviews and the same A1. A fresh admitter grant binds the corrected Review
+and its predecessor. Any independently fatal defect can still justify rejection.
 
 [Private operational or separate-project material omitted.]
 

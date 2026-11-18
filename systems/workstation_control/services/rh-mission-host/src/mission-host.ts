@@ -1099,7 +1099,7 @@ export function modelMissionCall(value: unknown): Readonly<{ operation: string; 
 const INDEPENDENT_ROOT_RETRIEVE_MODES = new Set([
   'read', 'search', 'inventory', 'checkpoint', 'changes_since_checkpoint',
   'hooks', 'proof_attention', 'history_inventory', 'history_search',
-  'history_read', 'history_traverse', 'captures', 'publication_result',
+  'history_read', 'history_traverse', 'captures', 'publication_result', 'canonical_items',
 ])
 
 /** Scheduling only: normal caller, owner validation and result custody still apply. */
@@ -1511,13 +1511,13 @@ function admissionGrantEnvelope(
     : ADMISSION_ADMITTER_ROLE
   const requestContext = request.context
   const requestCase = request.case_ref
-  const reviewRefIsValid = expectedRole === ADMISSION_REVIEWER_ROLE
-    ? value !== null && isRecord(value) && value.review_ref === null
-    : value !== null && isRecord(value) && isRecord(value.review_ref) &&
-      exactKeys(value.review_ref, ['evidence_id', 'payload_sha256', 'revision']) &&
-      typeof value.review_ref.evidence_id === 'string' && value.review_ref.evidence_id.length > 0 &&
-      Number.isSafeInteger(value.review_ref.revision) && Number(value.review_ref.revision) >= 1 &&
-      typeof value.review_ref.payload_sha256 === 'string' && SHA256.test(value.review_ref.payload_sha256)
+  const reviewRef = isRecord(value) ? value.review_ref : undefined
+  const reviewRefIsValid = reviewRef === null
+    ? expectedRole === ADMISSION_REVIEWER_ROLE
+    : isRecord(reviewRef) && exactKeys(reviewRef, ['evidence_id', 'payload_sha256', 'revision']) &&
+      typeof reviewRef.evidence_id === 'string' && reviewRef.evidence_id.length > 0 &&
+      Number.isSafeInteger(reviewRef.revision) && Number(reviewRef.revision) >= 1 &&
+      typeof reviewRef.payload_sha256 === 'string' && SHA256.test(reviewRef.payload_sha256)
   if (
     !isRecord(value) ||
     !exactKeys(value, [
@@ -2360,15 +2360,16 @@ function requireScientificContext(orientation: JsonObject, mission: JsonObject):
         !affected.roles.some((role) => role === 'recognition' || role === 'reliance') ||
         affected.roles.some((role) => !['history', 'recognition', 'reliance'].includes(String(role)))) throw new Error('Source change names an unexposed or history-only use')
     }
-    if (change.state !== 'advanced_same_identity') {
+    const changedPremises = change.state === 'premises_require_reconciliation'
+    if (change.state !== 'advanced_same_identity' && !changedPremises) {
       if (!['no_current_head', 'current_unavailable'].includes(String(change.state)) ||
         (change.state === 'no_current_head' && current !== null) || change.qualification !== null || change.qualification_ref !== null) {
         throw new Error('Unavailable current source has inconsistent qualification')
       }
       continue
     }
-    if (current === null || current.revision === cited.revision ||
-      (change.qualification === null) === (change.qualification_ref === null)) throw new Error('Advanced source requires one exact qualification projection')
+    if (current === null || (changedPremises ? stableIdentityJson(current) !== stableIdentityJson(cited) : current.revision === cited.revision) ||
+      (change.qualification === null) === (change.qualification_ref === null)) throw new Error('Changed source requires one qualification at its declared revision')
     let qualification = change.qualification
     if (change.qualification_ref !== null) {
       const parts = orientationPointer(change.qualification_ref)
@@ -2380,6 +2381,11 @@ function requireScientificContext(orientation: JsonObject, mission: JsonObject):
         }
         qualification = other.qualification
       } else throw new Error('Qualification reference is not a direct selected source location')
+    }
+    if (changedPremises && (current.kind !== 'evidence' || !isRecord(qualification) ||
+      qualification.subtype !== 'intermediate_canonical_claim' || !isRecord(qualification.subject) ||
+      !Array.isArray(qualification.subject.premise_conflicts) || !qualification.subject.premise_conflicts.length)) {
+      throw new Error('Changed premises require conflicts on the same published mathematical claim')
     }
     if (current.kind === 'context') {
       if (selection?.mode === 'treatments') {
@@ -3292,6 +3298,7 @@ export function constructMissionGoalRequest(
         + 'Successful owner-write results supply newly written identities. Bounded retrieve modes '
         + 'search, inventory, checkpoint, changes_since_checkpoint, hooks, captures, and proof_attention '
         + 'supply selected handles and descriptors; read consumes an exact selected handle. '
+        + 'canonical_items lists adjudicated intermediate claim publications. '
         + 'Current search/inventory do not enumerate prior revisions. history_inventory, history_search, '
         + 'history_read and history_traverse reuse retained-history discovery and exact revision relationships '
         + 'for the executive through this same console. Successful retrievals compact predecessor '
@@ -3307,6 +3314,8 @@ export function constructMissionGoalRequest(
         'Read-only scientific discovery and exact source access for every Mission worker, including '
         + 'helpers and reviewers, without a read grant. Begin with mode=usage for the closed selection. Current queries use '
         + 'one coherent cut; exact historical reads and continuations retain their returned cut. '
+        + 'canonical_items lists official intermediate claims and corrections. Read canonical:claims/<claim id> '
+        + 'for the effective version, @0 for its release seed, or @N for its exact published version. '
         + 'discover defaults to indexed text without embeddings; discover_batch explores text/literal queries together. '
         + 'Description/combined matching is explicitly optional. Read full source context before mathematical reliance. '
         + 'This does not authorize semantic writes, Strategy, checkpoint, formal execution or Admission.'
@@ -3350,8 +3359,8 @@ export function constructMissionGoalRequest(
       name: MISSION_ADMISSION_GRANT_TOOL_NAME,
       description: (
         'Root-only grant of one exact frozen Admission Case to one already-created role-disjoint direct child. '
-        + 'Choose reviewer for independent reconstruction, then only after a persisted review choose admitter '
-        + 'for the exact Admission decision. The Host derives all authority and exposes no grant id.'
+        + 'Choose reviewer for independent reconstruction or a source-backed resolution of the exact '
+        + 'prior Review’s objections. Choose a separate admitter for the Decision on the current Review.'
       ),
       inputSchema: config.admissionGrantInputSchema,
     },
@@ -3361,7 +3370,8 @@ export function constructMissionGoalRequest(
       description: (
         'Role-scoped Complete-Claim Admission alias for one exact direct child. Begin with mode=usage, '
         + 'retain the frozen Case as the exact decision target, and submit only the finding belonging '
-        + 'to the live reviewer or admitter grant. An admitter may authorize only after the exact '
+        + 'to the live reviewer or admitter grant. A reviewer resolving a prior Review must bind each '
+        + 'indexed objection to its mathematical resolution and exact sources. An admitter may authorize only after the exact '
         + 'no_material_objection Review. Reject is mathematical invalidation: it requires the admitter own '
         + 'concrete objections sufficient to defeat the exact frozen claim. Additional research is available '
         + 'through rh_mission_research_read; preserve exact sources used, '

@@ -19,15 +19,19 @@ from .candidate_a1_triage import (
 from .complete_claim_admission import (
     ADMISSION_ADMITTER_ROLE, ADMISSION_REVIEWER_ROLE,
     ADMISSION_DECISION_AUTHORIZE, ADMISSION_DECISION_REJECT,
-    ADMISSION_REVIEW_NO_MATERIAL_OBJECTION, AdmissionActorProvenance,
+    ADMISSION_REVIEW_NO_MATERIAL_OBJECTION, ADMISSION_REVIEW_MATERIAL_OBJECTION, AdmissionActorProvenance,
     AdmissionEvidenceRef, AdmissionMaterialObjection, AdmissionOwnerRevisionRef,
-    admission_review_evidence_id, prepare_admission_case,
+    parse_objection_resolutions, validate_objection_resolution, prepare_admission_case,
     prepare_admission_review, prepare_admission_decision,
+)
+from .intermediate_admission import (
+    INTERMEDIATE_CASE_PREFIX, ClaimRevisionRef, IntermediateCase, IntermediateDecision,
+    IntermediateReview, PublishedClaim, candidate_claim,
 )
 from .context_revision import read_context_revision
 from .json_support import canonical_json_bytes
 from .mission_operation_contract import (
-    validate_admission_case_request, validate_admission_review_request,
+    validate_participant_admission_case_request, validate_admission_review_request,
     validate_admission_decision_request, validate_candidate_a1_review_request,
 )
 from .participant_authority import authority_actor, validated_participant_binding
@@ -167,16 +171,18 @@ def validate_formal_commit(state: Any, authority: Mapping[str, Any], command: st
     facts = authorize_participant(state, authority["binding"])
     if not facts["current_holder"] or facts["preparing"] or facts["work_disposition"] != "continue":
         raise ValueError("formal effect requires its current active holder")
-    if command == "commit_complete_claim_admission_case":
+    if command in {"commit_complete_claim_admission_case", "commit_intermediate_case"}:
         if facts["role"] != "role1":
             raise ValueError("only Role1 may open a formal Admission Case")
         return
-    roles = {"commit_candidate_a1_triage_revision": "candidate_a1_reviewer",
+    roles = {"commit_intermediate_review": "admission_reviewer",
+             "commit_intermediate_decision": "admitter",
+             "commit_candidate_a1_triage_revision": "candidate_a1_reviewer",
              "commit_complete_claim_admission_review": "admission_reviewer",
              "commit_complete_claim_admission_decision": "admitter"}
     if command not in roles or facts["role"] != roles[command] or facts["assignment_id"] is None:
         raise ValueError("formal effect differs from its exact assigned role")
-    actor = record.admitter if command == "commit_complete_claim_admission_decision" else record.reviewer
+    actor = record.admitter if roles[command] == "admitter" else record.reviewer
     validate_formal_actor_source(actor, authority)
     assignment = state.read("assignment", facts["assignment_id"])
     scope = validate_formal_scope(assignment["document"].get("formal_scope"))
@@ -202,7 +208,7 @@ def validate_formal_commit(state: Any, authority: Mapping[str, Any], command: st
         raise ValueError("formal effect changes the exact assigned target or Context")
 
 
-def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: bool) -> Mapping[str, Any]:
+def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: bool, grant_id: str | None = None) -> Mapping[str, Any]:
     target = scope["target"]
     context = scope["context"]
     kind, context_id = service._parse_record_id(context["id"])
@@ -223,32 +229,51 @@ def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: b
                 "prohibited_participants": {item["participant_id"] for item in author_identity["contributors"] if item["participant_id"] is not None},
                 "triage": triage, "candidate": candidate}
     case_ref = AdmissionEvidenceRef(target["identity"], target["revision"], target["payload_sha256"])
-    case = service._store.read_complete_claim_admission_case(case_ref)
+    if case_ref.evidence_id.startswith(INTERMEDIATE_CASE_PREFIX):
+        case = service._store.read_intermediate_case(case_ref)
+        candidate = read_intermediate_candidate(service, case.candidate_ref)
+        contributors = (*case.contributors, case.opened_by)
+        prohibited = {item["native_thread_id"] for item in contributors}
+        prohibited_participants = {item["participant_id"] for item in contributors if item["participant_id"] is not None}
+        reviews = service._store.read_intermediate_case_reviews(case_ref)
+    else:
+        case = service._store.read_complete_claim_admission_case(case_ref)
+        triage, candidate = service._candidate_a1_selection_for_ref(
+            candidate_id=case.candidate_ref.candidate_id, revision=case.candidate_ref.revision,
+            payload_sha256=case.candidate_ref.digest_sha256, permit_committed_triage=True)
+        author_identity = service._store.read_candidate_author_identity(case.candidate_ref)
+        contributors = author_identity["contributors"]
+        prohibited = {case.candidate_author_thread_id, case.triage_reviewer_thread_id}
+        prohibited.update(item["native_thread_id"] for item in contributors)
+        prohibited_participants = {item["participant_id"] for item in contributors if item["participant_id"] is not None}
+        if triage.triage_record is not None:
+            identity = triage.triage_record.get("subject", {}).get("reviewer", {}).get("participant_binding", {})
+            if isinstance(identity.get("participant_id"), str):
+                prohibited_participants.add(identity["participant_id"])
+        reviews = service._store.read_admission_case_reviews(case_ref)
     if case.candidate_ref.mission_id != service._mission_id or case.project_id != service.project_id:
         _fail("participant_formal_case_mismatch", "Formal Case belongs to another Mission.")
-    prohibited = {case.candidate_author_thread_id, case.triage_reviewer_thread_id}
-    candidate_ref = {"candidate_id": case.candidate_ref.candidate_id,
-                     "revision": case.candidate_ref.revision,
+    candidate_ref = {"candidate_id": case.candidate_ref.candidate_id, "revision": case.candidate_ref.revision,
                      "payload_sha256": case.candidate_ref.digest_sha256}
-    triage, candidate = service._candidate_a1_selection_for_ref(**candidate_ref, permit_committed_triage=True)
-    author_identity = service._store.read_candidate_author_identity(case.candidate_ref)
-    prohibited.update(item["native_thread_id"] for item in author_identity["contributors"])
-    prohibited_participants: set[str] = {item["participant_id"] for item in author_identity["contributors"] if item["participant_id"] is not None}
-    if triage.triage_record is not None:
-        identity = triage.triage_record.get("subject", {}).get("reviewer", {}).get("participant_binding", {})
-        if isinstance(identity.get("participant_id"), str):
-            prohibited_participants.add(identity["participant_id"])
+    if any(item.candidate_ref != case.candidate_ref for item in reviews):
+        _fail("participant_formal_review_mismatch", "The relied Review differs from the exact Case.")
     review_ref = None
     if scope["role"] == "admitter":
-        review_id = admission_review_evidence_id(case_ref)
-        value = service._store.read_evidence_meaning_revision(review_id, 1)
-        review_ref = AdmissionEvidenceRef(review_id, 1, str(value["payload_digest"]))
-        review = service._store.read_complete_claim_admission_review(review_ref)
-        if review.case_ref != case_ref or review.candidate_ref != case.candidate_ref:
-            _fail("participant_formal_review_mismatch", "The relied Review differs from the exact Case.")
-        prohibited.add(review.reviewer.thread_id)
-        if review.reviewer.participant_binding is not None:
-            prohibited_participants.add(review.reviewer.participant_binding["participant_id"])
+        if not reviews:
+            _fail("participant_formal_review_missing", "The exact Case has no independent Admission Review.")
+        review_ref = reviews[-1].ref
+        for item in reviews:
+            prohibited.add(item.reviewer.thread_id)
+            if item.reviewer.participant_binding is not None:
+                prohibited_participants.add(item.reviewer.participant_binding["participant_id"])
+    elif reviews:
+        own_submission = next((item for item in reviews if item.reviewer.grant_id == grant_id), None)
+        if own_submission is not None:
+            review_ref = own_submission.prior_review_ref
+        elif reviews[-1].disposition == ADMISSION_REVIEW_MATERIAL_OBJECTION:
+            review_ref = reviews[-1].ref
+        else:
+            _fail("participant_formal_review_completed", "The Case already has an effective no-material-objection Review.")
     return {"candidate_ref": candidate_ref,
             "case_ref": case_ref.to_payload(), "review_ref": None if review_ref is None else review_ref.to_payload(),
             "source_closure": tuple(item.to_payload() for item in case.source_closure),
@@ -287,12 +312,26 @@ def issue_participant_formal_grant(service: Any, request: Mapping[str, Any], *, 
         project_commit_cut = int(service._store.read_metadata()["current_project_commit"])
     content = _target_content(service, scope, permit_triaged=False)
     _check_independence(service, authority, content)
-    material = {"schema_version": _GRANT_SCHEMA, "project_id": service.project_id,
-                "mission_id": service._mission_id, "role": authority.role,
-                "participant_binding": deep_thaw(_formal_identity(authority, assignment)),
+    return build_personal_grant(project_id=service.project_id, mission_id=service._mission_id,
+        role=authority.role, participant_binding=_formal_identity(authority, assignment),
+        assignment=assignment, context=scope["context"], candidate_ref=content["candidate_ref"],
+        case_ref=content["case_ref"], review_ref=content["review_ref"],
+        source_closure=content["source_closure"], project_commit_cut=project_commit_cut)
+
+
+def build_personal_grant(*, project_id: str, mission_id: str, role: str,
+                         participant_binding: Mapping[str, Any], assignment: Mapping[str, Any],
+                         context: Mapping[str, Any], candidate_ref: Mapping[str, Any],
+                         case_ref: Mapping[str, Any] | None, review_ref: Mapping[str, Any] | None,
+                         source_closure: Any, project_commit_cut: int) -> Mapping[str, Any]:
+    """Derive the same personal grant from issuance or authenticated historical state."""
+    material = {"schema_version": _GRANT_SCHEMA, "project_id": project_id,
+                "mission_id": mission_id, "role": role,
+                "participant_binding": deep_thaw(participant_binding),
                 "assignment_digest": assignment["payload_digest"], "assignment": assignment["document"]["instructions"],
-                "context": deep_thaw(scope["context"]),
-                **{key: deep_thaw(content[key]) for key in ("candidate_ref", "case_ref", "review_ref", "source_closure")},
+                "context": deep_thaw(context), "candidate_ref": deep_thaw(candidate_ref),
+                "case_ref": deep_thaw(case_ref), "review_ref": deep_thaw(review_ref),
+                "source_closure": deep_thaw(source_closure),
                 "allowed_modes": ["usage", "retrieve", "submit"],
                 "project_commit_cut": project_commit_cut}
     digest = hashlib.sha256(canonical_json_bytes(material)).hexdigest()
@@ -316,7 +355,7 @@ def validate_grant(service: Any, grant: Mapping[str, Any], *, binding: Mapping[s
     cut = grant["project_commit_cut"]
     if type(cut) is not int or cut < 0 or cut > int(service._store.read_metadata()["current_project_commit"]):
         _fail("participant_formal_grant_invalid", "The grant project cut is invalid.")
-    content = _target_content(service, scope, permit_triaged=True)
+    content = _target_content(service, scope, permit_triaged=True, grant_id=grant["grant_id"])
     _check_independence(service, authority, content)
     for key in ("candidate_ref", "case_ref", "review_ref", "source_closure"):
         if deep_thaw(grant[key]) != deep_thaw(content[key]):
@@ -357,9 +396,12 @@ def execute_participant_formal(service: Any, request: Mapping[str, Any], *, gran
                  "admitter": validate_admission_decision_request}[role]
     parsed = validator(request)
     if parsed["mode"] == "usage":
+        target = grant["case_ref"]
+        intermediate = target is not None and target["evidence_id"].startswith(INTERMEDIATE_CASE_PREFIX)
         return deep_freeze({"schema_version": "mathematical_research.participant_formal_usage.v1", "mode": "usage",
                             "role": role, "allowed_modes": ["usage", "retrieve", "submit"],
-                            "purpose": "Independently examine the exact assigned claim. Shared scientific sources remain available; exact sources actually used may be cited beyond the target's source closure.",
+                            "purpose": "Independently examine the exact assigned claim. A correction reviewer receives the prior material-objection Review and may report no remaining objection only with an individually source-backed resolution of each indexed objection on the unchanged case. Shared scientific sources remain available.",
+                            **({"submission_effect": "An author-disjoint approve Decision after a separate favorable review atomically publishes only this intermediate claim revision. The terminal RH verdict remains with its existing owner."} if intermediate else {}),
                             "target": deep_thaw(grant["candidate_ref"] if role == "candidate_a1_reviewer" else grant["case_ref"]),
                             "canonical_effect": "none", "public_effect": "none"})
     if parsed["mode"] == "retrieve":
@@ -395,51 +437,118 @@ def _submit_triage(service: Any, parsed: Mapping[str, Any], grant: Mapping[str, 
         "replayed": outcome.replayed, "canonical_effect": "none", "public_effect": "none"})
 
 
+def read_intermediate_candidate(service: Any, reference: CandidateA1Ref) -> Mapping[str, Any]:
+    candidate = service._read_recovery_owner_revision(
+        kind="candidate", identity=reference.candidate_id, revision=reference.revision)
+    if (reference.mission_id != service._mission_id or candidate["mission_id"] != reference.mission_id
+        or candidate["reference"]["payload_sha256"] != reference.digest_sha256):
+        _fail("admission_candidate_invalid", "Intermediate Admission requires the exact authenticated Mission Candidate.")
+    return candidate
+
+
+def _intermediate_baseline(service: Any) -> Any:
+    from .executive_orientation import canonical_snapshot_in_snapshot
+    with service._store.direct_recovery_read_scope():
+        return canonical_snapshot_in_snapshot(service)
+
+
 def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[str, Any], authority: Any) -> Mapping[str, Any]:
     reviewing = grant["role"] == "admission_reviewer"
     case_ref = AdmissionEvidenceRef.from_payload(grant["case_ref"])
-    case = service._store.read_complete_claim_admission_case(case_ref)
+    intermediate = case_ref.evidence_id.startswith(INTERMEDIATE_CASE_PREFIX)
+    if intermediate:
+        case = service._store.read_intermediate_case(case_ref)
+        baseline = _intermediate_baseline(service)
+    else:
+        case = service._store.read_complete_claim_admission_case(case_ref)
     actor = AdmissionActorProvenance(role=ADMISSION_REVIEWER_ROLE if reviewing else ADMISSION_ADMITTER_ROLE,
         identity=authority_actor(authority), thread_id=authority.native_thread_id, **_actor_values(grant))
-    cited = tuple(service._review_cited_owner_ref(item, mission_id=service._mission_id) for item in parsed.get("cited_basis", ()))
+    def resolve_citation(value: Mapping[str, Any]) -> AdmissionOwnerRevisionRef:
+        return service._review_cited_owner_ref(value, mission_id=service._mission_id)
+
     common = {"candidate_ref": case.candidate_ref, "case_ref": case_ref,
-              "disposition": parsed["disposition"], "objections": tuple(AdmissionMaterialObjection(**deep_thaw(item)) for item in parsed.get("objections", ())),
-              "cited_basis": cited, "limitations": tuple(parsed.get("limitations", ())), "non_inferences": tuple(parsed.get("non_inferences", ()))}
-    scope = {"kind": "complete_claim_admission_review_submission" if reviewing else "complete_claim_admission_decision_submission",
-             "candidate_id": case.candidate_ref.candidate_id, "candidate_revision": case.candidate_ref.revision,
-             "candidate_digest": case.candidate_ref.digest_sha256, "case_id": case_ref.evidence_id,
-             "case_digest": case_ref.payload_sha256, "grant_id": actor.grant_id}
+              "disposition": parsed["disposition"],
+              "objections": tuple(AdmissionMaterialObjection.from_payload(item) for item in parsed.get("objections", ())),
+              "cited_basis": tuple(resolve_citation(item) for item in parsed.get("cited_basis", ())),
+              "limitations": tuple(parsed.get("limitations", ())), "non_inferences": tuple(parsed.get("non_inferences", ()))}
+    domain = "intermediate_admission" if intermediate else "complete_claim_admission"
+    stage = "review" if reviewing else "decision"
+    scope = {"kind": f"{domain}_{stage}_submission", "candidate_id": case.candidate_ref.candidate_id,
+             "candidate_revision": case.candidate_ref.revision, "candidate_digest": case.candidate_ref.digest_sha256,
+             "case_id": case_ref.evidence_id, "case_digest": case_ref.payload_sha256, "grant_id": actor.grant_id}
+    if intermediate:
+        scope["grant_project_commit_cut"] = grant["project_commit_cut"]
     if reviewing:
-        record = prepare_admission_review(**common, reviewer=actor, review_finding=parsed["review_finding"])
-        commit = service._store.commit_complete_claim_admission_review
-        command = "complete-claim-admission-review:"
+        prior = AdmissionEvidenceRef.from_payload(grant["review_ref"]) if grant["review_ref"] is not None else None
+        details = {**common, "reviewer": actor, "review_finding": parsed["review_finding"],
+                   "prior_review_ref": prior, "objection_resolutions": parse_objection_resolutions(
+                       parsed.get("objection_resolutions", ()), resolve_citation)}
+        if intermediate:
+            record = IntermediateReview(**details)
+            if prior is not None:
+                record.check_prior_review(service._store.read_intermediate_review(prior))
+            commit = service._store.commit_intermediate_review
+        else:
+            record = prepare_admission_review(**details)
+            if prior is not None:
+                validate_objection_resolution(service._store.read_complete_claim_admission_review(prior), record)
+            commit = service._store.commit_complete_claim_admission_review
     else:
         review_ref = AdmissionEvidenceRef.from_payload(grant["review_ref"])
-        review = service._store.read_complete_claim_admission_review(review_ref)
+        review = (service._store.read_intermediate_review(review_ref) if intermediate
+                  else service._store.read_complete_claim_admission_review(review_ref))
         if parsed["disposition"] == ADMISSION_DECISION_AUTHORIZE and review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION:
             _fail("admission_authorization_denied", "authorize_exact_delta requires the exact no_material_objection Review.")
-        record = prepare_admission_decision(**common, review_ref=review_ref, admitter=actor,
-            decision_basis=parsed["decision_basis"], candidate_disposition=case.candidate_disposition, exact_claim=case.exact_claim)
+        details = {**common, "review_ref": review_ref, "admitter": actor, "decision_basis": parsed["decision_basis"]}
+        if intermediate:
+            record = IntermediateDecision(**details)
+            commit = service._store.commit_intermediate_decision
+        else:
+            record = prepare_admission_decision(**details, candidate_disposition=case.candidate_disposition, exact_claim=case.exact_claim)
+            commit = service._store.commit_complete_claim_admission_decision
         scope.update(review_id=review_ref.evidence_id, review_digest=review_ref.payload_sha256)
-        commit = service._store.commit_complete_claim_admission_decision
-        command = "complete-claim-admission-decision:"
     capture_id = _capture(service, parsed, grant, authority)
-    outcome = commit(executive_epoch_id=None, participant_authority=authority.to_mapping(), record=record,
+    command = domain.replace("_", "-") + "-" + stage + ":" + actor.grant_id
+    outcome = commit(**({"baseline_snapshot": baseline} if intermediate else {"executive_epoch_id": None}),
+        participant_authority=authority.to_mapping(), record=record,
         source={"capture_id": capture_id, "artifact_ordinal": 0, "exact_scope": scope}, lease=service._writer_lease(),
-        command_id=command + actor.grant_id, actor=actor.identity,
-        expected_canonical_authority_digest=authority.canonical_authority_digest)
-    return deep_freeze({"schema_version": "mathematical_research.complete_claim_admission_submission.v1",
+        command_id=command, actor=actor.identity, expected_canonical_authority_digest=authority.canonical_authority_digest)
+    published = intermediate and not reviewing and record.disposition == ADMISSION_DECISION_AUTHORIZE
+    ref = AdmissionEvidenceRef(record.evidence.evidence_id, 1, record.payload_digest)
+    return deep_freeze({"schema_version": f"mathematical_research.{domain}_submission.v1",
         "mode": "submit", "status": "completed", "role": actor.role, "disposition": record.disposition,
-        "record_ref": service._admission_outward_ref(AdmissionEvidenceRef(record.evidence.evidence_id, 1, record.payload_digest)),
+        "record_ref": service._admission_outward_ref(ref),
+        **({"published_claim": PublishedClaim.from_authorization(case, review, record).claim_ref.to_payload()} if published else {}),
         "canonical_result_binding": deep_thaw(getattr(record, "canonical_result_binding", None)),
-        "candidate_a1_effect": "resolve_exact_a1_as_independently_invalidated" if not reviewing and record.disposition == ADMISSION_DECISION_REJECT else "none",
-        "replayed": outcome.replayed, "canonical_effect": "none", "mathematical_effect": "none",
+        "candidate_a1_effect": "resolve_exact_a1_as_independently_invalidated" if not intermediate and not reviewing and record.disposition == ADMISSION_DECISION_REJECT else "none",
+        "replayed": outcome.replayed, "canonical_effect": "published_intermediate_claim" if published else "none",
+        "mathematical_effect": "admitted_intermediate_claim" if published else "none",
         "mission_effect": "none", "strategy_effect": "none", "public_effect": "none"})
+
+
+def _open_intermediate_case(service: Any, proposal: Mapping[str, Any], ref: CandidateA1Ref, authority: Any) -> Mapping[str, Any]:
+    candidate = read_intermediate_candidate(service, ref)
+    claim = candidate_claim(candidate["document"])
+    authors = service._store.read_candidate_author_identity(ref)
+    case = IntermediateCase(project_id=service.project_id, candidate_ref=ref, opened_by=authority.binding,
+        baseline_authority_digest=authority.canonical_authority_digest, claim_id=proposal["claim_id"],
+        expected_head=None if proposal["expected_head"] is None else ClaimRevisionRef.from_payload(proposal["expected_head"]),
+        dependencies=tuple(ClaimRevisionRef.from_payload(item) for item in proposal["dependencies"]),
+        change_basis=proposal["change_basis"], claim=claim,
+        source_closure=tuple(AdmissionOwnerRevisionRef.from_payload(item) for item in
+                             service._candidate_a1_review_source_closure(candidate, require_a1=False)),
+        contributors=tuple({key: row[key] for key in ("native_thread_id", "participant_id")} for row in authors["contributors"]))
+    outcome = service._store.commit_intermediate_case(record=case, baseline_snapshot=_intermediate_baseline(service),
+        participant_authority=authority.to_mapping(), lease=service._writer_lease(), actor=authority_actor(authority),
+        command_id="intermediate-admission-case:" + case.ref.evidence_id, expected_canonical_authority_digest=authority.canonical_authority_digest)
+    return deep_freeze({"schema_version": "mathematical_research.intermediate_admission_case_result.v1", "status": "opened",
+        "case_ref": service._admission_outward_ref(case.ref), "candidate_ref": ref.to_payload(), "replayed": outcome.replayed,
+        "canonical_effect": "none", "mathematical_effect": "none", "mission_effect": "none", "strategy_effect": "none", "public_effect": "none"})
 
 
 def open_participant_admission_case(service: Any, request: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
     from .workspace_store import StaleCommandError
-    parsed = validate_admission_case_request(request)
+    parsed = validate_participant_admission_case_request(request)
     authority = service._participant_authority(binding)
     facts = authority.material["authorization"]
     if authority.role != "role1" or not facts["current_holder"] or facts["preparing"] or facts["work_disposition"] != "continue":
@@ -449,6 +558,8 @@ def open_participant_admission_case(service: Any, request: Mapping[str, Any], *,
     if kind != "candidate":
         _fail("admission_candidate_invalid", "Admission requires one exact Candidate revision.")
     ref = CandidateA1Ref(service._mission_id, candidate_id, selector["revision"], selector["payload_sha256"])
+    if "intermediate" in parsed:
+        return _open_intermediate_case(service, parsed["intermediate"], ref, authority)
     triage, candidate = service._candidate_a1_selection_for_ref(candidate_id=candidate_id, revision=ref.revision,
         payload_sha256=ref.digest_sha256, permit_committed_triage=True)
     if triage.hold_lifecycle != "open" or triage.triage_disposition != CANDIDATE_A1_TRIAGE_ADMISSION_READY or triage.triage_record is None:

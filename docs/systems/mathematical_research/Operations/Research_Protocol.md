@@ -604,6 +604,26 @@ retrieval materializations and retained reopening/closeout procedure belong to
 the [historical checkpoint contract](../Contracts.md#checkpoint-and-recovery-contract),
 not the current participant handoff procedure.
 
+## Intermediate lemmas and corrections
+
+When a finding could change what other researchers rely on, identify its
+exact claim, proof, scope and dependencies. For a correction, distinguish
+the statement that changes from conclusions that still follow. A researcher
+can contribute the Candidate in the ordinary way. Role1 can open an
+intermediate Admission case when independent adjudication has scientific
+value. The reviewer reconstructs that argument and checks its hypotheses.
+A distinct admitter evaluates the claim and the exact review. An authorized
+publication takes effect at its Store cut while unrelated investigations proceed.
+
+Read an intermediate claim at the cut needed for the question. When using it
+in a new argument, inspect the current claim and pin the exact premises on
+which the inference depends. When reconstructing an earlier result, retain
+the versions its authors actually used. Communicate a correction to people
+depending on the affected inference. The conclusion may survive if the
+new assumptions suffice or a different argument supplies the missing step.
+The mathematical work of establishing that consequence belongs to the
+researcher. An old citation alone cannot settle it.
+
 ## Potential proof or disproof
 
 The scientific claim, independent-review and Admission obligations in this
@@ -689,6 +709,14 @@ objections and cannot authorize. Generic uncertainty, incomplete checking,
 confidence, or operational readiness is not an objection: persist no `reject`
 and leave the exact A1 live. A Review with exact `no_material_objection` is then
 considered by a different independently assigned admitter for authorization.
+
+A specific rebuttal of a material Review objection may warrant independent
+re-examination by the original or a successor reviewer. Use the exact unchanged
+Case and original Review. Check each objection against its cited sources and the
+frozen argument. A complete resolution preserves the evidence and reasoning for
+each objection in a corrected Review. A remaining objection stays open for
+adjudication. A proof repair or new premise belongs in a revised Candidate.
+The admitter receives both Reviews and must be independent of both reviewers.
 
 The admitter may discover a fatal defect the reviewer missed, including after
 `no_material_objection`. `reject` may therefore follow either Review

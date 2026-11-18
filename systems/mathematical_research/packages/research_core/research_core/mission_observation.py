@@ -271,6 +271,15 @@ def _exact(service: Any, request: Mapping[str, Any], cut: int) -> dict[str, Any]
         raw = canonical_json_bytes(reference)
         trust = "custody_descriptor"
         media_type = "application/json"
+    elif handle.startswith("canonical:"):
+        from .canonical_items import canonical_item_read
+        item = canonical_item_read(service, handle, cut=cut)
+        if item is None or item["status"] != "readable":
+            raise _Unavailable("canonical_item_not_available_at_cut")
+        raw = item["readable_content"].encode("utf-8")
+        document = json.loads(raw)
+        reference = {key: document[key] for key in ("family", "identity", "revision", "payload_sha256")}
+        trust, media_type = item["trust_class"], "application/json"
     elif handle.startswith("capture-artifact:"):
         evidence_handle = request.get("source_evidence")
         if not isinstance(evidence_handle, str) or not evidence_handle.startswith("evidence:"):
@@ -319,6 +328,8 @@ def _exact(service: Any, request: Mapping[str, Any], cut: int) -> dict[str, Any]
 
 
 def _evidence_document(service: Any, owner: Mapping[str, Any], cut: int) -> dict[str, Any]:
+    from .canonical_items import publication_status_for_evidence
+
     reference = owner["reference"]
     evidence = service._store.read_evidence_meaning_revision(reference["identity"], reference["revision"],
         source_project_commit=cut)
@@ -326,6 +337,10 @@ def _evidence_document(service: Any, owner: Mapping[str, Any], cut: int) -> dict
         raise WorkspaceIntegrityError("observation Evidence changed its authenticated payload")
     document = semantic_owner_document("evidence", evidence["record"])
     document["source_navigation"] = evidence_source_navigation(evidence["sources"])
+    status = publication_status_for_evidence(service, evidence_id=reference["identity"],
+        revision=reference["revision"], payload_sha256=reference["payload_sha256"], cut=cut)
+    if status is not None:
+        document["canonical_item"] = status
     return document
 
 

@@ -1377,10 +1377,9 @@ consumers are traced, its mathematical and evidentiary meaning is preserved,
 and rollback no longer requires it.
 
 Migration begins with read-only projections and exact dependency tracing. The
-implemented Admission path prepares one exact Decision-derived canonical delta,
-and the separately authorized canonical writer may apply it only at the
-inactive checkpoint boundary. There is no incumbent live whole-document
-transaction to preserve or reactivate.
+project verdict has a separately authorized writer at the inactive Mission
+boundary. Intermediate claim publication preserves the exact initial state and
+the predecessors of each revised claim.
 
 ## Proof constitution
 
@@ -1502,6 +1501,26 @@ and silent deletion are forbidden. Corrections, narrowing, demotion,
 supersession, or refutation preserve the prior record. Automation may validate
 shape, integrity, reproducibility, and formal certificates; it cannot decide
 that an informal argument establishes its intended mathematical meaning.
+
+### Intermediate mathematical publication
+
+The Mission may publish an independently adjudicated intermediate lemma or
+correction while research continues. Select this path when a result changes
+what later arguments may rely on, including a correction to a claim in the
+release-bound state. Routine exploration can remain in Candidates and Evidence.
+A purported complete proof or disproof of RH follows the complete-target
+Candidate and A1 process, even when expressed through an equivalent criterion.
+
+Role1 opens a case on the exact attributed Candidate, the proposed claim, its
+current predecessor and the particular mathematical premises used. A reviewer
+independent of its authors examines the argument. A separately authorized
+admitter decides whether that exact change is warranted. The Store validates
+the identities, current grants and premise versions when it commits an
+authorized publication. Readers can recover the decision, the prior claim and
+the exact mathematics available at an earlier cut. Two decisions about the
+same predecessor cannot both replace it.
+
+[Private operational or separate-project material omitted.]
 
 ### Completion, proof-candidate holds, and public disclosure
 
@@ -1931,13 +1950,18 @@ L(x) = h'(x) / h(x)
 m_n = (-1)^n [x^n] L(x)
 ```
 
-For that program, the exact theta normalization and source conventions remain
-fixed; source-side work cannot assume RH or a target-equivalent conclusion;
-both unshifted and shifted Hankel obligations `B0` and `B1` must hold at all
-orders; finite moments, minors, eigenvalues, zero checks, or diagnostics cannot
-establish the all-order theorem; and termwise operations, multiplicities,
-boundaries, domains, and limit order remain explicit. One-channel work cannot
-close the program.
+The exact theta normalization and source conventions fix the meaning of both
+Hankel ladders. For these moments, all-order positivity of either `B0` or
+`B1` individually is equivalent to RH. A source proof may choose one fixed
+ladder and prove its quadratic form nonnegative on every finite coefficient
+vector. The other ladder then follows. An independently derived proof for
+the pair also suffices. A finite positive test supplies only its stated
+finite result. A certified negative quadratic form on an actual block in
+either ladder would disprove RH. The
+[single-ladder criterion](Scientific_Results.md#single-ladder-criterion)
+gives the proof and its scope. Source-side premises must be independent of
+RH and its equivalents. Termwise operations, multiplicities, boundaries,
+domains and limit order remain explicit.
 
 The current theta-to-Stieltjes frontier, including `T-001`, remains open rather
 than false. An orthogonal RH program does not automatically inherit `B0`, `B1`,
@@ -2617,6 +2641,13 @@ canonical writer. No reviewer count, quorum, score,
 confidence threshold, mandatory round, or all-Workspace readiness condition is
 part of this plane.
 
+An independent reviewer may correct a mistaken material-objection Review when
+the unchanged proof answers every preserved objection on exact scientific
+grounds. Each objection, its source-backed rebuttal and the original and
+correcting actors remain inspectable. The admitter must assess the effective
+Review independently of both actors. No additional review is due in the
+ordinary case.
+
 [Private operational or separate-project material omitted.]
 
 Researchers and descendants never pause the Mission. They report operational
@@ -2706,13 +2737,7 @@ mathematical progress. No-Result may be honest and neutral. A process receipt,
 hash, attestation, release record, output count, or well-formed checkpoint
 without such a delta is not RH progress.
 
-The active noncanonical runtime may persist proof-neutral Admission Case,
-review, and Decision Evidence through the separate role-scoped plane; it may
-not perform canonical mutation, public disclosure, or proof promotion. The
-exclusive canonical writer runs only against an inactive retained Mission and
-one exact authorizing Decision. Candidate-author/reviewer/admitter separation
-and an exact atomic canonical transition remain mandatory. The local stdio MCP
-and Protocol Runner gain no Strategy or proof authority from this architecture.
+[Private operational or separate-project material omitted.]
 
 ## Current participant Admission operator boundary
 

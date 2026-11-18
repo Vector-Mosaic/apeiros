@@ -236,6 +236,45 @@ class ResearchReadTests(CurrentParticipantReadFixture, unittest.TestCase):
                 self._read("search", query="research-read-page-marker", page_size=1, cursor=cursor,
                            binding={**self.binding, **changes})
 
+    def test_disposed_canonical_basis_does_not_hide_unrelated_read_in_same_batch(self):
+        from research_core.workspace_store import StaleCommandError, _OrdinarySecurityDispositionError
+
+        def disposed(*args, **kwargs):
+            raise StaleCommandError("Evidence unavailable") from _OrdinarySecurityDispositionError("disposed")
+
+        with mock.patch("research_core.canonical_items.canonical_item_read", side_effect=disposed):
+            unavailable, unrelated = self._read("read", ids=[
+                "canonical:claims/claim.disposed@1", "strategy:strategy.theta.1"
+            ])["result"]["items"]
+        self.assertEqual(unavailable["status"], "unavailable")
+        self.assertEqual(unavailable["reason"], "security_disposed")
+        self.assertNotIn("readable_content", unavailable)
+        self.assertEqual(unrelated["status"], "readable")
+
+    def test_canonical_inventory_cursor_keeps_its_cut_even_on_an_empty_scan_page(self):
+        # The Store's protected Evidence namespace can yield no visible
+        # publication on an intermediate scan page. Exercise the actual reader
+        # and signer independently of where the Store splits that range.
+        ref = {"family": "claims", "identity": "claim.read-page", "revision": 1,
+               "payload_sha256": "e" * 64, "handle": "canonical:claims/claim.read-page@1"}
+        pages = [{"items": [], "next_after": "first-position"}, {"items": [ref], "next_after": None}]
+        with mock.patch("research_core.canonical_items.canonical_item_page", side_effect=pages) as page:
+            first = self._read("canonical_items", page_size=1)
+            cursor = first["result"]["next_cursor"]
+            self.assertEqual(first["result"]["completeness"], "page")
+            self.assertEqual(first["result"]["items"], [])
+            self.assertTrue(cursor)
+            self._candidate("read-after-canonical-inventory")
+            second = self._read("canonical_items", cursor=cursor, page_size=10)
+        cut = first["project_commit_cut"]
+        self.assertEqual(second["project_commit_cut"], cut)
+        self.assertEqual(page.call_args_list, [mock.call(self.interface, cut=cut, after=None, limit=1),
+                                              mock.call(self.interface, cut=cut, after="first-position", limit=10)])
+        self.assertEqual(second["result"]["items"], [ref])
+        self.assertIsNone(second["result"]["next_cursor"])
+        with self.assertRaises(MissionInterfaceError):
+            self._read("canonical_items", cursor=cursor, key={"cursor_mac_key": "ab" * 32})
+
     def test_exact_historical_revision_does_not_float_with_new_context(self):
         first = self._context("research-history", "The original retained account.")
         original = self._read("read", ids=["context:research-history@1"])

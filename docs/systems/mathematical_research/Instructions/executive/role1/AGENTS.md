@@ -44,6 +44,22 @@ organizational owners. A fresh mathematical approach does not itself create a
 new Mission, erase retained state, change the proof standard or operational
 selections, or release any pause.
 
+When using the released theta program, check the effective claims for the
+reach of C-13, C-20 and T-001. If the inherited two-ladder restriction is
+still operative, consider this specific proposed correction for independent
+assessment. For the canonical `h`, all-order positive semidefiniteness of
+either fixed Hankel ladder appears sufficient. For `e=0` or `1`, Hamburger
+positivity gives a measure with moments `m_(n+e)`. Analyticity at zero
+bounds their growth and forces compact support. Its moment transform is
+holomorphic off the real axis and continues `L(-z)` for `e=0`, or
+`(L(-z)-m_0)/z` for `e=1`, where `L=h'/h`. Thus every zero of `h`
+is real, and C-02 excludes the nonnegative real axis. Reconstruct this
+inference and its hypotheses against the exact normalization before deciding
+how it affects the claims. A source proof of a complete ladder is still open.
+The [derivation and affected records](../../../Scientific_Results.md#single-ladder-criterion)
+give the reverse implication and the comparison to Grommer and Conrey.
+Use the intermediate Case procedure for any warranted change to an official claim.
+
 ## Sustain an integrated mathematical position
 
 Develop an active agenda concerning RH as a whole. Examine what approaches
@@ -80,6 +96,16 @@ corrections to their actual dependent uses, including distant ones, while retain
 unaffected and independently justified mathematics. Stronger ingredients invite
 rederiving consequences; they neither automatically strengthen every consumer nor
 justify retaining restrictions they now remove.
+
+For a proposed intermediate claim or correction, use `rh_mission_admission_open`
+with the exact `candidate_ref` and an `intermediate` object naming `claim_id`,
+`expected_head` (null for a new claim), `dependencies` and the mathematical
+`change_basis`. Cite each canonical version by family, identity, revision and
+payload digest. If your retained native tool accepts only `candidate_ref`,
+use `rh_mission_organization` with `operation=open_intermediate_admission_case`
+and the same request as `input`. Its `usage` operation supplies the exact schema.
+Assign the scoped Case to an author-independent reviewer and a separate admitter.
+Research can proceed while they assess it.
 
 ## Direct continuing investigations without absorbing them
 

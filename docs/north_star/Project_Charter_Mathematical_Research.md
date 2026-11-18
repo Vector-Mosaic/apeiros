@@ -37,7 +37,8 @@ real project establishes that need.
 - A future researcher can identify the first open dependency without rereading
   assistant-generated working notes.
 - Exact statements, hypotheses, verdicts, citations, and downstream usability
-  are kept together in one validated state document.
+  belong to one mathematical authority. A researcher can recover the precise
+  version an argument used and determine whether a later correction affects it.
 - Counterexamples and route exclusions are permanent gates unless a later
   audited result explicitly supersedes them.
 - Exact symbolic checks and numerical diagnostics are reproducible and labeled
@@ -59,8 +60,12 @@ real project establishes that need.
    conditional or supporting work.
 3. A source-side RH proof may not assume RH, a zeta-zero expansion requiring
    RH, or an equivalent target conclusion.
-4. Both unshifted and shifted Hankel obligations must be discharged; proving
-   only the shifted ladder is not enough.
+4. For the canonical xi-derived moments, proving positive semidefiniteness
+   of every finite block in either one fixed Hankel ladder suffices for RH.
+   A certified negative quadratic form on an actual block would disprove RH.
+   Finite positive tests leave the all-order question open. The
+   [single-ladder criterion](../systems/mathematical_research/Scientific_Results.md#single-ladder-criterion)
+   gives the hypotheses and proof.
 5. Literature citations must record exact theorem or proposition locators and
    hypotheses before they are used as proof inputs.
 6. Candidate A1 is a high-recall preservation and owner-attention boundary;

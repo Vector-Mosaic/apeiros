@@ -283,15 +283,25 @@ _CAPTURE_ANNOTATION_RECORD_ID = _prefixed_record_id(
     ),
     examples=("capture-annotation:no-current-delta",),
 )
+_RETRIEVAL_OWNER_KINDS = "candidate|branch|strategy|context|evidence|capture-annotation"
+_CANONICAL_CLAIM_ID = r"claim\.[A-Za-z0-9_.:-]{1,154}"
+_CANONICAL_CLAIM_HANDLE = rf"canonical:claims/{_CANONICAL_CLAIM_ID}(?:@(?:0|[1-9][0-9]*))?"
+
+
+def _retrieval_id_pattern(owner_kinds: str, *, canonical_claims: bool = False) -> str:
+    handles = [
+        rf"(?:{owner_kinds}):[A-Za-z0-9][A-Za-z0-9._:-]{{0,191}}(?:@[1-9][0-9]*)?",
+        r"capture:raw-capture:[0-9a-f]{48}",
+        r"capture-artifact:raw-capture:[0-9a-f]{48}#(?:0|[1-9][0-9]*)",
+    ]
+    if canonical_claims:
+        handles.append(_CANONICAL_CLAIM_HANDLE)
+    return "^(?:" + "|".join(handles) + r")(?![\s\S])"
+
+
 _RETRIEVAL_RECORD_ID = {
     "type": "string",
-    "pattern": (
-        r"^(?:(?:candidate|branch|strategy|context|evidence|capture-annotation):"
-        r"[A-Za-z0-9][A-Za-z0-9._:-]{0,191}(?:@[1-9][0-9]*)?"
-        r"|capture:raw-capture:[0-9a-f]{48}"
-        r"|capture-artifact:raw-capture:[0-9a-f]{48}#(?:0|[1-9][0-9]*))"
-        r"(?![\s\S])"
-    ),
+    "pattern": _retrieval_id_pattern(_RETRIEVAL_OWNER_KINDS),
     "description": (
         "Use one exact readable handle selected from the current Executive "
         "orientation, a successful owner-write result, or authorized bounded "
@@ -821,7 +831,7 @@ _LEGACY_RETRIEVE_INPUT_SCHEMA = {
 DISCOVERY_RETRIEVE_MODES = ("discover", "discover_batch", "source_read", "discovery_status")
 ROOT_RETRIEVE_MODES = (
     "read", "search", "inventory", "checkpoint", "changes_since_checkpoint",
-    "hooks", "captures", "proof_attention", "publication_result",
+    "hooks", "captures", "proof_attention", "publication_result", "canonical_items",
     *HISTORICAL_RETRIEVE_MODES, *DISCOVERY_RETRIEVE_MODES,
 )
 ROOT_RETRIEVAL_KINDS = (
@@ -835,9 +845,10 @@ ROOT_CHECKPOINT_SECTIONS = (
 )
 _ROOT_RETRIEVAL_RECORD_ID = {
     **deep_thaw(_RETRIEVAL_RECORD_ID),
-    "pattern": _RETRIEVAL_RECORD_ID["pattern"].replace(
-        "candidate|branch|strategy|context|evidence|capture-annotation",
-        "mission|session|candidate|branch|strategy|context|evidence|capture-annotation",
+    "pattern": _retrieval_id_pattern("mission|session|" + _RETRIEVAL_OWNER_KINDS, canonical_claims=True),
+    "description": _RETRIEVAL_RECORD_ID["description"] + (
+        " Read canonical:claims/<id> for the effective claim at the selected cut, "
+        "@0 for its release seed, or @N for a specific published revision."
     ),
 }
 _ROOT_PAGE_INPUT = {"page_size": _HISTORICAL_PAGE_SIZE, "cursor": _HISTORICAL_CURSOR}
@@ -906,6 +917,8 @@ _DISCOVERY_RESULT = _closed({
 _ROOT_RETRIEVE_INPUT_SCHEMA = {
     "oneOf": [
         *deep_thaw(_DISCOVERY_SELECTIONS),
+        {**_root_query_schema("canonical_items", {}),
+         "description": "List independently adjudicated intermediate claim publications effective at the first page’s cut. Use read with a returned exact handle to inspect the statement, dependencies and standing. Release-only claims are available by exact read."},
         _closed({"mode": {"const": "publication_result"}, "command_id": _TEXT}),
         _closed({"mode": {"const": "read"}, "purpose": _TEXT,
                  "ids": _array(_ROOT_RETRIEVAL_RECORD_ID, nonempty=True)}),
@@ -1116,6 +1129,8 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
         {"label": "Read the current Executive orientation", "input": {}},
     ),
     RETRIEVE: (
+        {"label": "Find official intermediate claim revisions",
+         "input": {"mode": "canonical_items", "purpose": "Find published lemmas and corrections to inspect."}},
         {
             "label": "Resolve one returned worker result by exact child thread id",
             "input": {
@@ -1397,7 +1412,18 @@ _STRATEGY_READ_FIELDS = ("mission_continuation", "integrated_comparison", "causa
 # Source-change qualifications and exact read have different jobs. Each owner
 # keeps its declared qualification fields; arbitrary exact-read fields do not
 # expand this projection. Authored mathematics remains literal, not scrubbed.
+PUBLICATION_QUALIFICATION_FIELDS = (
+    "claim_id", "claim", "change_basis", "review_limitations", "review_non_inferences",
+    "decision_limitations", "decision_non_inferences",
+)
+_CLAIM_PREMISE = _closed({"family": {"const": "claims"}, "identity": _TEXT,
+                         "revision": {"type": "integer", "minimum": 0}, "payload_sha256": _LOWER_SHA256})
 _EVIDENCE_QUALIFICATION_SUBJECTS = {
+    "intermediate_canonical_claim": _closed({
+        **{field: {} for field in PUBLICATION_QUALIFICATION_FIELDS},
+        "premise_conflicts": _array(_closed({"reason": _enum("stale", "missing", "circular"),
+            "expected": _CLAIM_PREMISE, "current": _nullable(_CLAIM_PREMISE), "via": _nullable(_TEXT)}), nonempty=True),
+    }, required=PUBLICATION_QUALIFICATION_FIELDS),
     "evidence_meaning": _closed(
         {"statement": _TEXT, "semantic_role": _TEXT, "decision_consequence": _TEXT},
         required=("statement", "semantic_role"),
@@ -1413,7 +1439,7 @@ _EVIDENCE_QUALIFICATION_SUBJECTS = {
     )}, required=()),
     "complete_claim_admission_review": _closed({field: {} for field in (
         "candidate_ref", "case_ref", "disposition", "review_finding",
-        "objections", "cited_basis",
+        "objections", "cited_basis", "prior_review_ref", "objection_resolutions",
     )}, required=()),
     "complete_claim_admission_decision": _closed({field: {} for field in (
         "candidate_ref", "case_ref", "review_ref", "disposition",
@@ -1527,7 +1553,7 @@ _SCIENTIFIC_CONTEXT = _closed({
         "cited_reference": _EXACT_OWNER_REFERENCE,
         "current_reference": _nullable(_EXACT_OWNER_REFERENCE),
         "selection": _nullable(_CONTEXT_SOURCE_SELECTION),
-        "state": _enum("advanced_same_identity", "no_current_head", "current_unavailable"),
+        "state": _enum("advanced_same_identity", "premises_require_reconciliation", "no_current_head", "current_unavailable"),
         "affected": _array(_closed({"context_reference": _EXACT_CONTEXT_REFERENCE,
                                      "treatment_id": _TEXT,
                                      "roles": _array(_enum("history", "recognition", "reliance"), nonempty=True)}), nonempty=True),
@@ -1556,7 +1582,7 @@ _EXECUTIVE_ORIENTATION = _closed({
 _ROOT_READ_OUTCOME = {"oneOf": [
     _closed({"requested_id": _TEXT, "status": {"const": "readable"}, "id": _TEXT, "kind": _TEXT, "title": _TEXT,
         "readable_content": {"type": "string"}, "completeness": _enum("complete", "structured_view", "complete_declared_semantic_projection"),
-        "trust_class": _enum("semantic_owner_projection", "untrusted_raw_material", "custody_descriptor")}),
+        "trust_class": _enum("semantic_owner_projection", "untrusted_raw_material", "custody_descriptor", "authenticated_canonical_item")}),
     _closed({"requested_id": _TEXT, "status": _enum("not_found", "unavailable"), "reason": _TEXT, "correction": _TEXT}),
 ]}
 _DESCRIPTOR = _closed({"id": _TEXT, "kind": _TEXT, "title": _TEXT,
@@ -1576,6 +1602,11 @@ _CAPTURE_DESCRIPTOR = _closed({"id": _TEXT, "kind": {"const": "capture"}, "title
     required=("id", "kind", "title", "capture_kind", "origin_epoch_id", "origin_epoch_state", "late_classification", "cut_relation", "pending_state", "native_lineage", "artifacts", "failed_interval_or_late_output", "trust_class", "completeness"))
 _ROOT_QUERY_ITEMS = {
     "read": _ROOT_READ_OUTCOME,
+    "canonical_items": _closed({
+        "family": {"const": "claims"}, "identity": _TEXT,
+        "revision": {"type": "integer", "minimum": 1}, "payload_sha256": _LOWER_SHA256,
+        "handle": _TEXT,
+    }),
     "search": {"oneOf": [_DESCRIPTOR, _CAPTURE_DESCRIPTOR]},
     "inventory": {"oneOf": [_DESCRIPTOR, _CAPTURE_DESCRIPTOR]},
     "checkpoint": {"oneOf": [
@@ -1780,12 +1811,15 @@ def _validate_scientific_orientation_relationships(value: Mapping[str, Any]) -> 
                 raise ValueError("source change names an unexposed or history-only use")
             if not any(source["reference"] == cited and source["selection"] == selection and set(affected["roles"]) == set(source["roles"]) for source in treatment["sources"]):
                 raise ValueError("source change differs from the treatment's exact authored use")
-        if change["state"] != "advanced_same_identity":
+        if change["state"] not in {"advanced_same_identity", "premises_require_reconciliation"}:
             if (change["state"] == "no_current_head" and current is not None) or change["qualification"] is not None or change["qualification_ref"] is not None:
                 raise ValueError("unavailable source has inconsistent qualification")
             continue
-        if current is None or current["revision"] == cited["revision"] or ((change["qualification"] is None) == (change["qualification_ref"] is None)):
-            raise ValueError("advanced source requires exactly one current qualification")
+        same_head = change["state"] == "premises_require_reconciliation"
+        if current is None or (current == cited) != same_head or ((change["qualification"] is None) == (change["qualification_ref"] is None)):
+            raise ValueError("changed source requires one current qualification at its declared revision")
+        if not same_head and current["revision"] == cited["revision"]:
+            raise ValueError("advanced source requires a new revision")
         qualification = change["qualification"]
         if change["qualification_ref"] is not None:
             path = pointer(change["qualification_ref"])
@@ -1796,6 +1830,9 @@ def _validate_scientific_orientation_relationships(value: Mapping[str, Any]) -> 
                 qualification = other["qualification"]
             else:
                 raise ValueError("qualification reference must name one direct exact source projection")
+        if same_head and (current["kind"] != "evidence" or qualification.get("subtype") != "intermediate_canonical_claim"
+                          or not qualification["subject"].get("premise_conflicts")):
+            raise ValueError("changed premises require conflicts on the same published mathematical claim")
         if current["kind"] == "context":
             if not isinstance(qualification, Mapping) or qualification.get("selection") != selection:
                 raise ValueError("Context qualification changed selected use")
@@ -2135,6 +2172,9 @@ _OPERATIONS = (
             "that the command failed or is not still waiting/running. These lookups read "
             "committed state without waiting for unrelated saves. Capture pending selects "
             "already-saved material awaiting interpretation, not in-flight capture work. "
+            "Use canonical_items to enumerate independently admitted intermediate claim heads at one cut. "
+            "Read canonical:claims/<id> for its effective meaning or append @revision for its exact "
+            "earlier meaning and standing. Revision zero identifies the release seed. "
             "Use captures with exact thread_ids filters and page_size/cursor paging when "
             "selecting several capture descriptors. Read consumes only exact selected handles. "
             "For acquired literature and retained bodies, discover defaults to fast indexed text "
@@ -2398,7 +2438,7 @@ def research_read_selection_schema() -> Mapping[str, Any]:
     return deep_freeze({"oneOf": [
         *deep_thaw(_DISCOVERY_SELECTIONS),
         *[deep_thaw(item) for item in _ROOT_RETRIEVE_INPUT_SCHEMA["oneOf"]
-          if item["properties"]["mode"]["const"] in {"read", "search"}],
+          if item["properties"]["mode"]["const"] in {"read", "search", "canonical_items"}],
         *[deep_thaw(item) for item in _HISTORICAL_RETRIEVE_INPUT_SCHEMA["oneOf"]
           if item["properties"]["mode"]["const"] in HISTORICAL_RETRIEVE_MODES],
         _closed({"mode": {"const": "selected_context"}, "purpose": _TEXT,
@@ -2442,7 +2482,7 @@ def research_retrieval_result_schema() -> Mapping[str, Any]:
     return deep_freeze({"oneOf": [
         _DISCOVERY_RESULT,
         *[deep_thaw(item) for item in _ROOT_RETRIEVAL_RESULT["oneOf"]
-          if item["properties"]["mode"]["const"] in {"read", "search"}],
+          if item["properties"]["mode"]["const"] in {"read", "search", "canonical_items"}],
         _HISTORICAL_READ_RESULT,
         _closed({"mode": {"const": "selected_context"}, "purpose": _TEXT,
                  "items": _array(_ROOT_READ_OUTCOME), "next_cursor": {"type": "null"}}),
@@ -2656,6 +2696,27 @@ def admission_case_request_schema() -> Mapping[str, Any]:
     )
 
 
+def participant_admission_case_request_schema() -> Mapping[str, Any]:
+    """A continuing participant may also open an exact intermediate claim Case."""
+    claim_id = {"type": "string", "pattern": rf"^{_CANONICAL_CLAIM_ID}(?![\s\S])"}
+    claim_ref = _closed({
+        "family": {"const": "claims"},
+        "identity": claim_id,
+        "revision": {"type": "integer", "minimum": 0},
+        "payload_sha256": _LOWER_SHA256,
+    })
+    intermediate = _closed({
+        "claim_id": claim_id,
+        "expected_head": _nullable(claim_ref),
+        "dependencies": _array(claim_ref),
+        "change_basis": _TEXT,
+    })
+    return deep_freeze(_closed({
+        **admission_case_request_schema()["properties"],
+        "intermediate": intermediate,
+    }, required=["candidate_ref"]))
+
+
 def _validate_admission_contract_request(
     value: Mapping[str, Any],
     *,
@@ -2679,6 +2740,15 @@ def validate_admission_case_request(value: Mapping[str, Any]) -> Mapping[str, An
         schema=admission_case_request_schema(),
         code="admission_case_request_invalid",
         label="Admission Case request",
+    )
+
+
+def validate_participant_admission_case_request(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    return _validate_admission_contract_request(
+        value,
+        schema=participant_admission_case_request_schema(),
+        code="admission_case_request_invalid",
+        label="Participant Admission Case request",
     )
 
 
@@ -2749,6 +2819,11 @@ def admission_review_request_schema() -> Mapping[str, Any]:
                         "disposition": _enum(*ADMISSION_REVIEW_DISPOSITIONS),
                         "review_finding": _TEXT,
                         "objections": _array(_admission_material_objection_schema()),
+                        "objection_resolutions": _array(_closed({
+                            "objection_index": {"type": "integer", "minimum": 0},
+                            "resolution": _TEXT,
+                            "cited_basis": _array(_admission_owner_revision_ref_schema(), nonempty=True),
+                        }), nonempty=True),
                         "cited_basis": _array(
                             _admission_owner_revision_ref_schema()
                         ),
@@ -3268,6 +3343,7 @@ def project_mission_host_model_projection() -> Mapping[str, Any]:
                 "grant_tool_name": "rh_mission_admission_grant",
                 "page_tool_name": "rh_mission_admission_page",
                 "case_input_schema": deep_thaw(admission_case_request_schema()),
+                "participant_case_input_schema": deep_thaw(participant_admission_case_request_schema()),
                 "grant_input_schema": deep_thaw(
                     admission_host_grant_input_schema()
                 ),
@@ -3786,6 +3862,7 @@ __all__ = [
     "semantic_request_schema",
     "semantic_result_schema",
     "admission_case_request_schema",
+    "participant_admission_case_request_schema",
     "admission_child_request_schema",
     "admission_decision_request_schema",
     "admission_host_grant_input_schema",
@@ -3801,6 +3878,7 @@ __all__ = [
     "validate_candidate_a1_review_grant_request",
     "validate_candidate_a1_review_request",
     "validate_admission_case_request",
+    "validate_participant_admission_case_request",
     "validate_admission_decision_grant_request",
     "validate_admission_decision_request",
     "validate_admission_review_grant_request",

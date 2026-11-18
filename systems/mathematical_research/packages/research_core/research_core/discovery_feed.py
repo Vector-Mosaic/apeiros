@@ -23,7 +23,8 @@ from .json_support import canonical_json_bytes
 from .mission_retrieval import _exact_read, _owner
 from .research_model import deep_thaw
 from .workspace_store import RawCaptureArtifactUnavailableError, WorkspaceIntegrityError
-from .discovery_semantic import (RECIPE, PREVIOUS_RECIPE, LEGACY_RECIPE, canonical_records, canonical_handle, semantic_passages)
+from .discovery_semantic import (RECIPE, PREVIOUS_RECIPE, LEGACY_RECIPE, canonical_records, canonical_handle,
+                                 published_item, semantic_passages)
 
 SCHEMA = "mathematical_research.internal_discovery_feed.v2"
 LEGACY_SCHEMA = "mathematical_research.internal_discovery_feed.v1"
@@ -158,7 +159,7 @@ def source_from_selector(service: Any, selector: Mapping[str, Any], *, cut: int)
             qualifications.append("current_custody_" + str(exc.disposition))
         representation = "captured_text"
     else:
-        item = _exact_read(service, handle, source_project_commit=cut)
+        item = _exact_read(service, handle, source_project_commit=cut, include_publication_standing=False)
         if item["status"] == "not_found":
             return None
         metadata["owner_handle"] = handle
@@ -218,6 +219,46 @@ def _current(service: Any, source: Mapping[str, Any], cut: int) -> bool:
         return True
     current = _owner(service, kind, identity, None, source_project_commit=cut)
     return current is not None and current["reference"]["revision"] == revision
+
+
+def _published_claim_source(service: Any, selector: Mapping[str, Any], evidence: Mapping[str, Any], *,
+                            cut: int) -> tuple[dict[str, Any], Mapping[str, Any]] | None:
+    """Index the admitted claim's exact document separately from its underlying Evidence."""
+    from .intermediate_admission import published_claim_prefix
+
+    if selector["source_family"] != "evidence":
+        return None
+    prefix = published_claim_prefix(service._mission_id)
+    if not selector["identity"].startswith(prefix):
+        return None
+    selected = {"family": "claims", "identity": selector["identity"][len(prefix):]}
+    revision = selector["revision"]
+    item = published_item(service, selected, cut=cut, revision=revision)
+    if (item is None or item["payload_sha256"] != evidence["metadata"]["payload_sha256"]
+        or item["origin_project_commit"] != evidence["source_commit"]):
+        raise WorkspaceIntegrityError("published claim differs from authenticated discovery origin")
+    binding = evidence["metadata"]["source_binding"]
+    authority_digest = binding["canonical_authority_digest"]
+    handle = item["handle"]
+    claim = deep_thaw(item["document"])
+    original_digest = _digest(canonical_json_bytes(claim))
+    work_handle = canonical_handle(authority_digest, selected["family"], selected["identity"])
+    return ({
+        "source_id": source_identity(binding, handle), "work_id": source_identity(binding, work_handle, work=True),
+        "version": str(revision), "title": str(claim.get("title", selected["identity"])),
+        "corpus": "internal", "mission_id": service._mission_id, "source_commit": item["origin_project_commit"],
+        "original": {"sha256": original_digest, "media_type": "application/json", "encoding": "utf-8",
+                     "locator": handle, "meaning": "exact_published_canonical_item_document"},
+        "metadata": {"project_id": service.project_id, "root_identity": binding["root_identity"],
+                     "source_handle": handle, "source_family": "canonical.claims", "source_binding": binding,
+                     "canonical_record": {**selected, "revision": revision, "authority_digest": authority_digest,
+                                          "decision_ref": deep_thaw(item["decision_ref"])},
+                     "source_commit_meaning": "canonical_item_publication", "qualifications": [],
+                     "discovery_extraction": {"recipe": RECIPE, "complete": True,
+                                              "source_projection_sha256": original_digest}},
+        "availability": "available", "relations": [],
+        "passages": semantic_passages(claim, kind="canonical", representation="canonical_record_projection"),
+    }, item)
 
 
 def _private_directory(path: Path) -> None:
@@ -378,7 +419,7 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
                         source = source_from_canonical_record(service, record, authority=authority, binding=availability_binding)
                         sources.append(source)
                         membership.append({"operation": "set_source_current", "source_id": source["source_id"],
-                            "project_commit": cut, "current": True})
+                            "project_commit": cut, "current": published_item(service, record, cut=cut, revision=None) is None})
                     if after + page_size < len(records):
                         next_run = {**run, "after": after + page_size}
                     else:
@@ -397,6 +438,28 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
                 sources.append(source)
                 membership.append({"operation": "set_source_current", "source_id": source["source_id"],
                                    "project_commit": cut, "current": _current(service, source, cut)})
+                publication = _published_claim_source(service, selector, source, cut=cut)
+                if publication is not None:
+                    projected, item = publication
+                    sources.append(projected)
+                    origin = item["origin_project_commit"]
+                    membership.append({"operation": "set_source_current", "source_id": projected["source_id"],
+                                       "project_commit": origin, "current": True})
+                    selected = projected["metadata"]["canonical_record"]
+                    predecessor = item["predecessor"]
+                    if predecessor is not None:
+                        if predecessor["revision"] == 0:
+                            old_handle = canonical_handle(selected["authority_digest"], selected["family"], selected["identity"])
+                        else:
+                            old = published_item(service, selected, cut=origin, revision=predecessor["revision"])
+                            if old is None or old["payload_sha256"] != predecessor["payload_sha256"]:
+                                raise WorkspaceIntegrityError("published claim discovery predecessor differs")
+                            old_handle = old["handle"]
+                        # A fresh feed first ingests all owners, then the seed. The seed phase
+                        # establishes its actual current standing when it first enters this index.
+                        if predecessor["revision"] > 0 or run["phase"] == "delta":
+                            membership.append({"operation": "set_source_current", "source_id": source_identity(observed, old_handle),
+                                               "project_commit": origin, "current": False})
             if run["phase"] == "delta":
                 for entry in batch["entries"]:
                     for selection in entry["membership"]:

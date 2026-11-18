@@ -222,6 +222,10 @@ class _FormalSources:
             raise ValueError("wrong exact Case")
         return self.case
 
+    def read_admission_case_reviews(self, case_ref):
+        self.read_complete_claim_admission_case(case_ref)
+        return (self.review,) if self.review is not None else ()
+
     def read_complete_claim_admission_review(self, reference):
         expected = AdmissionEvidenceRef(self.review.evidence.evidence_id, 1, self.review.payload_digest)
         if reference != expected:
@@ -331,6 +335,8 @@ class _FormalService:
             candidate_ref=candidate, case_ref=case_ref, reviewer=actor,
             disposition="no_material_objection", review_finding="The independent review found no material objection.",
         )
+        if role == "admission_reviewer":
+            self._store.review = None
         self.role = role
         self.scope["role"] = role
         self.scope["target"] = {"kind": "evidence", "identity": case_ref.evidence_id, "revision": 1, "payload_sha256": case_ref.payload_sha256}

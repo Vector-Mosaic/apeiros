@@ -85,7 +85,7 @@ function readRequest(args: readonly string[]): JsonObject {
   return JSON.parse(fs.readFileSync(requestPath!, 'utf8')) as JsonObject
 }
 
-function asynchronousRecoveryFixture() {
+function asynchronousRecoveryFixture(onWorkerStart?: (options: BridgeCommandOptions) => void) {
   const local = fixture()
   const bridge = new PythonMissionBridge(local.config)
   let settleTerminal!: (result: BridgeCommandResult) => void
@@ -116,6 +116,7 @@ function asynchronousRecoveryFixture() {
     async start(requestPath, responsePath, options, allowEarlyResponse, _progress, admit) {
       state.starts += 1
       state.commandOptions = options
+      onWorkerStart?.(options)
       state.responsePath = responsePath
       assert.equal(allowEarlyResponse, true)
       admit?.()
@@ -425,17 +426,25 @@ test('formal participant bridge carries the exact grant separately from the auth
     return SUCCESS
   })
   const request = { case_id: 'case.exact', target_revision: 2 }
+  const open = {
+    candidate_ref: { id: 'candidate:derived-lemma', revision: 3, payload_sha256: 'c'.repeat(64) },
+    intermediate: {
+      claim_id: 'claim.derived-lemma', expected_head: null,
+      dependencies: [{ family: 'claims', identity: 'claim.C-20', revision: 0, payload_sha256: 'e'.repeat(64) }],
+      change_basis: 'Add the scoped lemma independently reviewed against its source.',
+    },
+  }
   const grant = { grant_id: 'grant.exact', case_id: 'case.exact', participant_id: PARTICIPANT.participantId }
   const attempt = { selected_bet_sha256: 'b'.repeat(64), correction_basis: null }
   try {
     await bridge.issueParticipantFormalGrant(request, PARTICIPANT)
     await bridge.executeParticipantFormal(request, grant, PARTICIPANT, undefined, 'formal.original')
-    await bridge.openParticipantAdmissionCase(request, PARTICIPANT, undefined, 'admission.original')
+    await bridge.openParticipantAdmissionCase(open, PARTICIPANT, undefined, 'admission.original')
     await bridge.executeParticipantFormalAttempt(attempt, PARTICIPANT, undefined, 'formal-attempt.original')
     assert.deepEqual(calls.map((call) => ({ action: call.action, payload: call.payload })), [
       { action: 'issue_participant_formal_grant', payload: { request, binding: WIRE_PARTICIPANT } },
       { action: 'execute_participant_formal', payload: { request, grant, binding: WIRE_PARTICIPANT, operation_id: 'formal.original' } },
-      { action: 'open_participant_admission_case', payload: { request, binding: WIRE_PARTICIPANT, operation_id: 'admission.original' } },
+      { action: 'open_participant_admission_case', payload: { request: open, binding: WIRE_PARTICIPANT, operation_id: 'admission.original' } },
       { action: 'execute_participant_formal_attempt', payload: {
         request: attempt, binding: WIRE_PARTICIPANT, operation_id: 'formal-attempt.original',
         runtime: {
@@ -624,6 +633,40 @@ test('acquired recovery source returns before publication, survives ordinary can
     local.releaseTerminal()
     await local.bridge.close().catch(() => undefined)
     fs.rmSync(local.root, { recursive: true, force: true })
+  }
+})
+
+test('update preemption signals only after source acquisition and collects the original safe skip', async () => {
+  for (const preemptWhileAcquiring of [true, false]) {
+    const update = new AbortController()
+    const local = asynchronousRecoveryFixture(options => {
+      if (preemptWhileAcquiring) update.abort()
+      assert.equal(options.signal.aborted, false, 'acquisition still owns the writer')
+    })
+    let record!: (value: RecoverySourceFinalizerObservation) => void
+    const finalizer = new Promise<RecoverySourceFinalizerObservation>(resolve => { record = resolve })
+    try {
+      assert.deepEqual(await local.bridge.prepareRecoverySource(RECOVERY_REQUEST, undefined, {
+        updatePreemption: update.signal, finalizer: record,
+      }), local.acquired)
+      if (!preemptWhileAcquiring) {
+        assert.equal(local.state.commandOptions?.signal.aborted, false)
+        update.abort()
+      }
+      assert.equal(local.state.commandOptions?.signal.aborted, true)
+      assert.equal(local.state.commandOptions?.forceSignal.aborted, false)
+      const result = { operation_id: RECOVERY_REQUEST.operation_id, status: 'safe_skip',
+        recovery_cut: local.acquired.recovery_cut, failure: { code: 'checkpoint_source_cancelled' } }
+      local.complete(result)
+      const observation = await finalizer
+      assert.equal(observation.continuationSafety, 'safe')
+      assert.deepEqual(observation.result, result)
+      assert.equal(observation.process.exitCode, 0)
+    } finally {
+      local.releaseTerminal()
+      await local.bridge.close()
+      fs.rmSync(local.root, { recursive: true, force: true })
+    }
   }
 })
 

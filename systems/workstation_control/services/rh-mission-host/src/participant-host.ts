@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { managedRegistrationAdmissionReady, ManagedParticipantRecoveryPreflightError, resolveGoalEpochInstructions } from '../../../packages/codex-thread-core/dist/index.js'
 
 import type {
@@ -1177,11 +1178,26 @@ export class ParticipantMissionHost {
         const request = object(call.arguments, 'organization request')
         const operation = text(request.operation, 'organization operation')
         const input = object(request.input, 'organization operation input')
+        // Native resume retains the original dynamic tool schema. A Role1 with
+        // the candidate-only opener can use its retained organization envelope
+        // to reach the same formal owner until this execution ends.
+        const retainedOpener = execution.request.dynamicTools.find(tool => tool.name === 'rh_mission_admission_open')
+        const needsIntermediateOpener = execution.role === 'role1' && !helper && retainedOpener !== undefined
+          && isDeepStrictEqual(retainedOpener.inputSchema, this.config.admissionCaseInputSchema)
         if (operation === 'read' || operation === 'list' || operation === 'usage') {
           output = await this.bridge.readOrganization({ ...input, mode: operation } as Parameters<ParticipantMissionOwnerBridge['readOrganization']>[0], binding, context.signal)
           if (operation === 'usage') output = { ...output, original_operation_read: {
             tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: '<exact original operation_id>' } },
             meaning: 'Recover the original scientific, organization or Host tool outcome without reissuing it. This is not the calculation readOperation action, which addresses an exact native command operation.' } }
+          if (operation === 'usage' && needsIntermediateOpener) output = { ...output,
+            intermediate_admission_case: { tool: 'rh_mission_organization', operation: 'open_intermediate_admission_case',
+              input_schema: { ...this.config.participantAdmissionCaseInputSchema, required: ['candidate_ref', 'intermediate'] },
+              meaning: 'Open an intermediate Case through the formal Admission owner using the exact Candidate, predecessor, dependencies and reason.' } }
+        } else if (operation === 'open_intermediate_admission_case') {
+          output = needsIntermediateOpener && input.intermediate != null
+            ? await this.requireControl().admit(() => this.requireTools().formal('rh_mission_admission_open', input, binding, context.signal, originalId))
+            : { status: 'error', error: { code: 'mission_operation_not_allowed',
+              message: 'This operation requires an intermediate proposal from Role1 with the retained Candidate-only opener. Use the formal tool delivered to your role.' } }
         } else if (operation === 'original_operation') {
           const requestedId = text(input.operation_id, 'original operation identity')
           let own: Awaited<ReturnType<ParticipantOperationCustody['read']>> | null = null

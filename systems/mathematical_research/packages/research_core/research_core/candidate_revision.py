@@ -13,11 +13,12 @@ import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from .mission_executive import (
     DirectExecutiveEpochAuthority,
+    OwnerRevisionRef, ResolvedOwnerRevision, owner_revision_ref_from_mapping,
     reissue_direct_executive_epoch_authority,
 )
 from .participant_authority import ParticipantAuthority, authority_provenance, authority_store_kwargs
@@ -302,6 +303,134 @@ def _reference_rows(
     ]
     unique = {canonical_json_bytes(value): value for value in exact_rows}
     return tuple(deep_freeze(unique[key]) for key in sorted(unique))
+
+
+def candidate_mathematical_source_closure(
+    root_reference: OwnerRevisionRef,
+    resolve_owner: Callable[[OwnerRevisionRef], ResolvedOwnerRevision],
+    branch_sources: Callable[[Any], Sequence[OwnerRevisionRef]],
+) -> tuple[OwnerRevisionRef, ...]:
+    """Resolve the exact premises authored by a Candidate under the caller's read or write transaction."""
+    from .context_revision import context_reference_projection
+    from .intermediate_admission import INTERMEDIATE_PUBLICATION_SUBTYPE
+    from .workspace_store import WorkspaceIntegrityError
+
+    allowed_kinds = {"evidence", "context", "branch", "candidate"}
+    Use = tuple[OwnerRevisionRef, Mapping[str, Any] | None]
+
+    def use(
+        reference: OwnerRevisionRef,
+        selection: Mapping[str, Any] | None = None,
+    ) -> Use:
+        # An independently authored, unscoped Context reference is whole
+        # Context use, not permission to silently narrow that author's basis.
+        if reference.kind == "context" and selection is None:
+            selection = {"mode": "whole_context"}
+        return reference, selection
+
+    def mathematical_outgoing(
+        reference: OwnerRevisionRef,
+        resolved: ResolvedOwnerRevision,
+        selection: Mapping[str, Any] | None = None,
+    ) -> tuple[Use, ...]:
+        document = resolved.validated_document
+        if reference.kind == "evidence" and document.get("subtype") == INTERMEDIATE_PUBLICATION_SUBTYPE:
+            # Freeze this exact proposition as a premise. The canonical
+            # publication reader resolves its mathematical dependencies.
+            return ()
+        if reference.kind == "candidate":
+            rows = list(document.get("supporting_refs", ()))
+            for edge in document.get("argument_edges", ()):
+                rows.extend(edge["authority"].get("refs", ()))
+            return tuple(
+                use(
+                    OwnerRevisionRef(
+                        kind=str(item["kind"]),
+                        identity=str(item["id"]),
+                        revision=int(item["revision"]),
+                        payload_sha256=str(item["digest_sha256"]),
+                    ),
+                    item.get("selection"),
+                )
+                for item in rows
+                if item["kind"] in allowed_kinds
+            )
+        if reference.kind == "context" and document.get("schema_version") == 3:
+            if selection is None:
+                raise WorkspaceIntegrityError(
+                    "Candidate Context use lacks its authored selection"
+                )
+            projected = context_reference_projection(
+                document,
+                purpose="mathematical_basis",
+                treatment_ids=(
+                    selection["treatment_ids"]
+                    if selection["mode"] == "treatments"
+                    else None
+                ),
+                whole_context=selection["mode"] == "whole_context",
+            )
+            return tuple(
+                use(
+                    owner_revision_ref_from_mapping(item["reference"]),
+                    item["selection"],
+                )
+                for item in projected
+                if item["reference"]["kind"] in allowed_kinds
+            )
+        if reference.kind == "branch":
+            return tuple(use(item) for item in branch_sources(document.get("owner_refs", ()))
+                         if item.kind in allowed_kinds)
+        return tuple(
+            use(item) for item in resolved.outgoing_refs if item.kind in allowed_kinds
+        )
+
+
+    persisted_root = resolve_owner(root_reference)
+    if persisted_root.reference != root_reference:
+        raise WorkspaceIntegrityError(
+            "Candidate A1 differs from its exact retained owner"
+        )
+
+    def use_key(selected: Use) -> bytes:
+        reference, selection = selected
+        return canonical_json_bytes(
+            {"reference": reference.to_mapping(), "selection": selection}
+        )
+
+    pending = {
+        use_key(selected): selected
+        for selected in mathematical_outgoing(root_reference, persisted_root)
+        if selected[0] != root_reference
+    }
+    closure: dict[bytes, OwnerRevisionRef] = {}
+    resolved_owners: dict[bytes, ResolvedOwnerRevision] = {}
+    visited: set[bytes] = set()
+    while pending:
+        selected_key, (reference, selection) = pending.popitem()
+        if selected_key in visited or reference == root_reference:
+            continue
+        visited.add(selected_key)
+        key = canonical_json_bytes(reference.to_mapping())
+        resolved = resolved_owners.get(key)
+        if resolved is None:
+            resolved = resolve_owner(reference)
+            if resolved.reference != reference:
+                raise WorkspaceIntegrityError(
+                    "Candidate A1 mathematical basis differs from its exact owner"
+                )
+            resolved_owners[key] = resolved
+        # The exact Context container remains frozen for authentication
+        # and reconstruction. Its unrelated treatments and non-reliance
+        # source roles do not thereby enter the mathematical premises.
+        closure[key] = reference
+        for nested in mathematical_outgoing(reference, resolved, selection):
+            nested_key = use_key(nested)
+            if nested_key not in visited and nested[0] != root_reference:
+                pending[nested_key] = nested
+    return tuple(
+        closure[key] for key in sorted(closure)
+    )
 
 
 def _candidate_v2_dependency_heads(

@@ -62,6 +62,15 @@ def canonical_handle(authority_digest: str, family: str, identity: str) -> str:
     return "canonical:" + pointer_part(family) + "/" + pointer_part(identity) + "@" + authority_digest
 
 
+def published_item(service: Any, selected: Mapping[str, Any], *, cut: int, revision: int | None,
+                   cache: dict | None = None) -> Mapping[str, Any] | None:
+    """Look up an admitted item in the caller's Store snapshot without reparsing its seed."""
+    from .canonical_items import resolve_canonical_item
+
+    return resolve_canonical_item(service, family=selected["family"], identity=selected["identity"],
+                                  cut=cut, revision=revision, include_seed=False, cache=cache)
+
+
 def canonical_source_document(service: Any, source: Mapping[str, Any], *, cut: int,
                               cache: dict[str, Any] | None = None) -> Any | None:
     """Reauthenticate a discovered canonical record; never follow an index path."""
@@ -82,6 +91,19 @@ def canonical_source_document(service: Any, source: Mapping[str, Any], *, cut: i
         or any(declared_binding.get(key) != binding[key] for key in
             ("project_commit", "root_identity", "root_digest", "transition_head_digest", "canonical_authority_digest"))):
         raise WorkspaceIntegrityError("canonical discovery availability binding differs")
+    if "revision" in selected:
+        revision = selected["revision"]
+        if type(revision) is not int or revision < 1:
+            raise WorkspaceIntegrityError("canonical discovery item revision is invalid")
+        item = published_item(service, selected, cut=cut, revision=revision, cache=cache)
+        if item is None:
+            return None
+        if (item["handle"] != metadata.get("source_handle")
+            or item["origin_project_commit"] != availability_cut
+            or digest(canonical_json_bytes(item["document"])) != source["original"]["sha256"]
+            or deep_thaw(item["decision_ref"]) != selected.get("decision_ref")):
+            raise WorkspaceIntegrityError("canonical discovery projection differs from its published item")
+        return item["document"]
     # We expose only what the authenticated canonical reader can actually read.
     # An old index body does not become authority after a canonical rebind.
     current = service._store.read_metadata()["canonical_authority_digest"]

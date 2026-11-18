@@ -41,6 +41,40 @@ from test_workspace_organization_store import organization_store_fixture
                      and os.environ.get("RH_NATIVE_INDEX_SHA256"),
                      "requires the Linux staging-admitted native library")
 class OperationalRecoveryTransferTests(unittest.TestCase):
+    def test_cancel_unpublished_claim_preserves_live_cut_and_requires_original_file(self):
+        h = organization_store_fixture(self)
+        store = h.store
+        before = store.read_metadata()
+        expected = {"expected_project_commit": before["current_project_commit"],
+            "expected_root_digest": before["current_root_digest"],
+            "expected_canonical_authority_digest": before["canonical_authority_digest"]}
+        store.release_writer(h.lease, **expected)
+        h.lease = store.claim_writer(owner=stable_principal_owner_binding(attest_current_principal()),
+            creation_basis="cancelled ordinary backup fixture", **expected)
+        def acquired():
+            h.lease = store.reissue_writer_lease(attest_current_principal())
+        handoff = store.publish_recovery_source_handoff(lease=h.lease, mission_id=h.mission_id,
+            recovery_source_acquired=acquired, **expected)
+        self.assertEqual(handoff.status, "published")
+        claim_id = store._checkpoint_source_claim_id(handoff.source)
+        admission = store.claim_checkpoint_source_admission_for_pending(mission_id=h.mission_id, claim_id=claim_id)
+        pin = list(admission.file_identity)
+        with self.assertRaises(store_module.CheckpointSourceError):
+            store.cancel_checkpoint_source_claim(mission_id=h.mission_id, claim_id=claim_id,
+                expected_file_identity=[pin[0], pin[1] + 1, *pin[2:]])
+        self.assertTrue(admission.metadata.path.is_file())
+        with patch.object(store_module.WorkspaceStore, "_checkpoint_source_digest",
+                          side_effect=AssertionError("cancellation rehashed the immutable database")):
+            self.assertEqual(store.cancel_checkpoint_source_claim(mission_id=h.mission_id,
+                claim_id=claim_id, expected_file_identity=pin), "cancelled")
+            self.assertEqual(store.cancel_checkpoint_source_claim(mission_id=h.mission_id,
+                claim_id=claim_id, expected_file_identity=pin), "already_absent")
+        self.assertFalse(admission.metadata.path.exists())
+        observed = store.read_metadata()
+        self.assertEqual(observed["current_root_digest"], before["current_root_digest"])
+        self.assertEqual(observed["current_project_commit"], before["current_project_commit"])
+        self.assertEqual(observed["current_writer_epoch"], h.lease.epoch)
+
     def test_schema13_operational_cut_receives_and_finalizes_without_checkpoint(self):
         h = organization_store_fixture(self)
         store, paths = h.store, h.store.paths

@@ -38,6 +38,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     project_operation_capabilities,
     semantic_request_schema,
     validate_admission_case_request,
+    validate_participant_admission_case_request,
     validate_admission_decision_grant_request,
     validate_admission_decision_request,
     validate_admission_review_grant_request,
@@ -755,6 +756,27 @@ class MissionOperationContractTests(unittest.TestCase):
         with self.assertRaises(MissionOperationContractError):
             validate_executive_orientation(different_selection)
 
+    def test_only_participants_can_open_a_version_bound_intermediate_case(self) -> None:
+        candidate = {"id": "candidate:lemma", "revision": 2, "payload_sha256": "a" * 64}
+        source = {"family": "claims", "identity": "claim.C-20", "revision": 0, "payload_sha256": "b" * 64}
+        change = {"claim_id": "claim.test", "expected_head": None, "dependencies": [source],
+                  "change_basis": "Independent proof of the implication for these exact definitions."}
+        for before in (None, {**source, "identity": "claim.test", "revision": 1}):
+            request = {"candidate_ref": candidate, "intermediate": {**change, "expected_head": before}}
+            self.assertEqual(deep_thaw(validate_participant_admission_case_request(request)), request)
+            with self.assertRaises(MissionOperationContractError):
+                validate_admission_case_request(request)
+        for invalid in (
+            {**change, "expected_head": {}},
+            {**change, "claim_id": "project.riemann_hypothesis"},
+            {**change, "dependencies": [{**source, "identity": "verdict.RH"}]},
+            {**change, "dependencies": [{**source, "revision": -1}]},
+            {**change, "dependencies": [{**source, "family": "projects"}]},
+            {**change, "proof_status": "proved"},
+        ):
+            with self.assertRaises(MissionOperationContractError):
+                validate_participant_admission_case_request({"candidate_ref": candidate, "intermediate": invalid})
+
     def test_complete_claim_admission_plane_is_closed_and_not_a_tenth_operation(self) -> None:
         candidate_ref = {
             "id": "candidate:complete-rh-claim",
@@ -1012,6 +1034,7 @@ class MissionOperationContractTests(unittest.TestCase):
                 "grant_tool_name",
                 "page_tool_name",
                 "case_input_schema",
+                "participant_case_input_schema",
                 "grant_input_schema",
                 "request_schema",
             },

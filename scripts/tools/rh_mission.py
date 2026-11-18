@@ -637,6 +637,7 @@ def _usage_contract() -> dict[str, Any]:
             {"name": "owner-prepare-asr0a-export", "side_effects": "seal metadata borrowing the exact claimed checkpoint; no database copy"},
             {"name": "owner-accept-asr0a-receiver", "side_effects": "none; bind actual off-host copy proof to the borrowed source"},
             {"name": "owner-finalize-asr0a-export", "side_effects": "finalize only the exact claim after receiver acceptance"},
+            {"name": "owner-preempt-asr0a-claim", "side_effects": "cancel a root-bound unpublished backup claim for a Mission update"},
             {
                 "name": "owner-prepare-store-root6-prerequisites",
                 "side_effects": (
@@ -910,7 +911,8 @@ def _parser() -> argparse.ArgumentParser:
     asr0a_inspect.add_argument("--request", required=True)
     asr0a_finalize = subparsers.add_parser("owner-finalize-asr0a-source")
     asr0a_finalize.add_argument("--request", required=True)
-    for verb in ("owner-prepare-asr0a-export", "owner-accept-asr0a-receiver", "owner-finalize-asr0a-export"):
+    for verb in ("owner-prepare-asr0a-export", "owner-accept-asr0a-receiver", "owner-finalize-asr0a-export",
+                 "owner-preempt-asr0a-claim"):
         subparsers.add_parser(verb).add_argument("--request", required=True)
     root6_prerequisites = subparsers.add_parser(
         "owner-prepare-store-root6-prerequisites"
@@ -1162,7 +1164,7 @@ def _require_private_asr0a_invocation(
         raise ValueError(f"{verb} derives all workspace and project selectors")
 
 
-def _selected_mission_workspace_root(*, allow_missing_leaf: bool = False) -> Path:
+def _selected_mission_workspace_root(*, allow_missing_leaf: bool = False, selected_release_sha: str | None = None) -> Path:
     # The paired release/database selection may name a new physical Store.
     # The root-owned installed binding, never a caller path, selects that root.
     from systems.mathematical_research.packages.operational_backup import contract as framing
@@ -1174,7 +1176,7 @@ def _selected_mission_workspace_root(*, allow_missing_leaf: bool = False) -> Pat
     binding = framing.read_json(MISSION_BINDING_PATH)
     if (set(binding) != {"schema", "mission_id", "release_sha", "workspace_root", "runtime_dir"}
             or binding["schema"] != "wc.rh_mission_host_binding.v1" or binding["mission_id"] != DOT6_MISSION_ID
-            or binding["release_sha"] != _read_owner_release_commit()
+            or binding["release_sha"] != (selected_release_sha or _read_owner_release_commit())
             or binding["runtime_dir"] != str(MISSION_STATE_ROOT / "runtime" / DOT6_MISSION_ID)):
         raise ValueError("ASR installed binding differs from the executing Mission release")
     workspace_root = Path(_require_exact_text(
@@ -1210,6 +1212,39 @@ def _selected_mission_workspace_root(*, allow_missing_leaf: bool = False) -> Pat
 def _asr0a_store() -> WorkspaceStore:
     workspace_root = _selected_mission_workspace_root()
     return WorkspaceStore(WorkspacePaths.from_root(workspace_root), DOT6_PROJECT_ID)
+
+
+def _run_owner_preempt_asr0a_claim(arguments, options):
+    """The root request pins both the operating release and the maintenance code."""
+    from systems.mathematical_research.packages.operational_backup import contract as framing
+
+    verb = "owner-preempt-asr0a-claim"
+    _require_private_asr0a_invocation(options, verb=verb)
+    path = Path(arguments.request)
+    directory = MISSION_BINDING_PATH.parent / "asr0a" / DOT6_MISSION_ID / "owner-request"
+    if path.parent != directory or not re.fullmatch(verb + r"\.[1-9][0-9]*\.json", path.name):
+        raise ValueError("backup cancellation requires the installed root request")
+    for target in (*reversed(path.parents), path):
+        framing.plain(target, directory=target != path)
+        info = target.stat()
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError("backup cancellation lacks root request custody")
+    request = _read_request(str(path))
+    if (set(request) != {"schema_version", "mission_id", "generation_id", "control_release_sha",
+                         "source_release_sha", "expected_file_identity"}
+            or request["schema_version"] != "mathematical_research.asr0a_export_owner_request.v1"
+            or request["control_release_sha"] != _read_owner_release_commit()):
+        raise ValueError("backup cancellation requires the exact maintenance release")
+    release_sha = _require_exact_text(request["source_release_sha"], location="source_release_sha")
+    if not _FULL_GIT_COMMIT.fullmatch(release_sha):
+        raise ValueError("backup cancellation source release identity is invalid")
+    mission = _require_asr0a_mission(request["mission_id"])
+    generation = _require_asr0a_generation(request["generation_id"])
+    workspace = _selected_mission_workspace_root(selected_release_sha=release_sha)
+    store = WorkspaceStore(WorkspacePaths.from_root(workspace), DOT6_PROJECT_ID)
+    disposition = store.cancel_checkpoint_source_claim(mission_id=mission, claim_id="asr0a." + generation,
+        expected_file_identity=request["expected_file_identity"])
+    return {"generation_id": generation, "disposition": disposition}
 
 
 def _run_owner_asr0a_export(arguments, options, *, action):
@@ -5704,6 +5739,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_create_asr0a_backup(arguments, options, inspect_existing=True)
         elif verb == "owner-finalize-asr0a-source":
             data = _run_owner_finalize_asr0a_source(arguments, options)
+        elif verb == "owner-preempt-asr0a-claim":
+            data = _run_owner_preempt_asr0a_claim(arguments, options)
         elif verb in {"owner-prepare-asr0a-export", "owner-accept-asr0a-receiver", "owner-finalize-asr0a-export"}:
             data = _run_owner_asr0a_export(arguments, options, action={
                 "owner-prepare-asr0a-export": "prepare", "owner-accept-asr0a-receiver": "accept",

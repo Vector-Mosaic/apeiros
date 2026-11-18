@@ -218,14 +218,15 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     },
     retireManagedParticipant: async () => { calls.push({ operation: 'retire', execution: id }); return { state: live.get(id)!.commands.length ? 'retained_execution' : 'retired', participant: live.get(id)!, stopResult: null } },
   } as unknown as ParticipantNativeExecution)
-  function createHost(responsibilityChanged: ParticipantToolOwners['responsibilityChanged'] = async () => undefined) {
+  function createHost(responsibilityChanged: ParticipantToolOwners['responsibilityChanged'] = async () => undefined,
+    formal: ParticipantToolOwners['formal'] = async () => ({})) {
     const host = new ParticipantMissionHost(config, bridge, { create(workspace, callback) {
       const id = path.basename(workspace).replace(/^participant-/, '')
       callbacks.set(id, callback)
       return native(id, callback)
     } }, null, store)
     const stopCalculations = calculationStop?.(host, directory)
-    host.installOwners({ inspect: async () => ({}), communicate: async () => ({}), formal: async () => ({}), formalTools: () => [],
+    host.installOwners({ inspect: async () => ({}), communicate: async () => ({}), formal, formalTools: () => [],
       inputOpportunity: async () => undefined, reconcileInput: async executionId => { calls.push({ operation: 'reconcile-input', execution: executionId }) }, responsibilityChanged, organizationChanged: async () => [...directionDeliveries.values()], calculation: async () => ({}),
       stopCalculations: async (executionId, pauseId, closedCustodyId) => {
         calls.push({ operation: 'stop-calculations', execution: executionId })
@@ -1065,6 +1066,59 @@ test('a lost scientific reply retains the original operation and never repeats i
     running = null
     await h.host.close()
   } finally { controller.abort(); await running?.catch(() => undefined); await h.cleanup() }
+})
+
+test('retained Role1 opens an intermediate Case through the same formal owner with original-operation custody', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  const seen: Array<Parameters<ParticipantToolOwners['formal']>> = []
+  const host = h.createHost(undefined, async (...args) => {
+    seen.push(args)
+    return { case_ref: { identity: 'case-1' }, operation_id: args[4] }
+  })
+  await h.add('root', 'mission.role1', 'role1')
+  const legacy = { type: 'object', properties: { candidate_ref: { type: 'object' } },
+    required: ['candidate_ref'], additionalProperties: false }
+  h.config.admissionCaseInputSchema = legacy
+  h.config.participantAdmissionCaseInputSchema = { ...legacy, properties: { ...legacy.properties, intermediate: { type: 'object' } } }
+  await h.store.update(state => {
+    const record = state.executions.root!
+    record.request = { ...record.request, dynamicTools: [{ name: 'rh_mission_admission_open', type: 'function',
+      description: 'Open the exact complete-claim case', inputSchema: structuredClone(legacy) }] }
+  })
+  const controller = new AbortController()
+  const running = host.run(controller.signal)
+  try {
+    await h.waitFor(() => host.lookupExecution('root')?.phase === 'running')
+    const callback = h.callbacks.get('root')!
+    const context = { signal: controller.signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root', parentThreadId: null,
+      depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null, executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+    const call = (callId: string, operation: string, input: JsonObject) => ({
+      threadId: 'thread-root', turnId: 'turn', callId, namespace: null, tool: 'rh_mission_organization', arguments: { operation, input } })
+    const usage = await callback.onDynamicToolCall(call('usage', 'usage', {}), context)
+    const guide = JSON.parse(usage.contentItems[0]!.text).intermediate_admission_case
+    assert.equal(guide.operation, 'open_intermediate_admission_case')
+    assert.deepEqual(guide.input_schema.required, ['candidate_ref', 'intermediate'])
+    const input = { candidate_ref: { id: 'candidate:lemma', revision: 1, payload_sha256: 'a'.repeat(64) },
+      intermediate: { claim_id: 'claim.lemma', expected_head: null, dependencies: [], change_basis: 'Proved the exact bounded implication.' } }
+    const open = call('open', guide.operation, input)
+    const opened = await callback.onDynamicToolCall(open, context)
+    assert.equal(opened.success, true)
+    const result = JSON.parse(opened.contentItems[0]!.text)
+    assert.deepEqual(seen[0], ['rh_mission_admission_open', input, {
+      participantId: 'participant-root', executionId: 'root', nativeThreadId: 'thread-root' }, controller.signal, result.operation_id])
+    const repeated = await callback.onDynamicToolCall(open, context)
+    assert.deepEqual(JSON.parse(repeated.contentItems[0]!.text), result)
+    const read = await callback.onDynamicToolCall(call('read', 'original_operation', { operation_id: result.operation_id }), context)
+    assert.deepEqual(JSON.parse(read.contentItems[0]!.text).original_response, result)
+    const terminal = await callback.onDynamicToolCall(call('terminal', guide.operation, { candidate_ref: input.candidate_ref }), context)
+    assert.equal(JSON.parse(terminal.contentItems[0]!.text).error.code, 'mission_operation_not_allowed')
+    const helper = await callback.onDynamicToolCall({ ...open, callId: 'helper', threadId: 'child' }, {
+      ...context, callerThreadId: 'child', parentThreadId: context.rootThreadId, depth: 1, internalHelper: true } as GoalEpochOperationContext)
+    assert.equal(JSON.parse(helper.contentItems[0]!.text).error.code, 'parent_participant_action_required')
+    assert.equal(seen.length, 1)
+    assert.equal(h.calls.some(entry => entry.operation === guide.operation), false)
+  } finally { controller.abort(); await running; await host.close() }
 })
 
 test('participant scientific usage serves exact owner guides without dispatching a semantic operation', async () => {

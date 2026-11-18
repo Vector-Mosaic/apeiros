@@ -232,6 +232,8 @@ export interface RecoverySourceFinalizerObservation {
   ownerStageTimings?: OwnerOperationStageTimings
 }
 export interface RecoverySourceObserver {
+  /** Only release preemption may ask the exact acquired source worker to cancel its copy. */
+  updatePreemption?: AbortSignal
   progress?(value: CheckpointSourceProgress): unknown
   finalizer?(value: RecoverySourceFinalizerObservation): unknown
 }
@@ -1501,6 +1503,9 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
     let earlyRecovery: JsonObject | null = null
     const recoveryAction = recoveryReadAction(action)
     const sourceRequest = action === 'prepare_recovery_source' && isRecord(payload.request) ? payload.request : null
+    const updatePreemption = sourceRequest ? recoveryObserver?.updatePreemption : undefined
+    const copyStop = updatePreemption ? new AbortController() : undefined
+    const stopCopy = () => copyStop?.abort()
     const checkpointInvocation = exactCheckpointInvocation(action, payload)
     const organizationInvocation = action === 'execute_organization_operation' && isRecord(payload.request)
       ? this.organizationInvocations.get(String(payload.request.operation_id)) : undefined
@@ -1567,7 +1572,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
       // ownership and the closed result are emitted. Explicit force-stop remains wired.
       const commandSignal = checkpointInvocation === null && sourceRequest === null
         ? signal
-        : new AbortController().signal
+        : copyStop?.signal ?? new AbortController().signal
       let result: BridgeCommandResult
       try {
         const commandOptions: BridgeCommandOptions = {
@@ -1728,6 +1733,10 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
           if (sourceRequest !== null) {
             if (parsed.status !== 'ok') throw new Error('Recovery source acquisition was rejected')
             earlyRecovery = recoverySourceResult(parsed.data, sourceRequest, true)
+            // The native owner installs its cooperative signal handler before reporting
+            // this milestone. Ordinary caller cancellation never interrupts acquisition.
+            if (updatePreemption?.aborted) stopCopy()
+            else updatePreemption?.addEventListener('abort', stopCopy, { once: true })
           } else {
             if (completedCheckpoint === null) throw new Error('early response did not prove the exact completed checkpoint')
             earlyCheckpoint = completedCheckpoint
@@ -1868,6 +1877,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
             process: { exitCode: null, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false },
             error: error instanceof Error ? error : new Error('Recovery source child lifetime was not collected') }
         }).then(() => {
+          updatePreemption?.removeEventListener('abort', stopCopy)
           if (observation?.continuationSafety !== 'safe' && observation?.error) {
             this.recoverySourceFailures.set(String(sourceRequest.operation_id), observation.error)
           }

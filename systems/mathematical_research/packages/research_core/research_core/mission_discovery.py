@@ -108,9 +108,15 @@ def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, cur
         raise WorkspaceIntegrityError("internal discovery source lacks its original digest")
     from .mission_retrieval import _exact_read, _owner
     try:
-        if handle.startswith("canonical:"):
-            from .discovery_semantic import canonical_source_document
-            return canonical_source_document(service, source, cut=cut, cache=canonical_cache) is not None
+        if handle.startswith("canonical:") or metadata.get("canonical_record") is not None:
+            from .discovery_semantic import canonical_source_document, published_item
+            if canonical_source_document(service, source, cut=cut, cache=canonical_cache) is None:
+                return False
+            if current:
+                selected = metadata["canonical_record"]
+                head = published_item(service, selected, cut=cut, revision=None, cache=canonical_cache)
+                return (0 if head is None else head["revision"]) == selected.get("revision", 0)
+            return True
         if handle.startswith("capture-artifact:"):
             identity = handle.removeprefix("capture-artifact:")
             capture_id, separator, ordinal_text = identity.rpartition("#")
@@ -129,7 +135,7 @@ def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, cur
             if bound["blob_sha256"] != expected_digest:
                 raise WorkspaceIntegrityError("derived discovery source differs from committed Capture bytes")
             return True
-        item = _exact_read(service, handle, source_project_commit=cut)
+        item = _exact_read(service, handle, source_project_commit=cut, include_publication_standing=False)
         if item.get("status") != "readable":
             return False
         actual = hashlib.sha256(item["readable_content"].encode("utf-8")).hexdigest()
@@ -152,7 +158,7 @@ def _reader_links(item: dict[str, Any], purpose: str) -> None:
     if isinstance(item.get("handle"), str):
         item["read"] = selection(item["handle"])
         metadata = item.get("source", {}).get("metadata", {})
-        if metadata.get("canonical_record"):
+        if item.get("source", {}).get("corpus") == "internal" and metadata.get("canonical_record"):
             item["complete_record_read"] = {**selection(item["handle"]), "representation": "original_info"}
         elif metadata.get("owner_handle"):
             item["complete_record_read"] = {"mode": "read", "purpose": purpose, "ids": [metadata["owner_handle"]]}
@@ -178,10 +184,62 @@ def _reader_links(item: dict[str, Any], purpose: str) -> None:
 
 
 def _trust_class(source: Mapping[str, Any]) -> str:
+    if source.get("corpus") != "internal":
+        return "untrusted_source_material"
     metadata = source.get("metadata", {})
     if metadata.get("canonical_record"):
         return "authenticated_canonical_record"
     return "semantic_owner_projection" if metadata.get("owner_handle") else "untrusted_source_material"
+
+
+def _qualify_source(service: Any, item: dict[str, Any], *, cut: int, purpose: str, cache: dict) -> None:
+    """Keep exact scientific bytes distinct from the standing of that revision at the selected cut."""
+    source = item["source"]
+    item["trust_class"] = _trust_class(source)
+    _reader_links(item, purpose)
+    item.pop("canonical_standing", None)
+    item.pop("qualified_item_read", None)
+    item.pop("admission_qualifications", None)
+    if source.get("corpus") != "internal":
+        return
+    metadata = source["metadata"]
+    selected = metadata.get("canonical_record")
+    if selected is None and metadata.get("source_family") == "evidence":
+        from .intermediate_admission import published_claim_prefix
+        prefix = "evidence:" + published_claim_prefix(service._mission_id)
+        handle = metadata["source_handle"]
+        if handle.startswith(prefix):
+            identity, separator, revision = handle[len(prefix):].rpartition("@")
+            if not separator or not revision.isdigit():
+                raise WorkspaceIntegrityError("invalid published Evidence discovery handle")
+            selected = {"family": "claims", "identity": identity, "revision": int(revision)}
+    if not selected:
+        return
+    from .discovery_semantic import published_item
+    revision = selected.get("revision", 0)
+    if revision:
+        exact = published_item(service, selected, cut=cut, revision=revision, cache=cache)
+        if exact is None:
+            raise WorkspaceIntegrityError("published claim could not be read at the discovery cut")
+        item["qualified_item_read"] = {"mode": "read", "purpose": purpose, "ids": [exact["handle"]]}
+        qualifications = {field: deep_thaw(exact[field]) for field in
+                          ("review_limitations", "review_non_inferences", "decision_limitations", "decision_non_inferences")
+                          if exact.get(field)}
+        if qualifications:
+            item["admission_qualifications"] = qualifications
+    head = published_item(service, selected, cut=cut, revision=None, cache=cache)
+    if head is not None and head["revision"] != revision:
+        item["canonical_standing"] = {
+            "status": "superseded", "project_commit_cut": cut,
+            "current_read": {"mode": "read", "purpose": purpose, "ids": [head["handle"]]},
+        }
+    elif selected["family"] == "claims":
+        from .canonical_items import canonical_premise_conflicts
+        conflicts = canonical_premise_conflicts(service, identity=selected["identity"], cut=cut,
+                                               revision=revision, cache=cache)
+        if conflicts:
+            item["canonical_standing"] = {"status": "premises_require_reconciliation",
+                                         "project_commit_cut": cut, "conflicts": deep_thaw(conflicts)}
 
 
 def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bool,
@@ -199,8 +257,7 @@ def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bo
     if occurrences is None:
         if not _source_authorized(service, item["source"], cut, current=current, canonical_cache=canonical_cache):
             return None
-        _reader_links(item, purpose)
-        item["trust_class"] = _trust_class(item["source"])
+        _qualify_source(service, item, cut=cut, purpose=purpose, cache=canonical_cache)
         return item
     if not isinstance(occurrences, list) or not occurrences:
         raise WorkspaceIntegrityError("discovery occurrence group is empty or malformed")
@@ -230,8 +287,7 @@ def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bo
             continue
         seen.add(handle)
         occurrence = deep_thaw(occurrence)
-        _reader_links(occurrence, purpose)
-        occurrence["trust_class"] = _trust_class(occurrence["source"])
+        _qualify_source(service, occurrence, cut=cut, purpose=purpose, cache=canonical_cache)
         occurrence["passage"].pop("text", None)
         authorized.append(occurrence)
     if not authorized:
@@ -366,7 +422,7 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
         representation = selection.get("representation", "text")
         if representation == "original_info":
             observed = {k: v for k, v in observed.items() if k not in {"passage", "passages"}}
-            if observed["source"].get("metadata", {}).get("canonical_record"):
+            if observed["source"].get("corpus") == "internal" and observed["source"].get("metadata", {}).get("canonical_record"):
                 from .discovery_semantic import canonical_source_document
                 from .json_support import canonical_json_bytes
                 document = canonical_source_document(service, observed["source"], cut=cut, cache=canonical_cache)
@@ -388,10 +444,9 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
             result["page_images"] = image_result["page_images"]
             observed = {k: v for k, v in observed.items() if k not in {"passage", "passages"}}
             observed["page_number"] = selection["page_number"]
-        _reader_links(observed, selection["purpose"])
+        _qualify_source(service, observed, cut=cut, purpose=selection["purpose"], cache=canonical_cache)
         _compact_source_context(observed)
         result["items"] = [observed]
-        observed["trust_class"] = _trust_class(observed["source"])
         return result, None
     query = normalize(selection)
     if mode != "discover":

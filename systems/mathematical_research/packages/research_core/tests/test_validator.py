@@ -13,6 +13,7 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from research_core.validator import validate_file, validate_state  # noqa: E402
+from single_ladder_correction_fixture import proposed_single_ladder_state  # noqa: E402
 
 
 STATE_PATH = (
@@ -65,6 +66,23 @@ class ResearchStateValidatorTests(unittest.TestCase):
         self.assertEqual(result.counts["counterexamples"], 142)
         self.assertEqual(result.counts["sources"], 98)
         self.assertEqual(result.counts["receipts"], 126)
+
+    def test_proposed_single_ladder_correction_validates_without_closing_source_gap(self) -> None:
+        proposed = proposed_single_ladder_state(self.state)
+        result = validate_state(proposed)
+        self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
+        self.assertEqual(result.counts["claims"], 164)
+        self.assertEqual(result.counts["sources"], 100)
+        self.assertEqual(proposed["project"]["proof_status"], "incomplete")
+        self.assertEqual(proposed["dag"]["first_dependency_gap"], "edge.theta_source_to_stieltjes")
+        equivalences = {
+            (edge["from"], edge["to"])
+            for edge in proposed["dag"]["edges"]
+            if edge.get("claim_ref") == "claim.C-163"
+            and edge["relation"] == "equivalent"
+            and edge["status"] == "verified_equivalence"
+        }
+        self.assertEqual(equivalences, {("node.B0", "node.stieltjes"), ("node.B1", "node.stieltjes")})
 
     def test_symmetric_terminal_results_are_valid_without_rewriting_frontier_history(self) -> None:
         for disposition in ("proved", "disproved"):
@@ -170,7 +188,7 @@ class ResearchStateValidatorTests(unittest.TestCase):
             2,
         )
 
-    def test_both_hankel_obligations_are_permanent_gates(self) -> None:
+    def test_both_hankel_obligation_records_are_required(self) -> None:
         state = copy.deepcopy(self.state)
         state["obligations"] = [
             item for item in state["obligations"] if item["id"] != "obligation.B0"
@@ -178,12 +196,24 @@ class ResearchStateValidatorTests(unittest.TestCase):
         messages = self.error_messages(state)
         self.assertTrue(any("missing required obligation: obligation.B0" in item for item in messages))
 
-    def test_immediate_target_must_imply_both_channels(self) -> None:
+    def test_each_complete_hankel_ladder_or_stieltjes_is_a_sufficient_bridge_target(self) -> None:
         state = copy.deepcopy(self.state)
         target = next(item for item in state["claims"] if item["id"] == "claim.T-001")
-        target["implies"].remove("obligation.B0")
+        for obligation in ("obligation.B0", "obligation.B1", "obligation.stieltjes"):
+            with self.subTest(obligation=obligation):
+                target["implies"] = [obligation]
+                self.assertEqual(self.error_messages(state), [])
+
+    def test_bridge_and_immediate_target_require_a_complete_theta_obligation(self) -> None:
+        state = copy.deepcopy(self.state)
+        target = next(item for item in state["claims"] if item["id"] == "claim.T-001")
+        target["claim_type"] = "exact_identity"
+        candidate = next(item for item in state["claims"] if item["id"] == "claim.C-10")
+        candidate["claim_type"] = "candidate_bridge"
+        for claim in (target, candidate):
+            claim["implies"] = ["node.theta_source"]
         messages = self.error_messages(state)
-        self.assertTrue(any("both B0 and B1" in item for item in messages))
+        self.assertEqual(sum("must imply Stieltjes or a complete Hankel ladder" in m for m in messages), 2)
 
     def test_finite_or_numerical_claim_requires_all_order_exclusion(self) -> None:
         state = copy.deepcopy(self.state)
