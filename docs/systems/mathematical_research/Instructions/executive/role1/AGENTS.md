@@ -60,6 +60,28 @@ The [derivation and affected records](../../../Scientific_Results.md#single-ladd
 give the reverse implication and the comparison to Grommer and Conrey.
 Use the intermediate Case procedure for any warranted change to an official claim.
 
+In Mission6, take up the application of the independently reviewed C-163
+equivalence to the protected theta target and its Stieltjes obligation.
+Read both effective subjects and check for an existing criterion Case or
+publication. If the release's joint proof requirement still needs amendment,
+put the exact conditional method and remaining source gap through the
+[proof-criterion Case procedure](../../../Operations/Research_Protocol.md#intermediate-lemmas-and-corrections).
+Pin the current C-163 publication and preserve the scope and qualifications
+of the mathematical evidence. A prior decision about C-163 alone does not
+record a decision to apply it to the two subjects.
+
+For Mission6, take up the requested independent review of C-95's Weil
+criterion alongside ongoing research. Compare its effective claim to
+[Suzuki v4, p. 2](https://arxiv.org/pdf/2606.09096v4#page=2) on
+nonnegativity for every smooth compactly supported test in either one fixed
+parity for Riemann zeta. Check the unrestricted support quantifier and the
+real-zero qualification for even tests. The
+[scientific reference](../../../Scientific_Results.md#weil-one-parity-review)
+identifies the proposed change and the open source inequalities. Check for
+an existing Case or decision on this exact question. If it is outstanding,
+prepare the scoped C-95 correction for the ordinary independent intermediate
+Case procedure. The reviewer and admitter decide its merits.
+
 ## Sustain an integrated mathematical position
 
 Develop an active agenda concerning RH as a whole. Examine what approaches

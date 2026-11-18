@@ -1440,6 +1440,14 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
                 "Find the effective intermediate mathematical claims, corrections and exact earlier revisions.",
                 page_size=25,
             ))
+            from .canonical_items import proof_criterion_for_subject
+            criterion = proof_criterion_for_subject(
+                service, family="claims", identity="claim.T-001", cut=int(metadata["current_project_commit"]))
+            if criterion is not None:
+                purpose = ("Reconcile changed premises before relying on the reviewed theta proof criterion."
+                           if criterion["premise_conflicts"] else
+                           "Read the separately reviewed sufficient premises for the open theta target and Stieltjes obligation.")
+                recommended.append(_call("read", purpose, ids=[criterion["handle"]]))
         # A discovery entry, not a claim that any output exists or requires
         # promotion. Pending means already saved, not queued for preservation.
         # No checkpoint filter: earlier failed work may remain unincorporated.

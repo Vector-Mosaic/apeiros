@@ -25,6 +25,7 @@ from .complete_claim_admission import (
 from .evidence_store import EvidenceItemRevision
 from .json_support import canonical_json_bytes
 from .participant_authority import validated_participant_binding
+from .proof_criteria import validate_criterion_scope
 from .research_model import deep_freeze, deep_thaw
 
 
@@ -205,6 +206,10 @@ def _check_claim_change(record: Any) -> None:
         raise ValueError("claim dependencies must be distinct and exclude the claim itself")
     object.__setattr__(record, "dependencies", dependencies)
     object.__setattr__(record, "claim", _qualified_claim(record.claim))
+    subjects = _texts(record.proof_criterion_subjects, "proof_criterion_subjects")
+    if subjects:
+        validate_criterion_scope(record.claim_id, subjects, record.claim, dependencies)
+    object.__setattr__(record, "proof_criterion_subjects", subjects)
 
 
 class _IntermediateRecord:
@@ -217,8 +222,11 @@ class _IntermediateRecord:
         return self.candidate_ref.mission_id
 
     def subject_payload(self) -> dict[str, Any]:
-        return {"mission_id": self.mission_id,
-                **{field.name: _wire(getattr(self, field.name)) for field in fields(self)}}
+        subject = {field.name: _wire(getattr(self, field.name)) for field in fields(self)}
+        # Ordinary and pre-criterion records retain their exact original bytes.
+        if subject.get("proof_criterion_subjects") == []:
+            del subject["proof_criterion_subjects"]
+        return {"mission_id": self.mission_id, **subject}
 
     @property
     def evidence(self) -> EvidenceItemRevision:
@@ -251,6 +259,8 @@ class _IntermediateRecord:
         if type(evidence) is not EvidenceItemRevision or evidence.subtype != cls.subtype:
             raise ValueError("Evidence subtype differs from requested intermediate record")
         subject = dict(evidence.subject)
+        if cls in (IntermediateCase, PublishedClaim):
+            subject.setdefault("proof_criterion_subjects", ())
         if set(subject) != {"mission_id", *(field.name for field in fields(cls))}:
             raise ValueError("invalid intermediate Evidence subject fields")
         mission = subject.pop("mission_id")
@@ -280,6 +290,7 @@ class IntermediateCase(_IntermediateRecord):
     claim: Mapping[str, Any]
     source_closure: tuple[AdmissionOwnerRevisionRef, ...]
     contributors: tuple[Mapping[str, Any], ...]
+    proof_criterion_subjects: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _check_claim_change(self)
@@ -304,6 +315,7 @@ class IntermediateCase(_IntermediateRecord):
             "project_id": self.project_id, "candidate_ref": self.candidate_ref.to_payload(),
             "claim_id": self.claim_id, "expected_head": _wire(self.expected_head),
             "baseline_authority_digest": self.baseline_authority_digest,
+            **({"proof_criterion_subjects": self.proof_criterion_subjects} if self.proof_criterion_subjects else {}),
         })
 
     def check_independent_actor(self, actor: AdmissionActorProvenance) -> None:
@@ -420,6 +432,7 @@ class PublishedClaim(_IntermediateRecord):
     review_non_inferences: tuple[str, ...]
     decision_limitations: tuple[str, ...]
     decision_non_inferences: tuple[str, ...]
+    proof_criterion_subjects: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _check_claim_change(self)
@@ -465,7 +478,7 @@ class PublishedClaim(_IntermediateRecord):
                    expected_head=case.expected_head, dependencies=case.dependencies,
                    change_basis=case.change_basis, claim=case.claim, review_limitations=review.limitations,
                    review_non_inferences=review.non_inferences, decision_limitations=decision.limitations,
-                   decision_non_inferences=decision.non_inferences)
+                   decision_non_inferences=decision.non_inferences, proof_criterion_subjects=case.proof_criterion_subjects)
 
 
 def _resolution(value: object) -> AdmissionObjectionResolution:

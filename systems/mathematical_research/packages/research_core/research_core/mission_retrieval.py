@@ -179,7 +179,7 @@ def _exact_read(
                 canonical_cut = int(service._store.read_root_retrieval_cut()["project_commit"])
             item = canonical_item_read(service, requested, cut=canonical_cut)
             if item is None:
-                _error("mission_retrieval_invalid_handle", "The canonical claim handle is malformed.")
+                _error("mission_retrieval_invalid_handle", "The canonical mathematical item handle is malformed.")
             return item
         kind, identity, revision = service._parse_retrieval_id(requested)
         if kind in OWNER_KINDS or kind == "capture-annotation":

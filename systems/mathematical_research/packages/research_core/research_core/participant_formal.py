@@ -527,6 +527,8 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
 
 
 def _open_intermediate_case(service: Any, proposal: Mapping[str, Any], ref: CandidateA1Ref, authority: Any) -> Mapping[str, Any]:
+    from .proof_criteria import THETA_CRITERION_ID, THETA_CRITERION_SUBJECTS
+
     candidate = read_intermediate_candidate(service, ref)
     claim = candidate_claim(candidate["document"])
     authors = service._store.read_candidate_author_identity(ref)
@@ -535,6 +537,7 @@ def _open_intermediate_case(service: Any, proposal: Mapping[str, Any], ref: Cand
         expected_head=None if proposal["expected_head"] is None else ClaimRevisionRef.from_payload(proposal["expected_head"]),
         dependencies=tuple(ClaimRevisionRef.from_payload(item) for item in proposal["dependencies"]),
         change_basis=proposal["change_basis"], claim=claim,
+        proof_criterion_subjects=THETA_CRITERION_SUBJECTS if proposal["claim_id"] == THETA_CRITERION_ID else (),
         source_closure=tuple(AdmissionOwnerRevisionRef.from_payload(item) for item in
                              service._candidate_a1_review_source_closure(candidate, require_a1=False)),
         contributors=tuple({key: row[key] for key in ("native_thread_id", "participant_id")} for row in authors["contributors"]))

@@ -624,6 +624,18 @@ new assumptions suffice or a different argument supplies the missing step.
 The mathematical work of establishing that consequence belongs to the
 researcher. An old citation alone cannot settle it.
 
+When an admitted theorem changes what would suffice for the theta target,
+read `canonical:claims/claim.T-001` and
+`canonical:obligations/obligation.stieltjes`. Check the current attached
+criterion and its qualifications before opening a Case. For an amendment,
+name both subjects in the Candidate's `objects`, give the hypotheses,
+outstanding source proof and explicit non-inferences, and pin the admitted
+premises. Use the intermediate claim ID `claim.T-001.proof-criterion` and
+its exact predecessor if present. The reviewer and admitter assess the
+conditional implication and its application to these two subjects. A result
+claiming to supply the outstanding proof belongs in the complete-target
+procedure below.
+
 ## Potential proof or disproof
 
 The scientific claim, independent-review and Admission obligations in this

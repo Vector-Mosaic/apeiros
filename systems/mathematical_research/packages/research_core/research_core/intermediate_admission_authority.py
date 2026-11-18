@@ -306,14 +306,21 @@ def _citations(record):
     return citations
 
 
-def _require_pinned_sources(connection, *, case, citations, cas):
+def _require_pinned_sources(connection, *, case, snapshot, cas):
+    from .proof_criteria import THETA_CRITERION_RELEASE_SUBJECTS
     from .workspace_store import StaleCommandError
 
     # The predecessor may be cited as the subject of a correction. Every
     # other published result in the supporting packet is a relied premise.
-    used = _publication_pins(connection, case.mission_id, citations, cas)
+    used = _publication_pins(connection, case.mission_id, case.source_closure, cas)
     if used.difference(case.dependencies, (case.expected_head,)):
         raise StaleCommandError("Intermediate Case omits a published claim used by its mathematical sources")
+    if case.proof_criterion_subjects:
+        for family, identity in THETA_CRITERION_RELEASE_SUBJECTS:
+            if not any(item["id"] == identity for item in snapshot.state[family]):
+                raise StaleCommandError("Proof criterion subjects are absent from the bound mathematical release")
+        if not used.intersection(case.dependencies):
+            raise StaleCommandError("Proof criterion needs a relied admitted premise in the Candidate's frozen basis")
 
 
 def validate_intermediate_inputs(store, connection, source, prepared_auxiliary, *, cas, replay=False):
@@ -325,6 +332,7 @@ def validate_intermediate_inputs(store, connection, source, prepared_auxiliary, 
     )
     from .intermediate_admission_store_read import find_record, read_case_reviews, read_record
     from .participant_formal import validate_formal_actor_source
+    from .proof_criteria import THETA_CRITERION_ID
 
     command = source.command_kind
     primary = {"commit_intermediate_case": IntermediateCase, "commit_intermediate_review": IntermediateReview,
@@ -373,8 +381,12 @@ def validate_intermediate_inputs(store, connection, source, prepared_auxiliary, 
         expected = None if case.expected_head is None else _pin(case.expected_head)
         if (None if current is None else _pin(current)) != expected:
             raise ws.StaleCommandError("Intermediate Case predecessor is stale")
+        # A previously opened, ordinary Case can finish as an ordinary claim.
+        # Only a Case opened with the authenticated scope can confer the new effect.
+        if opening and case.claim_id == THETA_CRITERION_ID and not case.proof_criterion_subjects:
+            raise ws.StaleCommandError("The proof-criterion identity requires a scoped scientific Case")
         _require_applicability(case.dependencies, lookup, subject_identity=case.claim_id)
-        _require_pinned_sources(connection, case=case, citations=case.source_closure, cas=cas)
+        _require_pinned_sources(connection, case=case, snapshot=source.baseline_snapshot, cas=cas)
     if opening:
         return
     _authenticate_submission(connection, source, prepared_auxiliary, case=case, record=record, actor=actor, cas=cas)

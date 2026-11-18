@@ -1070,7 +1070,7 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(retrieve_modes(root_retrieve), {
             "discover", "discover_batch", "source_read", "discovery_status",
             "read", "search", "inventory", "checkpoint", "changes_since_checkpoint",
-            "hooks", "captures", "proof_attention", "publication_result",
+            "hooks", "captures", "proof_attention", "publication_result", "canonical_items",
             "history_inventory", "history_search", "history_read", "history_traverse",
         })
         self.assertEqual(
@@ -1082,6 +1082,7 @@ class MissionOperationContractTests(unittest.TestCase):
                 "discovery_status",
                 "search",
                 "read",
+                "canonical_items",
                 "history_inventory",
                 "history_search",
                 "history_read",
@@ -1262,7 +1263,7 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(
             [variant["properties"]["mode"]["const"] for variant in guides[RETRIEVE]["input_schema"]["oneOf"]],
             ["discover", "discover_batch", "source_read", "discovery_status",
-             "publication_result", "read", "search", "inventory", "checkpoint",
+             "canonical_items", "publication_result", "read", "search", "inventory", "checkpoint",
              "changes_since_checkpoint", "hooks", "captures", "proof_attention",
              "history_inventory", "history_search", "history_read", "history_traverse"],
         )

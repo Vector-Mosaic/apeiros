@@ -59,6 +59,45 @@ def assert_published_discovery(test, service, *, claim_id, seed_ref, published):
             test.assertEqual(hit.get("admission_qualifications", {}), qualifications)
 
 
+def assert_reviewed_criterion_consumers(test, service, *, criterion_handle, before_cut, after_cut):
+    """A source indexed before the decision must carry the applicable requirement at the reader's cut."""
+    from research_core.mission_discovery import _authorized_hit
+    from research_core.mission_operation_contract import validate_research_read_request
+
+    with service._store.direct_recovery_read_scope():
+        old_binding = _scope(service, service._store.read_observation_cut(cut_project_commit=before_cut))
+        authority, records = canonical_records(service, authority_digest=old_binding["canonical_authority_digest"])
+        for family, identity in (("claims", "claim.T-001"), ("obligations", "obligation.stieltjes")):
+            original = next(r for r in records if (r["family"], r["identity"]) == (family, identity))
+            source = source_from_canonical_record(service, original, authority=authority, binding=old_binding)
+            # Unauthenticated annotation from a derived source must never survive an old-cut read.
+            hit = {"source": source, "handle": "rd1:fixture-seed", "reviewed_proof_criterion": {"forged": True}}
+            args = {"purpose": "Read sufficient premises at the selected cut.", "canonical_cache": {}}
+            old = _authorized_hit(service, dict(hit), current=True, cut=before_cut, **args)
+            test.assertNotIn("reviewed_proof_criterion", old)
+            for current in (True, False):
+                selected = _authorized_hit(service, dict(hit), current=current, cut=after_cut, **args)
+                criterion = selected["reviewed_proof_criterion"]
+                test.assertEqual(criterion["status"], "reviewed_sufficient_route_applies")
+                test.assertEqual(criterion["project_commit_cut"], after_cut)
+                test.assertEqual(criterion["premise_conflicts"], [])
+                test.assertTrue(criterion["exact_statement"])
+                test.assertTrue(criterion["decision_ref"])
+                test.assertEqual(criterion["read"]["ids"], [criterion_handle])
+                test.assertEqual(criterion["subject_read"]["ids"], [f"canonical:{family}/{identity}"])
+                for selection in (criterion["read"], criterion["subject_read"]):
+                    validate_research_read_request({"mode": "retrieve", "selection": selection})
+            authenticated = canonical_source_document(service, source, cut=after_cut)
+            test.assertEqual(deep_thaw(authenticated), original["document"])
+
+    orientation = service.executive_orientation()
+    test.assertIsNone(orientation["proof_attention"]["admitted_result"])
+    test.assertIn([criterion_handle], [
+        list(call["input"]["ids"]) for call in orientation["retrieval"]["recommended_calls"]
+        if call["input"]["mode"] == "read"
+    ])
+
+
 class AcknowledgedIndex:
     """Deterministic sink models an effect acknowledged before local crash."""
 

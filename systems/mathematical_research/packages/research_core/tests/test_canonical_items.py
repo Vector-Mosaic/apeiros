@@ -16,6 +16,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 from research_core import canonical_items as items
 from research_core.intermediate_admission import ClaimRevisionRef, published_claim_id
+from research_core.proof_criteria import THETA_CRITERION_ID, THETA_CRITERION_SUBJECTS
 from research_core.json_support import canonical_json_bytes
 from research_core.workspace_store import WorkspaceIntegrityError
 
@@ -99,6 +100,38 @@ class CanonicalItemsTests(unittest.TestCase):
                 items.publication_conflicts(self.service, [mismatched], cut=cut)
         self.assertIsNone(items.publication_status_for_evidence(
             self.service, evidence_id="other-evidence", revision=1, payload_sha256="c" * 64, cut=20))
+
+    def test_method_requires_authenticated_scope_and_preserves_changed_premise(self):
+        obligation = {"id": "obligation.stieltjes", "proof_status": "unproved"}
+        self.seed.state["obligations"] = [obligation]
+        self.seed.state["claims"].append({"id": "claim.T-001", "status": "open"})
+        premise = items.seed_item(self.seed, family="claims", identity="claim.C")
+        criterion = SimpleNamespace(**vars(self.publication))
+        criterion.claim_id = THETA_CRITERION_ID
+        criterion.baseline_authority_digest = self.service._store.read_observation_cut.return_value["canonical_authority_digest"]
+        criterion.claim_ref = ClaimRevisionRef("claims", THETA_CRITERION_ID, 1, "e" * 64)
+        criterion.dependencies = [ClaimRevisionRef("claims", "claim.C", 0, premise["payload_sha256"])]
+        ordinary_lookup = self.service._store.read_intermediate_publication_with_origin.side_effect
+
+        def lookup(mission_id, identity, revision, *, project_commit):
+            if identity == THETA_CRITERION_ID and revision in (None, 1):
+                return criterion, 15
+            return ordinary_lookup(mission_id, identity, revision, project_commit=project_commit)
+
+        self.service._store.read_intermediate_publication_with_origin.side_effect = lookup
+        subjects = ("canonical:claims/claim.T-001", "canonical:obligations/obligation.stieltjes@0")
+        for handle in subjects:
+            self.assertNotIn("proof_criterion", self._read(handle, 19))
+        criterion.proof_criterion_subjects = THETA_CRITERION_SUBJECTS
+        for handle in subjects:
+            self.assertEqual(self._read(handle, 19)["proof_requirement_standing"], "reviewed_sufficient_route_applies")
+            stale = self._read(handle, 20)
+            self.assertEqual(stale["proof_requirement_standing"], "reviewed_criterion_premises_require_reconciliation")
+            conflict, = stale["proof_criterion"]["premise_conflicts"]
+            self.assertEqual(conflict["current"], self.publication.claim_ref.to_payload())
+        self.assertEqual(self._read(subjects[1], 20)["document"], obligation)
+        self.service._store.read_observation_cut.return_value = {"canonical_authority_digest": "0" * 64}
+        self.assertIsNone(items.proof_criterion_for_subject(self.service, family="claims", identity="claim.T-001", cut=21))
 
     def test_exact_seed_must_be_authenticated_at_its_observation_cut(self):
         self.service._store.read_observation_cut.return_value = {"canonical_authority_digest": "0" * 64}

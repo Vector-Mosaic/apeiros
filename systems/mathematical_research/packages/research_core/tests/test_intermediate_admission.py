@@ -19,6 +19,7 @@ from research_core.intermediate_admission import (
     ClaimRevisionRef, IntermediateCase, IntermediateDecision, IntermediateReview, PublishedClaim,
     candidate_claim, intermediate_from_evidence, published_claim_prefix,
 )
+from research_core.proof_criteria import THETA_CRITERION_ID, THETA_CRITERION_SUBJECTS
 
 
 def actor(role, name):
@@ -82,6 +83,35 @@ class IntermediateAdmissionDomainTests(unittest.TestCase):
                 PublishedClaim.from_authorization(self.case, self.review, decision)
         with self.assertRaises(ValueError):
             PublishedClaim.from_authorization(reopened, self.review, self.decision)
+
+    def test_proof_criterion_retains_the_reviewed_subjects_and_legacy_bytes(self):
+        # Before scoped criteria, this ordinary claim ID was syntactically valid.
+        ordinary = replace(self.case, claim_id=THETA_CRITERION_ID, expected_head=None)
+        self.assertNotIn("proof_criterion_subjects", ordinary.evidence.subject)
+        self.assertEqual(intermediate_from_evidence(ordinary.evidence), ordinary)
+        premise = ClaimRevisionRef("claims", "claim.C-163", 1, "d" * 64)
+        claim = {**ordinary.claim, "objects": THETA_CRITERION_SUBJECTS,
+                 "hypotheses": ["One complete channel is nonnegative."],
+                 "exact_statement": "Under the hypothesis the common theta criterion follows.",
+                 "gaps": ["A source proof of either complete channel is outstanding."],
+                 "non_inferences": ["No channel sign or terminal result has been established."]}
+        scoped = replace(ordinary, claim=claim, dependencies=(premise,),
+                         proof_criterion_subjects=THETA_CRITERION_SUBJECTS)
+        reviewer = replace(self.review, case_ref=scoped.ref)
+        decision = replace(self.decision, case_ref=scoped.ref, review_ref=reviewer.ref)
+        publication = PublishedClaim.from_authorization(scoped, reviewer, decision)
+        self.assertNotEqual(ordinary.evidence_id, scoped.evidence_id)
+        for record in (scoped, publication):
+            restored = intermediate_from_evidence(record.evidence)
+            self.assertEqual(restored, record)
+            self.assertEqual(restored.proof_criterion_subjects, THETA_CRITERION_SUBJECTS)
+        for missing in ("objects", "hypotheses", "gaps", "non_inferences"):
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                replace(scoped, claim={key: value for key, value in claim.items() if key != missing})
+        for change in ({"dependencies": (self.prior,)}, {"proof_criterion_subjects": ("claim.T-001",)},
+                       {"claim_id": "claim.some-other-method"}, {"claim": {**claim, "objects": ["unrelated"]}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                replace(scoped, **change)
 
     def test_scope_protection_and_integrity(self):
         with self.assertRaises(ValueError):

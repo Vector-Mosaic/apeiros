@@ -1,4 +1,4 @@
-"""Cut-bound mathematical claim reads across the immutable release and admitted revisions."""
+"""Cut-bound reads of release mathematics, admitted claims and their proof criteria."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from .workspace_store import WorkspaceIntegrityError
 
 
 _CLAIM_HANDLE = re.compile(r"canonical:claims/(claim\.[A-Za-z0-9_.:-]{1,154})(?:@(0|[1-9][0-9]*))?")
+_OBLIGATION_HANDLE = re.compile(r"canonical:obligations/(obligation\.[A-Za-z0-9_.:-]+)(?:@(0|[1-9][0-9]*))?")
 _REF_FIELDS = ("family", "identity", "revision", "payload_sha256")
 
 
@@ -22,25 +23,30 @@ def seed_claim_index(snapshot: CanonicalStateSnapshot) -> dict[str, Mapping[str,
     return {claim["id"]: claim for claim in snapshot.state["claims"]}
 
 
-def _seed_reference(identity: str, document: Mapping[str, Any]) -> dict[str, Any]:
-    return {"family": "claims", "identity": identity, "revision": 0,
+def _seed_reference(identity: str, document: Mapping[str, Any], family: str = "claims") -> dict[str, Any]:
+    return {"family": family, "identity": identity, "revision": 0,
             "payload_sha256": hashlib.sha256(canonical_json_bytes(document)).hexdigest()}
 
 
 def seed_item(snapshot: CanonicalStateSnapshot, *, family: str, identity: str,
               index: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, Any] | None:
-    if family != "claims":
+    if family not in ("claims", "obligations"):
         return None
-    claims = seed_claim_index(snapshot) if index is None else index
-    document = claims.get(identity)
+    dependencies = []
+    if family == "claims":
+        claims = seed_claim_index(snapshot) if index is None else index
+        document = claims.get(identity)
+        if document is not None:
+            dependencies = [_seed_reference(dep, claims[dep]) for dep in document.get("depends_on", ()) if dep in claims]
+    else:
+        document = next((row for row in snapshot.state["obligations"] if row["id"] == identity), None)
     if document is None:
         return None
     return {
-        **_seed_reference(identity, document), "handle": f"canonical:claims/{identity}@0",
+        **_seed_reference(identity, document, family), "handle": f"canonical:{family}/{identity}@0",
         "document": document, "predecessor": None, "decision_ref": None,
         "release_authority": snapshot.authority_vector.to_mapping(),
-        "dependencies": [_seed_reference(dep, claims[dep])
-                         for dep in document.get("depends_on", ()) if dep in claims],
+        "dependencies": dependencies,
         # The release is an input to the Mission, not a Mission-authored commit.
         "origin_project_commit": None,
     }
@@ -59,6 +65,8 @@ def _publication_item(record: Any, origin: int) -> dict[str, Any]:
         "review_limitations": record.review_limitations, "review_non_inferences": record.review_non_inferences,
         "decision_limitations": record.decision_limitations, "decision_non_inferences": record.decision_non_inferences,
         "dependencies": [dep.to_payload() for dep in record.dependencies],
+        **({"proof_criterion_subjects": tuple(record.proof_criterion_subjects)}
+           if getattr(record, "proof_criterion_subjects", ()) else {}),
     }
 
 
@@ -69,10 +77,17 @@ class CanonicalClaimLookup:
         self.service = service
         self.cut = cut
         self.include_seed = include_seed
+        self.bound_release_digest: str | None = None
         self.snapshot = None
         self.seeds = None
         self.publications: dict[tuple[str, str, int | None], dict[str, Any] | None] = {}
-        self.seed_items: dict[str, dict[str, Any] | None] = {}
+        self.seed_items: dict[tuple[str, str], dict[str, Any] | None] = {}
+
+    def release_digest(self) -> str:
+        if self.bound_release_digest is None:
+            binding = self.service._store.read_observation_cut(cut_project_commit=self.cut)
+            self.bound_release_digest = binding["canonical_authority_digest"]
+        return self.bound_release_digest
 
     def publication(self, family: str, identity: str, revision: int | None = None) -> dict[str, Any] | None:
         if family != "claims" or revision == 0:
@@ -93,19 +108,19 @@ class CanonicalClaimLookup:
         published = self.publication(family, identity, revision)
         if published is not None:
             return published
-        if family != "claims" or not self.include_seed or revision not in (0, None):
+        if family not in ("claims", "obligations") or not self.include_seed or revision not in (0, None):
             return None
         if self.snapshot is None:
-            binding = self.service._store.read_observation_cut(cut_project_commit=self.cut)
             self.snapshot = canonical_snapshot_in_snapshot(self.service)
             authority = self.snapshot.authority_vector.to_mapping()
             digest = hashlib.sha256(canonical_json_bytes(authority)).hexdigest()
-            if binding["canonical_authority_digest"] != digest:
+            if self.release_digest() != digest:
                 raise WorkspaceIntegrityError("Historical canonical claim requires its exact release seed")
             self.seeds = seed_claim_index(self.snapshot)
-        if identity not in self.seed_items:
-            self.seed_items[identity] = seed_item(self.snapshot, family=family, identity=identity, index=self.seeds)
-        return self.seed_items[identity]
+        key = (family, identity)
+        if key not in self.seed_items:
+            self.seed_items[key] = seed_item(self.snapshot, family=family, identity=identity, index=self.seeds)
+        return self.seed_items[key]
 
 
 def _cut_lookup(service: Any, cut: int, cache: dict | None) -> CanonicalClaimLookup:
@@ -160,25 +175,69 @@ def canonical_premise_conflicts(service: Any, *, identity: str, cut: int, revisi
     return premise_conflicts(item["dependencies"], lookup=lookup, subject_identity=identity)
 
 
+def proof_criterion_for_subject(service: Any, *, family: str, identity: str, cut: int,
+                               cache: dict | None = None) -> dict[str, Any] | None:
+    """Read only the criterion independently authorized for these subjects at this cut."""
+    from .proof_criteria import THETA_CRITERION_ID, THETA_CRITERION_RELEASE_SUBJECTS, THETA_CRITERION_SUBJECTS
+
+    if (family, identity) not in THETA_CRITERION_RELEASE_SUBJECTS:
+        return None
+    lookup = _cut_lookup(service, cut, cache)
+    criterion = lookup.publication("claims", THETA_CRITERION_ID)
+    if (criterion is None or criterion.get("proof_criterion_subjects") != THETA_CRITERION_SUBJECTS
+            or criterion["baseline_authority_digest"] != lookup.release_digest()):
+        return None
+    standing = _standing(lookup, criterion, criterion)
+    return {
+        "handle": criterion["handle"], "reference": standing["current_ref"],
+        "temporal_status": standing["temporal_status"], "premise_conflicts": standing["premise_conflicts"],
+        "exact_statement": criterion["document"]["exact_statement"], "claim": criterion["document"],
+        **{key: criterion[key] for key in (
+            "case_ref", "review_ref", "decision_ref", "dependencies", "review_limitations", "review_non_inferences",
+            "decision_limitations", "decision_non_inferences",
+        )},
+    }
+
+
 def canonical_item_read(service: Any, requested: str, *, cut: int) -> dict[str, Any] | None:
     match = _CLAIM_HANDLE.fullmatch(requested)
+    family = "claims"
     if match is None:
-        return None
+        match = _OBLIGATION_HANDLE.fullmatch(requested)
+        if match is None:
+            return None
+        family = "obligations"
     identity, version = match.groups()
-    lookup = CanonicalClaimLookup(service, cut)
-    selected = lookup("claims", identity, None if version is None else int(version))
+    cache: dict = {}
+    lookup = _cut_lookup(service, cut, cache)
+    selected = lookup(family, identity, None if version is None else int(version))
     if selected is None:
-        return {"requested_id": requested, "status": "not_found", "reason": "canonical_claim_absent_at_cut",
-                "correction": "Select an available claim identity and a revision established by the requested cut."}
-    current = selected if version is None else lookup("claims", identity)
+        reason = "canonical_claim_absent_at_cut" if family == "claims" else "canonical_obligation_absent_at_cut"
+        return {"requested_id": requested, "status": "not_found", "reason": reason,
+                "correction": "Select an available identity and a revision established by the requested cut."}
+    current = selected if version is None else lookup(family, identity)
     if current is None:
         raise WorkspaceIntegrityError("An exact canonical claim lost its effective head")
     document = {
         **selected, "project_commit_cut": cut, **_standing(lookup, selected, current),
     }
-    title = selected["document"].get("title") or identity
+    criterion = proof_criterion_for_subject(service, family=family, identity=identity, cut=cut, cache=cache)
+    if criterion is not None:
+        document["proof_criterion"] = criterion
+        document["proof_requirement_standing"] = (
+            "reviewed_criterion_premises_require_reconciliation" if criterion["premise_conflicts"]
+            else "reviewed_sufficient_route_applies"
+        )
+        document["proof_requirement_scope"] = (
+            "The document preserves the original release wording and its joint proof route. "
+            "Read the separately reviewed proof criterion and its qualifications for the scope of sufficiency. "
+            "A criterion with a changed premise needs reassessment before reliance. "
+            "The mathematical target and its proof status have their own authority."
+        )
+    title = selected["document"].get("title") or selected["document"].get("label") or identity
     return {"requested_id": requested, "status": "readable", "id": selected["handle"],
-            "kind": "canonical_claim", "title": title, "trust_class": "authenticated_canonical_item",
+            "kind": "canonical_claim" if family == "claims" else "canonical_obligation",
+            "title": title, "trust_class": "authenticated_canonical_item",
             "completeness": "complete_declared_semantic_projection",
             "readable_content": canonical_json_bytes(document).decode("utf-8")}
 

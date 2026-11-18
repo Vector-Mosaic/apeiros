@@ -288,14 +288,15 @@ _CANONICAL_CLAIM_ID = r"claim\.[A-Za-z0-9_.:-]{1,154}"
 _CANONICAL_CLAIM_HANDLE = rf"canonical:claims/{_CANONICAL_CLAIM_ID}(?:@(?:0|[1-9][0-9]*))?"
 
 
-def _retrieval_id_pattern(owner_kinds: str, *, canonical_claims: bool = False) -> str:
+def _retrieval_id_pattern(owner_kinds: str, *, canonical_items: bool = False) -> str:
     handles = [
         rf"(?:{owner_kinds}):[A-Za-z0-9][A-Za-z0-9._:-]{{0,191}}(?:@[1-9][0-9]*)?",
         r"capture:raw-capture:[0-9a-f]{48}",
         r"capture-artifact:raw-capture:[0-9a-f]{48}#(?:0|[1-9][0-9]*)",
     ]
-    if canonical_claims:
-        handles.append(_CANONICAL_CLAIM_HANDLE)
+    if canonical_items:
+        handles.extend((_CANONICAL_CLAIM_HANDLE,
+                        r"canonical:obligations/obligation\.[A-Za-z0-9_.:-]{1,154}(?:@(?:0|[1-9][0-9]*))?"))
     return "^(?:" + "|".join(handles) + r")(?![\s\S])"
 
 
@@ -845,10 +846,11 @@ ROOT_CHECKPOINT_SECTIONS = (
 )
 _ROOT_RETRIEVAL_RECORD_ID = {
     **deep_thaw(_RETRIEVAL_RECORD_ID),
-    "pattern": _retrieval_id_pattern("mission|session|" + _RETRIEVAL_OWNER_KINDS, canonical_claims=True),
+    "pattern": _retrieval_id_pattern("mission|session|" + _RETRIEVAL_OWNER_KINDS, canonical_items=True),
     "description": _RETRIEVAL_RECORD_ID["description"] + (
         " Read canonical:claims/<id> for the effective claim at the selected cut, "
-        "@0 for its release seed, or @N for a specific published revision."
+        "@0 for its release seed, or @N for a specific published revision. "
+        "Read canonical:obligations/obligation.stieltjes for its proof requirements at the selected cut."
     ),
 }
 _ROOT_PAGE_INPUT = {"page_size": _HISTORICAL_PAGE_SIZE, "cursor": _HISTORICAL_CURSOR}
@@ -2175,6 +2177,8 @@ _OPERATIONS = (
             "Use canonical_items to enumerate independently admitted intermediate claim heads at one cut. "
             "Read canonical:claims/<id> for its effective meaning or append @revision for its exact "
             "earlier meaning and standing. Revision zero identifies the release seed. "
+            "Reads of claim.T-001 and canonical:obligations/obligation.stieltjes show their separately "
+            "reviewed proof criterion and its standing when one is available. "
             "Use captures with exact thread_ids filters and page_size/cursor paging when "
             "selecting several capture descriptors. Read consumes only exact selected handles. "
             "For acquired literature and retained bodies, discover defaults to fast indexed text "

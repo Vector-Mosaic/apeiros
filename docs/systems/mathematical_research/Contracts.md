@@ -285,6 +285,19 @@ application, the Store rechecks published claims in the Candidate's
 authored source closure and their declared dependencies. Prior Decisions
 remain reconstructible by original operation.
 
+The theta target `claim.T-001` and `obligation.stieltjes` share a
+conditional proof criterion. Role1 can propose a method for both subjects
+in an intermediate Case for `claim.T-001.proof-criterion`. The Case binds
+both subjects, the exact conditional Candidate and its admitted mathematical
+premises. The independent participants can inspect the released subjects,
+the proposal, and its predecessor where one exists. Only the authorized
+publication with this scope attaches the criterion to both subject reads.
+They show the same exact revision and qualifications. The release documents
+remain reproducible, including the original joint proof route. A current
+criterion whose premises have changed requires reassessment before reliance.
+The target's assertion, scientific standing, theorem DAG and the protected
+procedure for declaring a final result retain their own authority.
+
 ## Owner separation
 
 Both supported authority paths reuse one owner per scientific job. The

@@ -38,17 +38,17 @@ class CurrentIntermediateAdmissionTests(unittest.TestCase):
         self.reader = self.h.assignment(self.h.role1, responsibility_id="investigation.admission-fixture",
             identity="assignment.intermediate-reader", role="researcher")
 
-    def read_item(self, handle, *, interface=None):
+    def read_item(self, handle, *, interface=None, binding=None):
         response = (interface or self.interface).execute_participant_research_read({
             "mode": "retrieve", "selection": {"mode": "read",
                 "purpose": "Identify the statement and the exact premises available to this researcher.",
                 "ids": [handle]},
-        }, binding=self.reader, participant_query_context={"cursor_mac_key": "de" * 32})
+        }, binding=self.reader if binding is None else binding, participant_query_context={"cursor_mac_key": "de" * 32})
         items = response["result"]["items"]
         self.assertEqual(len(items), 1, response)
         return json.loads(items[0]["readable_content"])
 
-    def candidate(self, label, statement, derivation, *, supporting_refs=()):
+    def candidate(self, label, statement, derivation, *, supporting_refs=(), **qualifications):
         identity = "candidate.intermediate-" + label
         request = {
             "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
@@ -59,6 +59,7 @@ class CurrentIntermediateAdmissionTests(unittest.TestCase):
                 "scope_and_reach": "A bounded fixture statement about the source identity.",
                 "standing": {"status": "open", "basis": "Submitted for independent intermediate review."},
                 "non_inferences": ["No verdict on RH."],
+                **qualifications,
             },
         }
         if supporting_refs:
@@ -70,7 +71,13 @@ class CurrentIntermediateAdmissionTests(unittest.TestCase):
         return {"id": "candidate:" + identity, "revision": saved["revision"],
                 "payload_sha256": saved["payload_digest"]}
 
-    def review_case(self, label, candidate_ref, *, claim_id, expected_head, dependencies, change_basis):
+    def review_case(self, label, candidate_ref, *, claim_id, expected_head, dependencies, change_basis,
+                    release_subjects=(), review_limitations=()):
+        def check_release_subjects(packet):
+            rows = [row for row in packet["items"] if row["role"] == "proof_criterion_release_subject"]
+            self.assertCountEqual([(deep_thaw(row["reference"]), deep_thaw(row["document"])) for row in rows],
+                                  [(item["current_ref"], item["document"]) for item in release_subjects])
+
         prefix = "intermediate-fixture." + label
         opened = self.interface.open_participant_admission_case({
             "candidate_ref": candidate_ref, "intermediate": {"claim_id": claim_id,
@@ -87,6 +94,7 @@ class CurrentIntermediateAdmissionTests(unittest.TestCase):
         self.assertEqual(packet["case_ref"], opened["case_ref"])
         roles = {row["role"] for row in packet["items"]}
         self.assertTrue({"frozen_intermediate_candidate", "admission_case"} <= roles)
+        check_release_subjects(packet)
         self.assertEqual([deep_thaw(row["reference"]) for row in packet["items"]
             if row["role"] == "relied_canonical_claim"], dependencies)
         self.assertEqual([deep_thaw(row["reference"]) for row in packet["items"]
@@ -95,6 +103,7 @@ class CurrentIntermediateAdmissionTests(unittest.TestCase):
         reviewed = self.interface.execute_participant_formal({
             "mode": "submit", "disposition": "no_material_objection",
             "review_finding": "The stated consequence follows in the domain of this fixed engineering example.",
+            **({"limitations": list(review_limitations)} if review_limitations else {}),
         }, grant=review_grant, binding=reviewer, operation_id=prefix + ".review")
         self.assertEqual(reviewed["canonical_effect"], "none")
         admitter, decision_grant = _assign_formal(self.h, self.interface, self.existing.context_ref,
@@ -102,6 +111,7 @@ class CurrentIntermediateAdmissionTests(unittest.TestCase):
         self.assertEqual(deep_thaw(decision_grant["review_ref"]), _evidence_ref(reviewed["record_ref"]).to_payload())
         decision_packet = self.interface.execute_participant_formal({"mode": "retrieve"},
             grant=decision_grant, binding=admitter)
+        check_release_subjects(decision_packet)
         self.assertEqual([row["reference"] for row in decision_packet["items"]
             if row["role"] == "independent_admission_review"], [decision_grant["review_ref"]])
         return admitter, decision_grant
@@ -127,6 +137,102 @@ class CurrentIntermediateAdmissionTests(unittest.TestCase):
                 binding=admitter, operation_id=original)
         self.assertEqual(self.h.store.read_metadata()["current_project_commit"], prior_cut)
         return original, admitter, _evidence_ref(published["record_ref"])
+
+    def test_live_reviewed_theta_criterion_reaches_fresh_researcher_without_terminal_effect(self):
+        from research_core.canonical_items import canonical_item_read
+        from test_discovery_feed import assert_reviewed_criterion_consumers
+
+        store = self.h.store
+        mission = self.h.mission_id
+        writer_epoch = store.read_metadata()["current_writer_epoch"]
+        self.assertIsNotNone(writer_epoch)
+        target = "claim.T-001"
+        obligation = "obligation.stieltjes"
+        handles = ["canonical:claims/" + target, "canonical:obligations/" + obligation]
+        criterion_id = "claim.T-001.proof-criterion"
+
+        # Exercise the same two independent publications as the real workflow.
+        # All submissions in this store are authored engineering inputs.
+        lemma = self.candidate("ladder-equivalence", "Either complete fixed Hankel ladder implies the other.",
+            "Use the moment equivalence for the canonical xi sequence.")
+        self.publish("ladder-equivalence", lemma, claim_id="claim.C-163", expected_head=None,
+                     dependencies=[], change_basis="Retain the equivalence for this fixture.")
+        premise = self.read_item("canonical:claims/claim.C-163")
+        premise_ref = premise["current_ref"]
+        evidence = premise["publication_ref"]
+        statement = ("If the theta source gives positivity at every order for either one fixed ladder, "
+                     "that ladder suffices for the Stieltjes obligation and the theta target.")
+        gap = "An all-order positivity argument from the theta source remains open."
+        candidate = self.candidate("theta-proof-criterion", statement,
+            "Apply the admitted fixed-ladder equivalence to the independently established channel.",
+            objects=[target, obligation], hypotheses=["The moments are those of the canonical xi sequence."],
+            gaps=[gap], supporting_refs=[{"id": "evidence:" + evidence["evidence_id"], "revision": evidence["revision"]}])
+
+        prior_cut = store.read_metadata()["current_project_commit"]
+        original_subjects = [self.read_item(handle) for handle in handles]
+        self.assertIn("must_prove_both_channels", original_subjects[0]["document"]["proof_restrictions"])
+        self.assertEqual(original_subjects[1]["document"]["proof_status"], "unproved")
+        for original in original_subjects:
+            self.assertNotIn("proof_criterion", original)
+        reviewer_limit = "Only the stated canonical sequence is covered."
+        decision_limit = "A proof of the source inequality is still required."
+        admitter, grant = self.review_case("theta-proof-criterion", candidate, claim_id=criterion_id,
+            expected_head=None, dependencies=[premise_ref], change_basis="Recognize either complete fixed ladder.",
+            release_subjects=original_subjects, review_limitations=[reviewer_limit])
+        decision = self.interface.execute_participant_formal({
+            "mode": "submit", "disposition": "authorize_exact_delta",
+            "decision_basis": "Admit the conditional sufficiency and its exact scope.",
+            "limitations": [decision_limit],
+        }, grant=grant, binding=admitter, operation_id="intermediate-fixture.theta-proof-criterion.decision")
+        self.assertEqual(decision["canonical_effect"], "published_intermediate_claim")
+        criterion_ref = deep_thaw(decision["published_claim"])
+        self.assertEqual((criterion_ref["identity"], criterion_ref["revision"]), (criterion_id, 1))
+
+        new_reader = self.h.assignment(self.h.role1, responsibility_id="investigation.admission-fixture",
+            identity="assignment.theta-criterion-reader", role="researcher")
+        fresh = MissionInterface.open(store.paths.root, store.project_id, mission,
+                                      canonical_snapshot=self.h.fixture.canonical_snapshot)
+        for handle, original in zip(handles, original_subjects):
+            with self.subTest(handle=handle):
+                subject = self.read_item(handle, interface=fresh, binding=new_reader)
+                self.assertEqual(subject["document"], original["document"])
+                self.assertEqual(subject["current_ref"], original["current_ref"])
+                self.assertEqual(subject["proof_requirement_standing"], "reviewed_sufficient_route_applies")
+                criterion = subject["proof_criterion"]
+                self.assertEqual(criterion["exact_statement"], statement)
+                self.assertEqual(criterion["claim"]["gaps"], [gap])
+                self.assertEqual(criterion["dependencies"], [premise_ref])
+                self.assertEqual(criterion["reference"], criterion_ref)
+                self.assertEqual(criterion["premise_conflicts"], [])
+                self.assertEqual(criterion["review_limitations"], [reviewer_limit])
+                self.assertEqual(criterion["decision_limitations"], [decision_limit])
+                self.assertEqual(criterion["decision_ref"], _evidence_ref(decision["record_ref"]).to_payload())
+                linked = self.read_item(criterion["handle"], interface=fresh, binding=new_reader)
+                self.assertEqual(linked["current_ref"], criterion_ref)
+                with fresh._store.direct_recovery_read_scope():
+                    historical = canonical_item_read(fresh, handle, cut=prior_cut)
+                historical_document = json.loads(historical["readable_content"])
+                self.assertEqual(historical_document["project_commit_cut"], prior_cut)
+                self.assertEqual(historical_document["document"], original["document"])
+                self.assertNotIn("proof_criterion", historical_document)
+
+        assert_reviewed_criterion_consumers(self, fresh, criterion_handle=f"canonical:claims/{criterion_id}@1",
+            before_cut=prior_cut, after_cut=store.read_metadata()["current_project_commit"])
+
+        complete = self.existing.candidate_ref
+        with self.assertRaisesRegex((MissionInterfaceError, ValueError, WorkspaceStoreError), "non-A1|[Cc]omplete.target"):
+            self.interface.open_participant_admission_case({
+                "candidate_ref": {"id": "candidate:" + complete.candidate_id, "revision": complete.revision,
+                                  "payload_sha256": complete.digest_sha256},
+                "intermediate": {"claim_id": criterion_id, "expected_head": criterion_ref,
+                                 "dependencies": [premise_ref], "change_basis": "Attempt a complete target verdict."},
+            }, binding=self.h.role1, operation_id="intermediate-fixture.theta-criterion-ineligible")
+        self.assertEqual(store.read_intermediate_publication(mission, criterion_id).claim_ref.to_payload(), criterion_ref)
+        self.assertIsNone(store.read_admitted_result(mission))
+        self.assertEqual(store.read_metadata()["current_writer_epoch"], writer_epoch)
+        a1 = store.read_candidate_a1_binding(candidate_id=complete.candidate_id,
+            candidate_revision=complete.revision, candidate_digest=complete.digest_sha256)
+        self.assertEqual(a1.hold_lifecycle, "open")
 
     def check_scientific_orientation(self, child, correction, latest):
         from research_core.context_revision import issue_context_revision_v3

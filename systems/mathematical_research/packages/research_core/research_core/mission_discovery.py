@@ -200,6 +200,7 @@ def _qualify_source(service: Any, item: dict[str, Any], *, cut: int, purpose: st
     item.pop("canonical_standing", None)
     item.pop("qualified_item_read", None)
     item.pop("admission_qualifications", None)
+    item.pop("reviewed_proof_criterion", None)
     if source.get("corpus") != "internal":
         return
     metadata = source["metadata"]
@@ -215,7 +216,30 @@ def _qualify_source(service: Any, item: dict[str, Any], *, cut: int, purpose: st
             selected = {"family": "claims", "identity": identity, "revision": int(revision)}
     if not selected:
         return
+    from .canonical_items import proof_criterion_for_subject
     from .discovery_semantic import published_item
+    criterion = proof_criterion_for_subject(
+        service, family=selected["family"], identity=selected["identity"], cut=cut, cache=cache)
+    if criterion is not None:
+        # The indexed passage and original_info must retain the exact source bytes.
+        # The separately reviewed sufficient premises have their own standing.
+        conflicts = criterion["premise_conflicts"]
+        item["reviewed_proof_criterion"] = {
+            "project_commit_cut": cut,
+            "status": ("reviewed_criterion_premises_require_reconciliation" if conflicts else
+                       "reviewed_sufficient_route_applies"),
+            "release_scope": ("This source records the release proof route. The separate reviewed criterion "
+                              "describes sufficient premises within its stated qualifications."),
+            "exact_statement": criterion["exact_statement"],
+            "premise_conflicts": deep_thaw(conflicts),
+            "decision_ref": deep_thaw(criterion["decision_ref"]),
+            **{field: deep_thaw(criterion[field]) for field in
+               ("review_limitations", "review_non_inferences", "decision_limitations", "decision_non_inferences")
+               if criterion.get(field)},
+            "read": {"mode": "read", "purpose": purpose, "ids": [criterion["handle"]]},
+            "subject_read": {"mode": "read", "purpose": purpose,
+                            "ids": [f"canonical:{selected['family']}/{selected['identity']}"]},
+        }
     revision = selected.get("revision", 0)
     if revision:
         exact = published_item(service, selected, cut=cut, revision=revision, cache=cache)
