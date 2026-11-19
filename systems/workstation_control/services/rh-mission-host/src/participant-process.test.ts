@@ -41,6 +41,7 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
   readonly activations: Array<{ executionId: string; kind: 'initial' | 'resume' }> = []
   readonly recoveries: string[] = []
   readonly parked: string[] = []
+  readonly operatorInputs: Array<{ threadId: string; deliveryId: string; text: string }> = []
   readonly closed: string[] = []
   readonly closedCustodies = new Map<string, ManagedParticipantClosedCustody>()
   closeStarted = 0
@@ -251,7 +252,15 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
             source: 'live', terminal: true, acknowledged: receipt.acknowledged,
             runtimeResponse: { content: [{ type: 'text', text: 'Controlled terminal cell result; not scientific evidence.' }], isError: false } } : null }
       },
-      listManagedParticipantItems: unexpected, listRetainedParticipantItems: unexpected, presentParticipantInput: unexpected,
+      listManagedParticipantItems: unexpected, listRetainedParticipantItems: unexpected,
+      presentParticipantInput: async (threadId, input) => {
+        const actual = current()
+        assert.equal(threadId, actual.threadId)
+        assert.equal(actual.control!.held, false)
+        assert.equal(object(object(JSON.parse(input.text)).author).owner, 'mission_operator')
+        this.operatorInputs.push({ threadId, deliveryId: input.deliveryId, text: input.text })
+        return { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: 'fixture-steered-turn', nativeInputId: null, reason: null }
+      },
       reconcileParticipantInput: unexpected, controlManagedCommand: unexpected, suspendManagedParticipant: unexpected, retireManagedParticipant: unexpected,
     }
   }
@@ -537,6 +546,47 @@ test('quiesced schema13 startup admits the real Core before bootstrap and preser
     }
   }
   assert.equal(nativeCalls, 0)
+})
+
+test('operator socket delivers one attributed research request to the original running Role1', processOptions, async context => {
+  const h = await fixture(context)
+  const run = h.start()
+  const live = await h.awaitStatus(run, value => executions(value).some(item => item.role === 'role1' && item.phase === 'running'))
+  const role1 = executions(live).find(item => item.role === 'role1')!
+  const id = randomUUID()
+  const check = { request_operation_id: id }
+  const absent = object((await h.request('read_role1_request', check)).result)
+  assert.equal(absent.status, 'not_found')
+  const input = { body: 'Examine the proposed sufficient criterion on its full domain.\nSource note: the bound depends on n.',
+    references: [{ id: 'candidate:fixture-criterion', revision: 1 }] }
+  const [first, replay] = await Promise.all([h.request('send_role1_request', input, id), h.request('send_role1_request', input, id)])
+  assert.deepEqual(first, replay)
+  const receipt = object(first.result)
+  assert.equal(receipt.delivery_state, 'accepted')
+  assert.equal(receipt.operation_id, id)
+  assert.equal(receipt.responsibility_id, `${h.config.missionId}.role1`)
+  assert.equal(receipt.mission_id, h.config.missionId)
+  assert.equal(receipt.body, undefined)
+  assert.deepEqual(await h.request('read_role1_request', check), first)
+  const changed = await h.request('send_role1_request', { ...input, references: [] }, id)
+  assert.equal(changed.error, 'participant_communication_operation_conflict')
+  const forged = await h.request('send_role1_request', { ...input, target: { kind: 'participant', id: 'other' } })
+  assert.equal(forged.error, 'participant_control_fields_invalid')
+  assert.equal(h.native.operatorInputs.length, 1)
+  const delivered = h.native.operatorInputs[0]!
+  assert.equal(delivered.threadId, role1.nativeThreadId)
+  const message = object(JSON.parse(delivered.text))
+  assert.equal(message.message_id, receipt.message_id)
+  assert.deepEqual(message.author, { owner: 'mission_operator', operation_id: id })
+  assert.deepEqual(message.target, { kind: 'responsibility', id: receipt.responsibility_id })
+  assert.equal(message.body, input.body)
+  assert.deepEqual(message.references, input.references)
+  const after = await h.status()
+  assert.deepEqual(object(after.state).pauses, [])
+  assert.equal(executions(after).find(item => item.role === 'role1')?.phase, 'running')
+  assert.equal(h.native.activations.length, 1)
+  h.signalStop()
+  await h.finish(run)
 })
 
 test('actual process bootstrap and stop retain the socket and lease through command settlement and owner close', processOptions, async context => {

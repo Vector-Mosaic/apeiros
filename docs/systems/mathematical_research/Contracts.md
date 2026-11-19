@@ -119,6 +119,17 @@ or asserting that an issue was understood. The `workspace_binding` read is
 private Host-only and supplies the actual Store root identity for operational
 recovery; no agent supplies or derives it from a path string.
 
+An authorized operator can send a research question and its supporting material
+to the Mission's continuing Role1 responsibility through the private Host
+control interface. The Host attributes the message to the operator and resolves
+the current holder. An operator can look up delivery using the original request
+ID. Native acceptance establishes that the input reached the recipient.
+Role1 decides how to investigate it and records any resulting scientific decision
+through the usual Mission owners. An argument supplied by the operator has the
+same mathematical burden as any other external contribution.
+The [operator procedure](../workstation_control/Operations/remote-host_RH_Mission_Host.md#operator-research-requests)
+describes submission, delivery and readback.
+
 `execute_participant_semantic_operation` reuses the existing closed scientific
 request/result shapes for `orient`, `retrieve`, `record_context`,
 `interpret_material`, `record_candidate`, `record_branch`, `synthesize` and

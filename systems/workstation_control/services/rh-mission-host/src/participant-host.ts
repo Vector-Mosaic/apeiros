@@ -29,7 +29,7 @@ import { ParticipantHelperRetirement } from './participant-helper-retirement.js'
 import { validateParticipantRecoveryReferences } from './participant-stopped-recovery.js'
 import { researchPageImages } from './research-page-images.js'
 import {
-  ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled, type ParticipantExecutionRecord, type ParticipantRole, type ParticipantClosedNativeCustody,
+  ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled, role1ResponsibilityId, type ParticipantExecutionRecord, type ParticipantRole, type ParticipantClosedNativeCustody,
 } from './participant-state.js'
 
 type RecordRead = { record_kind: string; record_id: string; revision: number; payload_digest: string; document: JsonObject }
@@ -536,7 +536,7 @@ export class ParticipantMissionHost {
         }, undefined, true)
         this.applyChanges(value)
       }
-    } else if (!closeout && !this.organization.has(`responsibility:${this.config.missionId}.role1`)) {
+    } else if (!closeout && !this.organization.has(`responsibility:${role1ResponsibilityId(this.config.missionId)}`)) {
       if (this.executions().length > 0) throw new Error('Retained executions have lost their shared Mission organization')
       await this.retainLegacyCustody()
       this.notifications?.observeScientificState(snapshot.current_state as unknown as JsonObject)

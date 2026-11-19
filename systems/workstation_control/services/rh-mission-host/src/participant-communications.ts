@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
-import { validateParticipantRecoveryReference, type ParticipantRecoveryReference } from './participant-state.js'
+import { role1ResponsibilityId, validateParticipantRecoveryReference, type ParticipantRecoveryReference } from './participant-state.js'
 
 export interface ParticipantCaller {
   participantId: string
@@ -233,6 +233,20 @@ export function participantEffectiveInputOutcome(delivery: ParticipantCommunicat
   return delivery.reconciliation ?? delivery.outcome
 }
 
+const OPERATOR = 'mission_operator'
+
+function operatorReceipt(missionId: string, operationId: string, message: ParticipantCommunication) {
+  const binding = { mission_id: missionId, responsibility_id: role1ResponsibilityId(missionId), operation_id: operationId }
+  if (message.target.kind !== 'responsibility' || message.target.id !== binding.responsibility_id
+    || !('owner' in message.author) || message.author.owner !== OPERATOR || message.operation_id !== operationId
+    || message.author.operation_id !== operationId) throw new Error('participant_communication_custody_invalid')
+  const outcomes = message.deliveries.map(participantEffectiveInputOutcome)
+  const accepted = outcomes.some(outcome => outcome.state === 'accepted')
+  const uncertain = outcomes.some(outcome => outcome.state === 'uncertain')
+  return { ...binding, status: 'found' as const, message_id: message.message_id,
+    delivery_state: accepted ? 'accepted' : uncertain ? 'uncertain' : 'pending' }
+}
+
 /** The runtime publishes this owner contract rather than guessing operation names. */
 export function participantCommunicationUsage(): Record<string, unknown> {
   return {
@@ -409,10 +423,37 @@ export class ParticipantCommunications {
 
   /** Only actual owner events chosen by the Host call this, not every tool completion. */
   async reportOwnerEvent(input: { owner: string; operation_id: string; target: ParticipantTarget; body: string; references?: unknown[] }): Promise<ParticipantCommunication> {
+    return this.sendOwnerMessage(input, 'next_input')
+  }
+
+  /** The private control socket supplies the operator identity. A routine request follows
+   * the responsibility until first delivery, including while its previous holder is paused. */
+  async sendRole1Request(missionId: string, operationId: string, body: string, references: unknown[]) {
+    const message = await this.sendOwnerMessage({ owner: OPERATOR, operation_id: operationId,
+      target: { kind: 'responsibility', id: role1ResponsibilityId(missionId) }, body, references }, 'normal')
+    return operatorReceipt(missionId, operationId, message)
+  }
+
+  async readRole1Request(missionId: string, operationId: string) {
+    const id = participantDigest({ owner: OPERATOR, operation_id: operationId })
+    let message: ParticipantCommunication | null
+    try { message = await this.records.readExisting(id) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; message = null }
+    if (!message) return { mission_id: missionId, responsibility_id: role1ResponsibilityId(missionId),
+      operation_id: operationId, status: 'not_found' as const }
+    assertMessage(message, id)
+    return operatorReceipt(missionId, operationId, message)
+  }
+
+  /** Finish any presentations accepted before the runtime closed operator admission. */
+  drain(): Promise<void> { return this.queue }
+
+  private async sendOwnerMessage(input: { owner: string; operation_id: string; target: ParticipantTarget; body: string; references?: unknown[] },
+    attention: 'normal' | 'next_input'): Promise<ParticipantCommunication> {
     return this.serial(async () => {
       const author = { owner: text(input.owner), operation_id: text(input.operation_id) }
       const id = participantDigest(author)
-      const immutable = { author, target: target(input.target), body: text(input.body), attention: 'next_input' as const, references: input.references ?? [] }
+      const immutable = { author, target: target(input.target), body: text(input.body), attention, references: input.references ?? [] }
       const existing = await this.records.load(id)
       if (existing) {
         assertMessage(existing, id)
@@ -440,8 +481,15 @@ export class ParticipantCommunications {
     // Ordinary correspondence remains inspectable, but is not a perpetual succession
     // interruption. Explicit timely matters or a participant's carry-forward note
     // stay eligible until their handling changes; no mandatory acknowledgement.
-    if (!prior && message.attention === 'normal' && message.attention_notes.at(-1)?.carry_forward !== true
-      && message.deliveries.some((item) => participantEffectiveInputOutcome(item).state === 'accepted')) return
+    if (!prior && message.attention === 'normal' && message.attention_notes.at(-1)?.carry_forward !== true) {
+      if (message.deliveries.some(item => participantEffectiveInputOutcome(item).state === 'accepted')) {
+        if (message.awaiting_current_recipient) { delete message.awaiting_current_recipient; await this.save(message) }
+        return
+      }
+      // A different holder cannot settle whether the original operator request already reached Role1.
+      if ('owner' in message.author && message.author.owner === OPERATOR
+        && message.deliveries.some(item => participantEffectiveInputOutcome(item).state === 'uncertain')) return
+    }
     if (!recipient || !recipient.acceptsInput) {
       if (!message.awaiting_current_recipient) { message.awaiting_current_recipient = true; await this.save(message) }
       return

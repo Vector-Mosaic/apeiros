@@ -7,6 +7,9 @@ import type { ManagedParticipantCommand, ManagedParticipantRequest } from '../..
 import type { JsonObject } from './mission-bridge.js'
 
 export type ParticipantRole = 'role1' | 'executive' | 'researcher' | 'helper' | 'advisory' | 'candidate_a1_reviewer' | 'admission_reviewer' | 'admitter' | 'closeout'
+/** Core's continuing responsibility identity, independent of its current holder. */
+export function role1ResponsibilityId(missionId: string): string { return `${missionId}.role1` }
+
 export type ParticipantExecutionPhase =
   | 'dispatch_prepared' | 'dispatch_authorized' | 'starting' | 'materialized' | 'running' | 'suspending'
   | 'suspended' | 'retiring' | 'execution_custody' | 'retired' | 'completed' | 'failed' | 'unknown'
