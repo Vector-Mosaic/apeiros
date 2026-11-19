@@ -26,7 +26,40 @@ class CurrentParticipantAdmissionTests(unittest.TestCase):
     def test_corrected_review_retains_frozen_case_objections_and_requires_separate_admitter(self):
         case = current_participant_admission_case_fixture(self)
         interface, store = case.interface, case.store
+        def progress(key=None):
+            return interface.read_organization({"mode": "mission_execution", **(
+                {"known_proof_progress": key} if key else {})})
+        unassigned = progress()
+        opening = unassigned["open_a1"][0]
+        self.assertEqual(opening["candidate_ref"], case.candidate_ref.to_payload())
+        self.assertEqual((opening["stage"], opening["stage_ref"]["payload_sha256"], opening["assignments"]),
+                         ("awaiting_admission_review", case.case_ref.payload_sha256, []))
+        self.assertEqual(opening["claim_disposition"], "proof")
         first_actor, first_grant = case.assign("admission_reviewer")
+        assigned = progress(unassigned["proof_progress_key"])
+        self.assertEqual(assigned["open_a1"][0]["assignments"][0]["participant_id"], first_actor["participant_id"])
+        self.assertEqual(assigned["open_a1"][0]["assignments"][0]["work_disposition"], "continue")
+        for execution_state in ("running", "suspended", "stopped"):
+            case.harness.apply("report_execution", {**first_actor, "execution_state": execution_state}, host=True)
+            changed = progress(assigned["proof_progress_key"])
+            self.assertEqual(changed["open_a1"][0]["assignments"][0]["execution_state"], execution_state)
+            self.assertEqual(changed["open_a1"][0]["stage"], "awaiting_admission_review")
+            assigned = changed
+        case.harness.apply("report_execution", {**first_actor, "execution_state": "running"}, host=True)
+        # Ordinary science does not force the Host to reload the complete proof or its CAS sources.
+        from unittest.mock import patch
+        key = progress()["proof_progress_key"]
+        from research_core.mission_operation_contract import MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION
+        ordinary = interface.execute_participant_semantic_operation({
+            "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION, "operation": "record_candidate",
+            "input": {"candidate_id": "candidate:other-ordinary-mathematics", "proposal_kind": "mathematical_statement",
+                      "exact_statement": "A bounded engineering fixture.",
+                      "standing": {"status": "open", "basis": "Pending a separate check."}}},
+            binding=case.harness.role1, operation_id="proof-watch.unrelated")
+        self.assertEqual(ordinary["status"], "completed", ordinary)
+        with patch.object(interface._store, "_list_open_mission_candidate_a1_bindings",
+                          side_effect=AssertionError("unchanged stage reloaded proof content")):
+            self.assertIsNone(progress(key)["open_a1"])
         objections = [
             {"exact_objection": "The fixture statement omits the nontrivial-zero qualifier.",
              "affected_scope": "Which zeros occur in the target.",
@@ -41,6 +74,11 @@ class CurrentParticipantAdmissionTests(unittest.TestCase):
             "objections": objections,
         }, grant=first_grant, binding=first_actor, operation_id="objection-fixture.original-review")
         first_ref = _evidence_ref(first["record_ref"])
+        objection = progress(key)["open_a1"][0]
+        self.assertEqual((objection["stage"], objection["review_disposition"], objection["review_objection_count"],
+                          objection["review_corrected"], objection["assignments"]),
+                         ("awaiting_admission_decision", "material_objection", 2, False, []))
+        self.assertEqual(objection["review_ref"]["payload_sha256"], first_ref.payload_sha256)
         first_review = store.read_complete_claim_admission_review(first_ref)
         self.assertEqual(first_review.case_ref, case.case_ref)
         self.assertEqual(len(first_review.objections), 2)
@@ -82,6 +120,11 @@ class CurrentParticipantAdmissionTests(unittest.TestCase):
         self.assertEqual(corrected["canonical_effect"], "none")
         self.assertEqual(corrected["public_effect"], "none")
         corrected_review = store.read_complete_claim_admission_review(corrected_ref)
+        corrected_stage = progress()["open_a1"][0]
+        self.assertTrue(corrected_stage["review_corrected"])
+        self.assertEqual(corrected_stage["review_disposition"], "no_material_objection")
+        self.assertEqual([item["role"] for item in corrected_stage["assignments"]], ["admitter"])
+        self.assertEqual(corrected_stage["stage_ref"]["payload_sha256"], corrected_ref.payload_sha256)
         self.assertEqual(corrected_review.prior_review_ref, first_ref)
         self.assertEqual(corrected_review.case_ref, case.case_ref)
         self.assertEqual(corrected_review.candidate_ref, first_review.candidate_ref)
@@ -106,6 +149,9 @@ class CurrentParticipantAdmissionTests(unittest.TestCase):
         decision_ref = _evidence_ref(admitted["record_ref"])
         self.assertEqual(admitted["canonical_effect"], "none")
         self.assertEqual(admitted["public_effect"], "none")
+        final_stage = progress()["open_a1"][0]
+        self.assertEqual((final_stage["stage"], final_stage["stage_ref"]["payload_sha256"], final_stage["assignments"]),
+                         ("awaiting_external_canonical_rebind", decision_ref.payload_sha256, []))
         saved = store.read_complete_claim_admission_decision(decision_ref)
         self.assertEqual(saved.review_ref, corrected_ref)
         self.assertEqual(saved.admitter.thread_id, admitter["native_thread_id"])

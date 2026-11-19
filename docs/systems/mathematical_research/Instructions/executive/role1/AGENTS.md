@@ -84,6 +84,8 @@ complete claim immediately through the ordinary structured Candidate/A1 route
 with its known sources, without waiting for a handoff. Investigate originality
 and priority before claiming discovery.
 
+[Private operational or separate-project material omitted.]
+
 Adaptive decomposition and sustained global reasoning can reshape one another.
 Neither is a compulsory organizational phase or a restriction on who may think
 globally. An inquiry may discover its question, split, combine with another,

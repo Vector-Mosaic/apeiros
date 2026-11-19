@@ -639,7 +639,8 @@ class ParticipantBridgeCliTests(unittest.TestCase):
                 _parse("read_organization", {"request": invalid, "binding": PARTICIPANT})
 
     def test_organization_original_and_execution_reads_preserve_host_and_participant_boundaries(self):
-        host_requests = ({"mode": "original_operation", "id": "operation.original"}, {"mode": "mission_execution"})
+        host_requests = ({"mode": "original_operation", "id": "operation.original"}, {"mode": "mission_execution"},
+                         {"mode": "mission_execution", "known_proof_progress": "e" * 64})
         participant_requests = (
             {"mode": "prepare_operation", "request": ORGANIZATION_REQUEST},
             *[{"mode": "authorize_execution_control", "id": "execution.other", "action": action}
@@ -660,6 +661,8 @@ class ParticipantBridgeCliTests(unittest.TestCase):
             ({"mode": "original_operation", "id": ""}, {}),
             ({"mode": "original_operation", "id": "operation.original", "retry": True}, {}),
             ({"mode": "mission_execution", "id": "mission.rh"}, {}),
+            ({"mode": "mission_execution", "known_proof_progress": None}, {}),
+            ({"mode": "usage", "known_proof_progress": "e" * 64}, {}),
             ({"mode": "prepare_operation", "request": {**ORGANIZATION_REQUEST, "host_action": True}}, {"binding": PARTICIPANT}),
             ({"mode": "prepare_operation", "request": {**ORGANIZATION_REQUEST, "input": []}}, {"binding": PARTICIPANT}),
             ({"mode": "authorize_execution_control", "id": "execution.other", "action": "shell"}, {"binding": PARTICIPANT}),

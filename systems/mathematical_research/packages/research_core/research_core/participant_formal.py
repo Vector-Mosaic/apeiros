@@ -223,10 +223,12 @@ def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: b
         author = author_identity["native_thread_id"]
         if not isinstance(author, str) or not author:
             _fail("participant_formal_author_unknown", "Exact Candidate authorship is required for independent review.")
+        contributors = [*author_identity["contributors"],
+                        *service._store.read_closed_challenge_conflicts(ref, candidate["document"])]
         return {"candidate_ref": candidate_ref, "case_ref": None, "review_ref": None,
                 "source_closure": tuple(service._candidate_a1_review_source_closure(candidate)),
-                "prohibited_threads": {item["native_thread_id"] for item in author_identity["contributors"]},
-                "prohibited_participants": {item["participant_id"] for item in author_identity["contributors"] if item["participant_id"] is not None},
+                "prohibited_threads": {item["native_thread_id"] for item in contributors},
+                "prohibited_participants": {item["participant_id"] for item in contributors if item["participant_id"] is not None},
                 "triage": triage, "candidate": candidate}
     case_ref = AdmissionEvidenceRef(target["identity"], target["revision"], target["payload_sha256"])
     if case_ref.evidence_id.startswith(INTERMEDIATE_CASE_PREFIX):
@@ -242,7 +244,8 @@ def _target_content(service: Any, scope: Mapping[str, Any], *, permit_triaged: b
             candidate_id=case.candidate_ref.candidate_id, revision=case.candidate_ref.revision,
             payload_sha256=case.candidate_ref.digest_sha256, permit_committed_triage=True)
         author_identity = service._store.read_candidate_author_identity(case.candidate_ref)
-        contributors = author_identity["contributors"]
+        contributors = [*author_identity["contributors"], *service._store.read_closed_challenge_conflicts(
+            case.candidate_ref, candidate["document"])]
         prohibited = {case.candidate_author_thread_id, case.triage_reviewer_thread_id}
         prohibited.update(item["native_thread_id"] for item in contributors)
         prohibited_participants = {item["participant_id"] for item in contributors if item["participant_id"] is not None}

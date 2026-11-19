@@ -514,7 +514,15 @@ export class ParticipantResultCustody {
 const OPERATION_SCHEMA = 'workstation_control.rh_participant_original_operation.v1'
 const COMPLETION_SCHEMA = 'workstation_control.rh_participant_operation_response.v1'
 
+export type NativeOperationSource = Readonly<{ threadId: string; turnId: string; callId: string }>
+
+function nativeOperationSource(value: unknown): NativeOperationSource {
+  if (!record(value) || !exactKeys(value, ['threadId', 'turnId', 'callId'])) throw new Error('Invalid original native operation coordinates')
+  return { threadId: text(value.threadId, 'threadId'), turnId: text(value.turnId, 'turnId'), callId: text(value.callId, 'callId') }
+}
+
 type OperationRecord = Readonly<{
+  nativeSource?: NativeOperationSource
   schemaVersion: typeof OPERATION_SCHEMA
   operationId: string
   binding: ParticipantBinding
@@ -532,6 +540,7 @@ type CompletionRecord = Readonly<{
 
 export type ParticipantOperationState = Readonly<{
   state: 'new' | 'pending' | 'completed'
+  nativeSource?: NativeOperationSource
   operationId: string
   binding: ParticipantBinding
   requestDigest: string
@@ -634,13 +643,14 @@ export class ParticipantOperationCustody {
 
   private async admitted(operationId: string, owner: ParticipantBinding): Promise<OperationRecord> {
     const value = await this.readJSON(await this.recordPath(owner, operationId, 'request', false))
-    if (!record(value) || !exactKeys(value, ['schemaVersion', 'operationId', 'binding', 'requestDigest', 'request']) ||
+    if (!record(value) || !exactKeys(value, ['schemaVersion', 'operationId', 'binding', 'requestDigest', 'request', ...(Object.hasOwn(value, 'nativeSource') ? ['nativeSource'] : [])]) ||
         value.schemaVersion !== OPERATION_SCHEMA || value.operationId !== operationId ||
         bindingKey(binding(value.binding)) !== bindingKey(owner) || typeof value.requestDigest !== 'string' ||
         value.requestDigest !== sha256(canonicalJSON(value.request))) {
       throw new Error('Original-operation admission does not match its exact request and caller')
     }
-    return { schemaVersion: OPERATION_SCHEMA, operationId, binding: owner, requestDigest: value.requestDigest, request: value.request }
+    return { schemaVersion: OPERATION_SCHEMA, operationId, binding: owner, requestDigest: value.requestDigest, request: value.request,
+      ...(value.nativeSource === undefined ? {} : { nativeSource: nativeOperationSource(value.nativeSource) }) }
   }
 
   private async completion(admitted: OperationRecord): Promise<CompletionRecord | null> {
@@ -679,7 +689,7 @@ export class ParticipantOperationCustody {
   }
 
   /** A durable new admission is the only return that permits first execution. */
-  async begin(operationIdValue: string, caller: ParticipantBinding, request: unknown): Promise<ParticipantOperationState> {
+  async begin(operationIdValue: string, caller: ParticipantBinding, request: unknown, nativeSource?: NativeOperationSource): Promise<ParticipantOperationState> {
     const owner = binding(caller)
     const operationId = text(operationIdValue, 'operationId')
     const requestJSON = canonicalJSON(request)
@@ -699,6 +709,7 @@ export class ParticipantOperationCustody {
         admitted = {
           schemaVersion: OPERATION_SCHEMA, operationId, binding: owner,
           requestDigest, request: JSON.parse(requestJSON) as unknown,
+          ...(nativeSource ? { nativeSource: nativeOperationSource(nativeSource) } : {}),
         }
         await this.publishJSON(await this.recordPath(owner, operationId, 'request', true), admitted)
         return { ...admitted, state: 'new' }

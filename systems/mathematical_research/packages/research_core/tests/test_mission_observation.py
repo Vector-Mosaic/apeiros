@@ -2095,6 +2095,40 @@ class MissionObservationResearchContractTests(unittest.TestCase):
         self.assertFalse(request_validator.is_valid({"operation": "research_query",
             "selection": {"mode": "search", "purpose": "Search", "query": "fixture", "cursor": "without-source"}}))
 
+    def test_closed_candidate_links_require_complete_target_and_post_closure_origin(self):
+        from research_core.mission_retrieval import _candidate_link_notices
+
+        original = "Proof"
+        def owner(identity, complete=True, target=original):
+            document = {"schema_version": 5, "genealogy": [{"relation": "successor_of",
+                        "candidate_ref": {"candidate_id": target, "revision": 1, "digest_sha256": "a" * 64}}]}
+            if complete:
+                document["complete_target_claim"] = {"direction": "proof"}
+            return {"reference": {"kind": "candidate", "identity": identity, "revision": 1,
+                                  "payload_sha256": "a" * 64}, "document": document}
+
+        records = {original: owner(original), "before": owner("before"), "after": owner("after"),
+                   "lemma": owner("lemma", complete=False), "wrong": owner("wrong", target="proof")}
+        origins = {"before": 9, "after": 13, "lemma": 14, "wrong": 15}
+        service = mock.Mock()
+        service._mission_id = "mission.1"
+        service._parse_retrieval_id.return_value = ("candidate", original, 1)
+        def page(*, source_project_commit, **filters):
+            self.assertEqual(filters["query"], '{"candidate_ref":{"id":"candidate:Proof","revision":1},"relation":')
+            return {"items": [{"reference": records[name]["reference"], "source_origin_project_commit": origin}
+                              for name, origin in origins.items() if origin <= source_project_commit], "has_more": False}
+        def finding(ref, *, as_of_project_commit):
+            self.assertEqual((ref.candidate_id, ref.revision, ref.digest_sha256), (original, 1, "a" * 64))
+            return {"disposition": "reject", "project_commit": 12} if as_of_project_commit >= 12 else None
+        service._store.read_owner_content_search_page.side_effect = page
+        service._store.read_candidate_a1_closed_finding.side_effect = finding
+        with mock.patch("research_core.mission_retrieval._owner",
+                        side_effect=lambda service, kind, identity, revision, **kwargs: records[identity]):
+            for cut in (8, 10, 12):
+                self.assertEqual(_candidate_link_notices(service, "candidate:Proof@1", cut), {})
+            self.assertEqual(_candidate_link_notices(service, "candidate:Proof@1", 15), {
+                "linked_complete_target_successors": {"as_of_project_commit": 15, "handles": ["candidate:after@1"]}})
+
     def test_discovery_modes_and_page_images_cross_actual_observer_contract(self):
         from systems.workstation_control.packages.rh_observation import observation_contract as wire
 
@@ -2197,6 +2231,7 @@ class MissionOperatorResearchQueryTests(CurrentParticipantReadFixture, unittest.
         write("repair-1", "repair_of")
         write("repair-2", "repair_of")
         write("competing-argument", "alternative_to")
+        write("ordinary-successor", "successor_of")
         write("wrong-case", "repair_of", "candidate:Original")
         active = self._research("read", ids=[original, original + "@1"])
         cut = active["source_binding"]
@@ -2204,6 +2239,7 @@ class MissionOperatorResearchQueryTests(CurrentParticipantReadFixture, unittest.
                     "handles": ["candidate:repair-1@1", "candidate:repair-2@1"]}
         for item in active["items"][0]["result"]["items"]:
             self.assertEqual(item["linked_repair_candidates"], expected)
+            self.assertNotIn("linked_complete_target_successors", item)
             self.assertEqual(item["readable_content"], preserved["readable_content"])
         for mode in ("read", "history_read"):
             query = {"mode": mode, "purpose": "Recover the exact frozen argument.", "ids": [original + "@1"]}
@@ -2214,7 +2250,7 @@ class MissionOperatorResearchQueryTests(CurrentParticipantReadFixture, unittest.
                 participant_query_context={"cursor_mac_key": self.key}))
             validate_participant_research_read_result(read)
             self.assertEqual(read["result"]["items"][0]["linked_repair_candidates"], expected)
-        with mock.patch("research_core.mission_retrieval._CANDIDATE_REPAIR_PAGE_SIZE", 1):
+        with mock.patch("research_core.mission_retrieval._CANDIDATE_LINK_PAGE_SIZE", 1):
             limited = self._research("read", ids=[original])["items"][0]["result"]["items"][0]
         notice = limited["linked_repair_candidates"]
         self.assertEqual(notice["handles"], expected["handles"][:1])

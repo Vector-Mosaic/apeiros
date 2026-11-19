@@ -1482,13 +1482,20 @@ A researcher may preserve a source-backed rebuttal to a closed objection
 and file a distinct complete-target Candidate linked by `successor_of`
 to the exact earlier revision. The original argument and its
 scientific sources remain identifiable alongside the new rebuttal.
-The successor creates a separate A1 and proceeds through ordinary independent
+Ordinary rebuttal Evidence binds the exact Candidate, closing Evidence and
+the captured scopes supplying the answer through `answers_closed_finding`.
+Review grants and new formal commits exclude the original author and publisher,
+the maker of the challenged judgment and the authenticated rebuttal contributors
+by participant or native thread. The retained proof or judgment requires no
+rewrite. The successor creates a separate A1 and proceeds through ordinary independent
 triage and Admission. Correcting the objection confers no formal disposition
 on either Candidate. A shared `read` or `history_read` of a Candidate may also
 return `linked_repair_candidates` in the outer item. It identifies current
 Candidate heads at the read cut whose authored `repair_of` relation points
-to that exact revision. Reading an old body at an earlier cut reveals only
-links visible then. The notice has no effect on the Candidate, formal source
+to that exact revision. A negatively closed A1 can also return
+`linked_complete_target_successors` for complete-target revisions filed after
+the closing finding with an exact `successor_of` link. Reading an old body at
+an earlier cut reveals only links visible then. The notice has no effect on the Candidate, formal source
 closure, canonical standing, or decision. Overflow exposes an ordinary
 paged search for additional Candidates. The [participant procedure](Instructions/Restricted_Review.md#after-a-complete-target-candidate-was-closed)
 gives the source and operation details.

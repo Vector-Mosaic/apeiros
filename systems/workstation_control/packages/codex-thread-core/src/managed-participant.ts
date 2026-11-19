@@ -64,6 +64,7 @@ export type ManagedParticipantItemPageRequest = Readonly<{
   turnId?: string
   sortDirection?: 'asc' | 'desc'
 }>
+export type ManagedParticipantTurnStatus = 'completed' | 'interrupted' | 'failed' | 'inProgress'
 /** Trusted Host-only wire data. Project expressed content before exposing it to agents. */
 export type ManagedParticipantItemPage = Readonly<{
   data: readonly Readonly<{ turnId: string; item: Record<string, unknown> }>[]
@@ -335,6 +336,7 @@ export interface CodexManagedParticipantBoundary {
   listManagedParticipantItems(threadId: string, request?: ManagedParticipantItemPageRequest, signal?: AbortSignal): Promise<ManagedParticipantItemPage>
   listRetainedParticipantItems(threadId: string, request: ManagedParticipantRequest, page?: ManagedParticipantItemPageRequest, signal?: AbortSignal): Promise<ManagedParticipantItemPage>
   listRetainedInternalHelperItems?(rootThreadId: string, threadId: string, request: ManagedParticipantRequest, page?: ManagedParticipantItemPageRequest, signal?: AbortSignal): Promise<ManagedParticipantItemPage>
+  readRetainedParticipantTurnStatus?(rootThreadId: string, threadId: string, request: ManagedParticipantRequest, turnId: string, signal?: AbortSignal): Promise<ManagedParticipantTurnStatus | null>
   presentParticipantInput(threadId: string, input: ManagedParticipantInput, options?: ManagedParticipantInputOptions): Promise<ManagedParticipantInputResult>
   reconcileParticipantInput(threadId: string, deliveryId: string, cursor?: string | null, prepared?: ManagedParticipantPreparedInput): Promise<ManagedParticipantInputReconciliation>
   readCapacity(signal?: AbortSignal, options?: { liveAllowance: true }): Promise<ManagedCapacityObservation>

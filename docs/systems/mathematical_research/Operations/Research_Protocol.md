@@ -706,6 +706,27 @@ A1 while preserving immutable history. `admission_ready` leaves the A1 OPEN
 for the separate Admission authority. Neither disposition changes Strategy,
 canonical mathematics, Mission lifecycle, or public state.
 
+<a id="private-manuscript-at-a1"></a>
+**Private manuscript at A1.** On opening, Role1 assigns a researcher to start
+a private manuscript for a mathematician outside the Mission. The writer and
+the triage reviewer work concurrently on the same identified revision. Reuse
+an existing writing assignment on resume. The writer can seek clarifications
+from the author. Attribute mathematical contributions and keep the writer
+and those contributors separate from independent adjudication.
+
+Open with the precise proposed theorem, its current review status, and a short
+account of the idea that makes the argument work. Define the objects and
+normalization before using them. State the pivotal lemma with its hypotheses.
+Show each inference from it to RH or to a counterexample. Give exact citations
+for imported results and identify what the Mission derived. Make a gap,
+conditional step or unresolved objection visible where the reader encounters
+it. For a computational disproof, include the certificate, error bounds,
+inputs, checker and instructions for independent replay. Explain why verifying
+that finite object settles the assertion. Use mathematical notation and
+ordinary prose that carry their meaning without access to Mission records.
+
+[Private operational or separate-project material omitted.]
+
 For the exact mathematical dependencies actually relied on by an Admission
 Case, require:
 

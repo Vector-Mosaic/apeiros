@@ -926,6 +926,7 @@ def prepare_evidence_meaning(
     sources: Sequence[CaptureScope],
     non_inferences: Sequence[str],
     interpreted_inputs: Sequence[InterpretedOwnerReference] = (),
+    answers_closed_finding: Mapping[str, Any] | None = None,
     objects: Sequence[str] = (),
     hypotheses: Sequence[str] = (),
     domain: str | None = None,
@@ -956,6 +957,10 @@ def prepare_evidence_meaning(
         "semantic_role": _require_text(semantic_role, "semantic_role"),
         "authority_basis": _require_text(authority_basis, "authority_basis"),
     }
+    if answers_closed_finding is not None:
+        if semantic_role != "objection":
+            raise ValueError("An answer to a closed finding requires objection Evidence")
+        subject["answers_closed_finding"] = deep_thaw(answers_closed_finding)
     optional_sequences = (
         ("objects", objects),
         ("hypotheses", hypotheses),

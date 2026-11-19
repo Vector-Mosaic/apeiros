@@ -13,6 +13,8 @@ final Strategy. The shared scientific reader remains available. Use
 do not invent new scientific work, obligations, proof confidence or disclosure
 authority merely to populate the Strategy.
 
+[Private operational or separate-project material omitted.]
+
 Ultra and native subagents remain available in this assignment. Use internal
 helpers to read, check, draft and help complete the exact finalization within
 your existing permissions. Give each helper the actual closeout scope and

@@ -62,7 +62,7 @@ const PARTICIPANT_COMMANDS = new Set([
 ])
 const ORGANIZATION_READ_MODES = [
   'read', 'list', 'usage', 'inspect', 'authorize_communication', 'workspace_binding',
-  'original_operation', 'prepare_operation', 'mission_execution', 'authorize_execution_control', 'calculation_materials',
+  'original_operation', 'a1_visible_source', 'prepare_operation', 'mission_execution', 'authorize_execution_control', 'calculation_materials',
 ] as const
 type OrganizationReadMode = typeof ORGANIZATION_READ_MODES[number]
 
@@ -393,6 +393,7 @@ export interface OrganizationOperationRequest {
 
 export interface OrganizationReadRequest {
   mode: OrganizationReadMode
+  known_proof_progress?: string
   for_operation?: string
   kind?: string
   id?: string

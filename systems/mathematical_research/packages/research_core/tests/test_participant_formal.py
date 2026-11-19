@@ -216,6 +216,9 @@ class _FormalSources:
         author = {"native_thread_id": self.author_thread, "participant_id": None, "execution_id": None}
         return {**author, "contributors": (author, *getattr(self, "publishers", ()))}
 
+    def read_closed_challenge_conflicts(self, reference, document):
+        return ()
+
     def read_complete_claim_admission_case(self, reference):
         expected = AdmissionEvidenceRef(self.case.evidence.evidence_id, 1, self.case.payload_digest)
         if reference != expected:

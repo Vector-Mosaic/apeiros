@@ -9339,7 +9339,7 @@ def _require_replayed_successor_effect(
             )
         replay_cas = EvidenceCAS(store.paths)
         _validate_interpreted_evidence_inputs(
-            connection,
+            store, connection,
             source,
             cas=replay_cas,
         )
@@ -14512,6 +14512,7 @@ def _normalize_successor_dependency_heads(
 
 @operation_timing_stage("interpreted_evidence_validation")
 def _validate_interpreted_evidence_inputs(
+    store: "WorkspaceStore",
     connection: sqlite3.Connection,
     source: _SuccessorStorageCommandSource,
     *,
@@ -14522,15 +14523,18 @@ def _validate_interpreted_evidence_inputs(
     if source.command_kind == "commit_scientific_context_publication":
         evidence_source = _scientific_evidence_source(source)
         if evidence_source is not None:
-            _validate_interpreted_evidence_inputs(connection, evidence_source, cas=cas)
+            _validate_interpreted_evidence_inputs(store, connection, evidence_source, cas=cas)
         return
     if source.command_kind != _EVIDENCE_MEANING_COMMAND_KIND:
         return
+    record = source.semantic_payload.get("record")
+    subject = record.get("subject") if isinstance(record, Mapping) else None
+    if isinstance(subject, Mapping) and "answers_closed_finding" in subject:
+        from .closed_a1_challenge import validate_answer
+        validate_answer(store, connection, record, source.semantic_payload["sources"])
     raw_inputs = source.semantic_payload.get("interpreted_inputs", ())
     if not raw_inputs:
         return
-    record = source.semantic_payload.get("record")
-    subject = record.get("subject") if isinstance(record, Mapping) else None
     if not isinstance(subject, Mapping) or canonical_json_bytes(
         subject.get("interpreted_owner_inputs")
     ) != canonical_json_bytes(raw_inputs):
@@ -14965,6 +14969,10 @@ def _validate_candidate_a1_triage_inputs(
     if _candidate_identity_conflicts(candidate_author, thread_id=reviewer.reviewer_thread_id,
         participant_id=(None if reviewer.participant_binding is None else reviewer.participant_binding["participant_id"])):
         raise StaleCommandError("Candidate author or publisher cannot review its own revision")
+    if not replay:
+        from .closed_a1_challenge import require_independent
+        require_independent(store, connection, candidate_ref, candidate,
+                            reviewer.reviewer_thread_id, reviewer.participant_binding)
     historical_author = candidate.get("author")
     historical_principal = (
         historical_author.get("principal_id")
@@ -15615,6 +15623,10 @@ def _validate_complete_claim_admission_inputs(
     formal_actor = (None if isinstance(record, AdmissionCaseRecord)
                     else record.reviewer if isinstance(record, AdmissionReviewRecord) else record.admitter)
     if formal_actor is not None:
+        if not replay:
+            from .closed_a1_challenge import require_independent
+            require_independent(store, connection, candidate_ref, candidate,
+                                formal_actor.thread_id, formal_actor.participant_binding)
         actor_id = None if formal_actor.participant_binding is None else formal_actor.participant_binding["participant_id"]
         candidate_author = _candidate_author_identity(connection, candidate,
             candidate_revision=candidate_ref.revision, candidate_digest=candidate_ref.digest_sha256)
@@ -41346,7 +41358,7 @@ class WorkspaceStore:
                             f"successor dependency head is stale: {dependency_key}"
                         )
                 _validate_interpreted_evidence_inputs(
-                    connection,
+                    self, connection,
                     successor_source,
                     cas=validation_cas,
                 )
@@ -45881,6 +45893,24 @@ class WorkspaceStore:
                 )
             return author
 
+
+    def read_candidate_a1_closed_finding(self, ref: CandidateA1Ref, *, as_of_project_commit: int | None = None):
+        """Return the authenticated negative decision on the exact revision, if closed by the cut."""
+        from .closed_a1_challenge import read_closed_finding
+        with self._connection(read_only=True) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            return read_closed_finding(self, connection, ref, as_of_project_commit)
+
+    def read_closed_challenge_conflicts(self, ref: CandidateA1Ref, document: Mapping[str, Any]):
+        """Disqualify actual participants in the specific prior dispute from judging its successor."""
+        from .closed_a1_challenge import closed_challenge_conflicts
+        if not any(edge["relation"] == "successor_of" for edge in document.get("genealogy", ())):
+            return ()
+        with self._connection(read_only=True) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            return closed_challenge_conflicts(self, connection, ref)
 
     def _read_candidate_a1_binding(
         self,

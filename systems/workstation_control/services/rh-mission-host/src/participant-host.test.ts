@@ -10,6 +10,7 @@ import type { ManagedParticipantRequest, ManagedParticipantState, GoalEpochOpera
 import type { MissionHostConfig } from './config.js'
 import type { JsonObject, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
+import { ParticipantA1Archive, type A1ArchiveInputs } from './participant-a1-archive.js'
 import { ParticipantMissionHost, participantGoalObjective, type ParticipantBoundaryCallbacks, type ParticipantNativeExecution, type ParticipantOperationalControl, type ParticipantToolOwners } from './participant-host.js'
 import { ParticipantStateStore, participantRequestBindingMetadata, type ParticipantExecutionRecord, type ParticipantClosedNativeCustody,
   type ParticipantCodeModeCollection, type ParticipantRecoveryReference } from './participant-state.js'
@@ -119,7 +120,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     admitParticipantRuntime: async () => ({ status: 'admitted', mission_id: 'mission', writer_epoch: 2,
       writer_owner: 'mission-runtime:mission', writer_creation_basis: 'same-principal-continuation',
       project_commit: 7, current_root_digest: 'a'.repeat(64), canonical_authority_digest: 'b'.repeat(64) }),
-    readOrganization: async (request: { mode: string; kind?: string; id?: string }) => request.mode === 'mission_execution' ? { mission_id: 'mission', effective: true, lifecycle: 'active', mission_continuation: 'continue', admitted_result: null } : ({ mission_id: 'mission', records: request.mode === 'read'
+    readOrganization: async (request: { mode: string; kind?: string; id?: string }) => request.mode === 'mission_execution' ? { mission_id: 'mission', effective: true, lifecycle: 'active', mission_continuation: 'continue', admitted_result: null, open_a1: [], proof_progress_key: 'empty' } : ({ mission_id: 'mission', records: request.mode === 'read'
       ? [rows.get(`${request.kind}:${request.id}`)!] : [...rows.values()], next_after: null }),
     executeOrganizationOperation: async (request: { operation: string; input: JsonObject; operation_id: string }) => {
       calls.push({ operation: request.operation, execution: String(request.input.execution_id ?? '') })
@@ -231,14 +232,14 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
   } as unknown as ParticipantNativeExecution)
   function createHost(responsibilityChanged: ParticipantToolOwners['responsibilityChanged'] = async () => undefined,
     formal: ParticipantToolOwners['formal'] = async () => ({}),
-    communicate: ParticipantToolOwners['communicate'] = async () => ({})) {
+    communicate: ParticipantToolOwners['communicate'] = async () => ({}), a1ArchiveHistory?: ParticipantToolOwners['a1ArchiveHistory']) {
     const host = new ParticipantMissionHost(config, bridge, { create(workspace, callback) {
       const id = path.basename(workspace).replace(/^participant-/, '')
       callbacks.set(id, callback)
       return native(id, callback)
     } }, null, store)
     const stopCalculations = calculationStop?.(host, directory)
-    host.installOwners({ inspect: async () => ({}), communicate, formal, formalTools: () => [],
+    host.installOwners({ a1ArchiveHistory, inspect: async () => ({}), communicate, formal, formalTools: () => [], proofAttention: async () => undefined,
       inputOpportunity: async () => undefined, reconcileInput: async executionId => { calls.push({ operation: 'reconcile-input', execution: executionId }) }, responsibilityChanged, organizationChanged: async () => [...directionDeliveries.values()], calculation: async () => ({}),
       stopCalculations: async (executionId, pauseId, closedCustodyId) => {
         calls.push({ operation: 'stop-calculations', execution: executionId })
@@ -2032,6 +2033,50 @@ const executionPollUnavailable = [{ code: 'mission_operation_unavailable', messa
 const executionPollCommand = { action: 'read_organization', mode: 'mission_execution',
   owner_failure_diagnostic: { stage: 'owner_open', sqlite_errorcode: 5, sqlite_errorname: 'SQLITE_BUSY' } } as const
 
+test('ordinary Mission scheduling recovers committed A1 progression with no finder or reviewer follow-up call', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.host.initialize()
+  const read = h.bridge.readOrganization.bind(h.bridge)
+  const active = await read({ mode: 'mission_execution' })
+  const candidate_ref = { mission_id: 'mission', candidate_id: 'proof', revision: 1, digest_sha256: 'a'.repeat(64) }
+  const opened = { candidate_ref, claim_disposition: 'proof', stage: 'awaiting_a1_review', review_disposition: null, assignments: [],
+    stage_ref: { kind: 'candidate', identity: 'proof', revision: 1, payload_sha256: candidate_ref.digest_sha256 } }
+  const reviewed = { ...opened, stage: 'awaiting_admission_case',
+    stage_ref: { kind: 'evidence', identity: 'triage', revision: 1, payload_sha256: 'b'.repeat(64) } }
+  const received: string[] = []
+  const owner = h.host as unknown as { requireTools(): ParticipantToolOwners }
+  let release: (() => void) | undefined
+  owner.requireTools().proofAttention = async notices => {
+    if (!notices.length) return
+    received.push(notices[0]!.body)
+    if (received.length === 1) await new Promise<void>(resolve => { release = resolve })
+  }
+  let polls = 0
+  h.bridge.readOrganization = async (...args) => {
+    if (args[0].mode !== 'mission_execution') return read(...args)
+    polls++
+    if (polls === 1) {
+      assert.equal(args[0].known_proof_progress, undefined)
+      return { ...active, proof_progress_key: 'open', open_a1: [opened] }
+    }
+    if (polls === 2) {
+      assert.equal(args[0].known_proof_progress, 'open')
+      assert.ok(release, 'ordinary scheduling continued during the first presentation')
+      release()
+      return { ...active, proof_progress_key: 'open', open_a1: null }
+    }
+    if (polls === 3) return { ...active, proof_progress_key: 'ready', open_a1: [reviewed] }
+    assert.equal(args[0].known_proof_progress, 'ready')
+    return { ...active, effective: false }
+  }
+  await h.host.run()
+  await h.host.close()
+  assert.ok(received.some(body => body.includes('independent triage')))
+  assert.ok(received.some(body => body.includes('Open the Admission Case')))
+  assert.equal(h.nativeRequests.length, 0)
+})
+
 test('a busy Mission execution poll defers scheduling until a fresh read and honors the subsequent Mission fence', async t => {
   const h = await harness()
   t.after(() => h.cleanup())
@@ -3081,7 +3126,7 @@ test('explicit postrebind start establishes only the exact end-stage assignment 
   const admissions: unknown[] = []
   h.rows.set('responsibility:mission.role1', row('responsibility', 'mission.role1', { lifecycle: 'active', current_holder_participant_id: 'original-role1' }))
   h.bridge.readOrganization = async (...args) => args[0].mode === 'mission_execution'
-    ? { mission_id: 'mission', effective: true, lifecycle: 'active', mission_continuation: 'continue', admitted_result: admitted, admitted_result_digest: digest, closeout_terminal: false }
+    ? { mission_id: 'mission', effective: true, lifecycle: 'active', mission_continuation: 'continue', admitted_result: admitted, admitted_result_digest: digest, closeout_terminal: false, open_a1: [], proof_progress_key: 'empty' }
     : read(...args)
   h.bridge.admitParticipantRuntime = async (_signal, options) => {
     admissions.push(options)
@@ -3202,4 +3247,98 @@ test('restart after final Strategy drains original custody without another turn,
     assert.ok(h.calls.some(call => call.operation === 'start-native'), 'existing native root is recovered only for containment')
     await h.host.close()
   } finally { await h.cleanup() }
+})
+
+test('a live participant filing reaches the private historical account through the normal dynamic tool without another scientific call', async t => {
+  const h = await harness()
+  const principal = { participant_id: 'participant-root', execution_id: 'root', native_thread_id: 'thread-root' }
+  const ref = { candidate_id: 'C-proof', revision: 1, payload_sha256: 'a'.repeat(64) }
+  const observe = h.bridge.readOrganization.bind(h.bridge)
+  const id = createHash('sha256').update('root\0file-proof').digest('hex')
+  h.bridge.readOrganization = (request, binding, signal) => request.mode === 'a1_visible_source'
+    ? Promise.resolve({ mission_id: 'mission', operation_id: id, sources: h.semanticCalls ? [{ stage: 'candidate', candidate_ref: ref,
+      scientific_ref: { identity: 'C-proof', revision: 1, payload_sha256: ref.payload_sha256 }, submitter: principal,
+      author: principal, publisher: principal, author_operation_id: id }] : [] })
+    : observe(request, binding, signal)
+  const host = h.createHost(undefined, undefined, undefined, {
+    turnStatus: async () => 'completed',
+    items: async actor => ({ data: [{ turnId: actor.turnId, item: { type: 'reasoning', id: 'summary', summary: ['A visible remark.'] } },
+      { turnId: actor.turnId, item: { type: 'dynamicToolCall', id: actor.callId } }], nextCursor: null, backwardsCursor: null }),
+  })
+  const controller = new AbortController()
+  await h.add('root', 'mission.role1', 'role1')
+  const running = host.run(controller.signal)
+  t.after(async () => { controller.abort(); await running; await host.close(); await h.cleanup() })
+  await h.waitFor(() => host.lookupExecution('root')?.phase === 'running')
+  const context: GoalEpochOperationContext = { signal: controller.signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root',
+    parentThreadId: null, depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null, executionId: 'root', mode: 'goal' }
+  const call = { threadId: 'thread-root', turnId: 'turn', callId: 'file-proof', namespace: null, tool: 'rh_mission',
+    arguments: { operation: 'record_candidate', input: { complete_target_claim: { disposition: 'proof' } } } }
+  const callback = h.callbacks.get('root')!
+  assert.equal((await callback.onDynamicToolCall(call, context)).success, true)
+  assert.equal((await callback.onDynamicToolCall(call, context)).success, true)
+  const account = path.join(h.directory, 'private-a1-history', createHash('sha256').update('mission\0' + id).digest('hex'), 'account.json')
+  await h.waitFor(() => fs.existsSync(account) && JSON.parse(fs.readFileSync(account, 'utf8')).status === 'retained')
+  assert.equal(h.semanticCalls, 1)
+  const turn = JSON.parse(await fs.promises.readFile(path.join(path.dirname(account), 'submitting_agent', 'turn.json'), 'utf8'))
+  assert.equal(turn.lastVisibleSummaryBeforeCall, 'summary')
+})
+
+test('final closeout drains advancing private history with active lifecycle and resumes an unavailable page on cold terminal restart', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  const digest = 'e'.repeat(64)
+  const read = h.bridge.readOrganization.bind(h.bridge)
+  h.bridge.readOrganization = async (...args) => args[0].mode === 'mission_execution'
+    ? { mission_id: 'mission', effective: true, lifecycle: 'active', mission_continuation: 'closeout',
+      admitted_result: { disposition: 'disproved' }, admitted_result_digest: digest, closeout_terminal: true }
+    : read(...args)
+  h.bridge.admitParticipantRuntime = async () => ({ status: 'admitted', mission_id: 'mission',
+    runtime_kind: 'terminal_custody', admitted_result_digest: digest })
+
+  const root = path.join(h.directory, 'private-a1-history')
+  const principal = { participantId: 'p', executionId: 'research', nativeThreadId: 'native-research' }
+  const actor = { operationId: 'synthetic-filing', principal, threadId: principal.nativeThreadId, turnId: 'filing', callId: 'call' }
+  const writer = { participant_id: principal.participantId, execution_id: principal.executionId, native_thread_id: principal.nativeThreadId }
+  const account = path.join(root, createHash('sha256').update('mission\0' + actor.operationId).digest('hex'), 'account.json')
+  const state = async () => JSON.parse(await fs.promises.readFile(account, 'utf8'))
+  const cursors: number[] = []
+  let unavailableAt: number | null = 5
+  const inputs: A1ArchiveInputs = {
+    original: async () => ({ state: 'completed', operationId: actor.operationId, binding: principal, requestDigest: digest, request: {} }),
+    scientific: async () => [{ stage: 'candidate', candidate_ref: { candidate_id: 'synthetic', revision: 1, payload_sha256: digest },
+      scientific_ref: { identity: 'synthetic', revision: 1, payload_sha256: digest }, author_operation_id: actor.operationId,
+      author: writer, submitter: writer, publisher: writer }],
+    turnStatus: async () => 'completed',
+    items: async (_, selection) => {
+      const index = Number(selection.cursor ?? 0)
+      if (!selection.turnId) {
+        cursors.push(index)
+        if (index === unavailableAt) throw new Error('synthetic historical source temporarily unavailable')
+      }
+      const reached = Boolean(selection.turnId) || index === 11
+      return { data: [{ turnId: reached ? 'filing' : 'earlier', item: { id: reached ? 'call' : 'page-' + index,
+        type: reached ? 'dynamicToolCall' : 'agentMessage', text: 'public staging history ' + index } }],
+      nextCursor: reached ? null : String(index + 1), backwardsCursor: null }
+    },
+  }
+  const source = new ParticipantA1Archive(root, 'mission', inputs)
+  await source.track(actor); await source.refresh()
+  assert.equal((await state()).members[0].priorPages, 1)
+  await h.add('final', 'mission.role1', 'closeout', `mission.closeout.${digest}`)
+  const first = h.createHost(undefined, undefined, undefined, inputs)
+  assert.equal((await first.run()).status, 'mission_stopped')
+  assert.equal((await state()).members[0].priorPages, 5)
+  assert.equal((await state()).status, 'collecting')
+  await first.close()
+  const beforeRestart = cursors.length
+  unavailableAt = null
+  const restart = h.createHost(undefined, undefined, undefined, inputs)
+  assert.equal((await restart.run()).status, 'mission_stopped')
+  assert.equal(cursors[beforeRestart], 5)
+  assert.equal((await state()).members[0].priorPages, 12)
+  assert.equal((await state()).status, 'retained')
+  assert.equal(h.semanticCalls, 0)
+  assert.equal(h.calls.some(call => ['activate', 'establish_closeout', 'authorize_dispatch', 'bootstrap'].includes(call.operation)), false)
+  await restart.close()
 })

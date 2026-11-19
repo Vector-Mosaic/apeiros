@@ -150,15 +150,22 @@ class ParticipantMissionInterfaceMixin:
             if binding is not None:
                 self._participant_authority(binding)
             return organization_usage(participant=binding is not None, for_operation=target)
-        if not isinstance(request, Mapping) or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials"}:
+        if not isinstance(request, Mapping) or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials", "known_proof_progress"}:
             raise ValueError("organization read has an unsupported field")
         mode = request.get("mode")
+        if "known_proof_progress" in request and mode != "mission_execution":
+            raise ValueError("Proof progress reuse belongs to the private Mission execution poll")
         if mode == "calculation_materials":
             if set(request) != {"mode", "materials"} or binding is None:
                 raise ValueError("material binding read requires exact selections and an authenticated caller")
             return self._read_participant_material_bindings(request["materials"], binding=binding)
         if "materials" in request:
             raise ValueError("material selections belong only to calculation_materials")
+        if mode == "a1_visible_source":
+            if set(request) != {"mode", "id"} or binding is not None:
+                raise ValueError("A1 source lookup requires the exact Host operation without impersonation")
+            from .a1_visible_source import read_a1_visible_source
+            return read_a1_visible_source(self._store, self._mission_id, request["id"])
         if mode == "original_operation":
             if set(request) != {"mode", "id"} or binding is not None:
                 raise ValueError("Host original operation recovery requires its exact ID and no participant impersonation")
@@ -182,8 +189,11 @@ class ParticipantMissionInterfaceMixin:
                             "document": deep_thaw(item.document)} for item in proposed.writes],
                         "permission_effect": "none", "commit_requires_fresh_authority": True}
         if mode == "mission_execution":
-            if set(request) != {"mode"} or binding is not None:
+            if set(request) - {"mode", "known_proof_progress"} or binding is not None:
                 raise ValueError("Mission execution read is an exact Host-only read")
+            from .proof_stage import host_proof_progress_in_snapshot, valid_proof_progress_key
+            if "known_proof_progress" in request and not valid_proof_progress_key(request["known_proof_progress"]):
+                raise ValueError("Proof progress key must be a lowercase SHA256")
             from .executive_orientation import current_strategy_in_snapshot
             with self._store.direct_recovery_read_scope():
                 metadata = self._store.read_metadata()
@@ -198,7 +208,9 @@ class ParticipantMissionInterfaceMixin:
                         "mission_continuation": strategy.record.document["mission_continuation"],
                         "admitted_result": None if closeout is None else deep_thaw(closeout["admitted_result"]),
                         "admitted_result_digest": None if closeout is None else closeout["admitted_result_digest"],
-                        "closeout_terminal": False if closeout is None else closeout["closeout_terminal"]}
+                        "closeout_terminal": False if closeout is None else closeout["closeout_terminal"],
+                        **host_proof_progress_in_snapshot(self._store, self._mission_id, metadata,
+                                                          request.get("known_proof_progress"))}
         if "request" in request:
             raise ValueError("nested operation request belongs only to operation preflight")
         if mode == "authorize_execution_control":

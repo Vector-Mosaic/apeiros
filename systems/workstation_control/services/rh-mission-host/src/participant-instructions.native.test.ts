@@ -994,6 +994,8 @@ test('first native requests after held recovery carry complete current Role1 ins
         assert.equal(body.client_metadata?.thread_id, threadId)
         assert.equal(body.model, phase === 'seed_original_family' ? seedRuntime.model : selectedRuntime.model)
         assert.equal(body.reasoning?.effort, 'xhigh', 'Ultra must retain the pinned explicit native mapping')
+        if (phase !== 'seed_original_family') assert.equal(body.reasoning?.summary, 'auto',
+          'the original root and recovered helper must both request public summaries on their next turn')
         assert.ok(identity && threadId)
         const sequence = (counts.get(threadId as string) ?? 0) + 1
         counts.set(threadId as string, sequence)
@@ -1069,6 +1071,7 @@ test('first native requests after held recovery carry complete current Role1 ins
       restartOnUnexpectedExit: false,
       goalPolicy: { permissionProfileId: 'managed-native-instruction-family', expectedCliVersion: runtime.version,
         expectedModelProvider: 'openai', expectedModel: runtime.model, reasoningEffort: 'ultra', organicHelperReasoningEffort: 'ultra',
+        ...(release === releaseB ? { publicReasoningSummary: 'auto' as const } : {}),
         modelCatalogPath: path.join(release, path.basename(runtime.catalog)), appServerCwd, protectedRoot: codexHome,
         readOnlyRoots: [release, path.dirname(runtime.native)], networkAccess: false },
       trustedMcpServerIds: [], trustedAppIds: [], onGoalTermination: async () => undefined, onMissionFence: async () => undefined,
@@ -1188,6 +1191,7 @@ test('first native requests after held recovery carry complete current Role1 ins
     t.diagnostic(JSON.stringify({ scope: 'Credentialless scripted native first-request instruction delivery; no model understanding or production claim.',
       original_model: seedRuntime.model, original_native: seedRuntime.version, recovered_model: MODEL, recovered_native: CLI_VERSION,
       retained_root_and_organic_helper: true, exact_current_full_developer_instructions: true, original_history_preserved: true,
+      public_reasoning_summary_on_both_recovered_requests: 'auto',
       changed_purpose_once_at_owner_data_authority_on_executive: true,
       original_model_base_sha256: createHash('sha256').update(originalModelBase).digest('hex'),
       current_model_base_sha256: createHash('sha256').update(currentModelBase).digest('hex'),

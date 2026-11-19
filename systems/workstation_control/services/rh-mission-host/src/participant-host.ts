@@ -18,6 +18,8 @@ import { MissionBridgeError } from './mission-bridge.js'
 import { missionLaunchContract, modelMissionCall, modelMissionUsage, participantRequestCorrection, participantResearchReadCorrection, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { participantMessageId, type ParticipantInputOpportunity } from './participant-communications.js'
+import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1ScientificSource } from './participant-a1-archive.js'
+import { role1ProofNotices, type Role1ProofNotice } from './participant-proof-attention.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy } from './participant-runtime-policy.js'
@@ -70,12 +72,14 @@ export interface ParticipantOperationalControl {
 }
 
 export interface ParticipantToolOwners {
+  a1ArchiveHistory?: Pick<A1ArchiveInputs, 'items' | 'turnStatus'>
   inspect(request: unknown, caller: ParticipantBinding): Promise<JsonObject>
   communicate(request: unknown, caller: ParticipantBinding): Promise<JsonObject>
   inputOpportunity(opportunity: ParticipantInputOpportunity): Promise<void>
   reconcileInput(executionId: string): Promise<void>
   responsibilityChanged(responsibilityId: string): Promise<void>
   organizationChanged(event: { operationId: string; operation: string; changes: unknown[] }): Promise<JsonObject[]>
+  proofAttention(notices: Role1ProofNotice[]): Promise<void>
   calculation(request: unknown, caller: ParticipantBinding, operationId: string): Promise<JsonObject>
   /** Closed custody is supplied only after failed recovery is proved unbound and
    * physically closed; an absent boundary is not itself that authorization. */
@@ -356,6 +360,7 @@ export class ParticipantMissionHost {
   private readonly pages: ParticipantResultCustody
   private readonly operations: ParticipantOperationCustody
   private readonly directions: ParticipantDirectionCustody
+  private readonly a1Archive: ParticipantA1Archive
   private readonly nativeOutputs: ParticipantNativeOutputCustody
   private readonly helperRetirement: ParticipantHelperRetirement
   private readonly pendingDirections = new Map<string, ParticipantDirectionRecord>()
@@ -395,6 +400,7 @@ export class ParticipantMissionHost {
   private closing = false
   private initialized = false
   private failure: unknown = null
+  private proofAttentionFailure: JsonObject | null = null
   private readonly executionFailures = new WeakMap<Error, JsonObject>()
   private toolOwners: ParticipantToolOwners | null = null
   private control: ParticipantOperationalControl | null = null
@@ -410,6 +416,21 @@ export class ParticipantMissionHost {
     this.state = stateStore ?? new ParticipantStateStore(path.join(config.runtimeDir, 'participants.json'), config.missionId)
     this.pages = new ParticipantResultCustody(path.join(config.runtimeDir, 'participant-results'))
     this.operations = new ParticipantOperationCustody(path.join(config.runtimeDir, 'participant-operations'), this.pages)
+    const archiveHistory = () => {
+      const owner = this.requireTools().a1ArchiveHistory
+      if (!owner) throw new Error('private_a1_native_history_unavailable')
+      return owner
+    }
+    this.a1Archive = new ParticipantA1Archive(path.join(config.runtimeDir, 'private-a1-history'), config.missionId, {
+      scientific: async id => {
+        const response = await this.bridge.readOrganization({ mode: 'a1_visible_source', id })
+        if (response.mission_id !== config.missionId || response.operation_id !== id || !Array.isArray(response.sources)) throw new Error('a1_scientific_receipt_mismatch')
+        return response.sources as A1ScientificSource[]
+      },
+      original: (binding, id) => this.operations.read(id, binding),
+      items: (actor, options) => archiveHistory().items(actor, options),
+      turnStatus: actor => archiveHistory().turnStatus(actor),
+    })
     this.nativeOutputs = new ParticipantNativeOutputCustody(this.state, this.operations, id => this.boundaries.get(id))
     this.helperRetirement = new ParticipantHelperRetirement(this.state, this.operations, this.nativeOutputs, id => this.boundaries.get(id))
     this.directions = new ParticipantDirectionCustody(path.join(config.runtimeDir, 'participant-directions'), config.missionId)
@@ -1361,7 +1382,14 @@ export class ParticipantMissionHost {
           error: { code: 'mission_operation_not_allowed', message: 'End-stage assignment permits exact reads, original-outcome recovery and final Strategy closeout only.' } }) }] }
       }
       if (!readOnly) {
-        const original = await this.operations.begin(originalId, binding, originalRequest)
+        const nativeSource = { threadId: call.threadId, turnId: call.turnId, callId: call.callId }
+        const archiveIntent = a1ArchiveIntent(call.tool, argumentsObject, execution.formalGrant)
+        const candidateSource = call.tool === 'rh_mission' && ['record_candidate', 'synthesize'].includes(String(argumentsObject.operation))
+        const original = await this.operations.begin(originalId, binding, originalRequest, (archiveIntent || candidateSource) ? nativeSource : undefined)
+        if (archiveIntent && original.nativeSource) {
+          try { await this.a1Archive.track({ ...original.nativeSource, principal: binding, operationId: originalId }) }
+          catch { this.a1Archive.issue(originalId, 'private_archive_registration_failed') }
+        }
         if (original.state === 'completed') {
           return { success: original.success ?? true, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(object(original.response, 'original participant response'), recipient, originalId)) }] }
         }
@@ -1462,6 +1490,7 @@ export class ParticipantMissionHost {
         custody_reference: { reference: `participant-operation:${executionId}#${originalId}`, identity: `sha256:${admittedRequestDigest}` } }
       const success = output.error === null || output.error === undefined
       if (!readOnly) { await this.operations.complete(originalId, binding, originalRequest, output, success); responseRecorded = true }
+      if (a1ArchiveIntent(call.tool, argumentsObject, execution.formalGrant)) { void this.a1Archive.refresh(); this.wake() }
       if (call.tool === 'rh_mission') this.notifications?.observeSemanticResult(output)
       const delivery = call.tool === 'rh_mission_research_read' || (call.tool === 'rh_mission' && argumentsObject.operation === 'retrieve')
         ? researchPageImages(output) : { metadata: output, images: [] }
@@ -2252,6 +2281,8 @@ export class ParticipantMissionHost {
         })),
       })),
       unresolved_material_custody: this.state.snapshot().materialCustodyFailures,
+      private_a1_history: this.a1Archive.status(),
+      proof_attention_delivery_issue: this.proofAttentionFailure,
       pending_direction_operations: [...this.pendingDirections.keys()],
       source: 'host_custody_state', observed_at: new Date().toISOString(),
       meaning: 'Physical custody and retained readbacks; current responsibility and mathematical status remain owned by Core.' }
@@ -2263,8 +2294,12 @@ export class ParticipantMissionHost {
     signal?.addEventListener('abort', abort, { once: true })
     if (signal?.aborted) abort()
     let busyPolls = 0
+    let proofProgressKey: string | null = null
+    let notices: Role1ProofNotice[] = []
+    let reconcileProof = false
     try {
       while (true) {
+        void this.a1Archive.refresh()
         if (this.failure !== null) throw this.failure
         let parkedThisPass: Map<ParticipantNativeExecution, string> | undefined
         if (this.stopping) {
@@ -2273,7 +2308,13 @@ export class ParticipantMissionHost {
           parkedThisPass = new Map()
           const stopping = await this.pause('operator_stop', undefined, parkedThisPass)
           if (stopping.status === 'stopped') {
+            await this.a1Archive.refresh()
             if (this.missionTerminal !== null) {
+              // An admitted final Strategy closes mathematical work while the
+              // Mission lifecycle remains active, including on a cold custody restart.
+              if (this.missionTerminal.closeout_terminal === true || this.missionTerminal.lifecycle !== 'active') {
+                await this.a1Archive.finishAvailableHistory()
+              }
               this.notifications?.semanticStop(await this.bridge.reconstruct())
               return { status: 'mission_stopped', owner: this.missionTerminal }
             }
@@ -2283,7 +2324,8 @@ export class ParticipantMissionHost {
         if (!this.stopping) {
           let mission: JsonObject
           try {
-            mission = await this.bridge.readOrganization({ mode: 'mission_execution' })
+            mission = await this.bridge.readOrganization({ mode: 'mission_execution',
+              ...(proofProgressKey === null ? {} : { known_proof_progress: proofProgressKey }) })
           } catch (error) {
             if (!missionExecutionReadBusy(error)) throw error
             if (++busyPolls === 1) process.stderr.write(`${JSON.stringify({
@@ -2304,6 +2346,34 @@ export class ParticipantMissionHost {
             this.missionTerminal = mission
             this.stopping = true
             continue
+          }
+          if (this.closeoutAssignmentId === null) {
+            if (mission.open_a1 !== null) {
+              const hadNotices = notices.length > 0
+              notices = role1ProofNotices(this.config.missionId, mission.open_a1)
+              proofProgressKey = text(mission.proof_progress_key, 'Core proof progress key')
+              reconcileProof ||= hadNotices || notices.length > 0
+            } else if (proofProgressKey === null || mission.proof_progress_key !== proofProgressKey) {
+              throw new Error('participant_proof_attention_cache_mismatch')
+            }
+            if (reconcileProof) {
+              const selected = notices
+              // Native presentation can wait on the recipient. The ordinary
+              // scheduler and other research keep running while it completes.
+              this.queue('proof-attention', async () => {
+                try {
+                  await this.requireTools().proofAttention(selected)
+                  this.proofAttentionFailure = null
+                  if (selected === notices && !selected.length) reconcileProof = false
+                } catch (error) {
+                  const issue = this.describeFailure(error)
+                  if (!isDeepStrictEqual(this.proofAttentionFailure, issue)) {
+                    process.stderr.write(`${JSON.stringify({ subsystem: 'participant_proof_attention', ...issue })}\n`)
+                  }
+                  this.proofAttentionFailure = issue
+                }
+              })
+            }
           }
         }
         await this.control?.refreshCapacity?.()
@@ -2328,6 +2398,7 @@ export class ParticipantMissionHost {
     this.stopping = true
     this.wake()
     await Promise.all([...this.work.values()])
+    await this.a1Archive.refresh()
     await this.state.drain()
     await this.directions.drain()
     // close is not authority to kill retained calculations. Such custody makes

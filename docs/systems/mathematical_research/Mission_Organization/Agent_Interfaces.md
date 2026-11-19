@@ -713,6 +713,24 @@ obligations regardless of which role finds it. A helper's completion message,
 an executive's favorable assessment or Role1's confidence cannot replace the
 actual Candidate, A1 and Admission owners.
 
+When a complete-target Candidate opens an A1, the Host sends its exact revision
+to the current Role1 through private Mission correspondence. It also sends the
+next actionable stage when triage, the Case, an independent Review or the
+admitter's authorization is recorded. A corrected Review carries its own exact
+reference. If the assigned reviewers finish without a disposition, Role1 can
+inspect their work and the unresolved mathematics. A pending launch, a running
+review or an explicit hold retains its existing assignment.
+
+The Host derives outstanding notices from the shared Store after restart.
+An eligible busy Role1 can receive the notice in its current turn; an eligible
+idle holder can receive it in a new turn. Pending work follows the continuing
+responsibility across a pause or succession. The Host retains earlier delivery
+receipts for inspection and reconciles uncertain presentations against their
+original native input. The current scientific stage determines which notices
+can still reach a holder. Role1 checks the current assignments, commissions
+independent review and starts private manuscript work for the exact revision.
+Each formal participant retains responsibility for their own disposition.
+
 Formal authority remains attached to the exact case, authenticated actor,
 assignment, target and eligibility that grant it. A successor does not inherit
 the predecessor's reviewer or admitter identity. Preserved analysis remains

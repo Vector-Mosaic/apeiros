@@ -9,6 +9,7 @@ import { ParticipantCommunications, type ParticipantCaller, type ParticipantComm
   type ParticipantCommunication, type ParticipantDeliveryTarget, type ParticipantInputOutcome,
   participantCommunicationUsage, participantDigest, participantEffectiveInputOutcome } from './participant-communications.js'
 import type { ParticipantRecoveryReference } from './participant-state.js'
+import { role1ProofNotices } from './participant-proof-attention.js'
 
 const caller: ParticipantCaller = { participantId: 'author', executionId: 'author-execution', nativeThreadId: 'author-thread' }
 const target = { kind: 'responsibility' as const, id: 'mission.role1' }
@@ -37,6 +38,72 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
     setCurrent: (value: ParticipantDeliveryTarget) => { current = value }, setOutcome: (value: ParticipantInputOutcome) => { outcome = value },
     setReconcile: (value: ParticipantInputOutcome) => { reconciliation = value }, deny: () => { denied = true }, reconciles: () => reconciles }
 }
+
+test('A1 attention follows live exact stages through native unavailability, restart and Role1 succession', async t => {
+  const f = await fixture(t)
+  const candidate_ref = { mission_id: 'mission', candidate_id: 'complete-RH', revision: 4, digest_sha256: 'a'.repeat(64) }
+  const initial = { stage: 'awaiting_a1_review', claim_disposition: 'disproof', candidate_ref,
+    stage_ref: { kind: 'candidate', identity: 'complete-RH', revision: 4, payload_sha256: 'a'.repeat(64) },
+    review_disposition: null, assignments: [] }
+  const project = (claim: Record<string, unknown>) => role1ProofNotices('mission', [claim])
+  const opened = project(initial)
+  f.setCurrent({ ...beforeOpportunity, nativeThreadId: 'before-thread', acceptsInput: false })
+  await f.instance.reconcileProofAttention('mission', opened)
+  assert.equal(f.calls.length, 0)
+  f.setCurrent({ ...beforeOpportunity, nativeThreadId: 'before-thread', acceptsInput: true })
+  const recovered = new ParticipantCommunications(f.directory, f.owners)
+  await recovered.onParticipantInputOpportunity(beforeOpportunity)
+  assert.equal(f.calls.length, 0) // old mail requires the current Core cut
+  await recovered.reconcileProofAttention('mission', opened)
+  await recovered.reconcileProofAttention('mission', opened)
+  assert.equal(f.calls.length, 1)
+  assert.match(f.calls[0]!.text, /independent triage.*private human-facing manuscript in parallel/)
+  const staffed = { assignment_id: 'triage-1', role: 'candidate_a1_reviewer', assignment_revision: 1, participant_id: 'reviewer',
+    participant_status: 'active', execution_id: 'triage-turn', execution_state: 'running', lifecycle: 'active',
+    launch_state: 'materialized', work_disposition: 'continue' }
+  await recovered.reconcileProofAttention('mission', project({ ...initial, assignments: [staffed] }))
+  await recovered.reconcileProofAttention('mission', project({ ...initial, assignments: [{ ...staffed, work_disposition: 'suspend' }] }))
+  assert.equal(f.calls.length, 1)
+  const ended = project({ ...initial, assignments: [{ ...staffed, execution_state: 'stopped' }] })
+  await recovered.reconcileProofAttention('mission', ended)
+  assert.match(f.calls[1]!.text, /ended without the required recorded disposition/)
+  assert.equal(f.calls.length, 2)
+  const ready = project({ ...initial, stage: 'awaiting_admission_case',
+    stage_ref: { kind: 'evidence', identity: 'triage', revision: 1, payload_sha256: 'b'.repeat(64) } })
+  f.setOutcome({ state: 'uncertain', reason: 'reply lost after native admission' })
+  await recovered.reconcileProofAttention('mission', ready)
+  assert.equal(f.calls.length, 3)
+  const again = new ParticipantCommunications(f.directory, f.owners)
+  f.setReconcile({ state: 'accepted', nativeTurnId: 'already-reached' })
+  await again.reconcileProofAttention('mission', ready)
+  assert.equal(f.calls.length, 3)
+  f.setOutcome({ state: 'accepted' })
+  f.setCurrent({ ...successorOpportunity, nativeThreadId: 'successor-thread', acceptsInput: true })
+  await again.onResponsibilityChanged(target.id)
+  assert.equal(f.calls.length, 4)
+  assert.match(f.calls[3]!.text, /Open the Admission Case/)
+  assert.deepEqual(f.calls.slice(3).map(call => call.recipient.nativeThreadId), ['successor-thread'])
+  await again.reconcileProofAttention('mission', [])
+  f.setCurrent({ ...afterOpportunity, nativeThreadId: 'after-thread', acceptsInput: true })
+  await again.onResponsibilityChanged(target.id)
+  assert.equal(f.calls.length, 4)
+})
+
+test('A1 instructions distinguish exact reviews, correction and canonical rebind', () => {
+  const candidate_ref = { mission_id: 'mission', candidate_id: 'claim', revision: 1, digest_sha256: 'f'.repeat(64) }
+  const current = { candidate_ref, claim_disposition: 'proof', assignments: [],
+    stage_ref: { kind: 'evidence', identity: 'case', revision: 1, payload_sha256: '1'.repeat(64) } }
+  const build = (stage: string, disposition = '', digest = '1'.repeat(64)) => role1ProofNotices('mission', [{
+    ...current, stage, stage_ref: { ...current.stage_ref, payload_sha256: digest }, review_disposition: disposition }])[0]!
+  assert.match(build('awaiting_admission_review').body, /independent examination of the exact frozen Case/)
+  const objection = build('awaiting_admission_decision', 'material_objection')
+  assert.match(objection.body, /source-backed challenge/)
+  const corrected = build('awaiting_admission_decision', 'no_material_objection', '2'.repeat(64))
+  assert.notEqual(corrected.operationId, objection.operationId)
+  assert.match(corrected.body, /favorable Review requires a separate admitter/)
+  assert.match(build('awaiting_external_canonical_rebind').body, /separate canonical writer/)
+  assert.throws(() => role1ProofNotices('another-mission', [{ ...current, stage: 'awaiting_a1_review' }]))
+})
 
 test('durable exact operation replay does not duplicate native input; changed body conflicts', async (t) => {
   const f = await fixture(t)

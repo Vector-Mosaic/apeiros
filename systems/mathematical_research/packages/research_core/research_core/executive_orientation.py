@@ -12,17 +12,13 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Mapping
 
-from .candidate_a1_triage import CandidateA1Ref
 from .canonical_snapshot import (
     CANONICAL_STATE_REPO_PATH,
     load_canonical_snapshot,
     verify_snapshot_current,
 )
-from .complete_claim_admission import (
-    AdmissionEvidenceRef,
-    admission_case_evidence_id,
-    admission_decision_evidence_id,
-)
+from .complete_claim_admission import AdmissionEvidenceRef
+from .proof_stage import review_stage_in_snapshot
 from .context_revision import (
     _validate_first_class_context_document,
 )
@@ -534,14 +530,6 @@ def _snapshot_facts(service: Any) -> tuple[Any, Mapping[str, Any]]:
     return checkpoint, service._store.read_direct_recovery_facts(cut_project_commit=cut)
 
 
-def _admission_reference(store: Any, evidence_id: str) -> AdmissionEvidenceRef | None:
-    try:
-        row = store.read_evidence_meaning_revision(evidence_id, 1)
-    except StaleCommandError:
-        return None
-    return AdmissionEvidenceRef(evidence_id, 1, str(row["payload_digest"]))
-
-
 def _admission_handle(reference: AdmissionEvidenceRef) -> dict[str, Any]:
     return {
         "id": f"evidence:{reference.evidence_id}",
@@ -567,12 +555,7 @@ def proof_attention_in_snapshot(
         existing = service._candidate_a1_projection(
             binding, bounded_current=True
         )
-        candidate_ref = CandidateA1Ref(
-            service._mission_id,
-            binding.candidate_id,
-            binding.candidate_revision,
-            binding.candidate_digest,
-        )
+        _, stage, case_ref, review, decision = review_stage_in_snapshot(service._store, service._mission_id, binding)
         item: dict[str, Any] = {
             "candidate_ref": {
                 "id": f"candidate:{binding.candidate_id}",
@@ -581,7 +564,7 @@ def proof_attention_in_snapshot(
             },
             "retrieval_handle": existing["retrieval_handle"],
             "claim_disposition": existing["disposition"],
-            "stage": "awaiting_a1_review",
+            "stage": stage,
             "triage": None,
             "admission": None,
         }
@@ -592,55 +575,13 @@ def proof_attention_in_snapshot(
                 "evidence_ref": _selector(triage["evidence_ref"]),
                 "retrieval_handle": triage["retrieval_handle"],
             }
-            if binding.triage_disposition != "admission_ready":
-                raise WorkspaceIntegrityError(
-                    "OPEN A1 has a resolving triage disposition"
-                )
-            item["stage"] = "awaiting_admission_case"
-            case_ref = _admission_reference(
-                service._store,
-                admission_case_evidence_id(service._store.project_id, candidate_ref),
-            )
-            if case_ref is not None:
-                case = service._store.read_complete_claim_admission_case(case_ref)
-                if case.candidate_ref != candidate_ref:
-                    raise WorkspaceIntegrityError(
-                        "Admission Case differs from exact OPEN A1"
-                    )
-                item["admission"] = {
-                    "case": _admission_handle(case_ref),
-                    "review": None,
-                    "decision": None,
-                }
-                item["stage"] = "awaiting_admission_review"
-                reviews = service._store.read_admission_case_reviews(case_ref)
-                if reviews:
-                    review = reviews[-1]
-                    review_ref = review.ref
-                    item["admission"]["review"] = {
-                        **_admission_handle(review_ref),
-                        "disposition": review.disposition,
-                    }
-                    item["stage"] = "awaiting_admission_decision"
-                    decision_ref = _admission_reference(
-                        service._store,
-                        admission_decision_evidence_id(case_ref, review_ref),
-                    )
-                    if decision_ref is not None:
-                        decision = (
-                            service._store.read_complete_claim_admission_decision(
-                                decision_ref
-                            )
-                        )
-                        item["admission"]["decision"] = {
-                            **_admission_handle(decision_ref),
-                            "disposition": decision.disposition,
-                        }
-                        if decision.disposition != "authorize_exact_delta":
-                            raise WorkspaceIntegrityError(
-                                "OPEN A1 has a resolving Admission Decision"
-                            )
-                        item["stage"] = "awaiting_external_canonical_rebind"
+        if case_ref is not None:
+            item["admission"] = {"case": _admission_handle(case_ref), "review": None, "decision": None}
+            if review is not None:
+                item["admission"]["review"] = {**_admission_handle(review.ref), "disposition": review.disposition}
+            if decision is not None:
+                decision_ref = AdmissionEvidenceRef(decision.evidence.evidence_id, 1, decision.payload_digest)
+                item["admission"]["decision"] = {**_admission_handle(decision_ref), "disposition": decision.disposition}
         items.append(item)
     items.sort(
         key=lambda item: (

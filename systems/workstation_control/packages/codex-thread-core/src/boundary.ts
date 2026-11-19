@@ -45,6 +45,7 @@ import {
   type ManagedParticipantRequest,
   type ManagedParticipantRetirement,
   type ManagedParticipantState,
+  type ManagedParticipantTurnStatus,
 } from './managed-participant.js'
 import {
   classifyCollaborationPrompt,
@@ -193,6 +194,8 @@ export type GoalProcessConfig = {
   expectedModelProvider: 'openai'
   expectedModel: string
   reasoningEffort: string
+  /** Request a provider-generated, user-visible summary when the provider supports it. */
+  publicReasoningSummary?: 'auto'
   /** Internal native helpers only; independent RH participants use reasoningEffort. */
   organicHelperReasoningEffort?: string
   modelCatalogPath: string
@@ -633,6 +636,7 @@ type ValidatedBoundedGoalEpochRequest = {
   expectedModelProvider: 'openai'
   expectedModel: string
   reasoningEffort: string
+  publicReasoningSummary?: 'auto'
   organicHelperReasoningEffort: string
   networkAccess: boolean
   dynamicTools: readonly DynamicToolSpec[]
@@ -1552,6 +1556,9 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
   }
   const expectedModel = requireNonEmpty(config.expectedModel, 'goalPolicy.expectedModel')
   const reasoningEffort = requireNonEmpty(config.reasoningEffort, 'goalPolicy.reasoningEffort')
+  if (config.publicReasoningSummary !== undefined && config.publicReasoningSummary !== 'auto') {
+    throw new Error('invalid public reasoning summary selection')
+  }
   const organicHelperReasoningEffort = config.organicHelperReasoningEffort === undefined ? reasoningEffort
     : requireNonEmpty(config.organicHelperReasoningEffort, 'goalPolicy.organicHelperReasoningEffort')
   if ([reasoningEffort, organicHelperReasoningEffort].some(effort => !['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(effort))) {
@@ -1621,6 +1628,7 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
     expectedModelProvider: 'openai',
     expectedModel,
     reasoningEffort,
+    publicReasoningSummary: config.publicReasoningSummary,
     organicHelperReasoningEffort,
     modelCatalogPath,
     appServerCwd,
@@ -1663,6 +1671,7 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'model=' + JSON.stringify(policy.expectedModel),
     'model_provider="openai"',
     'model_reasoning_effort=' + JSON.stringify(policy.reasoningEffort),
+    ...(policy.publicReasoningSummary ? ['model_reasoning_summary=' + JSON.stringify(policy.publicReasoningSummary)] : []),
     'agents.default_subagent_model=' + JSON.stringify(policy.expectedModel),
     'agents.default_subagent_reasoning_effort=' + JSON.stringify(policy.organicHelperReasoningEffort),
     'model_catalog_json=' + JSON.stringify(policy.modelCatalogPath),
@@ -4480,6 +4489,7 @@ export class CodexAppServerBoundary
       expectedModelProvider: normalizedPolicy.expectedModelProvider,
       expectedModel: normalizedPolicy.expectedModel,
       reasoningEffort: normalizedPolicy.reasoningEffort,
+      publicReasoningSummary: normalizedPolicy.publicReasoningSummary,
       organicHelperReasoningEffort: normalizedPolicy.organicHelperReasoningEffort,
       networkAccess: normalizedPolicy.networkAccess,
       nativeAgentRoles,
@@ -4983,6 +4993,11 @@ export class CodexAppServerBoundary
   async listRetainedInternalHelperItems(rootThreadId: string, threadId: string, request: ManagedParticipantRequest,
     input: ManagedParticipantItemPageRequest = {}, signal?: AbortSignal): Promise<ManagedParticipantItemPage> {
     await this.assertRetainedParticipantIdentity(rootThreadId, request, signal)
+    await this.assertRetainedHelperLineage(rootThreadId, threadId, signal)
+    return this.readManagedItemPage(threadId, input, signal)
+  }
+
+  private async assertRetainedHelperLineage(rootThreadId: string, threadId: string, signal?: AbortSignal): Promise<void> {
     const seen = new Set<string>()
     let current = requireNonEmpty(threadId, 'helper threadId')
     for (let depth = 0; depth < GOAL_DELEGATION_MAX_DEPTH; depth += 1) {
@@ -4995,10 +5010,39 @@ export class CodexAppServerBoundary
           || typeof thread.cwd !== 'string' || path.resolve(thread.cwd) !== path.resolve(this.workspaceRoot)) {
         throw new Error('retained helper differs from its original native lineage or execution workspace')
       }
-      if (thread.parentThreadId === rootThreadId) return this.readManagedItemPage(threadId, input, signal)
+      if (thread.parentThreadId === rootThreadId) return
       current = thread.parentThreadId
     }
     throw new Error('retained helper does not belong to this parent execution')
+  }
+
+  /** Cold, metadata-only lookup in the exact managed root or its retained helper. */
+  async readRetainedParticipantTurnStatus(rootThreadId: string, threadId: string, request: ManagedParticipantRequest,
+    turnId: string, signal?: AbortSignal): Promise<ManagedParticipantTurnStatus | null> {
+    requireNonEmpty(turnId, 'turnId')
+    await this.assertRetainedParticipantIdentity(rootThreadId, request, signal)
+    if (threadId !== rootThreadId) await this.assertRetainedHelperLineage(rootThreadId, threadId, signal)
+    const seen = new Set<string>()
+    let cursor: string | null = null
+    do {
+      const page = extractResult(await this.request('thread/turns/list', {
+        threadId, itemsView: 'notLoaded', limit: 100, sortDirection: 'desc', ...(cursor ? { cursor } : {}),
+      }, signal, 'retained turn metadata'))
+      if (!Array.isArray(page?.data) || !(page.nextCursor === null || (typeof page.nextCursor === 'string' && page.nextCursor))) {
+        throw new Error('native turn metadata page has an invalid envelope')
+      }
+      for (const turn of page.data) {
+        if (typeof turn?.id !== 'string' || turn.itemsView !== 'notLoaded' || !Array.isArray(turn.items) || turn.items.length ||
+            !['completed', 'interrupted', 'failed', 'inProgress'].includes(turn.status)) {
+          throw new Error('native turn metadata response does not establish a turn status')
+        }
+        if (turn.id === turnId) return turn.status
+      }
+      cursor = page.nextCursor
+      if (cursor && seen.has(cursor)) throw new Error('native turn metadata cursor did not advance')
+      if (cursor) seen.add(cursor)
+    } while (cursor)
+    return null
   }
 
   private async readRetainedParticipantThread(threadId: string, request: ManagedParticipantRequest, signal?: AbortSignal) {
@@ -5993,6 +6037,7 @@ export class CodexAppServerBoundary
         modelProvider: request.expectedModelProvider,
         allowProviderModelFallback: false,
         config: {
+          ...(request.publicReasoningSummary ? { model_reasoning_summary: request.publicReasoningSummary } : {}),
           ...Object.fromEntries(
             Object.entries(goalThreadFeatureConfig(request.selectedCapabilities, request.networkAccess)).map(([name, enabled]) => [
               'features.' + name,
@@ -6242,6 +6287,8 @@ export class CodexAppServerBoundary
         approvalsReviewer: 'user',
         permissions: request.permissionProfileId,
         config: {
+          // Native recovery restores the original turn's preference unless this override is explicit.
+          ...(request.publicReasoningSummary ? { model_reasoning_summary: request.publicReasoningSummary } : {}),
           ...Object.fromEntries(
             Object.entries(goalThreadFeatureConfig(request.selectedCapabilities, request.networkAccess)).map(([name, enabled]) => [
               'features.' + name,

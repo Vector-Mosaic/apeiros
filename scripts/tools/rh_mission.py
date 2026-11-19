@@ -4565,10 +4565,14 @@ def _validate_participant_bridge_payload(
     elif action == "read_organization":
         request = payload["request"]
         if (not isinstance(request, Mapping) or "mode" not in request
-            or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials", "for_operation"}
+            or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials", "for_operation", "known_proof_progress"}
             or request["mode"] not in {"read", "list", "usage", "inspect", "authorize_communication", "workspace_binding",
-                                       "original_operation", "prepare_operation", "mission_execution", "authorize_execution_control", "calculation_materials"}):
+                                       "original_operation", "a1_visible_source", "prepare_operation", "mission_execution", "authorize_execution_control", "calculation_materials"}):
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization read has an invalid closed shape.")
+        if "known_proof_progress" in request:
+            from research_core.proof_stage import valid_proof_progress_key
+            if request["mode"] != "mission_execution" or not valid_proof_progress_key(request["known_proof_progress"]):
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Proof progress reuse requires an exact private Mission execution key.")
         if "for_operation" in request:
             if request["mode"] != "usage" or set(request) != {"mode", "for_operation"}:
                 raise MissionInterfaceError("mission_host_bridge_request_invalid", "Targeted organization usage selects exactly one operation name.")
@@ -4584,11 +4588,11 @@ def _validate_participant_bridge_payload(
                 if "include_text" in material and type(material["include_text"]) is not bool:
                     raise MissionInterfaceError("mission_host_bridge_request_invalid", "Calculation material include_text must be a boolean.")
         elif request["mode"] in {"workspace_binding", "mission_execution"}:
-            if set(request) != {"mode"} or "binding" in payload:
+            if set(request) - {"mode", "known_proof_progress"} or "binding" in payload:
                 raise MissionInterfaceError("mission_host_bridge_request_invalid", "This is a private Host owner read.")
-        elif request["mode"] == "original_operation":
+        elif request["mode"] in {"original_operation", "a1_visible_source"}:
             if set(request) != {"mode", "id"} or "binding" in payload:
-                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Original organization recovery is an exact private Host read.")
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Original operation lookup is an exact private Host read.")
             _require_host_text(request["id"], location="payload.request.id")
         elif request["mode"] == "prepare_operation":
             if set(request) != {"mode", "request"} or "binding" not in payload:

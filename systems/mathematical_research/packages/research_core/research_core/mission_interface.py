@@ -6670,6 +6670,23 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         # newly adopted root bytes enter immutable custody.  This keeps an
         # invalid mixed request effect-free while retaining exact captures if
         # the later Evidence commit itself fails.
+        challenge = None
+        if "answers_closed_finding" in semantic_input:
+            selected = semantic_input["answers_closed_finding"]
+            if semantic_input["strength"] != "objection":
+                raise ValueError("An answer to a closed finding requires objection Evidence")
+            ordinals = list(selected["answer_source_ordinals"])
+            if len(set(ordinals)) != len(ordinals) or max(ordinals) >= len(semantic_input["capture_scopes"]):
+                raise ValueError("Answer source ordinals must select distinct captured scopes")
+            exact, _ = self._resolve_owner_selector(selected["candidate"], allowed_kinds=frozenset({"candidate"}))
+            ref = CandidateA1Ref(self._mission_id, exact["identity"], exact["revision"], exact["payload_sha256"])
+            closing = self._store.read_candidate_a1_closed_finding(ref)
+            kind, finding_id = self._parse_record_id(selected["finding"]["id"])
+            if (closing is None or kind != "evidence" or closing["record_ref"]["id"] != finding_id
+                or closing["record_ref"]["revision"] != selected["finding"]["revision"]):
+                raise ValueError("The selected finding must be the exact Candidate revision's negative closing verdict")
+            challenge = {"candidate_ref": ref.to_payload(), "finding_ref": dict(closing["record_ref"]),
+                         "answer_source_ordinals": sorted(ordinals)}
         preflighted_sources: list[CaptureScope | Mapping[str, Any]] = []
         for source_input in semantic_input["capture_scopes"]:
             if "adopted_root_material" in source_input:
@@ -6747,6 +6764,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             exact_scope=semantic_input["scope"],
             strength=semantic_input["strength"],
             semantic_role=semantic_role,
+            answers_closed_finding=challenge,
             authority_basis=(
                 "current executive interpretation of exact preserved capture scopes"
             ),

@@ -4,6 +4,7 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
 import { role1ResponsibilityId, validateParticipantRecoveryReference, type ParticipantRecoveryReference } from './participant-state.js'
+import type { Role1ProofNotice } from './participant-proof-attention.js'
 
 export interface ParticipantCaller {
   participantId: string
@@ -238,6 +239,7 @@ export function participantEffectiveInputOutcome(delivery: ParticipantCommunicat
 }
 
 const OPERATOR = 'mission_operator'
+const PROOF_OWNER = 'mission_proof_attention'
 
 function operatorReceipt(missionId: string, operationId: string, message: ParticipantCommunication) {
   const binding = { mission_id: missionId, responsibility_id: role1ResponsibilityId(missionId), operation_id: operationId }
@@ -308,6 +310,8 @@ export class ParticipantCommunications {
   private readonly pendingByTarget = new CommunicationIndex()
   private readonly uncertainByExecution = new CommunicationIndex()
   private readonly continuingByResponsibility = new CommunicationIndex()
+  // On startup only the latest committed Core state may reactivate proof notices.
+  private readonly currentProofMessages = new Set<string>()
   constructor(
     directory: string,
     private readonly owners: ParticipantCommunicationOwners,
@@ -338,12 +342,17 @@ export class ParticipantCommunications {
       const executionId = delivery.target.executionId
       this.uncertainByExecution.update(executionId, message.message_id, uncertain.has(executionId))
     }
+    const current = this.proofMessageCurrent(message)
     const pending = uncertain.size > 0
       || (handling?.carry_forward !== false && (message.awaiting_current_recipient === true || !latest || participantEffectiveInputOutcome(latest).state !== 'accepted'))
-    this.pendingByTarget.update(`${message.target.kind}:${message.target.id}`, message.message_id, pending)
+    this.pendingByTarget.update(`${message.target.kind}:${message.target.id}`, message.message_id, current && pending)
     if (message.target.kind === 'responsibility') {
-      this.continuingByResponsibility.update(message.target.id, message.message_id, carry || pending)
+      this.continuingByResponsibility.update(message.target.id, message.message_id, current && (carry || pending))
     }
+  }
+
+  private proofMessageCurrent(message: ParticipantCommunication): boolean {
+    return !('owner' in message.author) || message.author.owner !== PROOF_OWNER || this.currentProofMessages.has(message.message_id)
   }
 
   private async save(message: ParticipantCommunication): Promise<void> {
@@ -431,6 +440,41 @@ export class ParticipantCommunications {
     return this.sendOwnerMessage(input, 'next_input')
   }
 
+  /** Preserve prior receipts for inspection and uncertain-input reconciliation.
+   * Only an actionable stage in the current shared Store follows the responsibility. */
+  async reconcileProofAttention(missionId: string, notices: Role1ProofNotice[]): Promise<void> {
+    await this.serial(async () => {
+      const recipient: ParticipantTarget = { kind: 'responsibility', id: role1ResponsibilityId(missionId) }
+      const wanted = new Map(notices.map(notice => [participantDigest({ owner: PROOF_OWNER, operation_id: notice.operationId }), notice]))
+      for (const id of this.currentProofMessages) {
+        if (wanted.has(id)) continue
+        this.currentProofMessages.delete(id)
+        this.pendingByTarget.update(`responsibility:${recipient.id}`, id, false)
+        this.continuingByResponsibility.update(recipient.id, id, false)
+      }
+      const pending = new Set(this.pendingByTarget.ids(`responsibility:${recipient.id}`))
+      for (const [id, notice] of wanted) {
+        if (this.currentProofMessages.has(id)) {
+          if (!pending.has(id)) continue
+          const message = await this.load(id)
+          const last = message.deliveries.at(-1)
+          if (message.awaiting_current_recipient || !last || participantEffectiveInputOutcome(last).state === 'uncertain') {
+            await this.deliver(message)
+          }
+          continue
+        }
+        this.currentProofMessages.add(id)
+        try {
+          await this.recordOwnerMessage({ owner: PROOF_OWNER, operation_id: notice.operationId, target: recipient,
+            body: notice.body, references: notice.references }, 'next_input')
+        } catch (error) {
+          this.currentProofMessages.delete(id)
+          throw error
+        }
+      }
+    })
+  }
+
   /** The private control socket supplies the operator identity. A routine request follows
    * the responsibility until first delivery, including while its previous holder is paused. */
   async sendRole1Request(missionId: string, operationId: string, body: string, references: unknown[]) {
@@ -455,26 +499,34 @@ export class ParticipantCommunications {
 
   private async sendOwnerMessage(input: { owner: string; operation_id: string; target: ParticipantTarget; body: string; references?: unknown[] },
     attention: 'normal' | 'next_input'): Promise<ParticipantCommunication> {
-    return this.serial(async () => {
-      const author = { owner: text(input.owner), operation_id: text(input.operation_id) }
-      const id = participantDigest(author)
-      const immutable = { author, target: target(input.target), body: text(input.body), attention, references: input.references ?? [] }
-      const existing = await this.records.load(id)
-      if (existing) {
-        assertMessage(existing, id)
-        if (existing.body_digest !== participantDigest(immutable)) throw new Error('participant_communication_operation_conflict')
-        await this.deliver(existing)
-        return existing
-      }
-      const message: ParticipantCommunication = { schema_version: 1, message_id: id, operation_id: input.operation_id,
-        body_digest: participantDigest(immutable), ...immutable, created_at: this.now(), deliveries: [], attention_notes: [] }
-      await this.save(message)
-      await this.deliver(message)
-      return message
-    })
+    return this.serial(() => this.recordOwnerMessage(input, attention))
+  }
+
+  private async recordOwnerMessage(input: { owner: string; operation_id: string; target: ParticipantTarget; body: string; references?: unknown[] },
+    attention: 'normal' | 'next_input'): Promise<ParticipantCommunication> {
+    const author = { owner: text(input.owner), operation_id: text(input.operation_id) }
+    const id = participantDigest(author)
+    const immutable = { author, target: target(input.target), body: text(input.body), attention, references: input.references ?? [] }
+    const existing = await this.records.load(id)
+    if (existing) {
+      assertMessage(existing, id)
+      // A later software release can improve the framing for future proof
+      // notices. This exact event keeps its original wording and receipt.
+      const retained = input.owner === PROOF_OWNER ? { ...immutable, body: existing.body } : immutable
+      if (existing.body_digest !== participantDigest(retained)) throw new Error('participant_communication_operation_conflict')
+      this.remember(existing)
+      await this.deliver(existing)
+      return existing
+    }
+    const message: ParticipantCommunication = { schema_version: 1, message_id: id, operation_id: input.operation_id,
+      body_digest: participantDigest(immutable), ...immutable, created_at: this.now(), deliveries: [], attention_notes: [] }
+    await this.save(message)
+    await this.deliver(message)
+    return message
   }
 
   private async deliver(message: ParticipantCommunication, opportunityExecutionId?: string): Promise<void> {
+    if (!this.proofMessageCurrent(message)) return
     const recipient = await this.owners.resolve(message.target)
     if (opportunityExecutionId !== undefined && recipient?.executionId !== opportunityExecutionId) return
     if (message.attention_notes.at(-1)?.carry_forward === false) return

@@ -199,8 +199,12 @@ class ParticipantInterfaceTests(unittest.TestCase):
         facade._store.read_participant_closeout.return_value = None
         strategy = SimpleNamespace(record=SimpleNamespace(document={"mission_continuation": "continue"}),
                                    to_reference=lambda: {"identity": "strategy", "revision": 4})
-        with patch("research_core.executive_orientation.current_strategy_in_snapshot", return_value=strategy):
+        with patch("research_core.executive_orientation.current_strategy_in_snapshot", return_value=strategy), \
+                patch("research_core.proof_stage.host_proof_progress_in_snapshot", return_value={
+                    "proof_progress_key": "1" * 64, "open_a1": []}) as proof:
             result = facade.read_organization({"mode": "mission_execution"})
+        proof.assert_called_once_with(facade._store, "mission", facade._store.read_metadata.return_value, None)
+        self.assertEqual(result["open_a1"], [])
         self.assertEqual(result["mission_continuation"], "continue")
         self.assertEqual(result["lifecycle"], "active")
         self.assertIsNone(result["admitted_result"])
