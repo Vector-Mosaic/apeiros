@@ -26,7 +26,7 @@ import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './
 import { ParticipantOperationCustody, ParticipantResultCustody, type ParticipantOperationState } from './participant-results.js'
 import { ParticipantNativeOutputCustody } from './participant-native-output.js'
 import { ParticipantHelperRetirement } from './participant-helper-retirement.js'
-import { validateParticipantRecoveryReferences } from './participant-stopped-recovery.js'
+import { role1GoalCorrection, validateParticipantRecoveryReferences } from './participant-stopped-recovery.js'
 import { researchPageImages } from './research-page-images.js'
 import {
   ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled, role1ResponsibilityId, type ParticipantExecutionRecord, type ParticipantRole, type ParticipantClosedNativeCustody,
@@ -726,16 +726,18 @@ export class ParticipantMissionHost {
       throw new Error('Role1 Goal correction requires the positively closed original participant family and its native owner')
     }
     const binding = this.binding(execution)
-    const id = operationId(execution.executionId, 'reconcile-generated-role1-goal')
-    const request = { operation: 'reconcile_generated_role1_goal', responsibility_id: execution.responsibilityId,
-      original: transition.original, current: transition.current }
+    const { id, request } = role1GoalCorrection(execution, transition.original, transition.current)
     await this.operations.begin(id, binding, request)
     // Verify the stopped original Goal even if an earlier attempt committed
     // before the Host could record its result or refresh the dispatch request.
     const goal = await boundary.reconcileStoppedParticipantGoalObjective(execution.nativeThreadId, this.nativeRequest(execution), transition.current)
     await this.operations.complete(id, binding, request, { thread_id: goal.threadId, objective: goal.objective, status: goal.status,
       created_at: goal.createdAt, tokens_used: goal.tokensUsed, time_used_seconds: goal.timeUsedSeconds, token_budget: goal.tokenBudget ?? null }, true)
-    await this.updateExecution(execution.executionId, { request: { ...execution.request, objective: transition.current } })
+    const corrected = { ...execution, request: { ...execution.request, objective: transition.current } }
+    // Settle historical recovery compatibility while the original is still
+    // physically closed. A failed read cannot strand a newly opened Session.
+    await validateParticipantRecoveryReferences(corrected, this.operations, this.pages, this.config.repoRoot)
+    await this.updateExecution(execution.executionId, { request: corrected.request })
     return this.lookupExecution(execution.executionId)!
   }
 
@@ -1851,7 +1853,8 @@ export class ParticipantMissionHost {
   }
 
   /** Requested pause is distinct from the achieved, read-back stopping point. */
-  async pause(reason: 'usage_limited' | 'operator_stop', originalPauseId?: string): Promise<JsonObject> {
+  async pause(reason: 'usage_limited' | 'operator_stop', originalPauseId?: string,
+    parkedThisPass?: Map<ParticipantNativeExecution, string>): Promise<JsonObject> {
     const pauseId = originalPauseId ?? await this.requireControl().pauseOperationIdentity()
       ?? (this.missionTerminal === null ? null : operationId(this.config.missionId, JSON.stringify({
         kind: 'operational_stop_for_observed_mission_disposition', mission_ref: this.missionTerminal.mission_ref,
@@ -1913,6 +1916,7 @@ export class ParticipantMissionHost {
           outcome = await this.parkExecution(current, boundary, reason, pauseId)
         }
       }
+      if (execution.nativeCustodyId !== null) parkedThisPass?.set(boundary, execution.nativeCustodyId)
       return { execution_id: execution.executionId, ...outcome }
     }
     const outcomes = await Promise.all(this.executions().filter(e => !['retired', 'failed'].includes(e.phase)).map(async execution => {
@@ -2074,7 +2078,8 @@ export class ParticipantMissionHost {
     return release
   }
 
-  private async reconcileExecution(execution: ParticipantExecutionRecord): Promise<void> {
+  private async reconcileExecution(execution: ParticipantExecutionRecord,
+    parkedThisPass?: ReadonlyMap<ParticipantNativeExecution, string>): Promise<void> {
     if (execution.phase === 'dispatch_prepared') {
       if (this.requireControl().blocked()) return
       await this.requireControl().admit(() => this.reconcileDispatch(execution))
@@ -2113,6 +2118,7 @@ export class ParticipantMissionHost {
     }
     if (disposition === 'suspend' || this.requireControl().blocked() || this.stopping) {
       if (boundary && execution.nativeThreadId !== null && execution.phase !== 'suspended'
+          && parkedThisPass?.get(boundary) !== execution.nativeCustodyId
           && !(execution.phase === 'completed' && execution.lastNativeState?.lifecycle === 'suspended')) {
         await this.parkExecution(execution, boundary, 'operator_stop', await this.executionStopIdentity(execution))
       }
@@ -2176,8 +2182,12 @@ export class ParticipantMissionHost {
     try {
       while (true) {
         if (this.failure !== null) throw this.failure
+        let parkedThisPass: Map<ParticipantNativeExecution, string> | undefined
         if (this.stopping) {
-          const stopping = await this.pause('operator_stop')
+          // A pending full pause already checked these exact native Sessions. A new
+          // Session or an independent retirement still needs ordinary reconciliation.
+          parkedThisPass = new Map()
+          const stopping = await this.pause('operator_stop', undefined, parkedThisPass)
           if (stopping.status === 'stopped') {
             if (this.missionTerminal !== null) {
               this.notifications?.semanticStop(await this.bridge.reconstruct())
@@ -2206,7 +2216,7 @@ export class ParticipantMissionHost {
         }
         for (const execution of this.executions()) {
           if (!['retired', 'failed'].includes(execution.phase)
-              && (this.closeoutAssignmentId === null || execution.assignmentId === this.closeoutAssignmentId)) this.queue(`execution:${execution.executionId}`, () => this.reconcileExecution(execution))
+              && (this.closeoutAssignmentId === null || execution.assignmentId === this.closeoutAssignmentId)) this.queue(`execution:${execution.executionId}`, () => this.reconcileExecution(execution, parkedThisPass))
         }
         await new Promise<void>(resolve => {
           const timer = setTimeout(() => { this.wakeResolve = null; resolve() }, this.config.pollIntervalMs)

@@ -37390,8 +37390,8 @@ class WorkspaceStore:
     ) -> Mapping[str, Any]:
         """Close only the stopped Host principal's durable writer custody.
 
-        The caller holds the real inactive Host boundary, including achieved
-        physical quiescence. Ordinary pause/resume and scientific meaning are
+        The caller holds the real inactive Host boundary with achieved quiescence
+        or revalidated physical containment of all participants. Ordinary pause/resume and scientific meaning are
         unchanged. This uses the existing writer reissue/release transaction
         owners; it creates neither a project commitment nor a checkpoint.
         """

@@ -16,7 +16,7 @@ import { rebindParticipantInstructions, resolveParticipantInstructions } from '.
 import { ParticipantOperationCustody, ParticipantResultCustody } from './participant-results.js'
 import { ParticipantStateStore, participantRequestBindingMetadata, isCollectionSettled,
   type ParticipantExecutionRecord, type ParticipantCodeModeCollection } from './participant-state.js'
-import { applyStoppedParticipantRecovery, inspectStoppedParticipantRecovery, readStoppedParticipantRecovery,
+import { applyStoppedParticipantRecovery, inspectStoppedParticipantRecovery, readStoppedParticipantRecovery, role1GoalCorrection,
   validateParticipantRecoveryReferences, type StoppedParticipantRecoveryRequest } from './participant-stopped-recovery.js'
 
 const rootLane = { skip: process.platform !== 'linux' || process.geteuid?.() !== 0
@@ -95,11 +95,11 @@ async function seal(directory: string, name: string, value: unknown) {
   return { path: filename, sha256: hash(raw) }
 }
 
-async function holder(t: test.TestContext, canonicalPath: string) {
+async function holder(t: test.TestContext, canonicalPath: string, additionalPaths: string[] = []) {
   // A real process holds the exact file while its start identity is observed.
   // Closing its input lets its own normal exit close the file; no forced kill.
   const child: ChildProcessWithoutNullStreams = spawn(process.execPath, ['-e',
-    "const f=require('node:fs');const fd=f.openSync(process.argv[1],'r');process.stdout.write(String(fd)+'\\n');process.stdin.resume();process.stdin.once('end',()=>{f.closeSync(fd);process.exit(0)});", canonicalPath],
+    "const f=require('node:fs');const fds=process.argv.slice(1).map(p=>f.openSync(p,'r'));process.stdout.write(fds.join(',')+'\\n');process.stdin.resume();process.stdin.once('end',()=>{for(const fd of fds)f.closeSync(fd);process.exit(0)});", canonicalPath, ...additionalPaths],
   { stdio: ['pipe', 'pipe', 'pipe'] })
   const exited = once(child, 'exit')
   const stdout = once(child.stdout, 'data')
@@ -108,10 +108,12 @@ async function holder(t: test.TestContext, canonicalPath: string) {
   const raw = await fs.promises.readFile(`/proc/${child.pid}/stat`, 'utf8')
   const fields = raw.slice(raw.lastIndexOf(')') + 2).trim().split(/\s+/)
   const startTicks = Number(fields[19])
-  const stat = await fs.promises.stat(canonicalPath, { bigint: true })
-  const identity = { pid: child.pid!, start_ticks: startTicks,
-    canonical_fds: [{ path: canonicalPath, device: Number(stat.dev), inode: Number(stat.ino),
-      bytes: Number(stat.size), uid: Number(stat.uid), mtime_ns: stat.mtimeNs.toString() }] }
+  const fds = await Promise.all([canonicalPath, ...additionalPaths].map(async source => {
+    const stat = await fs.promises.stat(source, { bigint: true })
+    return { path: source, device: Number(stat.dev), inode: Number(stat.ino),
+      bytes: Number(stat.size), uid: Number(stat.uid), mtime_ns: stat.mtimeNs.toString() }
+  }))
+  const identity = { pid: child.pid!, start_ticks: startTicks, canonical_fds: fds }
   let closed = false
   const close = async () => {
     if (closed) return
@@ -124,7 +126,7 @@ async function holder(t: test.TestContext, canonicalPath: string) {
   return { child, identity, close }
 }
 
-async function fixture(t: test.TestContext, keepProcesses = false, settledInput = false, instructionRebind = false) {
+async function fixture(t: test.TestContext, keepProcesses = false, settledInput = false, instructionRebind = false, role1Anchor = false) {
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-stopped-recovery-'))
   t.after(async () => { await fs.promises.rm(root, { recursive: true, force: true }) })
   const runtime = path.join(root, 'runtime'), evidenceDirectory = path.join(root, 'evidence')
@@ -144,6 +146,10 @@ async function fixture(t: test.TestContext, keepProcesses = false, settledInput 
     input: { reason: 'operator', detail: 'Preserve exact work while the stopped owners reconcile.' } })
   const pause = await readStoppedParticipantControl(path.join(runtime, 'participant-control'), controlBinding, pauseId)
   const inputExecution = execution(root, inputId, inputThread, 'feedface-9551-4aed-b1e3-4dafa33b6686')
+  if (role1Anchor) {
+    inputExecution.role = 'role1'
+    inputExecution.assignmentId = null
+  }
   const outputExecution = execution(root, outputId, outputThread, 'feedface-1428-4019-ab4b-825cbd7ea4ae')
   const unstarted = execution(root, unstartedId, null, null)
   const previousRoot = path.join(root, 'previous-release'), selectedRoot = path.join(root, 'selected-release')
@@ -610,6 +616,28 @@ for (const boundary of ['execution', 'recovery'] as const) {
   })
 }
 
+test('stopped recovery accepts only the original completed Role1 Goal correction on the exact unchanged dispatch', rootLane, async t => {
+  const f = await fixture(t, false, false, false, true)
+  await applyStoppedParticipantRecovery(f.request)
+  const original = (await f.readState()).state.executions[inputId]!
+  const corrected = structuredClone(original)
+  const objective = 'Follow the current Mission-owned mathematical objective.'
+  corrected.request = { ...corrected.request, objective }
+  const check = (current: ParticipantExecutionRecord) => validateParticipantRecoveryReferences(current, f.operations, f.results)
+  const { id, request } = role1GoalCorrection(original, original.request.objective, objective)
+  const caller = binding(original)
+  await assert.rejects(check(corrected), /original_request_changed/)
+  await f.operations.begin(id, caller, request)
+  await assert.rejects(check(corrected), /original_request_changed/)
+  await f.operations.complete(id, caller, request, { thread_id: original.nativeThreadId, status: 'paused',
+    objective, created_at: 1, tokens_used: 2, time_used_seconds: 3, token_budget: null }, true)
+  await check(corrected)
+  await check(original)
+  await assert.rejects(check({ ...corrected, request: { ...corrected.request, objective: 'Unrelated objective' } }), /original_request_changed/)
+  await assert.rejects(check({ ...corrected, request: { ...corrected.request, developerInstructions: 'Unrelated policy' } }), /original_request_changed/)
+  await assert.rejects(check({ ...corrected, assignmentId: 'unrelated-assignment' }), /original_request_changed/)
+})
+
 test('stopped recovery references reject forged references and damaged retained evidence', rootLane, async t => {
   const f = await fixture(t)
   await applyStoppedParticipantRecovery(f.request)
@@ -675,4 +703,150 @@ test('stopped reconciliation retains actual unavailable post-exit diagnostics wh
   assert.equal((await readStoppedParticipantControl(path.join(f.runtime, 'participant-control'),
     { mission_id: f.request.mission_id, release_sha: release, workspace_root: f.request.workspace_root }, pauseId)).operation.state, 'pending')
   assert.equal(f.presentations(), 2)
+})
+
+test('uncommitted held native rebind preserves original custody', rootLane, async t => {
+  const inputFile = process.env.RH_CONTAINED_JOINED_INPUT
+  const config: Record<string, string> | null = inputFile ? JSON.parse(await fs.promises.readFile(inputFile, 'utf8')) : null
+  if (inputFile) {
+    const stat = await fs.promises.lstat(inputFile)
+    assert.ok(stat.isFile() && stat.nlink === 1 && stat.uid === 0 && (stat.mode & 0o077) === 0)
+  }
+  const root = config?.fixture_root ?? await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-held-rebind-'))
+  if (!config) t.after(() => fs.promises.rm(root, { recursive: true, force: true }))
+  const runtime = config?.runtime_dir ?? path.join(root, 'runtime'), mission = config?.mission_id ?? 'mission-rh'
+  const workspace = config?.workspace_root ?? path.join(root, 'workspace'), sha = config?.original_release_sha ?? release
+  await fs.promises.mkdir(runtime, { mode: 0o700, recursive: true })
+  for (const name of ['participants.json', 'participant-control']) await assert.rejects(fs.promises.stat(path.join(runtime, name)), { code: 'ENOENT' })
+  const evidenceDir = path.join(root, 'held-rebind-evidence')
+  await fs.promises.mkdir(evidenceDir, { mode: 0o700 })
+  const bound = { mission_id: mission, release_sha: sha, workspace_root: workspace }
+  const forbidden = async (): Promise<never> => { throw new Error('no active scientific or capacity operation in this fixture') }
+  const priorId = randomUUID(), priorBinding = { ...bound, release_sha: hash(sha).slice(0, 40) }
+  const prior = new ParticipantControl({ directory: path.join(runtime, 'participant-control'), binding: priorBinding,
+    accountBinding: 'fixture', owners: { now: () => new Date(Date.now() - 60000), stop: async () => ({ state: 'completed', result: { status: 'stopped' } }),
+      prepareResume: forbidden, prepareRecoverySource: forbidden, reconcileOperation: forbidden, readCapacity: forbidden, readAllowance: forbidden } })
+  const firstPause = await prior.execute({ operation: 'pause', operation_id: priorId, binding: priorBinding,
+    input: { reason: 'operator', detail: 'Preserve original Goal across releases.' } })
+  assert.equal(firstPause.state, 'completed')
+  await prior.close()
+  const control = new ParticipantControl({ directory: path.join(runtime, 'participant-control'), binding: bound,
+    accountBinding: 'fixture', owners: { stop: async () => ({ state: 'pending', result: { participant_quiescence: null } }),
+      prepareResume: async () => ({ ready: true, result: {} }), prepareRecoverySource: forbidden, reconcileOperation: forbidden,
+      readCapacity: forbidden, readAllowance: forbidden } })
+  t.after(() => control.close())
+  await control.execute({ operation: 'pause', operation_id: pauseId, binding: bound, input: { reason: 'operator', detail: 'Hold original participant.' } })
+  const pause = await readStoppedParticipantControl(path.join(runtime, 'participant-control'), bound, pauseId)
+  const old = randomUUID(), fresh = randomUUID(), rootExec = execution(root, inputId, inputThread, old)
+  rootExec.role = 'role1'; rootExec.assignmentId = null; rootExec.responsibilityId = mission + '.role1'
+  rootExec.failure = { outcome: 'unresolved', execution_id: inputId, site: 'recover_native_participant', phase: 'suspended' }
+  const lastClose = new Date(Date.now() - 30000).toISOString(), resumeAt = new Date(Date.now() - 20000).toISOString()
+  const observedAt = new Date().toISOString()
+  const closure = (executionId: string, nativeThreadId: string, custodyId: string) => ({
+    executionId, nativeThreadId, custodyId, closedAt: lastClose, commands: [], finalCommandSequence: 0 })
+  rootExec.closedNativeCustodies[old] = closure(inputId, inputThread, old)
+  const members = Array.from({ length: 4 }, () => ({ threadId: randomUUID(), parentThreadId: inputThread, custodyId: randomUUID(), closed: false }))
+  rootExec.nativeHelpers = Object.fromEntries(members.map(member => {
+    const prior = randomUUID()
+    return [member.threadId, { nativeThreadId: member.threadId, parentThreadId: inputThread, nativeCustodyId: prior, nativeCodeModeCollections: {},
+      closedNativeCustodies: { [prior]: closure(inputId, member.threadId, prior) } }]
+  }))
+  const parked = (id: string, thread: string, custody: string, peer: boolean) => ({
+    executionId: id, threadId: thread, mode: peer ? 'turn' : 'goal', freshness: 'fresh', observedAt, readErrors: [],
+    lifecycle: peer ? 'suspended' : 'parking', threadStatus: { type: 'idle' }, activeTurnId: null, latestTurn: null,
+    goalStatus: peer ? null : 'paused', pendingOwnerOperations: 0, uncertainInputs: [], commands: [],
+    commandCoverage: peer ? 'closed_custody' : 'recovered_partial', control: { executionId: id, custodyId: custody, held: true,
+      commandSequence: 0, activeInference: 0, waitingInference: 0, activeOwnerOperations: 0, admittedTools: 0, blockedTools: 0,
+      familyAdmittedTools: 0, familyActiveInference: 0, familyActiveOwnerOperations: 0, familyWaitingInference: 0,
+      admittedToolCalls: [], unresolvedCodeModeExecutions: [], helperGeneration: peer ? 1 : 5,
+      helpersCoverage: 'current_family_incarnation', helperMembers: peer ? [] : members } })
+  const parentNative = { ...parked(inputId, inputThread, fresh, false), internalHelpers: members.map(member => ({
+    ...parked(inputId, member.threadId, member.custodyId, false), internalHelperParentThreadId: inputThread,
+    commandCoverage: 'connection_lifetime', goalStatus: null })) }
+  rootExec.lastNativeState = { pause_operation_id: pauseId, state: 'retained_execution', participant: parentNative,
+    calculations: { status: 'pending', calculations: [], unregistered_pending_commands: [], unresolved_native_helpers: [],
+      command_coverage: 'recovered_partial', observed_at: observedAt }, nativeOutputs: { status: 'pending', execution_id: inputId,
+      receipts: [], pending: [{ reason: 'native_execution_read_not_current' }] } }
+  const peer = execution(root, outputId, outputThread, randomUUID())
+  peer.request = { ...peer.request, mode: 'turn' }; peer.phase = 'suspended'; peer.nativeHelpers = {}
+  peer.lastNativeState = { pause_operation_id: pauseId, state: 'parked',
+    participant: { ...parked(outputId, outputThread, peer.nativeCustodyId!, true), internalHelpers: [] },
+    calculations: { status: 'ready', calculations: [], unregistered_pending_commands: [], observed_at: observedAt },
+    nativeOutputs: { status: 'ready', execution_id: outputId, receipts: [], pending: [] } }
+  const cold = execution(root, randomUUID(), randomUUID(), randomUUID())
+  cold.phase = 'completed'; cold.closedNativeCustodies[cold.nativeCustodyId!] = closure(cold.executionId, cold.nativeThreadId!, cold.nativeCustodyId!)
+  const executions = [rootExec, peer, cold]
+  const results = new ParticipantResultCustody(path.join(runtime, 'participant-results'))
+  const operations = new ParticipantOperationCustody(path.join(runtime, 'participant-operations'), results)
+  const correction = role1GoalCorrection(rootExec, 'Original Role1 purpose.', rootExec.request.objective)
+  await operations.begin(correction.id, binding(rootExec), correction.request)
+  await operations.complete(correction.id, binding(rootExec), correction.request, { thread_id: inputThread, status: 'paused',
+    objective: rootExec.request.objective, created_at: 100, tokens_used: 712, time_used_seconds: 432, token_budget: null }, true)
+  const store = new ParticipantStateStore(path.join(runtime, 'participants.json'), mission)
+  await store.load()
+  await store.update(state => { state.executions = Object.fromEntries(executions.map(e => [e.executionId, e])) })
+  await fs.promises.mkdir(path.join(runtime, 'participant-communications'), { mode: 0o700 })
+  const beforeState = await store.readStoppedRecoveryState()
+  const sourceFiles = await Promise.all([inputThread, outputThread, ...members.map(member => member.threadId)].map(async thread => {
+    const file = path.join(root, 'rollout-' + thread + '.jsonl')
+    await fs.promises.writeFile(file, JSON.stringify({ type: 'session_meta', payload: { id: thread } }) + '\n', { mode: 0o600 })
+    return file
+  }))
+  const [parent, independent] = await Promise.all([holder(t, sourceFiles[0]!, sourceFiles.slice(2)), holder(t, sourceFiles[1]!)])
+  const unit = { ActiveState: 'deactivating', MainPID: String(parent.child.pid), InvocationID: randomUUID().replaceAll('-', ''),
+    ControlGroup: '/system.slice/rh-held-rebind-' + randomUUID() + '.service' }
+  const before = { observed_at: new Date().toISOString(), unit, processes: [parent.identity, independent.identity] }
+  await Promise.all([parent.close(), independent.close()])
+  const after = { observed_at: new Date().toISOString(), unit: { ...unit, ActiveState: 'inactive', MainPID: '0' }, processes: [] }
+  const rows = executions.map(e => ({ ...e, requestBindingMetadata: participantRequestBindingMetadata(e.request) }))
+  const status = { result: { binding: bound, state: pause.state, host: { participants: { restriction_active: true, stopping: true,
+    unresolved_material_custody: [], pending_direction_operations: [], executions: rows } } } }
+  const identity = { thread_id: inputThread, epoch_id: inputId, mission_id: mission, operation_id: 'req-9' }
+  const base = { identity, incarnation, source_method: 'thread/resume', received_at: resumeAt }
+  const observations = { source_binding: sha, observations: [
+    { ...base, sequence: 32, phase: 'received', details: { stage: 'request_dispatch' } },
+    { ...base, sequence: 79, phase: 'processed', details: { stage: 'request_response' }, caused_by: { incarnation, sequence: 32 } }] }
+  const request: StoppedParticipantRecoveryRequest = { schema_version: 'workstation_control.rh_stopped_participant_recovery_request.v1',
+    operation_id: 'contained-' + randomUUID(), mission_id: mission, release_sha: sha, workspace_root: workspace, runtime_dir: runtime,
+    participant_index_sha256: beforeState.participantIndexSha256, anchor_execution_id: inputId,
+    original_pause: { operation_id: pauseId, revision: pause.state.revision, state_sha256: pause.stateSha256, operation_sha256: pause.operationSha256 },
+    evidence: { status: await seal(evidenceDir, 'status.json', status), processes_before: await seal(evidenceDir, 'before.json', before),
+      processes_after: await seal(evidenceDir, 'after.json', after), observations: await seal(evidenceDir, 'observations.json', observations) },
+    held_rebind: { execution_id: inputId, prior_custody_id: old, resumed_custody_id: fresh, resume_request_sequence: 32, resume_response_sequence: 79 },
+    input_reconciliations: [], collection_reconciliations: [] }
+  assert.equal((await inspectStoppedParticipantRecovery(request)).status, 'ready')
+  if (config) {
+    const sealed = await seal(evidenceDir, 'request.json', request)
+    await seal(root, 'native-input.json', { request_path: sealed.path, request_sha256: sealed.sha256 })
+    return
+  }
+  const otherHistory = structuredClone(request)
+  otherHistory.held_rebind!.prior_custody_id = randomUUID()
+  await assert.rejects(inspectStoppedParticipantRecovery(otherHistory), /held_rebind_lineage/)
+  const unrelatedRPC = structuredClone(observations)
+  unrelatedRPC.observations[1]!.identity = { ...identity, epoch_id: outputId }
+  await assert.rejects(inspectStoppedParticipantRecovery({ ...request, evidence: { ...request.evidence,
+    observations: await seal(evidenceDir, 'wrong-rpc.json', unrelatedRPC) } }), /held_rebind_lineage/)
+  const unsafe = structuredClone(status)
+  const changed = asObject(unsafe.result.host.participants.executions[0]!.lastNativeState!.participant)
+  asObject(asObject((changed.internalHelpers as unknown[])[0]).control).commandSequence = 1
+  await assert.rejects(inspectStoppedParticipantRecovery({ ...request, evidence: { ...request.evidence,
+    status: await seal(evidenceDir, 'unknown-helper-command.json', unsafe) } }), /participant_binding_changed|held_rebind_lineage/)
+  const receipt = await applyStoppedParticipantRecovery(request)
+  assert.equal(receipt.status, 'completed'); assert.equal(receipt.participant_quiescence, null)
+  const applied = asObject(receipt.receipt)
+  assert.equal(asObject(applied.held_rebind).externally_closed_uncommitted_custody_id, fresh)
+  const state = (await store.readStoppedRecoveryState()).state
+  assert.deepEqual(state.executions[inputId], beforeState.state.executions[inputId])
+  assert.deepEqual(state.executions[cold.executionId], beforeState.state.executions[cold.executionId])
+  assert.equal(state.executions[outputId]!.closedNativeCustodyRecovery![peer.nativeCustodyId!]!.kind, 'external_containment_reconciled')
+  assert.deepEqual(await readStoppedParticipantRecovery(request), receipt)
+  await control.execute({ operation: 'resume', operation_id: randomUUID(), binding: bound, input: { pause_operation_ids: [priorId] } })
+  const remaining = await readStoppedParticipantControl(path.join(runtime, 'participant-control'), bound, pauseId)
+  assert.deepEqual(remaining.state.pauses.map(p => p.operation_id), [pauseId])
+  const changedStatus = { result: { ...status.result, state: remaining.state } }
+  await assert.rejects(inspectStoppedParticipantRecovery({ ...request, operation_id: 'different-' + randomUUID(),
+    participant_index_sha256: (await store.readStoppedRecoveryState()).participantIndexSha256,
+    original_pause: { ...request.original_pause, revision: remaining.state.revision, state_sha256: remaining.stateSha256 },
+    evidence: { ...request.evidence, status: await seal(evidenceDir, 'without-predecessor.json', changedStatus) } }), /predecessor_hold_missing/)
 })

@@ -2527,6 +2527,65 @@ test('failed cleanup of an unbound recovery cannot publish successful closure', 
 })
 
 
+test('an incomplete stopping pass revisits the native family once on the next pass', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.add('active', 'mission.role1', 'role1')
+  await h.add('cold', 'mission.role1', 'researcher', 'assignment-cold')
+  await h.host.initialize()
+  const owner = h.host as unknown as {
+    startExecution(record: ParticipantExecutionRecord, recovery: boolean): Promise<void>
+    requireControl(): ParticipantOperationalControl
+  }
+  await owner.startExecution(h.host.lookupExecution('active')!, true)
+  const active = h.host.boundaryForExecution('active')!
+  const park = active.parkManagedParticipant.bind(active)
+  let parkCalls = 0
+  active.parkManagedParticipant = async (thread, reason) => {
+    parkCalls++
+    if (parkCalls === 1) {
+      const actual = h.live.get('active')!
+      return { state: 'retained_execution', participant: { ...actual, lifecycle: 'parking',
+        control: { ...actual.control!, activeInference: 1 } } }
+    }
+    return park(thread, reason)
+  }
+  let capacityChecks = 0
+  owner.requireControl().refreshCapacity = async () => { capacityChecks++ }
+  const outcomes: unknown[] = []
+  const pause = h.host.pause.bind(h.host)
+  h.host.pause = async (...args) => {
+    const result = await pause(...args)
+    outcomes.push(result.status)
+    return result
+  }
+  const stopping = new AbortController()
+  stopping.abort()
+  assert.equal((await h.host.run(stopping.signal)).status, 'operator_stopped')
+  assert.deepEqual(outcomes, ['pending', 'stopped'])
+  assert.equal(capacityChecks, 1)
+  assert.equal(h.calls.filter(call => call.operation === 'recover-native' && call.execution === 'cold').length, 1)
+  assert.equal(h.calls.some(call => call.operation === 'activate' && call.execution === 'cold'), false)
+
+  const checkedAtClose = new Set<string>()
+  for (const id of ['active', 'cold']) {
+    const boundary = h.host.boundaryForExecution(id)!
+    const read = boundary.readManagedParticipantState.bind(boundary)
+    boundary.readManagedParticipantState = async (...args) => {
+      checkedAtClose.add(id)
+      return read(...args)
+    }
+  }
+  await h.host.close()
+  assert.equal(parkCalls, outcomes.length)
+  assert.deepEqual([...checkedAtClose].sort(), ['active', 'cold'])
+  for (const id of checkedAtClose) {
+    const retained = h.host.lookupExecution(id)!
+    assert.equal(retained.phase, 'suspended')
+    assert.equal(retained.closedNativeCustodies[retained.nativeCustodyId!]!.nativeThreadId, retained.nativeThreadId)
+  }
+})
+
 test('pause parks a bound activation before awaiting its suppressed first turn', async () => {
   let paused = false
   const h = await harness(async callback => callback(), async callback => callback(), () => paused)
