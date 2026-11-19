@@ -14,6 +14,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 from research_core.mission_owner import (  # noqa: E402
     CURRENT_MISSION_PURPOSE,
+    FINITE_EVIDENCE_MISSION_PURPOSE,
     LEGACY_MISSION_PURPOSE,
     MissionFenceReason,
     MissionOwnerError,
@@ -59,12 +60,21 @@ class MissionOwnerTests(unittest.TestCase):
         self.assertNotIn("Continuation Checkpoint", mission["purpose"]["objective"])
 
         old = {**mission, "purpose": deep_thaw(LEGACY_MISSION_PURPOSE)}
-        for original in (old, mission):
+        predecessor = {**mission, "purpose": deep_thaw(FINITE_EVIDENCE_MISSION_PURPOSE)}
+        for original in (old, predecessor, mission):
             contract = {"purpose": original["purpose"], "execution_policy": original["execution_policy"]}
             self.assertEqual(deep_thaw(successor_mission_contract(contract)), contract)
 
-        revised = deep_thaw(direct_mission_purpose_successor(old))
-        self.assertEqual(revised, {**mission, "control_revision": old["control_revision"] + 1})
+        historical = deep_thaw(direct_mission_purpose_successor(old))
+        self.assertEqual(historical, {**predecessor, "control_revision": old["control_revision"] + 1})
+        revised = deep_thaw(direct_mission_purpose_successor(historical))
+        self.assertEqual(revised, {**mission, "control_revision": historical["control_revision"] + 1})
+        self.assertEqual(revised["purpose"], {
+            **predecessor["purpose"],
+            "objective": predecessor["purpose"]["objective"].replace(
+                "Pursue a correct", "Aim to be the first to produce a correct", 1),
+            "proof_standard": predecessor["purpose"]["proof_standard"].replace("novel, ", "", 1),
+        })
         self.assertIn("Continuation Checkpoint", old["purpose"]["objective"])
         with self.assertRaisesRegex(MissionOwnerError, "already has"):
             direct_mission_purpose_successor(revised)
@@ -73,6 +83,11 @@ class MissionOwnerTests(unittest.TestCase):
         for field in ("objective", "proof_standard", "non_goals"):
             mixed = {**old, "purpose": {**old["purpose"], field: mission["purpose"][field]}}
             with self.subTest(field=field), self.assertRaises(MissionOwnerError):
+                direct_mission_purpose_successor(mixed)
+
+        for before, other in ((predecessor, mission), (mission, predecessor)):
+            mixed = {**before, "purpose": {**before["purpose"], "proof_standard": other["purpose"]["proof_standard"]}}
+            with self.subTest(objective=before["purpose"]["objective"]), self.assertRaises(MissionOwnerError):
                 direct_mission_purpose_successor(mixed)
 
     def test_selected_capabilities_are_exact_and_secretless(self) -> None:

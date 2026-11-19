@@ -235,7 +235,7 @@ class OwnerContentRouteCoverageTests(unittest.TestCase):
 
     def test_defaults_find_one_exact_owner_in_every_root_and_delegated_family(self):
         needles = {
-            "mission": "genuinely correct, novel, self-contained", "branch": "branchneedle",
+            "mission": "genuinely correct, self-contained", "branch": "branchneedle",
             "candidate": "candidateneedle", "context": "contextneedle",
             "strategy": "strategyneedle", "session": self.session_id,
             "capture": "independently-captureneedle", "capture-annotation": "annotationneedle",

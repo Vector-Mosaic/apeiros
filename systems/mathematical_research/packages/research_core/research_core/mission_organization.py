@@ -14,7 +14,7 @@ import re
 from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes
-from .mission_owner import LEGACY_MISSION_PURPOSE, SUCCESSOR_MISSION_OBJECTIVE
+from .mission_owner import FINITE_EVIDENCE_MISSION_PURPOSE, LEGACY_MISSION_PURPOSE
 from .research_model import deep_freeze, deep_thaw
 
 
@@ -28,8 +28,10 @@ ROLE1_MISSION_MANDATE = (
     "Apply the release-bound Role1 instructions."
 )
 _BOOTSTRAP_SUFFIX = "\nCurrent Mission purpose and inherited scientific position remain owned by the shared Mission; apply the release-bound Role1 instructions."
-GENERATED_ROLE1_MANDATES = frozenset(objective + _BOOTSTRAP_SUFFIX for objective in (
-    LEGACY_MISSION_PURPOSE["objective"], SUCCESSOR_MISSION_OBJECTIVE))
+GENERATED_ROLE1_MANDATES = frozenset(
+    purpose["objective"] + _BOOTSTRAP_SUFFIX
+    for purpose in (LEGACY_MISSION_PURPOSE, FINITE_EVIDENCE_MISSION_PURPOSE)
+)
 ORGANIZATION_KINDS = frozenset({"responsibility", "assignment", "participant", "launch", "maintenance_grant"})
 _COMMON = {"schema_version", "mission_id", "record_kind", "record_id"}
 _KEYS = {
