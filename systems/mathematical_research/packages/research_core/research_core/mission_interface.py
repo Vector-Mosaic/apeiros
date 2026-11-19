@@ -94,6 +94,7 @@ from .mission_evidence import (
 )
 from .mission_frontier import (
     PersistedStrategyRevision,
+    PreparedStrategyRevision,
     _prepare_admitted_result_closeout_strategy_revision,
     _stored_strategy,
     commit_branch_revision,
@@ -6198,9 +6199,9 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             },
         )
 
-    def _execute_semantic_strategy(
+    def _prepare_semantic_strategy(
         self, parsed: Mapping[str, Any], authority: Any
-    ) -> Mapping[str, Any]:
+    ) -> tuple[PreparedStrategyRevision, dict[str, tuple[int, str]]]:
         from .executive_orientation import retrieval_handle
 
         semantic_input = parsed["input"]
@@ -6342,6 +6343,15 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             base=current,
             **fields,
         )
+        return prepared, dependencies
+
+    def _execute_semantic_strategy(
+        self, parsed: Mapping[str, Any], authority: Any
+    ) -> Mapping[str, Any]:
+        # Resolve the base and all source heads at one authenticated cut. The
+        # writer independently checks the base and dependencies in its transaction.
+        with self._store.direct_recovery_read_scope():
+            prepared, dependencies = self._prepare_semantic_strategy(parsed, authority)
         outcome = commit_strategy_revision(
             self._store,
             authority=authority,
@@ -6356,8 +6366,8 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         # A semantic no-op keeps the observed base; a write/replay names its
         # own committed Strategy revision in the Store outcome.
         persisted = read_strategy_revision(
-            self._store, mission_id=self._mission_id, strategy_id=str(base["strategy_id"]),
-            revision=outcome.changed_heads[0].revision if outcome.changed_heads else current.revision,
+            self._store, mission_id=self._mission_id, strategy_id=str(prepared.record.document["strategy_id"]),
+            revision=outcome.changed_heads[0].revision if outcome.changed_heads else prepared.expected_head_revision,
         )
         return _semantic_result(
             RECORD_STRATEGY,

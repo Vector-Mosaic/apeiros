@@ -195,6 +195,36 @@ class WorkspaceStoreLocalTrustTests(unittest.TestCase):
         )
         self.assertEqual(boundary_calls, 1)
 
+    def test_batched_capture_origin_lookup_seeks_by_selected_ids(self) -> None:
+        capture_ids = tuple(
+            self.fixture._commit_raw_capture(suffix=f"batched-origin-{index}")
+            for index in range(2)
+        )
+        statements = []
+        with (
+            self.store.direct_recovery_read_scope(),
+            self.store._connection(read_only=True) as connection,
+        ):
+            connection.set_trace_callback(statements.append)
+            try:
+                captures = store_module._validated_raw_capture_reads_from_connection(
+                    connection, project_id=self.store.project_id, capture_ids=capture_ids,
+                )
+            finally:
+                connection.set_trace_callback(None)
+            self.assertEqual(
+                {capture["record"]["capture_id"] for capture in captures.values()}, set(capture_ids),
+            )
+            origin_queries = [
+                sql for sql in statements
+                if "AS capture_id, project_commit_no FROM transition_journal" in sql
+            ]
+            self.assertEqual(len(origin_queries), 1)
+            plan = " ".join(
+                row[3] for row in connection.execute("EXPLAIN QUERY PLAN " + origin_queries[0])
+            )
+            self.assertIn("SEARCH transition_journal USING INDEX transition_journal_capture_id", plan)
+
     def test_capture_origin_index_selects_multiple_blobs_and_artifacts(self) -> None:
         cas = EvidenceCAS(self.store.paths)
         records = tuple(

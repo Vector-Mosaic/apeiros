@@ -401,7 +401,20 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
                 {"bet": "B", "discriminator": "B test."}, {"bet": "C", "discriminator": "C test."},
             ],
         }
-        saved = write("strategy-initial", full)
+        # Every input, including the formal request and reconsideration condition,
+        # must be resolved against the same live read transaction.
+        read_connections = []
+        resolve = interface._resolve_owner_selector
+        def trace_selector(*args, **kwargs):
+            connection = interface._store._direct_recovery_read_connection.get()
+            self.assertIsNotNone(connection)
+            self.assertTrue(connection.in_transaction)
+            read_connections.append(connection)
+            return resolve(*args, **kwargs)
+        with patch.object(interface, "_resolve_owner_selector", side_effect=trace_selector):
+            saved = write("strategy-initial", full)
+        self.assertGreater(len(read_connections), 1)
+        self.assertTrue(all(connection is read_connections[0] for connection in read_connections))
         self.assertEqual(saved["status"], "completed", saved)
         initial = head()
         orientation = interface.participant_orientation(binding=role1)["scientific_inheritance"]["current_strategy"]
@@ -499,6 +512,29 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
         unselected = write("strategy-clear-selected-bets", {**unsafe_full, "selected_bets": []})
         self.assertEqual(unselected["status"], "completed", unselected)
         self.assertFalse(head()["payload"]["selected_bets"])
+
+        # The Context is current during preparation and advances before the write.
+        # An unqualified reference must fail CAS. The exact older revision can
+        # still be selected as historical input in a subsequent operation.
+        historical = h.store.read_context_revision(context_id)["revision"]
+        strategy_before_race = head()
+        source_race_base = f"strategy:{strategy_before_race['strategy_id']}@{strategy_before_race['revision']}"
+        def advance_dependency(*args, **kwargs):
+            self.assertIsNone(interface._store._direct_recovery_read_connection.get())
+            Context().run(h.save_context, role1, context_id=context_id,
+                          purpose="The source has changed.", operation_id="strategy-source-race")
+            return actual_commit(*args, **kwargs)
+        with patch.object(interface._store, "commit_strategy_revision", side_effect=advance_dependency):
+            stale = write("strategy-stale-source", {"base_strategy": source_race_base, "causal_inputs": [
+                {"source": context, "decision_consequence": "Depends on the current source."}]})
+        self.assertEqual(stale["error"]["code"], "mission_operation_state_conflict", stale)
+        self.assertEqual(h.store.read_context_revision(context_id)["revision"], historical + 1)
+        self.assertEqual(head(), strategy_before_race)
+        historical_write = write("strategy-historical-source", {"base_strategy": source_race_base, "causal_inputs": [
+            {"source": {**context, "revision": historical},
+             "decision_consequence": "Depends on the exact earlier source."}]})
+        self.assertEqual(historical_write["status"], "completed", historical_write)
+        self.assertEqual(head()["payload"]["causal_inputs"][0]["source_ref"]["revision"], historical)
 
     @staticmethod
     def _interface(harness):

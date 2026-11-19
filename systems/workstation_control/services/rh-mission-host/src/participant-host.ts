@@ -1164,8 +1164,11 @@ export class ParticipantMissionHost {
         admittedRequestDigest = original.requestDigest
       }
       if (call.tool === 'rh_mission_page' || call.tool === 'rh_mission_research_read_page') {
-        output = await this.pages.read(call.arguments as { handle: string; offset: number }, recipient)
-      } else if (call.tool === 'rh_mission_research_read') {
+        // The content is already one verified page of the original result.
+        const page = await this.pages.read(call.arguments, recipient)
+        return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(page) }] }
+      }
+      if (call.tool === 'rh_mission_research_read') {
         output = await this.bridge.executeParticipantResearchRead(call.arguments, binding, context.signal, { cursor_mac_key: this.state.snapshot().queryCursorKey })
       } else if (call.tool === 'rh_mission_inspect') {
         output = await this.requireTools().inspect(call.arguments, binding)

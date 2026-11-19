@@ -339,8 +339,10 @@ test('participant research and root retrieve deliver attributed page images outs
     const page_images = { schema_version: 'mathematical_research.page_images.v1', items: [{ source_id: 'source.fixture',
       source_sha256: 'a'.repeat(64), page_number: 3, context_id: 'rd1:fixture:page3', mime_type: 'image/png',
       sha256: createHash('sha256').update(Buffer.from(png, 'base64')).digest('hex'), bytes: Buffer.from(png, 'base64').length, data_base64: png }] }
+    const phrase = 'ζ(s) has a "qualified" bound.\n'
+    const sourceText = phrase.repeat(Math.ceil(2 * PARTICIPANT_RESULT_PAGE_BYTES / Buffer.byteLength(phrase)))
     const selected = { mode: 'source_read', source_binding: { project_commit: 42 },
-      items: [{ text: 'qualified context '.repeat(Math.ceil(PARTICIPANT_RESULT_PAGE_BYTES / 18) + 1) }], next_cursor: null }
+      items: [{ text: sourceText }], next_cursor: null }
     h.bridge.executeParticipantResearchRead = async () => ({ schema_version: 'mathematical_research.participant_research_read_result.v1',
       mode: 'retrieve', mission_id: 'mission', participant_id: 'participant-root', execution_id: 'root', native_thread_id: 'thread-root',
       project_commit_cut: 42, result: selected, page_images })
@@ -360,7 +362,29 @@ test('participant research and root retrieve deliver attributed page images outs
       if (caption.type !== 'inputText') throw new Error('missing page attribution')
       assert.equal(JSON.parse(caption.text).page_image.context_id, 'rd1:fixture:page3')
       assert.doesNotMatch(response.contentItems[0]!.text, /data_base64/)
-      assert.notEqual(JSON.parse(response.contentItems[0]!.text).transport, undefined)
+      const first = JSON.parse(response.contentItems[0]!.text)
+      assert.equal(first.transport, 'host_private_json_pages')
+      assert.equal(first.offset, 0)
+      assert.ok(first.total_bytes > 2 * PARTICIPANT_RESULT_PAGE_BYTES)
+      let page = first
+      let metadata = first.content
+      while (!page.complete) {
+        const offset = page.next_offset
+        const continuation = await owner.tool('root', { threadId: 'thread-root', turnId: 'turn', callId: `${tool}-${offset}`,
+          tool: tool === 'rh_mission' ? 'rh_mission_page' : 'rh_mission_research_read_page', namespace: null,
+          arguments: { handle: first.handle, offset } }, context)
+        assert.equal(continuation.success, true)
+        assert.equal(continuation.contentItems.length, 1)
+        page = JSON.parse(continuation.contentItems[0]!.text)
+        assert.equal(page.handle, first.handle)
+        assert.equal(page.offset, offset)
+        assert.equal(page.next_offset - offset, Buffer.byteLength(page.content))
+        assert.ok(page.next_offset > offset)
+        metadata += page.content
+      }
+      assert.equal(Buffer.byteLength(metadata), first.total_bytes)
+      assert.equal(createHash('sha256').update(metadata).digest('hex'), first.payload_sha256)
+      assert.deepEqual(JSON.parse(metadata).result, selected)
     }
   } finally { await h.cleanup() }
 })

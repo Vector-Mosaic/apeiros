@@ -8113,10 +8113,13 @@ def _validated_raw_capture_reads_from_connection(
         for offset in range(0, len(present), 256):
             chunk = present[offset : offset + 256]
             placeholders = ", ".join("?" for _ in chunk)
+            # For multiple IDs SQLite can otherwise scan every Capture commit
+            # through the command-kind index and decode its auxiliary JSON.
             for origin in connection.execute(
                 "SELECT json_extract(auxiliary_writes_json, "
                 "'$[#-1].primary_key.capture_id') AS capture_id, "
                 "project_commit_no FROM transition_journal "
+                "INDEXED BY transition_journal_capture_id "
                 "WHERE command_kind = 'commit_raw_capture' "
                 "AND json_extract(auxiliary_writes_json, "
                 f"'$[#-1].primary_key.capture_id') IN ({placeholders})",
