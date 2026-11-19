@@ -214,6 +214,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     parkManagedParticipant: async () => {
       calls.push({ operation: 'park-native', execution: id })
       assert.equal(bound.has(id), true, 'native park requires materialization in this boundary')
+      live.set(id, { ...live.get(id)!, lifecycle: 'suspended' })
       return { state: 'parked', participant: live.get(id)! }
     },
     retireManagedParticipant: async () => { calls.push({ operation: 'retire', execution: id }); return { state: live.get(id)!.commands.length ? 'retained_execution' : 'retired', participant: live.get(id)!, stopResult: null } },
@@ -499,6 +500,126 @@ test('completed parent cognition does not mark its live or uncollected native he
     assert.equal(await owner.recordNativeCompletion(h.host.lookupExecution('root')!, completed), true)
     assert.equal(h.host.lookupExecution('root')!.phase, 'completed')
   } finally { await h.cleanup() }
+})
+
+test('a held restart recovers legacy terminal work once and resumes only continuing research', async t => {
+  let blocked = true
+  const h = await harness(async action => action(), async action => action(), () => blocked)
+  t.after(() => h.cleanup())
+  await retainClosedSuspendedExecution(h, 'goal')
+  await h.add('turn', 'mission.role1', 'helper', 'assignment-turn')
+  await h.add('continuing', 'mission.role1', 'researcher', 'assignment-continuing')
+  // Earlier Hosts parked even completed cognition. Preserve the exact original
+  // closure and let this Host ask native once whether its retained goal is done.
+  await h.store.update(state => {
+    const previous = state.executions.goal!.lastNativeState!.participant as JsonObject
+    previous.goalStatus = 'complete'
+    previous.latestTurn = { id: 'goal-final', status: 'completed' }
+    const turn = state.executions.turn!
+    state.executions.turn = { ...turn, request: { ...turn.request, mode: 'turn',
+      initialInput: { deliveryId: 'initial-turn', text: 'Check the finite case.' } } }
+  })
+  const goal = h.live.get('goal')!
+  h.live.set('goal', { ...goal, goal: { ...goal.goal!, status: 'complete' },
+    latestTurn: { id: 'goal-final', status: 'completed' } })
+  h.live.set('turn', { ...h.live.get('turn')!, mode: 'turn', goal: null,
+    latestTurn: { id: 'helper-final', status: 'completed' } })
+
+  const reconcile = (host: ParticipantMissionHost, id: string): Promise<void> =>
+    (host as unknown as { reconcileExecution(execution: ParticipantExecutionRecord): Promise<void> })
+      .reconcileExecution(host.lookupExecution(id)!)
+  const count = (operation: string, id: string) => h.calls.filter(call => call.operation === operation && call.execution === id).length
+  await h.host.initialize()
+  for (const id of ['goal', 'turn', 'continuing']) await reconcile(h.host, id)
+  assert.equal((await h.host.pause('operator_stop', 'first-pause')).status, 'stopped')
+  await h.host.close()
+  for (const id of ['goal', 'turn']) {
+    const execution = h.host.lookupExecution(id)!
+    assert.equal(execution.phase, 'completed')
+    assert.equal(count('recover-native', id), 1)
+    assert.equal(count('activate', id), 0)
+    assert.equal(count('stop-native', id), 1)
+    assert.ok(count('stop-calculations', id) >= 1)
+    assert.equal(execution.closedNativeCustodies[execution.nativeCustodyId!]!.nativeThreadId, execution.nativeThreadId)
+  }
+  assert.equal(h.host.lookupExecution('continuing')!.phase, 'suspended')
+
+  const restart = h.createHost()
+  await restart.initialize()
+  for (const id of ['goal', 'turn', 'continuing']) await reconcile(restart, id)
+  assert.equal((await restart.pause('operator_stop', 'second-pause')).status, 'stopped')
+  blocked = false
+  for (const id of ['goal', 'turn', 'continuing']) await reconcile(restart, id)
+  for (const id of ['goal', 'turn']) {
+    assert.equal(restart.lookupExecution(id)!.phase, 'completed')
+    assert.equal(restart.boundaryForExecution(id), null)
+    assert.equal(count('start-native', id), 1)
+    assert.equal(count('activate', id), 0)
+  }
+  assert.equal(restart.lookupExecution('continuing')!.phase, 'running')
+  assert.equal(count('activate', 'continuing'), 1)
+
+  const assignment = h.rows.get('assignment:assignment-turn')!
+  assignment.revision++
+  assignment.document.lifecycle = 'completed'
+  await restart.freshOrganization({ mode: 'list' })
+  await reconcile(restart, 'turn')
+  if (restart.lookupExecution('turn')!.phase !== 'retired') await reconcile(restart, 'turn')
+  assert.equal(restart.lookupExecution('turn')!.phase, 'retired')
+  assert.equal(count('retire', 'turn'), 1)
+  blocked = true
+  await restart.pause('operator_stop', 'fixture-close')
+  await restart.close()
+})
+
+test('live reconciliation closes only drained held completions and joins a concurrent pause', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.add('working', 'mission.role1', 'role1')
+  for (const id of ['held', 'calculating', 'unheld']) {
+    await h.add(id, 'mission.role1', 'researcher', 'assignment-' + id)
+    const actual = h.live.get(id)!
+    h.live.set(id, { ...actual, goal: { ...actual.goal!, status: 'complete' } })
+  }
+  const owner = h.host as unknown as {
+    toolOwners: ParticipantToolOwners
+    reconcileExecution(execution: ParticipantExecutionRecord): Promise<void>
+  }
+  owner.toolOwners.calculationMaterials = async id => id === 'calculating'
+    ? [{ calculation_id: 'ongoing-calculation', state: 'running' }] : []
+  const reconcile = (id: string) => owner.reconcileExecution(h.host.lookupExecution(id)!)
+  await h.host.initialize()
+  for (const id of ['working', 'held', 'calculating', 'unheld']) await reconcile(id)
+  const unheld = h.live.get('unheld')!
+  h.live.set('unheld', { ...unheld, control: { ...unheld.control!, held: false } })
+  for (const id of ['working', 'calculating', 'unheld']) {
+    await reconcile(id)
+    assert.ok(h.host.boundaryForExecution(id))
+  }
+  assert.equal(h.host.lookupExecution('working')!.phase, 'running')
+  assert.equal(h.calls.some(call => call.operation === 'stop-native'), false)
+
+  const boundary = h.host.boundaryForExecution('held')!
+  let enterFence = false
+  let releaseFence!: () => void
+  const fence = new Promise<void>(resolve => { releaseFence = resolve })
+  boundary.waitForFatalBoundaryFence = async () => { enterFence = true; await fence }
+  const releasing = reconcile('held')
+  try {
+    await h.waitFor(() => enterFence)
+    assert.equal(h.host.lookupExecution('held')!.phase, 'completed')
+    const pausing = h.host.pause('operator_stop', 'pause-during-live-release')
+    releaseFence()
+    await releasing
+    assert.equal((await pausing).status, 'stopped')
+  } finally { releaseFence() }
+  const closed = h.host.lookupExecution('held')!
+  assert.equal(closed.phase, 'completed')
+  assert.equal(closed.closedNativeCustodies[closed.nativeCustodyId!]!.nativeThreadId, 'thread-held')
+  assert.equal(h.host.boundaryForExecution('held'), null)
+  assert.deepEqual(h.calls.filter(call => call.execution === 'held' &&
+    ['start-native', 'stop-native', 'activate', 'park-native'].includes(call.operation)).map(call => call.operation), ['start-native', 'stop-native'])
+  await h.host.close()
 })
 
 test('Host schedules interrupted and failed helpers through existing retirement only after active family work settles', async context => {

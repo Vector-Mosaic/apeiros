@@ -160,6 +160,14 @@ function retainedHelperCustodyClosed(execution: ParticipantExecutionRecord): boo
   })
 }
 
+function closedCompletedCustody(execution: ParticipantExecutionRecord): boolean {
+  const closed = execution.nativeCustodyId === null ? undefined : execution.closedNativeCustodies[execution.nativeCustodyId]
+  return execution.phase === 'completed' && !execution.pendingStoppedRecovery && execution.nativeThreadId !== null
+    && closed?.executionId === execution.executionId && closed.nativeThreadId === execution.nativeThreadId
+    && closed.custodyId === execution.nativeCustodyId && retainedHelperCustodyClosed(execution)
+    && nativeOutputCollections(execution).every(isCollectionSettled)
+}
+
 function nativeCompletionHasWork(actual: ManagedParticipantState): boolean {
   const control = actual.control
   if (actual.freshness !== 'fresh' || actual.activeTurnId !== null || actual.pendingOwnerOperations !== 0
@@ -179,6 +187,15 @@ function nativeCompletionHasWork(actual: ManagedParticipantState): boolean {
           && helper.executionId === actual.executionId && helper.control?.custodyId === member.custodyId))) return true
   }
   return helpers.some(nativeCompletionHasWork)
+}
+
+function drainedNativeCompletion(execution: ParticipantExecutionRecord, actual: ManagedParticipantState): boolean {
+  const terminal = actual.mode === 'turn' ? actual.latestTurn?.status === 'completed' : actual.goal?.status === 'complete'
+  const currentHelpers = new Set(actual.internalHelpers?.map(helper => helper.threadId) ?? [])
+  return terminal && !nativeCompletionHasWork(actual)
+    && nativeOutputCollections(execution).every(isCollectionSettled)
+    && Object.values(execution.nativeHelpers ?? {}).every(helper => currentHelpers.has(helper.nativeThreadId)
+      || helper.closedNativeCustodies[helper.nativeCustodyId] !== undefined)
 }
 
 function retainedClosedParkedCustody(execution: ParticipantExecutionRecord): boolean {
@@ -286,6 +303,7 @@ export class ParticipantMissionHost {
   private readonly organization = new Map<string, RecordRead>()
   private readonly inertRecoveries = new Set<string>()
   private readonly starts = new Map<string, Promise<void>>()
+  private readonly completedReleases = new Map<string, Promise<void>>()
   // Current native binding, not a historical thread/custody ID. A pause may
   // park a bound startup before its first turn, but must not address an unbound
   // fresh recovery. Reserve this signal before the first startup await.
@@ -1593,12 +1611,7 @@ export class ParticipantMissionHost {
   }
 
   private async recordNativeCompletion(execution: ParticipantExecutionRecord, actual: ManagedParticipantState): Promise<boolean> {
-    const terminal = actual.mode === 'turn' ? actual.latestTurn?.status === 'completed' : actual.goal?.status === 'complete'
-    const currentHelpers = new Set(actual.internalHelpers?.map(helper => helper.threadId) ?? [])
-    if (!terminal || nativeCompletionHasWork(actual)
-        || nativeOutputCollections(execution).some(collection => !isCollectionSettled(collection))
-        || Object.values(execution.nativeHelpers ?? {}).some(helper => !currentHelpers.has(helper.nativeThreadId)
-          && !helper.closedNativeCustodies[helper.nativeCustodyId])) return false
+    if (!drainedNativeCompletion(execution, actual)) return false
     if (execution.phase !== 'completed') {
       await this.updateExecution(execution.executionId, { phase: 'completed', lastNativeState: operationalNativeReadback(actual) })
       await this.reportExecution(execution, 'stopped')
@@ -1701,9 +1714,14 @@ export class ParticipantMissionHost {
     await this.requireTools().reconcileInput(execution.executionId)
     const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId)
     const nativeOutputs = await this.nativeOutputs.collect(execution.executionId)
+    const held = await boundary.readManagedParticipantState(threadId)
+    const completedBeforePark = held.control?.held === true && drainedNativeCompletion(this.lookupExecution(execution.executionId)!, held)
     const parked = await boundary.parkManagedParticipant(threadId, reason)
     const outcome: JsonObject = { state: parked.state, participant: operationalNativeReadback(parked.participant), calculations, nativeOutputs, pause_operation_id: pauseId }
     const settled = parked.state === 'parked' && calculations.status === 'ready' && nativeOutputs.status === 'ready'
+    // The pause still settles every independent owner. A verified terminal
+    // family has no cognitive work to suspend or later resume.
+    if (settled && completedBeforePark && await this.recordNativeCompletion(this.lookupExecution(execution.executionId)!, parked.participant)) return outcome
     await this.updateExecution(execution.executionId, { phase: settled ? 'suspended' : 'suspending', lastNativeState: outcome })
     if (settled) await this.reportExecution(execution, 'suspended')
     return outcome
@@ -1732,11 +1750,18 @@ export class ParticipantMissionHost {
       if (this.recoveryPreflightFailures.has(execution.executionId)) {
         return this.pauseFailedRecovery(execution, pauseId)
       }
+      await this.completedReleases.get(execution.executionId)
+      execution = this.lookupExecution(execution.executionId)!
       let boundary = this.boundaries.get(execution.executionId)
+      if (!boundary && closedCompletedCustody(execution)) {
+        await this.requireTools().reconcileInput(execution.executionId)
+        const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId, execution.nativeCustodyId!)
+        return { execution_id: execution.executionId, status: calculations.status === 'ready' ? 'closed_completed' : 'pending', calculations }
+      }
       if (!boundary && this.closing && execution.phase === 'suspended') {
         return { execution_id: execution.executionId, status: 'already_closed_native_owner' }
       }
-      if (!boundary && ['dispatch_prepared', 'dispatch_authorized', 'completed'].includes(execution.phase)) {
+      if (!boundary && ['dispatch_prepared', 'dispatch_authorized'].includes(execution.phase)) {
         return { execution_id: execution.executionId, status: 'no_active_execution' }
       }
       if (!boundary && !['retired', 'failed'].includes(execution.phase)) {
@@ -1768,7 +1793,7 @@ export class ParticipantMissionHost {
       return { execution_id: execution.executionId, ...outcome }
     }))
     await this.state.drain()
-    return { status: outcomes.every(item => ['suspended', 'retired', 'failed', 'completed', 'dispatch_prepared', 'dispatch_authorized'].includes(this.lookupExecution(String(item.execution_id))?.phase ?? 'unknown')) ? 'stopped' : 'pending', participants: outcomes }
+    return { status: outcomes.every(item => !('status' in item && item.status === 'pending') && ['suspended', 'retired', 'failed', 'completed', 'dispatch_prepared', 'dispatch_authorized'].includes(this.lookupExecution(String(item.execution_id))?.phase ?? 'unknown')) ? 'stopped' : 'pending', participants: outcomes }
   }
 
   private async pauseFailedRecovery(execution: ParticipantExecutionRecord, pauseId: string): Promise<JsonObject> {
@@ -1895,6 +1920,30 @@ export class ParticipantMissionHost {
     return held
   }
 
+  private releaseHeldCompletion(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<void> {
+    const id = execution.executionId
+    const existing = this.completedReleases.get(id)
+    if (existing) return existing
+    const release = (async () => {
+      // Cold recovery already owns this held Session. Leave a live admission,
+      // a retained calculation, and any independent stopping operation to their owners.
+      const actual = await boundary.readManagedParticipantState(text(execution.nativeThreadId, 'completed native identity'))
+      const current = this.lookupExecution(id)!
+      if (this.boundaries.get(id) !== boundary || current.phase !== 'completed' || !actual.control?.held
+          || actual.threadId !== current.nativeThreadId || actual.executionId !== id || actual.control.custodyId !== current.nativeCustodyId
+          || !drainedNativeCompletion(current, actual) || (await this.requireTools().calculationMaterials(id)).length) return
+      await this.requireTools().reconcileInput(id)
+      await boundary.waitForFatalBoundaryFence()
+      await this.closeNativeExecution(id, boundary)
+      if (this.boundaries.get(id) === boundary) {
+        this.boundaries.delete(id)
+        this.modelPolicyRebindings.delete(id)
+      }
+    })().finally(() => { if (this.completedReleases.get(id) === release) this.completedReleases.delete(id) })
+    this.completedReleases.set(id, release)
+    return release
+  }
+
   private async reconcileExecution(execution: ParticipantExecutionRecord): Promise<void> {
     if (execution.phase === 'dispatch_prepared') {
       if (this.requireControl().blocked()) return
@@ -1905,6 +1954,7 @@ export class ParticipantMissionHost {
     if (disposition !== execution.disposition) await this.updateExecution(execution.executionId, { disposition })
     if (this.recoveryPreflightFailures.has(execution.executionId)) return
     const boundary = this.boundaries.get(execution.executionId)
+    if (!boundary && disposition !== 'stop' && closedCompletedCustody(execution)) return
     if (!boundary && execution.nativeThreadId !== null && (disposition === 'stop' || disposition === 'suspend' || this.requireControl().blocked() || this.stopping)) {
       await this.startExecution(execution, true, true)
       return
@@ -1932,7 +1982,8 @@ export class ParticipantMissionHost {
       return
     }
     if (disposition === 'suspend' || this.requireControl().blocked() || this.stopping) {
-      if (boundary && execution.nativeThreadId !== null && execution.phase !== 'suspended') {
+      if (boundary && execution.nativeThreadId !== null && execution.phase !== 'suspended'
+          && !(execution.phase === 'completed' && execution.lastNativeState?.lifecycle === 'suspended')) {
         await this.parkExecution(execution, boundary, 'operator_stop', await this.executionStopIdentity(execution))
       }
       return
@@ -1957,6 +2008,9 @@ export class ParticipantMissionHost {
       } else if (actual.freshness !== 'fresh' && execution.phase === 'completed') {
         await this.updateExecution(execution.executionId, { phase: 'unknown', lastNativeState: operationalNativeReadback(actual) })
       }
+    } else if (execution.phase === 'completed' && !this.starts.has(execution.executionId)
+        && (execution.lastNativeState?.control as JsonObject | undefined)?.held === true) {
+      await this.releaseHeldCompletion(execution, boundary)
     }
   }
 
