@@ -880,7 +880,45 @@ impl Engine {
         let source = request
             .get("source")
             .ok_or_else(|| Error::new("invalid_request", "source is required"))?;
-        let root = self.source_root(source)?;
+        let root = match self.source_root(source) {
+            Ok(root) => root,
+            Err(err)
+                if err.code == "source_root_unavailable"
+                    && source["corpus"] == "internal"
+                    && source["availability"] == "partial"
+                    && source["metadata"]["source_family"] == "capture_artifacts"
+                    && source["passages"].as_array().is_some_and(Vec::is_empty) =>
+            {
+                // Core has authenticated the identity and custody on the scientific
+                // host. This index can expose that identity before it can extract
+                // the original. A later enrolled extraction uses the same source.
+                let handle = text(&source["metadata"], "capture_handle")?;
+                if handle != text(&source["metadata"], "source_handle")?
+                    || handle != text(&source["original"], "locator")?
+                {
+                    return Err(Error::new("invalid_source", "Capture identity differs"));
+                }
+                let title = text(source, "title")?;
+                let mut partial = source.clone();
+                let gap = "Only the recorded Capture identity is indexed. The original is under Core custody and its root is not enrolled on this Discovery host.";
+                let mut qualifications = source.get("qualifications").cloned().unwrap_or(json!([]));
+                qualifications
+                    .as_array_mut()
+                    .ok_or_else(|| {
+                        Error::new("invalid_source", "Capture qualifications must be an array")
+                    })?
+                    .push(json!(gap));
+                partial["qualifications"] = qualifications;
+                partial["passages"] = json!([{"passage_id":"capture-identity","ordinal":0,
+                    "text":title,"representation":"bibliographic_metadata",
+                    "location":{"capture_handle":handle,"original_sha256":source["original"]["sha256"]},
+                    "extraction_recipe":"captured_metadata","qualifications":[gap]}]);
+                return Ok(
+                    json!({"source":partial,"preparation":"identity_only_unenrolled_original"}),
+                );
+            }
+            Err(err) => return Err(err),
+        };
         let output = &self.sources.as_ref().unwrap().output_root;
         let prepared = ingest::prepare_original(
             root,
@@ -909,7 +947,7 @@ pub fn usage() -> Value {
         "operations":{"status":{},"prewarm":{"authority":"administrative endpoint or explicit startup flag","effects":"Prepare disposable signatures and request opportunistic exact-model residency; no scientific/index write","outcome":"warm or explicitly deferred; pressure owner retains release/resume"},"ingest_source":{"source":"immutable source manifest with source-linked passages"},
             "put_embeddings":{"recipe_id":"exact local recipe","items":"[{text_sha256,vector}]"},
             "embed_pending":{"recipe_id":"exact configured recipe","batch_size":"actual fitting inference batch; legacy all-retained scope","population_continues":"optional true on a finite private admin socket sequence; after actual inference this preserves productive residency across commits until its final batch, error, or connection close"},
-            "population_prepare":{"population_id":"explicit finite computation identity","index_id":"exact index","snapshot":"fixed generation","scope":"external_latest_representations|internal_latest_complete_representations (explicit; internal retains distinct scientific revisions and is not per-caller read authorization)","recipe_id":"exact recipe","dimensions":"exact dimensions","scan_batch_size":"bounded resumable enumeration chunk"},
+            "population_prepare":{"population_id":"explicit finite computation identity","index_id":"exact index","snapshot":"fixed generation","scope":"external_latest_representations|internal_latest_complete_representations|internal_mission_retained; the latter requires project_id, mission_id, root_identity, project_commit_cut and exact declaration generation, and includes raw and structured mathematics","recipe_id":"exact recipe","dimensions":"exact dimensions","scan_batch_size":"bounded resumable enumeration chunk"},
             "population_status":{"population_id":"exact finite population"},
             "population_embed":{"population_id":"prepared population","batch_size":"measured useful same-recipe batch"},
             "set_source_state":{"source_id":"identity","availability":"available|partial|unavailable|quarantined|disposed","notices":"identified relation array"},

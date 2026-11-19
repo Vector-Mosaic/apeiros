@@ -53,6 +53,8 @@ reader's `usage` for its available modes and `discovery_status` for source cover
 For recent internal work, compare your `project_commit_cut` with the
 `indexed_project_commit` declared for your Mission and Store root. If the feed lags, Mission search and
 exact Mission Store reads can reach work newer than the Discovery watermark.
+Text and vector coverage advance independently. A vector result's selected
+indexed and embedded passage counts show how much of that scope had vectors.
 Choose text, vector or both according to the mathematical need and expected
 usefulness, in any order. Text is the inference-free default when matching is
 omitted, not a mandatory first step; neither route must be used on every inquiry.

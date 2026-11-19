@@ -114,3 +114,20 @@ CREATE TABLE IF NOT EXISTS embedding_population_items (
  PRIMARY KEY(population_id,text_sha256)
 );
 CREATE INDEX IF NOT EXISTS population_queue ON embedding_population_items(population_id,done,text_bytes,text_sha256);
+
+-- Only finite root-bound populations have this binding. Earlier scopes retain
+-- their existing identities, serialized records, and scheduler checkpoints.
+CREATE TABLE IF NOT EXISTS embedding_mission_populations (
+ population_id TEXT PRIMARY KEY REFERENCES embedding_populations(population_id),
+ index_id TEXT NOT NULL, project_id TEXT NOT NULL, mission_id TEXT NOT NULL, root_identity TEXT NOT NULL,
+ project_commit_cut INTEGER NOT NULL CHECK(project_commit_cut>=0),
+ base_generation INTEGER NOT NULL, base_commit INTEGER NOT NULL,
+ withdrawn_texts INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS embedding_population_root ON embedding_mission_populations(index_id,project_id,mission_id,root_identity,project_commit_cut);
+-- Important for routine incremental cohorts: seek newly ingested internal
+-- sources and changed custody records without visiting historical passage text.
+CREATE INDEX IF NOT EXISTS internal_source_generation ON sources(mission_id,generation) WHERE corpus='internal';
+CREATE INDEX IF NOT EXISTS source_state_changes ON source_state(generation,source_id);
+CREATE INDEX IF NOT EXISTS mission_population_pending ON embedding_populations(recipe_id,dimensions,snapshot,population_id)
+ WHERE scope='internal_mission_retained' AND phase!='complete';

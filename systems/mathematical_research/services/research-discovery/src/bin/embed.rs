@@ -1,7 +1,9 @@
 //! Resumable, fixed-population embedding driver. The index owns durable work;
 //! this small sidecar only remembers scheduling measurements between invocations.
 use rh_research_discovery::embeddings::EmbeddingConfig;
-use rh_research_discovery::population::{EXTERNAL_SCOPE, INTERNAL_SCOPE};
+use rh_research_discovery::population::{
+    EXTERNAL_SCOPE, INTERNAL_SCOPE, MISSION_SCOPE, MissionCut, MissionRoot,
+};
 use rh_research_discovery::{Engine, Error, Result, STOP_REQUESTED, request_error, sha256};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,11 +42,17 @@ struct Identity {
     dimensions: usize,
     snapshot: u64,
     scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mission: Option<MissionCut>,
 }
 impl Identity {
     fn request(&self, operation: &str) -> Value {
-        json!({"operation":operation,"index_id":self.index_id,"population_id":self.population_id,
-            "recipe_id":self.recipe_id,"dimensions":self.dimensions,"snapshot":self.snapshot,"scope":self.scope})
+        let mut request = json!({"operation":operation,"index_id":self.index_id,"population_id":self.population_id,
+            "recipe_id":self.recipe_id,"dimensions":self.dimensions,"snapshot":self.snapshot,"scope":self.scope});
+        if let Some(mission) = &self.mission {
+            mission.fields(&mut request);
+        }
+        request
     }
     fn check(&self, response: &Value) -> Result<()> {
         for (key, expected) in [
@@ -59,6 +67,18 @@ impl Identity {
                 return Err(Error::new(
                     "population_identity_mismatch",
                     "Population response differs from the exact requested identity",
+                ));
+            }
+        }
+        if let Some(mission) = &self.mission {
+            if serde_json::from_value::<MissionCut>(response.clone())
+                .ok()
+                .as_ref()
+                != Some(mission)
+            {
+                return Err(Error::new(
+                    "population_identity_mismatch",
+                    "Population response differs from its selected Mission, physical root or scientific cut",
                 ));
             }
         }
@@ -516,7 +536,12 @@ fn display(value: &Value, json_output: bool) -> Result<()> {
     Ok(())
 }
 
+struct RecipePin {
+    id: String,
+    dimensions: usize,
+}
 struct Options {
+    expected_recipe: Option<RecipePin>,
     database: PathBuf,
     config: Option<PathBuf>,
     log: Option<PathBuf>,
@@ -524,6 +549,9 @@ struct Options {
     index: String,
     snapshot: u64,
     scope: String,
+    mission_root: Option<MissionRoot>,
+    mission_cut: Option<i64>,
+    selection: bool,
     prepare_only: bool,
     status: bool,
     scan_batch: u64,
@@ -535,7 +563,7 @@ fn options(args: &[String]) -> Result<Options> {
     let mut i = 0;
     while i < args.len() {
         let key = args[i].as_str();
-        let flag = matches!(key, "--prepare-only" | "--status");
+        let flag = matches!(key, "--prepare-only" | "--status" | "--upkeep-selection");
         if !matches!(
             key,
             "--database"
@@ -550,6 +578,13 @@ fn options(args: &[String]) -> Result<Options> {
                 | "--format"
                 | "--prepare-only"
                 | "--status"
+                | "--upkeep-selection"
+                | "--project-id"
+                | "--mission-id"
+                | "--root-identity"
+                | "--project-commit-cut"
+                | "--expected-recipe-id"
+                | "--expected-dimensions"
         ) {
             return Err(invalid("Unknown option; use --help"));
         }
@@ -600,30 +635,114 @@ fn options(args: &[String]) -> Result<Options> {
         .get("--scope")
         .map(String::as_str)
         .unwrap_or(EXTERNAL_SCOPE);
-    if !matches!(scope, EXTERNAL_SCOPE | INTERNAL_SCOPE) {
+    if !matches!(scope, EXTERNAL_SCOPE | INTERNAL_SCOPE | MISSION_SCOPE) {
+        return Err(invalid("Unsupported --scope"));
+    }
+    let selection = values.contains_key("--upkeep-selection");
+    let root_keys = [
+        "--project-id",
+        "--mission-id",
+        "--root-identity",
+        "--project-commit-cut",
+    ];
+    if scope != MISSION_SCOPE
+        && (selection || root_keys.iter().any(|key| values.contains_key(*key)))
+    {
         return Err(invalid(
-            "--scope must select external_latest_representations or internal_latest_complete_representations",
+            "Mission root and cut options require --scope internal_mission_retained",
         ));
     }
+    if selection
+        && [
+            "--population-id",
+            "--snapshot",
+            "--project-commit-cut",
+            "--log",
+            "--prepare-only",
+            "--status",
+            "--max-batches",
+            "--scan-batch-size",
+        ]
+        .iter()
+        .any(|k| values.contains_key(*k))
+    {
+        return Err(invalid(
+            "--upkeep-selection reads the next declared cut; it cannot select a fixed population or start work",
+        ));
+    }
+    let mission_root = if scope == MISSION_SCOPE {
+        Some(MissionRoot {
+            project_id: required("--project-id")?,
+            mission_id: required("--mission-id")?,
+            root_identity: required("--root-identity")?,
+        })
+    } else {
+        None
+    };
+    let mission_cut = if scope == MISSION_SCOPE && !selection {
+        Some(
+            required("--project-commit-cut")?
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| invalid("--project-commit-cut must be a nonnegative integer"))?,
+        )
+    } else {
+        None
+    };
+    let expected_recipe = match (
+        values.get("--expected-recipe-id"),
+        values.get("--expected-dimensions"),
+    ) {
+        (None, None) => None,
+        (Some(id), Some(dimensions)) if !id.trim().is_empty() => {
+            let dimensions = dimensions
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0 && i64::try_from(*n).is_ok())
+                .ok_or_else(|| invalid("--expected-dimensions must be a positive integer"))?;
+            Some(RecipePin {
+                id: id.clone(),
+                dimensions,
+            })
+        }
+        _ => {
+            return Err(invalid(
+                "--expected-recipe-id and --expected-dimensions must be supplied together",
+            ));
+        }
+    };
     Ok(Options {
+        expected_recipe,
         database: path("--database")?,
         config: if status && !values.contains_key("--embedding-config") {
             None
         } else {
             Some(path("--embedding-config")?)
         },
-        log: if status && !values.contains_key("--log") {
+        log: if selection || (status && !values.contains_key("--log")) {
             None
         } else {
             Some(path("--log")?)
         },
-        population: required("--population-id")?,
+        population: if selection {
+            String::new()
+        } else {
+            required("--population-id")?
+        },
         index: required("--index-id")?,
-        snapshot: required("--snapshot")?
-            .parse::<u64>()
-            .ok()
-            .filter(|n| *n <= i64::MAX as u64)
-            .ok_or_else(|| invalid("--snapshot must be a nonnegative integer"))?,
+        snapshot: if selection {
+            0
+        } else {
+            required("--snapshot")?
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n <= i64::MAX as u64)
+                .ok_or_else(|| invalid("--snapshot must be a nonnegative integer"))?
+        },
+        mission_root,
+        mission_cut,
+        selection,
         scope: scope.into(),
         prepare_only: values.contains_key("--prepare-only"),
         status,
@@ -641,8 +760,11 @@ fn options(args: &[String]) -> Result<Options> {
 }
 fn usage() -> Value {
     json!({"purpose":"Durably populate one explicitly scoped fixed discovery generation using the exact configured embedding recipe.",
-        "syntax":"rh-discovery-embed --database ABS --embedding-config ABS --population-id ID --index-id ID --snapshot N --log ABS [--scope external_latest_representations|internal_latest_complete_representations] [--prepare-only | --status] [--scan-batch-size N] [--max-batches N] [--format text|json]",
+        "syntax":"rh-discovery-embed --database ABS --embedding-config ABS --population-id ID --index-id ID --snapshot N --log ABS [--scope external_latest_representations|internal_latest_complete_representations|internal_mission_retained] [--project-id ID --mission-id ID --root-identity ID --project-commit-cut N] [--prepare-only | --status] [--scan-batch-size N] [--max-batches N] [--format text|json]",
+        "upkeep_selection":"rh-discovery-embed --upkeep-selection --database ABS --embedding-config ABS --index-id ID --scope internal_mission_retained --project-id ID --mission-id ID --root-identity ID --format json. Read-only. Resume an existing finite cohort first, otherwise return the latest completed feed declaration and deterministic population ID.",
+        "recipe_precondition":"Optional pair for every mode: --expected-recipe-id ID --expected-dimensions N. With a configuration, both must match the loaded numerical configuration before any sidecar, index write or model process. Status also checks the stored population. Omit both for the existing invocation behavior.",
         "default_scope":EXTERNAL_SCOPE,"scopes":{
+            MISSION_SCOPE:"All usable retained mathematical source texts of one completed scientific feed, including captures and published revisions. Only missing vectors require work. Exact project, Mission, physical root, cut and declaration generation are mandatory.",
             EXTERNAL_SCOPE:"Latest extraction of each exact acquired external original/version at the pinned index generation.",
             INTERNAL_SCOPE:"All admitted complete internal v2/v3 projections, latest usable extraction per immutable scientific revision at the pinned index generation. Retained revisions remain distinct; not a per-caller read authorization or current-head-only selection."
         },"progress":"Every completed preparation or inference batch is committed by the index, then appended to the protected JSONL log.",
@@ -653,10 +775,54 @@ fn usage() -> Value {
         "effects":"Writes only selected derived index, private computation checkpoint/lock and requested log; never Mission state or scientific admission."})
 }
 fn work(options: Options) -> Result<i32> {
+    let config: Option<EmbeddingConfig> = options
+        .config
+        .as_ref()
+        .map(|path| -> Result<EmbeddingConfig> { Ok(serde_json::from_reader(File::open(path)?)?) })
+        .transpose()?;
+    if let (Some(pin), Some(config)) = (&options.expected_recipe, &config) {
+        if config.recipe_id != pin.id || config.dimensions != pin.dimensions {
+            return Err(Error::new(
+                "embedding_recipe_mismatch",
+                "Loaded embedding configuration differs from the required recipe or dimensions",
+            ));
+        }
+    }
     let database = fs::canonicalize(&options.database)?;
+    if options.selection {
+        let config = config.as_ref().unwrap();
+        let engine = Engine::open(&database, false)?;
+        let result = engine.mission_vector_selection(
+            &options.index,
+            options.mission_root.as_ref().unwrap(),
+            &config.recipe_id,
+            config.dimensions,
+        )?;
+        if options.json_output {
+            println!("{}", result);
+        } else {
+            println!(
+                "{} at scientific cut {} (index generation {})",
+                result["state"], result["project_commit_cut"], result["snapshot_generation"]
+            );
+        }
+        return Ok(0);
+    }
+    let mission =
+        options
+            .mission_cut
+            .zip(options.mission_root)
+            .map(|(project_commit_cut, root)| MissionCut {
+                root,
+                project_commit_cut,
+            });
     if options.status {
         let mut engine = Engine::open(&database, false)?;
-        let status=engine.execute(json!({"operation":"population_status","index_id":options.index,"population_id":options.population,"snapshot":options.snapshot}))?;
+        let mut request = json!({"operation":"population_status","index_id":options.index,"population_id":options.population,"snapshot":options.snapshot,"scope":options.scope});
+        if let Some(cut) = &mission {
+            cut.fields(&mut request);
+        }
+        let status = engine.execute(request)?;
         if status["index_id"] != options.index
             || status["population_id"] != options.population
             || status["snapshot"] != options.snapshot
@@ -667,8 +833,15 @@ fn work(options: Options) -> Result<i32> {
                 "Population differs from the requested index, snapshot or scope",
             ));
         }
-        if let Some(path) = &options.config {
-            let config: EmbeddingConfig = serde_json::from_reader(File::open(path)?)?;
+        if let Some(pin) = &options.expected_recipe {
+            if status["recipe_id"] != pin.id || status["dimensions"] != pin.dimensions {
+                return Err(Error::new(
+                    "embedding_recipe_mismatch",
+                    "Stored population differs from the required recipe or dimensions",
+                ));
+            }
+        }
+        if let Some(config) = &config {
             if status["recipe_id"] != config.recipe_id || status["dimensions"] != config.dimensions
             {
                 return Err(Error::new(
@@ -680,8 +853,7 @@ fn work(options: Options) -> Result<i32> {
         display(&status, options.json_output)?;
         return Ok(0);
     }
-    let config: EmbeddingConfig =
-        serde_json::from_reader(File::open(options.config.as_ref().unwrap())?)?;
+    let config = config.unwrap();
     let identity = Identity {
         index_id: options.index,
         population_id: options.population,
@@ -689,6 +861,7 @@ fn work(options: Options) -> Result<i32> {
         dimensions: config.dimensions,
         snapshot: options.snapshot,
         scope: options.scope,
+        mission,
     };
     let mut files = Files::open(
         &database,
@@ -735,6 +908,10 @@ fn work(options: Options) -> Result<i32> {
             files.event(json!({"event":"prepared","population":population}))?;
             return Ok(0);
         }
+        if population["phase"] == "complete" {
+            files.event(json!({"event":"complete","population":population}))?;
+            return Ok(0);
+        }
         let _work = rh_research_discovery::embeddings::ProductiveOperation::begin(
             engine.shared_embedding_process(),
         )?;
@@ -760,6 +937,13 @@ fn work(options: Options) -> Result<i32> {
             match engine.execute(request) {
                 Ok(response) => {
                     identity.check(&response)?;
+                    if response.get("scope_reconciled").is_some() {
+                        files.event(
+                            json!({"event":"population_reconciled","population":response}),
+                        )?;
+                        population = response;
+                        continue;
+                    }
                     let elapsed = started.elapsed().as_secs_f64();
                     let completed = number(&response, "completed");
                     if completed == 0 && response["phase"] != "complete" {
@@ -883,6 +1067,7 @@ mod tests {
             dimensions: 4,
             snapshot: 7,
             scope: EXTERNAL_SCOPE.into(),
+            mission: None,
         }
     }
     #[test]

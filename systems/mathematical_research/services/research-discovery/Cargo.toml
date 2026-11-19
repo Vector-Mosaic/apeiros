@@ -38,6 +38,10 @@ name = "rh-discovery-embed"
 path = "src/bin/embed.rs"
 
 [[bin]]
+name = "rh-discovery-upkeep"
+path = "src/bin/upkeep.rs"
+
+[[bin]]
 name = "rh-discovery-qualify-retrieval"
 path = "src/bin/qualify_retrieval.rs"
 

@@ -197,3 +197,356 @@ for line in sys.stdin:
         2
     );
 }
+
+fn mission_root() -> rh_research_discovery::population::MissionRoot {
+    rh_research_discovery::population::MissionRoot {
+        project_id: "project".into(),
+        mission_id: "mission".into(),
+        root_identity: "root".into(),
+    }
+}
+
+fn declare(f: &mut Fixture, cut: i64) -> Value {
+    let root = mission_root();
+    let key = sha256(br#"{"mission_id":"mission","project_id":"project","root_identity":"root"}"#);
+    let result=f.engine.execute(json!({"operation":"set_coverage","scope":format!("internal:{key}"),
+        "coverage":{"corpus":"internal","project_id":root.project_id,"mission_id":root.mission_id,"root_identity":root.root_identity,"indexed_project_commit":cut}})).unwrap();
+    let selection = f
+        .engine
+        .mission_vector_selection(
+            result["index_id"].as_str().unwrap(),
+            &root,
+            "mission-recipe",
+            2,
+        )
+        .unwrap();
+    assert_eq!(selection["state"], "ready");
+    selection
+}
+
+fn mission_request(selection: &Value, op: &str) -> Value {
+    let mut request = selection.clone();
+    request["operation"] = json!(op);
+    request["snapshot"] = request["snapshot_generation"].clone();
+    request["scan_batch_size"] = json!(1);
+    request["batch_size"] = json!(10);
+    request
+}
+
+fn vector(f: &mut Fixture, body: &str) {
+    f.engine
+        .execute(
+            json!({"operation":"put_embeddings","recipe_id":"mission-recipe","dimensions":2,
+        "items":[{"text_sha256":sha256(body.as_bytes()),"vector":[1.,0.]}]}),
+        )
+        .unwrap();
+}
+
+#[test]
+fn mission_population_freezes_one_declared_root_including_raw_and_published_text() {
+    let mut f = Fixture::new();
+    let mut raw = internal(1, "first raw argument", false);
+    raw["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("discovery_extraction");
+    raw["metadata"]["source_handle"] = json!("capture-artifact:document#1");
+    raw["passages"][0]["representation"] = json!("captured_text");
+    f.ingest(raw);
+    let mut published = internal(2, "published mathematical statement", true);
+    published["metadata"]["source_handle"] = json!("published-claim:intermediate@2");
+    f.ingest(published);
+    f.ingest(internal(3, "already known", true));
+    vector(&mut f, "already known");
+    let mut foreign = internal(4, "foreign root", true);
+    foreign["metadata"]["root_identity"] = json!("other");
+    f.ingest(foreign);
+    let mut external = internal(5, "unrelated external", true);
+    external["corpus"] = json!("external");
+    f.ingest(external);
+    f.ingest(internal(20, "future scientific cut", true));
+    let selected = declare(&mut f, 10);
+    let id = selected["population_id"].as_str().unwrap().to_owned();
+    let mut prepare = mission_request(&selected, "population_prepare");
+    prepare["source_ids"] = json!(["caller-cannot-narrow-the-declared-population"]);
+    assert_eq!(
+        f.engine.execute(prepare.clone()).unwrap()["phase"],
+        "preparing"
+    );
+    f.ingest(internal(11, "new incoming argument", true));
+    let prior = declare(&mut f, 12);
+    assert_eq!(prior["resume"], true);
+    assert_eq!(prior["population_id"], id);
+    let mut wrong = prepare.clone();
+    wrong["root_identity"] = json!("other");
+    assert_eq!(
+        f.engine.execute(wrong).unwrap_err().code,
+        "population_binding_mismatch"
+    );
+    let mut future = prepare.clone();
+    future["project_commit_cut"] = json!(12);
+    assert_eq!(
+        f.engine.execute(future).unwrap_err().code,
+        "population_binding_mismatch"
+    );
+    let mut engine = Engine::open(&f.root.join("index.sqlite"), true).unwrap();
+    while engine.execute(prepare.clone()).unwrap()["phase"] == "preparing" {}
+    assert_eq!(
+        target_texts(&f.root, &id),
+        vec!["first raw argument", "published mathematical statement"]
+    );
+    let mut bad = mission_request(&selected, "population_status");
+    bad["project_id"] = json!("unrelated");
+    assert_eq!(
+        engine.execute(bad).unwrap_err().code,
+        "population_binding_mismatch"
+    );
+    // A concurrent exact vector avoids inference. Other roots and future inputs
+    // remain pending even after this cohort completes.
+    vector(&mut f, "first raw argument");
+    vector(&mut f, "published mathematical statement");
+    let embed = mission_request(&selected, "population_embed");
+    let result = engine.execute(embed).unwrap();
+    assert_eq!(result["phase"], "complete");
+    assert_eq!(result["scope_reconciled"]["reused"], 2);
+    let later = engine
+        .mission_vector_selection(
+            selected["index_id"].as_str().unwrap(),
+            &mission_root(),
+            "mission-recipe",
+            2,
+        )
+        .unwrap();
+    assert_eq!(later["project_commit_cut"], 12);
+    assert_eq!(later["resume"], false);
+    let db = Db::open(&f.root.join("index.sqlite"), false).unwrap();
+    for body in [
+        "unrelated external",
+        "foreign root",
+        "future scientific cut",
+        "new incoming argument",
+    ] {
+        assert_eq!(db.scalar("SELECT COUNT(*) FROM embedding_pending WHERE recipe_id='mission-recipe' AND text_sha256=?",&[sha256(body.as_bytes()).into()]).unwrap(),1);
+    }
+}
+
+#[test]
+fn mission_population_withdraws_newly_restricted_text_without_blocking_other_work() {
+    let mut f = Fixture::new();
+    f.ingest(internal(1, "same", true));
+    f.ingest(internal(2, "same", true));
+    f.ingest(internal(3, "revoked", true));
+    let selected = declare(&mut f, 4);
+    let mut prepare = mission_request(&selected, "population_prepare");
+    prepare["scan_batch_size"] = json!(100);
+    assert_eq!(f.engine.execute(prepare).unwrap()["target_texts"], 2);
+    for source in ["internal-revision-1", "internal-revision-3"] {
+        f.engine.execute(json!({"operation":"set_source_state","source_id":source,"availability":"quarantined","notices":[]})).unwrap();
+    }
+    let mut embed = mission_request(&selected, "population_embed");
+    embed["batch_size"] = json!(10);
+    let reassigned = f.engine.execute(embed.clone()).unwrap();
+    assert_eq!(reassigned["scope_reconciled"]["replaced_occurrences"], 1);
+    assert_eq!(reassigned["withdrawn_texts"], 1);
+    assert_eq!(reassigned["remaining_texts"], 1);
+    vector(&mut f, "same");
+    let result = f.engine.execute(embed).unwrap();
+    assert_eq!(result["phase"], "complete");
+    let db = Db::open(&f.root.join("index.sqlite"), false).unwrap();
+    assert_eq!(
+        db.scalar(
+            "SELECT COUNT(*) FROM vectors WHERE text_sha256=?",
+            &[sha256(b"revoked").into()]
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn mission_native_cli_keeps_cut_across_signal_then_selects_incremental_sources() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let mut f = Fixture::new();
+    f.ingest(internal(1, "first known root argument", true));
+    f.ingest(internal(2, "second longer root argument", true));
+    f.ingest(internal(3, "reinstated earlier witness", true));
+    f.engine.execute(json!({"operation":"set_source_state","source_id":"internal-revision-3","availability":"quarantined","notices":[]})).unwrap();
+    f.ingest(internal(
+        20,
+        "source already indexed but initially beyond scientific cut",
+        true,
+    ));
+    let declared = declare(&mut f, 10);
+    let runtime = f.root.join("runtime.py");
+    fs::write(&runtime,r#"import json,sys,time,pathlib
+for line in sys.stdin:
+ r=json.loads(line);n=len(r.get('texts',[]));out={'id':r['id'],'status':'ok','recipe_id':'mission-recipe','dimensions':2}
+ if r['operation']=='embed':
+  if not pathlib.Path('first-dispatch').exists():
+   pathlib.Path('first-dispatch').touch();time.sleep(0.3)
+  out.update(vectors=[[1.,0.] for _ in range(n)],truncated=[False]*n,token_counts=[3]*n,metrics={'input_tokens':3*n,'padded_tokens':3*n,'inference_seconds':0.01})
+ print(json.dumps(out),flush=True)
+"#).unwrap();
+    let config = f.root.join("runtime.json");
+    let db = f.root.join("index.sqlite");
+    let log = f.root.join("vector-log.jsonl");
+    fs::write(&config,serde_json::to_vec(&json!({"argv":["/usr/bin/python3",runtime],"cwd":f.root,"recipe_id":"mission-recipe","dimensions":2})).unwrap()).unwrap();
+    let common = [
+        "--database",
+        db.to_str().unwrap(),
+        "--embedding-config",
+        config.to_str().unwrap(),
+        "--expected-recipe-id",
+        "mission-recipe",
+        "--expected-dimensions",
+        "2",
+        "--index-id",
+        declared["index_id"].as_str().unwrap(),
+        "--scope",
+        "internal_mission_retained",
+        "--project-id",
+        "project",
+        "--mission-id",
+        "mission",
+        "--root-identity",
+        "root",
+        "--format",
+        "json",
+    ];
+    let exe = env!("CARGO_BIN_EXE_rh-discovery-embed");
+    let invoke = |extra: &[&str]| -> Value {
+        let out = Command::new(exe).args(common).args(extra).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(
+            out.stdout
+                .split(|b| *b == b'\n')
+                .filter(|line| !line.is_empty())
+                .last()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let sel = invoke(&["--upkeep-selection"]);
+    assert_eq!(sel, declared);
+    let pop = sel["population_id"].as_str().unwrap();
+    let generation = sel["snapshot_generation"].to_string();
+    let fixed = [
+        "--population-id",
+        pop,
+        "--snapshot",
+        &generation,
+        "--project-commit-cut",
+        "10",
+        "--log",
+        log.to_str().unwrap(),
+    ];
+    // These mismatches must fail before a fixed invocation can open its
+    // sidecar, create a population, or start a numerical process.
+    for (flag, bad_value) in [
+        ("--expected-recipe-id", "other-recipe"),
+        ("--expected-dimensions", "3"),
+    ] {
+        let mut bad = common;
+        let position = bad.iter().position(|v| *v == flag).unwrap();
+        bad[position + 1] = bad_value;
+        for mode in [vec!["--upkeep-selection"], fixed.to_vec()] {
+            let out = Command::new(exe).args(bad).args(mode).output().unwrap();
+            assert!(!out.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"]["code"],
+                "embedding_recipe_mismatch"
+            );
+            assert!(!log.exists());
+        }
+    }
+    let mut prepare = fixed.to_vec();
+    prepare.push("--prepare-only");
+    assert_eq!(invoke(&prepare)["population"]["target_texts"], 2);
+    let mut child = Command::new(exe)
+        .args(common)
+        .args(fixed)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !f.root.join("first-dispatch").exists() {
+        if let Some(code) = child.try_wait().unwrap() {
+            panic!(
+                "Premature driver exit {code}: {:?}",
+                child.wait_with_output().unwrap().stderr
+            );
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "Timed out waiting for the fixture's first inference"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    unsafe {
+        assert_eq!(libc::kill(child.id() as i32, libc::SIGTERM), 0);
+    }
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    f.engine.execute(json!({"operation":"set_source_state","source_id":"internal-revision-3","availability":"available","notices":[]})).unwrap();
+    f.ingest(internal(21, "genuinely newer argument", true));
+    assert_eq!(declare(&mut f, 21)["population_id"], pop);
+    let mut status = fixed.to_vec();
+    status.push("--status");
+    assert!(invoke(&status)["remaining_texts"].as_i64().unwrap() > 0);
+    assert_eq!(invoke(&fixed)["population"]["phase"], "complete");
+    let next = invoke(&["--upkeep-selection"]);
+    assert_eq!(next["project_commit_cut"], 21);
+    let n = next["snapshot_generation"].to_string();
+    let next_id = next["population_id"].as_str().unwrap();
+    let second_log = f.root.join("second-log.jsonl");
+    let fixed = [
+        "--population-id",
+        next_id,
+        "--snapshot",
+        &n,
+        "--project-commit-cut",
+        "21",
+        "--log",
+        second_log.to_str().unwrap(),
+    ];
+    let mut prepare = fixed.to_vec();
+    prepare.push("--prepare-only");
+    assert_eq!(invoke(&prepare)["population"]["target_texts"], 3);
+    assert_eq!(
+        target_texts(&f.root, next_id),
+        vec![
+            "genuinely newer argument",
+            "reinstated earlier witness",
+            "source already indexed but initially beyond scientific cut"
+        ]
+    );
+    assert_eq!(invoke(&fixed)["population"]["phase"], "complete");
+    assert_eq!(invoke(&["--upkeep-selection"])["state"], "up_to_date");
+    // A changed protected config must be refused even after the population
+    // is complete and the passive selector would otherwise report idle.
+    let mut changed: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    changed["recipe_id"] = json!("unexpected-after-selection");
+    fs::write(&config, serde_json::to_vec(&changed).unwrap()).unwrap();
+    for mode in [vec!["--upkeep-selection"], status] {
+        let out = Command::new(exe).args(common).args(mode).output().unwrap();
+        assert!(!out.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"]["code"],
+            "embedding_recipe_mismatch"
+        );
+    }
+    let db = Db::open(&db, false).unwrap();
+    assert_eq!(
+        db.scalar(
+            "SELECT base_generation FROM embedding_mission_populations WHERE population_id=?",
+            &[next_id.into()]
+        )
+        .unwrap(),
+        sel["snapshot_generation"].as_i64().unwrap()
+    );
+}

@@ -218,6 +218,25 @@ impl Selection {
     }
 }
 
+/// Use the reader's retained-source, extraction and passage-fidelity selection
+/// when enumerating finite internal vector work.
+pub(crate) fn retained_passage_predicate(
+    engine: &Engine,
+    request: &Value,
+) -> Result<(String, Vec<Cell>)> {
+    let selection = Selection::new(engine, request)?;
+    let predicate = format!(
+        "({}) AND {} AND (SELECT availability FROM source_state WHERE source_id=s.source_id ORDER BY generation DESC LIMIT 1) IN ('available','partial') AND {}",
+        selection.predicate,
+        crate::source_fidelity::ELIGIBLE_AT_SNAPSHOT,
+        crate::source_fidelity::ELIGIBLE_AT_SNAPSHOT
+    );
+    let mut args = selection.args;
+    args.push(selection.snapshot.into());
+    args.push(i64::MAX.into());
+    Ok((predicate, args))
+}
+
 impl Engine {
     pub(crate) fn prewarm_signature_cache(&self, recipe: &str, dimensions: usize) -> Result<Value> {
         let high_water = cache::SearchCache::high_water(self)?;

@@ -900,6 +900,14 @@ objects for direct inspection. Exact text reads return the selected `passage`
 once and distinct neighboring `context_passages`, preserving their ordinals and
 complete text. This response economy changes neither searched content nor ranking.
 
+The derived text watermark and the population covered by a numerical recipe
+advance independently. A production text feed may include newly published
+mathematics while vector work for that cut is waiting for capacity. A Capture
+whose original remains solely in Core custody can expose its recorded identity
+and exact handle with an explicit metadata-only qualification. Later verified
+extraction can enrich the same source. Each search reports coverage of the
+passages and representations actually eligible for its selection.
+
 A hit provides the exact source/revision or publication manifestation; an
 actual matching passage or explicitly labeled generated description; its
 mathematical/source location; contributing match basis; representation,

@@ -40,6 +40,112 @@ fn ingest(engine: &mut Engine, source: Value) -> Value {
 }
 
 #[test]
+fn unenrolled_capture_identity_is_retrievable_and_can_later_be_enriched() {
+    use flate2::{Compression, write::GzEncoder};
+    use rh_research_discovery::{InternalRoot, SourceConfig};
+    use std::io::Write;
+
+    let mut f = Fixture::new();
+    let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+    compressed
+        .write_all(b"An explicit identity for Mobius sums.\n")
+        .unwrap();
+    let bytes = compressed.finish().unwrap();
+    let digest = sha256(&bytes);
+    let capture = "capture-artifact:original#0";
+    let original = json!({"sha256":digest,"relative_path":"body.tex.gz",
+        "media_type":"application/gzip","container":"single_tex","locator":capture});
+    let candidate = json!({"source_id":"capture-source","work_id":"capture-work","version":digest,
+        "title":"Recorded source name","corpus":"internal","mission_id":"mission.1","source_commit":3,
+        "availability":"partial","metadata":{"source_family":"capture_artifacts","project_id":"project.rh",
+        "root_identity":"scientific-root","source_handle":capture,"capture_handle":capture},
+        "original":original,"relations":[],"passages":[]});
+    let config = SourceConfig {
+        external_library_root: f.root.clone(),
+        output_root: f.root.join("rendered"),
+        internal_roots: vec![],
+    };
+    f.engine.set_source_config(config.clone()).unwrap();
+
+    let response = f
+        .engine
+        .execute(json!({"operation":"prepare_original","source":candidate}))
+        .unwrap();
+    assert_eq!(response["preparation"], "identity_only_unenrolled_original");
+    let partial = response["source"].clone();
+    assert_eq!(partial["availability"], "partial");
+    assert_eq!(partial["original"], original);
+    assert_eq!(
+        partial["passages"][0]["representation"],
+        "bibliographic_metadata"
+    );
+    assert_eq!(partial["passages"][0]["text"], "Recorded source name");
+    assert_eq!(
+        partial["passages"][0]["location"]["capture_handle"],
+        capture
+    );
+    let partial_record = ingest(&mut f.engine, partial.clone())["record_id"].clone();
+    let find = |query| {
+        json!({"operation":"search","matching":"literal","corpora":["internal"],
+        "mission_id":"mission.1","project_id":"project.rh","root_identity":"scientific-root",
+        "project_commit_cut":3,"revision_scope":"retained","query":query})
+    };
+    assert!(
+        f.engine.execute(find("Mobius sums")).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let identity_hit = f.engine.execute(find("Recorded source name")).unwrap()["items"][0].clone();
+    assert_eq!(
+        identity_hit["source"]["metadata"]["capture_handle"],
+        capture
+    );
+    assert_eq!(identity_hit["source"]["availability"], "partial");
+
+    let manifest = json!({"operation":"prepare_original","source":partial,"ocr":false});
+    f.engine
+        .set_source_config(SourceConfig {
+            internal_roots: vec![InternalRoot {
+                project_id: "project.rh".into(),
+                mission_id: "mission.1".into(),
+                root_identity: "scientific-root".into(),
+                root: f.root.clone(),
+            }],
+            ..config
+        })
+        .unwrap();
+    // A bound original that fails verification is an error, never identity-only success.
+    fs::write(f.root.join("body.tex.gz"), b"unverified").unwrap();
+    assert_eq!(
+        f.engine.execute(manifest.clone()).unwrap_err().code,
+        "source_extraction_unavailable"
+    );
+    fs::write(f.root.join("body.tex.gz"), bytes).unwrap();
+    let enriched = f.engine.execute(manifest).unwrap()["source"].clone();
+    assert_eq!(enriched["original"], original);
+    assert_eq!(enriched["metadata"]["source_handle"], capture);
+    assert!(
+        enriched["passages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["text"].as_str().unwrap().contains("Mobius sums"))
+    );
+    assert_ne!(ingest(&mut f.engine, enriched)["record_id"], partial_record);
+    assert_eq!(
+        f.engine.execute(find("Mobius sums")).unwrap()["items"][0]["source"]["original"],
+        original
+    );
+    assert_eq!(
+        f.engine
+            .execute(json!({"operation":"has_source","record_id":partial_record}))
+            .unwrap()["present"],
+        true
+    );
+}
+
+#[test]
 fn notices_offer_exact_current_followups_without_substituting_ambiguous_originals() {
     let mut f = Fixture::new();
     ingest(&mut f.engine, source("book", "Original argument"));

@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+mod mission;
+pub use mission::{MissionCut, MissionRoot};
+
+pub const MISSION_SCOPE: &str = "internal_mission_retained";
 pub const EXTERNAL_SCOPE: &str = "external_latest_representations";
 pub const INTERNAL_SCOPE: &str = "internal_latest_complete_representations";
 
@@ -16,6 +20,9 @@ fn coverage_meaning(scope: &str) -> Result<&'static str> {
         ),
         INTERNAL_SCOPE => Ok(
             "All admitted complete internal v2/v3 source projections at the selected index generation, using the latest usable extraction of each immutable scientific source revision. Distinct retained scientific revisions remain selected; this is not current-head-only coverage or per-caller read authorization. External and older derived extraction texts are excluded. Existing vectors are reused only for identical text and recipe.",
+        ),
+        MISSION_SCOPE => Ok(
+            "Missing distinct recipe vectors for eligible retained passages of the selected scientific Mission, root and cut at its completed feed declaration. Raw captures and usable semantic revisions are included. Previously represented text requires no work row. Source custody and passage notices remain live.",
         ),
         _ => Err(Error::new(
             "invalid_request",
@@ -39,9 +46,19 @@ impl Engine {
         let r = self.population_row(id)?;
         let meaning = coverage_meaning(r[3].text()?)?;
         let next=self.db.rows("SELECT text_bytes FROM embedding_population_items WHERE population_id=? AND done=0 ORDER BY text_bytes,text_sha256 LIMIT 1", &[id.into()])?;
-        Ok(
-            json!({"population_id":id,"recipe_id":r[0].text()?,"dimensions":r[1].integer()?,"snapshot":r[2].integer()?,"scope":r[3].text()?,"total_scan_passages":r[4].integer()?,"scanned_passages":r[5].integer()?,"scan_unit":"stable passage-ID positions; retained originals are never removed", "phase":r[6].text()?,"eligible_passages":r[7].integer()?,"target_texts":r[8].integer()?,"completed_texts":r[9].integer()?,"remaining_texts":r[8].integer()?-r[9].integer()?,"target_bytes":r[10].integer()?,"completed_bytes":r[11].integer()?,"next_text_bytes":next.first().map(|r|r[0].integer()).transpose()?,"coverage_meaning":meaning}),
-        )
+        let mut status = json!({"population_id":id,"recipe_id":r[0].text()?,"dimensions":r[1].integer()?,"snapshot":r[2].integer()?,"scope":r[3].text()?,"total_scan_passages":r[4].integer()?,"scanned_passages":r[5].integer()?,"scan_unit":"stable passage-ID positions; retained originals are never removed", "phase":r[6].text()?,"eligible_passages":r[7].integer()?,"target_texts":r[8].integer()?,"completed_texts":r[9].integer()?,"remaining_texts":r[8].integer()?-r[9].integer()?,"target_bytes":r[10].integer()?,"completed_bytes":r[11].integer()?,"next_text_bytes":next.first().map(|r|r[0].integer()).transpose()?,"coverage_meaning":meaning});
+        if r[3].text()? == MISSION_SCOPE {
+            self.check_mission_request(request, id, &r)?
+                .fields(&mut status);
+            status["scan_unit"] = json!(
+                "Stable passage-ID positions. The source-indexed scan selects only missing, eligible passages within this Mission's frozen root and cut."
+            );
+            status["withdrawn_texts"] = json!(self.db.scalar(
+                "SELECT withdrawn_texts FROM embedding_mission_populations WHERE population_id=?",
+                &[id.into()]
+            )?);
+        }
+        Ok(status)
     }
     pub(crate) fn population_prepare(&self, request: &Value) -> Result<Value> {
         let id = text(request, "population_id")?;
@@ -98,6 +115,10 @@ impl Engine {
                     "Population identity is already bound to another recipe, cut or scope",
                 ));
             }
+            if scope == MISSION_SCOPE {
+                self.bind_mission_population(id, &MissionCut::from_request(request)?, snapshot)?;
+                self.check_mission_request(request, id, &p)?;
+            }
             if p[6].text()? != "preparing" {
                 self.db.exec("COMMIT")?;
                 return self.population_status(request);
@@ -110,7 +131,11 @@ impl Engine {
             // traverse all external bodies just to discard them in Rust.
             // The durable cursor remains a stable passage-ID position, with
             // gaps from the excluded corpus explicitly covered by that meaning.
-            let rows=self.db.rows("SELECT p.id,p.text_sha256,length(CAST(p.text AS BLOB)),s.source_id,s.corpus,s.generation,s.record_id FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE p.id>? AND p.id<=? AND s.corpus=? ORDER BY p.id LIMIT ?", &[cursor.into(),upper.into(),corpus.into(),batch.into()])?;
+            let rows = if scope == MISSION_SCOPE {
+                self.prepare_mission_rows(request, cursor, upper, batch, recipe)?
+            } else {
+                self.db.rows("SELECT p.id,p.text_sha256,length(CAST(p.text AS BLOB)),s.source_id,s.corpus,s.generation,s.record_id FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE p.id>? AND p.id<=? AND s.corpus=? ORDER BY p.id LIMIT ?", &[cursor.into(),upper.into(),corpus.into(),batch.into()])?
+            };
             let mut last = cursor;
             let mut eligible = 0i64;
             let mut targets = 0i64;
@@ -120,82 +145,90 @@ impl Engine {
             let mut selected = std::collections::HashMap::<String, bool>::new();
             for row in &rows {
                 last = row[0].integer()?;
-                if row[4].text()? != corpus || row[5].integer()? > snapshot {
-                    continue;
-                }
-                let source_id = row[3].text()?;
-                let key = format!("{}:{}", source_id, row[5].integer()?);
-                let keep = if let Some(keep) = selected.get(&key) {
-                    *keep
-                } else {
-                    let manifest = self.db.rows(
-                        "SELECT manifest FROM sources WHERE record_id=?",
-                        &[row[6].text()?.into()],
-                    )?;
-                    let m: Value = serde_json::from_str(manifest[0][0].text()?)?;
-                    let keep = if scope == INTERNAL_SCOPE {
-                        let extraction = &m["metadata"]["discovery_extraction"];
-                        if !matches!(extraction["recipe"].as_str(), Some("core-authorized-semantic-units-v2" | "core-authorized-linked-semantic-units-v3"))
-                            || extraction["complete"] != true
-                            || !m["availability"].as_str().is_some_and(source_available)
-                        {
-                            false
+                if scope != MISSION_SCOPE {
+                    if row[4].text()? != corpus || row[5].integer()? > snapshot {
+                        continue;
+                    }
+                    let source_id = row[3].text()?;
+                    let key = format!("{}:{}", source_id, row[5].integer()?);
+                    let keep = if let Some(keep) = selected.get(&key) {
+                        *keep
+                    } else {
+                        let manifest = self.db.rows(
+                            "SELECT manifest FROM sources WHERE record_id=?",
+                            &[row[6].text()?.into()],
+                        )?;
+                        let m: Value = serde_json::from_str(manifest[0][0].text()?)?;
+                        let keep = if scope == INTERNAL_SCOPE {
+                            let extraction = &m["metadata"]["discovery_extraction"];
+                            if !matches!(
+                                extraction["recipe"].as_str(),
+                                Some(
+                                    "core-authorized-semantic-units-v2"
+                                        | "core-authorized-linked-semantic-units-v3"
+                                )
+                            ) || extraction["complete"] != true
+                                || !m["availability"].as_str().is_some_and(source_available)
+                            {
+                                false
+                            } else {
+                                let original = text(&m["original"], "sha256")?;
+                                if extraction["source_projection_sha256"].as_str() != Some(original)
+                                {
+                                    return Err(Error::new(
+                                        "population_source_identity",
+                                        "Complete internal extraction does not bind its exact source projection",
+                                    ));
+                                }
+                                // Share search's exact same-source transition rule:
+                                // a new extraction never discards a scientific revision.
+                                let sql = format!(
+                                    "SELECT COUNT(*) FROM sources s WHERE s.record_id=? AND {}",
+                                    crate::search::LATEST_INTERNAL_EXTRACTION
+                                );
+                                self.db
+                                    .scalar(&sql, &[row[6].text()?.into(), snapshot.into()])?
+                                    == 1
+                            }
                         } else {
-                            let original = text(&m["original"], "sha256")?;
-                            if extraction["source_projection_sha256"].as_str() != Some(original) {
+                            let kind = m["original"]["kind"].as_str().ok_or_else(|| {
+                                Error::new(
+                                    "population_source_identity",
+                                    "External source requires an explicit original kind",
+                                )
+                            })?;
+                            if !matches!(kind, "dataset" | "acquired_publication") {
                                 return Err(Error::new(
                                     "population_source_identity",
-                                    "Complete internal extraction does not bind its exact source projection",
+                                    "Population requires an exact acquired-publication or versioned-dataset original identity",
                                 ));
                             }
-                            // Share search's exact same-source transition rule:
-                            // a new extraction never discards a scientific revision.
-                            let sql = format!(
-                                "SELECT COUNT(*) FROM sources s WHERE s.record_id=? AND {}",
-                                crate::search::LATEST_INTERNAL_EXTRACTION
-                            );
-                            self.db
-                                .scalar(&sql, &[row[6].text()?.into(), snapshot.into()])?
-                                == 1
-                        }
-                    } else {
-                        let kind = m["original"]["kind"].as_str().ok_or_else(|| {
-                            Error::new(
-                                "population_source_identity",
-                                "External source requires an explicit original kind",
-                            )
-                        })?;
-                        if !matches!(kind, "dataset" | "acquired_publication") {
+                            let identity = if kind == "dataset" {
+                                text(&m["original"], "dataset_revision")?
+                            } else {
+                                text(&m["original"], "sha256")?
+                            };
+                            let path = if kind == "dataset" {
+                                "$.original.dataset_revision"
+                            } else {
+                                "$.original.sha256"
+                            };
+                            let latest=self.db.scalar("SELECT COALESCE(MAX(generation),-1) FROM sources WHERE source_id=? AND corpus='external' AND generation<=? AND json_extract(manifest,?)=? AND COALESCE(json_extract(manifest,'$.version'),'')=?", &[source_id.into(),snapshot.into(),path.into(),identity.into(),m["version"].as_str().unwrap_or("").into()])?;
+                            latest == row[5].integer()?
+                        };
+                        if keep && !source_available(&self.state(source_id)?.0) {
                             return Err(Error::new(
-                                "population_source_identity",
-                                "Population requires an exact acquired-publication or versioned-dataset original identity",
-                            ));
+                                "source_unavailable",
+                                "Selected population source is currently unavailable",
+                            )
+                            .with_details(json!({"source_id":source_id})));
                         }
-                        let identity = if kind == "dataset" {
-                            text(&m["original"], "dataset_revision")?
-                        } else {
-                            text(&m["original"], "sha256")?
-                        };
-                        let path = if kind == "dataset" {
-                            "$.original.dataset_revision"
-                        } else {
-                            "$.original.sha256"
-                        };
-                        let latest=self.db.scalar("SELECT COALESCE(MAX(generation),-1) FROM sources WHERE source_id=? AND corpus='external' AND generation<=? AND json_extract(manifest,?)=? AND COALESCE(json_extract(manifest,'$.version'),'')=?", &[source_id.into(),snapshot.into(),path.into(),identity.into(),m["version"].as_str().unwrap_or("").into()])?;
-                        latest == row[5].integer()?
+                        selected.insert(key, keep);
+                        keep
                     };
-                    if keep && !source_available(&self.state(source_id)?.0) {
-                        return Err(Error::new(
-                            "source_unavailable",
-                            "Selected population source is currently unavailable",
-                        )
-                        .with_details(json!({"source_id":source_id})));
+                    if !keep {
+                        continue;
                     }
-                    selected.insert(key, keep);
-                    keep
-                };
-                if !keep {
-                    continue;
                 }
                 eligible += 1;
                 let digest = row[1].text()?;
@@ -242,6 +275,10 @@ impl Engine {
         let id = text(request, "population_id")?;
         let batch = positive(request, "batch_size")?;
         let pop = self.population_row(id)?;
+        let mission = pop[3].text()? == MISSION_SCOPE;
+        if mission {
+            self.check_mission_request(request, id, &pop)?;
+        }
         if pop[6].text()? == "preparing" {
             return Err(Error::new(
                 "population_not_prepared",
@@ -250,7 +287,7 @@ impl Engine {
         }
         let recipe = pop[0].text()?;
         let dims = pop[1].integer()?;
-        let rows=self.db.rows("SELECT i.text_sha256,p.text,i.text_bytes,s.source_id FROM embedding_population_items i JOIN passages p ON p.id=i.passage_id JOIN sources s ON s.record_id=p.record_id WHERE i.population_id=? AND i.done=0 AND i.text_bytes<=(SELECT text_bytes*2+256 FROM embedding_population_items WHERE population_id=? AND done=0 ORDER BY text_bytes,text_sha256 LIMIT 1) ORDER BY i.text_bytes,i.text_sha256 LIMIT ?", &[id.into(),id.into(),batch.into()])?;
+        let rows=self.db.rows("SELECT i.text_sha256,p.text,i.text_bytes,s.source_id,p.id FROM embedding_population_items i JOIN passages p ON p.id=i.passage_id JOIN sources s ON s.record_id=p.record_id WHERE i.population_id=? AND i.done=0 AND i.text_bytes<=(SELECT text_bytes*2+256 FROM embedding_population_items WHERE population_id=? AND done=0 ORDER BY text_bytes,text_sha256 LIMIT 1) ORDER BY i.text_bytes,i.text_sha256 LIMIT ?", &[id.into(),id.into(),batch.into()])?;
         if rows.is_empty() {
             let mut result = self.population_status(request)?;
             result["completed"] = json!(0);
@@ -261,6 +298,11 @@ impl Engine {
                 "interrupted",
                 "Population stopped before its next batch",
             ));
+        }
+        if mission {
+            if let Some(status) = self.reconcile_mission_batch(request, &rows, recipe, false)? {
+                return Ok(status);
+            }
         }
         let mut source_ids = std::collections::HashSet::new();
         for row in &rows {
@@ -355,6 +397,12 @@ impl Engine {
         self.db.exec("BEGIN IMMEDIATE")?;
         let result = (|| {
             // Recheck current access after inference, before persisting derived content.
+            if mission {
+                if let Some(status) = self.reconcile_mission_batch(request, &rows, recipe, true)? {
+                    self.db.exec("COMMIT")?;
+                    return Ok(status);
+                }
+            }
             for source in source_ids {
                 if !source_available(&self.state(source)?.0) {
                     return Err(Error::new(
