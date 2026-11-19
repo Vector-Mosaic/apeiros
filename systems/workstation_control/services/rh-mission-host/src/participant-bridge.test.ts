@@ -949,3 +949,111 @@ test('organization settlement distinguishes runner loss from a collected termina
     }
   }
 })
+
+const EXECUTION_REPORT: OrganizationOperationRequest = {
+  operation_id: 'operation.private-report', operation: 'report_execution',
+  input: { ...WIRE_PARTICIPANT, execution_state: 'running' },
+}
+
+test('an identical private report recovers a settled no-effect attempt once after source reconciliation', async () => {
+  for (const firstAttempt of ['source_fenced', 'terminal_without_effect'] as const) {
+    const local = fixture()
+    let pausedAtRead!: () => void
+    let releaseRead!: () => void
+    const reading = new Promise<void>(resolve => { pausedAtRead = resolve })
+    const permitted = new Promise<void>(resolve => { releaseRead = resolve })
+    let dispatches = 0
+    let effects = 0
+    let originalReads = 0
+    const receipt = { status: 'completed', operation_id: EXECUTION_REPORT.operation_id,
+      operation: 'report_execution', changes: [], result: { participant_id: PARTICIPANT.participantId, execution_state: 'running' } }
+    const bridge = new PythonMissionBridge(local.config, async (_executable, args) => {
+      const call = readRequest(args)
+      if (call.action === 'prepare_recovery_source' || call.action === 'reconcile_recovery_source') {
+        assert.deepEqual(call.payload, { request: RECOVERY_REQUEST })
+        writeResponse(args, envelope({ operation_id: RECOVERY_REQUEST.operation_id, recovery_cut: RECOVERY_CUT,
+          status: call.action === 'prepare_recovery_source' ? 'unsafe_failure' : 'safe_skip' }))
+      } else if (call.action === 'read_organization') {
+        assert.deepEqual(call.payload, { request: { mode: 'original_operation', id: EXECUTION_REPORT.operation_id } })
+        originalReads++
+        pausedAtRead()
+        await permitted
+        writeResponse(args, envelope({ mission_id: local.config.missionId, operation_id: EXECUTION_REPORT.operation_id,
+          state: effects === 0 ? 'no_committed_effects' : 'organization_operation_recorded' }))
+      } else {
+        assert.equal(call.action, 'execute_organization_operation')
+        assert.deepEqual(call.payload, { request: EXECUTION_REPORT, host_action: true })
+        dispatches++
+        if (firstAttempt === 'terminal_without_effect' && dispatches === 1) return { ...SUCCESS, exitCode: 1 }
+        effects++
+        writeResponse(args, envelope(receipt))
+      }
+      return SUCCESS
+    })
+    const report = () => bridge.executeOrganizationOperation(EXECUTION_REPORT, undefined, true)
+    try {
+      if (firstAttempt === 'source_fenced') await bridge.prepareRecoverySource(RECOVERY_REQUEST)
+      await assert.rejects(report())
+      assert.equal(dispatches, firstAttempt === 'source_fenced' ? 0 : 1)
+      assert.equal(effects, 0)
+      if (firstAttempt === 'source_fenced') {
+        await bridge.reconcileRecoverySource(RECOVERY_REQUEST)
+        bridge.assertHealthy()
+      }
+      assert.throws(() => bridge.executeOrganizationOperation({ ...EXECUTION_REPORT,
+        input: { ...EXECUTION_REPORT.input, execution_state: 'suspended' } }, undefined, true), /already been invoked/)
+      assert.throws(() => bridge.executeOrganizationOperation(EXECUTION_REPORT, PARTICIPANT), /already been invoked/)
+      const retry = report()
+      await reading
+      assert.throws(report, /already been invoked/, 'a second waiter cannot race the original Core read')
+      releaseRead()
+      assert.deepEqual(await retry, receipt)
+      assert.equal(originalReads, 1)
+      await assert.rejects(report(), /matching verified absence/)
+      assert.equal(originalReads, 2)
+      assert.equal(effects, 1)
+      assert.equal(dispatches, firstAttempt === 'source_fenced' ? 1 : 2)
+    } finally {
+      releaseRead()
+      await bridge.close().catch(() => undefined)
+      fs.rmSync(local.root, { recursive: true, force: true })
+    }
+  }
+})
+
+test('a missing or mismatched Core read and an uncollected Host report dispatch cannot authorize a retry', async () => {
+  const local = fixture()
+  let dispatches = 0
+  let reads = 0
+  const exact = { mission_id: local.config.missionId, operation_id: EXECUTION_REPORT.operation_id, state: 'no_committed_effects' }
+  const replies = [{ ...exact, state: 'unknown' }, { ...exact, mission_id: 'other' },
+    { ...exact, operation_id: 'other' }, exact]
+  const bridge = new PythonMissionBridge(local.config, async (_executable, args) => {
+    const call = readRequest(args)
+    if (call.action === 'read_organization') {
+      const result = replies[reads++]
+      assert.ok(result)
+      writeResponse(args, envelope(result))
+      return SUCCESS
+    }
+    assert.equal(call.action, 'execute_organization_operation')
+    dispatches++
+    throw new Error('original child terminal was not collected')
+  })
+  const report = () => bridge.executeOrganizationOperation(EXECUTION_REPORT, undefined, true)
+  try {
+    const aborted = new AbortController()
+    aborted.abort()
+    await assert.rejects(bridge.executeOrganizationOperation(EXECUTION_REPORT, undefined, true, aborted.signal))
+    for (let index = 0; index < 3; index++) {
+      await assert.rejects(report(), /matching verified absence/)
+      assert.equal(dispatches, 0)
+    }
+    await assert.rejects(report(), /original child terminal was not collected/)
+    assert.throws(report, /already been invoked/)
+    assert.deepEqual([reads, dispatches], [4, 1])
+  } finally {
+    await bridge.close().catch(() => undefined)
+    fs.rmSync(local.root, { recursive: true, force: true })
+  }
+})

@@ -378,6 +378,7 @@ export interface OriginalOrganizationInvocation {
 }
 
 interface OrganizationInvocationRecord {
+  privateExecutionReport: boolean
   requestSha256: string
   settled: boolean
   dispatch: JsonObject | null
@@ -2110,25 +2111,42 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
     if (typeof request.operation_id !== 'string' || !request.operation_id || request.operation_id !== request.operation_id.trim()) {
       throw new Error('Organization operation identity must be one exact nonempty string')
     }
-    if (this.organizationInvocations.has(request.operation_id)) {
-      throw new Error('Original organization operation has already been invoked; recover its original outcome without dispatching it again')
-    }
     const payload = structuredClone({
       request, host_action: hostAction,
       ...(binding === undefined ? {} : { binding: participantWireBinding(binding) }),
     })
+    const id = request.operation_id
     const invocation: OrganizationInvocationRecord = {
+      privateExecutionReport: hostAction && request.operation === 'report_execution',
       requestSha256: createHash('sha256').update(JSON.stringify(payload)).digest('hex'),
       settled: false, dispatch: null, terminal: null,
     }
-    this.organizationInvocations.set(request.operation_id, invocation)
-    try {
-      return this.invoke('execute_organization_operation', payload, signal)
-        .finally(() => { invocation.settled = true })
-    } catch (error) {
-      invocation.settled = true
-      throw error
+    const prior = this.organizationInvocations.get(id)
+    if (prior && (!invocation.privateExecutionReport || !prior.privateExecutionReport
+        || prior.requestSha256 !== invocation.requestSha256 || !prior.settled
+        || (prior.dispatch !== null && prior.terminal === null))) {
+      throw new Error('Original organization operation has already been invoked; recover its original outcome without dispatching it again')
     }
+    // Reserve this identity before the asynchronous Core read. A report writes
+    // only to Core. Reconcile even a reaped rejection against its actual journal;
+    // a missing response alone cannot authorize another dispatch.
+    this.organizationInvocations.set(id, invocation)
+    const run = async (): Promise<JsonObject> => {
+      if (prior) {
+        try {
+          const original = await this.readOrganization({ mode: 'original_operation', id }, undefined, signal)
+          if (original.state !== 'no_committed_effects' || original.mission_id !== this.config.missionId || original.operation_id !== id) {
+            throw new Error('Original private execution report has no matching verified absence of Core effects')
+          }
+        } catch (error) {
+          this.organizationInvocations.set(id, prior)
+          throw error
+        }
+      }
+      try { return await this.invoke('execute_organization_operation', payload, signal) }
+      finally { invocation.settled = true }
+    }
+    return run()
   }
 
   async originalOrganizationInvocation(operationId: string): Promise<OriginalOrganizationInvocation> {
@@ -2148,6 +2166,13 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
     evidence.invocation_settled = original.settled
     evidence.dispatch = original.dispatch === null ? null : structuredClone(original.dispatch)
     evidence.terminal = original.terminal === null ? null : structuredClone(original.terminal)
+    if (original.privateExecutionReport) {
+      // Private physical status is reconciled with the Core journal under its
+      // original ID. It cannot provide a permanent non-dispatch witness for a
+      // participant-authored scientific direction.
+      return { state: 'unknown', evidence: { ...evidence, reason: 'private_execution_report_requires_core_reconciliation',
+        same_instance_redispatch_excluded: false } }
+    }
     // The retained ID also excludes all future dispatch of this same original
     // operation by this instance. It proves nothing about an earlier instance.
     evidence.same_instance_redispatch_excluded = true

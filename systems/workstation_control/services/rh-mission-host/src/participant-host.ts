@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { managedRegistrationAdmissionReady, ManagedParticipantRecoveryPreflightError, resolveGoalEpochInstructions } from '../../../packages/codex-thread-core/dist/index.js'
+import { boundaryErrorLogFields, managedRegistrationAdmissionReady, ManagedParticipantRecoveryPreflightError, resolveGoalEpochInstructions } from '../../../packages/codex-thread-core/dist/index.js'
 
 import type {
   CodexExecutionObservation, DynamicToolCall, DynamicToolCallResult, DynamicToolSpec,
@@ -131,6 +131,38 @@ const SAFE_OWNER_FAILURE_CODES = new Set([
   'mission_host_bridge_request_invalid', 'mission_organization_invalid',
   'mission_organization_permission_denied', 'invalid_invocation', 'workspace_error',
 ])
+// Native and Host failures can embed provider text in their message and frame names.
+// Only emit stable installed module identities plus numeric coordinates from real frames.
+const diagnosticModules = new Map([
+  ...['participant-host', 'participant-runtime', 'participant-control', 'participant-state',
+    'participant-native-output', 'participant-communications', 'participant-instructions', 'mission-bridge', 'main']
+    .map(name => [new URL(`./${name}.js`, import.meta.url).href, name] as const),
+  ...['boundary', 'managed-participant'].map(name =>
+    [new URL(`../../../packages/codex-thread-core/dist/${name}.js`, import.meta.url).href, `codex-thread-core/${name}`] as const),
+])
+
+function participantFailureLocations(error: unknown): JsonObject[] {
+  if (!(error instanceof Error)) return []
+  try {
+    const stack = error.stack
+    const message = Object.getOwnPropertyDescriptor(error, 'message')?.value
+    if (typeof stack !== 'string' || (message !== undefined && typeof message !== 'string')) return []
+    // The message may itself contain newlines and text resembling owned stack frames.
+    const messageAt = message ? stack.indexOf(message) : 0
+    if (messageAt < 0) return []
+    const start = stack.indexOf('\n', messageAt + (message?.length ?? 0))
+    if (start < 0) return []
+    const locations: JsonObject[] = []
+    for (const frame of stack.slice(start + 1, start + 16385).split('\n', 32)) {
+      const match = /^\s+at (?:[^\n]*[ (])?(file:\/\/[^()\s]+):(\d{1,6}):(\d{1,5})\)?$/.exec(frame)
+      const module = match && diagnosticModules.get(match[1]!)
+      if (module) locations.push({ module, line: Number(match![2]), column: Number(match![3]) })
+      if (locations.length === 3) break
+    }
+    return locations
+  } catch { return [] }
+}
+
 function wireError(error: unknown): JsonObject {
   // Raw messages/stderr can contain provider responses or private paths. These
   // exact owner codes preserve a useful rejection distinction without copying
@@ -140,7 +172,10 @@ function wireError(error: unknown): JsonObject {
     const code = (value as JsonObject).code
     return typeof code === 'string' && SAFE_OWNER_FAILURE_CODES.has(code) ? [code] : []
   }))] : []
-  return { error_class: error instanceof Error ? error.name : 'UnknownError', outcome: 'unresolved',
+  const errorClass = error instanceof ParticipantInstructionBindingError ? 'ParticipantInstructionBindingError'
+    : error instanceof ManagedParticipantRecoveryPreflightError ? 'ManagedParticipantRecoveryPreflightError'
+    : error instanceof MissionBridgeError ? 'MissionBridgeError' : boundaryErrorLogFields(error).error_class
+  return { error_class: errorClass, outcome: 'unresolved',
     ...(ownerCodes.length ? { owner_codes: ownerCodes } : {}),
     ...(error instanceof ParticipantInstructionBindingError ? { recovery_code: error.code } : {}),
     ...(error instanceof ManagedParticipantRecoveryPreflightError ? { recovery_code: error.code,
@@ -327,6 +362,7 @@ export class ParticipantMissionHost {
   private closing = false
   private initialized = false
   private failure: unknown = null
+  private readonly executionFailures = new WeakMap<Error, JsonObject>()
   private toolOwners: ParticipantToolOwners | null = null
   private control: ParticipantOperationalControl | null = null
 
@@ -657,12 +693,28 @@ export class ParticipantMissionHost {
     })
   }
 
+  private recordFailureSite(error: unknown, execution: ParticipantExecutionRecord, site: string): void {
+    if (error instanceof Error && !this.executionFailures.has(error)) {
+      this.executionFailures.set(error, { execution_id: execution.executionId, phase: execution.phase, site })
+    }
+  }
+
+  describeFailure(error: unknown): JsonObject {
+    const locations = participantFailureLocations(error)
+    return { ...wireError(error), ...(error instanceof Error ? this.executionFailures.get(error) : {}),
+      ...(locations.length ? { source_locations: locations } : {}) }
+  }
+
   private fail(error: unknown): void { this.failure ??= error; this.wake() }
 
   private queue(key: string, action: () => Promise<void>): void {
     if (this.work.has(key)) return
     const promise = action().catch(error => {
       if (error instanceof Error && error.message === 'participant_execution_paused') return
+      if (key.startsWith('execution:')) {
+        const execution = this.lookupExecution(key.slice('execution:'.length))
+        if (execution) this.recordFailureSite(error, execution, 'reconcile_execution')
+      }
       this.fail(error)
     }).finally(() => { this.work.delete(key) })
     this.work.set(key, promise)
@@ -997,6 +1049,7 @@ export class ParticipantMissionHost {
         // An uncertain thread/start is reconciled by its dedicated workspace and
         // exact request before any further start. Absence is reported by the native owner.
         if (execution.nativeThreadId === null) {
+          preparationStage = 'find_materialized_participant'
           const actual = await boundary.findMaterializedManagedParticipant(
             effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot))
           if (actual !== null) await this.materialized(execution.executionId, actual)
@@ -1006,6 +1059,7 @@ export class ParticipantMissionHost {
         // even when the original native creation is confirmed absent.
         this.modelPolicyRebindings.add(execution.executionId)
         if (current.nativeThreadId !== null) {
+          preparationStage = 'recover_native_participant'
           const recovered = await boundary.recoverManagedParticipant(current.nativeThreadId, this.nativeRequest(current))
           if (await this.recordNativeCompletion(this.lookupExecution(execution.executionId)!, recovered)) return
           if (inert || this.control?.blocked() || this.stopping || ['stop', 'suspend'].includes(this.disposition(this.lookupExecution(execution.executionId)!))) {
@@ -1013,6 +1067,7 @@ export class ParticipantMissionHost {
             return
           }
           const ready = this.lookupExecution(execution.executionId)!
+          preparationStage = 'resume_native_participant'
           await boundary.resumeManagedParticipant(text(ready.nativeThreadId, 'recovered native identity'), this.nativeRequest(ready))
         } else {
           if (inert) {
@@ -1023,13 +1078,16 @@ export class ParticipantMissionHost {
             return
           }
           await this.updateExecution(execution.executionId, { phase: 'starting' })
+          preparationStage = 'start_native_participant'
           await boundary.startManagedParticipant(this.nativeRequest(current))
         }
       } else {
         await this.updateExecution(execution.executionId, { phase: 'starting' })
+        preparationStage = 'start_native_participant'
         await boundary.startManagedParticipant(this.nativeRequest(execution))
       }
       const current = this.lookupExecution(execution.executionId)!
+      preparationStage = 'read_started_participant'
       const actual = await boundary.readManagedParticipantState(text(current.nativeThreadId, 'started execution'))
       if (await this.recordNativeCompletion(current, actual)) return
       if (actual.freshness !== 'fresh') {
@@ -1049,6 +1107,7 @@ export class ParticipantMissionHost {
       await this.reportExecution(current, 'running')
     } catch (error) {
       const current = this.lookupExecution(execution.executionId)!
+      this.recordFailureSite(error, current, preparationStage)
       if (recovery && (!boundaryStarted || error instanceof ManagedParticipantRecoveryPreflightError)
           && current.nativeThreadId === execution.nativeThreadId && current.nativeCustodyId === execution.nativeCustodyId) {
         // Neither this failed startup nor the typed pre-resume failure acquired
@@ -1057,7 +1116,7 @@ export class ParticipantMissionHost {
         const marker = { nativeThreadId: current.nativeThreadId, nativeCustodyId: current.nativeCustodyId,
           boundaryClosed: false, originalCustodyParked: retainedClosedParkedCustody(execution) }
         this.recoveryPreflightFailures.set(execution.executionId, marker)
-        const failure = { ...wireError(error),
+        const failure = { ...this.describeFailure(error),
           stage: boundaryStarted ? 'native_recovery_preflight' : preparationStage,
           native_submission_started: false, recovery_required: true }
         await this.updateExecution(execution.executionId, { phase: 'unknown', failure: { ...failure, native_boundary_closed: false } })
@@ -1083,7 +1142,7 @@ export class ParticipantMissionHost {
         if (this.control?.blocked() || this.stopping || inert || ['stop', 'suspend'].includes(current.disposition)) return
         throw error
       }
-      await this.updateExecution(execution.executionId, { phase: 'unknown', failure: wireError(error) })
+      await this.updateExecution(execution.executionId, { phase: 'unknown', failure: this.describeFailure(error) })
       // Do not cancel or retry an unknown launch. Existing exact materialization
       // and a current suspend/stop disposition are reconciled by the next cycle.
       if (current.nativeThreadId !== null && (current.disposition === 'stop' || current.disposition === 'suspend' || this.control?.blocked() || this.stopping)) return
@@ -1708,23 +1767,37 @@ export class ParticipantMissionHost {
 
   private async parkExecution(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution,
     reason: 'usage_limited' | 'operator_stop', pauseId: string): Promise<JsonObject> {
-    const threadId = text(execution.nativeThreadId, 'park identity')
-    await this.updateExecution(execution.executionId, { phase: 'suspending' })
-    await boundary.holdManagedParticipant(threadId)
-    await this.requireTools().reconcileInput(execution.executionId)
-    const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId)
-    const nativeOutputs = await this.nativeOutputs.collect(execution.executionId)
-    const held = await boundary.readManagedParticipantState(threadId)
-    const completedBeforePark = held.control?.held === true && drainedNativeCompletion(this.lookupExecution(execution.executionId)!, held)
-    const parked = await boundary.parkManagedParticipant(threadId, reason)
-    const outcome: JsonObject = { state: parked.state, participant: operationalNativeReadback(parked.participant), calculations, nativeOutputs, pause_operation_id: pauseId }
-    const settled = parked.state === 'parked' && calculations.status === 'ready' && nativeOutputs.status === 'ready'
-    // The pause still settles every independent owner. A verified terminal
-    // family has no cognitive work to suspend or later resume.
-    if (settled && completedBeforePark && await this.recordNativeCompletion(this.lookupExecution(execution.executionId)!, parked.participant)) return outcome
-    await this.updateExecution(execution.executionId, { phase: settled ? 'suspended' : 'suspending', lastNativeState: outcome })
-    if (settled) await this.reportExecution(execution, 'suspended')
-    return outcome
+    let site = 'start_parking'
+    try {
+      const threadId = text(execution.nativeThreadId, 'park identity')
+      await this.updateExecution(execution.executionId, { phase: 'suspending' })
+      site = 'hold_native'
+      await boundary.holdManagedParticipant(threadId)
+      site = 'reconcile_input'
+      await this.requireTools().reconcileInput(execution.executionId)
+      site = 'stop_calculations'
+      const calculations = await this.requireTools().stopCalculations(execution.executionId, pauseId)
+      site = 'collect_native_outputs'
+      const nativeOutputs = await this.nativeOutputs.collect(execution.executionId)
+      site = 'read_held_participant'
+      const held = await boundary.readManagedParticipantState(threadId)
+      const completedBeforePark = held.control?.held === true && drainedNativeCompletion(this.lookupExecution(execution.executionId)!, held)
+      site = 'park_native'
+      const parked = await boundary.parkManagedParticipant(threadId, reason)
+      const outcome: JsonObject = { state: parked.state, participant: operationalNativeReadback(parked.participant), calculations, nativeOutputs, pause_operation_id: pauseId }
+      const settled = parked.state === 'parked' && calculations.status === 'ready' && nativeOutputs.status === 'ready'
+      // The pause still settles every independent owner. A verified terminal
+      // family has no cognitive work to suspend or later resume.
+      site = 'confirm_parked_completion'
+      if (settled && completedBeforePark && await this.recordNativeCompletion(this.lookupExecution(execution.executionId)!, parked.participant)) return outcome
+      await this.updateExecution(execution.executionId, { phase: settled ? 'suspended' : 'suspending', lastNativeState: outcome })
+      site = 'report_suspended'
+      if (settled) await this.reportExecution(execution, 'suspended')
+      return outcome
+    } catch (error) {
+      this.recordFailureSite(error, this.lookupExecution(execution.executionId) ?? execution, site)
+      throw error
+    }
   }
 
   /** Requested pause is distinct from the achieved, read-back stopping point. */
@@ -1736,7 +1809,7 @@ export class ParticipantMissionHost {
         mission_continuation: this.missionTerminal.mission_continuation,
       })))
     if (pauseId === null) return { status: 'pending', reason: 'original_pause_identity_unavailable' }
-    const outcomes = await Promise.all(this.executions().filter(e => !['retired', 'failed'].includes(e.phase)).map(async execution => {
+    const pauseOne = async (execution: ParticipantExecutionRecord): Promise<JsonObject> => {
       // Wait for actual binding or the original startup failure, not for a
       // first-turn promise that parking itself may need to release. In-place
       // resume already owns its native binding and has no fresh materialization.
@@ -1791,6 +1864,13 @@ export class ParticipantMissionHost {
         }
       }
       return { execution_id: execution.executionId, ...outcome }
+    }
+    const outcomes = await Promise.all(this.executions().filter(e => !['retired', 'failed'].includes(e.phase)).map(async execution => {
+      try { return await pauseOne(execution) }
+      catch (error) {
+        this.recordFailureSite(error, this.lookupExecution(execution.executionId) ?? execution, 'pause_execution')
+        throw error
+      }
     }))
     await this.state.drain()
     return { status: outcomes.every(item => !('status' in item && item.status === 'pending') && ['suspended', 'retired', 'failed', 'completed', 'dispatch_prepared', 'dispatch_authorized'].includes(this.lookupExecution(String(item.execution_id))?.phase ?? 'unknown')) ? 'stopped' : 'pending', participants: outcomes }

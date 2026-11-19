@@ -1764,7 +1764,9 @@ test('a missing stop-report reply recovers its original report without repeating
         originals.set(request.operation_id, { state: 'organization_operation_recorded', original_command_result: {
           result: { organization: { result: response.result, changes: response.changes } },
         } })
-        throw new Error('reply lost after original suspended report committed')
+        const error = new Error(`PRIVATE_LOST_REPLY\n    at PRIVATE_FAKE (${new URL('./participant-host.js', import.meta.url).href}:999999:99999)`)
+        error.name = 'PRIVATE_PROVIDER_CLASS'
+        throw error
       }
       return response
     }
@@ -1772,7 +1774,20 @@ test('a missing stop-report reply recovers its original report without repeating
       if (request.mode === 'original_operation' && originals.has(request.id!)) return originals.get(request.id!)!
       return read(request, binding, signal)
     }
-    await assert.rejects(h.host.pause('operator_stop', 'original-stop'), /reply lost/)
+    await assert.rejects(h.host.pause('operator_stop', 'original-stop'), error => {
+      const detail = h.host.describeFailure(error)
+      assert.equal(detail.execution_id, 'root')
+      assert.equal(detail.phase, 'suspended')
+      assert.equal(detail.site, 'report_suspended')
+      assert.equal(detail.error_class, 'Error')
+      // The mocked reply can have only the test frame across the serialized
+      // Promise boundary. The original participant and site remain available.
+      const locations = (detail.source_locations ?? []) as JsonObject[]
+      assert.ok(locations.length <= 3)
+      assert.ok(locations.every(row => Object.keys(row).sort().join(',') === 'column,line,module' && row.module === 'participant-host'))
+      assert.doesNotMatch(JSON.stringify(detail), /PRIVATE_|999999|file:\/\//)
+      return true
+    })
     assert.equal(effects, 1)
     assert.equal((await h.host.pause('operator_stop', 'original-stop')).status, 'stopped')
     assert.equal(effects, 1)
@@ -1780,6 +1795,20 @@ test('a missing stop-report reply recovers its original report without repeating
     assert.equal(h.rows.get('participant:participant-root')!.document.execution_state, 'suspended')
     await h.host.close()
   } finally { await h.cleanup() }
+})
+
+test('a fault thrown by the installed Host projects its actual module and numeric position', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  assert.throws(() => h.host.nativeCodeModeCollections('missing-execution'), error => {
+    const locations = h.host.describeFailure(error).source_locations as JsonObject[]
+    assert.ok(locations.length >= 1 && locations.length <= 3)
+    const first = locations[0]!
+    assert.deepEqual(Object.keys(first).sort(), ['column', 'line', 'module'])
+    assert.equal(first.module, 'participant-host')
+    for (const coordinate of [first.line, first.column]) assert.ok(typeof coordinate === 'number' && coordinate > 0 && Number.isSafeInteger(coordinate))
+    return true
+  })
 })
 
 test('a successor receives the retained original response under fresh owner authorization', async () => {
@@ -2369,7 +2398,9 @@ test('a failure after native recovery binds custody cannot use preflight-only cl
   const h = await harness(async callback => callback(), async callback => callback(), () => true)
   try {
     const original = await retainClosedSuspendedExecution(h, 'root')
-    h.nativeFaults.set('root', { afterRecoveryBinding: new Error('recovered native readback response lost') })
+    const privateError = new Error('PRIVATE_NATIVE_REPLY')
+    privateError.name = 'PRIVATE_NATIVE_CLASS'
+    h.nativeFaults.set('root', { afterRecoveryBinding: privateError })
     await h.host.initialize()
     const privateHost = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean, inert: boolean): Promise<void> }
     await privateHost.startExecution(original, true, true).catch(() => undefined)
@@ -2377,6 +2408,10 @@ test('a failure after native recovery binds custody cannot use preflight-only cl
     assert.equal(retained.phase, 'unknown')
     assert.equal(retained.nativeCustodyId, 'custody-root')
     assert.equal(h.bound.has('root'), true)
+    assert.equal(retained.failure?.site, 'recover_native_participant')
+    assert.equal(retained.failure?.execution_id, 'root')
+    assert.deepEqual(retained.failure, h.host.describeFailure(privateError))
+    assert.doesNotMatch(JSON.stringify(retained.failure), /PRIVATE_/)
     assert.equal(h.calls.some(call => call.operation === 'stop-native' || call.operation === 'activate'), false)
     assert.deepEqual(retained.closedNativeCustodies, original.closedNativeCustodies)
     assert.equal((await h.host.prepareResume()).status, 'pending')

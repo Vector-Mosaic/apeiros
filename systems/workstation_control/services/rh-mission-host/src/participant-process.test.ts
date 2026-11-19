@@ -18,6 +18,7 @@ import { MissionBridgeError, PythonMissionBridge, type JsonObject } from './miss
 import { ParticipantStateStore } from './participant-state.js'
 import { ParticipantCalculations } from './participant-calculations.js'
 import { createParticipantRuntime, type ParticipantRuntime } from './participant-runtime.js'
+import { ParticipantControl } from './participant-control.js'
 import type { ParticipantBoundaryFactory, ParticipantBoundaryCallbacks, ParticipantNativeExecution } from './participant-host.js'
 import { readRhObservationRows, readRhObservationContent } from './observation-store.js'
 
@@ -68,7 +69,7 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
     this.callbacks.get(executionId)!.onParticipantInputOpportunity({ executionId, threadId: entry.threadId, mode: entry.request.mode })
   }
 
-  async invokeTool(executionId: string, tool: 'rh_mission_calculation' | 'rh_mission_organization', input: JsonObject,
+  async invokeTool(executionId: string, tool: 'rh_mission' | 'rh_mission_calculation' | 'rh_mission_organization', input: JsonObject,
     callId: string = randomUUID()) {
     const entry = this.records.get(executionId)
     assert.ok(entry)
@@ -266,7 +267,7 @@ class ControlledParticipants implements ParticipantBoundaryFactory {
   }
 }
 
-function initializeWorkspace(python: string, workspace: string, projectId: string, missionId: string, releaseSha: string, projectionPath: string): JsonObject {
+function initializeWorkspace(python: string, workspace: string, projectId: string, missionId: string, releaseSha: string, projectionPath: string, nativeRecovery: boolean): JsonObject {
   const source = [
     'import json,sys', 'from pathlib import Path', 'repo=Path(sys.argv[1])',
     "research=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
@@ -279,14 +280,26 @@ function initializeWorkspace(python: string, workspace: string, projectId: strin
     'from research_core.workspace_schema import IdentityKind,TypedWorkspaceId',
     'from research_core.workspace_store import WorkspaceStore',
     'from test_mission_interface_direct import _direct_genesis_fixture',
-    'loaded=load_canonical_snapshot(repo,source_commit=sys.argv[5])',
-    'assert loaded.ok and loaded.value is not None, loaded.failure',
-    'seed=_direct_genesis_fixture(project_id=sys.argv[3],mission_id=sys.argv[4])',
-    'owner=MissionInterface.initialize_from_owner(Path(sys.argv[2]),project_id=sys.argv[3],mission_id=sys.argv[4],canonical_snapshot=loaded.value,genesis_seed=seed,owner_command_id="participant-process.fixture.bootstrap")',
-    // Historical genesis and the current Host policy are separate real owner operations.
-    'store=WorkspaceStore.open(WorkspacePaths.from_root(owner.workspace_root),expected_project_id=owner.project_id)',
+    'workspace=Path(sys.argv[2])',
+    'if sys.argv[8]=="native":',
+    ' import unittest',
+    ' from test_workspace_organization_store import organization_store_fixture',
+    ' from research_core.native_store_profile import requires_runtime',
+    ' harness=organization_store_fixture(unittest.TestCase(),quiesced=True,commissioning_parent=workspace.parent,commissioning_source_commit=sys.argv[5],commissioning_project_id=sys.argv[3])',
+    ' store=harness.store',
+    ' assert store.paths.root==workspace and harness.mission_id==sys.argv[4]',
+    ' with store.snapshot_connection() as connection: assert requires_runtime(connection)',
+    ' owner=MissionInterface.open(workspace,store.project_id,harness.mission_id,canonical_snapshot=harness.fixture.canonical_snapshot)',
+    ' owner.admit_participant_runtime()',
+    'else:',
+    ' loaded=load_canonical_snapshot(repo,source_commit=sys.argv[5])',
+    ' assert loaded.ok and loaded.value is not None, loaded.failure',
+    ' seed=_direct_genesis_fixture(project_id=sys.argv[3],mission_id=sys.argv[4])',
+    ' owner=MissionInterface.initialize_from_owner(workspace,project_id=sys.argv[3],mission_id=sys.argv[4],canonical_snapshot=loaded.value,genesis_seed=seed,owner_command_id="participant-process.fixture.bootstrap")',
+    ' store=WorkspaceStore.open(WorkspacePaths.from_root(owner.workspace_root),expected_project_id=owner.project_id)',
     'metadata=store.read_metadata()',
     'store.release_writer(store.reissue_writer_lease(attest_current_principal()),expected_project_commit=metadata["current_project_commit"],expected_root_digest=metadata["current_root_digest"],expected_canonical_authority_digest=metadata["canonical_authority_digest"])',
+    // The current Host policy is a genuine owner transition on either fixture.
     'metadata=store.read_metadata()',
     'cut={key:metadata[key] for key in ("current_root_digest","transition_head_digest","canonical_authority_digest")}',
     'cut["project_commit"]=metadata["current_project_commit"]',
@@ -299,7 +312,7 @@ function initializeWorkspace(python: string, workspace: string, projectId: strin
     'projection.chmod(0o600)',
   ].join('\n')
   const selection = { model: PINNED_MODEL, reasoning_effort: PINNED_REASONING_EFFORT, helper_reasoning_effort: PINNED_REASONING_EFFORT }
-  const done = spawnSync(python, ['-X', 'utf8', '-c', source, SOURCE_ROOT, workspace, projectId, missionId, releaseSha, JSON.stringify(selection), projectionPath], {
+  const done = spawnSync(python, ['-X', 'utf8', '-c', source, SOURCE_ROOT, workspace, projectId, missionId, releaseSha, JSON.stringify(selection), projectionPath, nativeRecovery ? 'native' : 'direct'], {
     cwd: SOURCE_ROOT, encoding: 'utf8', windowsHide: true,
     env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
   })
@@ -326,7 +339,7 @@ async function waitFor(check: () => boolean | Promise<boolean>, description: str
   }
 }
 
-async function fixture(context: test.TestContext, blockInitialization = false) {
+async function fixture(context: test.TestContext, blockInitialization = false, installedRecoveryRelease?: string) {
   // These Linux process cases exercise a real pathname socket. The staging
   // recipe's long TMPDIR would exceed sun_path before the socket filename.
   const root = await fs.promises.mkdtemp(path.join(process.platform === 'linux' ? '/tmp' : os.tmpdir(), 'rh-participant-process-'))
@@ -340,10 +353,13 @@ async function fixture(context: test.TestContext, blockInitialization = false) {
   assert.equal(resolved.status, 0, resolved.stderr)
   const python = resolved.stdout.trim()
   assert.ok(path.isAbsolute(python))
-  const missionWorkspaceRoot = path.join(root, 'mission')
-  const releaseSha = 'a'.repeat(40), projectId = 'project.rh.participant_process', missionId = `mission.process.${randomUUID()}`
+  const nativeRecovery = installedRecoveryRelease !== undefined
+  const releaseSha = installedRecoveryRelease ?? 'a'.repeat(40)
+  const missionWorkspaceRoot = nativeRecovery ? path.join(root, 'recovery', 'workspace') : path.join(root, 'mission')
+  if (nativeRecovery) await fs.promises.mkdir(path.dirname(missionWorkspaceRoot), { mode: 0o700 })
+  const projectId = 'project.rh.participant_process', missionId = nativeRecovery ? 'mission.1' : `mission.process.${randomUUID()}`
   const projectionPath = path.join(root, 'model-projection.json')
-  const ownerProjection = initializeWorkspace(python, missionWorkspaceRoot, projectId, missionId, releaseSha, projectionPath)
+  const ownerProjection = initializeWorkspace(python, missionWorkspaceRoot, projectId, missionId, releaseSha, projectionPath, nativeRecovery)
   const probe = path.join(root, 'native-probe')
   await fs.promises.writeFile(probe, '#!/bin/sh\nexit 0\n', { mode: 0o700 })
   const entered = path.join(root, 'initialization-entered'), release = path.join(root, 'release-initialization')
@@ -387,7 +403,7 @@ async function fixture(context: test.TestContext, blockInitialization = false) {
     running.push(run)
     return run
   }
-  const request = async (operation: string, input: JsonObject = {}, operationId = randomUUID()): Promise<JsonObject> => new Promise((resolve, reject) => {
+  const request = async (operation: string, input: JsonObject = {}, operationId: string = randomUUID()): Promise<JsonObject> => new Promise((resolve, reject) => {
     const socket = net.createConnection(socketPath)
     let response = ''
     socket.setTimeout(10_000, () => { socket.destroy(); reject(new Error('Process control socket did not complete its bounded fixture request')) })
@@ -546,6 +562,75 @@ test('quiesced schema13 startup admits the real Core before bootstrap and preser
     }
   }
   assert.equal(nativeCalls, 0)
+})
+
+test('recovery acquisition serializes scientific writes and releases them before bulk finalization', processOptions, async context => {
+  const record = path.join(SOURCE_ROOT, '.vector-mosaic-rh-mission-release.json')
+  if (!fs.existsSync(record)) { context.skip('requires an installed Mission Host release'); return }
+  const releaseSha = object(JSON.parse(await fs.promises.readFile(record, 'utf8'))).release_sha
+  assert.match(String(releaseSha), /^[a-f0-9]{40}$/)
+  const h = await fixture(context, false, String(releaseSha))
+  const run = h.start()
+  const live = await h.awaitStatus(run, value => executions(value).some(item => item.role === 'role1' && item.phase === 'running'))
+  const role1 = executions(live).find(item => item.role === 'role1')!
+  const pendingAcquisition = deferred(), allowAcquisition = deferred(), allowFinalizer = deferred()
+  const preempted = deferred(), queued = deferred()
+  const prepare = PythonMissionBridge.prototype.prepareRecoverySource
+  let acquisitionFinished = false
+  context.mock.method(PythonMissionBridge.prototype, 'prepareRecoverySource', async function (this: PythonMissionBridge,
+    ...[request, signal, observer]: Parameters<typeof prepare>) {
+    pendingAcquisition.resolve()
+    await allowAcquisition.promise
+    assert.ok(observer?.updatePreemption)
+    observer.updatePreemption.addEventListener('abort', preempted.resolve, { once: true })
+    const early = await prepare.call(this, request, signal, { ...observer,
+      finalizer: terminal => { void allowFinalizer.promise.then(() => observer.finalizer?.(terminal)) } })
+    assert.equal(early.status, 'acquired')
+    acquisitionFinished = true
+    return early
+  })
+  const requestId = randomUUID().replaceAll('-', '')
+  const input = { protected_cut: null, protected_position: null }
+  const source = h.request('prepare_recovery_source', input, requestId)
+  try {
+    await pendingAcquisition.promise
+    const admit = ParticipantControl.prototype.admit
+    context.mock.method(ParticipantControl.prototype, 'admit', function <T>(this: ParticipantControl, action: () => Promise<T>) {
+      const result = admit.call(this, action)
+      queued.resolve()
+      return result
+    })
+    const semantic = PythonMissionBridge.prototype.executeParticipantSemanticOperation
+    let originalWrites = 0
+    context.mock.method(PythonMissionBridge.prototype, 'executeParticipantSemanticOperation', function (this: PythonMissionBridge,
+      ...args: Parameters<typeof semantic>) {
+      if (object(args[0]).operation === 'record_strategy') {
+        originalWrites++
+        assert.equal(acquisitionFinished, true, 'a scientific write reached Core before its recovery cut was acquired')
+      }
+      return semantic.apply(this, args)
+    })
+    const scientific = h.native.invokeTool(String(role1.executionId), 'rh_mission', { operation: 'record_strategy', input: {
+      mission_continuation: 'continue', integrated_comparison: 'A scientific write during background recovery publication.',
+      selected_bets: [], reconsideration_conditions: [{ condition: 'Revisit this synthetic Strategy after the source test.' }] } })
+    await queued.promise
+    allowAcquisition.resolve()
+    const write = await scientific
+    assert.equal(write.success, true, JSON.stringify(write.body))
+    assert.equal(originalWrites, 1)
+    const preemption = h.request('preempt_recovery_source_for_update', input, requestId)
+    await preempted.promise
+    allowFinalizer.resolve()
+    const receipt = object((await source).result)
+    assert.ok(['published', 'safe_skip'].includes(String(object(receipt.result).status)))
+    assert.deepEqual(object((await preemption).result), receipt)
+  } finally {
+    allowAcquisition.resolve()
+    allowFinalizer.resolve()
+  }
+  h.native.settle()
+  h.signalStop()
+  await h.finish(run)
 })
 
 test('operator socket delivers one attributed research request to the original running Role1', processOptions, async context => {

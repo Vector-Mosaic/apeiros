@@ -692,6 +692,8 @@ export async function runMissionHostProcess(
     failed = true
     failure = error
     requestStop()
+    process.stderr.write(`${JSON.stringify({ status: 'error', subsystem: 'participant_run', operation_id: stopOperationId,
+      failure: runtime.host.describeFailure(error) })}\n`)
     if (stopOperationId !== null) notifications.hostFailure(stopOperationId, error)
   }
   if (stopPromise !== null) {
