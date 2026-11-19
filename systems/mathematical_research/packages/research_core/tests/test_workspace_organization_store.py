@@ -259,6 +259,26 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
 
         return h, save
 
+    def test_adoption_rechecks_an_introduction_changed_during_its_cut_verification(self):
+        from research_core import native_store_profile as profile
+
+        harness = organization_store_fixture(self, quiesced=True)
+        with closing(schema._connect_workspace(harness.store.paths.database)) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            introduction = profile.witness(connection)
+            verify_cut = profile._authenticated_native_cut
+
+            def corrupt_before_cut(current, **kwargs):
+                self.assertIs(current, connection)
+                current.execute("UPDATE rhx_store_profile SET witness_sha256=? WHERE singleton=1", ("0" * 64,))
+                return verify_cut(current, **kwargs)
+
+            with patch.object(profile, "_authenticated_native_cut", side_effect=corrupt_before_cut):
+                with self.assertRaises(store.WorkspaceIntegrityError):
+                    profile._authenticated_adoption(connection)
+            connection.execute("ROLLBACK")
+            self.assertEqual(profile.witness(connection), introduction)
+
     def test_ordinary_context_edits_preserve_qualifications_and_reject_stale_bases(self):
         h, save = self._ordinary_context_writer()
         request = {

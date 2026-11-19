@@ -680,7 +680,11 @@ def verify_schema_contract(connection, *, allow_sealed_delete=False, schema_vers
 
 
 def schema_at_cut(connection, project_commit_no, physical_schema):
-    value = _authenticated_witness(connection)
+    return _schema_from_introduction(connection, project_commit_no, physical_schema,
+                                     _authenticated_witness(connection))
+
+
+def _schema_from_introduction(connection, project_commit_no, physical_schema, value):
     if project_commit_no <= value["source_project_commit"]:
         original = value["source_schema_contract"]
         return replace(physical_schema, schema_version=original["schema_version"],
@@ -715,7 +719,7 @@ def validate_cut_descriptor(connection, project_commit_no, descriptor):
 
 
 def _authenticated_native_cut(connection, *, project_id, cut, expected_tail=None,
-                              full_envelope=False):
+                              full_envelope=False, _adoption_read=None):
     """Authenticate a post-introduction root6 cut without a profile recursion.
 
     Ordinary proof uses the existing bounded root6 transition owner, including
@@ -732,7 +736,8 @@ def _authenticated_native_cut(connection, *, project_id, cut, expected_tail=None
         _fail("profile transition lacks its exact native source cut")
     physical = physical_contract(connection,
         allow_sealed_delete=schema.connection_profile(connection).journal_mode == "delete")
-    selected_schema = schema_at_cut(connection, cut, physical)
+    selected_schema = (schema_at_cut(connection, cut, physical) if _adoption_read is None
+                       else _adoption_read.schema_at_cut(connection, cut, physical))
     bindings = store._root6_transition_bindings_at_cut(connection,
         project_id=project_id, project_commit_no=cut, schema_contract=contract_value(selected_schema),
         _profile_anchor_schema=selected_schema)
@@ -777,9 +782,11 @@ def _validate_adoption_body(value, bridge):
     return value
 
 
-def _verify_adoption_boundary(connection, value, introduction):
+def _verify_adoption_boundary(connection, value, introduction, *, _adoption_read=None):
     from . import workspace_store as store
     bridge = bridge_for(connection)
+    if _adoption_read is not None and _adoption_read.value is not introduction:
+        _fail("adoption source differs from its proved introduction")
     _validate_adoption_body(value, bridge)
     if (introduction["format_id"] != LEGACY_FORMAT_ID
             or store.canonical_payload(introduction).sha256 != value["original_witness_sha256"]
@@ -787,11 +794,11 @@ def _verify_adoption_boundary(connection, value, introduction):
         _fail("compact-page adoption changed its original construction witness")
     old = value["source_tail"]["project_commit"]
     _source, _source_journal, source_tail, previous = _authenticated_native_cut(connection,
-        project_id=value["project_id"], cut=old, expected_tail=value["source_tail"])
+        project_id=value["project_id"], cut=old, expected_tail=value["source_tail"], _adoption_read=_adoption_read)
     if previous != value["previous_index_descriptor"]:
         _fail("compact-page adoption predecessor descriptor differs")
     current, journal, tail, descriptor = _authenticated_native_cut(connection,
-        project_id=value["project_id"], cut=old + 1, full_envelope=True)
+        project_id=value["project_id"], cut=old + 1, full_envelope=True, _adoption_read=_adoption_read)
     validate_descriptor(descriptor, bridge.profile_digest)
     authorization = {"profile": TAG, "profile_adoption_sha256": store.canonical_payload(value).sha256}
     request = store.canonical_payload({"command_kind": ADOPTION_COMMAND, **authorization})
@@ -814,6 +821,37 @@ def _verify_adoption_boundary(connection, value, introduction):
     return descriptor
 
 
+@dataclass(frozen=True, slots=True)
+class _AdoptionRead:
+    """Introduction proved once inside a single synchronous adoption read."""
+    connection: sqlite3.Connection
+    bridge: object
+    changes: int | None
+    value: Mapping
+
+    @classmethod
+    def authenticate(cls, connection):
+        bridge = bridge_for(connection)
+        value = _authenticated_witness(connection)
+        changes = (connection.total_changes if connection.in_transaction
+                   and bridge.writer_admission is None else None)
+        return cls(connection, bridge, changes, value)
+
+    def schema_at_cut(self, connection, cut, physical):
+        # The serving-cut and adoption-boundary readers issue no writes or
+        # transaction control. A later call gets a new introduction proof.
+        bridge = bridge_for(connection)
+        if (connection is not self.connection or bridge is not self.bridge
+                or not connection.in_transaction or self.changes != connection.total_changes
+                or bridge.writer_admission is not None):
+            return schema_at_cut(connection, cut, physical)
+        try:
+            validate_reader_for_producer(bridge, self.value["native_sha256"])
+        except ValueError as exc:
+            _fail(str(exc))
+        return _schema_from_introduction(connection, cut, physical, self.value)
+
+
 def _authenticated_adoption(connection):
     """Authenticate the immutable capability from the current committed graph.
 
@@ -823,15 +861,16 @@ def _authenticated_adoption(connection):
     proofs = _direct_read_proofs(connection)
     if proofs is not None and proofs.adoption_checked:
         return proofs.adoption
-    bridge = bridge_for(connection)
-    introduction = _authenticated_witness(connection)
+    checked = _AdoptionRead.authenticate(connection)
+    introduction, bridge = checked.value, checked.bridge
     if bridge.format_id == LEGACY_FORMAT_ID:
         return None
     metadata = connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
     if metadata is None or metadata["project_id"] != introduction["project_id"]:
         _fail("compact-page profile lacks its current Store lineage")
     current, _journal, _tail, descriptor = _authenticated_native_cut(connection,
-        project_id=introduction["project_id"], cut=metadata["current_project_commit"])
+        project_id=introduction["project_id"], cut=metadata["current_project_commit"],
+        _adoption_read=checked)
     if any(current[key] != metadata[other] for key, other in (
             ("root_digest", "current_root_digest"), ("transition_head_digest", "transition_head_digest"),
             ("canonical_authority_digest", "canonical_authority_digest"))):
@@ -842,7 +881,7 @@ def _authenticated_adoption(connection):
         if descriptor["projection_profile_digest"] != bridge.profile_digest_for_format(introduction["format_id"]):
             _fail("successor native profile has no authenticated adoption")
     else:
-        _verify_adoption_boundary(connection, value, introduction)
+        _verify_adoption_boundary(connection, value, introduction, _adoption_read=checked)
         if (descriptor["projection_profile_digest"] != bridge.profile_digest
                 or metadata["current_project_commit"] <= value["source_tail"]["project_commit"]):
             _fail("compact-page adoption is outside the serving lineage")

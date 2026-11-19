@@ -1560,6 +1560,60 @@ test('participant read failures retain safe owner codes without inventing a muta
 })
 
 
+test('research read failures show the selected public fields only for a rejected request shape', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  const enumItems = { type: 'array', items: { type: 'string', enum: ['internal', 'external'] } }
+  h.config.researchReadRequestSchema = { oneOf: [
+    { properties: { mode: { const: 'usage' }, topics: {} } },
+    { properties: { mode: { const: 'retrieve' }, selection: { oneOf: [
+      { properties: { mode: { const: 'discover' }, purpose: {}, query: {}, corpora: enumItems, source_ids: {} } },
+      { properties: { mode: { const: 'history_inventory' }, source_families: {} } },
+    ] } } },
+  ] }
+  await h.add('root', 'mission.role1', 'role1')
+  const owner = h.host as unknown as { tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+  const context = { signal: new AbortController().signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root',
+    parentThreadId: null, depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null,
+    executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+  let failure = new MissionBridgeError('private exception', 1, [])
+  let calls = 0
+  h.bridge.executeParticipantResearchRead = async () => { calls++; throw failure }
+  const read = async (selection: JsonObject) => {
+    const result = await owner.tool('root', { threadId: 'thread-root', turnId: 'turn', callId: 'read-' + calls,
+      tool: 'rh_mission_research_read', namespace: null, arguments: { mode: 'retrieve', selection } }, context)
+    assert.equal(result.success, false)
+    const body = JSON.parse(result.contentItems[0]!.text)
+    assert.equal(body.status, 'read_failed')
+    assert.equal(body.owner_read, undefined)
+    assert.doesNotMatch(result.contentItems[0]!.text, /private|source_families/)
+    return body
+  }
+  const selected = { mode: 'discover', purpose: 'private purpose', query: 'private query' }
+  const rejected = (location: string) => ({ code: 'research_read_request_invalid', location, message: 'private message' })
+  failure = new MissionBridgeError('private exception', 1, [rejected('$.selection.source_families')])
+  const invalid = await read({ ...selected, source_families: ['private family'] })
+  assert.deepEqual(invalid.error, { code: 'research_read_request_invalid' })
+  assert.deepEqual(invalid.correction, { usage_call: { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } },
+    enclosing_location: '$.selection', mode: 'discover', allowed_fields: ['mode', 'purpose', 'query', 'corpora', 'source_ids'] })
+  failure = new MissionBridgeError('private exception', 1, [rejected('$.selection.corpora[0]')])
+  const invalidCorpus = await read({ ...selected, corpora: ['private corpus'] })
+  assert.equal(invalidCorpus.correction.location, '$.selection.corpora[0]')
+  assert.deepEqual(invalidCorpus.correction.field_constraints, [{ type: 'string', enum: ['internal', 'external'] }])
+  for (const errors of [
+    [{ code: 'mission_operation_unavailable', message: 'private detail' }],
+    [{ code: 'mission_organization_permission_denied', message: 'private detail' }],
+    [rejected('$.selection'), { code: 'private_unknown_failure' }],
+  ]) {
+    failure = new MissionBridgeError('private exception', 1, errors)
+    const denied = await read(selected)
+    assert.equal(denied.correction, undefined)
+    assert.equal(denied.error.outcome, 'unresolved')
+  }
+  assert.equal(calls, 5)
+  assert.equal(h.semanticCalls, 0)
+})
+
 test('concurrent launch and recovery reserve one actual native materialization', async () => {
   const h = await harness()
   try {

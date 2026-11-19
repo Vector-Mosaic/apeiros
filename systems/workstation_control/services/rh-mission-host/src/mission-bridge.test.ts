@@ -6,6 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { readReleaseModelRuntimeProfile } from './config.js'
+import { participantResearchReadCorrection } from './mission-host.js'
 
 import {
   CheckpointCommittedSourceHandoffBridgeError,
@@ -1765,6 +1766,41 @@ async function exerciseRole1FormalBridge(installedRoot?: string): Promise<void> 
     assert.equal(((orientation.participant as JsonObject).authorization as JsonObject).role, 'role1')
     assert.equal(orientation.historical_checkpoint_is_current_authority, false)
     assert.deepEqual((orientation.scientific_inheritance as JsonObject).scientific_context, initialOrientation.scientific_context)
+    if (installed) {
+      const projection = JSON.parse(fs.readFileSync(path.join(releaseRoot, '.vector-mosaic-rh-mission-model-projection.json'), 'utf8'))
+      const schema = projection.research_read_tool.request_schema
+      const query = { cursor_mac_key: 'e'.repeat(64) }
+      const invalid = { mode: 'retrieve', selection: { mode: 'discover', purpose: 'Find a fixture source.',
+        query: 'fixture query', source_families: ['sensitive fixture value'] } }
+      await assert.rejects(bridge.executeParticipantResearchRead(invalid, binding, undefined, query), error => {
+        assert.ok(error instanceof MissionBridgeError)
+        assert.deepEqual(error.ownerErrors.map(item => (item as JsonObject).location), ['$.selection.source_families'])
+        const correction = participantResearchReadCorrection(error, invalid, schema)
+        assert.ok(correction)
+        assert.equal(correction.enclosing_location, '$.selection')
+        assert.equal(correction.mode, 'discover')
+        const fields = correction.allowed_fields as string[]
+        assert.ok(fields.includes('corpora') && fields.includes('source_ids'))
+        assert.doesNotMatch(JSON.stringify(correction), /source_families|sensitive fixture value|fixture query/)
+        assert.deepEqual(correction.usage_call, { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } })
+        return true
+      })
+      const valid = { mode: 'retrieve', selection: { mode: 'read', purpose: 'Read the current fixture Strategy.',
+        ids: ['strategy:strategy.theta.1'] } }
+      const result = await bridge.executeParticipantResearchRead(valid, binding, undefined, query)
+      assert.equal(result.participant_id, participantId)
+      assert.equal((result.result as JsonObject).mode, 'read')
+      const usage = { mode: 'usage' }
+      const succeeded = await bridge.executeParticipantResearchRead(usage, binding, undefined, query)
+      assert.deepEqual((succeeded.result as JsonObject).selection_schema,
+        schema.oneOf.find((form: JsonObject) => (form.properties as JsonObject).selection).properties.selection)
+      assert.equal(succeeded.project_commit_cut, result.project_commit_cut)
+      await assert.rejects(bridge.executeParticipantResearchRead(valid, { ...binding, executionId: 'stale-execution' }, undefined, query), error => {
+        assert.ok(error instanceof MissionBridgeError)
+        assert.equal(participantResearchReadCorrection(error, valid, schema), null)
+        return true
+      })
+    }
     const afterMaterialization = await bridge.hostSnapshot()
     assert.deepEqual((afterMaterialization.executive_orientation as JsonObject).scientific_context, initialOrientation.scientific_context)
     assert.equal((((afterMaterialization.current_state as JsonObject).mission as JsonObject).summary as JsonObject).scientific_context_id, null)

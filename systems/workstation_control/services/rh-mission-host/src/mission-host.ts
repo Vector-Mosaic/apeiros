@@ -1743,24 +1743,64 @@ export function participantRequestCorrection(
   if (!isRecord(issue)) return null
   const correction: JsonObject = { usage_call: { tool: 'rh_mission', arguments: { operation: 'usage', input: { for_operation: operation } } } }
   if (typeof issue.location !== 'string' || !/^\$\.input(?:\.[a-z][a-z0-9_]*|\[(?:0|[1-9][0-9]{0,9})\])*$/.test(issue.location)) return correction
+  return projectedFieldCorrection(correction, issue.location, '$.input', request.input, projection.operationGuides[operation]!.input_schema)
+}
 
-  let schemas = schemaBranches(projection.operationGuides[operation]!.input_schema)
-  let submitted = request.input
-  let location = '$.input'
-  for (const [segment, key, index] of issue.location.slice(location.length).matchAll(/\.([a-z][a-z0-9_]*)|\[([0-9]+)\]/g)) {
+export function participantResearchReadCorrection(
+  error: unknown, request: JsonObject, schema: MissionHostConfig['researchReadRequestSchema'],
+): JsonObject | null {
+  if (!(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null ||
+      error.ownerErrors.length !== 1) return null
+  const [issue] = error.ownerErrors
+  if (!isRecord(issue) || issue.code !== 'research_read_request_invalid') return null
+  const correction = { usage_call: { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } } }
+  if (typeof issue.location !== 'string' || !/^\$(?:\.|\[|$)/.test(issue.location)) return correction
+  return projectedFieldCorrection(correction, issue.location, '$', request, schema, true)
+}
+
+function projectedFieldCorrection(
+  correction: JsonObject, issueLocation: string, rootLocation: string, submitted: unknown, schema: unknown, readMenu = false,
+): JsonObject {
+  const branchesAt = (field: unknown, value: unknown) => {
+    const branches = schemaBranches(field)
+    if (readMenu && isRecord(value) && typeof value.mode === 'string') {
+      const matched = branches.filter(branch => isRecord(branch.properties) && isRecord(branch.properties.mode) &&
+        branch.properties.mode.const === value.mode)
+      if (matched.length) return matched
+    }
+    return branches
+  }
+  let schemas = branchesAt(schema, submitted)
+  let location = rootLocation
+  for (const match of issueLocation.slice(location.length).matchAll(/\.([a-z][a-z0-9_]*)|\[((?:0|[1-9][0-9]{0,9}))\]/g)) {
+    if (rootLocation.length + match.index !== location.length) break
+    const [segment, key, index] = match
+    const end = location.length + segment.length
+    if (end < issueLocation.length && issueLocation[end] !== '.' && issueLocation[end] !== '[') break
+    let next: JsonObject[]
     if (key !== undefined) {
-      schemas = schemas.flatMap(schema => isRecord(schema.properties) && Object.hasOwn(schema.properties, key)
-        ? schemaBranches(schema.properties[key]) : [])
       submitted = isRecord(submitted) && Object.hasOwn(submitted, key) ? submitted[key] : undefined
+      next = schemas.flatMap(schema => isRecord(schema.properties) && Object.hasOwn(schema.properties, key)
+        ? branchesAt(schema.properties[key], submitted) : [])
     } else {
       if (!Array.isArray(submitted) || Number(index) >= submitted.length) break
-      schemas = schemas.flatMap(schema => schemaBranches(schema.items))
       submitted = submitted[Number(index)]
+      next = schemas.flatMap(schema => branchesAt(schema.items, submitted))
     }
-    if (!schemas.length) break
+    if (!next.length) break
+    schemas = next
     location += segment
   }
-  if (location !== issue.location) return { ...correction, enclosing_location: location }
+  if (readMenu) {
+    const properties = schemas.map(schema => schema.properties).filter(isRecord)
+    const modes = [...new Set(properties.flatMap(fields => isRecord(fields.mode) && typeof fields.mode.const === 'string' ? [fields.mode.const] : []))]
+    if (modes.length > 1) correction.allowed_modes = modes
+    else if (properties.length) {
+      if (modes.length === 1) correction.mode = modes[0]
+      correction.allowed_fields = [...new Set(properties.flatMap(fields => Object.keys(fields)))]
+    }
+  }
+  if (location !== issueLocation) return { ...correction, enclosing_location: location }
   const fields = ['type', 'enum', 'const', 'pattern', 'description', 'required', 'minimum', 'minLength', 'minItems', 'maxItems', 'uniqueItems', 'minProperties']
   const constraints = new Map<string, JsonObject>()
   for (const schema of schemas) {

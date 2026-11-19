@@ -15,7 +15,7 @@ import type { MissionHostConfig } from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
-import { missionLaunchContract, modelMissionCall, modelMissionUsage, participantRequestCorrection, requireMissionHostSnapshot } from './mission-host.js'
+import { missionLaunchContract, modelMissionCall, modelMissionUsage, participantRequestCorrection, participantResearchReadCorrection, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { participantMessageId, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
@@ -1477,6 +1477,14 @@ export class ParticipantMissionHost {
             ...originalEffectRecovery(call.tool, messageRequest, binding, originalId) }
       const correction = call.tool === 'rh_mission' ? participantRequestCorrection(error, argumentsObject, this.missionProjection(execution.role)) : null
       if (correction) response.correction = correction
+      if (call.tool === 'rh_mission_research_read') {
+        const readCorrection = participantResearchReadCorrection(error, argumentsObject, this.config.researchReadRequestSchema)
+        if (readCorrection) {
+          response.error = { code: 'research_read_request_invalid' }
+          response.correction = readCorrection
+          response.meaning = 'Core rejected the request shape. Use the correction to revise this read.'
+        }
+      }
       if (admittedRequestDigest !== null && !responseRecorded) {
         try { await this.operations.complete(originalId, binding, originalRequest, response, false) }
         catch { response.response_custody = 'unconfirmed' }
