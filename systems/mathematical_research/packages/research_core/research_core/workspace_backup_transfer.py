@@ -1277,8 +1277,14 @@ class PortableBackupReceiver:
     def __init__(self, *, export: Mapping[str, Any], expected_export_sha256: str,
                  operation_root: Path | str, backup_root: Path | str,
                  disk_reserve_bytes: int = RESERVE,
+                 local_volume: tuple[int, int] | None = None,
                  cancel_requested: Callable[[], bool] | None = None,
                  progress: Callable[[str, int, int], None] | None = None):
+        if local_volume is not None and (
+                type(local_volume) is not tuple or len(local_volume) != 2
+                or any(type(value) is not int or value < 0 for value in local_volume)):
+            _fail("invalid local receiver volume binding")
+        self.local_volume = local_volume
         self.export = loads_strict_json_bytes(canonical_json_bytes(export))
         if (self.export.get("schema") not in {CHECKPOINT_EXPORT_SCHEMA, STOPPED_EXPORT_SCHEMA} or self.export.get("status") != "complete"
                 or _sha(self.export) != expected_export_sha256 or self.export.get("canonical_effect") != "none"):
@@ -1311,7 +1317,8 @@ class PortableBackupReceiver:
         self.total = sum(item["length"] for item in self.files) + len(self.fence)
         self.maximum_repeated = max(MAX_CHUNK, *(item["length"] for item in self.files))
         self.binding = {"source_export_sha256": self.export_sha, "backup_root": str(self.backup_root),
-            "backup_parent_identity": self.parent_identity, "state_identity": self.root_identity,
+            "backup_parent_identity": self._durable_pin(self.parent_identity),
+            "state_identity": self._durable_pin(self.root_identity),
             "disk_reserve_bytes": self.reserve}
         self._hasher = None
         self._hash_key = None
@@ -1319,6 +1326,31 @@ class PortableBackupReceiver:
         self._copy_failure = None
         self.cancel_requested = cancel_requested
         self.progress = progress
+
+    def _durable_pin(self, physical: list[int]) -> list[int]:
+        """Only an enrolled local filesystem changes how its device number is saved.
+
+        The caller authenticates the current device and its enrollment. All
+        open/descriptor comparisons still use actual kernel identities.
+        """
+        if self.local_volume is None:
+            return physical
+        current, enrolled = self.local_volume
+        if physical[0] != current:
+            _fail("local receiver path is outside its enrolled volume")
+        return [enrolled, *physical[1:]]
+
+    def _open_target(self, copier: ResumableFileTarget, relative: str) -> list[int]:
+        if self.local_volume is not None:
+            parent = self.stage
+            for part in Path(relative).parts[:-1]:
+                parent = parent / part
+                if not parent.exists():
+                    break
+                self._durable_pin(_pair(parent, directory=True))
+        cursor = {}
+        copier._open_part(relative, cursor)
+        return self._durable_pin(cursor["target_identity"])
 
     def _check_cancel(self) -> None:
         callback = getattr(self, "cancel_requested", None)
@@ -1341,8 +1373,13 @@ class PortableBackupReceiver:
             self._emit(phase, index, len(entries))
 
     def _file_closure(self, location: Path, phase: str) -> set[str]:
-        return {path.relative_to(location).as_posix()
-                for path in self._entries(phase, location.rglob("*")) if path.is_file()}
+        files = set()
+        for path in self._entries(phase, location.rglob("*")):
+            if self.local_volume is not None:
+                self._durable_pin([path.lstat().st_dev])
+            if path.is_file():
+                files.add(path.relative_to(location).as_posix())
+        return files
 
     def _protect(self, location: Path, prefix: str) -> None:
         recovery._protect_closed_tree(location, deny_delete=False, explicit_windows_acl=True,
@@ -1389,13 +1426,13 @@ class PortableBackupReceiver:
             else:
                 self.stage.mkdir(mode=0o700)
             recovery._fsync_directory(self.backup_root)
-            state["stage_identity"] = _pair(self.stage, directory=True)
+            state["stage_identity"] = self._durable_pin(_pair(self.stage, directory=True))
             self._save(state)
         return state
 
     def _pins(self, state: Mapping[str, Any], *, permission_replay: bool = False) -> None:
         for relative, expected in self._entries("portable_restore_validate_entries", state["pins"].items()):
-            actual = _identity(_plain(self.stage / relative))
+            actual = self._durable_pin(_identity(_plain(self.stage / relative)))
             if (actual[:4] != expected[:4] if permission_replay else actual != expected):
                 _fail("portable completed payload changed")
 
@@ -1404,13 +1441,21 @@ class PortableBackupReceiver:
         self._check_cancel()
         if type(byte_budget) is not int or not 1 <= byte_budget <= MAX_CHUNK:
             _fail("invalid portable copy budget")
+        if self.local_volume is not None:
+            # Existing control files can also be individually mounted. Reject
+            # a displaced owner before opening a lease or reading saved proof.
+            self._durable_pin(_private_root(self.root))
+            for name in ("operation.lock", "portable-cursor.json", "receipt.json", "progress.json"):
+                control = self.root / name
+                if control.exists():
+                    self._durable_pin(_pair(control))
         with acquire_kernel_lease(self.root / "operation.lock", format_name=PORTABLE_RECEIPT_SCHEMA,
                                   scope={"operation_id": self.export["operation_id"]}):
             if _private_root(self.root) != self.root_identity or _pair(self.backup_root, directory=True) != self.parent_identity:
                 _fail("portable receiver root changed")
             state = self._state()
             location = self.final if self.final.exists() else self.stage
-            if _pair(location, directory=True) != state["stage_identity"]:
+            if self._durable_pin(_pair(location, directory=True)) != state["stage_identity"]:
                 _fail("portable materialization incarnation changed")
             rehash = False
             if state["phase"] in {"restore_copy", "extra_copy"}:
@@ -1437,7 +1482,7 @@ class PortableBackupReceiver:
             elif state["phase"] == "complete":
                 with self._copy_boundary("completed_validation"):
                     for relative, expected in self._entries("portable_complete_verify_entries", state["completed_pins"].items()):
-                        if _identity(_plain(self.final / relative, protected=True)) != expected:
+                        if self._durable_pin(_identity(_plain(self.final / relative, protected=True))) != expected:
                             _fail("completed portable BackupSet changed before archive custody")
                     if self._file_closure(self.final, "portable_complete_closure_entries") != set(state["completed_pins"]):
                         _fail("completed portable BackupSet closure changed")
@@ -1475,9 +1520,8 @@ class PortableBackupReceiver:
                 copier = ResumableFileTarget(self.stage)
                 for item in selected:
                     self._check_cancel()
-                    cursor = {}
-                    copier._open_part(item["path"], cursor)
-                    targets.append({"path": item["path"], "target_identity": cursor["target_identity"]})
+                    targets.append({"path": item["path"],
+                                    "target_identity": self._open_target(copier, item["path"])})
                     self._check_cancel()
             intent = {"kind": self.BATCH_KIND, "phase": state["phase"],
                       "index": state["index"], "copied_bytes": state["copied_bytes"], "targets": targets}
@@ -1515,7 +1559,7 @@ class PortableBackupReceiver:
                 published = os.path.lexists(destination)
                 if published and os.path.lexists(part):
                     _fail("portable batch has conflicting publication names")
-                actual = _identity(_plain(destination if published else part))
+                actual = self._durable_pin(_identity(_plain(destination if published else part)))
                 writable = recovery._write_bit_present((actual[5],))
                 if (actual[:2] != target["target_identity"] or actual[2] > item["length"]
                         or (published or not writable) and actual[2] != item["length"]
@@ -1544,14 +1588,15 @@ class PortableBackupReceiver:
         if state["file"] is None:
             state["file"] = {"offset": 0, "last_identity": None}
             with self._copy_boundary("target_open"):
-                copier._open_part(item["path"], state["file"])
+                state["file"]["target_identity"] = self._open_target(copier, item["path"])
             self._save(state)
         cursor = state["file"]
         offset = cursor["offset"]
         destination = self.stage / item["path"]
         with self._copy_boundary("target_metadata"):
             current = destination if destination.exists() else copier._part(item["path"])
-            actual = _identity(_plain(current))
+            physical = _identity(_plain(current))
+            actual = self._durable_pin(physical)
             if actual[:2] != cursor["target_identity"] or actual[2] < offset:
                 _fail("portable partial file incarnation or extent changed")
             if cursor["last_identity"] is not None and actual != cursor["last_identity"] and actual[2] == offset:
@@ -1563,7 +1608,7 @@ class PortableBackupReceiver:
             length = min(budget, offset - self._hash_offset)
             with self._copy_boundary("prefix_read"):
                 self._check_cancel()
-                prefix = _read_chunk(current, self._hash_offset, length, actual, protected=False)
+                prefix = _read_chunk(current, self._hash_offset, length, physical, protected=False)
                 self._check_cancel()
                 self._hasher.update(prefix)
             self._hash_offset += length
@@ -1587,13 +1632,14 @@ class PortableBackupReceiver:
                 _fail("portable file SHA256 differs from authenticated source")
         with self._copy_boundary("target_write_publish"):
             self._check_cancel()
-            copier._write_chunk(item["path"], cursor, raw, offset, final=final)
+            copier._write_chunk(item["path"], {"target_identity": physical[:2]}, raw, offset, final=final)
             self._check_cancel()
         with self._copy_boundary("target_readback"):
             self._check_cancel()
             written = destination if final else copier._part(item["path"])
-            pin = _identity(_plain(written))
-            if _read_chunk(written, offset, length, pin, protected=False) != raw:
+            physical = _identity(_plain(written))
+            pin = self._durable_pin(physical)
+            if _read_chunk(written, offset, length, physical, protected=False) != raw:
                 _fail("portable fsynced readback differs")
             self._check_cancel()
         state["copied_bytes"] += length
@@ -1619,7 +1665,7 @@ class PortableBackupReceiver:
         self._protect(self.stage, "portable_restore")
         verification = recovery.RestoreVerification(digest, fence_digest, _sha(seal), "not_run", count, recovery._now())
         state["restore_test"] = recovery._restore_test_record(verification).to_payload()
-        state["pins"] = {name: _identity(_plain(self.stage / name, protected=True))
+        state["pins"] = {name: self._durable_pin(_identity(_plain(self.stage / name, protected=True)))
                          for name in self._entries("portable_restore_pin_entries", state["pins"])}
         state["phase"] = "convert"
         self._save(state)
@@ -1632,12 +1678,14 @@ class PortableBackupReceiver:
             # An interrupted directory ACL transition may change inherited ACL
             # bookkeeping/ctime, but never the independently denied payload's
             # incarnation, extent or content mtime.
-            if _identity(_plain(self.stage / name, protected=True))[:4] != pin[:4]:
+            if self._durable_pin(_identity(_plain(self.stage / name, protected=True)))[:4] != pin[:4]:
                 _fail("tested portable payload changed before backup publication")
         for directory in self._entries("portable_convert_permissions_entries",
                 (self.stage, *(p for p in self.stage.rglob("*") if p.is_dir()))):
             # Retain the explicit per-file denies earned by _seal. Removing all
             # ACLs recursively would unnecessarily expose the tested payloads.
+            if self.local_volume is not None:
+                self._durable_pin(_pair(directory, directory=True))
             recovery._remove_windows_write_deny(directory)
             recovery._make_owner_writable(directory)
         protected, digest, _fence, _count = recovery._expected_restored_materialization(self.manifest)
@@ -1647,6 +1695,7 @@ class PortableBackupReceiver:
             path = self.stage / name
             if path.exists():
                 pin = _identity(_plain(path))
+                self._durable_pin(pin)
                 if pin[2] != len(expected) or _read_chunk(path, 0, len(expected), pin, protected=False) != expected:
                     _fail("restore-only metadata differs before retirement")
                 if os.name == "nt":
@@ -1654,7 +1703,7 @@ class PortableBackupReceiver:
                     recovery._make_owner_writable(path)
                 path.unlink()
                 recovery._fsync_directory(self.stage)
-        payload_pins = {name: _identity(_plain(self.stage / name, protected=True))
+        payload_pins = {name: self._durable_pin(_identity(_plain(self.stage / name, protected=True)))
                        for name in self._entries("portable_convert_pin_entries", payload_pins)}
         state.update(pins=payload_pins, phase="extra_copy", index=0, file=None)
         self._save(state)
@@ -1674,7 +1723,7 @@ class PortableBackupReceiver:
             # test and have not acquired the enclosing BackupSet ACL yet. Check
             # earned byte identities first, then protect and verify the complete
             # tree below before emitting any completion receipt.
-            actual_pin = _identity(_plain(location / name))
+            actual_pin = self._durable_pin(_identity(_plain(location / name)))
             if (actual_pin[:4] != pin[:4] if permission_replay else actual_pin != pin):
                 _fail("portable verified member changed before publication")
         expected = {item["path"] for item in self.files}
@@ -1697,7 +1746,7 @@ class PortableBackupReceiver:
         _complete_portable_manifest(self.export, receipt, expected_schema=self.export["schema"])
         _write_once(self.root / "receipt.json", canonical_json_bytes(receipt))
         self._emit("portable_publish_commit", 2, 3)
-        state["completed_pins"] = {name: _identity(_plain(self.final / name, protected=True))
+        state["completed_pins"] = {name: self._durable_pin(_identity(_plain(self.final / name, protected=True)))
             for name in self._entries("portable_publish_pin_entries",
                 sorted({"manifest.json", *(item["path"] for item in self.files)}))}
         state["phase"] = "complete"

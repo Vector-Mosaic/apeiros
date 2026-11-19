@@ -231,9 +231,12 @@ class StoppedPortableBackupTransferTests(unittest.TestCase):
                     expected_export_sha256=transfer._sha(legacy_export),
                     operation_root=received, backup_root=backups)
 
-            def receiver(offer=export):
+            current_device = backups.stat().st_dev
+            enrolled_device = current_device + 1
+
+            def receiver(offer=export, *, volume=(current_device, enrolled_device)):
                 return transfer.PortableBackupReceiver(export=offer, expected_export_sha256=transfer._sha(offer),
-                    operation_root=received, backup_root=backups)
+                    operation_root=received, backup_root=backups, local_volume=volume)
 
             for altered in ("legacy", "cut", "active", "engine", "claim"):
                 wrong = deepcopy(export)
@@ -262,6 +265,20 @@ class StoppedPortableBackupTransferTests(unittest.TestCase):
                 self.assertIsNone(manifest.checkpoint_source)
                 self.assertEqual(manifest.restore_test.sqlite_integrity, "not_run")
                 self.assertEqual(list(backups.iterdir()), [resumed.final])
+                # The cursor uses the enrolled device throughout; the actual
+                # file reads, kernel lease and readback use the live device.
+                saved = transfer._small(received / "portable-cursor.json")
+                self.assertEqual(saved["binding"]["state_identity"], [enrolled_device, received.stat().st_ino])
+                self.assertEqual(saved["stage_identity"], [enrolled_device, resumed.final.stat().st_ino])
+                for name, pin in saved["completed_pins"].items():
+                    physical = transfer._identity(transfer._plain(resumed.final / name, protected=True))
+                    self.assertEqual(pin, [enrolled_device, *physical[1:]])
+                with self.assertRaises(recovery.RecoveryError):
+                    receiver(volume=(current_device + 2, enrolled_device))
+                for changed_binding in (None, (current_device, enrolled_device + 1)):
+                    with self.assertRaises(recovery.RecoveryError):
+                        receiver(volume=changed_binding).step(read)
+                self.assertEqual(receiver().step(read)["phase"], "complete")
                 with self.assertRaises(recovery.RecoveryError):
                     transfer.complete_checkpoint_manifest(export, receipt)
                 wrong = deepcopy(receipt); wrong["source_export_sha256"] = "0" * 64
@@ -284,6 +301,7 @@ class PortableReceiverFailureStageTests(unittest.TestCase):
         # Constructor/export authentication is unchanged. Isolate the actual
         # native-free copy owner using eight fixture bytes and private roots.
         receiver = object.__new__(transfer.PortableBackupReceiver)
+        receiver.local_volume = None
         receiver.root = root / "operation"
         receiver.backup_root = root / "backups"
         receiver.stage = receiver.backup_root / "stage"
@@ -494,13 +512,15 @@ class PortableReceiverFailureStageTests(unittest.TestCase):
             adapter.return_value.edit.assert_called_once_with(paths[0], deny_mask=0x10156)
 
 
-def small_file_receiver_fixture(root, *, module=transfer, count=5, length=41, phase="restore_copy"):
+def small_file_receiver_fixture(root, *, module=transfer, count=5, length=41, phase="restore_copy",
+                                local_volume=None):
     """Real copy owner/private cursor, deliberately not a claimed-source proof.
 
     The measurement harness also uses this fixture with the exact admitted old
     module. Reopening the same root reconstructs all volatile receiver state.
     """
     receiver = object.__new__(module.PortableBackupReceiver)
+    receiver.local_volume = local_volume
     receiver.root, receiver.backup_root = root / "operation", root / "backups"
     receiver.stage, receiver.final = receiver.backup_root / "stage", receiver.backup_root / "final"
     for path in (receiver.root, receiver.backup_root, receiver.stage):
@@ -528,10 +548,15 @@ def small_file_receiver_fixture(root, *, module=transfer, count=5, length=41, ph
     receiver.binding = {"fixture": "small-file-copy-only", "phase": phase,
                         "count": count, "length": length, "state_identity": receiver.root_identity,
                         "backup_parent_identity": receiver.parent_identity}
+    stage_identity = module._pair(receiver.stage, directory=True)
+    if local_volume is not None:
+        for key in ("backup_parent_identity", "state_identity"):
+            receiver.binding[key] = receiver._durable_pin(receiver.binding[key])
+        stage_identity = receiver._durable_pin(stage_identity)
     cursor = receiver.root / "portable-cursor.json"
     if not cursor.exists():
         module._save(cursor, {"binding": receiver.binding,
-            "stage_identity": module._pair(receiver.stage, directory=True),
+            "stage_identity": stage_identity,
             "phase": phase, "index": 0, "file": None, "pins": {}, "copied_bytes": 0,
             "restore_test": None, "manifest": None})
     return receiver, payloads
@@ -713,6 +738,49 @@ class PortableReceiverBatchTests(unittest.TestCase):
                 self.assertEqual(cursor_path.read_bytes(), before)
                 if corruption != "bad_source":
                     reader.assert_not_called()
+
+    def test_enrolled_partial_and_batch_pins_keep_the_same_target_across_resume(self):
+        for replace_part in (False, True):
+            with self.subTest(replace_part=replace_part), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                physical_device = root.stat().st_dev
+                enrolled = physical_device + 9
+                volume = (physical_device, enrolled)
+
+                def open_receiver():
+                    return small_file_receiver_fixture(root, count=4, length=41, local_volume=volume)
+
+                receiver, payloads = open_receiver()
+                read = self._reader(payloads)
+                first = receiver.step(read, byte_budget=17)
+                self.assertEqual(first["copied_bytes"], 17)
+                cursor = receiver.root / "portable-cursor.json"
+                partial = transfer._small(cursor)["file"]
+                self.assertEqual(partial["target_identity"][0], enrolled)
+                self.assertEqual(partial["last_identity"][0], enrolled)
+                resumed, _ = open_receiver()
+                self.assertEqual(resumed.step(read)["phase"], "rehash_prefix")
+                self.assertEqual(resumed.step(read)["copied_bytes"], 41)
+                with self.assertRaises(OSError):
+                    resumed.step(Mock(side_effect=OSError("stop after durable batch intent")))
+                before = cursor.read_bytes()
+                intent = transfer._small(cursor)["file"]
+                self.assertTrue(all(t["target_identity"][0] == enrolled for t in intent["targets"]))
+                if replace_part:
+                    target = intent["targets"][0]["path"]
+                    part = resumed.stage / (target + ".retained-part")
+                    replacement = part.with_name("replacement")
+                    replacement.write_bytes(b"")
+                    os.replace(replacement, part)
+                    with self.assertRaises(recovery.RecoveryError):
+                        open_receiver()[0].step(read)
+                    self.assertEqual(cursor.read_bytes(), before)
+                else:
+                    final = open_receiver()[0].step(read)
+                    self.assertEqual(final["copied_bytes"], sum(map(len, payloads.values())))
+                    for name, pin in transfer._small(cursor)["pins"].items():
+                        physical = transfer._identity(transfer._plain(resumed.stage / name))
+                        self.assertEqual(pin, [enrolled, *physical[1:]])
 
     def test_legacy_partial_cursor_finishes_before_new_batch(self):
         with tempfile.TemporaryDirectory(prefix="portable-batch-legacy-") as directory:
