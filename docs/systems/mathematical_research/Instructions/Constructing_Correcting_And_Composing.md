@@ -18,7 +18,7 @@ State the objects and exact result before deciding what supports it. Preserve qu
 
 Keep the proof-program boundary explicit. A theta/Stieltjes route or another selected program may demand an estimate or representation that a different program does not. Failure to satisfy that demand can rule out the exact attempted route without refuting RH or all equivalent-target approaches. Conversely, an asserted equivalence must be supplied at the scope and direction actually used; naming a familiar criterion does not prove the needed implication.
 
-When a purported complete proof or disproof emerges, preserve the exact target assertion and available supporting references immediately for executive Candidate/A1 handling. Do not first rewrite it as a modest local observation, await consensus, or remove an inconvenient hypothesis to make it look complete. The constitutional standards and the independent review/Admission process apply to the actual claim, including equivalent-target routes. A novelty assessment is distinct from mathematical correctness; establish appropriate provenance before presenting a result as a new discovery.
+If your work purports to prove or disprove RH, including through an asserted equivalent target, use `record_candidate` within your authority to file the exact `complete_target_claim` with its hypotheses and available support immediately. The Candidate and its OPEN A1 are saved together. Notify the responsible participant and Role1 with the returned identity. If your role lacks Candidate-writing authority, promptly report the exact claim and available support to them for attributed filing. After an uncertain save, recover the original outcome before another filing. Independent review and Admission assess the preserved claim. Establish provenance separately before presenting a result as new.
 
 ## Compose by interfaces, not resemblance
 
@@ -32,7 +32,7 @@ bounds. Its moment integral excludes nonreal poles of `h'/h`, and C-02
 gives `h(x)>0` for `x>=0`. The unresolved step is proving positivity from
 independent source facts on the whole chosen ladder. Check the argument's
 actual object, domains and all-order reach before interpreting a component
-sign or a finite test. [Conrey, §11](https://aimath.org/~kaur/publications/90.pdf#page=20) · [Scientific derivation and proposed correction](../Scientific_Results.md#single-ladder-criterion)
+sign or a finite test. [Conrey, §11](https://aimath.org/~kaur/publications/90.pdf#page=20) · [Single-ladder criterion and derivation](../Scientific_Results.md#single-ladder-criterion)
 
 A useful composition has a real producer result and a real consumer obligation. Recover both in full where the bridge depends on them. Align definitions, domain, quantifiers, normalization, assumptions, strength, and exceptional cases; derive any conversion or missing implication rather than assuming that matching labels make the pieces interchangeable. Preserve where independent premises or evidence are still required.
 

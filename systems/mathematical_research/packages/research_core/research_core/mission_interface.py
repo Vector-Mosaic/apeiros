@@ -6182,10 +6182,20 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
     def _execute_semantic_strategy(
         self, parsed: Mapping[str, Any], authority: Any
     ) -> Mapping[str, Any]:
+        from .executive_orientation import retrieval_handle
+
         semantic_input = parsed["input"]
         current = read_mission_strategy_head(
             self._store, mission_id=self._mission_id
         )
+        base = current.record.document
+        selective = "base_strategy" in semantic_input
+        if selective and semantic_input["base_strategy"] != retrieval_handle(current.to_reference()):
+            raise ValueError("Strategy base is stale or belongs to another Strategy. Read the current Strategy and reconsider the edit.")
+        if (not selective and isinstance(authority, ParticipantAuthority)
+                and semantic_input["mission_continuation"] == "continue"
+                and base["selected_bets"] and "selected_bets" not in semantic_input):
+            raise ValueError("Whole-Strategy replacement would clear the current selected bets. Use base_strategy to retain them, or explicitly supply selected_bets (including [] to clear).")
         dependencies: dict[str, tuple[int, str]] = {}
 
         def exact(selector: Mapping[str, Any], *, kind: str | None = None) -> Any:
@@ -6200,9 +6210,9 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                 )
             return reference
 
-        def with_refs(rows: Any) -> list[Mapping[str, Any]]:
+        def with_refs(rows: Any, *, partial: bool = False) -> list[dict[str, Any]]:
             nonlocal dependencies
-            result: list[Mapping[str, Any]] = []
+            result: list[dict[str, Any]] = []
             for row in rows:
                 refs, row_dependencies = self._resolve_owner_selectors(
                     list(row.get("owner_refs", ()))
@@ -6215,7 +6225,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                     for key, value in row.items()
                     if key not in {"owner_refs", "formal_request"}
                 }
-                if "formal_request" in row:
+                if row.get("formal_request") is not None:
                     formal_request = row["formal_request"]
                     projected["formal_request"] = {
                         "purpose": formal_request["purpose"],
@@ -6223,7 +6233,8 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                             formal_request["context"], kind="context"
                         ),
                     }
-                projected["owner_refs"] = refs
+                if not partial or "owner_refs" in row:
+                    projected["owner_refs"] = refs
                 result.append(projected)
             return result
 
@@ -6270,33 +6281,48 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             if semantic_input["mission_continuation"] == "closeout"
             else prepare_strategy_revision
         )
-        prepared = strategy_preparer(
-            self._store,
-            project_id=self._store.project_id,
-            mission_id=self._mission_id,
-            strategy_id=str(current.record.document["strategy_id"]),
-            mission_continuation=semantic_input["mission_continuation"],
-            integrated_comparison=semantic_input["integrated_comparison"],
-            causal_inputs=causal_inputs,
-            serious_opportunities=serious_opportunities,
+        fields = dict(
+            integrated_comparison=semantic_input.get("integrated_comparison"),
+            causal_inputs=causal_inputs, serious_opportunities=serious_opportunities,
             selected_bets=with_refs(semantic_input.get("selected_bets", ())),
-            attention_actions=attention_actions,
-            context_treatment=context_treatment,
-            creativity_treatment=with_refs(
-                semantic_input.get("creativity_treatment", ())
-            ),
-            reconsideration_conditions=with_refs(
-                semantic_input["reconsideration_conditions"]
-            ),
-            reversal_conditions=with_refs(
-                semantic_input.get("reversal_conditions", ())
-            ),
-            revival_conditions=with_refs(
-                semantic_input.get("revival_conditions", ())
-            ),
+            attention_actions=attention_actions, context_treatment=context_treatment,
+            creativity_treatment=with_refs(semantic_input.get("creativity_treatment", ())),
+            reconsideration_conditions=with_refs(semantic_input.get("reconsideration_conditions", ())),
+            reversal_conditions=with_refs(semantic_input.get("reversal_conditions", ())),
+            revival_conditions=with_refs(semantic_input.get("revival_conditions", ())),
             owner_refs=owner_refs,
         )
-        commit_strategy_revision(
+        if selective:
+            fields = {key: value if key in semantic_input else base[key] for key, value in fields.items()}
+            if "bet_edits" in semantic_input:
+                # Indices always address the observed base, even after removals.
+                bets = deep_thaw(base["selected_bets"])
+                touched: set[int] = set()
+                additions = []
+                for edit in semantic_input["bet_edits"]:
+                    if "add" in edit:
+                        additions.extend(with_refs([edit["add"]]))
+                        continue
+                    index = edit["at"] if "at" in edit else edit["remove_at"]
+                    if index >= len(bets) or index in touched:
+                        raise ValueError("A bet edit must select one existing base row at most once.")
+                    touched.add(index)
+                    if "remove_at" in edit:
+                        bets[index] = None
+                    else:
+                        changes = edit["set"]
+                        bets[index].update(with_refs([changes], partial=True)[0])
+                        if "formal_request" in changes and changes["formal_request"] is None:
+                            bets[index].pop("formal_request", None)
+                fields["selected_bets"] = [bet for bet in bets if bet is not None] + additions
+
+        prepared = strategy_preparer(
+            self._store, project_id=self._store.project_id, mission_id=self._mission_id,
+            strategy_id=str(base["strategy_id"]), mission_continuation=semantic_input["mission_continuation"],
+            base=current,
+            **fields,
+        )
+        outcome = commit_strategy_revision(
             self._store,
             authority=authority,
             prepared=prepared,
@@ -6306,8 +6332,12 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             command_id="semantic-strategy:"
             + hashlib.sha256(canonical_json_bytes(parsed)).hexdigest(),
         )
-        persisted = read_mission_strategy_head(
-            self._store, mission_id=self._mission_id
+        # A later writer may advance the head before the response is built.
+        # A semantic no-op keeps the observed base; a write/replay names its
+        # own committed Strategy revision in the Store outcome.
+        persisted = read_strategy_revision(
+            self._store, mission_id=self._mission_id, strategy_id=str(base["strategy_id"]),
+            revision=outcome.changed_heads[0].revision if outcome.changed_heads else current.revision,
         )
         return _semantic_result(
             RECORD_STRATEGY,

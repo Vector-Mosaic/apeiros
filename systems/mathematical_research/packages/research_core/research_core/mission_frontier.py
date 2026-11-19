@@ -806,6 +806,7 @@ def prepare_strategy_revision(
     reversal_conditions: Sequence[Mapping[str, Any]] = (),
     revival_conditions: Sequence[Mapping[str, Any]] = (),
     owner_refs: Sequence[Mapping[str, Any]] = (),
+    base: PersistedStrategyRevision | None = None,
 ) -> PreparedStrategyRevision:
     """Prepare an ordinary continuation of the Mission-wide Strategy."""
 
@@ -826,6 +827,7 @@ def prepare_strategy_revision(
         reversal_conditions=reversal_conditions,
         revival_conditions=revival_conditions,
         owner_refs=owner_refs,
+        base=base,
         required_continuation="continue",
     )
 
@@ -866,10 +868,13 @@ def _prepare_strategy_revision(
     revival_conditions: Sequence[Mapping[str, Any]] = (),
     owner_refs: Sequence[Mapping[str, Any]] = (),
     required_continuation: str,
+    base: PersistedStrategyRevision | None = None,
 ) -> PreparedStrategyRevision:
     """Prepare one Strategy revision for its exact internal authority lane."""
 
-    current = read_mission_strategy_head(store, mission_id=mission_id)
+    current = base if base is not None else read_mission_strategy_head(store, mission_id=mission_id)
+    if current.record.document["mission_id"] != mission_id:
+        raise ValueError("Strategy base belongs to another Mission")
     if current.record.document["strategy_id"] != strategy_id:
         raise ValueError("record_strategy cannot mint or select a different Strategy id")
     if current.record.document["project_id"] != project_id:

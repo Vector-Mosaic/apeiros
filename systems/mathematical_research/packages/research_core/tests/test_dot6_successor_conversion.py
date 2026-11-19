@@ -22,7 +22,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 import research_core.dot6_successor_conversion as conversion_module  # noqa: E402
 from research_core.mission_frontier import StrategyRevision  # noqa: E402
-from research_core.mission_owner import successor_mission_contract  # noqa: E402
+from research_core.mission_owner import LEGACY_MISSION_PURPOSE, successor_mission_contract  # noqa: E402
 
 
 SOURCE_RELEASE = "a" * 40
@@ -55,7 +55,9 @@ def _ref(kind: str, object_id: str, revision: int) -> conversion_module.OwnerRev
 
 
 def _mission_payload() -> dict[str, object]:
-    return copy.deepcopy(REAL_DOT6_SEED_MISSION)
+    mission = copy.deepcopy(REAL_DOT6_SEED_MISSION)
+    mission["purpose"] = conversion_module._thaw_json(LEGACY_MISSION_PURPOSE)
+    return mission
 
 
 def _source(*, reverse: bool = False) -> conversion_module.SuccessorSourceState:
@@ -140,12 +142,13 @@ class Dot6SuccessorConversionTests(unittest.TestCase):
             [conversion_module.DOT6_SUCCESSOR_STRATEGY_ID],
         )
         expected_contract = conversion_module._thaw_json(successor_mission_contract())
-        self.assertEqual(source_mission["purpose"], expected_contract["purpose"])
+        self.assertEqual(_payload_digest(source_mission["purpose"]),
+                         "65c8f12a96ee9a30dac996daab89957e2b40189211647429fe18faea42595902")
         self.assertEqual(
             source_mission["execution_policy"],
             expected_contract["execution_policy"],
         )
-        self.assertEqual(successor_mission["purpose"], expected_contract["purpose"])
+        self.assertEqual(successor_mission["purpose"], source_mission["purpose"])
         self.assertEqual(
             successor_mission["execution_policy"],
             expected_contract["execution_policy"],

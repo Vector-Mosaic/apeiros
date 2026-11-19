@@ -16,11 +16,11 @@ import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
 import { missionLaunchContract, modelMissionCall, modelMissionUsage, requireMissionHostSnapshot } from './mission-host.js'
-import { planOpeningDelivery } from './opening-delivery.js'
+import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import type { ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
-import { deliverParticipantRuntimePolicy } from './participant-runtime-policy.js'
+import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy } from './participant-runtime-policy.js'
 import type { ParticipantNotifications } from './participant-notifications.js'
 import { ParticipantDirectionCustody, type ParticipantDirectionRecord } from './participant-directions.js'
 import { ParticipantOperationCustody, ParticipantResultCustody, type ParticipantOperationState } from './participant-results.js'
@@ -902,6 +902,11 @@ export class ParticipantMissionHost {
       throw new Error('Runtime policy delivery requires the current held native family')
     }
     await this.reconcileHelperCustody(executionId, actual)
+    const currentMission = snapshot.executive_orientation.mission
+    if ((execution.role === 'role1' || execution.role === 'executive') &&
+        openingMissionHandle(execution.request.initialContextText) !== currentMission.handle) {
+      await deliverCurrentMissionPurpose({ boundary, operations: this.operations, binding: this.binding(execution) }, currentMission)
+    }
     for (const recipient of [actual, ...(actual.internalHelpers ?? [])]) {
       if (recipient.lifecycle === 'retired') continue
       if (recipient.freshness !== 'fresh' || !recipient.control?.held) throw new Error('Runtime policy helper admission is not held')

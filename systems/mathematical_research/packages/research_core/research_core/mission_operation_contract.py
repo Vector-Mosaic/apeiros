@@ -722,7 +722,7 @@ _STRATEGY_CONDITION = _closed(
     {"condition": _TEXT, "owner_refs": _array(_OWNER_SELECTOR)},
     required=("condition",),
 )
-_STRATEGY_INPUT = _closed(
+_STRATEGY_REPLACEMENT = _closed(
     {
         "mission_continuation": {
             "type": "string",
@@ -748,6 +748,37 @@ _STRATEGY_INPUT = _closed(
         "reconsideration_conditions",
     ),
 )
+_BET_INDEX = {
+    "type": "integer", "minimum": 0,
+    "description": "Zero-based row in the selected_bets of the exact base_strategy, before any edits.",
+}
+_BET_CHANGE = {
+    **_closed({**_SELECTED_BET["properties"], "formal_request": _nullable(_FORMAL_REQUEST)}, required=()),
+    "minProperties": 1,
+}
+_STRATEGY_INPUT = {
+    **_closed({
+        **_STRATEGY_REPLACEMENT["properties"],
+        "base_strategy": {
+            "type": "string", "pattern": r"^strategy:[A-Za-z0-9][A-Za-z0-9._:-]{0,191}@[1-9][0-9]*(?![\s\S])",
+            "description": "Copy the current Strategy handle from orient. Omitted fields retain their exact base values.",
+        },
+        "bet_edits": _array({"oneOf": [
+            _closed({"at": _BET_INDEX, "set": _BET_CHANGE}),
+            _closed({"remove_at": _BET_INDEX}),
+            _closed({"add": _SELECTED_BET}),
+        ]}, nonempty=True),
+    }, required=("mission_continuation",)),
+    "oneOf": [{
+        "required": ["base_strategy"],
+        "properties": {"mission_continuation": {"const": "continue"}},
+        "minProperties": 3,
+        "not": {"required": ["bet_edits", "selected_bets"]},
+    }, {
+        "required": _STRATEGY_REPLACEMENT["required"],
+        "not": {"anyOf": [{"required": ["base_strategy"]}, {"required": ["bet_edits"]}]},
+    }],
+}
 _SYNTHESIS_INPUT = _SYNTHESIS_INPUT_SELECTOR
 _EVIDENCE_CONSEQUENCE = _closed(
     {
@@ -1204,16 +1235,16 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
             },
         },
         {
-            "label": "Adopt consequential root material into Evidence",
+            "label": "Preserve and interpret a selected source passage as Evidence",
             "input": {
-                "evidence_id": "evidence:adopted-root-material",
+                "evidence_id": "evidence:source-definition",
                 "capture_scopes": [
                     {
                         "adopted_root_material": {
                             "channel": "web_search",
-                            "content": "Exact selected source text or root computation output.",
+                            "content": "Exact passage defining the normalization.",
                         },
-                        "exact_scope": "The exact selected root material above.",
+                        "exact_scope": "The normalization in the selected passage.",
                         "coverage": "complete_artifact",
                     }
                 ],
@@ -1303,10 +1334,19 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
     ),
     RECORD_STRATEGY: (
         {
-            "label": "Record one causal Mission-wide Strategy judgment",
+            "label": "Edit the discriminator of one current bet. Copy the actual handle and zero-based row from orient.",
+            "input": {
+                "mission_continuation": "continue",
+                "base_strategy": "strategy:mission-wide@7",
+                "bet_edits": [{"at": 0, "set": {"discriminator": "Test the identity for the full stated domain."}}],
+            },
+        },
+        {
+            "label": "Replace the entire Strategy with this one-bet portfolio; omitted collections become empty.",
             "input": {
                 "mission_continuation": "continue",
                 "integrated_comparison": "The obstruction branch has the sharpest current discriminator.",
+                "selected_bets": [{"bet": "Pursue the obstruction.", "discriminator": "Test it on the normalized domain."}],
                 "reconsideration_conditions": [
                     {
                         "condition": "Reconsider when the obstruction fails the normalized test."
@@ -2244,7 +2284,7 @@ _OPERATIONS = (
         INTERPRET_MATERIAL,
         "interpret-material",
         (
-            "Attach scoped executive meaning to already preserved material. One "
+            "Create attributable Evidence by interpreting preserved material within your assignment. One "
             "Evidence meaning may cite several capture scopes; unrelied captures may "
             "remain pending without an annotation. Optional scientific_continuation with "
             "an exact expected Evidence head pairs only this Evidence, its authored "
@@ -2271,7 +2311,13 @@ _OPERATIONS = (
     _operation(
         RECORD_CANDIDATE,
         "record-candidate",
-        "Record one definite executive-authored mathematical proposal.",
+        (
+            "Record an attributable mathematical proposal within your assignment. If it purports "
+            "to prove or disprove RH, file the exact complete_target_claim and available support "
+            "immediately. It opens Candidate A1 atomically. Notify the responsible participant "
+            "and Role1 with the returned identity. Revising an existing Candidate requires its "
+            "current maintenance authority."
+        ),
         "noncanonical_candidate_state",
         False,
         ("live_mission_authority", "open_executive_epoch", "root_semantic_actor"),
@@ -2327,7 +2373,13 @@ _OPERATIONS = (
         RECORD_STRATEGY,
         "record-strategy",
         (
-            "Revise the single Mission-wide causal research Strategy. When owner "
+            "Revise the single Mission-wide causal research Strategy. For a selective change, "
+            "supply base_strategy from orient and only the fields to change. Named fields "
+            "replace their full value; bet_edits can instead add a bet, remove a base row, "
+            "or set just the named fields on a base row. An explicit [] clears a collection "
+            "and null removes an edited bet's formal_request. After stale-base rejection "
+            "reread and reconsider. Without base_strategy this is a whole-Strategy replacement: "
+            "omitted collections are cleared. Explicitly supply selected_bets when replacing a live portfolio. When owner "
             "material changes the decision, cite the exact relied-on owners through "
             "causal_inputs, context_treatment, or owner_refs; empty collections remain "
             "valid when nothing was relied on. Ordinary Executive authoring records "
@@ -3037,7 +3089,7 @@ def _projected_semantic_input_schema(
     schema = mission_operation(operation)["semantic_input_schema"]
     if operation != RECORD_STRATEGY:
         return schema
-    projected = deep_thaw(schema)
+    projected = deep_thaw(_STRATEGY_REPLACEMENT if admitted_result_closeout else schema)
     projected["properties"]["mission_continuation"]["enum"] = [
         "closeout" if admitted_result_closeout else "continue"
     ]
@@ -3057,10 +3109,13 @@ def _model_operation_guide(
         example_input = deep_thaw(example["input"])
         example_label = str(example["label"])
         if operation == RECORD_STRATEGY:
+            if admitted_result_closeout and "base_strategy" in example_input:
+                continue
             example_input["mission_continuation"] = (
                 "closeout" if admitted_result_closeout else "continue"
             )
             if admitted_result_closeout:
+                example_input.pop("selected_bets", None)
                 example_label = "Record the exact admitted-result Mission closeout"
                 example_input["integrated_comparison"] = (
                     "The exact current admitted result resolves the Mission target."

@@ -1160,9 +1160,8 @@ Contribution-centered consideration does not require these predicates to have
 identified the missing application in advance. It creates no automatic
 per-Evidence search, standing Historian, every-epoch child, materiality flag,
 integration watermark or disposition receipt. Duplicate output or no meaningful
-capability change creates no new Context revision or record. The root owns
-scientific judgment in the current implementation; the selected role organization
-distributes that judgment by responsibility. Host and Store neither classify relevance nor
+capability change creates no new Context revision or record. Each participant
+exercises scientific judgment within its responsibility. Host and Store neither classify relevance nor
 assign research. Once a named lifecycle decision is at stake, the preserved
 three-predicate and separate Historian safeguards still apply.
 
@@ -1176,10 +1175,8 @@ incompatibility, surviving residue, known failures that do and do not apply,
 the missing bridge or interface, and the smallest useful falsifier. A precise
 incompatibility or no useful historical delta is a valid result.
 
-In the current implementation the root executive keeps the full nine-operation
-console and remains the only ordinary model-authorized Mission writer. Scouts
-and Historians use the same default shared research reader
-as every other worker. The separate historical read alias and grant are retired.
+Scouts and Historians use the same shared research reader as every other
+worker and the separate scientific operations permitted by their assignment. The separate historical read alias and grant are retired.
 Their assignment Context carries the mathematical question/contribution,
 definitions, proof boundary, comparison, exclusions and known omissions. It is
 a starting lens, not a list of permitted sources or a preselected historical
@@ -1537,9 +1534,12 @@ facing mathematical changes, the executive considers the combined reach of
 those changes together with exact current or historical mathematics they make
 applicable. This is ordinary integrated reasoning, not a persistent owner,
 field, validator, coverage assertion, checkpoint precondition, or universal
-review. If there was no consequential target-facing mathematical change, there
-is no recognition ceremony. When the combined reach purports to settle RH, the
-executive immediately records the ordinary structured Candidate/A1 meaning.
+review. If that reasoning yields a purported proof or disproof, Role1 records
+the exact complete-target Candidate immediately. A researcher or other
+participant who discovers such a claim uses its own Candidate-writing
+authority to file it and sends the resulting identity to current responsibility
+and Role1. A role without that authority reports the exact claim and available
+support to them for attributed filing.
 
 A structurally valid Candidate whose authored `complete_target_claim` purports
 to prove or disprove RH is committed together with an OPEN A1 before any
@@ -1552,7 +1552,7 @@ independent reconstruction or falsification while unrelated research
 continues. Admission optimizes correctness and remains the sole route to a
 canonical verdict.
 
-The source-side A1 triage route gives one role-disjoint direct child a
+The participant A1 triage route gives one independently assigned, role-disjoint reviewer a
 caller-bound formal review/submission capability for the exact frozen Candidate
 and its authored transitive mathematical basis. The formal interface has
 `usage`, `retrieve`, and `submit`; it is a target-packet convenience, not a
@@ -2165,12 +2165,10 @@ the relevant relationship or records are not selected, it gives a Scout one
 bounded current lens but no historical candidate before
 resolving the affected decision. The Scout discovers an exact retained
 relationship under its authorized cut and reports its scope and smallest
-falsifier. Its current runtime has no semantic write permission. Before that relationship supports a consequential
-lifecycle decision, a separate Historian checks the named decision and lineage.
-The current implementation permits only its executive to capture, interpret,
-synthesize or revise ordinary Mission Strategy. The selected target instead
-requires direct attributed contribution and responsibility-scoped effects
-without giving the advisory role consumer or Mission-wide decision authority. A
+falsifier. It can preserve its own Evidence or Candidate. Before that
+relationship supports a consequential lifecycle decision, a separate
+Historian checks the named decision and lineage. The responsible participant
+integrates the finding. A change to Mission-wide Strategy belongs to Role1. A
 foreign caller, unauthorized write request, or another caller's page handle fails locally
 without owner mutation or Mission-wide containment. A no-trigger or valid no-
 delta result does not block successor transition or unrelated work.

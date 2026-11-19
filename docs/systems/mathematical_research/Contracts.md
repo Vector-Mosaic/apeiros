@@ -1206,6 +1206,20 @@ current admitted-result authority inside that write transaction. There is no
 general unsolved-closeout command, numerical score, quota, fixed portfolio, mandatory
 worker choreography, or automatic continuation rule.
 
+For ordinary Strategy revisions, `base_strategy` selects the exact observed
+`strategy:<identity>@<revision>` handle. The writer starts from that revision
+and retains omitted fields and their exact owner references. A supplied
+collection replaces its whole field. Instead of replacing `selected_bets`,
+`bet_edits` can add a bet, remove a zero-based row, or set named fields of
+one row. All positions refer to the original base list. A row can be targeted
+once per request. Clearing a bet's `formal_request` takes explicit `null`.
+The resulting complete head uses the existing canonical ordering and must
+still have the selected predecessor when committed. A stale base requires a
+fresh decision. Without `base_strategy`, the original complete-replacement
+form clears omitted collections. A continuing participant replacing a populated
+portfolio must explicitly supply `selected_bets`, including `[]` to clear it.
+Admitted-result closeout retains its separate exact complete-replacement form.
+
 Historical `pause` and unsolved historical `closeout` revisions remain readable.
 A later explicit owner/operator start may create one undecided Executive Epoch
 that reconsiders either eligible revision from current owner state; start
@@ -1713,6 +1727,14 @@ and rebuilding establish supplied context, not understanding or adherence.
 Effective configuration, canonical delivery and the native model announcement supply no research-resume authority
 or overrides an independent pause. Existing formal Attempt intents/results keep
 their original model and effort on replay.
+
+When Role1 or an investigation executive resumes with an opening from an
+earlier Mission revision, the Host supplies the current Mission handle and
+complete purpose before releasing that executive. This is a separate
+attributed scientific owner input through the held native delivery path. An
+opening at the same exact revision already supplies the purpose. The Host
+preserves the original opening, assignment and helper scope; repeated
+delivery reconciles the original purpose receipt.
 
 The current selection remains native `ultra` for dedicated roles and their
 organic helpers. Configured/reported native effort and serialized provider

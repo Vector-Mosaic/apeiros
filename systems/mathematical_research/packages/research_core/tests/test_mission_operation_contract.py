@@ -1564,10 +1564,15 @@ class MissionOperationContractTests(unittest.TestCase):
                 "reversal_conditions",
                 "revival_conditions",
                 "owner_refs",
+                "base_strategy",
+                "bet_edits",
             },
         )
+        self.assertEqual(strategy["required"], ["mission_continuation"])
+        selective, replacement = strategy["oneOf"]
+        self.assertEqual(selective["required"], ["base_strategy"])
         self.assertEqual(
-            set(strategy["required"]),
+            set(replacement["required"]),
             {
                 "mission_continuation",
                 "integrated_comparison",

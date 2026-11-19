@@ -433,10 +433,14 @@ Classify Evidence at the strength actually established:
 - objection.
 
 State hypotheses, domain, normalization, dependency, and non-inferences.
-Numerical agreement does not establish an all-order claim. A finite symbolic
-check does not establish an analytic limit. A source quotation does not prove
-its applicability. A formal certificate proves only its encoded statement and
-trusted checker boundary.
+A rigorously certified finite violation of a necessary condition for RH suffices
+to disprove RH, including a negative quadratic form on an actual canonical
+Hankel block. An affirmative proof using finitely many checks requires a proof
+that the checks cover the claimed conclusion. Preserve the mathematical reduction,
+exact inputs and verified computational bounds or certificates for independent
+reconstruction. A finite symbolic check alone does not establish an analytic
+limit. A source quotation does not prove its applicability. A formal certificate
+proves only its encoded statement and trusted checker boundary.
 
 No-Result means the exact investigation did not produce its requested target
 result under its stated question, method, scope and natural conditions. Useful

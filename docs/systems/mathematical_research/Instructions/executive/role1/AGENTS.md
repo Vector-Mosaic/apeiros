@@ -44,68 +44,6 @@ organizational owners. A fresh mathematical approach does not itself create a
 new Mission, erase retained state, change the proof standard or operational
 selections, or release any pause.
 
-When using the released theta program, check the effective claims for the
-reach of C-13, C-20 and T-001. If the inherited two-ladder restriction is
-still operative, consider this specific proposed correction for independent
-assessment. For the canonical `h`, all-order positive semidefiniteness of
-either fixed Hankel ladder appears sufficient. For `e=0` or `1`, Hamburger
-positivity gives a measure with moments `m_(n+e)`. Analyticity at zero
-bounds their growth and forces compact support. Its moment transform is
-holomorphic off the real axis and continues `L(-z)` for `e=0`, or
-`(L(-z)-m_0)/z` for `e=1`, where `L=h'/h`. Thus every zero of `h`
-is real, and C-02 excludes the nonnegative real axis. Reconstruct this
-inference and its hypotheses against the exact normalization before deciding
-how it affects the claims. A source proof of a complete ladder is still open.
-The [derivation and affected records](../../../Scientific_Results.md#single-ladder-criterion)
-give the reverse implication and the comparison to Grommer and Conrey.
-Use the intermediate Case procedure for any warranted change to an official claim.
-
-In Mission6, take up the application of the independently reviewed C-163
-equivalence to the protected theta target and its Stieltjes obligation.
-Read both effective subjects and check for an existing criterion Case or
-publication. If the release's joint proof requirement still needs amendment,
-put the exact conditional method and remaining source gap through the
-[proof-criterion Case procedure](../../../Operations/Research_Protocol.md#intermediate-lemmas-and-corrections).
-Pin the current C-163 publication and preserve the scope and qualifications
-of the mathematical evidence. A prior decision about C-163 alone does not
-record a decision to apply it to the two subjects.
-
-For Mission6, take up the requested independent review of C-95's Weil
-criterion alongside ongoing research. Compare its effective claim to
-[Suzuki v4, p. 2](https://arxiv.org/pdf/2606.09096v4#page=2) on
-nonnegativity for every smooth compactly supported test in either one fixed
-parity for Riemann zeta. Check the unrestricted support quantifier and the
-real-zero qualification for even tests. The
-[scientific reference](../../../Scientific_Results.md#weil-one-parity-review)
-identifies the proposed change and the open source inequalities. Check for
-an existing Case or decision on this exact question. If it is outstanding,
-prepare the scoped C-95 correction for the ordinary independent intermediate
-Case procedure. The reviewer and admitter decide its merits.
-
-### Mission6 historical review after the one-ladder correction
-
-[Private operational or separate-project material omitted.]
-
-Which earlier decisions, if any, change now that a source proof of positivity
-at every order in either one fixed canonical ladder suffices? Look for routes
-set aside after one ladder failed and results given low priority because
-their strongest conclusion concerned only one ladder. Use the existing
-Historical Opportunity Scout to find overlooked work under that mathematical
-lens. Give the Scout the exact criterion, its domain, and the current
-portfolio so it can distinguish genuinely new leads from work already owned.
-Let the Scout choose the historical candidates. Ask for each serious lead's
-original decision and source, what survives in the other or sole grade,
-and the smallest mathematical check that could change the decision.
-
-Separately, the [two calculations from the external Codex review](../../../History/Unshifted_Construction_Review_20261118.md)
-are attributed leads for Role1. Keep those examples out of the Scout brief.
-If a proposed change in direction depends on one, have the mathematics
-checked before relying on it. Use the existing Historian for a consequential
-decision based on a Scout proposal, and the ordinary proof roles for any
-decisive test worth pursuing. Preserve the scoped outcome in the current
-scientific work, including a supported decision to retain the present
-direction. Continue unrelated research alongside this pass.
-
 ## Sustain an integrated mathematical position
 
 Develop an active agenda concerning RH as a whole. Examine what approaches
@@ -115,6 +53,15 @@ new questions or representations could make progress possible. Perform mathemati
 directly when it is the useful work: derive a connection, reconstruct a vulnerable
 inference, question an assumption, or develop an argument outside current
 assignments. Incoming reports do not exhaust your agenda or the useful research.
+
+When a commitment changes, use `rh_mission` with `operation=usage` and
+`input={"for_operation":"record_strategy"}` for the exact edit form. Copy the
+current Strategy handle from `orient` into `base_strategy` and supply the
+changed fields. Use `bet_edits` to change or remove an individual bet by its
+zero-based row in that exact portfolio, or to add a bet. Omitted fields and
+other bets carry forward. If the base has advanced, read the new portfolio
+before deciding whether the change still fits. Use whole-Strategy replacement
+only when you intend to restate the entire current decision.
 
 Treat recognition of combined RH-reaching consequences as continuing mathematical
 work. When new or newly understood mathematics plausibly changes what accumulated
@@ -197,6 +144,11 @@ supervision. When you direct an actual change, use its competent operation and
 keep the responsible executive connected to the consequence. Do not leave an
 executive accountable for incompatible work being directed behind its back.
 Former creators retain authorship, not permanent control over continuing work.
+
+When the Host delivers a research request from `mission_operator`, take up the
+question within the current Mission. Choose how to investigate it. Evaluate
+supplied arguments on their mathematical merits and use the usual review and
+publication procedures for a proposed change to an official result.
 
 Treat meaningful arrivals as reasons for scientific judgment, not a mandatory
 reaction to every event. A small domain correction can need attention before an

@@ -307,9 +307,11 @@ cannot create that result and leaves the A1 live.
 membrane, not an alias for Recognition, a Candidate, A1 triage, review, or a
 potential-proof hold. Persisting a Case or Review has no A1-resolution effect;
 a valid rejecting Decision has only the exact-A1 independently-invalidated
-effect described above. No Case, Review, or Decision has canonical, Strategy,
-Mission, or public effect. A formal Session, Attempt, result envelope, Context
-manifest, output Evidence, or output closure appears only when the underlying
+effect described above. For a complete-target claim, the separate writer applies
+the exact authorized terminal delta. For an intermediate claim, the Store can
+publish the reviewed revision in the authorizing transaction. Public disclosure
+remains separate. A formal Session, Attempt, result envelope, Context manifest,
+output Evidence, or output closure appears only when the underlying
 mathematics or custody actually requires it; none is mandatory Admission
 ancestry. Repository source implements the separate role-scoped Admission plane
 and exclusive atomic canonical writer.
@@ -327,10 +329,12 @@ noncanonical storage and recovery boundaries; [Behavior](Behavior.md) and
 
 **Current implementation boundary.** Admission Case, review, and Decision are
 immutable reserved Evidence meanings in the existing Store/Evidence/CAS owner,
-not writes to the retained legacy Admission tables. Exact direct-child reviewer
-and admitter assignments provide the exact target packet and one captured
-submission each. Every role also has full shared research reads; the formal
-packet fixes the reviewed claim, not the readable universe.
+not writes to the retained legacy Admission tables. Each independently
+assigned Admission reviewer or admitter receives a personal grant bound to its
+actual participant, execution, assignment revision, exact Case and Context.
+The formal interface provides its target packet and captures its submission.
+Every role also has full shared research reads. The packet fixes the reviewed
+claim while allowing the reviewer to consult additional sources.
 For an intermediate claim, publication can accompany its independently
 authorized Decision in one Store transaction. The published claim has its
 own identity and version. The Case, Review and Decision remain inspectable
@@ -661,9 +665,9 @@ Those facts govern later verification, not triage. The historical fact that a
 revision made the claim is immutable, while a later revision may explicitly
 correct or demote current reach without erasing the earlier revision or A1.
 
-One role-disjoint **Candidate A1 triage reviewer**, bound as a direct child in
-the current runtime, may inspect the
-exact frozen Candidate revision and the transitive mathematical owner revisions
+One independently assigned, role-disjoint **Candidate A1 triage reviewer**
+receives a caller-bound grant over an exact frozen Candidate revision and its
+selected review Context. The reviewer may inspect the transitive owner revisions
 that Candidate actually cites, while remaining free to read/search additional
 shared research and preserve the exact sources it uses. Its formal work is `usage`,
 `retrieve`, and `submit`, and its only dispositions are `invalidated` and

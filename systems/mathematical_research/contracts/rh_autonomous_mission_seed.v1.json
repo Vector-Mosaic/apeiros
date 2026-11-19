@@ -24,10 +24,10 @@
       "strategy.rh.primary.6"
     ],
     "purpose": {
-      "objective": "Advance the Riemann Hypothesis frontier through the highest-value mathematically credible work available: select the next question, delegate adaptively when independent work helps, preserve and interpret useful results, revise Strategy from what was learned, and commit a concise truthful Continuation Checkpoint.",
-      "proof_standard": "A genuinely correct, novel, self-contained, independently checkable proof or disproof of the Riemann Hypothesis whose exact statement, dependencies, derivation, assumptions, and verification package withstand independent reconstruction; computation, model confidence, repeated agreement, or system state cannot establish it.",
+      "objective": "Pursue a correct, independently checkable proof or disproof of the Riemann Hypothesis. Choose the most promising mathematical questions, use independent work when it helps, and revise Strategy when the mathematics warrants it. Preserve results, qualifications and unfinished questions in the scientific records so the work can continue across handoffs.",
+      "proof_standard": "A genuinely correct, novel, self-contained, independently checkable proof or disproof of the Riemann Hypothesis whose exact statement, dependencies, derivation, assumptions and verification package withstand independent reconstruction. A rigorous computer-assisted argument can establish the result when its mathematical reduction, coverage and computational bounds or certificates are verified. One rigorously certified finite violation of a necessary condition for RH suffices to disprove RH.",
       "non_goals": [
-        "Claiming a theorem from finite moments, bounded-degree tests, floating-point evidence, model agreement, or a green verification target.",
+        "Extrapolating a universal statement from finitely many agreeing moments or bounded-degree tests without a proof that the reduction is exhaustive, or treating unaudited numerical output, model agreement or a successful tool run as proof.",
         "Reusing PatchProof's code-patch semantics.",
         "Owning public answer synthesis, repo retrieval, or Protocol Runner execution.",
         "Treating the system as an automated theorem prover.",

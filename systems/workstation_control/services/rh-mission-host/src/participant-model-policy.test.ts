@@ -94,6 +94,22 @@ test('current assignment travels in inherited developer configuration without re
   assert.equal(effective.initialContextText, original.initialContextText)
 })
 
+test('recovery replaces only the saved Host clarification in the effective configuration', () => {
+  const original = originalRequest()
+  original.developerInstructions += '\n\nCurrent owner-selected model policy for this native continuation:\nA historical source quotation.'
+  const oldAssignment = 'Earlier assignment with a paragraph break.\n\nIts original qualifications.'
+  const saved = effectiveParticipantModelRequest(original, POLICY, oldAssignment)
+  const savedBytes = JSON.stringify(saved)
+  const assignment = 'Current assignment.\n\nPreserve exactly its revised qualifications.'
+  const selected = { ...POLICY, expectedModel: 'qualified-fixture-model', helperReasoningEffort: 'max' }
+  const recovered = effectiveParticipantModelRequest(saved, selected, assignment)
+  assert.deepEqual(recovered, effectiveParticipantModelRequest(original, selected, assignment))
+  assert.deepEqual(effectiveParticipantModelRequest(recovered, selected, assignment), recovered)
+  assert.ok(recovered.developerInstructions.startsWith(original.developerInstructions + '\n\n'))
+  assert.equal(recovered.developerInstructions.includes(JSON.stringify({ instructions: oldAssignment })), false)
+  assert.equal(JSON.stringify(saved), savedBytes)
+})
+
 test('empty or padded policy fields cannot manufacture a current selection', () => {
   for (const field of ['expectedModelProvider', 'expectedModel', 'reasoningEffort', 'helperReasoningEffort'] as const) {
     for (const value of ['', ' padded ']) {

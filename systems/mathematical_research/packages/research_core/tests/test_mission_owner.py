@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -12,11 +13,14 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from research_core.mission_owner import (  # noqa: E402
+    CURRENT_MISSION_PURPOSE,
+    LEGACY_MISSION_PURPOSE,
     MissionFenceReason,
     MissionOwnerError,
     direct_mission_astra_successor,
     direct_mission_fence_successor,
     direct_mission_model_policy_successor,
+    direct_mission_purpose_successor,
     direct_mission_reauthorization_successor,
     direct_mission_scientific_context_successor,
     successor_mission_contract,
@@ -45,6 +49,31 @@ class MissionOwnerTests(unittest.TestCase):
             "resource_ceiling",
         ):
             self.assertNotIn(forbidden, serialized)
+
+    def test_purpose_revision_preserves_exact_history_and_other_mission_fields(self) -> None:
+        seed = PACKAGE_ROOT.parents[1] / "contracts" / "rh_autonomous_mission_seed.v1.json"
+        mission = json.loads(seed.read_text(encoding="utf-8"))["mission"]
+        self.assertEqual(mission["purpose"], deep_thaw(CURRENT_MISSION_PURPOSE))
+        self.assertEqual(mission["purpose"], deep_thaw(successor_mission_contract())["purpose"])
+        self.assertIn("certified finite violation", mission["purpose"]["proof_standard"])
+        self.assertNotIn("Continuation Checkpoint", mission["purpose"]["objective"])
+
+        old = {**mission, "purpose": deep_thaw(LEGACY_MISSION_PURPOSE)}
+        for original in (old, mission):
+            contract = {"purpose": original["purpose"], "execution_policy": original["execution_policy"]}
+            self.assertEqual(deep_thaw(successor_mission_contract(contract)), contract)
+
+        revised = deep_thaw(direct_mission_purpose_successor(old))
+        self.assertEqual(revised, {**mission, "control_revision": old["control_revision"] + 1})
+        self.assertIn("Continuation Checkpoint", old["purpose"]["objective"])
+        with self.assertRaisesRegex(MissionOwnerError, "already has"):
+            direct_mission_purpose_successor(revised)
+        with self.assertRaisesRegex(MissionOwnerError, "unfenced"):
+            direct_mission_purpose_successor(direct_mission_fence_successor(old, fenced_at="2026-11-18T00:00:00Z"))
+        for field in ("objective", "proof_standard", "non_goals"):
+            mixed = {**old, "purpose": {**old["purpose"], field: mission["purpose"][field]}}
+            with self.subTest(field=field), self.assertRaises(MissionOwnerError):
+                direct_mission_purpose_successor(mixed)
 
     def test_selected_capabilities_are_exact_and_secretless(self) -> None:
         contract = successor_mission_contract(

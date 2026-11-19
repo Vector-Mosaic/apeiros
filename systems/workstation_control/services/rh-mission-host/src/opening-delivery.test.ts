@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import type { JsonObject } from './mission-bridge.js'
-import { planOpeningDelivery } from './opening-delivery.js'
+import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 
 function fixture(count = 72): JsonObject {
   return {
@@ -47,6 +47,14 @@ test('small opening retains the exact established text without transport files',
   const plan = planOpeningDelivery(orientation, continuity, '/goal/one')
   assert.equal(plan.initialContextText, `Current Executive orientation:\n${JSON.stringify({ executive_orientation: orientation })}\nCurrent Host continuity:\n${JSON.stringify({ host_continuity: continuity })}`)
   assert.deepEqual(plan.portions, [])
+})
+
+test('retained opening identifies the exact Mission revision in either layout, independently of assignment text', () => {
+  for (const treatments of [1, 72]) {
+    const plan = planOpeningDelivery(fixture(treatments), {}, '/goal/original')
+    assert.equal(openingMissionHandle(plan.initialContextText + '\nActual assigned purpose:\n{"instructions":"mission:rh@8"}'), 'mission:rh@3')
+  }
+  assert.equal(openingMissionHandle('An earlier unstructured opening with mission:rh@3'), undefined)
 })
 
 test('a fitting substantial account remains complete inline above the progressive envelope size', () => {
@@ -139,6 +147,7 @@ test('huge header is explicitly unread with exact retained Strategy, qualificati
   assert.equal(encounter.header, undefined)
   assert.equal(encounter.first_treatment_portion, undefined)
   assert.equal(encounter.header_location.mission_handle, 'mission:rh@3')
+  assert.equal(openingMissionHandle(plan.initialContextText), 'mission:rh@3')
   assert.equal(encounter.header_location.strategy_handle, 'strategy:rh@17')
   const all = parsed(plan)
   const header = all.find(({ handle }) => handle === encounter.header_call.arguments.handle)!.body

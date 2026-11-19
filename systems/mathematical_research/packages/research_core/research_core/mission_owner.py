@@ -11,13 +11,88 @@ from .research_model import deep_freeze, deep_thaw
 from .workspace_schema import IdentityKind, TypedWorkspaceId
 
 
-SUCCESSOR_MISSION_OBJECTIVE = (
+_LEGACY_OBJECTIVE = (
     "Advance the Riemann Hypothesis frontier through the highest-value "
     "mathematically credible work available: select the next question, "
     "delegate adaptively when independent work helps, preserve and interpret "
     "useful results, revise Strategy from what was learned, and commit a "
     "concise truthful Continuation Checkpoint."
 )
+
+# These exact bytes remain part of historical Mission revisions and conversion receipts.
+LEGACY_MISSION_PURPOSE = deep_freeze({
+    "objective": _LEGACY_OBJECTIVE,
+    "proof_standard": (
+        "A genuinely correct, novel, self-contained, independently "
+        "checkable proof or disproof of the Riemann Hypothesis whose "
+        "exact statement, dependencies, derivation, assumptions, and "
+        "verification package withstand independent reconstruction; "
+        "computation, model confidence, repeated agreement, or system "
+        "state cannot establish it."
+    ),
+    "non_goals": [
+        (
+            "Claiming a theorem from finite moments, bounded-degree "
+            "tests, floating-point evidence, model agreement, or a "
+            "green verification target."
+        ),
+        "Reusing PatchProof's code-patch semantics.",
+        (
+            "Owning public answer synthesis, repo retrieval, or "
+            "Protocol Runner execution."
+        ),
+        "Treating the system as an automated theorem prover.",
+        (
+            "Requiring research operator to act as the mathematical strategist or "
+            "routine proof reviewer, or treating AI agreement as a "
+            "substitute for checkable mathematics."
+        ),
+        (
+            "Treating an immortal process, unattended daemon, completed "
+            "Goal, worker count, artifact count, or infrastructure "
+            "qualification as research success."
+        ),
+    ],
+    "closeout_conditions": {
+        "strategy_mission_continuation": "closeout",
+        "semantic_effect": (
+            "Closeout is a Strategy-owned coordination decision; it "
+            "does not establish proof, disproof, Admission, or research "
+            "success."
+        ),
+    },
+})
+
+SUCCESSOR_MISSION_OBJECTIVE = (
+    "Pursue a correct, independently checkable proof or disproof of the Riemann "
+    "Hypothesis. Choose the most promising mathematical questions, use "
+    "independent work when it helps, and revise Strategy when the mathematics "
+    "warrants it. Preserve results, qualifications and unfinished questions in "
+    "the scientific records so the work can continue across handoffs."
+)
+_CURRENT_PROOF_STANDARD = (
+    "A genuinely correct, novel, self-contained, independently checkable proof "
+    "or disproof of the Riemann Hypothesis whose exact statement, dependencies, "
+    "derivation, assumptions and verification package withstand independent "
+    "reconstruction. A rigorous computer-assisted argument can establish the "
+    "result when its mathematical reduction, coverage and computational bounds "
+    "or certificates are verified. One rigorously certified finite violation of "
+    "a necessary condition for RH suffices to disprove RH."
+)
+_FINITE_EVIDENCE_NON_GOAL = (
+    "Extrapolating a universal statement from finitely many agreeing moments or "
+    "bounded-degree tests without a proof that the reduction is exhaustive, or "
+    "treating unaudited numerical output, model agreement or a successful tool "
+    "run as proof."
+)
+
+CURRENT_MISSION_PURPOSE = deep_freeze({
+    **LEGACY_MISSION_PURPOSE,
+    "objective": SUCCESSOR_MISSION_OBJECTIVE,
+    "proof_standard": _CURRENT_PROOF_STANDARD,
+    "non_goals": [_FINITE_EVIDENCE_NON_GOAL, *LEGACY_MISSION_PURPOSE["non_goals"][1:]],
+})
+
 
 _DIRECT_MISSION_KEYS = {
     "mission_id",
@@ -187,7 +262,7 @@ def successor_mission_contract(
     *,
     selected_capabilities: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
-    """Build the unchanged default or validate an exact persisted contract.
+    """Build the current default or validate an exact current or historical contract.
 
     Unversioned policies retain their historical closed selections. Version 2
     records explicit model and root effort; version 3 also records the organic
@@ -423,48 +498,11 @@ def successor_mission_contract(
         )
 
     expected = {
-        "purpose": {
-            "objective": SUCCESSOR_MISSION_OBJECTIVE,
-            "proof_standard": (
-                "A genuinely correct, novel, self-contained, independently "
-                "checkable proof or disproof of the Riemann Hypothesis whose "
-                "exact statement, dependencies, derivation, assumptions, and "
-                "verification package withstand independent reconstruction; "
-                "computation, model confidence, repeated agreement, or system "
-                "state cannot establish it."
-            ),
-            "non_goals": [
-                (
-                    "Claiming a theorem from finite moments, bounded-degree "
-                    "tests, floating-point evidence, model agreement, or a "
-                    "green verification target."
-                ),
-                "Reusing PatchProof's code-patch semantics.",
-                (
-                    "Owning public answer synthesis, repo retrieval, or "
-                    "Protocol Runner execution."
-                ),
-                "Treating the system as an automated theorem prover.",
-                (
-                    "Requiring research operator to act as the mathematical strategist or "
-                    "routine proof reviewer, or treating AI agreement as a "
-                    "substitute for checkable mathematics."
-                ),
-                (
-                    "Treating an immortal process, unattended daemon, completed "
-                    "Goal, worker count, artifact count, or infrastructure "
-                    "qualification as research success."
-                ),
-            ],
-            "closeout_conditions": {
-                "strategy_mission_continuation": "closeout",
-                "semantic_effect": (
-                    "Closeout is a Strategy-owned coordination decision; it "
-                    "does not establish proof, disproof, Admission, or research "
-                    "success."
-                ),
-            },
-        },
+        "purpose": (
+            LEGACY_MISSION_PURPOSE
+            if persisted is not None and purpose["objective"] == _LEGACY_OBJECTIVE
+            else CURRENT_MISSION_PURPOSE
+        ),
         "execution_policy": {
             "provider": "openai",
             "model": model,
@@ -640,6 +678,23 @@ def direct_mission_astra_successor(
     return deep_freeze(successor)
 
 
+def direct_mission_purpose_successor(mission: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Revise only the approved historical purpose under stopped-writer custody."""
+    record = _direct_mission_lifecycle_source(mission)
+    if (record["lifecycle"] != "active" or record["effective"] is not True
+            or record["fence_reason"] is not None or record["fenced_at"] is not None):
+        raise _error("mission_lifecycle_invalid", "mission",
+                     "purpose revision requires a current effective unfenced Mission")
+    if record["purpose"]["objective"] != _LEGACY_OBJECTIVE:
+        raise _error("mission_purpose_transition_invalid", "mission.purpose",
+                     "the current Mission already has the revised scientific purpose")
+    # _direct_mission_lifecycle_source validated every byte of the selected purpose.
+    successor = deep_thaw(record)
+    successor["purpose"] = deep_thaw(CURRENT_MISSION_PURPOSE)
+    successor["control_revision"] = _positive_int(record["control_revision"], "mission.control_revision") + 1
+    return deep_freeze(successor)
+
+
 def direct_mission_model_policy_successor(
     mission: Mapping[str, Any], *, target_selection: Mapping[str, Any],
 ) -> Mapping[str, Any]:
@@ -784,10 +839,13 @@ def direct_mission_fence_successor(
 __all__ = [
     "MissionFenceReason",
     "MissionOwnerError",
+    "CURRENT_MISSION_PURPOSE",
+    "LEGACY_MISSION_PURPOSE",
     "SUCCESSOR_MISSION_OBJECTIVE",
     "direct_mission_astra_successor",
     "direct_mission_fence_successor",
     "direct_mission_model_policy_successor",
+    "direct_mission_purpose_successor",
     "direct_mission_reauthorization_successor",
     "direct_mission_scientific_context_successor",
     "successor_mission_contract",

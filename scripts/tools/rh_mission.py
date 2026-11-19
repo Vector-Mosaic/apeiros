@@ -557,6 +557,11 @@ def _usage_contract() -> dict[str, Any]:
                 "request": "--request FILE|-; bounded strict owner JSON (stdin only for this verb)",
             },
             {
+                "name": "owner-transition-scientific-purpose",
+                "side_effects": "validate, apply or verify one fixed same-Mission purpose successor under stopped Host and Store custody; original revisions remain readable",
+                "request": "--request FILE|-; paired stopped release selection owns the binding and start fence",
+            },
+            {
                 "name": "owner-bind-scientific-context",
                 "side_effects": (
                     "append only one inactive Mission scientific Context binding "
@@ -885,6 +890,8 @@ def _parser() -> argparse.ArgumentParser:
     migration.add_argument("--request", required=True)
     model_transition = subparsers.add_parser("owner-transition-model-policy")
     model_transition.add_argument("--request", required=True)
+    purpose_transition = subparsers.add_parser("owner-transition-scientific-purpose")
+    purpose_transition.add_argument("--request", required=True)
     scientific_binding = subparsers.add_parser("owner-bind-scientific-context")
     scientific_binding.add_argument("--request", required=True)
     scientific_initialization = subparsers.add_parser("owner-initialize-scientific-context")
@@ -3233,51 +3240,44 @@ def _read_owner_model_profile() -> Mapping[str, Any]:
     return value
 
 
-def _run_owner_model_transition(
-    arguments: argparse.Namespace, options: Mapping[str, str | None],
-) -> Mapping[str, Any]:
-    """Stopped owner domain boundary; selection owns the loaded start fence.
-
-    Only this verb accepts bounded strict stdin, for delivery from the existing
-    root selection owner without sharing its protected plan directory. Runtime
-    witness and immutable release validation do not replace that caller's native
-    service exclusion, loaded fence, authority and dependency checks.
-    """
-    from systems.workstation_control.ops.rh_mission_selection import MODEL_POLICY_TRANSITION, SelectionError
-
+def _stopped_transition_request(
+    arguments: argparse.Namespace, options: Mapping[str, str | None], *,
+    transition_schema: str, owner_schema: str, extra_fields: set[str],
+) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+    """Select the released domain and exact physical Mission named by the paired owner."""
     if arguments.request == "-":
         raw = sys.stdin.buffer.read((1 << 20) + 1)
         if len(raw) > (1 << 20):
-            raise ValueError("model policy request exceeds its bounded stdin size")
+            raise ValueError("owner transition request exceeds its bounded stdin size")
         request = loads_strict_json_object(raw)
     else:
         request = _read_request(arguments.request)
     _require_closed_mapping(request, {"schema_version", "mode", "target_release_sha", "runtime_lease",
                                       "transition_request"}, location="request")
-    if request["schema_version"] != "mathematical_research.mission_model_policy_transition_owner_request.v1":
-        raise ValueError("model policy owner request has another schema")
+    if request["schema_version"] != owner_schema:
+        raise ValueError("owner transition request has another schema")
     mode = request["mode"]
     if mode not in {"validate", "apply_or_verify", "verify"}:
-        raise ValueError("model policy mode must be validate, apply_or_verify or verify")
+        raise ValueError("owner transition mode must be validate, apply_or_verify or verify")
     transition = _require_closed_mapping(request["transition_request"], {
         "schema", "project_id", "mission_id", "workspace_root", "target_release_sha",
         "workspace_identity", "database_identity", "expected_mission_revision",
         "expected_mission_payload_sha256", "expected_canonical_authority_digest",
-        "expected_store_cut", "target_selection", "target_profile_sha256",
-    }, location="request.transition_request")
+        "expected_store_cut",
+    } | extra_fields, location="request.transition_request")
     root, project_id, mission_id = _require_workspace_options(options)
     selected_root = Path(root)
-    if (transition["schema"] != MODEL_POLICY_TRANSITION
+    if (transition["schema"] != transition_schema
             or transition["project_id"] != project_id or transition["mission_id"] != mission_id
             or transition["workspace_root"] != str(selected_root)
             or not selected_root.is_absolute() or selected_root.resolve(strict=True) != selected_root
             or transition["target_release_sha"] != request["target_release_sha"]
             or request["target_release_sha"] != _read_owner_release_commit()):
-        raise ValueError("model policy transition differs from its selected owner, physical root or installed release")
+        raise ValueError("owner transition differs from its selected owner, physical root or installed release")
     revision = transition["expected_mission_revision"]
     if type(revision) is not int or revision < 1:
-        raise ValueError("model policy transition requires an exact positive Mission revision")
-    for key in ("expected_mission_payload_sha256", "expected_canonical_authority_digest", "target_profile_sha256"):
+        raise ValueError("owner transition requires an exact positive Mission revision")
+    for key in ("expected_mission_payload_sha256", "expected_canonical_authority_digest"):
         _require_store_root6_digest(transition[key], location="transition." + key)
     for key, path in (("workspace_identity", selected_root),
                       ("database_identity", selected_root / "workspace.sqlite3")):
@@ -3285,7 +3285,23 @@ def _run_owner_model_transition(
         actual = path.stat()
         if (any(type(value[name]) is not int or value[name] < 0 for name in ("device", "inode"))
                 or value != {"device": actual.st_dev, "inode": actual.st_ino}):
-            raise ValueError("model policy transition differs from its exact " + key)
+            raise ValueError("owner transition differs from its exact " + key)
+    return request, transition
+
+
+def _run_owner_model_transition(
+    arguments: argparse.Namespace, options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    from systems.workstation_control.ops.rh_mission_selection import MODEL_POLICY_TRANSITION, SelectionError
+
+    request, transition = _stopped_transition_request(
+        arguments, options, transition_schema=MODEL_POLICY_TRANSITION,
+        owner_schema="mathematical_research.mission_model_policy_transition_owner_request.v1",
+        extra_fields={"target_selection", "target_profile_sha256"})
+    _require_store_root6_digest(transition["target_profile_sha256"], location="transition.target_profile_sha256")
+    mission_id = transition["mission_id"]
+    mode = request["mode"]
+    revision = transition["expected_mission_revision"]
     selection_keys = {"model", "reasoning_effort"}
     if isinstance(transition["target_selection"], Mapping) and "helper_reasoning_effort" in transition["target_selection"]:
         selection_keys.add("helper_reasoning_effort")
@@ -3332,6 +3348,61 @@ def _run_owner_model_transition(
     except SelectionError as exc:
         raise ValueError("model policy owner lost its Host lease; preserve the fence and reconcile the exact original operation") from exc
     result["model_runtime_profile"] = deep_thaw(profile_read)
+    return result
+
+
+def _run_owner_purpose_transition(
+    arguments: argparse.Namespace, options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    from research_core.workspace_paths import stable_principal_owner_binding
+    from systems.workstation_control.ops.rh_mission_selection import PURPOSE_TRANSITION, SelectionError
+
+    request, transition = _stopped_transition_request(
+        arguments, options, transition_schema=PURPOSE_TRANSITION,
+        owner_schema="mathematical_research.mission_purpose_transition_owner_request.v1",
+        extra_fields=set())
+    store, lease = _stopped_owner_store(options, request, label="scientific purpose transition")
+    if lease.uid != os.geteuid():
+        raise ValueError("purpose update must execute as the actual Host lease principal")
+    attestation = attest_current_principal()
+    basis = {key: transition[key] for key in ("project_id", "mission_id", "expected_mission_revision",
+        "expected_mission_payload_sha256", "expected_canonical_authority_digest", "expected_store_cut")}
+    basis.update(schema_version="mathematical_research.mission_purpose_transition_request.v1",
+                 writer_owner=stable_principal_owner_binding(attestation))
+    revision = basis["expected_mission_revision"]
+    args = dict(mission_id=basis["mission_id"], expected_head_revision=revision,
+        expected_head_payload_digest=basis["expected_mission_payload_sha256"],
+        expected_canonical_authority_digest=basis["expected_canonical_authority_digest"],
+        expected_store_cut=basis["expected_store_cut"], principal_attestation=attestation,
+        command_id="owner-purpose-transition:" + hashlib.sha256(canonical_json_bytes(basis)).hexdigest())
+    if request["mode"] == "validate":
+        result = deep_thaw(store.validate_mission_purpose_transition(**args))
+    else:
+        args["actor"] = "rh-mission-owner-purpose-transition"
+        applied = store.transition_mission_purpose(**args) if request["mode"] == "apply_or_verify" else None
+        outcome = store.verify_mission_purpose_transition(**args)
+        identity = TypedWorkspaceId(IdentityKind.MISSION, basis["mission_id"])
+        source = store.get_revision(RevisionRef(identity, revision))
+        target = store.get_revision(RevisionRef(identity, revision + 1))
+        if (source is None or target is None or source.payload_digest != basis["expected_mission_payload_sha256"]
+                or outcome.changed_heads != (target.reference,)):
+            raise WorkspaceIntegrityError("scientific purpose update lost its exact source or target revision")
+        result = {
+            "schema_version": "mathematical_research.mission_purpose_transition_verification.v1",
+            "status": "verified", "current_target_verified": True, "writes": False,
+            "project_id": store.project_id, "mission_id": basis["mission_id"], "command_id": outcome.command_id,
+            "source_mission_ref": {"revision": revision, "payload_sha256": source.payload_digest},
+            "target_mission_ref": {"revision": revision + 1, "payload_sha256": target.payload_digest},
+            "source_purpose": deep_thaw(source.payload["purpose"]), "target_purpose": deep_thaw(target.payload["purpose"]),
+            "committed_store_cut": {"project_commit": outcome.project_commit, "current_root_digest": outcome.root_digest,
+                "transition_head_digest": outcome.transition_digest, "canonical_authority_digest": basis["expected_canonical_authority_digest"]},
+        }
+        if applied is not None:
+            result["transition_replayed"] = applied.replayed
+    try:
+        lease.assert_held()
+    except SelectionError as exc:
+        raise ValueError("scientific purpose owner lost its Host lease; reconcile the original operation") from exc
     return result
 
 
@@ -5713,6 +5784,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_model_migration(arguments, options)
         elif verb == "owner-transition-model-policy":
             data = _run_owner_model_transition(arguments, options)
+        elif verb == "owner-transition-scientific-purpose":
+            data = _run_owner_purpose_transition(arguments, options)
         elif verb == "owner-initialize-scientific-context":
             data = _run_owner_scientific_context_initialization(arguments, options)
         elif verb == "owner-revise-scientific-context":

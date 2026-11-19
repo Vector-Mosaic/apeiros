@@ -4,6 +4,7 @@ import type {
   CodexAppServerBoundary, ManagedParticipantInputLocator, ManagedParticipantPreparedInput,
 } from '../../../packages/codex-thread-core/dist/index.js'
 import type { ParticipantBinding } from './mission-bridge.js'
+import type { ExecutiveOrientation } from './mission-host.js'
 import type { ParticipantModelPolicy } from './participant-model-policy.js'
 import type { ParticipantOperationCustody } from './participant-results.js'
 
@@ -58,6 +59,15 @@ export function participantRuntimePolicyText(policy: ParticipantRuntimePolicy): 
   if (typeof policy.developerInstructions !== 'string' || !policy.developerInstructions.trim()) {
     throw new Error('Complete current participant developer instructions are required')
   }
+  // The same complete developer configuration governs new fork-none helpers
+  // and held family delivery. Never silently drop its current scope or add a
+  // second copy around the canonical role instructions.
+  if (!policy.developerInstructions.includes(participantRuntimeHelperAuthorityText(policy.allowInternalHelpers))) {
+    throw new Error('Effective participant instructions lack the current helper authority')
+  }
+  if (policy.assignmentInstructions && !policy.developerInstructions.includes(participantRuntimeAssignmentText(policy.assignmentInstructions))) {
+    throw new Error('Effective participant instructions lack the current assignment')
+  }
   return [
     '<rh_current_runtime_policy>',
     'Source: RH Mission Host, applying the current owner-selected Mission execution policy before native admission.',
@@ -67,14 +77,12 @@ export function participantRuntimePolicyText(policy: ParticipantRuntimePolicy): 
       organic_helpers_allowed: policy.allowInternalHelpers, organic_helper_max_depth: RH_ORGANIC_HELPER_MAX_DEPTH,
       organic_helper_depth_enforcement: 'instructions' }),
     'The reasoning_effort applies to every independently hosted RH participant, including continuing research delegates. The helper_reasoning_effort applies to their direct organic native subagents. Trusted native parentage determines which setting applies. Both selections must be honored exactly; unsupported or mismatched policy fails before inference, without silent fallback.',
-    participantRuntimeHelperAuthorityText(policy.allowInternalHelpers),
-    ...(policy.assignmentInstructions ? [participantRuntimeAssignmentText(policy.assignmentInstructions)] : []),
     '<rh_current_participant_instructions>',
     'Source: RH Mission Host, supplying the complete effective developer instructions from the selected release for the independently hosted participant responsible for this native family. These current instructions supersede earlier versions; the original request and conversation remain preserved.',
     'For an organic helper, the role instructions below govern its responsible parent. Assist your own parent-assigned subtask within that scope; you do not become the parent, acquire its appointment or independent formal-review authority, or gain permission to delegate further. Existing parent-only decisions, permissions and the one-generation rule still apply.',
     policy.developerInstructions,
     '</rh_current_participant_instructions>',
-    ...(policy.assignmentInstructions ? ['The current authenticated assignment supplied by this delivery and in the final current-assignment clarification above governs over earlier assignment descriptions retained in the developer prefix or conversation. Those earlier descriptions do not redirect the current work.'] : []),
+    ...(policy.assignmentInstructions ? ['The current authenticated assignment in these instructions governs over earlier assignment descriptions in the conversation.'] : []),
     'This current developer policy governs this continuation and supersedes earlier runtime-setting descriptions, including any earlier blanket statement that unmanaged native spawning is unavailable. The original conversation remains historical evidence. This message changes no scientific objective, assignment, proof standard, current tool grant, account, budget, concurrency selection or independent pause, and supplies no authority to start or resume research.',
     '</rh_current_runtime_policy>',
   ].join('\n')
@@ -82,26 +90,45 @@ export function participantRuntimePolicyText(policy: ParticipantRuntimePolicy): 
 
 type InputBoundary = Pick<CodexAppServerBoundary, 'presentParticipantInput' | 'reconcileParticipantInput'>
 
+type HeldRecipient = Readonly<{
+  boundary: InputBoundary
+  operations: ParticipantOperationCustody
+  binding: ParticipantBinding
+}>
+
+export function deliverParticipantRuntimePolicy(input: HeldRecipient & Readonly<{
+  policy: ParticipantRuntimePolicy
+}>): Promise<void> {
+  return deliverHeldInput(input, 'runtime_policy', participantRuntimePolicyText(input.policy))
+}
+
+/** Carry the changed scientific owner data on its own ordinary input, at its original authority. */
+export function deliverCurrentMissionPurpose(input: HeldRecipient, mission: Pick<ExecutiveOrientation['mission'], 'handle' | 'purpose'>): Promise<void> {
+  const text = [
+    'Current Mission purpose from the Mission Store. Use this revision for the objective, proof standard, non-goals and closeout conditions. The original opening records the purpose at its earlier revision.',
+    JSON.stringify({ mission: mission.handle, purpose: mission.purpose }),
+  ].join('\n')
+  return deliverHeldInput(input, 'mission_purpose', text)
+}
+
 /**
  * Reuse the original-operation owner for PREPARE's actual locator response.
  * APPEND occurs only after that response is durable. Canonical history remains
  * the receipt owner for delivery and current-context application; no notice ledger.
  */
-export async function deliverParticipantRuntimePolicy(input: Readonly<{
-  boundary: InputBoundary
-  operations: ParticipantOperationCustody
-  binding: ParticipantBinding
-  policy: ParticipantRuntimePolicy
-}>): Promise<void> {
-  const text = participantRuntimePolicyText(input.policy)
-  const deliveryId = `rh-runtime-policy.${createHash('sha256').update(text).digest('hex')}`
-  const request = { operation: 'prepare_runtime_policy_input', inputKind: 'runtime_policy' as const, deliveryId, text }
+async function deliverHeldInput(input: HeldRecipient, kind: 'runtime_policy' | 'mission_purpose', text: string): Promise<void> {
+  const policy = kind === 'runtime_policy'
+  const inputKind = policy ? { inputKind: 'runtime_policy' as const } : {}
+  const prefix = policy ? 'rh-runtime-policy' : 'rh-mission-purpose'
+  const label = policy ? 'runtime policy' : 'Mission purpose'
+  const deliveryId = `${prefix}.${createHash('sha256').update(text).digest('hex')}`
+  const request = { operation: `prepare_${kind}_input`, ...inputKind, deliveryId, text }
   const original = await input.operations.begin(deliveryId, input.binding, request)
   let locator: ManagedParticipantInputLocator | undefined
   if (original.state === 'completed') {
-    if (original.success !== true || original.response?.kind !== 'runtime_policy_prepared' ||
+    if (original.success !== true || original.response?.kind !== `${kind}_prepared` ||
         !original.response.locator || typeof original.response.locator !== 'object' || Array.isArray(original.response.locator)) {
-      throw new Error(`Original runtime policy preparation is not established: ${deliveryId}`)
+      throw new Error(`Original ${label} preparation is not established: ${deliveryId}`)
     }
     locator = original.response.locator as unknown as ManagedParticipantInputLocator
   } else {
@@ -109,22 +136,22 @@ export async function deliverParticipantRuntimePolicy(input: Readonly<{
     // durably completed before the boundary can append. Repeating preparation
     // here cannot duplicate a canonical message or inference.
     const result = await input.boundary.presentParticipantInput(input.binding.nativeThreadId,
-      { deliveryId, text, inputKind: 'runtime_policy' }, { onPrepared: async prepared => {
+      { deliveryId, text, ...inputKind }, { onPrepared: async prepared => {
         await input.operations.complete(deliveryId, input.binding, request,
-          { kind: 'runtime_policy_prepared', locator: { ...prepared } })
+          { kind: `${kind}_prepared`, locator: { ...prepared } })
         locator = prepared
       } })
-    if (!locator) throw new Error(`Current runtime policy was not prepared: ${deliveryId}: ${result.reason ?? result.state}`)
+    if (!locator) throw new Error(`Current ${label} was not prepared: ${deliveryId}: ${result.reason ?? result.state}`)
     if (result.state === 'accepted') return
   }
-  const prepared: ManagedParticipantPreparedInput = { text, locator, inputKind: 'runtime_policy' }
+  const prepared: ManagedParticipantPreparedInput = { text, locator, ...inputKind }
   let cursor: string | null = null
   const seen = new Set<string>()
   for (;;) {
     const read = await input.boundary.reconcileParticipantInput(input.binding.nativeThreadId, deliveryId, cursor, prepared)
     if (read.result.state === 'accepted') return
     if (read.nextCursor === null || seen.has(read.nextCursor)) {
-      throw new Error(`Current runtime policy context application is not established: ${deliveryId}: ${read.result.reason ?? read.result.state}`)
+      throw new Error(`Current ${label} context application is not established: ${deliveryId}: ${read.result.reason ?? read.result.state}`)
     }
     seen.add(read.nextCursor)
     cursor = read.nextCursor

@@ -7,12 +7,14 @@ import test from 'node:test'
 import type { CodexAppServerBoundary, ManagedParticipantInputLocator } from '../../../packages/codex-thread-core/dist/index.js'
 import type { ParticipantBinding } from './mission-bridge.js'
 import { ParticipantOperationCustody } from './participant-results.js'
-import { deliverParticipantRuntimePolicy, participantRuntimePolicyText, type ParticipantRuntimePolicy } from './participant-runtime-policy.js'
+import { deliverParticipantRuntimePolicy, participantRuntimeAssignmentText, participantRuntimeHelperAuthorityText,
+  participantRuntimePolicyText, type ParticipantRuntimePolicy } from './participant-runtime-policy.js'
 
 const binding: ParticipantBinding = { participantId: 'participant', executionId: 'execution', nativeThreadId: 'native-root' }
 const policy: ParticipantRuntimePolicy = { expectedModelProvider: 'openai', expectedModel: 'gpt-6-astra',
   reasoningEffort: 'ultra', helperReasoningEffort: 'ultra', policyRevision: 'mission-revision-1', allowInternalHelpers: true,
-  developerInstructions: '  Complete current common instructions.\nPreserve their exact qualifications.\n\nComplete current role instructions.\n' }
+  developerInstructions: '  ' + participantRuntimeHelperAuthorityText(true)
+    + '\nComplete current common instructions.\nPreserve their exact qualifications.\n\nComplete current role instructions.\n' }
 type Boundary = Pick<CodexAppServerBoundary, 'presentParticipantInput' | 'reconcileParticipantInput'>
 
 async function fixture(t: test.TestContext): Promise<ParticipantOperationCustody> {
@@ -52,11 +54,17 @@ test('runtime policy states both selected efforts and inherited helper authority
   assert.match(text, /you do not become the parent, acquire its appointment or independent formal-review authority/)
   assert.throws(() => participantRuntimePolicyText({ ...policy, developerInstructions: '' }), /Complete current participant developer instructions are required/)
   const assignmentInstructions = 'Complete only the final Strategy warranted by this exact admitted result.'
-  assert.ok(participantRuntimePolicyText({ ...policy, assignmentInstructions }).includes(JSON.stringify({ instructions: assignmentInstructions })))
+  const assignment = participantRuntimeAssignmentText(assignmentInstructions)
+  const assigned = participantRuntimePolicyText({ ...policy, assignmentInstructions, developerInstructions: policy.developerInstructions + assignment })
+  assert.equal(assigned.split(assignment).length - 1, 1)
+  assert.equal(assigned.split(participantRuntimeHelperAuthorityText(true)).length - 1, 1)
+  assert.throws(() => participantRuntimePolicyText({ ...policy, assignmentInstructions }), /lack the current assignment/)
   const changed = participantRuntimePolicyText({ ...policy, helperReasoningEffort: 'max', policyRevision: 'mission-revision-2' })
   assert.match(changed, /"reasoning_effort":"ultra","helper_reasoning_effort":"max"/)
   assert.notEqual(changed, text)
-  assert.match(participantRuntimePolicyText({ ...policy, allowInternalHelpers: false }), /does not permit organic native helpers/)
+  assert.match(participantRuntimePolicyText({ ...policy, allowInternalHelpers: false,
+    developerInstructions: participantRuntimeHelperAuthorityText(false) }), /does not permit organic native helpers/)
+  assert.throws(() => participantRuntimePolicyText({ ...policy, allowInternalHelpers: false }), /lack the current helper authority/)
 })
 
 test('runtime policy retains the original preparation before append and reuses it across cold recovery', async t => {
@@ -136,7 +144,7 @@ test('instruction-only changes reach each recipient at the same Mission revision
   const child = { ...binding, nativeThreadId: 'native-child' }
   const deliveries: Array<{ threadId: string; deliveryId: string; text: string }> = []
   const reconciled: Array<{ threadId: string; deliveryId: string }> = []
-  const changed = { ...policy, developerInstructions: 'Complete updated common instructions.\n\nComplete updated role instructions.\n' }
+  const changed = { ...policy, developerInstructions: policy.developerInstructions.replaceAll('Complete current', 'Complete updated') }
   const boundary: Boundary = {
     async presentParticipantInput(threadId, input, options) {
       deliveries.push({ threadId, deliveryId: input.deliveryId, text: input.text })

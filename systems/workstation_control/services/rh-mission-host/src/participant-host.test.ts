@@ -645,7 +645,7 @@ test('Host release delivers complete current instructions and assignment to the 
     await h.store.update(state => {
       state.executions.root!.request = effectiveParticipantModelRequest({ ...state.executions.root!.request,
         instructionHierarchy: participantInstructionLayout(previousRoot, 'role1').instructionHierarchy,
-        initialContextText: 'Original scientific opening and unresolved argument; preserve unchanged.',
+        initialContextText: 'Current Executive orientation:\n{"executive_orientation":{"mission":{"handle":"mission:mission@0","purpose":{"proof_standard":"Original scientific proof standard."}}}}\nCurrent Host continuity:\n{}',
       }, h.config, 'Earlier assignment retained in the original developer prefix')
     })
     const savedRequest = structuredClone(h.store.snapshot().executions.root!.request)
@@ -687,24 +687,31 @@ test('Host release delivers complete current instructions and assignment to the 
       delivered.push({ threadId, text: input.text, kind: input.inputKind })
       await options!.onPrepared!({ version: 1, threadId, executionId: 'root', custodyId: threadId === 'thread-root' ? 'custody-root' : 'custody-helper',
         deliveryId: input.deliveryId, nativeItemId: `${input.deliveryId}-${threadId}`, sourceName: `${threadId}.jsonl`, byteOffset: 1,
-        nextOrdinal: 1, inputKind: 'runtime_policy' })
+        nextOrdinal: 1, ...(input.inputKind ? { inputKind: input.inputKind } : {}) })
       return uncertainHelper && threadId === 'thread-helper'
         ? { state: 'uncertain', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: null, reason: 'Canonical receipt retained, current helper context unconfirmed' }
         : { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: `${input.deliveryId}-${threadId}`, reason: null }
     }
     await h.callbacks.get('root')!.onManagedParticipantBeforeRelease({ threadId: 'thread-root', executionId: 'root', mode: 'goal', custodyId: 'custody-root' })
-    assert.deepEqual(delivered.map(value => [value.threadId, value.kind]), [['thread-root', 'runtime_policy'], ['thread-helper', 'runtime_policy']])
+    assert.deepEqual(delivered.map(value => [value.threadId, value.kind]), [
+      ['thread-root', undefined], ['thread-root', 'runtime_policy'], ['thread-helper', 'runtime_policy'],
+    ])
+    const purpose = JSON.parse(delivered[0]!.text.split('\n')[1]!)
+    const orientation = currentMissionSnapshot().executive_orientation as JsonObject
+    assert.deepEqual(purpose, { mission: 'mission:mission@1', purpose: (orientation.mission as JsonObject).purpose })
     const expected = resolveGoalEpochInstructions(effectiveParticipantModelRequest({
       ...effectiveParticipantInstructions(savedRequest, 'role1', h.config.repoRoot), allowInternalHelpers: true,
     }, h.config, currentAssignment), [h.config.repoRoot]).developerInstructions
-    for (const value of delivered) {
+    for (const value of delivered.slice(1)) {
+      assert.ok(!value.text.includes('Exact fixture mathematical objective'))
       assert.ok(value.text.includes(`mission@1:${'a'.repeat(64)}`))
       assert.ok(value.text.includes('"helper_reasoning_effort":"ultra"'))
       assert.ok(value.text.includes(expected), 'The complete effective native instruction text must reach each family member')
       for (const content of Object.values(currentSources)) assert.ok(value.text.includes(content))
+      assert.equal(value.text.split('<rh_current_assignment>').length - 1, 1)
       assert.ok(value.text.includes(JSON.stringify({ instructions: currentAssignment })))
-      assert.ok(value.text.lastIndexOf(JSON.stringify({ instructions: currentAssignment })) >
-        value.text.lastIndexOf(JSON.stringify({ instructions: 'Earlier assignment retained in the original developer prefix' })))
+      assert.ok(!value.text.includes('Earlier assignment retained in the original developer prefix'))
+      assert.equal(value.text.split('Organic native helpers are available within their parent participant').length - 1, 1)
       assert.match(value.text, /current authenticated assignment.*governs over earlier assignment descriptions/)
       assert.match(value.text, /For an organic helper, the role instructions below govern its responsible parent/)
       assert.match(value.text, /within their responsible parent's assignment and permissions/)
@@ -717,6 +724,12 @@ test('Host release delivers complete current instructions and assignment to the 
     await fs.promises.writeFile(path.join(instructionRoot, 'executive/role1/AGENTS.md'), currentSources['executive/role1/AGENTS.md'] + 'Preserve this additional complete qualification.\n')
     uncertainHelper = true
     native.reconcileParticipantInput = async (threadId, deliveryId, _cursor, prepared) => {
+      if (deliveryId.startsWith('rh-mission-purpose.')) {
+        assert.equal(threadId, 'thread-root')
+        assert.equal(prepared!.text, delivered[0]!.text)
+        assert.equal(prepared!.inputKind, undefined)
+        return { result: { state: 'accepted', deliveryId, nativeTurnId: null, nativeInputId: prepared!.locator.nativeItemId, reason: null }, nextCursor: null }
+      }
       assert.equal(threadId, 'thread-helper')
       assert.ok(prepared!.text.includes('Preserve this additional complete qualification.\n'))
       return { result: { state: 'uncertain', deliveryId, nativeTurnId: null, nativeInputId: null, reason: 'Current context application unconfirmed' }, nextCursor: null }

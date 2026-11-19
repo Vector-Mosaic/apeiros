@@ -30,7 +30,8 @@ import {
 } from '../../../packages/codex-thread-core/dist/index.js'
 import { readReleaseModelRuntimeProfile, RELEASE_CODEX_CLI_RELATIVE_PATH } from './config.js'
 import { effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
-import { deliverParticipantRuntimePolicy, participantRuntimeHelperAuthorityText, participantRuntimePolicyText } from './participant-runtime-policy.js'
+import { effectiveParticipantModelRequest } from './participant-model-policy.js'
+import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy, participantRuntimeHelperAuthorityText, participantRuntimePolicyText } from './participant-runtime-policy.js'
 import { ParticipantOperationCustody } from './participant-results.js'
 import { participantGoalObjective } from './participant-host.js'
 
@@ -838,6 +839,10 @@ test('first native requests after held recovery carry complete current Role1 ins
   let rootId = ''
   let childId = ''
   let currentPolicyText = ''
+  const revisedMission = { handle: 'mission:fixture@2', purpose: { objective: 'Preserve usable scientific understanding.',
+    proof_standard: 'A rigorous computation may supply an independently checkable counterexample.',
+    non_goals: ['Treating a finite positive prefix as a universal proof.'],
+    closeout_conditions: { strategy_mission_continuation: 'closeout', semantic_effect: 'Record the admitted result.' } } }
   const calls: FamilyProviderCall[] = []
   const counts = new Map<string, number>()
   const firstUpdated = new Set<string>()
@@ -921,15 +926,19 @@ test('first native requests after held recovery carry complete current Role1 ins
       fs.copyFileSync(runtime.catalog, destination, fs.constants.COPYFILE_EXCL)
       fs.chmodSync(destination, 0o400)
     }
-    const originalRequest: ManagedParticipantRequest = {
+    const originalAssignment = 'Credentialless instruction-delivery fixture; continue only until explicitly parked.'
+    const revisedAssignment = 'Resume the same instruction-delivery fixture with its revised scoped assignment.'
+    const runtimeSelection = { expectedModelProvider: 'openai', expectedModel: selectedRuntime.model,
+      reasoningEffort: 'ultra', helperReasoningEffort: 'ultra' } as const
+    const originalRequest = effectiveParticipantModelRequest({
       executionId: 'retained-instruction-family', mode: 'goal',
-      objective: 'Credentialless instruction-delivery fixture; continue only until explicitly parked.',
-      developerInstructions: 'Isolated scripted engineering fixture. ' + participantRuntimeHelperAuthorityText(true),
+      objective: originalAssignment,
+      developerInstructions: 'Isolated scripted engineering fixture.',
       instructionHierarchy: resolveParticipantInstructions(releaseA, 'role1').instructionHierarchy,
       initialContextText: rootContext, allowInternalHelpers: true, dynamicTools: [],
       environments: [{ environmentId: 'local', cwd: workspace }],
       selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null },
-    }
+    }, { ...runtimeSelection, expectedModel: seedRuntime.model }, originalAssignment)
     const originalRequestBytes = JSON.stringify(originalRequest)
     const originalDeveloperInstructions = resolveGoalEpochInstructions(originalRequest, [releaseA]).developerInstructions
     server = http.createServer((request, response) => {
@@ -985,6 +994,11 @@ test('first native requests after held recovery carry complete current Role1 ins
           'retained request omitted the complete selected catalog model instructions at developer authority')
         assert.equal(developerMessages.filter((text: string) => text === currentPolicyText).length, 1,
           'first retained request must carry the complete exact current policy once at developer authority')
+        const purposeBody = JSON.stringify({ mission: revisedMission.handle, purpose: revisedMission.purpose })
+        const purposeInputs = body.input.filter((item: Record<string, any>) => item.type === 'message' &&
+          item.content.some((part: Record<string, any>) => part.text?.includes(purposeBody)))
+        assert.deepEqual(purposeInputs.map((item: Record<string, any>) => item.role), threadId === rootId ? ['user'] : [],
+          'changed Mission purpose must reach only the original executive, once as owner data')
         const policyIndex = developerMessages.indexOf(currentPolicyText)
         assert.equal(developerMessages.slice(policyIndex + 1).some((text: string) => text.startsWith('<rh_current_runtime_policy>')), false)
         const retainedSeed = threadId === rootId ? rootContext : childAssignment
@@ -1080,15 +1094,20 @@ test('first native requests after held recovery carry complete current Role1 ins
       fs.appendFileSync(source, `\n${addition}\n`)
       fs.chmodSync(source, 0o400)
     }
-    const effective = effectiveParticipantInstructions(originalRequest, 'role1', releaseB)
+    const effective = effectiveParticipantModelRequest(effectiveParticipantInstructions(originalRequest, 'role1', releaseB),
+      runtimeSelection, revisedAssignment)
     const rendered = resolveGoalEpochInstructions(effective, [releaseB])
     assert.equal(rendered.instructionSources.length, 3)
     for (const source of rendered.instructionSources) assert.ok(rendered.developerInstructions.includes(source.content))
-    const policy = { expectedModelProvider: 'openai', expectedModel: MODEL, reasoningEffort: 'ultra',
-      helperReasoningEffort: 'ultra', policyRevision: seedRuntime === selectedRuntime ? 'fixture-mission@1:unchanged-mission-selection' : 'fixture-mission@2:updated-mission-selection', allowInternalHelpers: true,
+    const policy = { ...runtimeSelection, assignmentInstructions: revisedAssignment,
+      policyRevision: seedRuntime === selectedRuntime ? 'fixture-mission@1:unchanged-mission-selection' : 'fixture-mission@2:updated-mission-selection', allowInternalHelpers: true,
       developerInstructions: rendered.developerInstructions } as const
     currentPolicyText = participantRuntimePolicyText(policy)
     assert.ok(currentPolicyText.includes(rendered.developerInstructions))
+    assert.equal(currentPolicyText.split(participantRuntimeHelperAuthorityText(true)).length - 1, 1)
+    assert.equal(currentPolicyText.split('<rh_current_assignment>').length - 1, 1)
+    assert.ok(currentPolicyText.includes(JSON.stringify({ instructions: revisedAssignment })))
+    assert.ok(!currentPolicyText.includes(originalAssignment))
     const operations = new ParticipantOperationCustody(path.join(root, 'policy-operations'))
     const requestsBeforeRecovery = calls.length
     boundary = make(releaseB, selectedRuntime)
@@ -1102,6 +1121,8 @@ test('first native requests after held recovery carry complete current Role1 ins
     assert.equal(boundary.methods.some(method => ['thread/start', 'thread/inject_items', 'turn/start', 'thread/goal/set',
       'thread/goal/clear', 'thread/archive', 'turn/interrupt'].includes(method)), false)
     for (let attempt = 0; attempt < 2; attempt++) {
+      await deliverCurrentMissionPurpose({ boundary, operations,
+        binding: { participantId: 'fixture-role1', executionId: originalRequest.executionId, nativeThreadId: rootId } }, revisedMission)
       for (const threadId of [rootId, childId]) await deliverParticipantRuntimePolicy({ boundary, operations,
         binding: { participantId: 'fixture-role1', executionId: originalRequest.executionId, nativeThreadId: threadId }, policy })
     }
@@ -1132,6 +1153,7 @@ test('first native requests after held recovery carry complete current Role1 ins
     t.diagnostic(JSON.stringify({ scope: 'Credentialless scripted native first-request instruction delivery; no model understanding or production claim.',
       original_model: seedRuntime.model, original_native: seedRuntime.version, recovered_model: MODEL, recovered_native: CLI_VERSION,
       retained_root_and_organic_helper: true, exact_current_full_developer_instructions: true, original_history_preserved: true,
+      changed_purpose_once_at_owner_data_authority_on_executive: true,
       original_model_base_sha256: createHash('sha256').update(originalModelBase).digest('hex'),
       current_model_base_sha256: createHash('sha256').update(currentModelBase).digest('hex'),
       duplicate_delivery_count_per_request: 1, provider_requests: calls.length, requested_effort: 'ultra', wire_effort: 'xhigh',

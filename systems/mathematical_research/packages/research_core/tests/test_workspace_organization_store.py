@@ -13,6 +13,7 @@ from pathlib import Path
 import sys
 from typing import Any, Mapping
 import unittest
+from contextvars import Context
 from unittest.mock import patch
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,7 @@ from research_core import workspace_store as store
 from research_core.context_revision import issue_context_revision, _context_store_dependency_heads
 from research_core.mission_executive import prepare_direct_executive_epoch_failed_before_checkpoint_event
 from research_core.mission_interface import MissionInterface
+from research_core.mission_operation_contract import MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION, project_model_usage
 from research_core.mission_evidence import read_raw_capture, read_raw_capture_artifact
 from research_core.mission_organization import (
     OrganizationError, OrganizationState, authorize_participant, role1_responsibility_id,
@@ -237,6 +239,110 @@ def organization_store_fixture(testcase, *, maintenance_scopes=(), quiesced=Fals
                      and os.environ.get("RH_NATIVE_INDEX_SHA256"),
                      "requires the Linux staging-admitted native library")
 class WorkspaceOrganizationStoreTests(unittest.TestCase):
+    def test_role1_edits_exact_strategy_without_republishing_other_bets(self):
+        h = organization_store_fixture(self, quiesced=True)
+        interface = MissionInterface.open(h.store.paths.root, h.store.project_id, h.mission_id,
+                                         canonical_snapshot=h.fixture.canonical_snapshot)
+        interface.admit_participant_runtime()
+        h.lease = interface._writer_lease()
+        role1 = h.bootstrap()
+
+        def write(operation_id, fields):
+            request = {"schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+                       "operation": "record_strategy", "input": {"mission_continuation": "continue", **fields}}
+            return interface.execute_participant_semantic_operation(request, binding=role1, operation_id=operation_id)
+
+        def head():
+            return deep_thaw(h.store.read_mission_strategy_head(h.mission_id))
+
+        context_id = "context.portfolio-comparison"
+        h.save_context(role1, context_id=context_id, purpose="Distinguish the three portfolio questions.",
+                       operation_id="strategy-test-context")
+        context = {"id": "context:" + context_id}
+        full = {
+            "integrated_comparison": "Compare the two independent questions.",
+            "causal_inputs": [{"source": context, "decision_consequence": "Use the exact inherited result."}],
+            "reconsideration_conditions": [{"condition": "A normalized test fails.", "owner_refs": [context]}],
+            "selected_bets": [
+                {"bet": "A", "discriminator": "A test.", "owner_refs": [context],
+                 "formal_request": {"purpose": "targeted_verification", "context": context}},
+                {"bet": "B", "discriminator": "B test."}, {"bet": "C", "discriminator": "C test."},
+            ],
+        }
+        saved = write("strategy-initial", full)
+        self.assertEqual(saved["status"], "completed", saved)
+        initial = head()
+        orientation = interface.participant_orientation(binding=role1)["scientific_inheritance"]["current_strategy"]
+        base = orientation["handle"]
+        rows = {row["bet"]: i for i, row in enumerate(orientation["selected_bets"])}
+        edited = write("strategy-selective", {"base_strategy": base, "bet_edits": [
+            {"remove_at": rows["B"]}, {"at": rows["A"], "set": {"discriminator": "A sharper test."}},
+            {"add": {"bet": "D", "discriminator": "D test."}},
+        ]})
+        self.assertEqual(edited["status"], "completed", edited)
+        updated = head()
+        before = {row["bet"]: row for row in initial["payload"]["selected_bets"]}
+        after = {row["bet"]: row for row in updated["payload"]["selected_bets"]}
+        self.assertEqual(set(after), {"A", "C", "D"})
+        self.assertEqual(after["A"], {**before["A"], "discriminator": "A sharper test."})
+        self.assertEqual(after["C"], before["C"])
+        for key, value in initial["payload"].items():
+            if key != "selected_bets":
+                self.assertEqual(updated["payload"][key], value, key)
+        self.assertEqual(len(edited["result"]["formal_requests"]), 1)
+        self.assertEqual(edited["result"]["formal_requests"][0]["bet"], "A")
+        original = interface.original_participant_operation("strategy-selective", binding=role1)
+        self.assertEqual(original["state"], "effects_recorded")
+        self.assertEqual(updated["predecessor_revision"], initial["revision"])
+        current = f"strategy:{updated['strategy_id']}@{updated['revision']}"
+
+        unsafe_full = {key: value for key, value in full.items() if key != "selected_bets"}
+        for operation_id, fields in (
+            ("stale", {"base_strategy": base, "bet_edits": [{"remove_at": rows["C"]}]}),
+            ("bare", {"base_strategy": current}),
+            ("ambiguous", {"base_strategy": current, "bet_edits": [{"at": 0, "set": {"bet": "E"}}, {"remove_at": 0}]}),
+            ("missing", {"base_strategy": current, "bet_edits": [{"remove_at": 3}]}),
+            ("mixed", {"base_strategy": current, "selected_bets": [], "bet_edits": [{"remove_at": 0}]}),
+            ("omitted", unsafe_full),
+        ):
+            with self.subTest(operation_id=operation_id):
+                response = write("strategy-reject-" + operation_id, fields)
+                self.assertEqual(response["status"], "rejected", response)
+                self.assertEqual(head(), updated)
+
+        guide = project_model_usage(for_operation="record_strategy")
+        example = deep_thaw(guide["examples"][0]["call"]["input"])
+        example["base_strategy"] = current
+        index_a = next(i for i, row in enumerate(updated["payload"]["selected_bets"]) if row["bet"] == "A")
+        example["bet_edits"] = [{"at": index_a, "set": {"formal_request": None, "owner_refs": []}}]
+        cleared = write("strategy-clear-one-formal-request", example)
+        self.assertEqual(cleared["status"], "completed", cleared)
+        self.assertFalse(cleared["result"]["formal_requests"])
+        after_clear = head()
+        self.assertEqual(len(after_clear["payload"]["selected_bets"]), 3)
+        self.assertFalse(next(row for row in after_clear["payload"]["selected_bets"] if row["bet"] == "A")["owner_refs"])
+
+        # The loser has already resolved its base and prepared the materialized
+        # payload when a different authenticated operation wins the Store CAS.
+        race_base = f"strategy:{after_clear['strategy_id']}@{after_clear['revision']}"
+        actual_commit = interface._store.commit_strategy_revision
+        def interleave(*args, **kwargs):
+            with patch.object(interface._store, "commit_strategy_revision", actual_commit):
+                winner = Context().run(write, "strategy-race-winner",
+                                       {"base_strategy": race_base, "integrated_comparison": "A new comparison."})
+                self.assertEqual(winner["status"], "completed", winner)
+                return actual_commit(*args, **kwargs)
+        with patch.object(interface._store, "commit_strategy_revision", side_effect=interleave):
+            loser = write("strategy-race-loser", {"base_strategy": race_base, "bet_edits": [{"remove_at": 0}]})
+        self.assertNotEqual(loser["status"], "completed", loser)
+        winner_head = head()
+        self.assertEqual(winner_head["revision"], after_clear["revision"] + 1)
+        self.assertEqual(winner_head["payload"]["selected_bets"], after_clear["payload"]["selected_bets"])
+        self.assertEqual(winner_head["payload"]["integrated_comparison"], "A new comparison.")
+        unselected = write("strategy-clear-selected-bets", {**unsafe_full, "selected_bets": []})
+        self.assertEqual(unselected["status"], "completed", unselected)
+        self.assertFalse(head()["payload"]["selected_bets"])
+
     @staticmethod
     def _interface(harness):
         return MissionInterface.open(harness.store.paths.root,

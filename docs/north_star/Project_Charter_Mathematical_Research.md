@@ -14,8 +14,9 @@
 
 Create a durable environment for serious mathematical research in which every
 claim is independently auditable, its dependencies are explicit, failed routes
-remain visible, literature hypotheses are pinned, and computation cannot be
-mistaken for proof.
+remain visible and literature hypotheses are pinned. The mathematical reach
+of a computation depends on its reduction, error control and independently
+checkable results.
 
 [Private operational or separate-project material omitted.]
 
@@ -46,8 +47,9 @@ real project establishes that need.
 - Raw prompts, model drafts, virtual environments, and run logs never become
   mathematical authority merely because they are archived.
 - One durable Mission can survive replacement of a Codex task or transcript
-  through concise semantic checkpoints, while each fresh executive remains
-  free to revise or abandon the inherited Strategy.
+  through its scientific records and continuing responsibilities. A handoff
+  preserves results, qualifications and unfinished questions for the next
+  holder, who can revise or abandon the inherited Strategy.
 
 ## Non-goals
 

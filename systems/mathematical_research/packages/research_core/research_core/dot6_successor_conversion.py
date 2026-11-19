@@ -8,7 +8,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes
-from .mission_owner import successor_mission_contract
+from .mission_owner import LEGACY_MISSION_PURPOSE, successor_mission_contract
 
 
 CONVERSION_CONTRACT = "mathematical_research.dot6_successor_conversion.v1"
@@ -429,7 +429,9 @@ def convert_dot6_successor(
     mission_payload = _thaw_json(source.mission_payload)
     mission_payload["revision"] = mission_head.revision + 1
     mission_payload["strategy_ids"] = [DOT6_SUCCESSOR_STRATEGY_ID]
-    mission_payload.update(_thaw_json(successor_mission_contract()))
+    # This exact conversion predates the participant handoff and scientific-purpose revision.
+    mission_payload["execution_policy"] = _thaw_json(successor_mission_contract()["execution_policy"])
+    mission_payload["purpose"] = _thaw_json(LEGACY_MISSION_PURPOSE)
     mission_payload = _freeze_json(mission_payload, "successor.mission_payload")
     strategy_document = {
         "schema_version": 1,

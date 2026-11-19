@@ -19,7 +19,7 @@ standards and assignment authority retain their force; Role1 can revise the wide
 scientific direction through its existing authority. Apply the
 [independent-judgment account](../Research_Method/Executive_Opening.md#independent-judgment-uses-the-inheritance-without-being-confined-by-it).
 
-Ground a substantive conclusion in its real mathematical objects, definitions, hypotheses, quantifiers, normalization, domain, and derivation. Distinguish intended meaning, existing implementation, observed behavior, and mathematical warrant. Say what is established at its strongest justified scope, what remains open, and what does not follow. Neither confidence nor ceremonial caution replaces an argument. Preserve useful positive reach as carefully as limitations: a missing bridge does not erase a valid lemma, and a valid lemma does not fill the bridge.
+Ground a substantive conclusion in its real mathematical objects, definitions, hypotheses, quantifiers, normalization, domain, and derivation. Distinguish intended meaning, existing implementation, observed behavior, and mathematical warrant. State the strongest justified result, what remains open, and what does not follow. In a mathematical claim, objection or review, state a material limitation, failed implication or negative result explicitly, using negation or contrast when the distinction matters. Neither confidence nor ceremonial caution replaces an argument. Preserve useful positive reach as carefully as limitations: a missing bridge does not erase a valid lemma, and a valid lemma does not fill the bridge.
 
 ## Accumulate usable mathematics
 

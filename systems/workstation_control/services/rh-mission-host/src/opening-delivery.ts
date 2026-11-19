@@ -38,6 +38,31 @@ function readCall(handle: string) {
   return { tool: 'rh_mission_page', arguments: { handle, offset: 0 } }
 }
 
+/** Exact Mission revision already supplied by an immutable executive opening, in either delivery layout. */
+export function openingMissionHandle(initialText?: string | null): string | undefined {
+  if (!initialText) return undefined
+  const end = initialText.indexOf('\n')
+  const heading = initialText.slice(0, end)
+  if (heading !== 'Current Executive orientation:' && heading !== 'Current Executive opening delivery:') return undefined
+  const next = initialText.indexOf('\n', end + 1)
+  try {
+    const body: unknown = JSON.parse(initialText.slice(end + 1, next < 0 ? undefined : next))
+    if (!isRecord(body)) return undefined
+    if (heading === 'Current Executive orientation:') {
+      const orientation = body.executive_orientation
+      if (isRecord(orientation) && isRecord(orientation.mission) && typeof orientation.mission.handle === 'string') {
+        return orientation.mission.handle
+      }
+    } else if (body.schema_version === SCHEMA && body.kind === 'initial_encounter' &&
+        isRecord(body.header_location) && typeof body.header_location.mission_handle === 'string') {
+      return body.header_location.mission_handle
+    }
+  } catch {
+    // An unrecognized historical opening cannot establish delivery of the current purpose.
+  }
+  return undefined
+}
+
 /**
  * Divide one already-selected snapshot for transport, without choosing science.
  * The Host registers every returned portion under the actual root/Epoch before
