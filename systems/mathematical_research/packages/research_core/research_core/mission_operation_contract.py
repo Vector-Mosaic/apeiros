@@ -1413,6 +1413,13 @@ _HISTORICAL_EDGE_PROVENANCE = _closed(
         "source_path": _TEXT,
     }
 )
+_LINKED_REPAIR_CANDIDATES = _closed({
+    "as_of_project_commit": {"type": "integer", "minimum": 0},
+    "handles": _array(_RETRIEVAL_RECORD_ID),
+    "search": _closed({"mode": {"const": "search"}, "purpose": _TEXT,
+                       "kinds": {"const": ["candidate"]}, "fields": {"const": ["content"]},
+                       "query": _RETRIEVAL_SEARCH_QUERY}),
+}, required=("as_of_project_commit", "handles"))
 _HISTORICAL_READABLE_ITEM = _closed(
     {
         "id": _TEXT,
@@ -1428,7 +1435,10 @@ _HISTORICAL_READABLE_ITEM = _closed(
         ),
         "match_provenance": _array(_HISTORICAL_MATCH_PROVENANCE),
         "edge_provenance": _array(_HISTORICAL_EDGE_PROVENANCE),
-    }
+        "linked_repair_candidates": _LINKED_REPAIR_CANDIDATES,
+    },
+    required=("id", "kind", "title", "readable_content", "completeness", "trust_class",
+              "match_provenance", "edge_provenance"),
 )
 _HISTORICAL_READ_RESULT = _closed(
     {
@@ -1654,7 +1664,9 @@ _EXECUTIVE_ORIENTATION = _closed({
 _ROOT_READ_OUTCOME = {"oneOf": [
     _closed({"requested_id": _TEXT, "status": {"const": "readable"}, "id": _TEXT, "kind": _TEXT, "title": _TEXT,
         "readable_content": {"type": "string"}, "completeness": _enum("complete", "structured_view", "complete_declared_semantic_projection"),
-        "trust_class": _enum("semantic_owner_projection", "untrusted_raw_material", "custody_descriptor", "authenticated_canonical_item")}),
+        "trust_class": _enum("semantic_owner_projection", "untrusted_raw_material", "custody_descriptor", "authenticated_canonical_item"),
+        "linked_repair_candidates": _LINKED_REPAIR_CANDIDATES},
+        required=("requested_id", "status", "id", "kind", "title", "readable_content", "completeness", "trust_class")),
     _closed({"requested_id": _TEXT, "status": _enum("not_found", "unavailable"), "reason": _TEXT, "correction": _TEXT}),
 ]}
 _DESCRIPTOR = _closed({"id": _TEXT, "kind": _TEXT, "title": _TEXT,

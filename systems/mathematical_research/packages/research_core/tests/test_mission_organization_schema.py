@@ -66,6 +66,10 @@ class MissionOrganizationSchemaTests(unittest.TestCase):
         })
         self.assertNotEqual(profile.declared_physical_contract(12), profile.declared_physical_contract(13))
         self.assertNotEqual(profile.declared_physical_contract(12), schema.registered_schema_contract(12))
+        first = profile.declared_physical_contract(13)
+        expected = first.copy()
+        first["schema_object_digest"] = "0" * 64
+        self.assertEqual(profile.declared_physical_contract(13), expected)
         self.assertTrue(schema.is_direct_mission_generation(12, 6, "mission_runtime"))
         self.assertTrue(schema.is_direct_mission_generation(13, 6, "mission_runtime"))
         self.assertFalse(schema.is_direct_mission_generation(13, 5, "mission_runtime"))

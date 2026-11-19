@@ -164,6 +164,54 @@ def evidence_source_navigation(sources: Any) -> dict[str, Any]:
     }
 
 
+_CANDIDATE_REPAIR_PAGE_SIZE = 8
+
+
+def _candidate_repair_notice(service: Any, handle: str, cut: int) -> dict[str, Any] | None:
+    _, identity, revision = service._parse_retrieval_id(handle)
+    relation = {"candidate_ref": {"id": "candidate:" + identity, "revision": revision},
+                "relation": "repair_of"}
+    # Search the same authenticated typed projection that the ordinary search
+    # can page. Case folding or a text match alone cannot establish a link.
+    marker = canonical_json_bytes(relation).decode("utf-8")
+    search = dict(mission_id=service._mission_id, projection_variant="root",
+                  kinds=("candidate",), fields=("content",), query=marker,
+                  source_project_commit=cut, after=None, page_size=_CANDIDATE_REPAIR_PAGE_SIZE)
+    page = service._store.read_owner_content_search_page(**search, revision_scope="retained_history")
+    if page["has_more"]:
+        # Many obsolete revisions of one repair must not hide current repairs.
+        page = service._store.read_owner_content_search_page(**search, revision_scope="current_at_cut")
+    handles = []
+    for match in page["items"]:
+        ref = match["reference"]
+        current = _owner(service, "candidate", ref["identity"], None, source_project_commit=cut)
+        if current is None or current["reference"] != ref:
+            continue
+        if relation in _semantic_document("candidate", current["document"]).get("genealogy", []):
+            handles.append(_ref_handle(ref))
+    if not handles and not page["has_more"]:
+        return None
+    notice = {"as_of_project_commit": cut, "handles": handles}
+    if page["has_more"]:
+        notice["search"] = {"mode": "search", "purpose": "Find Candidates linking this exact revision as a repair.",
+                            "kinds": ["candidate"], "fields": ["content"], "query": marker}
+    return notice
+
+
+def _attach_candidate_repairs(service: Any, items: list, *, cut: int) -> None:
+    """Add read-time discovery links outside the immutable scientific body."""
+    candidates = [item for item in items if item.get("kind") == "candidate" and item.get("id")]
+    if not candidates or service._store.read_metadata()["schema_version"] not in {12, 13}:
+        return
+    notices = {}
+    for item in candidates:
+        handle = item["id"]
+        if handle not in notices:
+            notices[handle] = _candidate_repair_notice(service, handle, cut)
+        if notices[handle] is not None:
+            item["linked_repair_candidates"] = notices[handle]
+
+
 def _exact_read(
     service: Any, requested: str, *, source_project_commit: int | None = None,
     canonical_cut: int | None = None, include_publication_standing: bool = True,
@@ -1638,6 +1686,8 @@ def research_retrieve(
         result = deep_thaw(historical["result"])
         continuation = result["next_cursor"]
         result["next_cursor"] = None
+    if mode in {"read", "history_read"}:
+        _attach_candidate_repairs(service, result["items"], cut=cut)
     if continuation is not None:
         fixed = service._store.read_root_retrieval_cut(cut_project_commit=cut)
         result["next_cursor"] = service._store.issue_historical_read_cursor(
@@ -1698,7 +1748,10 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 if service._store.read_metadata()["schema_version"] in {12, 13}
                 else None
             )
-            return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value, source_project_commit=indexed_cut, canonical_cut=int(cut_profile["project_commit"])) for value in selection["ids"]], "next_cursor": None}
+            cut = int(cut_profile["project_commit"])
+            items = [_exact_read(service, value, source_project_commit=indexed_cut, canonical_cut=cut) for value in selection["ids"]]
+            _attach_candidate_repairs(service, items, cut=cut)
+            return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": items, "next_cursor": None}
         if mode in HISTORICAL_RETRIEVE_MODES and key is None:
             _error("mission_retrieval_context_required", "Root history retrieval requires its private Host signing context.")
         query = _normalized(selection)
@@ -1989,6 +2042,8 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             # Never expose the inner history cursor without the root's live
             # Epoch/query/cut binding, including after a fresh facade opens.
             historical_result["next_cursor"] = next_cursor
+            if mode == "history_read":
+                _attach_candidate_repairs(service, historical_result["items"], cut=cut)
             return historical_result
         result = {"mode": mode, "purpose": query["purpose"], "scope": {"basis": basis, "checkpoint_id": checkpoint_id, "selection": query},
                   "completeness": "page" if more else "exhausted", "state": "no_checkpoint" if checkpoint is None and mode in {"checkpoint", "changes_since_checkpoint"} else "present" if page else "none",

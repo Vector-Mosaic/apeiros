@@ -303,6 +303,18 @@ function participantMissionProjection(source: MissionHostConfig['missionModelPro
   return projection
 }
 
+function isIndependentParticipantRead(call: DynamicToolCall): boolean {
+  if (['rh_mission_research_read', 'rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_inspect'].includes(call.tool)) return true
+  if (call.tool !== 'rh_mission' && call.tool !== 'rh_mission_organization') return false
+  // These guides authenticate against current participant authority but need
+  // no earlier write to finish. Only the scientific guide has a per-operation form.
+  let request: ReturnType<typeof modelMissionCall>
+  try { request = modelMissionCall(call.arguments) } catch { return false }
+  if (request.operation !== 'usage') return false
+  const keys = Object.keys(request.input)
+  return keys.length === 0 || (call.tool === 'rh_mission' && keys.length === 1 && typeof request.input.for_operation === 'string')
+}
+
 function participantCheckpointUnavailable(): JsonObject {
   return { status: 'error', error: { code: 'mission_operation_not_allowed',
     message: 'Legacy terminal Executive Epoch checkpoint is unavailable to independently managed participants.' },
@@ -985,7 +997,7 @@ export class ParticipantMissionHost {
     return {
       onGoalEpochDiagnostic: event => { void this.diagnostic(executionId, event).catch(error => this.fail(error)) },
       onExecutionObservation: event => this.observer?.observe(event, executionId),
-      isIndependentDynamicToolRead: call => ['rh_mission_research_read', 'rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_inspect'].includes(call.tool),
+      isIndependentDynamicToolRead: isIndependentParticipantRead,
       onDynamicToolCall: (call, context) => this.tool(executionId, call, context),
       onNativeMaterialObserved: (observation, context) => this.capture(executionId, observation, context),
       onGoalTermination: context => this.terminated(executionId, context),

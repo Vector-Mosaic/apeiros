@@ -1236,6 +1236,41 @@ test('a lost scientific reply retains the original operation and never repeats i
   } finally { controller.abort(); await running?.catch(() => undefined); await h.cleanup() }
 })
 
+test('participant usage guides use the independent lane and authenticate the actual caller', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.add('root', 'mission.role1', 'role1')
+  const controller = new AbortController()
+  const running = h.host.run(controller.signal)
+  try {
+    await h.waitFor(() => h.host.lookupExecution('root')?.phase === 'running')
+    const callback = h.callbacks.get('root')!
+    const context = { signal: controller.signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root',
+      parentThreadId: null, depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null,
+      executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+    const call = (tool: string, operation: string, input: JsonObject) => ({
+      threadId: 'thread-root', turnId: 'turn', callId: `guide-${tool}-${operation}-${String(input.for_operation ?? 'index')}`,
+      namespace: null, tool, arguments: { operation, input },
+    })
+    const organization = call('rh_mission_organization', 'usage', {})
+    const mission = call('rh_mission', 'usage', { for_operation: 'interpret_material' })
+    for (const guide of [organization, mission, call('rh_mission', 'usage', {})]) {
+      assert.equal(callback.isIndependentDynamicToolRead(guide, context), true)
+      assert.equal((await callback.onDynamicToolCall(guide, context)).success, true)
+    }
+    for (const ordered of [
+      call('rh_mission_organization', 'usage', { for_operation: 'assign_work' }),
+      call('rh_mission_organization', 'assign_work', {}), call('rh_mission', 'interpret_material', {}),
+      call('rh_mission', 'usage', { extra: true }),
+    ]) assert.equal(callback.isIndependentDynamicToolRead(ordered, context), false)
+    await assert.rejects(callback.onDynamicToolCall(organization, { ...context, executionId: 'wrong' }), /authenticated/)
+  } finally {
+    controller.abort()
+    await running
+    await h.host.close()
+  }
+})
+
 test('retained Role1 opens an intermediate Case through the same formal owner with original-operation custody', async t => {
   const h = await harness()
   t.after(() => h.cleanup())

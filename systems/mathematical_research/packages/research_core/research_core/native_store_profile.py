@@ -233,6 +233,13 @@ def expected_schema_objects(schema_version=12):
         return _objects(connection), _objects(connection, temporary=True)
 
 
+@lru_cache(maxsize=2, typed=True)
+def _declared_contract_digests(schema_version):
+    main, _temporary = expected_schema_objects(schema_version)
+    migrations = tuple(item for item in schema.load_migrations() if item.version <= schema_version)
+    return schema.migration_set_digest(migrations), hashlib.sha256(canonical_json_bytes(main)).hexdigest()
+
+
 def declared_physical_contract(schema_version):
     """Return the immutable native DDL contract, not evidence about a database.
 
@@ -240,11 +247,9 @@ def declared_physical_contract(schema_version):
     transition.  Their authentication still belongs to the original root and
     the registered transition; constructing expected DDL does not certify rows.
     """
-    main, _temporary = expected_schema_objects(schema_version)
-    migrations = tuple(item for item in schema.load_migrations() if item.version <= schema_version)
+    migration_digest, object_digest = _declared_contract_digests(schema_version)
     return {"schema_version": schema_version,
-            "migration_set_digest": schema.migration_set_digest(migrations),
-            "schema_object_digest": hashlib.sha256(canonical_json_bytes(main)).hexdigest()}
+            "migration_set_digest": migration_digest, "schema_object_digest": object_digest}
 
 
 def physical_contract(connection, *, allow_sealed_delete=False):

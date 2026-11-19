@@ -32,6 +32,7 @@ from research_core.mission_evidence import CaptureScope
 from research_core.mission_operation_contract import (
     CHECKPOINT, INTERPRET_MATERIAL, RECORD_CANDIDATE, RECORD_CONTEXT, RECORD_STRATEGY,
     research_read_selection_schema, research_retrieval_result_schema, research_read_result_schema,
+    validate_participant_research_read_result,
 )
 from research_core.research_model import deep_thaw
 from research_core.workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
@@ -2173,6 +2174,79 @@ class MissionOperatorResearchQueryTests(CurrentParticipantReadFixture, unittest.
             "standing": {"status": "open", "basis": "An unverified finite fixture."},
         })
         self.assertEqual(result["status"], "completed", result)
+
+    def test_candidate_reads_discover_current_exact_repairs_without_changing_proof(self):
+        researcher = self._assignment("read.repairs")
+        self._candidate("Original")
+        self._candidate("original")
+        original = "candidate:original"
+        initial = self._research("read", ids=[original])
+        before = initial["source_binding"]
+        preserved = initial["items"][0]["result"]["items"][0]
+        self.assertNotIn("linked_repair_candidates", preserved)
+
+        def write(identity, relation=None, prior=original):
+            value = {"candidate_id": "candidate:" + identity, "proposal_kind": "lemma",
+                     "exact_statement": "Isolated claim " + identity,
+                     "standing": {"status": "open", "basis": "Researcher proposal only."}}
+            if relation:
+                value["genealogy"] = [{"relation": relation, "candidate": {"id": prior, "revision": 1}}]
+            result = self._execute(RECORD_CANDIDATE, value)
+            self.assertEqual(result["status"], "completed", result)
+
+        write("repair-1", "repair_of")
+        write("repair-2", "repair_of")
+        write("competing-argument", "alternative_to")
+        write("wrong-case", "repair_of", "candidate:Original")
+        active = self._research("read", ids=[original, original + "@1"])
+        cut = active["source_binding"]
+        expected = {"as_of_project_commit": cut["project_commit"],
+                    "handles": ["candidate:repair-1@1", "candidate:repair-2@1"]}
+        for item in active["items"][0]["result"]["items"]:
+            self.assertEqual(item["linked_repair_candidates"], expected)
+            self.assertEqual(item["readable_content"], preserved["readable_content"])
+        for mode in ("read", "history_read"):
+            query = {"mode": mode, "purpose": "Recover the exact frozen argument.", "ids": [original + "@1"]}
+            if mode == "history_read":
+                query["include_raw_bodies"] = False
+            read = deep_thaw(self.interface.execute_participant_research_read(
+                {"mode": "retrieve", "selection": query}, binding=researcher,
+                participant_query_context={"cursor_mac_key": self.key}))
+            validate_participant_research_read_result(read)
+            self.assertEqual(read["result"]["items"][0]["linked_repair_candidates"], expected)
+        with mock.patch("research_core.mission_retrieval._CANDIDATE_REPAIR_PAGE_SIZE", 1):
+            limited = self._research("read", ids=[original])["items"][0]["result"]["items"][0]
+        notice = limited["linked_repair_candidates"]
+        self.assertEqual(notice["handles"], expected["handles"][:1])
+        query = notice["search"].copy()
+        mode = query.pop("mode")
+        query.pop("purpose")
+        page = self._research(mode, source_binding=cut, page_size=1, **query)["items"][0]["result"]
+        self.assertEqual(page["items"][0]["id"], expected["handles"][0])
+        self.assertIsNotNone(page["next_cursor"])
+        next_page = self._research(mode, source_binding=cut, page_size=1, cursor=page["next_cursor"],
+                                  **query)["items"][0]["result"]
+        self.assertEqual(next_page["items"][0]["id"], expected["handles"][1])
+
+        self._organization("grant_maintenance", {"grant_id": "revise-repair", "grantee_kind": "participant",
+            "grantee_id": self.role1["participant_id"], "scope": {"owner_kind": "candidate",
+                "owner_id": "repair-2", "treatment_ids": None},
+            "reason": "Reassess this one proposed repair."}, binding=self.role1)
+        write("repair-2", "alternative_to")
+        fresh = self._research("read", ids=[original])["items"][0]["result"]["items"][0]
+        self.assertEqual(fresh["linked_repair_candidates"]["handles"], ["candidate:repair-1@1"])
+        for mode in ("read", "history_read"):
+            args = {"ids": [original + "@1"]}
+            if mode == "history_read":
+                args["include_raw_bodies"] = False
+            then = self._research(mode, source_binding=before, **args)["items"][0]["result"]["items"][0]
+            previously = self._research(mode, source_binding=cut, **args)["items"][0]["result"]["items"][0]
+            self.assertNotIn("linked_repair_candidates", then)
+            self.assertEqual(previously["linked_repair_candidates"], expected)
+            self.assertEqual(previously["readable_content"], then["readable_content"])
+        current_body = self.store.read_candidate_revision(mission_id="mission.1", candidate_id="original")
+        self.assertNotIn("linked_repair_candidates", current_body["payload"])
+        self.assertEqual(current_body["revision"], 1)
 
     def test_canonical_seed_read_and_operator_byte_pages_bind_the_same_exact_cut(self):
         handle = "canonical:claims/claim.T-001"

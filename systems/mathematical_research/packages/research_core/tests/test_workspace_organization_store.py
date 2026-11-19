@@ -536,6 +536,51 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
         self.assertEqual(historical_write["status"], "completed", historical_write)
         self.assertEqual(head()["payload"]["causal_inputs"][0]["source_ref"]["revision"], historical)
 
+    def test_candidate_preparation_freezes_references_then_rechecks_current_sources(self):
+        h = organization_store_fixture(self, quiesced=True)
+        interface = MissionInterface.open(h.store.paths.root, h.store.project_id, h.mission_id,
+                                          canonical_snapshot=h.fixture.canonical_snapshot)
+        interface.admit_participant_runtime()
+        h.lease = interface._writer_lease()
+        role = h.bootstrap()
+        context_id = "context.candidate-read-cut"
+        h.save_context(role, context_id=context_id, purpose="Original source.", operation_id="source-first")
+        original_revision = h.store.read_context_revision(context_id)["revision"]
+        selector = {"id": "context:" + context_id}
+        identity = "candidate.single-read-cut"
+
+        def write(operation_id, source):
+            request = {"schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+                       "operation": "record_candidate", "input": {
+                           "candidate_id": "candidate:" + identity, "proposal_kind": "lemma",
+                           "exact_statement": "The cited Context has the stated purpose.",
+                           "standing": {"status": "open", "basis": "Scoped staging claim."},
+                           "supporting_refs": [source],
+                       }}
+            return interface.execute_participant_semantic_operation(request, binding=role, operation_id=operation_id)
+
+        read = interface._resolve_owner_selector
+        def require_snapshot(*args, **kwargs):
+            self.assertIsNotNone(interface._store._direct_recovery_read_connection.get())
+            return read(*args, **kwargs)
+
+        commit = interface._store.commit_candidate_revision
+        def advance_source(*args, **kwargs):
+            self.assertIsNone(interface._store._direct_recovery_read_connection.get())
+            Context().run(h.save_context, role, context_id=context_id,
+                          purpose="Updated source.", operation_id="source-second")
+            return commit(*args, **kwargs)
+
+        with patch.object(interface, "_resolve_owner_selector", side_effect=require_snapshot):
+            with patch.object(interface._store, "commit_candidate_revision", side_effect=advance_source):
+                stale = write("candidate-stale-source", selector)
+            self.assertEqual(stale["error"]["code"], "mission_operation_state_conflict", stale)
+            prior = write("candidate-historical-source", {**selector, "revision": original_revision})
+        self.assertEqual(prior["status"], "completed", prior)
+        saved = h.store.read_candidate_revision(mission_id=h.mission_id, candidate_id=identity)
+        self.assertEqual(saved["revision"], 1)
+        self.assertEqual(saved["payload"]["supporting_refs"][0]["revision"], original_revision)
+
     @staticmethod
     def _interface(harness):
         return MissionInterface.open(harness.store.paths.root,

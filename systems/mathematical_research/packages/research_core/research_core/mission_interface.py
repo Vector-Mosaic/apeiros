@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .candidate_revision import (
+    CandidateRevision,
+    PersistedCandidateRevision,
     candidate_a1_requirement,
     candidate_complete_target_claim,
     candidate_mathematical_source_closure,
@@ -5568,7 +5570,38 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
         command_id: str,
         extra_owner_refs: tuple[Mapping[str, Any], ...] = (),
         extra_dependency_heads: Mapping[str, tuple[int, str]] | None = None,
-    ) -> Any:
+    ) -> PersistedCandidateRevision:
+        with self._store.direct_recovery_read_scope():
+            current, record, dependencies = self._prepare_candidate_input(
+                semantic_input, authority, extra_owner_refs, extra_dependency_heads
+            )
+        if current is not None and current.payload_digest == record.digest_sha256:
+            return current
+        outcome = commit_candidate_revision(
+            self._store,
+            authority=authority,
+            record=record,
+            lease=self._writer_lease(),
+            actor=authority_actor(authority, _ACTOR),
+            expected_head_revision=None if current is None else current.revision,
+            expected_head_payload_digest=None if current is None else current.payload_digest,
+            expected_dependency_heads=dependencies,
+            command_id=command_id,
+        )
+        return read_candidate_revision(
+            self._store,
+            mission_id=self._mission_id,
+            candidate_id=record.document["candidate_id"],
+            revision=outcome.changed_heads[0].revision,
+        )
+
+    def _prepare_candidate_input(
+        self,
+        semantic_input: Mapping[str, Any],
+        authority: Any,
+        extra_owner_refs: tuple[Mapping[str, Any], ...],
+        extra_dependency_heads: Mapping[str, tuple[int, str]] | None,
+    ) -> tuple[PersistedCandidateRevision | None, CandidateRevision, dict[str, tuple[int, str]]]:
         candidate_kind, candidate_id = self._parse_record_id(
             semantic_input["candidate_id"]
         )
@@ -5726,26 +5759,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
             repo_root=_REPO_ROOT,
             **candidate_kwargs,
         )
-        if current is not None and current.payload_digest == record.digest_sha256:
-            return current
-        commit_candidate_revision(
-            self._store,
-            authority=authority,
-            record=record,
-            lease=self._writer_lease(),
-            actor=authority_actor(authority, _ACTOR),
-            expected_head_revision=None if current is None else current.revision,
-            expected_head_payload_digest=(
-                None if current is None else current.payload_digest
-            ),
-            expected_dependency_heads=dependencies,
-            command_id=command_id,
-        )
-        return read_candidate_revision(
-            self._store,
-            mission_id=self._mission_id,
-            candidate_id=candidate_id,
-        )
+        return current, record, dependencies
 
     def _execute_semantic_candidate(
         self, parsed: Mapping[str, Any], authority: Any
