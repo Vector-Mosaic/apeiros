@@ -86,6 +86,17 @@ investigative responsibility must preserve the useful mathematics and the
 actual relationship between old and new work. These actions are not identical
 to merging Discovery Branch question records.
 
+Role1's ordinary mandate directs Mission-wide research under the current
+Mission purpose. The Mission Store owns the objective, proof standard,
+non-goals and closeout conditions. A new appointment receives that purpose
+through its scientific opening. When a former Host-generated mandate copied
+the objective, the Host can reconcile that exact predecessor through the
+organization owner. On a controlled restart it also reconciles the original
+holder's paused native Goal on the same thread after the earlier execution
+family has closed. Native recovery verifies the original workspace, Goal,
+usage and budget before admission. Independently authored mandates retain
+their own scope.
+
 There is one current holder of a given responsibility. Role1's wider authority
 does not create a second peer executive for an investigation. A preparing
 successor is not a concurrent incumbent. Work can nevertheless be distributed

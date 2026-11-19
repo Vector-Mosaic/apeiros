@@ -115,6 +115,7 @@ export type ThreadGoal = {
   threadId: string
   objective: string
   status: ThreadGoalStatus
+  tokenBudget?: number | null
   tokensUsed: number
   timeUsedSeconds: number
   createdAt: number
@@ -4981,7 +4982,7 @@ export class CodexAppServerBoundary
     throw new Error('retained helper does not belong to this parent execution')
   }
 
-  private async assertRetainedParticipantIdentity(threadId: string, request: ManagedParticipantRequest, signal?: AbortSignal): Promise<void> {
+  private async readRetainedParticipantThread(threadId: string, request: ManagedParticipantRequest, signal?: AbortSignal) {
     requireNonEmpty(threadId, 'threadId')
     requireNonEmpty(request.executionId, 'executionId')
     if (request.mode !== 'goal' && request.mode !== 'turn') throw new Error('invalid retained participant mode')
@@ -4991,6 +4992,11 @@ export class CodexAppServerBoundary
         typeof thread.cwd !== 'string' || path.resolve(thread.cwd) !== path.resolve(this.workspaceRoot)) {
       throw new Error('retained participant differs from its exact execution workspace or original native root')
     }
+    return thread
+  }
+
+  private async assertRetainedParticipantIdentity(threadId: string, request: ManagedParticipantRequest, signal?: AbortSignal): Promise<void> {
+    await this.readRetainedParticipantThread(threadId, request, signal)
     const rawGoal = extractThreadResult(await this.request('thread/goal/get', { threadId }, signal, 'retained participant identity')).goal
     if (rawGoal != null) {
       const goal = coerceThreadGoal(rawGoal)
@@ -4998,6 +5004,37 @@ export class CodexAppServerBoundary
         throw new Error('retained participant Goal differs from its execution binding')
       }
     }
+  }
+
+  /** The Host owns the original stopped execution, its closed custody and the authorized old/new pair. */
+  async reconcileStoppedParticipantGoalObjective(threadId: string, original: ManagedParticipantRequest, replacement: string, signal?: AbortSignal): Promise<ThreadGoal> {
+    if (!this.freshManagedRecoveryBoundary() || original.mode !== 'goal' || replacement === original.objective ||
+        requireNonEmpty(replacement, 'replacement Goal objective') !== replacement || Array.from(replacement).length > 4000) {
+      throw new Error('Goal correction requires a fresh boundary and an exact bounded replacement')
+    }
+    const thread = await this.readRetainedParticipantThread(threadId, original, signal)
+    if (thread.status?.type !== 'notLoaded') throw new Error('Goal correction requires the original unloaded native thread')
+    const read = async () => coerceThreadGoal(extractThreadResult(await this.request('thread/goal/get', { threadId })).goal)
+    const before = await read()
+    if (before.threadId !== threadId || before.status !== 'paused' ||
+        !(before.tokenBudget === null || Number.isSafeInteger(before.tokenBudget)) ||
+        (before.objective !== original.objective && before.objective !== replacement)) {
+      throw new Error('Goal correction differs from the exact paused predecessor or its authorized result')
+    }
+    if (before.objective === replacement) return before
+    throwIfCancelled(signal, 'before paused Goal correction')
+    // The native Goal service updates the existing goal_id. Omit tokenBudget.
+    // Even a lost RPC reply is resolved from the original owner's state.
+    let mutationError: unknown
+    try { await this.request('thread/goal/set', { threadId, objective: replacement, status: 'paused', origin: 'automatic' }) }
+    catch (error) { mutationError = error }
+    const after = await read()
+    if (after.threadId !== before.threadId || after.objective !== replacement || after.status !== before.status ||
+        after.createdAt !== before.createdAt || after.tokenBudget !== before.tokenBudget ||
+        after.tokensUsed !== before.tokensUsed || after.timeUsedSeconds !== before.timeUsedSeconds) {
+      throw new Error('Paused Goal correction did not preserve the original Goal and its accounting', { cause: mutationError })
+    }
+    return after
   }
 
   private async readManagedItemPage(threadId: string, input: ManagedParticipantItemPageRequest, signal?: AbortSignal, record?: ManagedParticipantRecord): Promise<ManagedParticipantItemPage> {

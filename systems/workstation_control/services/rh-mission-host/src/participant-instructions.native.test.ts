@@ -536,9 +536,44 @@ test('native held Role1 receives changed current instructions while preserving o
       ['thread/start', 'thread/inject_items', 'thread/goal/set', 'thread/goal/clear', 'thread/archive', 'turn/start', 'turn/interrupt'].includes(method)), false)
     assert.equal(recovered.boundary.actions.includes('release'), false)
     assertNoInferenceRequests()
-    assert.equal((await recovered.boundary.parkManagedParticipant(started.threadId, 'operator_stop')).state, 'parked')
+    const recoveredPark = await recovered.boundary.parkManagedParticipant(started.threadId, 'operator_stop')
+    assert.equal(recoveredPark.state, 'parked')
     await close(recovered)
+    const recoveredProof: ManagedParticipantClosedCustody = {
+      executionId: started.executionId, nativeThreadId: started.threadId,
+      custodyId: recoveredPark.participant.control!.custodyId, closedAt: new Date().toISOString(),
+      finalCommandSequence: recoveredPark.participant.control!.commandSequence, commands: recoveredPark.participant.commands,
+    }
     assert.deepEqual(fixtureContextSnapshot(rolloutPath, codexHome, started.threadId, request.initialContextText!), originalContext)
+    assertNoInferenceRequests()
+    assert.equal(scriptedRequests, 0)
+
+    phase = 'correct_original_stopped_goal'
+    const replacement = 'Pursue the current Mission purpose and the duties of its current Role1 responsibility.'
+    const correction = make(releaseB, async () => assert.fail('cold correction materialized a Session'))
+    const updated = await correction.boundary.reconcileStoppedParticipantGoalObjective(started.threadId, rebound, replacement, t.signal)
+    assert.ok(originalGoal)
+    assert.deepEqual(updated, { ...originalGoal, objective: replacement, updatedAt: updated.updatedAt })
+    assert.equal(correction.boundary.methods.filter(method => method === 'thread/goal/set').length, 1)
+    assert.equal(correction.boundary.methods.includes('thread/resume'), false)
+    await close(correction)
+    const correctedRecovery = make(releaseB, async identity => {
+      assert.equal(identity.activation, 'recover')
+      assert.equal(identity.threadId, started.threadId)
+      assert.equal(identity.executionId, started.executionId)
+      correctedRecovery.boundary.restoreClosedManagedCustody(identity.threadId, [proof, recoveredProof], recoveredProof.custodyId)
+    })
+    assert.deepEqual(await correctedRecovery.boundary.reconcileStoppedParticipantGoalObjective(started.threadId, rebound, replacement, t.signal), updated)
+    const correctedState = await correctedRecovery.boundary.recoverManagedParticipant(started.threadId, { ...rebound, objective: replacement }, t.signal)
+    assertHeld(correctedState)
+    assert.deepEqual(correctedState.goal, updated)
+    assert.equal(correctedState.commandCoverage, 'closed_custody')
+    assert.equal(correctedRecovery.boundary.methods.includes('thread/goal/set'), false)
+    assert.deepEqual(await history(correctedRecovery.boundary, started.threadId, t.signal), originalHistory)
+    assert.deepEqual(fixtureContextSnapshot(rolloutPath, codexHome, started.threadId, request.initialContextText!), originalContext)
+    assert.equal(correctedRecovery.boundary.actions.includes('release'), false)
+    assert.equal((await correctedRecovery.boundary.parkManagedParticipant(started.threadId, 'operator_stop')).state, 'parked')
+    await close(correctedRecovery)
     assertNoInferenceRequests()
     assert.equal(scriptedRequests, 0)
 

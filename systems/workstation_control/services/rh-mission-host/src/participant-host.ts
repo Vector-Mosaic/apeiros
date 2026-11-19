@@ -319,6 +319,7 @@ export class ParticipantMissionHost {
   private participantProjection: MissionHostConfig['missionModelProjection'] | null = null
   private closeoutProjection: MissionHostConfig['missionModelProjection'] | null = null
   private closeoutAssignmentId: string | null = null
+  private role1MandateTransition: { original: string; current: string } | null = null
   private readonly state: ParticipantStateStore
   private readonly pages: ParticipantResultCustody
   private readonly operations: ParticipantOperationCustody
@@ -545,7 +546,7 @@ export class ParticipantMissionHost {
     // Retained organization also needs current Core/Host policy agreement before
     // acquiring the semantic writer or opening any participant's native state.
     const snapshot = requireMissionHostSnapshot(await this.bridge.hostSnapshot(), this.config)
-    const contract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
+    missionLaunchContract(snapshot.current_state as unknown as JsonObject, this.config)
     const mission = await this.bridge.readOrganization({ mode: 'mission_execution' })
     if (mission.mission_id !== this.config.missionId) throw new Error('Runtime admission read belongs to another Mission')
     const closeout = mission.admitted_result !== null && mission.admitted_result !== undefined
@@ -578,6 +579,26 @@ export class ParticipantMissionHost {
       this.stopping = true
     }
     await this.reloadOrganization()
+    if (!closeout && admission.role1_mandate_transition !== undefined) {
+      const transition = object(admission.role1_mandate_transition, 'Role1 mandate transition')
+      const id = role1ResponsibilityId(this.config.missionId)
+      if (transition.responsibility_id !== id) throw new Error('Role1 mandate transition identifies another responsibility')
+      const original = text(transition.original, 'original Role1 mandate')
+      const current = text(transition.current, 'current Role1 mandate')
+      if (transition.expected !== null) {
+        const input = object(transition.expected, 'Role1 mandate revision')
+        const prior = this.row('responsibility', id)
+        if (prior.document.mandate !== original || prior.revision !== input.expected_revision || prior.payload_digest !== input.expected_payload_digest) {
+          throw new Error('Role1 mandate transition differs from the current predecessor')
+        }
+        this.applyChanges(await this.bridge.executeOrganizationOperation({
+          operation_id: operationId(id, `reconcile-role1-mandate:${prior.payload_digest}`),
+          operation: 'reconcile_role1_mandate', input,
+        }, undefined, true))
+      }
+      if (this.row('responsibility', id).document.mandate !== current) throw new Error('Role1 mandate successor is not current')
+      this.role1MandateTransition = { original, current }
+    }
     for (const record of await this.directions.pending()) this.pendingDirections.set(record.operation_id, record)
     if (closeout && this.missionTerminal === null) {
       if (this.pendingDirections.size !== 0) throw new Error('End-stage startup cannot revive unresolved ordinary direction')
@@ -598,7 +619,6 @@ export class ParticipantMissionHost {
       const value = await this.bridge.executeOrganizationOperation({
         operation_id: bootstrap, operation: 'bootstrap', input: {
           participant_id: `participant-${bootstrap}`, launch_id: `launch-${bootstrap}`,
-          mandate: `${contract.objective}\nCurrent Mission purpose and inherited scientific position remain owned by the shared Mission; apply the release-bound Role1 instructions.`,
           maintenance_scopes: [],
         },
       }, undefined, true)
@@ -691,6 +711,32 @@ export class ParticipantMissionHost {
       if (!existing) throw new Error('Unknown execution identity')
       state.executions[id] = { ...existing, ...update, updatedAt: new Date().toISOString() }
     })
+  }
+
+  private async reconcileStoppedRole1Goal(execution: ParticipantExecutionRecord, boundary: ParticipantNativeExecution): Promise<ParticipantExecutionRecord> {
+    const transition = this.role1MandateTransition
+    if (!transition || execution.role !== 'role1' || execution.assignmentId !== null || execution.request.objective !== transition.original) return execution
+    const responsibility = this.row('responsibility', role1ResponsibilityId(this.config.missionId))
+    if (responsibility.record_id !== execution.responsibilityId || responsibility.document.mandate !== transition.current) {
+      throw new Error('Role1 Goal correction lacks the current responsibility')
+    }
+    // Former holders keep their original stopped Goal and dispatch history.
+    if (responsibility.document.current_holder_participant_id !== execution.participantId) return execution
+    if (!execution.nativeThreadId || !retainedClosedParkedCustody(execution) || !boundary.reconcileStoppedParticipantGoalObjective) {
+      throw new Error('Role1 Goal correction requires the positively closed original participant family and its native owner')
+    }
+    const binding = this.binding(execution)
+    const id = operationId(execution.executionId, 'reconcile-generated-role1-goal')
+    const request = { operation: 'reconcile_generated_role1_goal', responsibility_id: execution.responsibilityId,
+      original: transition.original, current: transition.current }
+    await this.operations.begin(id, binding, request)
+    // Verify the stopped original Goal even if an earlier attempt committed
+    // before the Host could record its result or refresh the dispatch request.
+    const goal = await boundary.reconcileStoppedParticipantGoalObjective(execution.nativeThreadId, this.nativeRequest(execution), transition.current)
+    await this.operations.complete(id, binding, request, { thread_id: goal.threadId, objective: goal.objective, status: goal.status,
+      created_at: goal.createdAt, tokens_used: goal.tokensUsed, time_used_seconds: goal.timeUsedSeconds, token_budget: goal.tokenBudget ?? null }, true)
+    await this.updateExecution(execution.executionId, { request: { ...execution.request, objective: transition.current } })
+    return this.lookupExecution(execution.executionId)!
   }
 
   private recordFailureSite(error: unknown, execution: ParticipantExecutionRecord, site: string): void {
@@ -1054,13 +1100,15 @@ export class ParticipantMissionHost {
             effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot))
           if (actual !== null) await this.materialized(execution.executionId, actual)
         }
-        const current = this.lookupExecution(execution.executionId)!
+        let current = this.lookupExecution(execution.executionId)!
         // Retained dispatches need current inherited developer configuration
         // even when the original native creation is confirmed absent.
         this.modelPolicyRebindings.add(execution.executionId)
         if (current.nativeThreadId !== null) {
+          preparationStage = 'reconcile_stopped_role1_goal'
+          current = await this.reconcileStoppedRole1Goal(current, boundary)
           preparationStage = 'recover_native_participant'
-          const recovered = await boundary.recoverManagedParticipant(current.nativeThreadId, this.nativeRequest(current))
+          const recovered = await boundary.recoverManagedParticipant(text(current.nativeThreadId, 'original recovery thread'), this.nativeRequest(current))
           if (await this.recordNativeCompletion(this.lookupExecution(execution.executionId)!, recovered)) return
           if (inert || this.control?.blocked() || this.stopping || ['stop', 'suspend'].includes(this.disposition(this.lookupExecution(execution.executionId)!))) {
             await this.updateExecution(execution.executionId, { phase: 'suspending', lastNativeState: operationalNativeReadback(recovered) })
@@ -1108,7 +1156,7 @@ export class ParticipantMissionHost {
     } catch (error) {
       const current = this.lookupExecution(execution.executionId)!
       this.recordFailureSite(error, current, preparationStage)
-      if (recovery && (!boundaryStarted || error instanceof ManagedParticipantRecoveryPreflightError)
+      if (recovery && (!boundaryStarted || preparationStage === 'reconcile_stopped_role1_goal' || error instanceof ManagedParticipantRecoveryPreflightError)
           && current.nativeThreadId === execution.nativeThreadId && current.nativeCustodyId === execution.nativeCustodyId) {
         // Neither this failed startup nor the typed pre-resume failure acquired
         // native participant custody. Close this exact fresh boundary, never the

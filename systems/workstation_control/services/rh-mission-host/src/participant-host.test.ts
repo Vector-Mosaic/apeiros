@@ -145,6 +145,16 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
       bound.delete(id)
     },
     waitForFatalBoundaryFence: async () => undefined,
+    reconcileStoppedParticipantGoalObjective: async (threadId: string, original: ManagedParticipantRequest, replacement: string) => {
+      calls.push({ operation: 'reconcile-stopped-original-goal', execution: id })
+      const previous = live.get(id)!
+      assert.equal(previous.threadId, threadId)
+      assert.equal(previous.goal!.status, 'paused')
+      assert.ok([original.objective, replacement].includes(previous.goal!.objective))
+      const goal = { ...previous.goal!, objective: replacement }
+      live.set(id, { ...previous, goal })
+      return goal
+    },
     restoreClosedManagedCustody: (threadId: string, closed: readonly ParticipantClosedNativeCustody[], priorCustodyId: string | null = null) => {
       const original = restoredCustodies.get(id) ?? []
       original.push({ threadId, closed: structuredClone([...closed]), priorCustodyId })
@@ -1905,6 +1915,42 @@ async function retainClosedSuspendedExecution(h: Awaited<ReturnType<typeof harne
 }
 
 const incidentPause = 'feedface-f582-460a-a4c0-a470e95cf2a2'
+
+test('current Mission mandate reaches the original closed Role1 Goal before its first resumed admission', async () => {
+  const h = await harness()
+  const controller = new AbortController()
+  let running: ReturnType<ParticipantMissionHost['run']> | undefined
+  try {
+    const original = await retainClosedSuspendedExecution(h, 'root')
+    const previous = original.request.objective
+    const current = 'Direct research under the current owner-selected Mission purpose.'
+    const key = 'responsibility:mission.role1'
+    const before = h.rows.get(key)!
+    const after = { ...before, revision: before.revision + 1, payload_digest: 'b'.repeat(64),
+      document: { ...before.document, mandate: current } }
+    const native = h.live.get('root')!
+    h.live.set('root', { ...native, goal: { ...native.goal!, status: 'paused' } })
+    const normalAdmission = h.bridge.admitParticipantRuntime.bind(h.bridge)
+    h.bridge.admitParticipantRuntime = async () => ({ ...await normalAdmission(), role1_mandate_transition: {
+      responsibility_id: 'mission.role1', original: previous, current,
+      expected: { expected_revision: before.revision, expected_payload_digest: before.payload_digest } } })
+    const execute = h.bridge.executeOrganizationOperation.bind(h.bridge)
+    h.bridge.executeOrganizationOperation = async (request, ...args) => {
+      if (request.operation !== 'reconcile_role1_mandate') return execute(request, ...args)
+      assert.equal(args[1], true)
+      h.rows.set(key, after)
+      return { status: 'completed', operation_id: request.operation_id, result: {}, changes: [after] }
+    }
+    running = h.host.run(controller.signal)
+    await h.waitFor(() => h.host.lookupExecution('root')?.phase === 'running')
+    assert.deepEqual(h.nativeRequests.filter(call => call.request.executionId === 'root').map(call =>
+      [call.operation, call.request.objective]), [['recover', current], ['resume', current]])
+    assert.equal(h.live.get('root')!.goal!.objective, current)
+    assert.equal(h.host.lookupExecution('root')!.nativeThreadId, original.nativeThreadId)
+    assert.deepEqual(h.host.lookupExecution('root')!.dispatchRequest, original.dispatchRequest)
+    assert.equal(h.calls.filter(call => call.operation === 'reconcile-stopped-original-goal').length, 1)
+  } finally { controller.abort(); await running; await h.host.close(); await h.cleanup() }
+})
 const incidentCollectionKey = '90224276f4d2ca97e7cd5a0d9602e62173ced7177c8d4d45a46dd2e9a9f2a668'
 const incidentPoll = 'e2a0b5cbdf02678754590cca32bfed5cb602062b5423d58cbc54c562f266a1a6'
 

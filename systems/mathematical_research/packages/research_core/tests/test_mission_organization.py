@@ -140,6 +140,19 @@ class MissionOrganizationTests(unittest.TestCase):
         self.denied(lambda: authorize_participant(self.h.state, forged), "mission_participant_binding_mismatch")
         self.denied(lambda: authorize_participant(self.h.state, {**self.executive, "role": "role1"}), "mission_organization_invalid")
 
+    def test_bootstrap_uses_current_mission_and_protects_independent_mandates(self):
+        from research_core.mission_organization import ROLE1_MISSION_MANDATE, organization_operation_inputs
+        fresh = OrganizationHarness()
+        fresh.apply("bootstrap", {"participant_id": "p", "launch_id": "l", "maintenance_scopes": []}, host=True)
+        identity = role1_responsibility_id(fresh.mission_id)
+        self.assertEqual(fresh.state.read("responsibility", identity)["document"]["mandate"], ROLE1_MISSION_MANDATE)
+        self.assertNotIn("reconcile_role1_mandate", organization_operation_inputs(participant=True))
+        expected = self.h.expected("responsibility", identity)
+        self.denied(lambda: self.h.apply("reconcile_role1_mandate", expected, self.role1),
+                    "mission_organization_permission_denied")
+        self.denied(lambda: self.h.apply("reconcile_role1_mandate", expected, host=True),
+                    "mission_organization_conflict")
+
     def test_native_creation_does_not_claim_goal_running(self):
         value = self.h.assignment(self.executive, materialize=False)
         self.h.apply("authorize_dispatch", {"launch_id": value["launch_id"], **self.h.expected("launch", value["launch_id"]), "dispatch_id": "d"}, host=True)

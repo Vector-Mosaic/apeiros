@@ -549,6 +549,32 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
                 "SELECT * FROM writer_epoch ORDER BY epoch"))
         return dict(harness.store.read_metadata()), writers
 
+    def test_generated_role1_mandate_follows_current_mission_on_original_organization(self):
+        from research_core.mission_organization import GENERATED_ROLE1_MANDATES, ROLE1_MISSION_MANDATE, role1_responsibility_id
+        h = organization_store_fixture(self, quiesced=True)
+        interface = self._interface(h)
+        self.assertNotIn("role1_mandate_transition", interface.admit_participant_runtime())
+        original = next(value for value in GENERATED_ROLE1_MANDATES if "Continuation Checkpoint" in value)
+        interface.execute_organization_operation({"operation_id": "former-host-bootstrap", "operation": "bootstrap",
+            "input": {"participant_id": "original-role1", "launch_id": "original-launch",
+                      "mandate": original, "maintenance_scopes": []}}, host_action=True)
+        identity = role1_responsibility_id(h.mission_id)
+        read = lambda revision=None: h.store.read_mission_organization_record(h.mission_id, "responsibility", identity, revision)
+        before = read()
+        transition = interface.admit_participant_runtime()["role1_mandate_transition"]
+        self.assertEqual(transition, {"responsibility_id": identity, "original": original, "current": ROLE1_MISSION_MANDATE,
+            "expected": {"expected_revision": before["revision"], "expected_payload_digest": before["payload_digest"]}})
+        request = {"operation_id": "adopt-original-mission-owned-purpose", "operation": "reconcile_role1_mandate",
+                   "input": transition["expected"]}
+        first = interface.execute_organization_operation(request, host_action=True)
+        self.assertFalse(first["replayed"])
+        self.assertTrue(interface.execute_organization_operation(request, host_action=True)["replayed"])
+        after = read()
+        self.assertEqual(after["revision"], before["revision"] + 1)
+        self.assertEqual(dict(after["document"]), {**dict(before["document"]), "mandate": ROLE1_MISSION_MANDATE})
+        self.assertEqual(read(before["revision"]), before)
+        self.assertEqual(interface.admit_participant_runtime()["role1_mandate_transition"], {**transition, "expected": None})
+
     def test_quiesced_participant_admission_precedes_real_interface_bootstrap(self):
         h = organization_store_fixture(self, quiesced=True)
         before, writers = self._writer_state(h)

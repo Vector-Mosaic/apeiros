@@ -29,12 +29,34 @@ class ParticipantMissionInterfaceMixin:
         from .workspace_paths import attest_current_principal
 
         metadata = self._store.read_metadata()
-        return self._store.admit_mission_participant_writer(
+        admission = self._store.admit_mission_participant_writer(
             mission_id=self._mission_id,
             principal_attestation=attest_current_principal(),
             expected_canonical_authority_digest=str(metadata["canonical_authority_digest"]),
             closeout=closeout, admitted_result_digest=admitted_result_digest,
         )
+        if closeout:
+            return admission
+        # Identify an exact generated predecessor, including after the shared
+        # responsibility changed but the stopped native Goal still needs repair.
+        # Writer admission itself effects no organizational or scientific write.
+        from .mission_organization import GENERATED_ROLE1_MANDATES, ROLE1_MISSION_MANDATE, role1_responsibility_id
+        identity = role1_responsibility_id(self._mission_id)
+        current = self._store.read_mission_organization_record(self._mission_id, "responsibility", identity)
+        if current is None or current["document"]["created_by"] != "host":
+            return admission
+        mandate = current["document"]["mandate"]
+        if mandate not in GENERATED_ROLE1_MANDATES and mandate != ROLE1_MISSION_MANDATE:
+            return admission
+        initial = current if current["revision"] == 1 else self._store.read_mission_organization_record(
+            self._mission_id, "responsibility", identity, revision=1)
+        original = initial["document"]["mandate"]
+        if original not in GENERATED_ROLE1_MANDATES or mandate not in (original, ROLE1_MISSION_MANDATE):
+            return admission
+        return {**admission, "role1_mandate_transition": {
+            "responsibility_id": identity, "original": original, "current": ROLE1_MISSION_MANDATE,
+            "expected": None if mandate == ROLE1_MISSION_MANDATE else {
+                "expected_revision": current["revision"], "expected_payload_digest": current["payload_digest"]}}}
 
     def issue_participant_formal_grant(self, request: Mapping[str, Any], *, binding: Mapping[str, Any]) -> Mapping[str, Any]:
         from .participant_formal import issue_participant_formal_grant
@@ -204,7 +226,7 @@ class ParticipantMissionInterfaceMixin:
                 raise ValueError("organization usage accepts only mode")
             if binding is not None:
                 self._participant_authority(binding)
-            return {"operations": deep_thaw(organization_operation_inputs()),
+            return {"operations": deep_thaw(organization_operation_inputs(participant=binding is not None)),
                     "binding": "authenticated by Host; never supplied by the model",
                     "authority": "current affected responsibility is checked at commit; original operation recovery does not reissue an effect"}
         with self._store.direct_recovery_read_scope():

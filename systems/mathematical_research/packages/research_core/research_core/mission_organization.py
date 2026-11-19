@@ -14,10 +14,22 @@ import re
 from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes
+from .mission_owner import LEGACY_MISSION_PURPOSE, SUCCESSOR_MISSION_OBJECTIVE
 from .research_model import deep_freeze, deep_thaw
 
 
 ORGANIZATION_SCHEMA_VERSION = 1
+# Role1 follows the effective Mission purpose across revisions. Its native
+# Goal and organizational mandate must not install an older copy as a second
+# instruction. Independently selected mandates remain their owners' decisions.
+ROLE1_MISSION_MANDATE = (
+    "Direct Mission-wide mathematical research under the current Mission objective, "
+    "proof standard, non-goals and closeout conditions in the shared Mission Store. "
+    "Apply the release-bound Role1 instructions."
+)
+_BOOTSTRAP_SUFFIX = "\nCurrent Mission purpose and inherited scientific position remain owned by the shared Mission; apply the release-bound Role1 instructions."
+GENERATED_ROLE1_MANDATES = frozenset(objective + _BOOTSTRAP_SUFFIX for objective in (
+    LEGACY_MISSION_PURPOSE["objective"], SUCCESSOR_MISSION_OBJECTIVE))
 ORGANIZATION_KINDS = frozenset({"responsibility", "assignment", "participant", "launch", "maintenance_grant"})
 _COMMON = {"schema_version", "mission_id", "record_kind", "record_id"}
 _KEYS = {
@@ -31,9 +43,10 @@ _FORMAL_ROLES = {"candidate_a1_reviewer", "admission_reviewer", "admitter"}
 _ASSIGNMENT_ROLES = {"researcher", "helper", "advisory", "closeout"} | _FORMAL_ROLES
 _ROLES = {"role1", "executive"} | _ASSIGNMENT_ROLES
 _TARGET_KINDS = {"responsibility", "assignment"}
-_HOST_OPERATIONS = {"bootstrap", "establish_closeout", "authorize_dispatch", "bind_materialization", "report_execution", "report_launch_failure"}
+_HOST_OPERATIONS = {"bootstrap", "reconcile_role1_mandate", "establish_closeout", "authorize_dispatch", "bind_materialization", "report_execution", "report_launch_failure"}
 _INPUT_KEYS = {
-    "bootstrap": {"participant_id", "launch_id", "mandate", "maintenance_scopes"},
+    "bootstrap": {"participant_id", "launch_id", "maintenance_scopes"},
+    "reconcile_role1_mandate": {"expected_revision", "expected_payload_digest"},
     "establish_closeout": {"participant_id", "launch_id", "admitted_result_digest"},
     "establish_investigation": {"investigation_id", "mandate", "participant_id", "launch_id", "maintenance_scopes", "routine_succession"},
     "revise_investigation": {"investigation_id", "expected_revision", "expected_payload_digest", "mandate", "reason"},
@@ -50,7 +63,7 @@ _INPUT_KEYS = {
     "revoke_maintenance": {"grant_id", "expected_revision", "expected_payload_digest", "reason"},
 }
 ORGANIZATION_OPERATIONS = tuple(_INPUT_KEYS)
-_OPTIONAL_INPUT_KEYS = {"assign_work": {"formal_scope"}, "revise_assignment": {"formal_scope"}}
+_OPTIONAL_INPUT_KEYS = {"bootstrap": {"mandate"}, "assign_work": {"formal_scope"}, "revise_assignment": {"formal_scope"}}
 
 
 class OrganizationError(ValueError):
@@ -803,6 +816,17 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
             kind="assignment", target_id=identity, responsibility_id=responsibility_id, role="closeout", issuer=issuer, purpose="initial"))
         result = {"assignment_id": identity, "participant_id": value["participant_id"], "launch_id": value["launch_id"],
                   "admitted_result_digest": digest, "execution_state": "not_started"}
+    elif operation == "reconcile_role1_mandate":
+        identity = role1_responsibility_id(state.mission_id)
+        record = state.read("responsibility", identity)
+        _expected(record, value)
+        document = deep_thaw(record["document"])
+        if (document["role"] != "role1" or document["created_by"] != "host"
+                or document["mandate"] not in GENERATED_ROLE1_MANDATES):
+            _fail("mission_organization_conflict", "Only the exact former Host-generated Role1 mandate can be replaced.")
+        document["mandate"] = ROLE1_MISSION_MANDATE
+        writes.append(_write(state, document))
+        result = {"responsibility_id": identity}
     elif operation in {"bootstrap", "establish_investigation"}:
         bootstrap = operation == "bootstrap"
         if not bootstrap and facts["role"] != "role1":
@@ -813,7 +837,7 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
         scopes = _scopes(value["maintenance_scopes"])
         document = _document(state, "responsibility", identity, role="role1" if bootstrap else "investigation",
                              parent_responsibility_id=None if bootstrap else role1_responsibility_id(state.mission_id),
-                             mandate=_text(value["mandate"], "mandate"), lifecycle="active", current_holder_participant_id=_text(value["participant_id"], "participant_id"),
+                             mandate=_text(value.get("mandate", ROLE1_MISSION_MANDATE), "mandate"), lifecycle="active", current_holder_participant_id=_text(value["participant_id"], "participant_id"),
                              holder_generation=1, routine_succession=True if bootstrap else _boolean(value["routine_succession"], "routine_succession"),
                              maintenance_scopes=scopes, created_by=issuer, last_direction_by=issuer, reason="initial establishment")
         writes.append(_write(state, document, new=True))
@@ -1001,9 +1025,10 @@ def derive_organization_operation(state: OrganizationState, request: Mapping[str
     return OrganizationChange(tuple(writes), result)
 
 
-def organization_operation_inputs() -> Mapping[str, tuple[str, ...]]:
+def organization_operation_inputs(*, participant: bool = False) -> Mapping[str, tuple[str, ...]]:
     """Discover the exact keys; concrete value schemas remain this closed owner."""
-    return deep_freeze({operation: tuple(sorted(keys)) for operation, keys in _INPUT_KEYS.items()})
+    return deep_freeze({operation: tuple(sorted(keys)) for operation, keys in _INPUT_KEYS.items()
+                        if not participant or operation not in _HOST_OPERATIONS})
 
 
 def organization_operation_optional_inputs() -> Mapping[str, tuple[str, ...]]:

@@ -1,4 +1,4 @@
-import type { BoundedGoalEpochRequest, GoalEpochState, GoalEpochStopResult } from './boundary.js'
+import type { BoundedGoalEpochRequest, GoalEpochState, GoalEpochStopResult, ThreadGoal } from './boundary.js'
 
 /** Native roots are execution containers; the Host/Core owns their scientific roles. */
 export type ManagedParticipantMode = 'goal' | 'turn'
@@ -322,6 +322,7 @@ export type ManagedCapacityObservation = Readonly<{
 }>
 
 export interface CodexManagedParticipantBoundary {
+  reconcileStoppedParticipantGoalObjective?(threadId: string, original: ManagedParticipantRequest, replacement: string, signal?: AbortSignal): Promise<ThreadGoal>
   startManagedParticipant(request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantIdentity>
   resumeManagedParticipant(threadId: string, request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantIdentity>
   recoverManagedParticipant(threadId: string, request: ManagedParticipantRequest, signal?: AbortSignal): Promise<ManagedParticipantState>
