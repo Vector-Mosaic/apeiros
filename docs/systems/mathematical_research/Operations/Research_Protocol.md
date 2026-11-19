@@ -798,7 +798,9 @@ the recurring coordinator may only observe, diagnose, report, and propose that
 action. Current participant pause seeks achieved quiescence and reconciles
 original operation outcomes while preserving needed outputs, registered
 calculation continuity and material custody without a hidden deadline.
-Force-stop remains a separate explicit containment action. Researchers report
+The [production operator's standing recovery grant](../../workstation_control/Operations/remote-host_RH_Mission_Host.md#standing-authority-to-recover-the-live-mission)
+covers force-quitting a stuck service to continue the same Mission. Deliberate terminal
+force-stop remains a separate explicit containment action. Researchers report
 errors and continue useful work within their authority rather than invoking
 either Host control.
 
