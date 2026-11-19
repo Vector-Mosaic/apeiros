@@ -281,7 +281,7 @@ function operationalNativeReadback(value: ManagedParticipantState): JsonObject {
 
 const ORGANIZATION_TOOL: DynamicToolSpec = {
   type: 'function', name: 'rh_mission_organization',
-  description: 'Shared Mission organization owner. Begin with operation=usage and input={}. Read current responsibilities, assignments and actual participants; establish or revise work and transfer responsibility through exact revision-bound operations. Native parentage does not confer authority. Recover an uncertain effect with operation=original_operation,input={"operation_id":"<original operation_id>"}; this reads its exact outcome without repeating the effect. Creating an assignment requests bounded Host launch; dispatch and actual materialization are separately observable.',
+  description: 'Shared Mission organization owner. Use operation=usage with input={} for the index or input={"for_operation":"assign_work"} for one operation. Read current responsibilities, assignments and actual participants; establish or revise work and transfer responsibility through exact revision-bound operations. Native parentage does not confer authority. Recover an uncertain effect with operation=original_operation,input={"operation_id":"<original operation_id>"}; this reads its exact outcome without repeating the effect. Creating an assignment requests bounded Host launch; dispatch and actual materialization are separately observable.',
   inputSchema: { type: 'object', properties: { operation: { type: 'string' }, input: { type: 'object', additionalProperties: true } }, required: ['operation', 'input'], additionalProperties: false },
 }
 const PAGE_TOOL: DynamicToolSpec = {
@@ -307,12 +307,12 @@ function isIndependentParticipantRead(call: DynamicToolCall): boolean {
   if (['rh_mission_research_read', 'rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_inspect'].includes(call.tool)) return true
   if (call.tool !== 'rh_mission' && call.tool !== 'rh_mission_organization') return false
   // These guides authenticate against current participant authority but need
-  // no earlier write to finish. Only the scientific guide has a per-operation form.
+  // no earlier write to finish. Both guides accept the same targeted form.
   let request: ReturnType<typeof modelMissionCall>
   try { request = modelMissionCall(call.arguments) } catch { return false }
   if (request.operation !== 'usage') return false
   const keys = Object.keys(request.input)
-  return keys.length === 0 || (call.tool === 'rh_mission' && keys.length === 1 && typeof request.input.for_operation === 'string')
+  return keys.length === 0 || (keys.length === 1 && typeof request.input.for_operation === 'string')
 }
 
 function participantCheckpointUnavailable(): JsonObject {
@@ -402,6 +402,37 @@ export class ParticipantMissionHost {
   }
 
   wake(): void { this.wakeResolve?.(); this.wakeResolve = null }
+
+  private async organizationUsage(input: JsonObject, binding: ParticipantBinding, signal: AbortSignal, needsIntermediateOpener: boolean): Promise<JsonObject> {
+    const target = input.for_operation
+    const full = Object.keys(input).length === 0
+    const targeted = Object.keys(input).length === 1 && typeof target === 'string'
+    const original = target === 'original_operation'
+    const opener = needsIntermediateOpener && target === 'open_intermediate_admission_case'
+    if (targeted && !original && !opener) {
+      return this.bridge.readOrganization({ mode: 'usage', for_operation: target }, binding, signal)
+    }
+    // The Host-only entries and syntax corrections require the same current
+    // participant authority as Core's catalog. Do not describe a stale binding.
+    const index = await this.bridge.readOrganization({ mode: 'usage' }, binding, signal)
+    if (index.error) return index
+    if (!full && !targeted) return { status: 'error', error: { code: 'mission_usage_request_invalid',
+      message: 'Use an empty input or select one organization operation by name with for_operation.' },
+      correction: { operation: 'usage', input: {} } }
+
+    const originalGuide = { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: '<exact original operation_id>' } },
+      meaning: 'Recover the original scientific, organization or Host tool outcome without reissuing it. This is not the calculation readOperation action, which addresses an exact native command operation.' }
+    if (original) return originalGuide
+    const guides: JsonObject = { ...index, original_operation_read: originalGuide }
+    if (needsIntermediateOpener) {
+      const guide = { tool: 'rh_mission_organization', operation: 'open_intermediate_admission_case',
+        input_schema: { ...this.config.participantAdmissionCaseInputSchema, required: ['candidate_ref', 'intermediate'] },
+        meaning: 'Open an intermediate Case through the formal Admission owner using the exact Candidate, predecessor, dependencies and reason.' }
+      if (opener) return guide
+      guides.intermediate_admission_case = guide
+    }
+    return guides
+  }
 
   private missionProjection(role?: ParticipantRole): MissionHostConfig['missionModelProjection'] {
     if (role === 'closeout') return this.closeoutProjection ??= participantMissionProjection(this.config.closeoutMissionModelProjection)
@@ -1331,15 +1362,10 @@ export class ParticipantMissionHost {
         const retainedOpener = execution.request.dynamicTools.find(tool => tool.name === 'rh_mission_admission_open')
         const needsIntermediateOpener = execution.role === 'role1' && !helper && retainedOpener !== undefined
           && isDeepStrictEqual(retainedOpener.inputSchema, this.config.admissionCaseInputSchema)
-        if (operation === 'read' || operation === 'list' || operation === 'usage') {
-          output = await this.bridge.readOrganization({ ...input, mode: operation } as Parameters<ParticipantMissionOwnerBridge['readOrganization']>[0], binding, context.signal)
-          if (operation === 'usage') output = { ...output, original_operation_read: {
-            tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: '<exact original operation_id>' } },
-            meaning: 'Recover the original scientific, organization or Host tool outcome without reissuing it. This is not the calculation readOperation action, which addresses an exact native command operation.' } }
-          if (operation === 'usage' && needsIntermediateOpener) output = { ...output,
-            intermediate_admission_case: { tool: 'rh_mission_organization', operation: 'open_intermediate_admission_case',
-              input_schema: { ...this.config.participantAdmissionCaseInputSchema, required: ['candidate_ref', 'intermediate'] },
-              meaning: 'Open an intermediate Case through the formal Admission owner using the exact Candidate, predecessor, dependencies and reason.' } }
+        if (operation === 'usage') {
+          output = await this.organizationUsage(input, binding, context.signal, needsIntermediateOpener)
+        } else if (operation === 'read' || operation === 'list') {
+          output = await this.bridge.readOrganization({ ...input, mode: operation }, binding, context.signal)
         } else if (operation === 'open_intermediate_admission_case') {
           output = needsIntermediateOpener && input.intermediate != null
             ? await this.requireControl().admit(() => this.requireTools().formal('rh_mission_admission_open', input, binding, context.signal, originalId))

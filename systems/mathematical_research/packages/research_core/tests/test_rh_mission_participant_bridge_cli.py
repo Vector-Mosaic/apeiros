@@ -626,6 +626,18 @@ class ParticipantBridgeCliTests(unittest.TestCase):
             with self.subTest(payload=candidate), self.assertRaises(TOOL.MissionInterfaceError):
                 _parse("read_organization", candidate)
 
+    def test_targeted_organization_usage_wire_only_accepts_one_operation_name(self):
+        request = {"mode": "usage", "for_operation": "assign_work"}
+        for binding in ({}, {"binding": PARTICIPANT}):
+            payload = {"request": request, **binding}
+            self.assertEqual(_parse("read_organization", payload), ("read_organization", payload))
+        for invalid in (
+            {**request, "mode": "read"}, {**request, "kind": "participant"},
+            {**request, "for_operation": None}, {**request, "for_operation": " "},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(TOOL.MissionInterfaceError):
+                _parse("read_organization", {"request": invalid, "binding": PARTICIPANT})
+
     def test_organization_original_and_execution_reads_preserve_host_and_participant_boundaries(self):
         host_requests = ({"mode": "original_operation", "id": "operation.original"}, {"mode": "mission_execution"})
         participant_requests = (

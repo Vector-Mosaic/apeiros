@@ -1031,6 +1031,44 @@ def organization_operation_inputs(*, participant: bool = False) -> Mapping[str, 
                         if not participant or operation not in _HOST_OPERATIONS})
 
 
+def organization_usage(*, participant: bool, for_operation: str | None = None) -> dict[str, Any]:
+    operations = organization_operation_inputs(participant=participant)
+    terms = {
+        "binding": "authenticated by Host; never supplied by the model",
+        "authority": "current affected responsibility is checked at commit; original operation recovery does not reissue an effect",
+    }
+    if for_operation is None:
+        return {"operations": deep_thaw(operations), **terms}
+    read_inputs = {
+        "usage": ([], ["for_operation"]),
+        "read": (["id", "kind"], ["revision"]),
+        "list": ([], ["after", "kind", "page_size"]),
+    }
+    if for_operation in read_inputs:
+        required, optional = read_inputs[for_operation]
+    elif for_operation in operations:
+        required = list(operations[for_operation])
+        optional = sorted(_OPTIONAL_INPUT_KEYS.get(for_operation, ()))
+    else:
+        return {
+            "status": "error",
+            "error": {"code": "mission_usage_target_unavailable",
+                      "message": "No organization guide for this operation on this interface."},
+            "correction": {"operation": "usage", "input": {}},
+        }
+    guide = {"operation": for_operation, "required_inputs": required, "optional_inputs": optional, **terms}
+    if for_operation == "assign_work":
+        guide["assignment_roles"] = {
+            "ordinary": sorted(_ASSIGNMENT_ROLES - _FORMAL_ROLES - {"closeout"}),
+            "formal": sorted(_FORMAL_ROLES),
+            "guidance": "Use researcher for branch research, helper for delegated support, or advisory for a bounded single turn. "
+                        "For a historical Scout or Historian, put the exact advisory Context and question in instructions. "
+                        "Ordinary roles omit formal_scope. Current Role1 must supply the matching formal_scope for formal roles. "
+                        "A top-level assignment uses parent_assignment_id=null; a child uses its actual parent assignment ID.",
+        }
+    return guide
+
+
 def organization_operation_optional_inputs() -> Mapping[str, tuple[str, ...]]:
     """Closed optional fields; omission does not add authority or change scope."""
     return deep_freeze({operation: tuple(sorted(_OPTIONAL_INPUT_KEYS.get(operation, ()))) for operation in _INPUT_KEYS})

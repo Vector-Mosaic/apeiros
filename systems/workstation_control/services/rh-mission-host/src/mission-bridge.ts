@@ -360,6 +360,7 @@ export interface OrganizationOperationRequest {
 export interface OrganizationReadRequest {
   mode: 'read' | 'list' | 'usage' | 'inspect' | 'authorize_communication' | 'workspace_binding'
     | 'original_operation' | 'prepare_operation' | 'mission_execution' | 'authorize_execution_control' | 'calculation_materials'
+  for_operation?: string
   kind?: string
   id?: string
   revision?: number

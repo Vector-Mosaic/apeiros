@@ -1252,14 +1252,44 @@ test('participant usage guides use the independent lane and authenticate the act
       threadId: 'thread-root', turnId: 'turn', callId: `guide-${tool}-${operation}-${String(input.for_operation ?? 'index')}`,
       namespace: null, tool, arguments: { operation, input },
     })
+    const fromCore = { operation: 'assign_work', optional_inputs: ['formal_scope'] }
+    const unavailable = { status: 'error', error: { code: 'mission_usage_target_unavailable' } }
+    const originalRead = h.bridge.readOrganization.bind(h.bridge)
+    const requests: Array<string | undefined> = []
+    h.bridge.readOrganization = async (request, binding, signal) => {
+      if (request.mode !== 'usage') return originalRead(request, binding, signal)
+      assert.deepEqual(binding, { participantId: 'participant-root', executionId: 'root', nativeThreadId: 'thread-root' })
+      requests.push(request.for_operation)
+      if (request.for_operation === undefined) return { operations: { assign_work: ['assignment_id'] } }
+      return request.for_operation === 'assign_work' ? fromCore : unavailable
+    }
     const organization = call('rh_mission_organization', 'usage', {})
     const mission = call('rh_mission', 'usage', { for_operation: 'interpret_material' })
     for (const guide of [organization, mission, call('rh_mission', 'usage', {})]) {
       assert.equal(callback.isIndependentDynamicToolRead(guide, context), true)
       assert.equal((await callback.onDynamicToolCall(guide, context)).success, true)
     }
+    const orgInput = (input: JsonObject) => call('rh_mission_organization', 'usage', input)
+    for (const [operation, expected] of [
+      ['assign_work', fromCore], ['unknown', unavailable], ['open_intermediate_admission_case', unavailable],
+    ] as const) {
+      const selected = orgInput({ for_operation: operation })
+      assert.equal(callback.isIndependentDynamicToolRead(selected, context), true)
+      const response = await callback.onDynamicToolCall(selected, context)
+      assert.deepEqual(JSON.parse(response.contentItems[0]!.text), expected)
+      assert.equal(response.success, operation === 'assign_work')
+      assert.equal(requests.at(-1), operation)
+    }
+    const recovery = await callback.onDynamicToolCall(orgInput({ for_operation: 'original_operation' }), context)
+    assert.equal(JSON.parse(recovery.contentItems[0]!.text).arguments.operation, 'original_operation')
+    assert.equal(requests.at(-1), undefined, 'Host recovery guidance authenticates through current Core usage')
+    const malformed = orgInput({ for_operation: 'assign_work', extra: true })
+    const invalid = await callback.onDynamicToolCall(malformed, context)
+    assert.equal(invalid.success, false)
+    assert.equal(JSON.parse(invalid.contentItems[0]!.text).error.code, 'mission_usage_request_invalid')
+    assert.equal(requests.at(-1), undefined)
     for (const ordered of [
-      call('rh_mission_organization', 'usage', { for_operation: 'assign_work' }),
+      malformed,
       call('rh_mission_organization', 'assign_work', {}), call('rh_mission', 'interpret_material', {}),
       call('rh_mission', 'usage', { extra: true }),
     ]) assert.equal(callback.isIndependentDynamicToolRead(ordered, context), false)
@@ -1302,6 +1332,9 @@ test('retained Role1 opens an intermediate Case through the same formal owner wi
     const guide = JSON.parse(usage.contentItems[0]!.text).intermediate_admission_case
     assert.equal(guide.operation, 'open_intermediate_admission_case')
     assert.deepEqual(guide.input_schema.required, ['candidate_ref', 'intermediate'])
+    const targeted = await callback.onDynamicToolCall(call('targeted-usage', 'usage', { for_operation: guide.operation }), context)
+    assert.equal(targeted.success, true)
+    assert.deepEqual(JSON.parse(targeted.contentItems[0]!.text), guide)
     const input = { candidate_ref: { id: 'candidate:lemma', revision: 1, payload_sha256: 'a'.repeat(64) },
       intermediate: { claim_id: 'claim.lemma', expected_head: null, dependencies: [], change_basis: 'Proved the exact bounded implication.' } }
     const open = call('open', guide.operation, input)

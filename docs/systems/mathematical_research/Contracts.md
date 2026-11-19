@@ -107,8 +107,12 @@ by impersonating its former holder. Revocation, withdrawal, changed authority
 and original bounded effects retain their different meanings.
 
 `read_organization` supplies `usage`, exact `read`, bounded `list` and scoped
-`inspect`. Record reads expose identity, revision, payload digest and the
-document. A `next_after` continuation denotes remaining enumeration, not a
+`inspect`. The full organization guide uses `operation=usage` with `input={}`.
+A caller can request one operation with `input={"for_operation":"assign_work"}`.
+The targeted guide draws required and optional inputs from the same organization
+catalog and explains the assignment roles and conditional formal scope. A name
+outside the caller-visible guide returns a correction pointing to the full guide.
+Record reads expose identity, revision, payload digest and the document. A `next_after` continuation denotes remaining enumeration, not a
 scientific dependency or authority grant. Inspection relates a continuing
 responsibility or assignment to actual retained participant identities; its
 coverage must remain explicit. Shared scientific access is broader than

@@ -141,7 +141,15 @@ class ParticipantMissionInterfaceMixin:
         )
 
     def read_organization(self, request: Mapping[str, Any], *, binding: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
-        from .mission_organization import organization_operation_inputs
+        from .mission_organization import organization_usage
+        if isinstance(request, Mapping) and request.get("mode") == "usage":
+            target = request.get("for_operation")
+            if set(request) != {"mode"} and (
+                    set(request) != {"mode", "for_operation"} or not isinstance(target, str) or not target.strip()):
+                raise ValueError("organization usage accepts an optional operation name")
+            if binding is not None:
+                self._participant_authority(binding)
+            return organization_usage(participant=binding is not None, for_operation=target)
         if not isinstance(request, Mapping) or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials"}:
             raise ValueError("organization read has an unsupported field")
         mode = request.get("mode")
@@ -221,14 +229,6 @@ class ParticipantMissionInterfaceMixin:
                 return {"mission_id": self._mission_id, "authorization": deep_thaw(facts)}
         if "effect" in request:
             raise ValueError("effect belongs only to communication authorization")
-        if mode == "usage":
-            if set(request) != {"mode"}:
-                raise ValueError("organization usage accepts only mode")
-            if binding is not None:
-                self._participant_authority(binding)
-            return {"operations": deep_thaw(organization_operation_inputs(participant=binding is not None)),
-                    "binding": "authenticated by Host; never supplied by the model",
-                    "authority": "current affected responsibility is checked at commit; original operation recovery does not reissue an effect"}
         with self._store.direct_recovery_read_scope():
             return self._read_organization_records_in_snapshot(request, binding=binding)
 

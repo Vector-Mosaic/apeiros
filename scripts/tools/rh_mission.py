@@ -4565,10 +4565,14 @@ def _validate_participant_bridge_payload(
     elif action == "read_organization":
         request = payload["request"]
         if (not isinstance(request, Mapping) or "mode" not in request
-            or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials"}
+            or set(request) - {"mode", "kind", "id", "revision", "after", "page_size", "effect", "participant_id", "request", "action", "materials", "for_operation"}
             or request["mode"] not in {"read", "list", "usage", "inspect", "authorize_communication", "workspace_binding",
                                        "original_operation", "prepare_operation", "mission_execution", "authorize_execution_control", "calculation_materials"}):
             raise MissionInterfaceError("mission_host_bridge_request_invalid", "Organization read has an invalid closed shape.")
+        if "for_operation" in request:
+            if request["mode"] != "usage" or set(request) != {"mode", "for_operation"}:
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Targeted organization usage selects exactly one operation name.")
+            _require_host_text(request["for_operation"], location="payload.request.for_operation")
         if request["mode"] == "calculation_materials":
             if set(request) != {"mode", "materials"} or "binding" not in payload or not isinstance(request["materials"], list):
                 raise MissionInterfaceError("mission_host_bridge_request_invalid", "Calculation materials require exact selections and actual participant binding.")

@@ -536,6 +536,39 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
         self.assertEqual(historical_write["status"], "completed", historical_write)
         self.assertEqual(head()["payload"]["causal_inputs"][0]["source_ref"]["revision"], historical)
 
+    def test_organization_targeted_usage_authenticates_original_role1_without_writing(self):
+        h = organization_store_fixture(self)
+        interface = MissionInterface.open(h.store.paths.root, h.store.project_id, h.mission_id,
+                                          canonical_snapshot=h.fixture.canonical_snapshot)
+        original_cut = h.store.read_metadata()
+
+        def guide(name, binding=h.role1):
+            return interface.read_organization({"mode": "usage", "for_operation": name}, binding=binding)
+
+        full = interface.read_organization({"mode": "usage"}, binding=h.role1)
+        self.assertEqual(set(full), {"operations", "binding", "authority"})
+        target = guide("assign_work")
+        self.assertEqual(target["operation"], "assign_work")
+        self.assertEqual(target["required_inputs"], full["operations"]["assign_work"])
+        self.assertIn("parent_assignment_id", target["required_inputs"])
+        self.assertEqual(target["optional_inputs"], ["formal_scope"])
+        self.assertEqual(target["assignment_roles"]["ordinary"], ["advisory", "helper", "researcher"])
+        self.assertIn("admitter", target["assignment_roles"]["formal"])
+        self.assertNotIn("closeout", str(target["assignment_roles"]))
+        self.assertEqual(guide("read")["required_inputs"], ["id", "kind"])
+        self.assertIn("after", guide("list")["optional_inputs"])
+        self.assertEqual(guide("usage")["optional_inputs"], ["for_operation"])
+        hidden = guide("reconcile_role1_mandate")
+        self.assertEqual(hidden, guide("nonexistent_operation"))
+        self.assertEqual(hidden["error"]["code"], "mission_usage_target_unavailable")
+        self.assertEqual(hidden["correction"], {"operation": "usage", "input": {}})
+        self.assertNotIn("reconcile_role1_mandate", full["operations"])
+        self.assertIn("expected_revision", guide("reconcile_role1_mandate", None)["required_inputs"])
+        stale = {**h.role1, "execution_id": h.role1["execution_id"] + ".stale"}
+        with self.assertRaises(OrganizationError):
+            guide("assign_work", stale)
+        self.assertEqual(h.store.read_metadata(), original_cut)
+
     def test_candidate_preparation_freezes_references_then_rechecks_current_sources(self):
         h = organization_store_fixture(self, quiesced=True)
         interface = MissionInterface.open(h.store.paths.root, h.store.project_id, h.mission_id,
