@@ -31,6 +31,7 @@ import {
   type ManagedParticipantMaterializedIdentity,
   type ManagedParticipantIdentity,
   type ManagedParticipantHelperRetirement,
+  type ManagedParticipantHelperRetirementRead,
   type ManagedParticipantHelperRetirementRequest,
   type ManagedParticipantInput,
   type ManagedParticipantInputLocator,
@@ -5081,6 +5082,7 @@ export class CodexAppServerBoundary
     }, signal, 'managed participant control'))
     if (result?.executionId !== managed.identity.executionId || typeof result.custodyId !== 'string' || result.custodyId === '' || typeof result.held !== 'boolean' ||
         !(result.unsupportedReason == null || typeof result.unsupportedReason === 'string') ||
+        !(result.helperRetirementEligible === undefined || typeof result.helperRetirementEligible === 'boolean') ||
         ['commandSequence', 'admittedTools', 'activeInference', 'activeOwnerOperations', 'blockedTools', 'waitingInference'].some(field =>
           !Number.isSafeInteger(result[field]) || result[field] < 0)) {
       throw new Error('native managed control returned an invalid execution or admission state')
@@ -5200,7 +5202,7 @@ export class CodexAppServerBoundary
   }
 
   private async helperRetirement(threadId: string, input: ManagedParticipantHelperRetirementRequest,
-    action: 'retire_helper' | 'read_helper_retirement'): Promise<ManagedParticipantHelperRetirement | null> {
+    action: 'retire_helper' | 'read_helper_retirement'): Promise<ManagedParticipantHelperRetirementRead> {
     const root = this.managedParticipant(threadId)
     if (root.internalHelperParentThreadId) throw new Error('Native helper retirement belongs to its root execution')
     for (const value of Object.values(input)) requireNonEmpty(value, 'helper retirement identity')
@@ -5218,7 +5220,7 @@ export class CodexAppServerBoundary
         await Promise.all([...runtime.pendingMaterials].filter(([id]) => runtime.materials.get(id)?.childThreadId === input.helperThreadId)
           .map(([, delivery]) => delivery))
         const before = await this.readManagedParticipantState(input.helperThreadId)
-        if (before.freshness !== 'fresh' || before.activeTurnId !== null || before.pendingOwnerOperations !== 0 || before.uncertainInputs.length !== 0
+        if (before.freshness !== 'fresh' || before.control?.helperRetirementEligible === false || before.activeTurnId !== null || before.pendingOwnerOperations !== 0 || before.uncertainInputs.length !== 0
             || before.control === null || !before.control.held || before.control.admittedTools !== 0 || before.control.activeInference !== 0
             || before.control.activeOwnerOperations !== 0 || before.control.unresolvedCodeModeExecutions.length !== 0
             || before.commandCoverage === 'recovered_partial'
@@ -5232,6 +5234,13 @@ export class CodexAppServerBoundary
         threadId, executionId: root.identity.executionId, action, ...input,
       }, undefined, 'native helper retirement'))
       const receipt = result?.helperRetirement
+      if (result?.helperRetirementUnattempted === true) {
+        if (action !== 'read_helper_retirement' || receipt != null || !member || member.closed || member.custodyId !== input.expectedCustodyId
+            || result.executionId !== root.identity.executionId || result.custodyId !== control.custodyId) {
+          throw new Error('Native helper retirement absence is not bound to the live original custody')
+        }
+        return { unattempted: true }
+      }
       if (receipt == null && action === 'read_helper_retirement') return null
       if (!receipt || receipt.operationId !== input.operationId || receipt.threadId !== input.helperThreadId
           || receipt.custodyId !== input.expectedCustodyId || typeof receipt.parentThreadId !== 'string' || !receipt.parentThreadId
@@ -5253,11 +5262,11 @@ export class CodexAppServerBoundary
 
   async retireManagedHelper(threadId: string, input: ManagedParticipantHelperRetirementRequest): Promise<ManagedParticipantHelperRetirement> {
     const result = await this.helperRetirement(threadId, input, 'retire_helper')
-    if (!result) throw new Error('Native helper retirement is unresolved')
+    if (!result || 'unattempted' in result) throw new Error('Native helper retirement is unresolved')
     return result
   }
 
-  readManagedHelperRetirement(threadId: string, input: ManagedParticipantHelperRetirementRequest): Promise<ManagedParticipantHelperRetirement | null> {
+  readManagedHelperRetirement(threadId: string, input: ManagedParticipantHelperRetirementRequest): Promise<ManagedParticipantHelperRetirementRead> {
     return this.helperRetirement(threadId, input, 'read_helper_retirement')
   }
 

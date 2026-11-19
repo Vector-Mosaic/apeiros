@@ -1,8 +1,25 @@
+diff --git a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+index 2e6adcbc9ef67f715c6cf9b314355b6284874a18..23367466069abf9a99060fd86babf2a72c3120ab 100644
+--- a/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v2/thread.rs
+@@ -1293,6 +1293,12 @@ pub struct ThreadManagedControlResponse {
+     #[serde(skip_serializing_if = "Option::is_none")]
+     #[ts(optional = nullable)]
+     pub helper_retirement: Option<ThreadManagedHelperRetirement>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    #[ts(optional = nullable)]
++    pub helper_retirement_unattempted: Option<bool>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    #[ts(optional = nullable)]
++    pub helper_retirement_eligible: Option<bool>,
+     pub helper_generation: u64,
+     pub helpers_coverage: String,
+     pub family_admitted_tools: u64,
 diff --git a/codex-rs/core/src/agent/control.rs b/codex-rs/core/src/agent/control.rs
-index 6ef9c31d7f6bf485bf9568801f0b203974c0c9f3..34d9623971d1fa7b7a1a0d49774779628a552be8 100644
+index 6ef9c31d7f6bf485bf9568801f0b203974c0c9f3..684f21ecfe3c516b1b43f8569c05e86d32761667 100644
 --- a/codex-rs/core/src/agent/control.rs
 +++ b/codex-rs/core/src/agent/control.rs
-@@ -122,6 +122,218 @@ impl LocalAgentControl {
+@@ -122,6 +122,232 @@ impl LocalAgentControl {
              runtime: LocalAgentRuntime::new(manager, thread_id_generator, rollout_budget),
          }
      }
@@ -110,7 +127,7 @@ index 6ef9c31d7f6bf485bf9568801f0b203974c0c9f3..34d9623971d1fa7b7a1a0d4977477962
 +        expected_custody_id: &str,
 +        operation_id: &str,
 +        read_only: bool,
-+    ) -> Result<crate::managed_participant::ManagedHelperRetirement, String> {
++    ) -> Result<Option<crate::managed_participant::ManagedHelperRetirement>, String> {
 +        let manager = self.runtime.upgrade().map_err(|error| error.to_string())?;
 +        let root = manager
 +            .get_thread(root_thread_id)
@@ -135,10 +152,25 @@ index 6ef9c31d7f6bf485bf9568801f0b203974c0c9f3..34d9623971d1fa7b7a1a0d4977477962
 +            &helper_thread_id.to_string(),
 +            expected_custody_id,
 +        )? {
-+            return Ok(receipt);
++            return Ok(Some(receipt));
 +        }
 +        if read_only {
-+            return Err("original helper retirement has no completed receipt".to_string());
++            let helper = manager
++                .get_thread(helper_thread_id)
++                .await
++                .map_err(|error| error.to_string())?;
++            if !helper.is_running()
++                || helper.session.managed_participant.control(execution_id, "read")?.custody_id
++                    != expected_custody_id
++            {
++                return Err("original live helper custody is unavailable".to_string());
++            }
++            self.runtime.managed_participant_family.ensure_helper_retirement_unattempted(
++                operation_id,
++                &helper_thread_id.to_string(),
++                expected_custody_id,
++            )?;
++            return Ok(None);
 +        }
 +        let _owner = root.session.managed_participant.admit_owner(execution_id)?;
 +        let mut retirement = self
@@ -162,8 +194,7 @@ index 6ef9c31d7f6bf485bf9568801f0b203974c0c9f3..34d9623971d1fa7b7a1a0d4977477962
 +            .control(execution_id, "read")?
 +            .custody_id
 +            != expected_custody_id
-+            || helper.session.active_turn.lock().await.is_some()
-+            || helper.session.input_queue.has_pending_mailbox_items().await
++            || !helper.helper_retirement_context_settled().await
 +        {
 +            return Err("helper retirement requires exact settled native context".to_string());
 +        }
@@ -216,7 +247,7 @@ index 6ef9c31d7f6bf485bf9568801f0b203974c0c9f3..34d9623971d1fa7b7a1a0d4977477962
 +        self.forget_v2_residency(helper_thread_id);
 +        // Keep agent identity/creation lineage: later explicit follow-up reloads
 +        // this same conversation with new custody instead of creating a new task.
-+        Ok(receipt)
++        Ok(Some(receipt))
 +    }
  
      pub(crate) fn with_session_id(mut self, session_id: SessionId, max_threads: usize) -> Self {
@@ -518,6 +549,129 @@ index ab0887aa36cc3ceb4cc91a19330325467d404c70..4aba4238c33d31820a9c3c4aa68f53c4
          let notification_source = session_source.clone();
          let inherited_environments = self
              .inherited_environments_for_source(&state, Some(&session_source))
+diff --git a/codex-rs/core/src/codex_thread.rs b/codex-rs/core/src/codex_thread.rs
+index 8505ab91c01ec8dbde00e2091823f2fa84c9e621..3de3510d32e5a18b1c160b22b52755e5104ad71e 100644
+--- a/codex-rs/core/src/codex_thread.rs
++++ b/codex-rs/core/src/codex_thread.rs
+@@ -787,6 +787,9 @@ impl CodexThread {
+                 .managed_participant
+                 .control(execution_id, action)?
+         };
++        if action == "read" && !self.session.managed_participant.is_root_member() {
++            snapshot.helper_retirement_eligible = Some(self.helper_retirement_context_settled().await);
++        }
+         snapshot.command_sequence = self
+             .session
+             .services
+@@ -796,6 +799,11 @@ impl CodexThread {
+         Ok(snapshot)
+     }
+
++    pub(crate) async fn helper_retirement_context_settled(&self) -> bool {
++        self.session.active_turn.lock().await.is_none()
++            && !self.session.input_queue.has_pending_mailbox_items().await
++    }
++
+     pub async fn managed_helper_retirement(
+         &self,
+         execution_id: &str,
+@@ -809,7 +817,8 @@ impl CodexThread {
+         let receipt = self.session.services.local_agent_runtime.managed_control(self.session.services.agent_control.identity()).retire_managed_helper(
+             self.session.thread_id, execution_id, helper, expected_custody_id, operation_id, read_only).await?;
+         let mut snapshot = self.managed_participant_control(execution_id, "read").await?;
+-        snapshot.helper_retirement = Some(receipt);
++        snapshot.helper_retirement_unattempted = receipt.is_none().then_some(true);
++        snapshot.helper_retirement = receipt;
+         Ok(snapshot)
+     }
+
+diff --git a/codex-rs/core/src/managed_participant.rs b/codex-rs/core/src/managed_participant.rs
+index 1e83425523686e1b7e0989738b87b4ad41e7c6ad..f94d1e9e72010ab10725e5f7c8873e2667cc5aea 100644
+--- a/codex-rs/core/src/managed_participant.rs
++++ b/codex-rs/core/src/managed_participant.rs
+@@ -30,6 +30,8 @@ pub struct ManagedParticipantSnapshot {
+     pub helper_generation: u64,
+     pub helpers_coverage: &'static str,
+     pub helper_retirement: Option<ManagedHelperRetirement>,
++    pub helper_retirement_unattempted: Option<bool>,
++    pub helper_retirement_eligible: Option<bool>,
+     pub family_admitted_tools: u64,
+     pub family_active_inference: u64,
+     pub family_waiting_inference: u64,
+@@ -214,7 +216,7 @@ impl FamilyState {
+         Ok(Some(receipt.clone()))
+     }
+
+-    fn validate_retirement(&self, thread_id: &str, custody_id: &str) -> Result<(), String> {
++    fn live_helper(&self, thread_id: &str, custody_id: &str) -> Result<&Member, String> {
+         let member = self
+             .members
+             .get(thread_id)
+@@ -229,6 +231,11 @@ impl FamilyState {
+                 "helper retirement requires the exact live managed child custody".to_string(),
+             );
+         }
++        Ok(member)
++    }
++
++    fn validate_retirement(&self, thread_id: &str, custody_id: &str) -> Result<(), String> {
++        let member = self.live_helper(thread_id, custody_id)?;
+         if self
+             .members
+             .values()
+@@ -359,6 +366,27 @@ impl ManagedParticipantFamily {
+             .retirement(operation_id, thread_id, custody_id)
+     }
+
++    /// A pre-shutdown refusal drops its reservation; any attempt to shut down
++    /// retains the reservation or its receipt for this exact operation.
++    pub fn ensure_helper_retirement_unattempted(
++        &self,
++        operation_id: &str,
++        thread_id: &str,
++        custody_id: &str,
++    ) -> Result<(), String> {
++        let family = self.inner.state.lock().expect("managed participant lock poisoned");
++        let member = family.live_helper(thread_id, custody_id)?;
++        if member.retiring.is_some()
++            || family.retirement(operation_id, thread_id, custody_id)?.is_some()
++            || family.members.values().any(|other| {
++                other.retiring.as_ref().is_some_and(|pending| pending.operation_id == operation_id)
++            })
++        {
++            return Err("original helper retirement remains unresolved".to_string());
++        }
++        Ok(())
++    }
++
+     pub fn validate_helper_retirement(
+         &self,
+         thread_id: &str,
+@@ -888,6 +916,8 @@ impl ManagedParticipantControl {
+             helper_generation: family.generation,
+             helpers_coverage: "current_family_incarnation",
+             helper_retirement: None,
++            helper_retirement_unattempted: None,
++            helper_retirement_eligible: None,
+             family_admitted_tools: family.count(|state| state.admitted_tools),
+             family_active_inference: family.count(|state| state.active_inference),
+             family_waiting_inference: family.count(|state| state.waiting_inference),
+@@ -1912,12 +1942,15 @@ mod family_tests {
+             .member("child".to_string(), Some("root".to_string()))
+             .unwrap();
+         let custody = child.control("execution", "read").unwrap().custody_id;
++        family.ensure_helper_retirement_unattempted("close", "child", &custody).unwrap();
+         let mut retirement = family
+             .reserve_helper_retirement("close", "child", &custody)
+             .unwrap();
+         assert!(retirement.record(11).is_err());
++        assert!(family.ensure_helper_retirement_unattempted("close", "child", &custody).is_err());
+         retirement.retain_after_shutdown_attempt().unwrap();
+         drop(retirement);
++        assert!(family.ensure_helper_retirement_unattempted("close", "child", &custody).is_err());
+         assert!(child.admit_input_owner("execution").is_err());
+         assert!(root.control("execution", "release").is_err());
+         assert!(
 diff --git a/codex-rs/core/src/session/multi_agents.rs b/codex-rs/core/src/session/multi_agents.rs
 index 3b24a9c34f76effa0f0726395fc16f4d4560c697..3a38427f178078d816a1aa57ffa89a7a1b67c097 100644
 --- a/codex-rs/core/src/session/multi_agents.rs

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -28,7 +29,9 @@ async function fixture(context: test.TestContext) {
   const binding = { participantId: 'participant', executionId: 'execution', nativeThreadId: 'root' }
   const operations = new ParticipantOperationCustody(path.join(directory, 'operations'), new ParticipantResultCustody(path.join(directory, 'results')))
   let held = false, nativeClosed = false, restored = false, loseReply = false, rejectBeforeClose = false
-  let rootPending = 0
+  let rootPending = 0, holds = 0
+  let eligible: boolean | undefined, confirmedUnattempted = false
+  let commandSequence = 0
   let receipt: ManagedParticipantHelperRetirement | null = null
   const effects: string[] = [], reads: string[] = [], restorations: string[] = []
   const member = () => ({ threadId: 'helper', parentThreadId: 'root', custodyId: 'helper-custody',
@@ -39,7 +42,7 @@ async function fixture(context: test.TestContext) {
     observedAt: new Date().toISOString(), readErrors: [], lifecycle: nativeClosed ? 'retired' : 'active',
     commands: [], commandCoverage: nativeClosed && !restored ? 'recovered_partial' : 'connection_lifetime',
     latestTurn: { id: 'helper-turn', status: 'completed' }, pendingOwnerOperations: 0, uncertainInputs: [],
-    control: { executionId: 'execution', custodyId: 'helper-custody', commandSequence: 0, held,
+    control: { executionId: 'execution', custodyId: 'helper-custody', commandSequence, helperRetirementEligible: eligible, held,
       admittedTools: 0, admittedToolCalls: [], unresolvedCodeModeExecutions: [], activeInference: 0,
       activeOwnerOperations: 0, blockedTools: 0, waitingInference: 0 } })
   const rootState = (): ManagedParticipantState => ({ ...helperState(), threadId: 'root', mode: 'goal',
@@ -52,29 +55,41 @@ async function fixture(context: test.TestContext) {
       familyActiveInference: 0, familyWaitingInference: 0, familyActiveOwnerOperations: 0 } })
   const native = {
     readManagedParticipantState: async (threadId: string) => threadId === 'root' ? rootState() : helperState(),
-    holdManagedParticipant: async () => { held = true; return rootState().control! },
+    holdManagedParticipant: async () => { holds++; held = true; return rootState().control! },
     restoreClosedManagedCustody: (threadId: string) => { assert.equal(threadId, 'helper'); restored = true; restorations.push(threadId) },
     retireManagedHelper: async (threadId: string, input: ManagedParticipantHelperRetirementRequest) => {
       assert.equal(threadId, 'root'); assert.equal(held, true)
       const retained = await operations.read(input.operationId, binding)
       assert.equal(retained.state, 'pending', 'original close basis must be durable before the native effect')
       effects.push(input.operationId)
-      if (rejectBeforeClose) throw new Error('Original effect unestablished')
+      if (rejectBeforeClose || eligible === false) throw new Error('Original effect unestablished')
       nativeClosed = true
       receipt = { operationId: input.operationId, threadId: input.helperThreadId, parentThreadId: 'root',
-        custodyId: input.expectedCustodyId, finalCommandSequence: 0, closed: true, state: 'closed' }
+        custodyId: input.expectedCustodyId, finalCommandSequence: commandSequence, closed: true, state: 'closed' }
       if (loseReply) throw new Error('Original native close reply lost')
       return receipt
     },
     readManagedHelperRetirement: async (_threadId: string, input: ManagedParticipantHelperRetirementRequest) => {
-      reads.push(input.operationId); return receipt
+      reads.push(input.operationId); return receipt ?? (confirmedUnattempted ? { unattempted: true } : null)
     },
   } as unknown as ParticipantNativeExecution
   const output = { collect: async () => ({ status: 'ready', execution_id: 'execution', receipts: [], pending: [] }) } as unknown as ParticipantNativeOutputCustody
   const make = () => new ParticipantHelperRetirement(state, operations, output, () => native)
   return { state, operations, binding, effects, reads, restorations, make, retirement: make(),
     setLoseReply(value: boolean) { loseReply = value }, setRejectBeforeClose(value: boolean) { rejectBeforeClose = value },
-    setRootPending(value: number) { rootPending = value } }
+    setRootPending(value: number) { rootPending = value }, holds: () => holds,
+    setEligibility(value: boolean) { eligible = value }, setConfirmedUnattempted() { confirmedUnattempted = true },
+    setCommandSequence(value: number) { commandSequence = value },
+    async seedPriorHostPending() {
+      const id = createHash('sha256').update(JSON.stringify(['host-native-helper-retirement-v1', 'execution', 'helper', 'helper-custody'])).digest('hex')
+      await operations.begin(id, binding, { tool: 'host_native_helper_retirement', source: { execution_id: 'execution',
+        root_native_thread_id: 'root', root_custody_id: 'root-custody', native_thread_id: 'helper',
+        parent_native_thread_id: 'root', custody_id: 'helper-custody' }, basis: { executionId: 'execution',
+        nativeThreadId: 'helper', custodyId: 'helper-custody', finalCommandSequence: 0, commands: [] } })
+      await state.update(next => { next.executions.execution!.lastNativeState = { helper_retirement: {
+        releaseBlocked: true, pending: [{ native_thread_id: 'helper', reason: 'native_helper_retirement_outcome_unresolved' }] } } })
+      return id
+    } }
 }
 
 test('helper retirement retains its exact pre-effect basis and restores only the completed native custody', async context => {
@@ -120,4 +135,43 @@ test('pending parent-owned material prevents a new helper retirement effect', as
   h.setRootPending(1)
   assert.equal((await h.retirement.reconcile('execution')).releaseBlocked, true)
   assert.deepEqual(h.effects, [])
+})
+
+test('native mailbox work keeps a completed-turn helper and its family running', async context => {
+  const h = await fixture(context)
+  h.setEligibility(false)
+  assert.equal((await h.retirement.reconcile('execution')).releaseBlocked, false)
+  assert.equal(h.holds(), 0)
+  assert.deepEqual(h.effects, [])
+  h.setEligibility(true)
+  assert.equal((await h.retirement.reconcile('execution')).releaseBlocked, false)
+  assert.equal(h.effects.length, 1)
+})
+
+test('cold original pending from the earlier Host needs exact native absence to release and retry', async context => {
+  const h = await fixture(context)
+  const original = await h.seedPriorHostPending()
+  h.setEligibility(false)
+  assert.equal((await h.make().reconcile('execution')).releaseBlocked, true)
+  h.setConfirmedUnattempted()
+  assert.equal((await h.make().reconcile('execution')).releaseBlocked, false)
+  assert.deepEqual(h.effects, [])
+  assert.deepEqual(h.reads, [original, original])
+  h.setEligibility(true)
+  assert.equal((await h.make().reconcile('execution')).releaseBlocked, false)
+  assert.deepEqual(h.effects, [original])
+  assert.equal((await h.operations.read(original, h.binding)).state, 'completed')
+})
+
+test('new command activity after a natively deferred old retirement uses its current cut', async context => {
+  const h = await fixture(context)
+  const old = await h.seedPriorHostPending()
+  h.setEligibility(true)
+  h.setConfirmedUnattempted()
+  h.setCommandSequence(1)
+  assert.equal((await h.make().reconcile('execution')).releaseBlocked, false)
+  assert.deepEqual(h.reads, [old])
+  assert.equal(h.effects.length, 1)
+  assert.notEqual(h.effects[0], old)
+  assert.equal(h.state.snapshot().executions.execution!.nativeHelpers!.helper!.closedNativeCustodies['helper-custody']!.finalCommandSequence, 1)
 })

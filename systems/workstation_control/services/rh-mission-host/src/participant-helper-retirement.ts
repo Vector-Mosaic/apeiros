@@ -149,11 +149,15 @@ export class ParticipantHelperRetirement {
       pending.push({ reason: 'native_helper_retirement_census_unavailable' }); return result()
     }
     const initialClosed = new Set(initialMembers.filter(member => member.closed).map(member => member.threadId))
+    const priorRetirement = execution.lastNativeState?.helper_retirement
+    const priorPending = new Set(object(priorRetirement) && Array.isArray(priorRetirement.pending)
+      ? priorRetirement.pending.filter(object).map(item => item.native_thread_id) : [])
     const candidates = initialMembers.filter(member => {
       const helper = actual.internalHelpers!.find(value => value.threadId === member.threadId)
       if (member.closed) return !execution.nativeHelpers?.[member.threadId]?.closedNativeCustodies[member.custodyId]
         || helper?.commandCoverage === 'recovered_partial'
-      return !hasOpenDescendant(member.threadId, initialMembers, initialClosed) && helper?.activeTurnId === null && helper.latestTurn !== null
+      return (helper?.control?.helperRetirementEligible !== false || priorPending.has(member.threadId))
+        && !hasOpenDescendant(member.threadId, initialMembers, initialClosed) && helper?.activeTurnId === null && helper.latestTurn !== null
         && ['completed', 'failed', 'interrupted'].includes(helper.latestTurn.status)
     })
     if (!candidates.length) return result()
@@ -211,26 +215,41 @@ export class ParticipantHelperRetirement {
       const helper = execution.nativeHelpers?.[helperState.threadId]
       if (!helper || helper.nativeCustodyId !== helperState.control!.custodyId
           || Object.values(helper.nativeCodeModeCollections).some(head => !isCollectionSettled(head))) continue
-      const originalId = identity(executionId, helper)
-      let original = await this.original(originalId, rootBinding)
-      if (!original) {
-        const priorCommands = new Set(Object.values(helper.closedNativeCustodies).flatMap(custody =>
-          custody.commands.map(command => JSON.stringify([command.turnId, command.itemId]))))
-        const request: RetirementRequest = { tool: 'host_native_helper_retirement', source: { execution_id: executionId,
-          root_native_thread_id: execution.nativeThreadId!, root_custody_id: execution.nativeCustodyId!,
-          native_thread_id: helper.nativeThreadId, parent_native_thread_id: helper.parentThreadId, custody_id: helper.nativeCustodyId },
-        basis: { executionId, nativeThreadId: helper.nativeThreadId, custodyId: helper.nativeCustodyId,
-          finalCommandSequence: helperState.control!.commandSequence, commands: helperState.commands
-            .filter(command => !priorCommands.has(JSON.stringify([command.turnId, command.itemId]))).map(command => ({ ...command })) } }
-        original = await this.operations.begin(originalId, rootBinding, request)
-      }
+      const legacyId = identity(executionId, helper)
+      const priorCommands = new Set(Object.values(helper.closedNativeCustodies).flatMap(custody =>
+        custody.commands.map(command => JSON.stringify([command.turnId, command.itemId]))))
+      const request: RetirementRequest = { tool: 'host_native_helper_retirement', source: { execution_id: executionId,
+        root_native_thread_id: execution.nativeThreadId!, root_custody_id: execution.nativeCustodyId!,
+        native_thread_id: helper.nativeThreadId, parent_native_thread_id: helper.parentThreadId, custody_id: helper.nativeCustodyId },
+      basis: { executionId, nativeThreadId: helper.nativeThreadId, custodyId: helper.nativeCustodyId,
+        finalCommandSequence: helperState.control!.commandSequence, commands: helperState.commands
+          .filter(command => !priorCommands.has(JSON.stringify([command.turnId, command.itemId]))).map(command => ({ ...command })) } }
+      const basisId = createHash('sha256').update(JSON.stringify([legacyId, request.basis.finalCommandSequence])).digest('hex')
       try {
-        const request = this.requestBasis(original, execution, helper)
-        const args = { helperThreadId: helper.nativeThreadId, expectedCustodyId: helper.nativeCustodyId, operationId: originalId }
-        const receipt = original.state === 'new'
-          ? await native.retireManagedHelper(execution.nativeThreadId!, args)
-          : await native.readManagedHelperRetirement(execution.nativeThreadId!, args)
-        if (!this.matches(receipt, originalId, request)) throw new Error('Original helper retirement outcome unavailable')
+        let original = await this.original(basisId, rootBinding) ?? await this.original(legacyId, rootBinding)
+        const args = (operationId: string) => ({ helperThreadId: helper.nativeThreadId, expectedCustodyId: helper.nativeCustodyId, operationId })
+        let receipt
+        if (original) {
+          const saved = this.requestBasis(original, execution, helper)
+          const observed = await native.readManagedHelperRetirement(execution.nativeThreadId!, args(original.operationId))
+          if (!observed) throw new Error('Original helper retirement outcome unavailable')
+          if ('unattempted' in observed) {
+            if (original.state !== 'pending') throw new Error('Completed helper retirement has no native receipt')
+            if (!isDeepStrictEqual(saved.basis, request.basis)) {
+              if (original.operationId === basisId) throw new Error('Helper retirement command basis has changed at its original cut')
+              original = null
+            }
+          } else {
+            if (!this.matches(observed, original.operationId, saved)) throw new Error('Original helper retirement receipt differs')
+            receipt = observed
+          }
+        }
+        if (!receipt) {
+          if (helperState.control!.helperRetirementEligible === false) continue
+          original ??= await this.operations.begin(basisId, rootBinding, request)
+          receipt = await native.retireManagedHelper(execution.nativeThreadId!, args(original.operationId))
+        }
+        if (!original) throw new Error('Native helper closure has no original operation')
         await this.finish(execution, helper, original, native, receipt)
         closed.push(helper.nativeThreadId)
         retiredMembers.add(helper.nativeThreadId)

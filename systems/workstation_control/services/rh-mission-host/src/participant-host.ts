@@ -206,6 +206,7 @@ function closedCompletedCustody(execution: ParticipantExecutionRecord): boolean 
 function nativeCompletionHasWork(actual: ManagedParticipantState): boolean {
   const control = actual.control
   if (actual.freshness !== 'fresh' || actual.activeTurnId !== null || actual.pendingOwnerOperations !== 0
+      || control?.helperRetirementEligible === false
       || (actual.internalHelperParentThreadId !== undefined && ['active', 'blocked'].includes(actual.goal?.status ?? ''))
       || actual.uncertainInputs.length !== 0 || actual.commandCoverage === 'recovered_partial'
       || control === null || control.unsupportedReason || control.admittedTools !== 0 || control.activeInference !== 0
@@ -2065,7 +2066,7 @@ export class ParticipantMissionHost {
         || control.familyAdmittedTools !== 0 || control.familyActiveInference !== 0 || control.familyActiveOwnerOperations !== 0) {
       return pending ? null : actual
     }
-    if (!pending && !actual.internalHelpers?.some(helper => helper.internalHelperClosed || (helper.activeTurnId === null
+    if (!pending && !actual.internalHelpers?.some(helper => helper.internalHelperClosed || (helper.control?.helperRetirementEligible !== false && helper.activeTurnId === null
         && helper.latestTurn !== null && ['completed', 'failed', 'interrupted'].includes(helper.latestTurn.status)))) return actual
 
     const ownership = pending ?? (control.held ? 'preexisting' : 'owned')

@@ -148,6 +148,8 @@ export type ManagedParticipantControl = Readonly<{
   /** Qualified native family inventory covers this process incarnation only. */
   helpersCoverage?: 'current_family_incarnation'
   helperGeneration?: number
+  /** Native helper Session has no active turn or queued mailbox work. */
+  helperRetirementEligible?: boolean
   helperMembers?: readonly Readonly<{ threadId: string; parentThreadId: string; custodyId: string; closed?: boolean; retirementOperationId?: string; finalCommandSequence?: number }>[]
   familyAdmittedTools?: number
   familyActiveInference?: number
@@ -286,6 +288,7 @@ export type ManagedParticipantHelperRetirement = Readonly<{
   closed: true
   state: 'closed'
 }>
+export type ManagedParticipantHelperRetirementRead = ManagedParticipantHelperRetirement | Readonly<{ unattempted: true }> | null
 export type ManagedParticipantRetirement = Readonly<{
   state: 'retired' | 'retained_execution'
   participant: ManagedParticipantState
@@ -338,7 +341,7 @@ export interface CodexManagedParticipantBoundary {
   holdManagedParticipant(threadId: string): Promise<ManagedParticipantControl>
   releaseManagedParticipant(threadId: string): Promise<ManagedParticipantControl>
   retireManagedHelper?(threadId: string, request: ManagedParticipantHelperRetirementRequest): Promise<ManagedParticipantHelperRetirement>
-  readManagedHelperRetirement?(threadId: string, request: ManagedParticipantHelperRetirementRequest): Promise<ManagedParticipantHelperRetirement | null>
+  readManagedHelperRetirement?(threadId: string, request: ManagedParticipantHelperRetirementRequest): Promise<ManagedParticipantHelperRetirementRead>
   captureManagedCommandScope(threadId: string): Promise<ManagedParticipantCommandScope>
   listManagedCommands(threadId: string, request: ManagedParticipantCommandPageRequest, signal?: AbortSignal): Promise<ManagedParticipantCommandPage>
   controlManagedCommand(threadId: string, operation: ManagedParticipantCommandOperation): Promise<ManagedParticipantCommandOutcome>

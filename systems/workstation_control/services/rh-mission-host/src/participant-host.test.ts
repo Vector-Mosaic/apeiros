@@ -491,6 +491,7 @@ test('completed parent cognition does not mark its live or uncollected native he
       { ...completed, control: { ...completed.control!, familyWaitingInference: 1 } },
       { ...completed, internalHelpers: undefined },
       { ...completed, internalHelpers: [{ ...helper, pendingOwnerOperations: 1 }] },
+      { ...completed, internalHelpers: [{ ...helper, control: { ...helper.control!, helperRetirementEligible: false } }] },
       { ...completed, internalHelpers: [{ ...helper, activeTurnId: 'helper-live-turn' }] },
       { ...completed, internalHelpers: [{ ...helper, commandCoverage: 'recovered_partial' }] },
       { ...completed, internalHelpers: [{ ...helper, commands: [{ itemId: 'helper-command', turnId: 'helper-turn',
