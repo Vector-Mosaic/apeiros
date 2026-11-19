@@ -15,7 +15,7 @@ import type { MissionHostConfig } from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
-import { missionLaunchContract, modelMissionCall, modelMissionUsage, requireMissionHostSnapshot } from './mission-host.js'
+import { missionLaunchContract, modelMissionCall, modelMissionUsage, participantRequestCorrection, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import type { ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
@@ -1350,6 +1350,8 @@ export class ParticipantMissionHost {
         : { status: 'not_confirmed', operation_id: originalId, error: wireError(error),
             owner_read: { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: originalId } } },
             meaning: 'Recover the exact original owner operation before repeating an effect. This response is not proof of noncommit.' }
+      const correction = call.tool === 'rh_mission' ? participantRequestCorrection(error, argumentsObject, this.missionProjection(execution.role)) : null
+      if (correction) response.correction = correction
       if (admittedRequestDigest !== null && !responseRecorded) {
         try { await this.operations.complete(originalId, binding, originalRequest, response, false) }
         catch { response.response_custody = 'unconfirmed' }

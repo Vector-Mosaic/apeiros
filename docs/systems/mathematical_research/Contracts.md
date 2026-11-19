@@ -160,6 +160,11 @@ receipt are not proof of failure. Partial synthesis consequences retain their
 own outcomes, while an atomic Evidence–Context publication cannot become
 successful independent Evidence merely because its paired update failed.
 
+When the scientific request validator identifies an invalid shape, the
+participant also receives the targeted usage call and, for a recognized input
+location, the field constraints from its published guide. The original
+operation read remains the source for any effects already committed.
+
 `execute_participant_research_read` uses the shared scientific reader and
 returns `mathematical_research.participant_research_read_result.v1`: Mission,
 participant, execution and native-thread identities, mode, project-commit cut

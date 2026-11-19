@@ -1723,6 +1723,57 @@ export function modelMissionUsage(
   }
 }
 
+function schemaBranches(schema: unknown): JsonObject[] {
+  if (!isRecord(schema)) return []
+  const branches = [schema.oneOf, schema.anyOf, schema.allOf]
+    .flatMap(value => Array.isArray(value) ? value.flatMap(schemaBranches) : [])
+  return [schema, ...branches]
+}
+
+/** Only the installed participant guide supplies field names and constraints.
+ * An owner error's message, arbitrary object keys and process diagnostics can
+ * contain private material. None of them are needed to correct a request. */
+export function participantRequestCorrection(
+  error: unknown, request: JsonObject, projection: MissionHostConfig['missionModelProjection'],
+): JsonObject | null {
+  const operation = request.operation
+  if (!(error instanceof MissionBridgeError) || typeof operation !== 'string' ||
+      !Object.hasOwn(projection.operationGuides, operation)) return null
+  const issue = error.ownerErrors.find(value => isRecord(value) && value.code === 'mission_operation_request_invalid')
+  if (!isRecord(issue)) return null
+  const correction: JsonObject = { usage_call: { tool: 'rh_mission', arguments: { operation: 'usage', input: { for_operation: operation } } } }
+  if (typeof issue.location !== 'string' || !/^\$\.input(?:\.[a-z][a-z0-9_]*|\[(?:0|[1-9][0-9]{0,9})\])*$/.test(issue.location)) return correction
+
+  let schemas = schemaBranches(projection.operationGuides[operation]!.input_schema)
+  let submitted = request.input
+  let location = '$.input'
+  for (const [segment, key, index] of issue.location.slice(location.length).matchAll(/\.([a-z][a-z0-9_]*)|\[([0-9]+)\]/g)) {
+    if (key !== undefined) {
+      schemas = schemas.flatMap(schema => isRecord(schema.properties) && Object.hasOwn(schema.properties, key)
+        ? schemaBranches(schema.properties[key]) : [])
+      submitted = isRecord(submitted) && Object.hasOwn(submitted, key) ? submitted[key] : undefined
+    } else {
+      if (!Array.isArray(submitted) || Number(index) >= submitted.length) break
+      schemas = schemas.flatMap(schema => schemaBranches(schema.items))
+      submitted = submitted[Number(index)]
+    }
+    if (!schemas.length) break
+    location += segment
+  }
+  if (location !== issue.location) return { ...correction, enclosing_location: location }
+  const fields = ['type', 'enum', 'const', 'pattern', 'description', 'required', 'minimum', 'minLength', 'minItems', 'maxItems', 'uniqueItems', 'minProperties']
+  const constraints = new Map<string, JsonObject>()
+  for (const schema of schemas) {
+    const field = Object.fromEntries(fields.filter(key => Object.hasOwn(schema, key)).map(key => [key, schema[key]]))
+    if (isRecord(submitted) && Array.isArray(field.required)) {
+      const missing = field.required.filter(key => typeof key === 'string' && !Object.hasOwn(submitted, key))
+      if (missing.length) field.missing_required_fields = missing
+    }
+    if (Object.keys(field).length) constraints.set(JSON.stringify(field), field)
+  }
+  return { ...correction, location, field_constraints: [...constraints.values()] }
+}
+
 function bridgeHasOwnerCode(error: unknown, expectedCode: string): boolean {
   if (!(error instanceof MissionBridgeError)) {
     return false

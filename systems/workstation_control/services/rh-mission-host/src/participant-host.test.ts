@@ -1340,6 +1340,47 @@ test('participant scientific usage serves exact owner guides without dispatching
   } finally { controller.abort(); await running?.catch(() => undefined); await h.cleanup() }
 })
 
+test('participant shape failures identify published fields and preserve original effect recovery', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.add('root', 'mission.role1', 'role1')
+  const guide = h.config.missionModelProjection.operationGuides.interpret_material!
+  guide.input_schema = { oneOf: [{ properties: {
+    capture_scopes: { type: 'array', items: { type: 'object', required: ['coverage'] } },
+    limitations: { type: 'array' },
+  } }] }
+  let location = '$.input.capture_scopes[0]'
+  h.bridge.executeParticipantSemanticOperation = async () => {
+    throw new MissionBridgeError('private provider detail', 1, [{ code: 'mission_operation_request_invalid',
+      location, message: 'private input value' }])
+  }
+  const owner = h.host as unknown as { tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+  const context = { signal: new AbortController().signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root',
+    parentThreadId: null, depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null,
+    executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+  const call = (tool: string, callId: string, args: JsonObject) => owner.tool('root',
+    { threadId: 'thread-root', turnId: 'turn', callId, tool, namespace: null, arguments: args }, context)
+  const args = { operation: 'interpret_material', input: { capture_scopes: [{}], limitations: 'private value' } }
+  const first = await call('rh_mission', 'bad-item', args)
+  assert.equal(first.success, false)
+  const failed = JSON.parse(first.contentItems[0]!.text)
+  assert.equal(failed.status, 'not_confirmed')
+  assert.deepEqual(failed.correction, { usage_call: { tool: 'rh_mission', arguments: { operation: 'usage', input: { for_operation: 'interpret_material' } } },
+    location, field_constraints: [{ type: 'object', required: ['coverage'], missing_required_fields: ['coverage'] }] })
+  assert.doesNotMatch(first.contentItems[0]!.text, /private/)
+  const recovered = await call(failed.owner_read.tool, 'recover', failed.owner_read.arguments)
+  const original = JSON.parse(recovered.contentItems[0]!.text)
+  assert.deepEqual(original.original_response, failed)
+  assert.equal(original.state, 'effects_recorded')
+  location = '$.input.limitations'
+  const scalar = await call('rh_mission', 'bad-type', args)
+  assert.deepEqual(JSON.parse(scalar.contentItems[0]!.text).correction.field_constraints, [{ type: 'array' }])
+  location = '$.input.private'
+  const hidden = await call('rh_mission', 'unknown-field', args)
+  assert.doesNotMatch(hidden.contentItems[0]!.text, /private/)
+  assert.equal(JSON.parse(hidden.contentItems[0]!.text).correction.enclosing_location, '$.input')
+})
+
 test('participant read failures retain safe owner codes without inventing a mutating receipt or leaking diagnostics', async () => {
   const h = await harness()
   const controller = new AbortController()

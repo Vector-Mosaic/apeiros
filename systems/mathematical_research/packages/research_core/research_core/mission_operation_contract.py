@@ -482,6 +482,16 @@ _SCIENTIFIC_CONTINUATION = _closed({
     "updates": _scientific_updates_schema(paired=True),
     "exposure_required": _array(_SCIENTIFIC_EXPOSURE, nonempty=True),
 })
+_EVIDENCE_PUBLICATION_PAIR = (
+    "Supply scientific_continuation and expected_head together for atomic Evidence and Context "
+    "publication. Omit both fields for standalone Evidence."
+)
+_EVIDENCE_PUBLICATION_FIELDS = {
+    "expected_head": {**_nullable(_closed({
+        **_EXACT_OWNER_REFERENCE["properties"], "kind": {"const": "evidence"},
+    })), "description": _EVIDENCE_PUBLICATION_PAIR},
+    "scientific_continuation": {**_SCIENTIFIC_CONTINUATION, "description": _EVIDENCE_PUBLICATION_PAIR},
+}
 _REF = _closed({"id": _CURRENT_OWNER_RECORD_ID, "why": _TEXT})
 _DEPENDENCY = _closed(
     {
@@ -796,10 +806,7 @@ _EVIDENCE_CONSEQUENCE = _closed(
         "limitations": _TEXTS,
         "non_inferences": _array(_TEXT, nonempty=True),
         "decision_consequence": _TEXT,
-        "expected_head": _nullable(_closed({
-            **_EXACT_OWNER_REFERENCE["properties"], "kind": {"const": "evidence"},
-        })),
-        "scientific_continuation": _SCIENTIFIC_CONTINUATION,
+        **_EVIDENCE_PUBLICATION_FIELDS,
     },
     required=(
         "kind",
@@ -1125,10 +1132,7 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
                     ),
                     "limitations": _TEXTS,
                     "significance": _TEXT,
-                    "expected_head": _nullable(_closed({
-                        **_EXACT_OWNER_REFERENCE["properties"], "kind": {"const": "evidence"},
-                    })),
-                    "scientific_continuation": _SCIENTIFIC_CONTINUATION,
+                    **_EVIDENCE_PUBLICATION_FIELDS,
                 },
                 required=("evidence_id", "capture_scopes", "interpretation", "scope",
                           "strength", "limitations", "significance"),
@@ -3706,6 +3710,14 @@ def _validate_required_exposure_identity_input(group: Any, location: str) -> Non
             )
 
 
+def _validate_evidence_publication_pair(value: Mapping[str, Any], location: str) -> None:
+    if ("scientific_continuation" in value) != ("expected_head" in value):
+        missing = "expected_head" if "scientific_continuation" in value else "scientific_continuation"
+        raise MissionOperationContractError(
+            "mission_operation_request_invalid", f"{location}.{missing}", _EVIDENCE_PUBLICATION_PAIR,
+        )
+
+
 def validate_evidence_consequence_input(value: Mapping[str, Any]) -> Mapping[str, Any]:
     """Validate one Evidence consequence inside the independent sibling loop."""
     request = {"operation": SYNTHESIZE, "input": {"consequences": [value]}}
@@ -3722,11 +3734,7 @@ def validate_evidence_consequence_input(value: Mapping[str, Any]) -> Mapping[str
     violations = _schema_violations(value, schema, schema, "$.consequence")
     if violations:
         raise MissionOperationContractError("mission_operation_request_invalid", *violations[0])
-    if ("scientific_continuation" in value) != ("expected_head" in value):
-        raise MissionOperationContractError(
-            "mission_operation_request_invalid", "$.consequence",
-            "scientific_continuation and its exact expected_head must be supplied together",
-        )
+    _validate_evidence_publication_pair(value, "$.consequence")
     return deep_freeze(deep_thaw(value))
 
 
@@ -3797,12 +3805,7 @@ def _validate_semantic_request(
             "mission_operation_request_invalid", location, message
         )
     if operation == INTERPRET_MATERIAL:
-        semantic_input = value["input"]
-        if ("scientific_continuation" in semantic_input) != ("expected_head" in semantic_input):
-            raise MissionOperationContractError(
-                "mission_operation_request_invalid", "$.input",
-                "scientific_continuation and its exact expected_head must be supplied together",
-            )
+        _validate_evidence_publication_pair(value["input"], "$.input")
     return deep_freeze(deep_thaw(value))
 
 

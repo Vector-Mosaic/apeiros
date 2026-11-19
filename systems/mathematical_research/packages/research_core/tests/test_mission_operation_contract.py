@@ -281,6 +281,17 @@ class MissionOperationContractTests(unittest.TestCase):
                                            "payload_sha256": "d" * 64}
         paired = _request(INTERPRET_MATERIAL, evidence_input)
         self.assertEqual(deep_thaw(validate_semantic_request(paired)), paired)
+        publication_input = project_model_usage(for_operation=INTERPRET_MATERIAL)["input_schema"]["oneOf"][0]
+        for missing in ("expected_head", "scientific_continuation"):
+            half = deep_thaw(paired)
+            half["input"]["expected_head"] = None
+            del half["input"][missing]
+            with self.subTest(missing=missing), self.assertRaises(MissionOperationContractError) as caught:
+                validate_semantic_request(half)
+            self.assertEqual(caught.exception.code, "mission_operation_request_invalid")
+            self.assertEqual(caught.exception.location, f"$.input.{missing}")
+            self.assertEqual(caught.exception.message, publication_input["properties"][missing]["description"])
+            self.assertIn("Omit both fields for standalone Evidence", caught.exception.message)
         malformed_exposure = deep_thaw(paired)
         malformed_exposure["input"]["scientific_continuation"]["exposure_required"][0]["context_id"] = "context:mission-science"
         with self.assertRaises(MissionOperationContractError) as caught:
