@@ -870,11 +870,7 @@ impl Engine {
         let count = match indexed_scope_count {
             Some(count) => Some(count),
             None if selection.matching == "text" => None,
-            None => {
-                let mut args = selection.args.clone();
-                args.push(selection.snapshot.into());
-                Some(self.db.scalar(&format!("SELECT COUNT(*) FROM passages p JOIN sources s ON s.record_id=p.record_id WHERE ({}) AND {}", selection.predicate, crate::source_fidelity::ELIGIBLE_AT_SNAPSHOT), &args)?)
-            }
+            None => Some(self.search_cache.sources(self, &selection)?.0.indexed),
         };
         let coverage = self.scoped_coverage(request, selection.snapshot)?;
         timings["coverage_seconds"] = json!(coverage_started.elapsed().as_secs_f64());

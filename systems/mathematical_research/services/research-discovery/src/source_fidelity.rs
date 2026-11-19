@@ -19,8 +19,10 @@ pub(crate) const ELIGIBLE_AT_SNAPSHOT: &str = "NOT EXISTS (SELECT 1 FROM source_
 /// Matching copies of an exact defective representation are excluded, while a
 /// corrected body and valid sibling passages retain independent eligibility.
 pub(crate) fn excluded_passage_ids(db: &Db, snapshot: i64) -> Result<HashSet<i64>> {
+    // SQLite preserves CROSS JOIN order. Start with the sparse notices and
+    // point-read matching representations, even on indexes without ANALYZE.
     db.rows(
-        "SELECT p.id FROM source_passage_fidelity sf JOIN sources s ON s.source_id=sf.source_id JOIN passages p ON p.record_id=s.record_id AND p.passage_id=sf.passage_id AND p.text_sha256=sf.text_sha256 WHERE sf.generation=(SELECT MAX(st.generation) FROM source_state st WHERE st.source_id=sf.source_id AND st.generation<=?) AND s.generation<=?",
+        "SELECT p.id FROM source_passage_fidelity sf CROSS JOIN sources s ON s.source_id=sf.source_id CROSS JOIN passages p ON p.record_id=s.record_id AND p.passage_id=sf.passage_id AND p.text_sha256=sf.text_sha256 WHERE sf.generation=(SELECT MAX(st.generation) FROM source_state st WHERE st.source_id=sf.source_id AND st.generation<=?) AND s.generation<=?",
         &[snapshot.into(), snapshot.into()],
     )?.iter().map(|row| row[0].integer()).collect()
 }

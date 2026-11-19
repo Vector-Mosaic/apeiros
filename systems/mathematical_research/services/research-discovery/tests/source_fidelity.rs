@@ -88,6 +88,15 @@ fn exact_defect_suppresses_discovery_not_siblings_or_historical_reads() {
                 "{method}: {result}"
             );
             assert_eq!(result["items"][0]["passage"]["passage_id"], "statement-1");
+            if method != "text" {
+                // Current notices constrain delivery even when the pinned
+                // generation still counted both representations as eligible.
+                let expected = if snapshot.is_some() { 2 } else { 1 };
+                assert_eq!(
+                    result["coverage"]["indexed_passages_in_selected_scope"],
+                    expected
+                );
+            }
         }
     }
     let handle = format!("rd1:{}:slogan-1", original["record_id"].as_str().unwrap());
@@ -146,6 +155,19 @@ fn mismatched_notice_cannot_change_state_or_exclude_other_sources() {
         0
     );
     state(&mut engine, "paper", json!([notice(&original)]));
+    for (source_id, expected) in [("other", 2), ("paper", 1), ("absent", 0)] {
+        let page = engine
+            .execute(json!({
+                "operation":"search","matching":"literal","query":"no such passage",
+                "corpora":["external"],"source_ids":[source_id]
+            }))
+            .unwrap();
+        assert!(page["items"].as_array().unwrap().is_empty());
+        assert_eq!(
+            page["coverage"]["indexed_passages_in_selected_scope"],
+            expected
+        );
+    }
     let result = search(&mut engine, "text", None);
     assert!(
         result["items"]
