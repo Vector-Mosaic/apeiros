@@ -60,6 +60,17 @@ struct Workflow {
     independent_successor: Option<Value>,
 }
 
+impl Workflow {
+    fn needs_release_observation(&self) -> bool {
+        matches!(self.state.as_str(), "awaiting_native_release" | "failed")
+            && self.effect_started
+            && !self.processes_stopped
+            && !self.resources_released
+            && self.resume.is_none()
+            && self.independent_successor.is_none()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
@@ -302,8 +313,13 @@ impl Lifecycle {
                     && w.independent_successor.is_none()
             });
         let pressure = workflow.map(|w| {
+            let phase = if w.state == "awaiting_native_release" {
+                "saving"
+            } else {
+                &w.state
+            };
             json!({"request_id":w.request_id,"origin":"capacity_pressure",
-            "state":w.state,"effect_started":w.effect_started,"retry_eligible":false,
+            "state":phase,"effect_started":w.effect_started,"retry_eligible":false,
             "processes_stopped":w.processes_stopped,"resources_released":w.resources_released,
             "fresh_checkpoint":null,"continuation_preserved":w.resources_released,
             "continuation_ref":w.continuation_ref,
@@ -472,14 +488,28 @@ impl Lifecycle {
         }
         Ok(())
     }
-    fn release(&self, shared: &Shared, id: &str) -> Result<()> {
+    fn release(&self, shared: &Shared, id: &str, observe_only: bool) -> Result<()> {
         let mut runtime = shared.runtime.lock().map_err(|_| unavailable())?;
         if STOP.load(Ordering::Relaxed) {
             return Err(interrupted());
         }
+        let accepted = self
+            .state
+            .lock()
+            .map_err(|_| unavailable())?
+            .workflows
+            .get(id)
+            .ok_or_else(|| failure("Accepted pressure release missing"))?
+            .binding
+            .clone();
         let original = self
             .lifetime(Some(id))?
             .ok_or_else(|| failure("Original lifetime missing before release"))?;
+        if !embedding_capacity::same_lifetime(&accepted, &original) {
+            return Err(failure(
+                "Original lifetime differs from the accepted pressure request",
+            ));
+        }
         if original["phase"] != "released" {
             let current = self.lifetime(None)?;
             if current.as_ref().is_none_or(|v| v["allocation_id"] != id) {
@@ -487,16 +517,35 @@ impl Lifecycle {
                     "Original lifetime is not current; no successor was touched",
                 ));
             }
-            shared.unload(&mut runtime)?;
+            if observe_only {
+                embedding_capacity::finish_exited_pressure_lifetime(
+                    &self.config.capacity_config_path,
+                    &accepted,
+                )
+                .map_err(|message| {
+                    Error::new("embedding_release_reconciliation_unavailable", &message)
+                })?;
+            } else {
+                shared.unload(&mut runtime)?;
+            }
         }
         let binding = self
             .lifetime(Some(id))?
             .ok_or_else(|| failure("Original lifetime missing after release"))?;
         if binding["phase"] != "released" {
-            return Err(failure(
+            return Err(Error::new(
+                "embedding_release_pending",
                 "Original native/capacity release is unconfirmed; pressure fence retained",
             ));
         }
+        if !embedding_capacity::same_lifetime(&accepted, &binding) {
+            return Err(failure(
+                "Published release differs from the accepted pressure request",
+            ));
+        }
+        embedding_capacity::pressure_release_evidence(&self.capacity, &binding).map_err(
+            |message| Error::new("embedding_release_reconciliation_unavailable", &message),
+        )?;
         let mut state = self.state.lock().map_err(|_| unavailable())?;
         let workflow = state.workflows.get_mut(id).unwrap();
         workflow.state = "released".into();
@@ -507,6 +556,7 @@ impl Lifecycle {
             binding["release_ref"].as_str().unwrap_or(""),
             self.capacity.continuation_ref
         ));
+        state.limitation = None;
         self.save(&mut state)
     }
     fn prewarm(&self, shared: &Shared, resume: Option<&str>) -> Result<bool> {
@@ -570,6 +620,7 @@ impl Lifecycle {
         Ok(true)
     }
     pub(super) fn run(&self, shared: &Shared) {
+        let mut next_release_observation = Instant::now();
         while !STOP.load(Ordering::Relaxed) {
             let action = {
                 let Ok(mut state) = self.state.lock() else {
@@ -588,6 +639,10 @@ impl Lifecycle {
                         break;
                     }
                     Some(("release", Some(id)))
+                } else if let Some((id, _)) = state.workflows.iter().find(|(_, w)| {
+                    Instant::now() >= next_release_observation && w.needs_release_observation()
+                }) {
+                    Some(("observe_release", Some(id.clone())))
                 } else if let Some((id, _)) = state.workflows.iter().find(|(_, w)| {
                     w.state == "released"
                         && w.resume
@@ -609,8 +664,11 @@ impl Lifecycle {
             let Some((action, id)) = action else {
                 continue;
             };
-            let result = if action == "release" {
-                self.release(shared, id.as_deref().unwrap())
+            let result = if matches!(action, "release" | "observe_release") {
+                let result =
+                    self.release(shared, id.as_deref().unwrap(), action == "observe_release");
+                next_release_observation = Instant::now() + Duration::from_secs(2);
+                result
             } else {
                 // Capture before admission so resource changes between refusal
                 // and follow cannot be missed by taking a newer cursor.
@@ -629,11 +687,21 @@ impl Lifecycle {
                     break;
                 }
                 if let Ok(mut state) = self.state.lock() {
+                    if action == "observe_release"
+                        && state.limitation.as_deref() == Some(&error.message)
+                    {
+                        continue;
+                    }
                     state.limitation = Some(error.message);
                     if let Some(id) = id {
                         if let Some(workflow) = state.workflows.get_mut(&id) {
                             if action == "release" {
-                                workflow.state = "failed".into();
+                                workflow.state = if error.code == "embedding_release_pending" {
+                                    "awaiting_native_release"
+                                } else {
+                                    "failed"
+                                }
+                                .into();
                             } else if let Some(resume) = &mut workflow.resume {
                                 resume.state = "failed".into();
                             }
@@ -891,7 +959,7 @@ def save(path,value):
 def finish(*args):
  if current:
   value=json.loads((root/(current+'.json')).read_text()); value['phase']='released'; save(root/(current+'.json'),value)
-  save(root/(current+'.release.json'),{'original_runtime':'fixture numerical process exited'})
+  save(root/(current+'.release.json'),{'schema':'rh-embedding-release-v1','allocation_id':current,'unit':current+'.service','observed_unit':{'LoadState':'not-found'},'continuation_ref':'fixture guest keeps exact committed index'})
  sys.exit(0)
 signal.signal(signal.SIGTERM,finish)
 for line in sys.stdin:
@@ -1093,6 +1161,33 @@ print(json.dumps({'ok':True,'data':{'source':source,'cursor':{'source':source,'r
         let observed = life.control(&shared, inspect.clone()).unwrap();
         assert_eq!(observed["resume_eligible"], true);
         assert_eq!(observed["pressure_request"]["continuation_preserved"], true);
+        // A previous worker may have saved failure just before the original
+        // adapter confirmed release. Reopen its durable callback unchanged.
+        let mut legacy: Value =
+            serde_json::from_slice(&fs::read(&lifecycle_config.state_path).unwrap()).unwrap();
+        let old = &mut legacy["workflows"][id];
+        old["state"] = json!("failed");
+        old["processes_stopped"] = json!(false);
+        old["resources_released"] = json!(false);
+        old["continuation_ref"] = Value::Null;
+        old["binding"]
+            .as_object_mut()
+            .unwrap()
+            .remove("configuration_ref");
+        legacy["limitation"] =
+            json!("Original native/capacity release is unconfirmed; pressure fence retained");
+        let mut previous = lifecycle_config.clone();
+        previous.state_path = root.join("prior-failed.json");
+        fs::write(&previous.state_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        fs::set_permissions(&previous.state_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let recovered = Lifecycle::open(&previous).unwrap();
+        assert!(recovered.state.lock().unwrap().workflows[id].needs_release_observation());
+        recovered.release(&shared, id, true).unwrap();
+        let receipt = recovered.control(&shared, inspect.clone()).unwrap();
+        assert_eq!(receipt["pressure_request"], observed["pressure_request"]);
+        assert!(receipt["limitation"].is_null());
+        assert!(receipt["independent_successor"].is_null());
+        assert!(recovered.held());
         let resume = json!({"action":"request_resume","allocation_id":id,"owner_ref":"fixture/stage","request_id":"b".repeat(32),
             "pressure_request_id":"a".repeat(32),"expected_attempt":original["attempt_id"],"expected_control_revision":observed["control_revision"]});
         life.control(&shared, resume).unwrap();
