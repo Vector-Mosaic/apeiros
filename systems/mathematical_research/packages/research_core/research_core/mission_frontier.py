@@ -91,7 +91,7 @@ _MISSION_CONTINUATION = {"continue", "pause", "closeout"}
 _WRITABLE_MISSION_CONTINUATION = {"continue"}
 _FORMAL_REQUEST_PURPOSE = {"targeted_falsification", "targeted_verification"}
 _FORMAL_REQUEST_KEYS = {"purpose", "context_ref"}
-_SELECTED_BET_KEYS = {"bet", "discriminator", "owner_refs"}
+_SELECTED_BET_KEYS = {"bet", "owner_refs"}
 _DEPENDENCY_PREFIX = {
     "mission": "mission",
     "branch": "branch",
@@ -260,17 +260,18 @@ def _selected_bets(values: Any) -> tuple[Mapping[str, Any], ...]:
         label = f"selected_bets[{index}]"
         item = _mapping(raw, label)
         if not _SELECTED_BET_KEYS.issubset(item) or set(item) - (
-            _SELECTED_BET_KEYS | {"formal_request"}
+            _SELECTED_BET_KEYS | {"discriminator", "formal_request"}
         ):
             raise ValueError(f"{label} has the wrong closed shape")
         normalized: dict[str, Any] = {
             "bet": _text(item["bet"], f"{label}.bet"),
-            "discriminator": _text(
-                item["discriminator"], f"{label}.discriminator"
-            ),
             "owner_refs": list(_refs(item["owner_refs"], f"{label}.owner_refs")),
         }
+        if "discriminator" in item:
+            normalized["discriminator"] = _text(item["discriminator"], f"{label}.discriminator")
         if "formal_request" in item:
+            if "discriminator" not in item:
+                raise ValueError(f"{label}.formal_request requires a discriminator")
             request = _mapping(item["formal_request"], f"{label}.formal_request")
             if set(request) != _FORMAL_REQUEST_KEYS:
                 raise ValueError(f"{label}.formal_request has the wrong closed shape")

@@ -1114,7 +1114,12 @@ def _context_store_dependency_heads(
         kind, identity, revision, digest = context_reference_key(reference)
         prefix = owner_prefixes.get(kind)
         if prefix is not None:
-            dependencies[f"{prefix}:{identity}"] = (revision, digest)
+            key = f"{prefix}:{identity}"
+            if dependencies.setdefault(key, (revision, digest)) != (revision, digest):
+                raise ValueError(
+                    f"Context relies on conflicting current revisions of {key}; "
+                    "reread the source and reconcile the material and dependencies."
+                )
     return deep_freeze(dict(sorted(dependencies.items())))
 
 

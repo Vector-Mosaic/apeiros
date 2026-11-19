@@ -24,7 +24,7 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
 
 from research_core import workspace_schema as schema
 from research_core import workspace_store as store
-from research_core.context_revision import issue_context_revision, _context_store_dependency_heads
+from research_core.context_revision import issue_context_revision, read_context_revision, _context_store_dependency_heads
 from research_core.mission_executive import prepare_direct_executive_epoch_failed_before_checkpoint_event
 from research_core.mission_interface import MissionInterface
 from research_core.mission_operation_contract import MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION, project_model_usage
@@ -239,6 +239,138 @@ def organization_store_fixture(testcase, *, maintenance_scopes=(), quiesced=Fals
                      and os.environ.get("RH_NATIVE_INDEX_SHA256"),
                      "requires the Linux staging-admitted native library")
 class WorkspaceOrganizationStoreTests(unittest.TestCase):
+    def _ordinary_context_writer(self):
+        h = organization_store_fixture(self, quiesced=True)
+        interface = MissionInterface.open(h.store.paths.root, h.store.project_id, h.mission_id,
+                                         canonical_snapshot=h.fixture.canonical_snapshot)
+        interface.admit_participant_runtime()
+        h.lease = interface._writer_lease()
+        h.role1 = h.bootstrap()
+        serial = 0
+
+        def save(fields):
+            nonlocal serial
+            serial += 1
+            request = {"schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+                       "operation": "record_context", "input": fields}
+            return interface.execute_participant_semantic_operation(
+                request, binding=h.role1, operation_id=f"context-fixture.edit.{serial}"
+            )
+
+        return h, save
+
+    def test_ordinary_context_edits_preserve_qualifications_and_reject_stale_bases(self):
+        h, save = self._ordinary_context_writer()
+        request = {
+            "context_id": "context:squarefree-fixture", "subject": "Finite squarefree tests.",
+            "question": "Does the bound transfer to actual squarefree integers?",
+            "material": [{"id": "mission:" + h.mission_id, "why": "Original arithmetic target."}],
+        }
+
+        def write(**fields):
+            return save({**request, **fields})
+
+        def stored(revision=None):
+            return read_context_revision(h.store, context_id="squarefree-fixture", revision=revision)
+
+        qualifications = {
+            "known_omissions": ["The long interval is open."],
+            "restricted_uses": ["The witness uses a different binary sequence."],
+            "restrictions": ["Use the original normalization."],
+            "independence": {"purpose": "Compare the derivations.", "temporarily_withheld": [],
+                             "collision_condition": "Reconcile after independent reconstruction."},
+            "dependencies": [{"id": "mission:" + h.mission_id, "change_that_matters": "The target changes.",
+                              "dependent_judgment": "Reconsider the scope of the witness."}],
+        }
+        created = write(**qualifications)
+        self.assertEqual(created["status"], "completed", created)
+        first = stored()
+        source_id = "context:new-comparison"
+        source = save({**request, "context_id": source_id})
+        self.assertEqual(source["status"], "completed", source)
+        new_material = [{"id": source_id, "why": "A new comparison."}]
+        updated = write(base_revision=first.revision, material=new_material)
+        self.assertEqual(updated["status"], "completed", updated)
+        second = stored()
+        self.assertEqual(updated["result"]["revision"], second.revision)
+        for field in ("known_omissions", "restricted_uses", "restrictions", "independence_treatment",
+                      "invalidation_conditions"):
+            self.assertEqual(first.record.document[field], second.record.document[field], field)
+        self.assertIn(first.record.document["owner_source_references"][0],
+                      second.record.document["owner_source_references"])
+        for stale in ({}, {"base_revision": first.revision}):
+            rejected = write(restricted_uses=[], **stale)
+            self.assertNotEqual(rejected["status"], "completed", rejected)
+            self.assertIn("base_revision", rejected["error"]["message"])
+            self.assertEqual(stored().revision, second.revision)
+
+        withdrawn = write(base_revision=second.revision, restricted_uses=[], dependencies=[],
+                          known_omissions=["The revised estimate still leaves a gap."])
+        self.assertEqual(withdrawn["status"], "completed", withdrawn)
+        third = stored().record.document
+        self.assertEqual(list(third["restricted_uses"]), [])
+        self.assertEqual(list(third["invalidation_conditions"]), [])
+        self.assertEqual(list(third["known_omissions"]), ["The revised estimate still leaves a gap."])
+        self.assertEqual(third["restrictions"], first.record.document["restrictions"])
+        self.assertEqual(stored(first.revision).record.document, first.record.document)
+
+    def test_ordinary_context_edit_preserves_advisory_scope_until_withdrawn(self):
+        h, save = self._ordinary_context_writer()
+        request = {"context_id": "context:advisory-fixture", "subject": "Historical comparison.",
+                   "question": "Which older witness applies?",
+                   "material": [{"id": "mission:" + h.mission_id, "why": "Original target."}]}
+        scope = {"assignment_mode": "historical_opportunity_scout", "search_lens": "Signed witnesses.",
+                 "source_families": ["evidence"], "historical_references": [], "untrusted_material_locators": [],
+                 "known_omissions": [], "coverage_limits": ["Only the original sign convention."]}
+        first = save({**request, "historical_advisory": scope})
+        self.assertEqual(first["status"], "completed", first)
+        second = save({**request, "base_revision": first["result"]["revision"]})
+        self.assertEqual(second["status"], "completed", second)
+        record = read_context_revision(h.store, context_id="advisory-fixture")
+        self.assertEqual(second["result"]["revision"], first["result"]["revision"])
+        self.assertEqual(record.revision, second["result"]["revision"])
+        self.assertEqual(list(record.record.document["historical_advisory_scope"]["coverage_limits"]),
+                         scope["coverage_limits"])
+        third = save({**request, "base_revision": record.revision, "historical_advisory": None})
+        self.assertEqual(third["status"], "completed", third)
+        self.assertEqual(read_context_revision(h.store, context_id="advisory-fixture").record.document["schema_version"], 1)
+
+        # Two writers prepare identical new content from one base. The second
+        # request is a distinct operation, and must see the intervening commit.
+        first_edit, concurrent_edit = [
+            h.prepare_context(h.role1, context_id="advisory-fixture", purpose="Revised scope.",
+                              operation_id=operation_id)
+            for operation_id in ("context-fixture.concurrent-first", "context-fixture.concurrent-second")
+        ]
+        accepted = h.commit_prepared_context(first_edit)
+        with self.assertRaisesRegex(store.StaleCommandError, "target head is stale"):
+            h.commit_prepared_context(concurrent_edit)
+        self.assertEqual(read_context_revision(h.store, context_id="advisory-fixture").revision,
+                         accepted.changed_heads[0].revision)
+
+    def test_ordinary_context_edit_cannot_refresh_an_inherited_dependency_implicitly(self):
+        h, write = self._ordinary_context_writer()
+        material = [{"id": "mission:" + h.mission_id, "why": "Fixture scope."}]
+        source = {"context_id": "context:source-fixture", "subject": "Source for an estimate.",
+                  "question": "What bound is known?", "material": material}
+        consumer = {**source, "context_id": "context:consumer-fixture"}
+
+        first = write(source)
+        self.assertEqual(first["status"], "completed", first)
+        dependency = {"id": source["context_id"], "change_that_matters": "A revised bound.",
+                      "dependent_judgment": "The estimate would need reconsideration."}
+        original = write({**consumer, "dependencies": [dependency]})
+        self.assertEqual(original["status"], "completed", original)
+        advanced = write({**source, "base_revision": first["result"]["revision"], "subject": "A revised bound."})
+        self.assertEqual(advanced["status"], "completed", advanced)
+        edit = {**consumer, "base_revision": original["result"]["revision"],
+                "material": [{"id": source["context_id"], "why": "Updated bound."}]}
+        stale = write(edit)
+        self.assertNotEqual(stale["status"], "completed", stale)
+        self.assertIn("conflicting current revisions", stale["error"]["message"])
+        reconciled = write({**edit, "dependencies": [dependency]})
+        self.assertEqual(reconciled["status"], "completed", reconciled)
+
     def test_role1_edits_exact_strategy_without_republishing_other_bets(self):
         h = organization_store_fixture(self, quiesced=True)
         interface = MissionInterface.open(h.store.paths.root, h.store.project_id, h.mission_id,
@@ -275,15 +407,17 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
         orientation = interface.participant_orientation(binding=role1)["scientific_inheritance"]["current_strategy"]
         base = orientation["handle"]
         rows = {row["bet"]: i for i, row in enumerate(orientation["selected_bets"])}
+        exploratory = "Which mixed statistic distinguishes constructions with equal marginals?"
         edited = write("strategy-selective", {"base_strategy": base, "bet_edits": [
             {"remove_at": rows["B"]}, {"at": rows["A"], "set": {"discriminator": "A sharper test."}},
-            {"add": {"bet": "D", "discriminator": "D test."}},
+            {"add": {"bet": exploratory}},
         ]})
         self.assertEqual(edited["status"], "completed", edited)
         updated = head()
         before = {row["bet"]: row for row in initial["payload"]["selected_bets"]}
         after = {row["bet"]: row for row in updated["payload"]["selected_bets"]}
-        self.assertEqual(set(after), {"A", "C", "D"})
+        self.assertEqual(set(after), {"A", "C", exploratory})
+        self.assertNotIn("discriminator", after[exploratory])
         self.assertEqual(after["A"], {**before["A"], "discriminator": "A sharper test."})
         self.assertEqual(after["C"], before["C"])
         for key, value in initial["payload"].items():
@@ -295,9 +429,16 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
         self.assertEqual(original["state"], "effects_recorded")
         self.assertEqual(updated["predecessor_revision"], initial["revision"])
         current = f"strategy:{updated['strategy_id']}@{updated['revision']}"
+        oriented = interface.participant_orientation(binding=role1)["scientific_inheritance"]["current_strategy"]
+        rows_now = {row["bet"]: i for i, row in enumerate(oriented["selected_bets"])}
+        self.assertNotIn("discriminator", oriented["selected_bets"][rows_now[exploratory]])
 
         unsafe_full = {key: value for key, value in full.items() if key != "selected_bets"}
         for operation_id, fields in (
+            ("formal-exploratory", {"base_strategy": current, "bet_edits": [{"at": rows_now[exploratory],
+                "set": {"formal_request": {"purpose": "targeted_verification", "context": context}}}]}),
+            ("clear-formal-test", {"base_strategy": current, "bet_edits": [{"at": rows_now["A"],
+                "set": {"discriminator": None}}]}),
             ("stale", {"base_strategy": base, "bet_edits": [{"remove_at": rows["C"]}]}),
             ("bare", {"base_strategy": current}),
             ("ambiguous", {"base_strategy": current, "bet_edits": [{"at": 0, "set": {"bet": "E"}}, {"remove_at": 0}]}),
@@ -314,13 +455,19 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
         example = deep_thaw(guide["examples"][0]["call"]["input"])
         example["base_strategy"] = current
         index_a = next(i for i, row in enumerate(updated["payload"]["selected_bets"]) if row["bet"] == "A")
-        example["bet_edits"] = [{"at": index_a, "set": {"formal_request": None, "owner_refs": []}}]
+        example["bet_edits"] = [
+            {"at": index_a, "set": {"formal_request": None, "discriminator": None, "owner_refs": []}},
+            {"at": rows_now[exploratory], "set": {"discriminator": "Compare their first mixed moment."}},
+        ]
         cleared = write("strategy-clear-one-formal-request", example)
         self.assertEqual(cleared["status"], "completed", cleared)
         self.assertFalse(cleared["result"]["formal_requests"])
         after_clear = head()
         self.assertEqual(len(after_clear["payload"]["selected_bets"]), 3)
         self.assertFalse(next(row for row in after_clear["payload"]["selected_bets"] if row["bet"] == "A")["owner_refs"])
+        after_formation = {row["bet"]: row for row in after_clear["payload"]["selected_bets"]}
+        self.assertNotIn("discriminator", after_formation["A"])
+        self.assertEqual(after_formation[exploratory]["discriminator"], "Compare their first mixed moment.")
 
         # The loser has already resolved its base and prepared the materialized
         # payload when a different authenticated operation wins the Store CAS.
@@ -339,6 +486,16 @@ class WorkspaceOrganizationStoreTests(unittest.TestCase):
         self.assertEqual(winner_head["revision"], after_clear["revision"] + 1)
         self.assertEqual(winner_head["payload"]["selected_bets"], after_clear["payload"]["selected_bets"])
         self.assertEqual(winner_head["payload"]["integrated_comparison"], "A new comparison.")
+        formed_row = next(i for i, row in enumerate(winner_head["payload"]["selected_bets"]) if row["bet"] == exploratory)
+        targeted = write("strategy-formalize-exploration", {
+            "base_strategy": f"strategy:{winner_head['strategy_id']}@{winner_head['revision']}",
+            "bet_edits": [{"at": formed_row, "set": {"formal_request": {
+                "purpose": "targeted_verification", "context": context,
+            }}}],
+        })
+        self.assertEqual(targeted["status"], "completed", targeted)
+        self.assertEqual([r["discriminator"] for r in targeted["result"]["formal_requests"]],
+                         ["Compare their first mixed moment."])
         unselected = write("strategy-clear-selected-bets", {**unsafe_full, "selected_bets": []})
         self.assertEqual(unselected["status"], "completed", unselected)
         self.assertFalse(head()["payload"]["selected_bets"])

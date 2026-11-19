@@ -61,7 +61,10 @@ changed fields. Use `bet_edits` to change or remove an individual bet by its
 zero-based row in that exact portfolio, or to add a bet. Omitted fields and
 other bets carry forward. If the base has advanced, read the new portfolio
 before deciding whether the change still fits. Use whole-Strategy replacement
-only when you intend to restate the entire current decision.
+only when you intend to restate the entire current decision. An exploratory
+bet can state a question and why it matters even when finding the first
+distinguishing test is the work. Leave `discriminator` out until you know
+the test. A targeted formal request needs the test it will run.
 
 Treat recognition of combined RH-reaching consequences as continuing mathematical
 work. When new or newly understood mathematics plausibly changes what accumulated

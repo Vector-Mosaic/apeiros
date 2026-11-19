@@ -615,7 +615,17 @@ An existing committed receipt retains its unchanged result shape.
 See the [owning detailed contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval).
 
 For legacy `record_context` selection, `context_id` is exactly
-`context:<identity>`. Its material and dependency references are current-only
+`context:<identity>`. Creation omits `base_revision`. To edit, supply the
+revision you read, the subject, question and complete current material.
+Missing, stale or intervening heads reject the edit. Read the current
+revision and reconcile it before retrying. An edit inherits omitted
+`known_omissions`, `restricted_uses`, `restrictions`, `dependencies`,
+`independence` and historical advisory scope. To revise or withdraw
+qualifications, supply the replacement list (`[]` withdraws all entries in
+that list). Explicit `independence: null` restores the ordinary independence
+treatment. Explicit `historical_advisory: null` withdraws the advisory
+scope. Inherited dependencies retain their exact references and remain
+subject to the Store's dependency guards. Material and newly supplied dependency references are current-only
 direct-owner IDs and therefore do
 not accept `kind:identity@revision` retrieval handles. Targeted `usage`
 publishes the relevant grammar and valid examples. Request-shape rejection
@@ -1212,7 +1222,11 @@ and retains omitted fields and their exact owner references. A supplied
 collection replaces its whole field. Instead of replacing `selected_bets`,
 `bet_edits` can add a bet, remove a zero-based row, or set named fields of
 one row. All positions refer to the original base list. A row can be targeted
-once per request. Clearing a bet's `formal_request` takes explicit `null`.
+once per request. An exploratory bet states its question and mathematical
+grounds in `bet`. It can omit `discriminator` until a distinguishing test
+is known. A bet with a `formal_request` requires a nonempty discriminator.
+Explicit `null` in a row edit clears its discriminator or formal request.
+These requirements apply to the complete resulting row after all field edits.
 The resulting complete head uses the existing canonical ordering and must
 still have the selected predecessor when committed. A stale base requires a
 fresh decision. Without `base_strategy`, the original complete-replacement
@@ -1445,6 +1459,16 @@ separate immutable Evidence. A changed claim, relied premise or proof requires
 a new Candidate revision. The admitter is disjoint from both reviewers and
 can act only on the effective Review. The same lineage must survive inactive
 readback, canonical writing and rebind.
+
+Closed `invalidated` triage and final `reject` Evidence remain immutable.
+A researcher may preserve a source-backed rebuttal to a closed objection
+and file a distinct complete-target Candidate linked by `successor_of`
+to the exact earlier revision. The original argument and its
+scientific sources remain identifiable alongside the new rebuttal.
+The successor creates a separate A1 and proceeds through ordinary independent
+triage and Admission. Correcting the objection confers no formal disposition
+on either Candidate. The [participant procedure](Instructions/Restricted_Review.md#after-a-complete-target-candidate-was-closed)
+gives the source and operation details.
 
 One different direct-child Admission Decision binds the exact Case, Candidate,
 and relied review and preserves `reject` or `authorize_exact_delta` plus its

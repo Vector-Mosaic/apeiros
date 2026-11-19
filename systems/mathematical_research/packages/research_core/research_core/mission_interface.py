@@ -5315,13 +5315,22 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                 except StaleCommandError:
                     expected_revision = None
                     expected_digest = None
+                    base_document = {}
                 else:
-                    if prior.record.document.get("schema_version") == 3:
+                    base_document = prior.record.document
+                    if base_document["mission_id"] != authority.mission_id:
+                        raise ValueError("Context belongs to a different Mission")
+                    if base_document["schema_version"] == 3:
                         raise ValueError("legacy record_context cannot replace a scientific Context; use mode scientific")
                     expected_revision = prior.revision
                     expected_digest = prior.payload_digest
+                if semantic_input.get("base_revision") != expected_revision:
+                    raise ValueError(
+                        "Context base_revision differs from the current head. Read the current "
+                        "Context and reconcile the edit; omit base_revision only for creation."
+                    )
 
-                independence = semantic_input.get("independence")
+                independence = semantic_input.get("independence", base_document.get("independence_treatment"))
                 if independence is None:
                     independence = {
                         "treatment": (
@@ -5329,6 +5338,24 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                             "independence treatment claimed"
                         )
                     }
+                if "dependencies" not in semantic_input and base_document:
+                    invalidations = base_document["invalidation_conditions"]
+                    dependency_keys = {canonical_json_bytes(item["reference"]) for item in invalidations}
+                    for source in base_document["owner_source_references"]:
+                        key = canonical_json_bytes(source["reference"])
+                        if key in dependency_keys:
+                            owner_sources_by_reference.setdefault(key, source)
+                else:
+                    invalidations = [
+                        {
+                            "reference": reference,
+                            "condition": (
+                                "Change that matters: " + item["change_that_matters"]
+                                + " Dependent judgment: " + item["dependent_judgment"]
+                            ),
+                        }
+                        for item, reference in zip(context_dependencies, dependency_references)
+                    ]
                 common_context = {
                     "authority": authority,
                     "context_id": context_id,
@@ -5341,27 +5368,22 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                     "owner_source_references": list(
                         owner_sources_by_reference.values()
                     ),
-                    "known_omissions": semantic_input.get("known_omissions", ()),
-                    "restricted_uses": semantic_input.get("restricted_uses", ()),
+                    **{
+                        field: semantic_input.get(field, base_document.get(field, ()))
+                        for field in ("known_omissions", "restricted_uses", "restrictions")
+                    },
                     "independence_treatment": independence,
-                    "restrictions": semantic_input.get("restrictions", ()),
-                    "invalidation_conditions": [
-                        {
-                            "reference": reference,
-                            "condition": (
-                                "Change that matters: "
-                                + str(item["change_that_matters"])
-                                + " Dependent judgment: "
-                                + str(item["dependent_judgment"])
-                            ),
-                        }
-                        for item, reference in zip(
-                            context_dependencies, dependency_references
-                        )
-                    ],
+                    "invalidation_conditions": invalidations,
                 }
                 historical_advisory = semantic_input.get("historical_advisory")
-                if historical_advisory is None:
+                if "historical_advisory" not in semantic_input and base_document.get("schema_version") == 2:
+                    context = issue_context_revision_v2(
+                        **common_context,
+                        immutable_historical_references=base_document["immutable_historical_references"],
+                        untrusted_material_locators=base_document["untrusted_material_locators"],
+                        historical_advisory_scope=base_document["historical_advisory_scope"],
+                    )
+                elif historical_advisory is None:
                     context = issue_context_revision(**common_context)
                 else:
                     immutable_historical_references = []
@@ -5406,7 +5428,7 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                             ],
                         },
                     )
-                commit_context_revision(
+                outcome = commit_context_revision(
                     self._store,
                     authority=authority,
                     record=context,
@@ -5425,14 +5447,11 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                         )
                     ).hexdigest(),
                 )
-                persisted = read_context_revision(
-                    self._store, context_id=context_id
-                )
                 return _semantic_result(
                     operation,
                     result={
                         "record_id": self._record_id("context", context_id),
-                        "revision": persisted.revision,
+                        "revision": outcome.changed_heads[0].revision if outcome.changed_heads else expected_revision,
                         "semantic_summary": str(semantic_input["subject"]),
                     },
                 )
@@ -6312,8 +6331,9 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                     else:
                         changes = edit["set"]
                         bets[index].update(with_refs([changes], partial=True)[0])
-                        if "formal_request" in changes and changes["formal_request"] is None:
-                            bets[index].pop("formal_request", None)
+                        for optional in ("formal_request", "discriminator"):
+                            if optional in changes and changes[optional] is None:
+                                bets[index].pop(optional, None)
                 fields["selected_bets"] = [bet for bet in bets if bet is not None] + additions
 
         prepared = strategy_preparer(

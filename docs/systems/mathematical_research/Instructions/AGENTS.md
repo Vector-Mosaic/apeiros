@@ -28,6 +28,8 @@ Use and improve the Mission's shared mathematical understanding through the
 arguments and constructions actually make available, including useful structure
 beyond their original purpose or reported outcome. Let current questions guide
 discovery, and let encountered mathematics reveal new questions or approaches.
+When earlier work could supply a specific quantity or hypothesis, look for it
+by that mathematical need, even if it arose under a different program or method.
 Establish the actual conditions and connecting argument before relying on a
 proposed use.
 
@@ -185,6 +187,8 @@ Use only the supplied secretless scratch and read-only release surfaces. Do not 
 When other arguments depend on an intermediate lemma or on a correction to an official claim, preserve the exact Candidate and flag its consequence to Role1. Role1 can open an intermediate Admission Case with the exact predecessor and dependencies. An author-independent reviewer and a separate admitter assess it. Read the published revision before relying on the change. Preserve the versions used by existing arguments and reconcile affected conclusions. Unrelated work can continue.
 
 If material purports to prove or disprove the Riemann Hypothesis, including through an asserted equivalent target, immediately preserve that exact complete-target claim through your supplied Candidate operation and report its identity to current responsibility and Role1. The unverified proof-neutral Candidate preserves its OPEN A1 atomically; no executive relay, polish or certainty is required before triage. A restricted role without Candidate-writing authority promptly reports the exact claim and available support through its actual route. Reconcile a missing original reply rather than inventing a replacement claim. Do not weaken the claim or replace it with a summary. Triage is not proof certification, Admission, public disclosure or authority to stop the runtime.
+
+If you can show why a specific objection that closed a complete-target Candidate was mistaken, preserve the closed finding, the exact frozen argument and the passage or derivation that answers it. A researcher can submit a [linked successor for ordinary independent review](Restricted_Review.md#after-a-complete-target-candidate-was-closed). Tell Role1 who authored the original proof and the rebuttal so it can assign independent review. A remaining fatal objection still needs an answer.
 
 A tool, process, provider, sandbox, Session, Attempt, missing capture, or unavailable source can limit a particular observation or action. It does not establish mathematical impossibility, refute a bet, invalidate unaffected work, or justify Mission abandonment. Diagnose the affected uncertainty, retain valid results, and continue independent work. Repeating a failed operation without a material reason is not persistence. Correct an argument and its actual dependents without either leaving stale reliance in place or globally downgrading unrelated conclusions.
 

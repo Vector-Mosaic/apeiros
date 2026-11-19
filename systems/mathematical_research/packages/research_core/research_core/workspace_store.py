@@ -41411,7 +41411,14 @@ class WorkspaceStore:
                             raise WorkspaceIntegrityError(
                                 "successor direct-owner target differs from its write identity"
                             )
-                        if actual_payload_digest == payload.sha256:
+                        same_payload = actual_payload_digest == payload.sha256
+                        if (not same_payload or successor_source.command_kind == "commit_context_revision") and (
+                            actual_revision, actual_payload_digest
+                        ) != (
+                            successor_source.expected_target_revision, successor_source.expected_target_payload_digest
+                        ):
+                            raise StaleCommandError(f"{write.object_id.key} target head is stale")
+                        if same_payload:
                             if (
                                 successor_source.command_kind
                                 == "commit_formal_session_revision"
@@ -41448,16 +41455,6 @@ class WorkspaceStore:
                                 )
                             successor_semantic_noop = True
                             continue
-                        if (
-                            actual_revision,
-                            actual_payload_digest,
-                        ) != (
-                            successor_source.expected_target_revision,
-                            successor_source.expected_target_payload_digest,
-                        ):
-                            raise StaleCommandError(
-                                f"{write.object_id.key} target head is stale"
-                            )
                         if (
                             successor_source.command_kind
                             == "commit_formal_session_revision"

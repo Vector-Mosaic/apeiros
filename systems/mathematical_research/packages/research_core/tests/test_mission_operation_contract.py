@@ -1638,6 +1638,13 @@ class MissionOperationContractTests(unittest.TestCase):
             ),
             _request(RECORD_STRATEGY, without_formal_request),
         )
+        exploratory = json.loads(json.dumps(without_formal_request))
+        del exploratory["selected_bets"][0]["discriminator"]
+        request = _request(RECORD_STRATEGY, exploratory)
+        self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
+        exploratory["selected_bets"][0]["formal_request"] = semantic_input["selected_bets"][0]["formal_request"]
+        with self.assertRaises(MissionOperationContractError):
+            validate_semantic_request(_request(RECORD_STRATEGY, exploratory))
         for invalid_request in (
             {
                 "purpose": "open_ended_research",

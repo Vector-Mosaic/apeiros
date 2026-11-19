@@ -693,15 +693,16 @@ _FORMAL_REQUEST = _closed(
         "context": _CONTEXT_SELECTOR,
     }
 )
-_SELECTED_BET = _closed(
-    {
-        "bet": _TEXT,
+_SELECTED_BET = {
+    **_closed({
+        "bet": {**_TEXT, "description": "State the mathematical inquiry and why pursuing it matters."},
         "discriminator": _TEXT,
         "owner_refs": _array(_OWNER_SELECTOR),
         "formal_request": _FORMAL_REQUEST,
-    },
-    required=("bet", "discriminator"),
-)
+    }, required=("bet",)),
+    "if": {"required": ["formal_request"]},
+    "then": {"required": ["discriminator"]},
+}
 _BRANCH_ATTENTION = _closed(
     {
         "branch": _BRANCH_SELECTOR,
@@ -753,7 +754,11 @@ _BET_INDEX = {
     "description": "Zero-based row in the selected_bets of the exact base_strategy, before any edits.",
 }
 _BET_CHANGE = {
-    **_closed({**_SELECTED_BET["properties"], "formal_request": _nullable(_FORMAL_REQUEST)}, required=()),
+    **_closed({
+        **_SELECTED_BET["properties"],
+        "discriminator": _nullable(_TEXT),
+        "formal_request": _nullable(_FORMAL_REQUEST),
+    }, required=()),
     "minProperties": 1,
 }
 _STRATEGY_INPUT = {
@@ -1054,6 +1059,10 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     RECORD_CONTEXT: {"oneOf": [_SCIENTIFIC_CONTEXT_INPUT, _closed(
         {
             "context_id": _CONTEXT_RECORD_ID,
+            "base_revision": {
+                "type": "integer", "minimum": 1,
+                "description": "For edits, the revision of this Context you read. Omit only when creating it.",
+            },
             "subject": _TEXT,
             "question": _TEXT,
             "material": _array(_REF, nonempty=True),
@@ -1062,7 +1071,7 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
             "restrictions": _TEXTS,
             "dependencies": _array(_DEPENDENCY),
             "independence": _nullable(_INDEPENDENCE),
-            "historical_advisory": _closed(
+            "historical_advisory": _nullable(_closed(
                 {
                     "assignment_mode": _enum(*HISTORICAL_ASSIGNMENT_MODES),
                     "search_lens": _TEXT,
@@ -1090,7 +1099,7 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
                     "known_omissions": _TEXTS,
                     "coverage_limits": _TEXTS,
                 }
-            ),
+            )),
         },
         required=("context_id", "subject", "question", "material"),
     )]},
@@ -1211,6 +1220,15 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
                         "dependent_judgment": "The Context question must then be reconsidered.",
                     }
                 ],
+            },
+        },
+        {
+            "label": "Edit the Context read at revision 3, retaining its omitted qualifications and dependencies",
+            "input": {
+                "context_id": "context:shared-research-question", "base_revision": 3,
+                "subject": "The obstruction under the corrected normalization.",
+                "question": "Which bound still applies to the original sequence?",
+                "material": [{"id": "evidence:current-obstruction", "why": "It proves the bound under this normalization."}],
             },
         },
     ),
@@ -1334,11 +1352,19 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
     ),
     RECORD_STRATEGY: (
         {
-            "label": "Edit the discriminator of one current bet. Copy the actual handle and zero-based row from orient.",
+            "label": "Set the distinguishing test once known. Copy the actual handle and zero-based row from orient.",
             "input": {
                 "mission_continuation": "continue",
                 "base_strategy": "strategy:mission-wide@7",
                 "bet_edits": [{"at": 0, "set": {"discriminator": "Test the identity for the full stated domain."}}],
+            },
+        },
+        {
+            "label": "Add a grounded exploratory bet while its distinguishing test is still open.",
+            "input": {
+                "mission_continuation": "continue",
+                "base_strategy": "strategy:mission-wide@7",
+                "bet_edits": [{"add": {"bet": "Which joint statistic distinguishes the two constructions? Their marginal moments agree."}}],
             },
         },
         {
@@ -2262,7 +2288,11 @@ _OPERATIONS = (
         (
             "Record consequential Context relevance, limits, and dependencies. One "
             "question-shaped Context may ground several workers; exploratory work "
-            "needs Context only if it becomes relied on. Scientific mode applies named "
+            "needs Context only if it becomes relied on. To edit an ordinary Context, supply "
+            "its observed base_revision, subject, question and complete material. Omitted "
+            "qualification lists, independence, dependencies and advisory scope carry forward. "
+            "Supply a list to replace it, including [] to clear it. On a stale edit, reread "
+            "and reconcile. Scientific mode applies named "
             "create/patch updates against exact heads; unmentioned treatments survive. "
             "Explicit exposure_required guarantees only those post-publication root/deeper "
             "treatments. Exact source roles, selected Context treatments and qualifications "
@@ -2377,7 +2407,9 @@ _OPERATIONS = (
             "supply base_strategy from orient and only the fields to change. Named fields "
             "replace their full value; bet_edits can instead add a bet, remove a base row, "
             "or set just the named fields on a base row. An explicit [] clears a collection "
-            "and null removes an edited bet's formal_request. After stale-base rejection "
+            "and null removes an edited bet's formal_request or discriminator. For an exploratory "
+            "bet, state its question and mathematical grounds. Omit the discriminator until "
+            "you can name a distinguishing test. A formal request requires that test. After stale-base rejection "
             "reread and reconsider. Without base_strategy this is a whole-Strategy replacement: "
             "omitted collections are cleared. Explicitly supply selected_bets when replacing a live portfolio. When owner "
             "material changes the decision, cite the exact relied-on owners through "
