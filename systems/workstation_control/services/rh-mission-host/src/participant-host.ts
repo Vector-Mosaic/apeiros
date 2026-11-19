@@ -17,7 +17,7 @@ import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } fr
 import { MissionBridgeError } from './mission-bridge.js'
 import { missionLaunchContract, modelMissionCall, modelMissionUsage, participantRequestCorrection, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
-import type { ParticipantInputOpportunity } from './participant-communications.js'
+import { participantMessageId, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { deliverCurrentMissionPurpose, deliverParticipantRuntimePolicy } from './participant-runtime-policy.js'
@@ -161,6 +161,15 @@ function participantFailureLocations(error: unknown): JsonObject[] {
     }
     return locations
   } catch { return [] }
+}
+
+function originalEffectRecovery(tool: string, request: JsonObject, binding: ParticipantBinding, originalId: string): JsonObject {
+  if (tool === 'rh_mission_message' && request.operation === 'send' && typeof request.operation_id === 'string') {
+    return { owner_read: { tool: 'rh_mission_message', arguments: { operation: 'read', message_id: participantMessageId(binding, request.operation_id) } },
+      meaning: 'Read the original correspondence and compare its contents and delivery state. If a send is still warranted, replay the same message operation_id, target and content; the communication owner deduplicates exact replays.' }
+  }
+  return { owner_read: { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: originalId } } },
+    meaning: 'Recover the exact original owner operation before repeating an effect. This response is not proof of noncommit.' }
 }
 
 function wireError(error: unknown): JsonObject {
@@ -857,7 +866,7 @@ export class ParticipantMissionHost {
       { type: 'function', name: 'rh_mission_research_read', description: 'Shared scientific discovery and exact-source reading. Begin with mode=usage. Read canonical:claims/claim.T-001 or canonical:obligations/obligation.stieltjes for applicable reviewed proof requirements. discover defaults to indexed text; discover_batch groups text/literal queries without embeddings. Vector matching is explicitly optional. Read full source context before reliance. Reads do not confer scientific writing or directing authority.', inputSchema: this.config.researchReadRequestSchema },
       PAGE_TOOL, { ...PAGE_TOOL, name: 'rh_mission_research_read_page' },
       { type: 'function', name: 'rh_mission_inspect', description: 'Inspect authorized responsibilities, participants, expressed activity and exact retained content. Begin with mode=usage. Projections and messages are evidence with stated coverage; absence is not a conclusion about hidden reasoning or unseen work.', inputSchema: { type: 'object', additionalProperties: true } },
-      { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or the current holder of a continuing responsibility. Begin with mode=usage. A queued or accepted delivery is not proof of comprehension or resolution; direction is a separate owner operation.', inputSchema: { type: 'object', additionalProperties: true } },
+      { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or the current holder of a continuing responsibility. Begin with operation=usage. The mode selector also works. A queued or accepted delivery is not proof of comprehension or resolution; direction is a separate owner operation.', inputSchema: { type: 'object', additionalProperties: true } },
       ...(this.toolOwners?.formalTools() ?? []),
     ]
     if (closeout) tools = tools.filter(tool => ['rh_mission', 'rh_mission_page', 'rh_mission_research_read', 'rh_mission_research_read_page'].includes(tool.name)).concat({
@@ -1306,10 +1315,21 @@ export class ParticipantMissionHost {
       const member = this.lookupExecution(executionId)?.nativeHelpers?.[call.threadId]
       if (!member || member.parentThreadId !== context.parentThreadId) throw new Error('Native helper has no retained exact parent custody')
     }
+    // Some retained native tool descriptions introduce the operation selector as 'mode'.
+    // Resolve it once, for both effect classification and the communication owner.
+    let messageRequest = argumentsObject
+    if (call.tool === 'rh_mission_message' && argumentsObject.mode !== undefined) {
+      const { mode, ...fields } = argumentsObject
+      if (fields.operation !== undefined && fields.operation !== mode) {
+        return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'rejected',
+          error: { code: 'participant_message_selector_conflict', message: 'Use one message operation. When both mode and operation are supplied they must agree.' } }) }] }
+      }
+      messageRequest = { ...fields, operation: mode }
+    }
     const readOnly = ['rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_research_read', 'rh_mission_inspect'].includes(call.tool)
       || (call.tool === 'rh_mission' && ['usage', 'orient', 'retrieve'].includes(String(argumentsObject.operation)))
       || (call.tool === 'rh_mission_organization' && ['usage', 'read', 'list', 'original_operation'].includes(String(argumentsObject.operation)))
-      || (call.tool === 'rh_mission_message' && ['usage', 'read', 'list'].includes(String(argumentsObject.operation)))
+      || (call.tool === 'rh_mission_message' && ['usage', 'read', 'list'].includes(String(messageRequest.operation)))
       || (['rh_mission_a1_review', 'rh_mission_admission'].includes(call.tool) && ['usage', 'retrieve'].includes(String(argumentsObject.mode)))
     let output: JsonObject
     let admittedRequestDigest: string | null = null
@@ -1329,8 +1349,7 @@ export class ParticipantMissionHost {
         }
         if (original.state === 'pending') {
           return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'outcome_unresolved', operation_id: originalId,
-            owner_read: { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: originalId } } },
-            meaning: 'The exact call was already admitted. No repeat effect was issued; recover its original owner outcome.' }) }] }
+            ...originalEffectRecovery(call.tool, messageRequest, binding, originalId) }) }] }
         }
         admittedRequestDigest = original.requestDigest
       }
@@ -1344,7 +1363,7 @@ export class ParticipantMissionHost {
       } else if (call.tool === 'rh_mission_inspect') {
         output = await this.requireTools().inspect(call.arguments, binding)
       } else if (call.tool === 'rh_mission_message') {
-        output = await this.requireTools().communicate(call.arguments, binding)
+        output = await this.requireTools().communicate(messageRequest, binding)
       } else if (call.tool === 'rh_mission_calculation') {
         const action = object(call.arguments, 'calculation request').action
         const dispatch = () => this.requireTools().calculation(call.arguments, recipient, originalId)
@@ -1437,8 +1456,7 @@ export class ParticipantMissionHost {
         ? { status: 'read_failed', operation_id: originalId, error: wireError(error),
             meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }
         : { status: 'not_confirmed', operation_id: originalId, error: wireError(error),
-            owner_read: { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: originalId } } },
-            meaning: 'Recover the exact original owner operation before repeating an effect. This response is not proof of noncommit.' }
+            ...originalEffectRecovery(call.tool, messageRequest, binding, originalId) }
       const correction = call.tool === 'rh_mission' ? participantRequestCorrection(error, argumentsObject, this.missionProjection(execution.role)) : null
       if (correction) response.correction = correction
       if (admittedRequestDigest !== null && !responseRecorded) {

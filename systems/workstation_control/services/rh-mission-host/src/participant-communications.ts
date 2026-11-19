@@ -70,6 +70,10 @@ export function participantDigest(value: unknown): string {
   return createHash('sha256').update(participantCanonical(value)).digest('hex')
 }
 
+export function participantMessageId(author: ParticipantCaller, operationId: string): string {
+  return participantDigest({ author, operation_id: operationId })
+}
+
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('participant_request_invalid')
   return value as Record<string, unknown>
@@ -251,6 +255,7 @@ function operatorReceipt(missionId: string, operationId: string, message: Partic
 export function participantCommunicationUsage(): Record<string, unknown> {
   return {
     target: { kind: ['participant', 'responsibility'], id: 'Exact retained owner identifier; responsibility resolves its current holder.' },
+    selector: 'Use operation for every request. The Host also accepts mode with the same operation names.',
     operations: {
       send: { required: ['operation', 'operation_id', 'target', 'body'], optional: ['attention', 'references'],
         fields: { operation_id: 'Caller-selected original operation identifier; exact replay is safe, changed content conflicts.',
@@ -365,7 +370,7 @@ export class ParticipantCommunications {
       return this.serial(async () => {
         await this.owners.authorize(caller, destination, 'communicate')
         const operationId = text(request.operation_id)
-        const id = participantDigest({ author: caller, operation_id: operationId })
+        const id = participantMessageId(caller, operationId)
         const immutable = { author: caller, target: destination, body: text(request.body), attention: attention as 'normal' | 'next_input', references: request.references as unknown[] ?? [] }
         const existing = await this.records.load(id)
         if (existing) {

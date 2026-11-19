@@ -230,14 +230,15 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     retireManagedParticipant: async () => { calls.push({ operation: 'retire', execution: id }); return { state: live.get(id)!.commands.length ? 'retained_execution' : 'retired', participant: live.get(id)!, stopResult: null } },
   } as unknown as ParticipantNativeExecution)
   function createHost(responsibilityChanged: ParticipantToolOwners['responsibilityChanged'] = async () => undefined,
-    formal: ParticipantToolOwners['formal'] = async () => ({})) {
+    formal: ParticipantToolOwners['formal'] = async () => ({}),
+    communicate: ParticipantToolOwners['communicate'] = async () => ({})) {
     const host = new ParticipantMissionHost(config, bridge, { create(workspace, callback) {
       const id = path.basename(workspace).replace(/^participant-/, '')
       callbacks.set(id, callback)
       return native(id, callback)
     } }, null, store)
     const stopCalculations = calculationStop?.(host, directory)
-    host.installOwners({ inspect: async () => ({}), communicate: async () => ({}), formal, formalTools: () => [],
+    host.installOwners({ inspect: async () => ({}), communicate, formal, formalTools: () => [],
       inputOpportunity: async () => undefined, reconcileInput: async executionId => { calls.push({ operation: 'reconcile-input', execution: executionId }) }, responsibilityChanged, organizationChanged: async () => [...directionDeliveries.values()], calculation: async () => ({}),
       stopCalculations: async (executionId, pauseId, closedCustodyId) => {
         calls.push({ operation: 'stop-calculations', execution: executionId })
@@ -1458,6 +1459,62 @@ test('participant shape failures identify published fields and preserve original
   const hidden = await call('rh_mission', 'unknown-field', args)
   assert.doesNotMatch(hidden.contentItems[0]!.text, /private/)
   assert.equal(JSON.parse(hidden.contentItems[0]!.text).correction.enclosing_location, '$.input')
+})
+
+test('message selectors deliver one real correspondence and classify mode reads without mutating receipts', async t => {
+  const h = await harness()
+  const owner = new ParticipantCommunications(path.join(h.directory, 'test-communications'), {
+    authorize: async () => undefined, resolve: async () => null,
+    present: async () => { throw new Error('No present recipient') },
+    reconcile: async () => { throw new Error('No pending delivery') },
+  })
+  let ownerCalls = 0
+  const host = h.createHost(undefined, undefined, async (request, caller) => {
+    ownerCalls++
+    const input = request as JsonObject
+    if (input.mode !== undefined || input.operation === 'usage') throw new Error('test usage failure')
+    const result = await owner.execute(input, caller)
+    if (input.operation_id === 'lost-notice' && result.replay === false) throw new Error('lost reply after saving')
+    return result
+  })
+  const controller = new AbortController()
+  await h.add('root', 'mission.role1', 'role1')
+  const running = host.run(controller.signal)
+  t.after(async () => { controller.abort(); await running; await host.close(); await h.cleanup() })
+  await h.waitFor(() => host.lookupExecution('root')?.phase === 'running')
+  const context = { signal: controller.signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root', parentThreadId: null,
+    depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null, executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+  const callback = h.callbacks.get('root')!
+  const call = async (callId: string, args: JsonObject) => {
+    const result = await callback.onDynamicToolCall({ threadId: 'thread-root', turnId: 'turn', callId,
+      tool: 'rh_mission_message', namespace: null, arguments: args }, context)
+    return JSON.parse(result.contentItems[0]!.text)
+  }
+  const message = { operation_id: 'original-note', target: { kind: 'participant', id: 'researcher' }, body: 'The bound is uniform.' }
+  const first = await call('send-with-mode', { mode: 'send', ...message })
+  assert.equal(first.replay, false)
+  const replay = await call('send-with-operation', { operation: 'send', ...message })
+  assert.equal(replay.replay, true)
+  assert.equal(first.communication.message_id, replay.communication.message_id)
+  for (const operation of ['usage', 'read', 'list']) {
+    const failed = await call('mode-' + operation, { mode: operation })
+    assert.equal(failed.status, 'read_failed')
+    assert.equal(failed.owner_read, undefined)
+  }
+  const lost = { ...message, operation_id: 'lost-notice' }
+  const uncertain = await call('lost-owner-reply', { mode: 'send', ...lost })
+  assert.equal(uncertain.status, 'not_confirmed')
+  assert.equal(uncertain.owner_read.tool, 'rh_mission_message')
+  const recovered = await call('read-actual-correspondence', uncertain.owner_read.arguments)
+  assert.equal(recovered.communication.operation_id, lost.operation_id)
+  assert.equal(recovered.communication.body, lost.body)
+  const recoveredReplay = await call('exact-replay', { operation: 'send', ...lost })
+  assert.equal(recoveredReplay.replay, true)
+  assert.equal(recoveredReplay.communication.message_id, recovered.communication.message_id)
+  const calls = ownerCalls
+  const conflict = await call('conflicting-selectors', { operation: 'read', mode: 'send', ...message })
+  assert.equal(conflict.status, 'rejected')
+  assert.equal(ownerCalls, calls)
 })
 
 test('participant read failures retain safe owner codes without inventing a mutating receipt or leaking diagnostics', async () => {
