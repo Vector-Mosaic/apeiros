@@ -5054,3 +5054,23 @@ index 7a026d04c51d6a46283bf1e00abfa94bea04f12d..44a3fc383b74c08f7a596cfa622dde20
                      thread_id: thread_id.to_string(),
                      items,
                  },
+diff --git a/codex-rs/network-proxy/src/certs.rs b/codex-rs/network-proxy/src/certs.rs
+--- a/codex-rs/network-proxy/src/certs.rs
++++ b/codex-rs/network-proxy/src/certs.rs
+@@ -303,4 +303,16 @@
+ fn managed_ca_dir() -> Result<PathBuf> {
++    // The RH Host masks its entire credential home. Store public proxy CA
++    // artifacts and their lifecycle locks in its private runtime instead, so
++    // the sandbox can mount only the current content-addressed public bundle.
++    // The process-local signing key remains in memory.
++    if let Some(dir) = std::env::var_os("CODEX_RH_MANAGED_PROXY_CA_DIR") {
++        let dir = PathBuf::from(dir);
++        anyhow::ensure!(
++            dir.is_absolute(),
++            "RH managed proxy certificate directory must be absolute"
++        );
++        return Ok(dir);
++    }
+     let codex_home =
+         find_codex_home().context("failed to resolve CODEX_HOME for managed MITM CA")?;
+     Ok(codex_home.join(MANAGED_MITM_CA_DIR).to_path_buf())

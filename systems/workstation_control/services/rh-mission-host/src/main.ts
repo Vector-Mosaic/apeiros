@@ -11,6 +11,7 @@ import {
   acquireRuntimeLock,
   assertSelectedAccountAvailable,
   readMissionHostConfigFromEnvironment,
+  researchGoalProcessConfig,
   type MissionHostConfig,
   type RuntimeLock,
 } from './config.js'
@@ -511,18 +512,7 @@ export async function runMissionHostProcess(
     create(goalWorkspaceRoot, callbacks) {
       return new CodexAppServerBoundary(config.codexCliPath, goalWorkspaceRoot, {
         restartOnUnexpectedExit: false,
-        goalPolicy: {
-          permissionProfileId: config.permissionProfileId,
-          expectedCliVersion: config.expectedCliVersion,
-          expectedModelProvider: config.expectedModelProvider,
-          expectedModel: config.expectedModel,
-          reasoningEffort: config.reasoningEffort,
-          organicHelperReasoningEffort: config.helperReasoningEffort,
-          modelCatalogPath: config.modelCatalogPath,
-          appServerCwd: config.runtimeDir,
-          protectedRoot: config.codexHome,
-          readOnlyRoots: [config.repoRoot],
-        },
+        goalPolicy: researchGoalProcessConfig(config),
         trustedMcpServerIds: config.trustedMcpServerIds,
         trustedAppIds: config.trustedAppIds,
         dynamicToolHandler: callbacks.onDynamicToolCall,
@@ -620,13 +610,7 @@ export async function runMissionHostProcess(
       create(workspaceRoot, callbacks) {
         return new CodexAppServerBoundary(config.codexCliPath, workspaceRoot, {
           restartOnUnexpectedExit: false,
-          goalPolicy: {
-            permissionProfileId: config.permissionProfileId, expectedCliVersion: config.expectedCliVersion,
-            expectedModelProvider: config.expectedModelProvider, expectedModel: config.expectedModel,
-            reasoningEffort: config.reasoningEffort, modelCatalogPath: config.modelCatalogPath,
-            organicHelperReasoningEffort: config.helperReasoningEffort,
-            appServerCwd: config.runtimeDir, protectedRoot: config.codexHome, readOnlyRoots: [config.repoRoot],
-          },
+          goalPolicy: researchGoalProcessConfig(config),
           trustedMcpServerIds: config.trustedMcpServerIds, trustedAppIds: config.trustedAppIds,
           dynamicToolHandler: callbacks.onDynamicToolCall,
           isIndependentDynamicToolRead: callbacks.isIndependentDynamicToolRead,

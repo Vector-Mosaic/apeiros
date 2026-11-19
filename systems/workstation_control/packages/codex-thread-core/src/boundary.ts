@@ -199,6 +199,10 @@ export type GoalProcessConfig = {
   appServerCwd: string
   protectedRoot: string
   readOnlyRoots?: readonly string[]
+  /** A release-supplied Python import directory for this Goal's shell commands. */
+  pythonModulePath?: string
+  /** Keep native proxy certificate artifacts in the private runtime outside the masked credential home. */
+  runtimeProxyCertificates?: boolean
   /** Defaults to true. False confines model tools to local material and output. */
   networkAccess?: boolean
 }
@@ -1572,6 +1576,13 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
   }
   const protectedRoot = path.resolve(protectedRootInput)
   const readOnlyRoots = normalizeRoots(config.readOnlyRoots, 'goalPolicy.readOnlyRoots')
+  const pythonModulePath = config.pythonModulePath
+  if (pythonModulePath !== undefined && (
+    path.resolve(pythonModulePath) !== pythonModulePath || pythonModulePath.includes(path.delimiter) ||
+    !readOnlyRoots.some(root => pathIsWithin(root, pythonModulePath))
+  )) {
+    throw new Error('goalPolicy.pythonModulePath must select one absolute directory within a read-only Goal root')
+  }
   const writableRoot = path.resolve(workspaceRoot)
   if (
     !path.isAbsolute(workspaceRoot) ||
@@ -1615,6 +1626,8 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
     appServerCwd,
     protectedRoot,
     readOnlyRoots,
+    pythonModulePath,
+    runtimeProxyCertificates: config.runtimeProxyCertificates,
     networkAccess,
   }
 }
@@ -1660,6 +1673,7 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'apps._default.open_world_enabled=false',
     'shell_environment_policy.inherit="none"',
     'shell_environment_policy.set.PATH="/usr/bin:/bin"',
+    ...(policy.pythonModulePath ? ['shell_environment_policy.set.PYTHONPATH=' + JSON.stringify(policy.pythonModulePath)] : []),
     'shell_environment_policy.ignore_default_excludes=false',
     'project_root_markers=[]',
     'skills.bundled.enabled=false',
@@ -2234,6 +2248,10 @@ export class CodexAppServerBoundary
     // This policy belongs to this launch, not an unrelated parent process.
     delete childEnvironment.CODEX_RH_ROOT_REASONING_EFFORT
     delete childEnvironment.CODEX_RH_HELPER_REASONING_EFFORT
+    delete childEnvironment.CODEX_RH_MANAGED_PROXY_CA_DIR
+    if (normalizedGoalPolicy?.runtimeProxyCertificates && normalizedGoalPolicy.networkAccess) {
+      childEnvironment.CODEX_RH_MANAGED_PROXY_CA_DIR = path.join(normalizedGoalPolicy.appServerCwd, 'proxy-certificates')
+    }
     if (this.processReasoningPolicy) {
       childEnvironment.CODEX_RH_ROOT_REASONING_EFFORT = this.processReasoningPolicy.rootEffort
       childEnvironment.CODEX_RH_HELPER_REASONING_EFFORT = this.processReasoningPolicy.helperEffort

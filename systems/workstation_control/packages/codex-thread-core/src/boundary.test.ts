@@ -794,6 +794,15 @@ test('goalConfigArgs binds Astra root and native child defaults to the same ultr
   assert.equal(args.some((value) => value.includes('gpt-5.6-sol')), false)
 })
 
+test('a Goal may import Python modules from one explicitly selected read-only path', () => {
+  const modulePath = path.join(READ_ROOT, 'native', 'research-python')
+  assert.ok(goalConfigArgs({ ...GOAL_POLICY, pythonModulePath: modulePath }, WORKSPACE)
+    .includes('shell_environment_policy.set.PYTHONPATH=' + JSON.stringify(modulePath)))
+  for (const invalid of [WORKSPACE, modulePath + path.delimiter + WORKSPACE]) {
+    assert.throws(() => goalConfigArgs({ ...GOAL_POLICY, pythonModulePath: invalid }, WORKSPACE), /pythonModulePath/)
+  }
+})
+
 test('goalConfigArgs selects launch preferences and enforces process containment', () => {
   const args = goalConfigArgs(GOAL_POLICY, WORKSPACE)
   const joined = args.join('\n')
@@ -833,6 +842,7 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.match(joined, /skills\.bundled\.enabled=false/)
   assert.match(joined, /features\.network_proxy\.enabled=true/)
   assert.match(joined, /shell_environment_policy\.inherit="none"/)
+  assert.doesNotMatch(joined, /shell_environment_policy\.set\.PYTHONPATH/)
   assert.match(joined, /shell_environment_policy\.set\.PATH="\/usr\/bin:\/bin"/)
   assert.match(joined, /shell_environment_policy\.ignore_default_excludes=false/)
   assert.match(joined, /project_root_markers=\[\]/)

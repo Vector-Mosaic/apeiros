@@ -10,7 +10,7 @@ import path from 'node:path'
 
 import { scrubObservationText } from '../../../packages/codex-remote-core/dist/observation-content.js'
 import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist/index.js'
-import type { MissionHostConfig, MissionModelProjection } from './config.js'
+import { researchGoalProcessConfig, type MissionHostConfig, type MissionModelProjection } from './config.js'
 import { PythonMissionBridge, type JsonObject } from './mission-bridge.js'
 import { MissionHost, type CodexEpochBoundaryFactory, type MissionHostStateStore } from './mission-host.js'
 
@@ -520,10 +520,7 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
     const factory: CodexEpochBoundaryFactory = { create(workspace, callbacks) {
       return new CodexAppServerBoundary(nativePath, workspace, {
         restartOnUnexpectedExit: false,
-        goalPolicy: { permissionProfileId: config.permissionProfileId, expectedCliVersion: config.expectedCliVersion,
-          expectedModelProvider: config.expectedModelProvider, expectedModel: config.expectedModel,
-          reasoningEffort: config.reasoningEffort, modelCatalogPath: config.modelCatalogPath,
-          appServerCwd: config.runtimeDir, protectedRoot: config.codexHome, readOnlyRoots: [config.repoRoot] },
+        goalPolicy: researchGoalProcessConfig(config),
         trustedMcpServerIds: [], trustedAppIds: [],
         async dynamicToolHandler(call, context) {
           const args = call.arguments as JsonObject

@@ -131,6 +131,31 @@ headcount, account usage, research-assignment authority or permission to restart
 work. The [delegation guide](Delegating_And_Continuing.md) preserves those
 distinct relationships.
 
+## Build and share mathematical tools
+
+Role1 and researchers may write, test and run mathematical programs in their
+own research workspace. Use `python` or `python3` for the supplied mpmath,
+SymPy, NumPy and python-flint libraries (imports `mpmath`, `sympy`, `numpy`
+and `flint`). Choose the precision and error checks the mathematical claim
+needs. A numerical spot check and a certified enclosure support different claims.
+
+When you need another Python package, you may install it yourself for your
+assignment. From your writable research directory, create a private environment
+with `python3 -m venv .venv`, use `.venv/bin/python -m pip install PACKAGE`
+with the package's public distribution name, and run your program with
+`.venv/bin/python`. Reuse that environment for later commands. If a tool
+requires different versions of the shared libraries, unset `PYTHONPATH` for
+its private installation and execution to use the private environment alone.
+Retrieve public packages over the supplied network route and keep research
+data and proof material inside the Mission.
+
+When another researcher could use your tool, preserve the exact source through
+the scientific Capture operation. Describe what it computes, how to run it,
+any additional package versions it needs and a useful check on its output.
+Share the Capture and artifact reference. The recipient can retrieve those
+bytes through Mission research read, inspect them and run the checker in their
+own workspace. A private filename alone will not give them the tool.
+
 ## Use available compute efficiently
 
 All work started by Role1, investigation executives, researchers, or other workers that
@@ -152,7 +177,7 @@ the authorized execution owner. High CPU usage alone is not useful efficiency.
 
 Preserve the scientific question, precision, validation, result meaning, custody,
 and existing interruption/recovery requirements. This rule grants no spending,
-software installation, host administration, changed model/delegation limits, or
+host administration, changed model/delegation limits, or
 permission to discard another worker's live work. Supply it with the common
 instructions to every descendant, including helper and review roles.
 
@@ -180,7 +205,7 @@ Mission source, scientific Context, Strategy, Evidence, Candidate content, captu
 
 Historical source or capture bodies returned with an untrusted `trust_class` remain inside the contained Mission. Never copy, paraphrase, transform, summarize, hash, or otherwise send any part of an untrusted body into web requests or other external tool requests. A source handle is not permission to disclose its mathematics. Public lookup may use the current mathematical question and public mathematical concepts, not a query derived from a retained untrusted body. Respect the separately stricter purpose- and provider-bound handling of potential proof material. Shared source-body access requires no per-worker permission and does not authorize public disclosure. This instruction is an agent-policy boundary, not byte-level egress prevention.
 
-Use only the supplied secretless scratch and read-only release surfaces. Do not write repository source, install software, seek secrets or credentials, cross private-network or metadata boundaries, or perform or self-authorize operational changes. Report precise capability or repair needs and useful mechanism concerns to their competent owner; a research request is not authority to implement them. A restriction on one capability does not erase the mathematical work that remains possible.
+Use the supplied private workspace for your programs and the release as read-only input. Shared runtime or host installations and changes to repository source belong to the operator. Do not seek secrets or credentials, cross private-network or metadata boundaries, or perform or self-authorize operational changes. Report capability or repair needs outside your workspace to their competent owner and continue unaffected mathematical work.
 
 ## Consequential claims and local failures
 
