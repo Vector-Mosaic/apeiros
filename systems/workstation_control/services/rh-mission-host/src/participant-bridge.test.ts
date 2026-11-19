@@ -221,7 +221,9 @@ test('participant bridge preserves scientific requests and sends only the authen
     for (const call of calls) {
       assert.deepEqual(call.binding, { project_id: 'project.rh', mission_id: 'mission.rh' })
       assert.equal(call.schema_version, 'mathematical_research.mission_host_bridge_request.v1')
-      assert.deepEqual(Object.keys(call).sort(), ['action', 'binding', 'payload', 'schema_version'])
+      assert.deepEqual(Object.keys(call).sort(), ['action', 'binding', 'include_owner_failure_diagnostic', 'payload', 'schema_version'])
+      assert.equal(call.include_owner_failure_diagnostic, true)
+      assert.equal(Object.hasOwn(call.payload as JsonObject, 'include_owner_failure_diagnostic'), false)
     }
     assert.equal(new Set(requestPaths).size, calls.length)
     assert.equal(JSON.stringify(semantic).includes(query.cursor_mac_key), false)
@@ -262,6 +264,41 @@ test('organization participant and private Host routes remain explicit and canno
     await bridge.close()
     fs.rmSync(local.root, { recursive: true, force: true })
   }
+})
+
+test('Mission execution read exposes only validated private contention evidence and a busy mutation is never replayed', async t => {
+  const local = fixture()
+  t.after(() => fs.rmSync(local.root, { recursive: true, force: true }))
+  const calls: JsonObject[] = []
+  const busy = { stage: 'owner_open', sqlite_errorcode: 517, sqlite_errorname: 'SQLITE_BUSY_SNAPSHOT' }
+  let diagnostic: JsonObject = busy
+  const bridge = new PythonMissionBridge(local.config, async (_executable, args) => {
+    calls.push(readRequest(args))
+    writeResponse(args, { ...envelope({}), status: 'error',
+      errors: [{ code: 'mission_operation_unavailable', message: 'fixture owner detail' }],
+      owner_failure_diagnostic: diagnostic })
+    return { ...SUCCESS, exitCode: 1 }
+  })
+  try {
+    await assert.rejects(bridge.readOrganization({ mode: 'mission_execution' }), (error: unknown) => {
+      assert.ok(error instanceof MissionBridgeError)
+      assert.deepEqual(error.commandDiagnostic, { action: 'read_organization', mode: 'mission_execution', owner_failure_diagnostic: busy })
+      assert.doesNotMatch(JSON.stringify(error), /sqlite_error|owner_open/)
+      return true
+    })
+    assert.equal(calls[0]!.include_owner_failure_diagnostic, true)
+    assert.deepEqual(calls[0]!.payload, { request: { mode: 'mission_execution' } })
+    diagnostic = { ...busy, sqlite_errorcode: 6 }
+    await assert.rejects(bridge.readOrganization({ mode: 'mission_execution' }), (error: unknown) => {
+      assert.ok(error instanceof MissionBridgeError)
+      assert.equal(error.commandDiagnostic?.owner_failure_diagnostic ?? null, null)
+      return true
+    })
+    diagnostic = busy
+    await assert.rejects(bridge.executeOrganizationOperation(ORGANIZATION_REQUEST, PARTICIPANT), MissionBridgeError)
+    assert.throws(() => bridge.executeOrganizationOperation(ORGANIZATION_REQUEST, PARTICIPANT), /already been invoked/)
+    assert.deepEqual(calls.map(call => call.action), ['read_organization', 'read_organization', 'execute_organization_operation'])
+  } finally { await bridge.close() }
 })
 
 test('original organization recovery, preflight and execution control carry their exact distinct requests', async () => {

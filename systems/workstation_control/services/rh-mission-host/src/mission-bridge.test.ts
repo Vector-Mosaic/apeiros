@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { readReleaseModelRuntimeProfile } from './config.js'
 
 import {
   CheckpointCommittedSourceHandoffBridgeError,
@@ -853,6 +854,7 @@ test('Python bridge preserves admitted guest closure without inheriting provider
   assert.deepEqual(capturedRequest, {
     schema_version: 'mathematical_research.mission_host_bridge_request.v1',
     action: 'reconstruct',
+    include_owner_failure_diagnostic: true,
     binding: {
       project_id: 'project.rh',
       mission_id: 'mission.rh',
@@ -865,6 +867,7 @@ test('Python bridge preserves admitted guest closure without inheriting provider
   assert.deepEqual(capturedRequest, {
     schema_version: 'mathematical_research.mission_host_bridge_request.v1',
     action: 'host_snapshot',
+    include_owner_failure_diagnostic: true,
     binding: { project_id: 'project.rh', mission_id: 'mission.rh' },
     payload: {},
   })
@@ -1666,51 +1669,19 @@ test('Python bridge rejects warning drift and warnings outside a successful chec
   assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
 })
 
-test('real TypeScript-to-Python Role1 formal bridge accepts an install-shaped release and returns owner failures', async () => {
+async function exerciseRole1FormalBridge(installedRoot?: string): Promise<void> {
   const fixture = bridgeFixture('rh-mission-bridge-cross-language-')
-  const releaseSha = 'a'.repeat(40)
-  const releaseRoot = path.join(fixture.root, releaseSha)
+  const installed = installedRoot === undefined ? null : readReleaseModelRuntimeProfile(installedRoot)
+  const releaseSha = installed?.release_sha ?? 'a'.repeat(40)
+  const releaseRoot = installed?.release_root ?? fixture.config.repoRoot
   const runtimeDir = path.join(fixture.root, 'real-runtime')
   const codexHome = path.join(fixture.root, 'real-codex-home')
   const missionWorkspaceRoot = path.join(fixture.root, 'real-workspace')
   const projectId = 'project.rh.bridge'
   const missionId = 'mission.rh.bridge'
   const pythonPath = resolvePythonExecutable()
-  fs.mkdirSync(releaseRoot)
-  fs.mkdirSync(runtimeDir)
-  fs.mkdirSync(codexHome)
-  const modelCatalogRelative = path.join(
-    'systems',
-    'workstation_control',
-    'services',
-    'rh-mission-host',
-    'assets',
-    'codex-model-catalog.0.153.4.json',
-  )
-  const modelCatalogPath = path.join(releaseRoot, modelCatalogRelative)
-  fs.mkdirSync(path.dirname(modelCatalogPath), { recursive: true })
-  fs.copyFileSync(path.join(SOURCE_REPO_ROOT, modelCatalogRelative), modelCatalogPath)
-  fs.writeFileSync(
-    path.join(releaseRoot, '.vector-mosaic-rh-mission-release.json'),
-    JSON.stringify({
-      schema_version: 'wc.rh_mission_host_release.v1',
-      release_sha: releaseSha,
-      bundle_sha256: '7'.repeat(64),
-      bundle_size: 4096,
-      node_version: process.version,
-      pnpm_version: '10.16.1',
-      codex_version: 'codex-cli 0.153.4',
-      service_package: '@workstation-control/rh-mission-host',
-    }),
-  )
-  const packageDirectory = path.join(releaseRoot, 'node_modules', 'package')
-  fs.mkdirSync(packageDirectory, { recursive: true })
-  fs.writeFileSync(path.join(packageDirectory, 'index.js'), 'export default true\n')
-  fs.symlinkSync(
-    packageDirectory,
-    path.join(releaseRoot, 'node_modules', '.linked-package'),
-    process.platform === 'win32' ? 'junction' : 'dir',
-  )
+  fs.mkdirSync(runtimeDir, { mode: 0o700 })
+  fs.mkdirSync(codexHome, { mode: 0o700 })
   initializeRealMissionWorkspace(
     pythonPath,
     missionWorkspaceRoot,
@@ -1726,8 +1697,8 @@ test('real TypeScript-to-Python Role1 formal bridge accepts an install-shaped re
     runtimeDir,
     codexHome,
     pythonPath,
-    codexCliPath: process.execPath,
-    missionScriptPath: path.join(SOURCE_REPO_ROOT, 'scripts', 'tools', 'rh_mission.py'),
+    codexCliPath: installed?.native_runtime.cli_path ?? process.execPath,
+    missionScriptPath: path.join(installed?.release_root ?? SOURCE_REPO_ROOT, 'scripts', 'tools', 'rh_mission.py'),
     projectId,
     missionId,
   }
@@ -1818,13 +1789,15 @@ test('real TypeScript-to-Python Role1 formal bridge accepts an install-shaped re
           error.ownerErrors.map((item) => (item as Record<string, unknown>).code),
           ['invalid_invocation'],
         )
+        if (!installed) assert.match(String((error.ownerErrors[0] as JsonObject).message),
+          /installed Host model profile validation failed|formal Attempt runtime differs from the executing release model profile/)
         return true
       },
     )
 
     assert.equal(
       fs.existsSync(path.join(runtimeDir, 'formal-attempt', 'attempt-journal.sqlite3')),
-      true,
+      installed !== null,
     )
     assert.deepEqual(
       fs.readdirSync(runtimeDir).filter((name) => name.startsWith('mission-bridge-')),
@@ -1833,6 +1806,9 @@ test('real TypeScript-to-Python Role1 formal bridge accepts an install-shaped re
 
     assert.equal((await bridge.originalParticipantOperation('bridge-role1.formal-attempt', binding)).state, 'no_committed_effects')
 
+    // A writable source checkout cannot attest a release. Only the installed
+    // case reaches the adapter whose filesystem protections this exercises.
+    if (!installed) return
     const unsafeRuntimeDir = path.join(fixture.root, 'unsafe-runtime')
     const unsafeTarget = path.join(fixture.root, 'unsafe-input-target')
     const unsafeInputStages = path.join(
@@ -1840,6 +1816,7 @@ test('real TypeScript-to-Python Role1 formal bridge accepts an install-shaped re
       'formal-attempt',
       'input-stages',
     )
+    fs.mkdirSync(unsafeRuntimeDir, { mode: 0o700 })
     fs.mkdirSync(path.dirname(unsafeInputStages), { recursive: true })
     fs.mkdirSync(unsafeTarget)
     fs.symlinkSync(
@@ -1876,7 +1853,18 @@ test('real TypeScript-to-Python Role1 formal bridge accepts an install-shaped re
     throw error
   } finally {
     await bridge.close()
+    fs.rmSync(fixture.root, { recursive: true, force: true })
   }
+}
+
+test('real TypeScript-to-Python Role1 formal bridge rejects an unbound release without creating an Attempt', async () => {
+  await exerciseRole1FormalBridge()
+})
+
+test('real TypeScript-to-Python Role1 formal bridge uses the installed release and returns exact adapter failures', {
+  skip: process.env.RH_MISSION_TEST_INSTALLED_RELEASE ? false : 'requires an immutable staging Host release',
+}, async () => {
+  await exerciseRole1FormalBridge(process.env.RH_MISSION_TEST_INSTALLED_RELEASE)
 })
 
 for (const boundary of ['runtimeReady', 'writeRequest'] as const) {

@@ -52,6 +52,26 @@ export interface OwnerFailureDiagnostic {
 }
 export type OwnerFailureDiagnosticObserver = (diagnostic: OwnerFailureDiagnostic) => unknown
 
+const PARTICIPANT_COMMANDS = new Set([
+  'admit_participant_runtime', 'read_organization', 'execute_organization_operation',
+  'participant_orientation', 'original_participant_operation', 'execute_participant_semantic_operation',
+  'execute_participant_research_read', 'capture_participant_material_observation',
+  'issue_participant_formal_grant', 'execute_participant_formal', 'open_participant_admission_case',
+  'execute_participant_formal_attempt', 'host_snapshot', 'reconstruct',
+  'prepare_recovery_source', 'read_recovery_source', 'reconcile_recovery_source',
+])
+const ORGANIZATION_READ_MODES = [
+  'read', 'list', 'usage', 'inspect', 'authorize_communication', 'workspace_binding',
+  'original_operation', 'prepare_operation', 'mission_execution', 'authorize_execution_control', 'calculation_materials',
+] as const
+type OrganizationReadMode = typeof ORGANIZATION_READ_MODES[number]
+
+interface OwnerCommandDiagnostic {
+  action: string
+  mode?: OrganizationReadMode
+  owner_failure_diagnostic?: OwnerFailureDiagnostic
+}
+
 function validatedOwnerFailureDiagnostic(value: unknown): OwnerFailureDiagnostic | null {
   if (!isRecord(value) || Object.keys(value).sort().join(',') !==
     'sqlite_errorcode,sqlite_errorname,stage') return null
@@ -282,6 +302,10 @@ export interface GoalStopContext {
 }
 
 export class MissionBridgeError extends Error {
+  // Operator-only. Model-facing errors and JSON.stringify must never carry the native diagnostic.
+  readonly #commandDiagnostic: OwnerCommandDiagnostic | undefined
+  get commandDiagnostic(): OwnerCommandDiagnostic | undefined { return this.#commandDiagnostic }
+
   constructor(
     message: string,
     readonly exitCode: number | null,
@@ -294,9 +318,19 @@ export class MissionBridgeError extends Error {
       stderrTruncated: false,
       responseError: null,
     },
+    command?: OwnerCommandDiagnostic,
   ) {
     super(message)
     this.name = 'MissionBridgeError'
+    if (command && PARTICIPANT_COMMANDS.has(command.action)) {
+      const failure = validatedOwnerFailureDiagnostic(command.owner_failure_diagnostic)
+      this.#commandDiagnostic = Object.freeze({
+        action: command.action,
+        ...(command.action === 'read_organization' && command.mode && ORGANIZATION_READ_MODES.includes(command.mode)
+          ? { mode: command.mode } : {}),
+        ...(failure ? { owner_failure_diagnostic: Object.freeze(failure) } : {}),
+      })
+    }
   }
 }
 
@@ -358,8 +392,7 @@ export interface OrganizationOperationRequest {
 }
 
 export interface OrganizationReadRequest {
-  mode: 'read' | 'list' | 'usage' | 'inspect' | 'authorize_communication' | 'workspace_binding'
-    | 'original_operation' | 'prepare_operation' | 'mission_execution' | 'authorize_execution_control' | 'calculation_materials'
+  mode: OrganizationReadMode
   for_operation?: string
   kind?: string
   id?: string
@@ -1511,6 +1544,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
     const checkpointInvocation = exactCheckpointInvocation(action, payload)
     const organizationInvocation = action === 'execute_organization_operation' && isRecord(payload.request)
       ? this.organizationInvocations.get(String(payload.request.operation_id)) : undefined
+    const participantCommand = PARTICIPANT_COMMANDS.has(action)
     const request = {
       schema_version: BRIDGE_REQUEST_SCHEMA_VERSION,
       action,
@@ -1520,7 +1554,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
       },
       payload,
       ...(timingObserver ? { include_owner_stage_timings: true } : {}),
-      ...(failureObserver ? { include_owner_failure_diagnostic: true } : {}),
+      ...(failureObserver || participantCommand ? { include_owner_failure_diagnostic: true } : {}),
     }
     const encoded = `${JSON.stringify(request)}\n`
     await runtimeReady
@@ -1696,6 +1730,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
         )
       }
       let parsed: unknown
+      let ownerFailure: OwnerFailureDiagnostic | null = null
       let warning: CheckpointSourceFailureWarning | null
       let committedCheckpoint: ReturnType<typeof checkpointCommittedSourceHandoffFailure>
       let completedCheckpoint: JsonObject | null
@@ -1712,11 +1747,11 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
           }
           catch { /* Diagnostic delivery does not own scientific success. */ }
         }
-        if (failureObserver && parsed.status === 'error' && Object.hasOwn(parsed, 'owner_failure_diagnostic')) {
+        if ((participantCommand || failureObserver) && parsed.status === 'error' && Object.hasOwn(parsed, 'owner_failure_diagnostic')) {
           try {
-            const diagnostic = validatedOwnerFailureDiagnostic(parsed.owner_failure_diagnostic)
-            if (diagnostic !== null) {
-              const observation = failureObserver(diagnostic)
+            ownerFailure = validatedOwnerFailureDiagnostic(parsed.owner_failure_diagnostic)
+            if (ownerFailure !== null && failureObserver) {
+              const observation = failureObserver(structuredClone(ownerFailure))
               if (observation && typeof (observation as Promise<unknown>).then === 'function') {
                 void Promise.resolve(observation).catch(() => undefined)
               }
@@ -1824,6 +1859,12 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
           parsed.errors as readonly unknown[],
           result.terminationSignal,
           processDiagnostic(result),
+          participantCommand ? {
+            action,
+            ...(action === 'read_organization' && isRecord(payload.request)
+              ? { mode: payload.request.mode as OrganizationReadMode } : {}),
+            ...(ownerFailure ? { owner_failure_diagnostic: ownerFailure } : {}),
+          } : undefined,
         )
       }
       if (sourceRequest !== null && !durableResponseBeforeExit) {

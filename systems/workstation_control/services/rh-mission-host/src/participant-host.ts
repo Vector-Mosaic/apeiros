@@ -191,6 +191,16 @@ function wireError(error: unknown): JsonObject {
       recovery_stage: error.stage, native_submission_started: error.nativeSubmissionStarted } : {}) }
 }
 
+function missionExecutionReadBusy(error: unknown): boolean {
+  if (!(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null) return false
+  const command = error.commandDiagnostic
+  const [owner] = error.ownerErrors
+  return command?.action === 'read_organization' && command.mode === 'mission_execution' &&
+    command.owner_failure_diagnostic !== undefined && error.ownerErrors.length === 1 &&
+    owner !== null && typeof owner === 'object' && !Array.isArray(owner) &&
+    (owner as JsonObject).code === 'mission_operation_unavailable'
+}
+
 function nativeOutputCollections(execution: ParticipantExecutionRecord) {
   return [...Object.values(execution.nativeCodeModeCollections),
     ...Object.values(execution.nativeHelpers ?? {}).flatMap(helper => Object.values(helper.nativeCodeModeCollections))]
@@ -412,6 +422,13 @@ export class ParticipantMissionHost {
   }
 
   wake(): void { this.wakeResolve?.(); this.wakeResolve = null }
+
+  private waitForNextPoll(): Promise<void> {
+    return new Promise(resolve => {
+      const timer = setTimeout(() => { this.wakeResolve = null; resolve() }, this.config.pollIntervalMs)
+      this.wakeResolve = () => { clearTimeout(timer); resolve() }
+    })
+  }
 
   private async organizationUsage(input: JsonObject, binding: ParticipantBinding, signal: AbortSignal, needsIntermediateOpener: boolean): Promise<JsonObject> {
     const target = input.for_operation
@@ -803,6 +820,7 @@ export class ParticipantMissionHost {
   describeFailure(error: unknown): JsonObject {
     const locations = participantFailureLocations(error)
     return { ...wireError(error), ...(error instanceof Error ? this.executionFailures.get(error) : {}),
+      ...(error instanceof MissionBridgeError && error.commandDiagnostic ? { owner_command: error.commandDiagnostic } : {}),
       ...(locations.length ? { source_locations: locations } : {}) }
   }
 
@@ -2236,6 +2254,7 @@ export class ParticipantMissionHost {
     const abort = () => { this.stopping = true; this.wake() }
     signal?.addEventListener('abort', abort, { once: true })
     if (signal?.aborted) abort()
+    let busyPolls = 0
     try {
       while (true) {
         if (this.failure !== null) throw this.failure
@@ -2254,7 +2273,23 @@ export class ParticipantMissionHost {
           }
         }
         if (!this.stopping) {
-          const mission = await this.bridge.readOrganization({ mode: 'mission_execution' })
+          let mission: JsonObject
+          try {
+            mission = await this.bridge.readOrganization({ mode: 'mission_execution' })
+          } catch (error) {
+            if (!missionExecutionReadBusy(error)) throw error
+            if (++busyPolls === 1) process.stderr.write(`${JSON.stringify({
+              subsystem: 'participant_mission_poll', status: 'waiting_for_store', ...this.describeFailure(error),
+            })}\n`)
+            // No admission or scheduling against an unknown Mission disposition. Independent
+            // stop/failure signals still wake this Host. No scientific operation is replayed.
+            if (!this.stopping && this.failure === null) await this.waitForNextPoll()
+            continue
+          }
+          if (busyPolls) {
+            process.stderr.write(`${JSON.stringify({ subsystem: 'participant_mission_poll', status: 'read_resumed', busy_polls: busyPolls })}\n`)
+            busyPolls = 0
+          }
           if (mission.mission_id !== this.config.missionId) throw new Error('Mission execution read belongs to another Mission')
           if (mission.effective !== true || mission.lifecycle !== 'active' || mission.mission_continuation === 'closeout') {
             if (mission.mission_continuation === 'closeout' && mission.admitted_result === null) throw new Error('Mission closeout has no canonical admitted result')
@@ -2275,10 +2310,7 @@ export class ParticipantMissionHost {
           if (!['retired', 'failed'].includes(execution.phase)
               && (this.closeoutAssignmentId === null || execution.assignmentId === this.closeoutAssignmentId)) this.queue(`execution:${execution.executionId}`, () => this.reconcileExecution(execution, parkedThisPass))
         }
-        await new Promise<void>(resolve => {
-          const timer = setTimeout(() => { this.wakeResolve = null; resolve() }, this.config.pollIntervalMs)
-          this.wakeResolve = () => { clearTimeout(timer); resolve() }
-        })
+        await this.waitForNextPoll()
       }
     } finally { signal?.removeEventListener('abort', abort) }
   }

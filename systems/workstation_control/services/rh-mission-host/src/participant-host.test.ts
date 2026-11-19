@@ -1974,6 +1974,75 @@ test('a missing stop-report reply recovers its original report without repeating
   } finally { await h.cleanup() }
 })
 
+const executionPollUnavailable = [{ code: 'mission_operation_unavailable', message: 'private owner detail' }]
+const executionPollCommand = { action: 'read_organization', mode: 'mission_execution',
+  owner_failure_diagnostic: { stage: 'owner_open', sqlite_errorcode: 5, sqlite_errorname: 'SQLITE_BUSY' } } as const
+
+test('a busy Mission execution poll defers scheduling until a fresh read and honors the subsequent Mission fence', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.host.initialize()
+  const trace: string[] = []
+  const read = h.bridge.readOrganization.bind(h.bridge)
+  const active = await read({ mode: 'mission_execution' })
+  const fenced = { ...active, effective: false, lifecycle: 'fenced' }
+  let polls = 0
+  h.bridge.readOrganization = async (...args) => {
+    if (args[0].mode !== 'mission_execution') return read(...args)
+    polls++
+    if (polls === 1) {
+      trace.push('busy')
+      setImmediate(() => trace.push('yielded'))
+      throw new MissionBridgeError('unavailable', 1, executionPollUnavailable, null, undefined, executionPollCommand)
+    }
+    trace.push(polls === 2 ? 'active' : 'fenced')
+    return polls === 2 ? active : fenced
+  }
+  const owner = h.host as unknown as { requireControl(): ParticipantOperationalControl }
+  owner.requireControl().refreshCapacity = async () => { trace.push('schedule') }
+  assert.deepEqual(await h.host.run(), { status: 'mission_stopped', owner: fenced })
+  assert.deepEqual(trace, ['busy', 'yielded', 'active', 'schedule', 'fenced'])
+  assert.equal(h.nativeRequests.length, 0)
+  await h.host.close()
+})
+
+test('an operator stop during a busy Mission poll takes effect before another scheduling read', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.host.initialize()
+  const controller = new AbortController()
+  let polls = 0
+  h.bridge.readOrganization = async () => {
+    assert.equal(++polls, 1)
+    setImmediate(() => controller.abort())
+    throw new MissionBridgeError('unavailable', 1, executionPollUnavailable, null, undefined, executionPollCommand)
+  }
+  assert.deepEqual(await h.host.run(controller.signal), { status: 'operator_stopped' })
+  assert.equal(polls, 1)
+  assert.equal(h.nativeRequests.length, 0)
+  await h.host.close()
+})
+
+test('an unclassified Mission poll error preserves the original failure without retrying', async t => {
+  const h = await harness()
+  t.after(() => h.cleanup())
+  await h.host.initialize()
+  for (const error of [
+    new MissionBridgeError('unavailable', 1, executionPollUnavailable),
+    new MissionBridgeError('unavailable', 1, [{ code: 'workspace_error' }], null, undefined, executionPollCommand),
+    new MissionBridgeError('unavailable', 1, [...executionPollUnavailable, { code: 'workspace_error' }], null, undefined, executionPollCommand),
+    new MissionBridgeError('unavailable', null, executionPollUnavailable, 'SIGTERM', undefined, executionPollCommand),
+    new MissionBridgeError('unavailable', 1, executionPollUnavailable, null, undefined, { ...executionPollCommand, mode: 'list' }),
+  ]) {
+    let calls = 0
+    h.bridge.readOrganization = async () => { assert.equal(++calls, 1); throw error }
+    await assert.rejects(h.host.run(), err => err === error)
+    assert.equal(calls, 1)
+  }
+  assert.equal(h.nativeRequests.length, 0)
+  await h.host.close()
+})
+
 test('a fault thrown by the installed Host projects its actual module and numeric position', async t => {
   const h = await harness()
   t.after(() => h.cleanup())

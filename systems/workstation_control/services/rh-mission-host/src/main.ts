@@ -301,6 +301,7 @@ function serializeErrorFieldsForLog(
     }))]
     return {
       type: 'MissionBridgeError',
+      ...(error.commandDiagnostic ? { owner_command: error.commandDiagnostic } : {}),
       process_diagnostic: {
         exit_code: Number.isSafeInteger(error.processDiagnostic.exitCode)
           ? error.processDiagnostic.exitCode
