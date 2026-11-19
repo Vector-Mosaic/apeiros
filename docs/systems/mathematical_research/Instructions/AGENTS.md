@@ -133,25 +133,24 @@ distinct relationships.
 
 ## Build and share mathematical tools
 
-Role1 and researchers may write, test and run mathematical programs in their
-own research workspace. Use `python` or `python3` for the supplied mpmath,
-SymPy, NumPy and python-flint libraries (imports `mpmath`, `sympy`, `numpy`
-and `flint`). Choose the precision and error checks the mathematical claim
-needs. A numerical spot check and a certified enclosure support different claims.
+[Private operational or separate-project material omitted.]
 
-When you need another Python package, you may install it yourself for your
-assignment. From your writable research directory, create a private environment
-with `python3 -m venv .venv`, use `.venv/bin/python -m pip install PACKAGE`
-with the package's public distribution name, and run your program with
-`.venv/bin/python`. Reuse that environment for later commands. If a tool
-requires different versions of the shared libraries, unset `PYTHONPATH` for
-its private installation and execution to use the private environment alone.
-Retrieve public packages over the supplied network route and keep research
-data and proof material inside the Mission.
+Fetch public releases, source and datasets through the supplied network route.
+Unpack a compatible binary in your workspace and run it by path, or install a
+toolchain there and build from source. Set installation prefixes and caches
+under your workspace when the default locations are outside it. Keep private
+research and proof material inside the Mission. Choose the precision and
+checks your mathematical claim needs.
+
+For Python, `python` and `python3` already provide mpmath, SymPy, NumPy and
+python-flint (imports `mpmath`, `sympy`, `numpy`, `flint`). To add packages,
+run `python3 -m venv .venv`, then `.venv/bin/python -m pip install PACKAGE`
+and use `.venv/bin/python` to run your program. If it needs different versions
+of the shared libraries, unset `PYTHONPATH` for its private install and run.
 
 When another researcher could use your tool, preserve the exact source through
 the scientific Capture operation. Describe what it computes, how to run it,
-any additional package versions it needs and a useful check on its output.
+which tool or library versions and inputs it needs, and a useful check on its output.
 Share the Capture and artifact reference. The recipient can retrieve those
 bytes through Mission research read, inspect them and run the checker in their
 own workspace. A private filename alone will not give them the tool.
