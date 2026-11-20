@@ -22,6 +22,7 @@ from .candidate_a1_triage import CandidateA1Ref
 from .evidence_store import EvidenceItemRevision
 from .json_support import canonical_json_bytes
 from .research_model import deep_thaw
+from .scientific_target import RH, TARGETS, for_project
 
 
 ADMISSION_CASE_EVIDENCE_SUBTYPE = "complete_claim_admission_case"
@@ -46,7 +47,6 @@ ADMISSION_DECISION_DISPOSITIONS = frozenset(
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _BASE_NON_INFERENCES = (
-    "does not change canonical RH truth",
     "does not change Mission or Strategy state",
     "does not authorize public disclosure",
 )
@@ -491,7 +491,7 @@ class AdmissionCaseRecord:
         closure = _normalized_owner_refs(self.source_closure)
         limitations = _texts(self.limitations, "limitations")
         non_inferences = _texts(self.non_inferences, "non_inferences")
-        if any(item not in non_inferences for item in _CASE_REVIEW_NON_INFERENCES):
+        if any(item not in non_inferences for item in (*_CASE_REVIEW_NON_INFERENCES, for_project(self.project_id).truth_non_inference)):
             raise ValueError("Admission Case must preserve all non-inferences")
         object.__setattr__(self, "source_closure", closure)
         object.__setattr__(self, "limitations", limitations)
@@ -551,7 +551,7 @@ def prepare_admission_case(
         sorted(
             {
                 *_texts(non_inferences, "non_inferences"),
-                *_CASE_REVIEW_NON_INFERENCES,
+                *_CASE_REVIEW_NON_INFERENCES, for_project(project_id).truth_non_inference,
             }
         )
     )
@@ -649,7 +649,8 @@ class AdmissionReviewRecord:
         cited = _normalized_owner_refs(self.cited_basis, "cited_basis")
         limits = _texts(self.limitations, "limitations")
         non = _texts(self.non_inferences, "non_inferences")
-        if any(item not in non for item in _CASE_REVIEW_NON_INFERENCES):
+        if (any(item not in non for item in _CASE_REVIEW_NON_INFERENCES)
+            or not any(target.truth_non_inference in non for target in TARGETS)):
             raise ValueError("Admission Review must preserve all non-inferences")
         object.__setattr__(self, "objections", objections)
         object.__setattr__(self, "cited_basis", cited)
@@ -717,6 +718,7 @@ def prepare_admission_review(
     cited_basis: Sequence[AdmissionOwnerRevisionRef] = (),
     limitations: Sequence[str] = (),
     non_inferences: Sequence[str] = (),
+    project_id: str = RH.project_id,
 ) -> AdmissionReviewRecord:
     resolutions = tuple(sorted(objection_resolutions, key=lambda row: row.objection_index))
     obs = tuple(sorted(objections))
@@ -726,7 +728,7 @@ def prepare_admission_review(
         sorted(
             {
                 *_texts(non_inferences, "non_inferences"),
-                *_CASE_REVIEW_NON_INFERENCES,
+                *_CASE_REVIEW_NON_INFERENCES, for_project(project_id).truth_non_inference,
             }
         )
     )
@@ -815,7 +817,8 @@ class AdmissionDecisionRecord:
             raise ValueError("reject requires exact Case-bounded cited basis")
         limits = _texts(self.limitations, "limitations")
         non = _texts(self.non_inferences, "non_inferences")
-        if any(item not in non for item in _DECISION_NON_INFERENCES):
+        if (any(item not in non for item in _DECISION_NON_INFERENCES)
+            or not any(target.truth_non_inference in non for target in TARGETS)):
             raise ValueError("Admission Decision must preserve all non-inferences")
         binding = (
             None
@@ -841,7 +844,7 @@ class AdmissionDecisionRecord:
                 "proved" if binding["candidate_disposition"] == "proof" else "disproved"
             )
             if (
-                binding["target"] != "riemann_hypothesis"
+                binding["target"] not in tuple(target.selector for target in TARGETS)
                 or binding["result"] != expected_result
                 or binding["candidate_ref"] != self.candidate_ref.to_payload()
                 or binding["case_ref"] != self.case_ref.to_payload()
@@ -909,6 +912,7 @@ def prepare_admission_decision(
     decision_basis: str,
     candidate_disposition: str,
     exact_claim: str,
+    project_id: str = RH.project_id,
     objections: Sequence[AdmissionMaterialObjection] = (),
     cited_basis: Sequence[AdmissionOwnerRevisionRef] = (),
     limitations: Sequence[str] = (),
@@ -919,7 +923,7 @@ def prepare_admission_decision(
         if candidate_disposition not in {"proof", "disproof"}:
             raise ValueError("Candidate disposition must be proof or disproof")
         binding = {
-            "target": "riemann_hypothesis",
+            "target": for_project(project_id).selector,
             "result": "proved" if candidate_disposition == "proof" else "disproved",
             "candidate_disposition": candidate_disposition,
             "exact_claim": _text(exact_claim, "exact claim"),
@@ -934,7 +938,7 @@ def prepare_admission_decision(
         sorted(
             {
                 *_texts(non_inferences, "non_inferences"),
-                *_DECISION_NON_INFERENCES,
+                *_DECISION_NON_INFERENCES, for_project(project_id).truth_non_inference,
             }
         )
     )
@@ -1197,6 +1201,13 @@ def admission_lineage_authority_violation(
         or decision.review_ref != review_ref
     ):
         return "Decision lineage differs"
+    binding = decision.canonical_result_binding
+    if binding is not None and (
+        binding["target"] != for_project(case.project_id).selector
+        or binding["candidate_disposition"] != case.candidate_disposition
+        or binding["exact_claim"] != case.exact_claim
+    ):
+        return "Decision binding differs from the frozen project's complete claim"
     if review.prior_review_ref is not None:
         if prior_review is None:
             return "corrected Review lacks its exact prior Review"

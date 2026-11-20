@@ -14,23 +14,26 @@ for path in (Path(__file__).resolve().parents[1], Path(__file__).resolve().paren
         sys.path.insert(0, str(path))
 
 from current_participant_admission_fixture import (
-    _assign_formal, _evidence_ref, current_participant_admission_case_fixture,
+    _assign_formal, _evidence_ref, current_participant_admission_case_fixture, open_complete_case,
 )
 from research_core.mission_interface import MissionInterface, MissionInterfaceError
 from research_core.complete_claim_admission import AdmissionEvidenceRef
 from research_core.intermediate_admission import intermediate_decision_id
 from research_core.mission_operation_contract import MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION
 from research_core.research_model import deep_thaw
+from research_core.scientific_target import RH, BSD
 from research_core.workspace_store import StaleCommandError, WorkspaceStoreError
 
 
 @unittest.skipUnless(os.name == "posix" and os.environ.get("RH_NATIVE_INDEX_LIBRARY")
                      and os.environ.get("RH_NATIVE_INDEX_SHA256"),
                      "requires the Linux staging-admitted native library")
-class CurrentIntermediateAdmissionTests(unittest.TestCase):
+class IntermediateAdmissionHarness(unittest.TestCase):
+    project = RH
+
     def setUp(self):
         # Keep an unrelated, genuine complete-target A1 open throughout the test.
-        self.existing = current_participant_admission_case_fixture(self)
+        self.existing = current_participant_admission_case_fixture(self, commissioning_project_id=self.project.project_id)
         self.h = self.existing.harness
         self.interface = self.existing.interface
         self.author = self.h.assignment(self.h.role1, responsibility_id="investigation.admission-fixture",
@@ -58,7 +61,7 @@ class CurrentIntermediateAdmissionTests(unittest.TestCase):
                 "exact_statement": statement, "mechanism": derivation,
                 "scope_and_reach": "A bounded fixture statement about the source identity.",
                 "standing": {"status": "open", "basis": "Submitted for independent intermediate review."},
-                "non_inferences": ["No verdict on RH."],
+                "non_inferences": ["No complete-target verdict."],
                 **qualifications,
             },
         }
@@ -138,6 +141,7 @@ class CurrentIntermediateAdmissionTests(unittest.TestCase):
         self.assertEqual(self.h.store.read_metadata()["current_project_commit"], prior_cut)
         return original, admitter, _evidence_ref(published["record_ref"])
 
+class CurrentIntermediateAdmissionTests(IntermediateAdmissionHarness):
     def test_live_reviewed_theta_criterion_reaches_fresh_researcher_without_terminal_effect(self):
         from research_core.canonical_items import canonical_item_read
         from test_discovery_feed import assert_reviewed_criterion_consumers
@@ -684,6 +688,57 @@ class CurrentIntermediateAdmissionTests(unittest.TestCase):
         self.assertIsNone(store.read_admitted_result(mission_id))
         with store.direct_recovery_read_scope():
             self.assertEqual(store.read_observation_cut(), stopped)
+
+
+class BSDIntermediateAdmissionTests(IntermediateAdmissionHarness):
+    project = BSD
+
+    def test_published_lemma_correction_and_protected_rank_target(self):
+        target_handle = "canonical:claims/" + BSD.claim_id
+        target = self.read_item(target_handle)
+        self.assertEqual(target["revision"], 0)
+        claim_id = "claim.square-identity"
+        handle = "canonical:claims/" + claim_id
+        first = self.candidate("square-one", "For an integer r, (r+1)²−r² = 2r+1.",
+                               "Expand the square and subtract r².")
+        self.publish("square-one", first, claim_id=claim_id, expected_head=None, dependencies=[],
+                     change_basis="Record the identity for integer inputs.")
+        old = self.read_item(handle)
+        second = self.candidate("square-real", "For a real r, (r+1)²−r² = 2r+1.",
+                                "The same ring identity applies to every real input.")
+        self.publish("square-real", second, claim_id=claim_id, expected_head=old["current_ref"], dependencies=[],
+                     change_basis="Broaden the domain from integer to real inputs.")
+        with self.assertRaisesRegex((MissionInterfaceError, ValueError, WorkspaceStoreError), "protected target"):
+            self.interface.open_participant_admission_case({"candidate_ref": second, "intermediate": {
+                "claim_id": BSD.claim_id, "expected_head": target["current_ref"], "dependencies": [],
+                "change_basis": "Test the independent protection on changing the final target."}},
+                binding=self.h.role1, operation_id="intermediate-fixture.protect-bsd")
+        fresh = MissionInterface.open(self.h.store.paths.root, BSD.project_id, self.h.mission_id,
+                                      canonical_snapshot=self.h.fixture.canonical_snapshot)
+        latest = self.read_item(handle, interface=fresh)
+        self.assertEqual(latest["revision"], 2)
+        self.assertEqual(latest["predecessor"], old["current_ref"])
+        previous = self.read_item(handle + "@1", interface=fresh)
+        self.assertEqual(previous["document"], old["document"])
+        self.assertEqual(previous["temporal_status"], "superseded_at_cut")
+        self.assertEqual(self.read_item(target_handle, interface=fresh)["current_ref"], target["current_ref"])
+        self.assertIsNone(self.h.store.read_admitted_result(self.h.mission_id))
+
+        # A complete BSD Case relying on this publication reopens the bound
+        # BSD release when its admitter checks the cited mathematical premise.
+        premise = latest["publication_ref"]
+        complete = open_complete_case(self, self.h, self.interface, self.existing.context_ref, label="bsd-using-lemma",
+            supporting_refs=[{"id": "evidence:" + premise["evidence_id"], "revision": premise["revision"]}])
+        reviewer, grant = complete.assign("admission_reviewer", name="bsd-using-lemma-review")
+        self.interface.execute_participant_formal({"mode": "submit", "disposition": "no_material_objection",
+            "review_finding": "Engineering fixture cites the current intermediate claim."}, grant=grant,
+            binding=reviewer, operation_id=complete.operation_ids["review"])
+        admitter, grant = complete.assign("admitter", name="bsd-using-lemma-admitter")
+        decision = self.interface.execute_participant_formal({"mode": "submit", "disposition": "authorize_exact_delta",
+            "decision_basis": "The exact fixture source still matches the reviewed revision."}, grant=grant,
+            binding=admitter, operation_id=complete.operation_ids["decision"])
+        self.assertEqual(decision["canonical_result_binding"]["target"], BSD.selector)
+        self.assertIsNone(self.h.store.read_admitted_result(self.h.mission_id))
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ from typing import Any, Mapping, Sequence
 
 from .json_support import canonical_json_bytes
 from .research_model import deep_freeze, deep_thaw
+from .scientific_target import BSD
 from .workspace_schema import IdentityKind, TypedWorkspaceId
 
 
@@ -103,6 +104,28 @@ CURRENT_MISSION_PURPOSE = deep_freeze({
     **FINITE_EVIDENCE_MISSION_PURPOSE,
     "objective": SUCCESSOR_MISSION_OBJECTIVE,
     "proof_standard": "A genuinely correct, " + _PROOF_REQUIREMENTS,
+})
+BSD_MISSION_PURPOSE = deep_freeze({
+    "objective": (
+        "Aim to be the first to produce a correct, independently checkable proof or "
+        "disproof of the rank form of the Birch and Swinnerton-Dyer conjecture. "
+        + BSD.statement + " " + _RESEARCH_DIRECTIONS
+    ),
+    "proof_standard": (
+        "Give an unconditional proof for every elliptic curve over Q, directly or "
+        "through a proved reduction, or rigorously exhibit a curve whose algebraic "
+        "and analytic ranks differ. Disjoint certified bounds suffice for a "
+        "counterexample. State the exact dependencies and provide enough evidence "
+        "to reconstruct each mathematical inference and computational certificate."
+    ),
+    "non_goals": [
+        "Inferring the universal rank equality from finitely many tested curves, "
+        "approximate L-values, model agreement or success of a tool run.",
+        "Making the stronger leading-coefficient formula a required part of a "
+        "solution to the selected rank conjecture.",
+        *LEGACY_MISSION_PURPOSE["non_goals"][3:],
+    ],
+    "closeout_conditions": LEGACY_MISSION_PURPOSE["closeout_conditions"],
 })
 _HISTORICAL_PURPOSES = {
     purpose["objective"]: purpose
@@ -276,6 +299,7 @@ def _model_selection_text(value: Any, location: str) -> str:
 def successor_mission_contract(
     contract: Mapping[str, Any] | None = None,
     *,
+    project_id: str = "project.riemann_hypothesis",
     selected_capabilities: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     """Build the current default or validate an exact current or historical contract.
@@ -285,12 +309,16 @@ def successor_mission_contract(
     helper effort. Validation is not model availability or runtime admission.
     """
 
-    expected_purpose = CURRENT_MISSION_PURPOSE
+    bsd = project_id == BSD.project_id
+    expected_purpose = BSD_MISSION_PURPOSE if bsd else CURRENT_MISSION_PURPOSE
     policy_version = None
     reasoning_effort = "ultra"
     helper_reasoning_effort = None
     if contract is None:
-        model = _CURRENT_MODEL
+        model = "gpt-6.2-astra" if bsd else _CURRENT_MODEL
+        if bsd:
+            policy_version = 3
+            helper_reasoning_effort = reasoning_effort
         selections_input: Any = (
             selected_capabilities
             if selected_capabilities is not None
@@ -314,7 +342,8 @@ def successor_mission_contract(
         purpose = _mapping(persisted["purpose"], "successor_mission_contract.purpose")
         _exact(purpose, _PURPOSE_KEYS, "successor_mission_contract.purpose")
         objective = _text(purpose["objective"], "successor_mission_contract.purpose.objective")
-        expected_purpose = _HISTORICAL_PURPOSES.get(objective, CURRENT_MISSION_PURPOSE)
+        if not bsd:
+            expected_purpose = _HISTORICAL_PURPOSES.get(objective, CURRENT_MISSION_PURPOSE)
         closeout = _mapping(
             purpose["closeout_conditions"],
             "successor_mission_contract.purpose.closeout_conditions",
@@ -587,7 +616,7 @@ def _direct_mission_lifecycle_source(mission: Mapping[str, Any]) -> Mapping[str,
         {
             "purpose": record["purpose"],
             "execution_policy": record["execution_policy"],
-        }
+        }, project_id=record["project_id"],
     )
     _text(record["mission_id"], "mission.mission_id")
     _scientific_context_identity(record.get("scientific_context_id"))
@@ -861,6 +890,7 @@ __all__ = [
     "MissionFenceReason",
     "MissionOwnerError",
     "CURRENT_MISSION_PURPOSE",
+    "BSD_MISSION_PURPOSE",
     "FINITE_EVIDENCE_MISSION_PURPOSE",
     "LEGACY_MISSION_PURPOSE",
     "SUCCESSOR_MISSION_OBJECTIVE",

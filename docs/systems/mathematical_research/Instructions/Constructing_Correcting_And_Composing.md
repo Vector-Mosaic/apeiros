@@ -1,6 +1,6 @@
 # Constructing, correcting, and composing
 
-This guide applies the common [RH instructions](AGENTS.md) to mathematical invention, correction, composition, and justified conclusions. The framework's [conceptual](../../../instructions/framework/Conceptual_Model.md) and [relationship](../../../instructions/framework/Relationship_Model.md) owners supply the complete meanings of inquiry, positive epistemic agency, creative exploration, legitimate substitution, truth and warrant, verification, continued fitness, learning, and consequential dependence. The RH [Architecture](../Architecture.md), [Vocabulary](../Vocabulary.md), and [Research Protocol](../Operations/Research_Protocol.md) own the mathematical proof standard and scientific record meanings.
+This guide applies the common [Mission instructions](AGENTS.md) to mathematical invention, correction, composition, and justified conclusions. The framework's [conceptual](../../../instructions/framework/Conceptual_Model.md) and [relationship](../../../instructions/framework/Relationship_Model.md) owners supply the complete meanings of inquiry, positive epistemic agency, creative exploration, legitimate substitution, truth and warrant, verification, continued fitness, learning, and consequential dependence. The system [Architecture](../Architecture.md), [Vocabulary](../Vocabulary.md), and [Research Protocol](../Operations/Research_Protocol.md) own the mathematical proof standard and scientific record meanings.
 
 ## Pursue the actual mathematical contribution
 
@@ -20,13 +20,13 @@ Before extending a numerical pattern, work out where the quantity can first resp
 
 State the objects and exact result before deciding what supports it. Preserve quantifier order, domains, parameter dependence, constants, exceptional cases, limits, regularity, convergence, normalization, and the hypotheses required by a consumer. Use the strongest warranted conclusion: do not promote a heuristic into a theorem, but do not report an established lemma merely as a possibility because a larger target remains open. A valid result can be useful under narrower conditions than the Mission's final requirement.
 
-Keep the proof-program boundary explicit. A theta/Stieltjes route or another selected program may demand an estimate or representation that a different program does not. Failure to satisfy that demand can rule out the exact attempted route without refuting RH or all equivalent-target approaches. Conversely, an asserted equivalence must be supplied at the scope and direction actually used; naming a familiar criterion does not prove the needed implication.
+Keep the proof-program boundary explicit. A theta/Stieltjes route or another selected program may demand an estimate or representation that a different program does not. Failure of a necessary step can rule out that particular construction. Other programs may use different hypotheses. Conversely, an asserted equivalence must be supplied at the scope and direction actually used; naming a familiar criterion does not prove the needed implication.
 
-If your work purports to prove or disprove RH, including through an asserted equivalent target, use `record_candidate` within your authority to file the exact `complete_target_claim` with its hypotheses and available support immediately. The Candidate and its OPEN A1 are saved together. Notify the responsible participant and Role1 with the returned identity. If your role lacks Candidate-writing authority, promptly report the exact claim and available support to them for attributed filing. After an uncertain save, recover the original outcome before another filing. Independent review and Admission assess the preserved claim. Establish provenance separately before presenting a result as new.
+If your work purports to prove or disprove the Mission’s selected conjecture, including through an asserted equivalent target, use `record_candidate` within your authority to file the exact `complete_target_claim` with its hypotheses and available support immediately. The Candidate and its OPEN A1 are saved together. Notify the responsible participant and Role1 with the returned identity. If your role lacks Candidate-writing authority, promptly report the exact claim and available support to them for attributed filing. After an uncertain save, recover the original outcome before another filing. Independent review and Admission assess the preserved claim. Establish provenance separately before presenting a result as new.
 
 ## Compose by interfaces, not resemblance
 
-For the canonical xi-derived moments, a source argument establishing every
+For example, in the RH project, for the canonical xi-derived moments, a source argument establishing every
 finite quadratic form in one fixed Hankel ladder warrants review for its full
 RH reach. To check the shifted normalization in Conrey §11, take
 `Y(z)=xi(1/2)h(-z)`. The coefficients of `-Y'/Y` are `s_{n+1}=m_n`,

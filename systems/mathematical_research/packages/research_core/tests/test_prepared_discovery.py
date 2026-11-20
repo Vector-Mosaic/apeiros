@@ -35,6 +35,10 @@ class PreparedDiscoveryTests(unittest.TestCase):
         return PreparedDiscoveryReader(self.fixture.root, project, mission, canonical_root=self.fixture.source)
 
     def test_scoped_feed_resume_and_authenticated_record(self):
+        with self.assertRaisesRegex(ValueError, "operator's selected index"):
+            advance_feed(self.reader, state_path=self.cursor, sink=self.sink, expected_index_id="b" * 64)
+        self.assertFalse(self.cursor.exists())
+        self.assertFalse(self.sink.sources)
         def step():
             return advance_feed(self.reader, state_path=self.cursor, sink=self.sink, page_size=1)
 

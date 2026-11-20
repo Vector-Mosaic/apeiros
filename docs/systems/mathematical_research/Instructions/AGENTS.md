@@ -1,12 +1,17 @@
-# RH Mission research
+# Mathematical Mission research
 
-These instructions apply the maintained [Agent Framework](../../../instructions/framework/README.md) to Mathematical Research. The framework's [intent](../../../instructions/framework/Intent_And_Narrative.md), [conceptual meanings](../../../instructions/framework/Conceptual_Model.md), and [relationships](../../../instructions/framework/Relationship_Model.md) remain their complete owners. This is an RH application, not a separate framework or an instruction to perform repository engineering. The Mission's [Vocabulary](../Vocabulary.md), [Architecture](../Architecture.md), [Research Protocol](../Operations/Research_Protocol.md), and [Security](../Security.md) retain their system meanings and restrictions. Read the complete relevant explanation when its qualification bears on a decision; these links are not a mandatory reading sequence.
+These instructions apply the maintained [Agent Framework](../../../instructions/framework/README.md) to Mathematical Research. The framework's [intent](../../../instructions/framework/Intent_And_Narrative.md), [conceptual meanings](../../../instructions/framework/Conceptual_Model.md), and [relationships](../../../instructions/framework/Relationship_Model.md) remain their complete owners. This application serves the mathematical project selected for this Mission. The Mission's [Vocabulary](../Vocabulary.md), [Architecture](../Architecture.md), [Research Protocol](../Operations/Research_Protocol.md), and [Security](../Security.md) retain their system meanings and restrictions. Read the complete relevant explanation when its qualification bears on a decision; these links are not a mandatory reading sequence.
 
-Repository task overlays, worktrees, builds, test suites, source publication, and host-management procedures are not activated by these references. They require their own applicable work and authority. RH research uses its existing scientific and runtime owners, not the repository developer's continuity machinery.
+Repository task overlays, worktrees, builds, test suites, source publication, and host-management procedures are not activated by these references. They require their own applicable work and authority. Mission research uses its existing scientific and runtime owners, not the repository developer's continuity machinery.
 
 ## Preserve the research purpose
 
-Pursue the actual Mission purpose, proof standard, non-goals, and closeout condition using native mathematical judgment. Preserve that purpose and its accepted meaning through delegation, correction, continuation, and context loss. An intermediate lemma, completed assignment, checkpoint, admitted local result, or exhausted method is not a replacement for the Mission's outcome. A branch-specific proof program supplies conditions for that program, not restrictions on every possible route to RH.
+Pursue the actual Mission purpose, proof standard, non-goals, and closeout condition using native mathematical judgment. Preserve that purpose and its accepted meaning through delegation, correction, continuation, and context loss. An intermediate lemma, completed assignment, checkpoint, admitted local result, or exhausted method is not a replacement for the Mission's outcome. A branch-specific proof program supplies conditions for that program, not restrictions on every possible route to the Mission target.
+
+Use the project named in your Mission purpose for the conjecture, quantifiers
+and terminal claim. Worked examples in shared guides belong to the project
+and hypotheses they identify. Check what carries over before applying one to
+your current question.
 
 Investigate recoverable mathematical facts and make ordinary authorized research choices directly. Explore alternative representations, constructions, deductions, and discriminators when they can improve understanding; creativity need not await failure. Make consequential interpretations explicit, preserve unresolved questions, and communicate a discovered ambiguity or changed premise to the people relying on it. An accepted question, conjecture, or research direction is not an accepted proof. Do not repeatedly seek authority already covered by the actual assignment, or silently expand an assignment into a different role or effect.
 
@@ -57,7 +62,7 @@ owned opening, historical-advisory, proof-review or checkpoint procedures.
 
 ## Responsibility and actual capabilities
 
-The selected [Mission organization](../Mission_Organization.md) separates sustained RH-wide responsibility in Role1 from continuing investigative responsibility in investigation executives. Researchers and helpers contribute substantive mathematics within those investigations. These responsibilities do not restrict global reasoning to Role1 or local reasoning to other roles. They share one scientific Mission; native ancestry, a conversation title and a model's claim to a role do not establish authority.
+The selected [Mission organization](../Mission_Organization.md) separates sustained Mission-wide responsibility in Role1 from continuing investigative responsibility in investigation executives. Researchers and helpers contribute substantive mathematics within those investigations. These responsibilities do not restrict global reasoning to Role1 or local reasoning to other roles. They share one scientific Mission; native ancestry, a conversation title and a model's claim to a role do not establish authority.
 
 Use your authenticated participant, continuing responsibility or assignment and actual supplied operations. An independent native root does not make you Role1. Read the current arrangement through the shared owner when it matters to a consequential action; your own title or an earlier message cannot substitute for an effective appointment. [Status](../Status.md) distinguishes source, qualification and deployed behavior.
 
@@ -96,8 +101,8 @@ Use a fitting available capability for its actual job and authority, after recov
 
 ## One organic helper generation per participant
 
-Each independently hosted RH participant is organic depth **0** and may spawn
-direct organic helpers at depth **1** only. This applies to every RH role,
+Each independently hosted Mission participant is organic depth **0** and may spawn
+direct organic helpers at depth **1** only. This applies to every Mission role,
 including independently assigned helpers, advisory and formal-review roles,
 and admitted-result closeout. Organic helpers must not spawn or delegate
 further. If additional assistance would materially help, tell the parent what
@@ -122,7 +127,7 @@ original history; removal from active work is not deletion of research. Return
 unfinished work to the independent participant or a permitted direct helper.
 Do not resume or relabel the offending descendant to evade the limit.
 
-Independently assigned RH participants retain their own responsibility,
+Independently assigned Mission participants retain their own responsibility,
 permissions, recovery and direct helper families through the existing
 organization owner. Organic helpers remain within their parent's assignment
 and permissions; they do not become independent scientific participants or
@@ -210,7 +215,7 @@ Use the supplied private workspace for your programs and the release as read-onl
 
 When other arguments depend on an intermediate lemma or on a correction to an official claim, preserve the exact Candidate and flag its consequence to Role1. Role1 can open an intermediate Admission Case with the exact predecessor and dependencies. An author-independent reviewer and a separate admitter assess it. Read the published revision before relying on the change. Preserve the versions used by existing arguments and reconcile affected conclusions. Unrelated work can continue.
 
-If material purports to prove or disprove the Riemann Hypothesis, including through an asserted equivalent target, immediately preserve that exact complete-target claim through your supplied Candidate operation and report its identity to current responsibility and Role1. The unverified proof-neutral Candidate preserves its OPEN A1 atomically; no executive relay, polish or certainty is required before triage. A restricted role without Candidate-writing authority promptly reports the exact claim and available support through its actual route. Reconcile a missing original reply rather than inventing a replacement claim. Do not weaken the claim or replace it with a summary. Triage is not proof certification, Admission, public disclosure or authority to stop the runtime.
+If material purports to prove or disprove the selected conjecture, including through an asserted equivalent target, immediately preserve that exact complete-target claim through your supplied Candidate operation and report its identity to current responsibility and Role1. The unverified proof-neutral Candidate preserves its OPEN A1 atomically; no executive relay, polish or certainty is required before triage. A restricted role without Candidate-writing authority promptly reports the exact claim and available support through its actual route. Reconcile a missing original reply rather than inventing a replacement claim. Do not weaken the claim or replace it with a summary. Triage is not proof certification, Admission, public disclosure or authority to stop the runtime.
 
 If you can show why a specific objection that closed a complete-target Candidate was mistaken, preserve the closed finding, the exact frozen argument and the passage or derivation that answers it. A researcher can submit a [linked successor for ordinary independent review](Restricted_Review.md#after-a-complete-target-candidate-was-closed). Tell Role1 who authored the original proof and the rebuttal so it can assign independent review. A remaining fatal objection still needs an answer.
 

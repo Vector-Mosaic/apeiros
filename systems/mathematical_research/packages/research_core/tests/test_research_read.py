@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import unittest
 from unittest import mock
 
@@ -136,6 +137,54 @@ class ResearchReadTests(CurrentParticipantReadFixture, unittest.TestCase):
             "standing": {"status": "open", "basis": "An unverified finite fixture."},
         })
         self.assertEqual(result["status"], "completed", result)
+
+    def test_shared_collection_followup_and_signed_cursor_stay_bound_for_researcher(self):
+        from research_core import mission_discovery as discovery
+        researcher = self._assignment("assignment.library")
+        select = {"query": "Selmer", "collection": "shared-library", "page_size": 1}
+        handle = "rd1:" + "a" * 64 + ":p1"
+        hit = {"source": {"corpus": "external"}, "handle": handle, "passage": {"text": "A Selmer group."}}
+        first = {"status": "ok", "index_id": "library", "snapshot": 7, "items": [hit], "next_offset": 1}
+        exact = {"status": "ok", "index_id": "library", "snapshot": 7, **hit, "passages": [hit["passage"]]}
+        last = {**first, "items": [], "next_offset": None}
+        with mock.patch.object(discovery, "_request", side_effect=[first, exact, last]) as resolver:
+            page = self._read("discover", binding=researcher, **select)["result"]
+            followup = page["items"][0]["read"]
+            self.assertEqual(followup["collection"], "shared-library")
+            self.assertEqual(self._read(binding=researcher, **followup)["result"]["items"][0]["handle"], handle)
+            self.assertTrue(page["next_cursor"])
+            with self.assertRaisesRegex(MissionInterfaceError, "continuation"):
+                self._read("discover", binding=researcher, **{**select, "collection": "project"}, cursor=page["next_cursor"])
+            final = self._read("discover", binding=researcher, **select, cursor=page["next_cursor"])["result"]
+            self.assertIsNone(final["next_cursor"])
+        self.assertEqual(len(resolver.call_args_list), 3)
+        self.assertTrue(all(call.kwargs["shared_library"] for call in resolver.call_args_list))
+        self.assertEqual(resolver.call_args_list[0].args[0]["corpora"], ["external"])
+        self.assertEqual(resolver.call_args_list[2].args[0]["index_id"], "library")
+        with mock.patch.object(discovery, "_request") as resolver, self.assertRaisesRegex(MissionInterfaceError, "collection"):
+            self._read("discover_batch", binding=researcher, queries=[
+                {"query": "curve", "collection": "shared-library"}, {"query": "Selmer"}])
+        resolver.assert_not_called()
+
+    @unittest.skipUnless(os.environ.get("RESEARCH_SHARED_LIBRARY_SOCKET"),
+                         "requires the selected staging external library reader")
+    def test_role1_and_researcher_read_installed_shared_external_library(self):
+        researcher = self._assignment("assignment.real-library")
+        selection = {"query": "Selmer", "page_size": 1, "collection": "shared-library"}
+        page = self._read("discover", **selection)["result"]
+        self.assertEqual(page["state"], "present")
+        self.assertTrue(page["next_cursor"])
+        first = page["items"][0]
+        self.assertEqual(first["source"]["corpus"], "external")
+        exact = self._read(binding=researcher, **first["read"])["result"]
+        self.assertEqual(exact["coverage"]["index_id"], page["coverage"]["index_id"])
+        self.assertEqual(exact["items"][0]["passage"], first["passage"])
+        second = self._read("discover", **selection, cursor=page["next_cursor"])["result"]
+        self.assertEqual(second["snapshot"], page["snapshot"])
+        self.assertNotEqual(second["items"][0]["handle"], first["handle"])
+        status = self._read("discovery_status", collection="shared-library", binding=researcher)["result"]
+        self.assertEqual(status["coverage"]["index_id"], page["coverage"]["index_id"])
+        self.assertTrue(all(v["corpus"] == "external" for v in status["coverage"]["declared_inputs"]))
 
     def test_all_workers_and_helpers_read_without_grants_or_writers(self):
         researcher = self._assignment("assignment.read.researcher")

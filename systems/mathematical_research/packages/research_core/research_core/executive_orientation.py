@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .canonical_snapshot import (
-    CANONICAL_STATE_REPO_PATH,
+    canonical_state_path_for_project,
     load_canonical_snapshot,
     verify_snapshot_current,
 )
@@ -34,6 +34,7 @@ from .mission_frontier import (
 from .json_support import canonical_json_bytes
 from .mission_operation_contract import PUBLICATION_QUALIFICATION_FIELDS, ROOT_RETRIEVE_MODES
 from .research_model import deep_thaw
+from .scientific_target import BSD, RH, for_project
 from .workspace_schema import IdentityKind, TypedWorkspaceId
 from .workspace_store import (
     StaleCommandError,
@@ -847,7 +848,9 @@ def canonical_snapshot_in_snapshot(service: Any) -> Any:
     """
     metadata = service._store.read_metadata()
     authority_json = metadata["canonical_authority_json"]
-    authority = _validated_current_canonical_authority_json(authority_json)
+    authority = _validated_current_canonical_authority_json(
+        authority_json, expected_project_id=service._store.project_id,
+    )
     authority_raw = authority_json.encode("utf-8")
     if hashlib.sha256(authority_raw).hexdigest() != metadata["canonical_authority_digest"]:
         raise WorkspaceIntegrityError("executive_orientation_canonical_binding_mismatch")
@@ -856,7 +859,7 @@ def canonical_snapshot_in_snapshot(service: Any) -> Any:
         root = service._canonical_repo_root
         if root is None:
             root = Path(__file__).resolve().parents[5]
-        path = root / CANONICAL_STATE_REPO_PATH
+        path = root / canonical_state_path_for_project(service._store.project_id)
         # Do not let path resolution silently follow a substituted canonical file
         # or directory outside the already selected immutable physical release.
         if (
@@ -872,6 +875,7 @@ def canonical_snapshot_in_snapshot(service: Any) -> Any:
             raise WorkspaceIntegrityError("executive_orientation_canonical_source_invalid")
         loaded = load_canonical_snapshot(
             root,
+            project_id=service._store.project_id,
             source_commit=authority["source_commit"],
         )
         if not loaded.ok or loaded.value is None:
@@ -1269,6 +1273,7 @@ def scientific_context_in_snapshot(
 
 def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
     canonical_snapshot = canonical_snapshot_in_snapshot(service)
+    target = for_project(service._store.project_id)
     # Authenticate the current root6 boundary before operation-local reads.
     metadata = service._store.read_metadata()
     checkpoint = service._store.read_current_mission_checkpoint_summary(
@@ -1370,6 +1375,11 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
         continuity["checkpoint_attention"]["retrieve_call"] = None
     recommended = []
     if not closeout:
+        if target == BSD:
+            recommended.append(_call(
+                "read", "Read the rank conjecture, its quantified scope, proof and counterexample criteria, and source.",
+                ids=[f"canonical:claims/{target.claim_id}"],
+            ))
         # The release seed and the live scientific revisions are distinct
         # sources of one effective claim. Offer a direct read when a published
         # head exists even if the derived discovery index has yet to ingest it.
@@ -1383,7 +1393,8 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
             ))
             from .canonical_items import proof_criterion_for_subject
             criterion = proof_criterion_for_subject(
-                service, family="claims", identity="claim.T-001", cut=int(metadata["current_project_commit"]))
+                service, family="claims", identity=target.claim_id, cut=int(metadata["current_project_commit"])
+            ) if target == RH else None
             if criterion is not None:
                 purpose = ("Reconcile changed premises before relying on the reviewed theta proof criterion."
                            if criterion["premise_conflicts"] else
@@ -1418,8 +1429,8 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
     result = {
         "schema_version": ORIENTATION_SCHEMA,
         "target": {
-            "target": "riemann_hypothesis",
-            "statement": "Every nontrivial zero of the Riemann zeta function has real part one half.",
+            "target": target.selector,
+            "statement": target.statement,
             "canonical_status": _canonical_status(canonical_snapshot, admitted),
         },
         "mission": {

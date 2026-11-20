@@ -293,6 +293,11 @@ separate admitter use their assigned personal grants. On authorization,
 the Store commits the Decision and exact publication together after
 checking the current predecessor and premises. A rejection changes no claim.
 The complete-target process below retains A1 and the inactive project writer.
+Each Mission protects its own target identity from intermediate publication.
+For the BSD project, `claim.BSD-RANK` remains the release-bound rank conjecture.
+Researchers can publish and revise separately identified intermediate results
+through the live path. A favorable downstream Decision checks any published
+premises against that same project's release and current publications.
 
 The `canonical_items` query enumerates published claim heads in pages. A
 normal read of `canonical:claims/<claim-id>` selects the effective claim
@@ -305,7 +310,7 @@ application, the Store rechecks published claims in the Candidate's
 authored source closure and their declared dependencies. Prior Decisions
 remain reconstructible by original operation.
 
-The theta target `claim.T-001` and `obligation.stieltjes` share a
+In the RH project, the theta target `claim.T-001` and `obligation.stieltjes` share a
 conditional proof criterion. Role1 can propose a method for both subjects
 in an intermediate Case for `claim.T-001.proof-criterion`. The Case binds
 both subjects, the exact conditional Candidate and its admitted mathematical
@@ -1566,6 +1571,14 @@ Decision-bound `admitted_result`, and preserve every other canonical byte. It
 does not commit or push Git and cannot decide, widen, or repair the mathematics.
 A rejecting Decision never enters this writer path. Keeping this effect behind
 the inactive operator-mediated controller boundary is intentional.
+
+The selected Store project binds the frozen Candidate, Case, Decision, canonical
+file and final result. For `project.birch_swinnerton_dyer` the selection is
+`birch_swinnerton_dyer` and its canonical target is `claim.BSD-RANK`.
+Either a universal proof of rank equality over the rationals or an exact
+counterexample can complete it. On rebind the BSD charter and all source
+citations must equal the authenticated predecessor apart from the authorized
+project disposition and its result record.
 
 After that delta is committed into one exact release, the retained Mission may
 be rebound only while fully inactive, with no active epoch, runtime owner,

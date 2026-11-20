@@ -23,6 +23,15 @@ function guestLaunchEnvironment(): NodeJS.ProcessEnv {
   return { VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT: context,
     ...(process.env.INVOCATION_ID ? { INVOCATION_ID: process.env.INVOCATION_ID } : {}) }
 }
+
+function discoveryEnvironment(): NodeJS.ProcessEnv {
+  const project = process.env.RH_RESEARCH_DISCOVERY_SOCKET
+  const shared = process.env.RESEARCH_SHARED_LIBRARY_SOCKET
+  return {
+    ...(project ? { RH_RESEARCH_DISCOVERY_SOCKET: project } : {}),
+    ...(shared ? { RESEARCH_SHARED_LIBRARY_SOCKET: shared } : {}),
+  }
+}
 const BRIDGE_WORKER_FRAME_BYTES = 256 * 1024
 const MISSION_BRIDGE_RUNTIME_FILE =
   /^mission-bridge-(?:request|response)\.[1-9]\d*\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json(?:\.finalizer)?$/
@@ -832,7 +841,7 @@ export class ForkedMissionBridgeWorker {
     ], {
       cwd: config.repoRoot,
       env: { PATH: MISSION_BRIDGE_PATH, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1', ...guestLaunchEnvironment(),
-        ...(process.env.RH_RESEARCH_DISCOVERY_SOCKET ? { RH_RESEARCH_DISCOVERY_SOCKET: process.env.RH_RESEARCH_DISCOVERY_SOCKET } : {}) },
+        ...discoveryEnvironment() },
       shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     })
     this.child.stdout.on('data', (chunk: Buffer) => this.readFrames(chunk))
@@ -1620,7 +1629,7 @@ export class PythonMissionBridge implements ParticipantMissionOwnerBridge {
             PYTHONUTF8: '1',
             PYTHONDONTWRITEBYTECODE: '1',
             ...guestLaunchEnvironment(),
-            ...(process.env.RH_RESEARCH_DISCOVERY_SOCKET ? { RH_RESEARCH_DISCOVERY_SOCKET: process.env.RH_RESEARCH_DISCOVERY_SOCKET } : {}),
+            ...discoveryEnvironment(),
           },
           shell: false,
           windowsHide: true,

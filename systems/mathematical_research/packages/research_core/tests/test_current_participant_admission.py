@@ -23,6 +23,32 @@ from research_core.workspace_store import WorkspaceStore
                      and os.environ.get("RH_NATIVE_INDEX_SHA256"),
                      "requires the Linux staging-admitted native library")
 class CurrentParticipantAdmissionTests(unittest.TestCase):
+    def test_bsd_proof_binds_project_at_every_review_and_admission_stage(self):
+        from research_core.candidate_revision import candidate_a1_requirement, validate_candidate_revision_v5
+        from research_core.scientific_target import BSD, RH
+
+        fixture = current_participant_admission_fixture(self, commissioning_project_id=BSD.project_id)
+        reopened = WorkspaceStore.open(fixture.store.paths)
+        candidate = reopened.read_candidate_revision(mission_id=fixture.candidate_ref.mission_id,
+            candidate_id=fixture.candidate_ref.candidate_id)
+        document = deep_thaw(candidate["payload"])
+        self.assertEqual(candidate_a1_requirement(document)["classification"], BSD.a1_classification)
+        case = reopened.read_complete_claim_admission_case(fixture.case_ref)
+        review = reopened.read_complete_claim_admission_review(fixture.review_ref)
+        decision = reopened.read_complete_claim_admission_decision(fixture.decision_ref)
+        self.assertEqual(case.project_id, BSD.project_id)
+        self.assertEqual(decision.canonical_result_binding["target"], BSD.selector)
+        self.assertEqual(decision.canonical_result_binding["result"], "proved")
+        for record in (case, review, decision):
+            self.assertIn(BSD.truth_non_inference, record.non_inferences)
+            self.assertNotIn(RH.truth_non_inference, record.non_inferences)
+
+        # Source-pinned participant payloads from before the BSD change retain their own schema.
+        document["contract_schema_sha256"] = "908388a36f818c458fc1a7d6f74629da8e5abf21ec16e2edf7c50eed9bdb22df"
+        self.assertFalse(validate_candidate_revision_v5(document).ok)
+        document["complete_target_claim"]["target"] = RH.selector
+        self.assertTrue(validate_candidate_revision_v5(document).ok)
+
     def test_corrected_review_retains_frozen_case_objections_and_requires_separate_admitter(self):
         case = current_participant_admission_case_fixture(self)
         interface, store = case.interface, case.store
@@ -170,7 +196,7 @@ class CurrentParticipantAdmissionTests(unittest.TestCase):
         self.assertEqual(cold.read_metadata()["canonical_authority_digest"], case.canonical_authority_digest)
         from scripts.tools import rh_admission as operator
         packet = deep_thaw(cut["selected_readback"])
-        params = {"mission_id": case.harness.mission_id, "decision_ref": decision_ref}
+        params = {"project_id": case.store.project_id, "mission_id": case.harness.mission_id, "decision_ref": decision_ref}
         self.assertEqual(operator._authorizing_chain_from_selected(packet, **params), saved)
         missing_original = [item for item in packet if item["current_reference"]["identity"] != first_ref.evidence_id]
         with self.assertRaises(operator.AdmissionToolError):

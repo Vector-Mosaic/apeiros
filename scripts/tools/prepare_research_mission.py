@@ -41,7 +41,7 @@ def main() -> int:
             from research_core.prepared_discovery import PreparedDiscoveryReader
             reader = PreparedDiscoveryReader(args.workspace_root, PROJECT_ID, MISSION_ID,
                 canonical_root=args.canonical_root, expected_commit=args.source_commit)
-            result = reader.read(loads_strict_json_object(args.selection), collection=args.collection or "project",
+            result = reader.read(loads_strict_json_object(args.selection), collection=args.collection,
                                  continuation=loads_strict_json_object(args.continuation) if args.continuation else None)
         else:
             operation = prepare_mission if args.operation == "prepare" else inspect_preparation

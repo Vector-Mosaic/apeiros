@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -7,9 +8,10 @@ import test from 'node:test'
 import { ManagedParticipantRecoveryPreflightError, resolveGoalEpochInstructions } from '../../../packages/codex-thread-core/dist/index.js'
 import type { ManagedParticipantRequest, ManagedParticipantState, GoalEpochOperationContext,
   GoalEpochNativeMaterialObservation, GoalEpochNativeMaterialCustodyOutcome, DynamicToolCall, DynamicToolCallResult } from '../../../packages/codex-thread-core/dist/index.js'
-import type { MissionHostConfig } from './config.js'
+import { readMissionHostConfig, type MissionHostConfig } from './config.js'
+import { BSD_PROJECT_ID, RH_PROJECT_ID } from './scientific-project.js'
 import type { JsonObject, ParticipantMissionOwnerBridge } from './mission-bridge.js'
-import { MissionBridgeError } from './mission-bridge.js'
+import { MissionBridgeError, PythonMissionBridge } from './mission-bridge.js'
 import { ParticipantA1Archive, type A1ArchiveInputs } from './participant-a1-archive.js'
 import { ParticipantMissionHost, participantGoalObjective, type ParticipantBoundaryCallbacks, type ParticipantNativeExecution, type ParticipantOperationalControl, type ParticipantToolOwners } from './participant-host.js'
 import { ParticipantStateStore, participantRequestBindingMetadata, type ParticipantExecutionRecord, type ParticipantClosedNativeCustody,
@@ -22,7 +24,7 @@ import { effectiveParticipantInstructions, participantInstructionLayout, resolve
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { planOpeningDelivery } from './opening-delivery.js'
 import { ParticipantCalculations, type CalculationOwners } from './participant-calculations.js'
-import { createParticipantCalculationStop } from './participant-runtime.js'
+import { createParticipantCalculationStop, createParticipantRuntime } from './participant-runtime.js'
 import type { ParticipantDirectionCustody, ParticipantDirectionRecord } from './participant-directions.js'
 
 type Row = { record_kind: string; record_id: string; revision: number; payload_digest: string; document: JsonObject }
@@ -272,7 +274,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     const deadline = Date.now() + 3000
     while (!predicate()) { if (Date.now() >= deadline) throw new Error('fixture state did not arrive'); await new Promise(resolve => setTimeout(resolve, 5)) }
   }
-  return { directory, config, store, rows, callbacks, live, calls, nativeRequests, bound, nativeFaults, directionDeliveries, restoredCustodies, bridge, host, createHost, add, waitFor,
+  return { directory, config, store, rows, callbacks, live, calls, native, nativeRequests, bound, nativeFaults, directionDeliveries, restoredCustodies, bridge, host, createHost, add, waitFor,
     get semanticCalls() { return semanticCalls }, loseSemanticReply() { semanticFailure = true },
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
@@ -3341,4 +3343,134 @@ test('final closeout drains advancing private history with active lifecycle and 
   assert.equal(h.semanticCalls, 0)
   assert.equal(h.calls.some(call => ['activate', 'establish_closeout', 'authorize_dispatch', 'bootstrap'].includes(call.operation)), false)
   await restart.close()
+})
+
+// An installed release includes both project projections, the generated native roles and
+// the complete Python owner bridge. The single substituted boundary is native inference.
+test('installed BSD release delivers a fresh Role1 and its independent research assignments', {
+  skip: !process.env.BSD_TEST_RELEASE_ROOT && 'Select the sealed staging release with BSD_TEST_RELEASE_ROOT.',
+  timeout: 120_000,
+}, async t => {
+  const release = await fs.promises.realpath(process.env.BSD_TEST_RELEASE_ROOT!)
+  const missionId = 'mission.example.bsd.fixture1'
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'bsd-host-'))
+  const selectedStore = process.env.BSD_TEST_EXISTING_STAGING_STORE
+  const workspace = selectedStore ? await fs.promises.realpath(selectedStore) : path.join(directory, 'mission')
+  if (selectedStore) assert.ok(workspace.startsWith('/example/research-state/research-staging/engineering/'), 'existing integration Store must be on staging')
+  const runtimeDir = path.join(directory, 'runtime')
+  const codexHome = path.join(directory, 'empty-codex-home')
+  const goalsRoot = path.join(directory, 'goals')
+  const genesis = path.join(directory, 'genesis.json')
+  t.after(() => fs.promises.rm(directory, { recursive: true, force: true }))
+  await Promise.all([runtimeDir, codexHome, goalsRoot].map(folder => fs.promises.mkdir(folder, { mode: 0o700 })))
+  const projectId = BSD_PROJECT_ID
+  const pythonPath = '/usr/bin/python3'
+  const lockPath = path.join(directory, 'runtime.lock')
+  if (!selectedStore) {
+    await fs.promises.writeFile(genesis, JSON.stringify({ schema_version: 'mathematical_research.mission_owner_genesis_request.v1',
+      mission_id: missionId, workspace_root: workspace, source_commit: path.basename(release) }))
+    const output = spawnSync(pythonPath, ['-B', path.join(release, 'scripts/tools/rh_mission.py'),
+      'owner-genesis', '--workspace-root', workspace, '--project-id', projectId, '--mission-id', missionId, '--request', genesis, '--json'],
+      { cwd: release, encoding: 'utf8' })
+    assert.equal(output.status, 0, output.stdout + output.stderr)
+    assert.ok(output.stdout.includes(missionId))
+  }
+  const paths = { repoRoot: release, missionWorkspaceRoot: workspace, runtimeDir, codexHome, goalsRoot, pythonPath, lockPath }
+  assert.throws(() => readMissionHostConfig(missionId, { ...paths, projectId: RH_PROJECT_ID }), /scientific project/)
+  const config = readMissionHostConfig(missionId, { ...paths, projectId })
+  config.pollIntervalMs = 30
+  assert.equal(config.expectedModel, 'gpt-6.2-astra')
+  assert.equal(config.reasoningEffort, 'ultra')
+  assert.equal(config.helperReasoningEffort, 'ultra')
+  assert.match(config.missionModelProjectionPath, /bsd-mission-model-projection\.json$/)
+  const bridge = new PythonMissionBridge(config)
+  const h = await harness()
+  t.after(() => h.cleanup())
+  const runtime = await createParticipantRuntime(config, bridge, { create: (workspaceRoot, callbacks) => {
+    const executionId = path.basename(workspaceRoot).replace(/^participant-/, '')
+    h.callbacks.set(executionId, callbacks)
+    return h.native(executionId, callbacks)
+  } })
+  const controller = new AbortController()
+  const running = runtime.host.run(controller.signal)
+  // Propagate an early system failure even while waiting for a particular materialization.
+  const until = async <T>(read: () => T | undefined): Promise<T> => {
+    const deadline = Date.now() + 20_000
+    while (true) {
+      const found = read()
+      if (found !== undefined) return found
+      if (Date.now() > deadline) throw new Error('No expected native request. Host state: ' + JSON.stringify(await runtime.host.readStatus()))
+      await Promise.race([new Promise(resolve => setTimeout(resolve, 25)), running.then(() => { throw new Error('Research stopped before request delivery') })])
+    }
+  }
+  const active = (role: string) => runtime.host.executions().find(item => item.role === role && item.phase === 'running')
+  try {
+    const role1 = await until(() => active('role1'))
+    const invoke = async (execution: ParticipantExecutionRecord, name: string, id: string, args: JsonObject) => {
+      const threadId = execution.nativeThreadId!
+      const context = { signal: controller.signal, rootThreadId: threadId, callerThreadId: threadId, parentThreadId: null,
+        depth: 0, turnId: 'staging-turn', status: 'root', grantId: null, assignmentId: null,
+        executionId: execution.executionId, mode: 'goal' } as GoalEpochOperationContext
+      const outcome = await h.callbacks.get(execution.executionId)!.onDynamicToolCall({
+        threadId, turnId: 'staging-turn', callId: id, tool: name, namespace: null, arguments: args,
+      }, context)
+      assert.ok(outcome.success, JSON.stringify(outcome))
+      return outcome.contentItems
+    }
+    const outcome = await invoke(role1, 'rh_mission_organization', 'bsd-staging-researcher', { operation: 'assign_work',
+      input: { assignment_id: 'assign.bsd.staging', responsibility_id: role1.responsibilityId, parent_assignment_id: null,
+        role: 'researcher', instructions: 'Independently inspect the exact BSD rank target for elliptic curves over the rationals.',
+        participant_id: 'researcher.bsd.staging', launch_id: 'launch.bsd.staging', routine_succession: false } })
+    assert.match(JSON.stringify(outcome), /assign\.bsd\.staging/)
+    const researcher = await until(() => active('researcher'))
+    assert.notEqual(researcher.nativeThreadId, role1.nativeThreadId)
+    for (const execution of [role1, researcher]) {
+      const request = h.nativeRequests.find(entry => entry.operation === 'start' && entry.request.executionId === execution.executionId)!.request
+      if (execution.role === 'role1') {
+        assert.match(request.objective, /current Mission objective/)
+        assert.match(request.initialContextText ?? '', /rank form of the Birch and Swinnerton-Dyer conjecture/)
+      } else {
+        assert.match(request.objective, /BSD rank target for elliptic curves/)
+      }
+      assert.match(request.developerInstructions, /claim\.BSD-RANK/)
+      assert.match(request.developerInstructions, /"model":"gpt-6\.2-astra","reasoning_effort":"ultra","helper_reasoning_effort":"ultra"/)
+      assert.equal(request.allowInternalHelpers, true)
+      const rendered = resolveGoalEpochInstructions(request, [release, execution.workspaceRoot])
+      const researcherFacing = [rendered.developerInstructions, request.initialContextText, ...request.dynamicTools!.map(tool => tool.description)].join('\n')
+      assert.match(researcherFacing, /claim\.BSD-RANK/)
+      assert.doesNotMatch(researcherFacing, /Riemann Hypothesis|complete RH claim|claim\.T-001|obligation\.stieltjes/i)
+      for (const name of ['rh_mission', 'rh_mission_research_read', 'rh_mission_organization', 'rh_mission_a1_review', 'rh_mission_admission']) {
+        assert.ok(request.dynamicTools!.some(tool => tool.name === name && tool.inputSchema && typeof tool.inputSchema === 'object'), name)
+      }
+      const result = await invoke(execution, 'rh_mission_research_read', 'read-bsd-target', { mode: 'retrieve',
+        selection: { mode: 'read', purpose: 'Inspect the exact rank conjecture.', ids: ['canonical:claims/claim.BSD-RANK@0'] } })
+      assert.match(JSON.stringify(result), /elliptic/i)
+    }
+    const candidateId = 'candidate.bsd.staging.torsion-rank'
+    const phrase = 'Tensoring the torsion subgroup with the rationals gives zero.'
+    const filed = await invoke(role1, 'rh_mission', 'save-bsd-staging-lemma', { operation: 'record_candidate', input: {
+      candidate_id: 'candidate:' + candidateId, proposal_kind: 'lemma', exact_statement: phrase,
+      mechanism: 'For each torsion point P of order n, P tensor q equals nP tensor (q/n), which is zero.',
+      standing: { status: 'open', basis: 'Staging exercise of an elementary rank identity.' },
+      non_inferences: ['This identity does not prove equality with analytic rank.'],
+    } })
+    assert.ok(JSON.stringify(filed).includes(candidateId), JSON.stringify(filed))
+    const snapshot = await bridge.hostSnapshot()
+    const cut = (snapshot.current_state as JsonObject).observed_project_commit
+    t.diagnostic(JSON.stringify({ mission_id: missionId, recorded_by: role1.participantId, candidate_id: candidateId, revision: 1, phrase, cut }))
+  } catch (error) {
+    t.diagnostic(String(error))
+    throw error
+  } finally {
+    await runtime.control.execute({ operation_id: 'bsd-staging-stop', operation: 'pause',
+      binding: { mission_id: missionId, release_sha: config.releaseSha, workspace_root: workspace },
+      input: { reason: 'operator', detail: 'Staging participant rehearsal completed.' } })
+    controller.abort()
+    const stop = await Promise.allSettled([running])
+    const close = await Promise.allSettled([runtime.close()])
+    await bridge.close()
+    for (const outcome of [...stop, ...close]) {
+      if (outcome.status === 'rejected') t.diagnostic('Runtime teardown: ' + outcome.reason)
+    }
+  }
 })

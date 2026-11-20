@@ -1,0 +1,26 @@
+// These selectors bind immutable release inputs and the Core's canonical scientific identity.
+// The native rh_mission_* transport names are stable across subjects.
+export const RH_PROJECT_ID = 'project.riemann_hypothesis'
+export const BSD_PROJECT_ID = 'project.birch_swinnerton_dyer'
+
+const subjects = {
+  [RH_PROJECT_ID]: {
+    title: 'Riemann Hypothesis', shortName: 'RH', completeTarget: 'riemann_hypothesis',
+    seedPath: 'systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json',
+    projectionName: '.vector-mosaic-rh-mission-model-projection.json',
+    a1Classification: 'purported_complete_rh_proof_or_disproof',
+    proofGuidance: 'Read canonical:claims/claim.T-001 or canonical:obligations/obligation.stieltjes for applicable reviewed proof requirements.',
+  },
+  [BSD_PROJECT_ID]: {
+    title: 'Birch and Swinnerton-Dyer conjecture', shortName: 'BSD', completeTarget: 'birch_swinnerton_dyer',
+    seedPath: 'systems/mathematical_research/contracts/bsd_autonomous_mission_seed.v1.json',
+    projectionName: '.vector-mosaic-bsd-mission-model-projection.json',
+    a1Classification: 'purported_complete_target_proof_or_disproof',
+    proofGuidance: 'Read canonical:claims/claim.BSD-RANK@0 for the exact rank conjecture for elliptic curves over the rationals. Use canonical_items to find separately reviewed intermediate claims.',
+  },
+} as const
+
+export function scientificProject(projectId: string) {
+  if (projectId === RH_PROJECT_ID || projectId === BSD_PROJECT_ID) return subjects[projectId]
+  throw new Error(`Unsupported mathematical research project: ${projectId}`)
+}

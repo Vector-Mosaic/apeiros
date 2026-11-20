@@ -20,6 +20,7 @@ from research_core.intermediate_admission import (
     candidate_claim, intermediate_from_evidence, published_claim_prefix,
 )
 from research_core.proof_criteria import THETA_CRITERION_ID, THETA_CRITERION_SUBJECTS
+from research_core.scientific_target import BSD
 
 
 def actor(role, name):
@@ -83,6 +84,27 @@ class IntermediateAdmissionDomainTests(unittest.TestCase):
                 PublishedClaim.from_authorization(self.case, self.review, decision)
         with self.assertRaises(ValueError):
             PublishedClaim.from_authorization(reopened, self.review, self.decision)
+
+    def test_bsd_claims_and_corrections_keep_their_own_protected_target(self):
+        case = replace(self.case, project_id=BSD.project_id, claim_id="claim.BSD-lemma", expected_head=None)
+        with self.assertRaisesRegex(ValueError, "protected target"):
+            replace(case, claim_id=BSD.claim_id)
+        with self.assertRaisesRegex(ValueError, "theta proof criterion"):
+            replace(case, claim_id=THETA_CRITERION_ID, proof_criterion_subjects=THETA_CRITERION_SUBJECTS)
+        self.assertNotIn("target_selector", self.review.evidence.subject)
+        self.assertNotIn("target_selector", self.decision.evidence.subject)
+        for revision in (1, 2):
+            legacy_review = replace(self.review, case_ref=case.ref)
+            review = replace(self.review, case_ref=case.ref, target_selector=BSD.selector)
+            decision = replace(self.decision, case_ref=case.ref, review_ref=review.ref, target_selector=BSD.selector)
+            publication = PublishedClaim.from_authorization(case, review, decision)
+            self.assertEqual(publication.revision, revision)
+            for record in (case, review, decision, publication):
+                self.assertEqual(record, intermediate_from_evidence(record.evidence))
+                self.assertNotIn("RH", " ".join(record.evidence.non_inferences))
+            with self.assertRaisesRegex(ValueError, "authorizing chain"):
+                PublishedClaim.from_authorization(case, legacy_review, replace(decision, review_ref=legacy_review.ref))
+            case = replace(case, expected_head=publication.claim_ref)
 
     def test_proof_criterion_retains_the_reviewed_subjects_and_legacy_bytes(self):
         # Before scoped criteria, this ordinary claim ID was syntactically valid.

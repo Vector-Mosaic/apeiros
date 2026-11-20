@@ -1,9 +1,10 @@
 import type { ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import { RH_PROJECT_ID, scientificProject } from './scientific-project.js'
 import type { MissionHostConfig } from './config.js'
 import { participantRuntimeHelperAuthorityText, participantRuntimeAssignmentText } from './participant-runtime-policy.js'
 
 export type ParticipantModelPolicy = Readonly<Pick<MissionHostConfig,
-  'expectedModelProvider' | 'expectedModel' | 'reasoningEffort' | 'helperReasoningEffort'>>
+  'expectedModelProvider' | 'expectedModel' | 'reasoningEffort' | 'helperReasoningEffort'> & { projectId?: string }>
 
 const POLICY_HEADING = 'Current owner-selected model and reasoning policy for this native continuation:'
 const EARLIER_POLICY_HEADING = 'Current owner-selected model policy for this native continuation:'
@@ -27,6 +28,7 @@ export function effectiveParticipantModelRequest(
   policy: ParticipantModelPolicy,
   assignmentInstructions?: string,
 ): ManagedParticipantRequest {
+  const { shortName } = scientificProject(policy.projectId ?? RH_PROJECT_ID)
   const helperReasoningEffort = policy.helperReasoningEffort ?? policy.reasoningEffort
   for (const value of [policy.expectedModelProvider, policy.expectedModel, policy.reasoningEffort, helperReasoningEffort]) {
     if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) {
@@ -37,9 +39,9 @@ export function effectiveParticipantModelRequest(
     POLICY_HEADING,
     JSON.stringify({ provider: policy.expectedModelProvider, model: policy.expectedModel,
       reasoning_effort: policy.reasoningEffort, helper_reasoning_effort: helperReasoningEffort }),
-    'The reasoning_effort applies to this independently hosted RH participant. The helper_reasoning_effort applies to its organic native subagents. Continuing research delegates are independently hosted participants, not organic helpers; they retain their own assignments and the participant reasoning setting.',
-    participantRuntimeHelperAuthorityText(original.allowInternalHelpers !== false),
-    ...(assignmentInstructions ? [participantRuntimeAssignmentText(assignmentInstructions)] : []),
+    `The reasoning_effort applies to this independently hosted ${shortName} participant. The helper_reasoning_effort applies to its organic native subagents. Continuing research delegates are independently hosted participants, not organic helpers; they retain their own assignments and the participant reasoning setting.`,
+    participantRuntimeHelperAuthorityText(original.allowInternalHelpers !== false, policy.projectId),
+    ...(assignmentInstructions ? [participantRuntimeAssignmentText(assignmentInstructions, policy.projectId)] : []),
     'This current policy was checked against the current Mission revision and this Host release before runtime admission. It governs this continuation; earlier statements that the model is unchanged describe the earlier opening and do not override this current selection.',
     POLICY_CUSTODY,
   ].join('\n')

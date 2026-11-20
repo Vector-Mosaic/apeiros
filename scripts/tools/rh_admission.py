@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execute the two operator-owned effects after an exact RH Admission Decision.
+"""Execute the two operator-owned effects after an exact project Admission Decision.
 
 Admission Case, Review, and Decision records are proof-neutral.  This tool is
 the private mechanical boundary that either writes the one Decision-derived
@@ -63,6 +63,7 @@ from research_core.json_support import (  # noqa: E402
     json_compatible,
     loads_strict_json_object,
 )
+from research_core.scientific_target import RH, TARGETS, for_project  # noqa: E402
 from research_core.workspace_paths import (  # noqa: E402
     WorkspacePathError,
     WorkspacePaths,
@@ -76,7 +77,7 @@ from research_core.workspace_store import (  # noqa: E402
 
 TOOL_ID = "tool.mathematical_research.rh_admission"
 ENTRYPOINT = "python scripts/tools/rh_admission.py"
-PROJECT_ID = "project.riemann_hypothesis"
+PROJECT_ID = RH.project_id
 RELEASE_RECORD_RELATIVE_PATH = Path(".vector-mosaic-rh-mission-release.json")
 RELEASE_RECORD_SCHEMA = "wc.rh_mission_host_release.v1"
 REBIND_REQUEST_SCHEMA = "mathematical_research.admitted_result_rebind_request.v1"
@@ -125,7 +126,7 @@ def _usage_contract() -> dict[str, Any]:
         "status": "ok",
         "purpose": (
             "Mechanically apply one exact persisted authorize Admission Decision "
-            "to canonical RH truth, then rebind one fully inactive retained "
+            "to the selected project's canonical result, then rebind one fully inactive retained "
             "Workspace to an exact selected release containing that result."
         ),
         "entrypoint": ENTRYPOINT,
@@ -151,7 +152,7 @@ def _usage_contract() -> dict[str, Any]:
             {
                 "name": "write-canonical-result",
                 "side_effects": (
-                    "atomically writes only the canonical RH Research State file"
+                    "atomically writes only the selected project’s canonical Research State file"
                 ),
                 "summary": (
                     "Apply the exact Decision-derived proved or disproved delta; "
@@ -173,7 +174,7 @@ def _usage_contract() -> dict[str, Any]:
             {
                 "name": "--deployment-id",
                 "required": "prepare-inactive and read-inactive; v2 rebind request field",
-                "summary": "Explicit installed RH deployment; no production default.",
+                "summary": "Explicit installed Mission deployment; no production default.",
             },
             {
                 "name": "--root",
@@ -196,7 +197,7 @@ def _usage_contract() -> dict[str, Any]:
             {
                 "name": "--project-id",
                 "required": "all verbs except usage",
-                "summary": f"Must be {PROJECT_ID}.",
+                "summary": "Exact canonical project ID. Supported values are " + ", ".join(t.project_id for t in TARGETS) + ".",
             },
             {
                 "name": "--mission-id",
@@ -253,7 +254,7 @@ def _usage_contract() -> dict[str, Any]:
         "side_effects": {
             "writes_repo": True,
             "writes_paths": [
-                "systems/mathematical_research/projects/riemann_hypothesis/research_state.json",
+                "systems/mathematical_research/projects/<selected-project>/research_state.json",
                 "<workspace-root>/workspace.sqlite3",
             ],
             "modifies_remote": False,
@@ -269,14 +270,14 @@ def _usage_contract() -> dict[str, Any]:
         "examples": [
             {
                 "label": "Prepare a physically stopped participant Store",
-                "cmd": f"{ENTRYPOINT} prepare-inactive --deployment-id <id> --project-id {PROJECT_ID} --mission-id <mission-id> --format json",
+                "cmd": f"{ENTRYPOINT} prepare-inactive --deployment-id <id> --project-id <project-id> --mission-id <mission-id> --format json",
             },
             {
                 "label": "Preview canonical result",
                 "cmd": (
                     f"{ENTRYPOINT} write-canonical-result --root <clean-worktree> "
                     "--admission-readback <inactive-fetch-latest.json> "
-                    f"--project-id {PROJECT_ID} --mission-id <mission-id> "
+                    f"--project-id <project-id> --mission-id <mission-id> "
                     "--admission-decision-id <decision-id> "
                     "--admission-decision-digest <64hex> --source-commit <40hex> "
                     "--expected-prestate-sha256 <64hex> --dry-run --format json"
@@ -288,7 +289,7 @@ def _usage_contract() -> dict[str, Any]:
                     f"{ENTRYPOINT} rebind-canonical-result "
                     "--request <private-request.json> "
                     "--workspace-root <retained-workspace> "
-                    f"--project-id {PROJECT_ID} --mission-id <mission-id> "
+                    f"--project-id <project-id> --mission-id <mission-id> "
                     "--dry-run --format json"
                 ),
             },
@@ -418,7 +419,7 @@ def _extract_global_options(
 def _parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog=ENTRYPOINT,
-        description="Execute the private mechanical effects of exact RH Admission.",
+        description="Execute the private mechanical effects of exact complete-claim Admission.",
     )
     subparsers = parser.add_subparsers(dest="verb", required=True)
     subparsers.add_parser("usage")
@@ -477,11 +478,11 @@ def _require_commit(value: object, location: str) -> str:
 
 
 def _require_project(value: object) -> str:
-    if value != PROJECT_ID:
+    if not isinstance(value, str) or value not in {target.project_id for target in TARGETS}:
         raise AdmissionToolError(
-            "invalid_invocation", f"project_id must be exactly {PROJECT_ID}"
+            "invalid_invocation", "project_id must be an exact supported canonical project ID"
         )
-    return PROJECT_ID
+    return value
 
 
 def _decision_ref(decision_id: object, digest: object) -> AdmissionEvidenceRef:
@@ -682,7 +683,7 @@ def _require_frozen_candidate_readback(
         != f"evidence:{case.triage_ref.evidence_id}@{case.triage_ref.revision}"
         or document.get("exact_statement") != case.exact_claim
         or not isinstance(claim, Mapping)
-        or claim.get("target") != "riemann_hypothesis"
+        or claim.get("target") != for_project(case.project_id).selector
         or claim.get("disposition") != case.candidate_disposition
     ):
         raise AdmissionToolError(
@@ -697,6 +698,7 @@ def _validate_authorizing_chain(
     review: AdmissionReviewRecord,
     prior_review: AdmissionReviewRecord | None,
     decision: AdmissionDecisionRecord,
+    project_id: str,
     mission_id: str,
 ) -> AdmissionDecisionRecord:
     lineage_violation = admission_lineage_authority_violation(
@@ -706,12 +708,13 @@ def _validate_authorizing_chain(
     if lineage_violation is not None:
         raise AdmissionToolError("admission_decision_invalid", lineage_violation)
     if (
-        case.project_id != PROJECT_ID
+        case.project_id != project_id
         or case.candidate_ref.mission_id != mission_id
         or review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
         or review.objections
         or decision.disposition != ADMISSION_DECISION_AUTHORIZE
         or not isinstance(decision.canonical_result_binding, Mapping)
+        or decision.canonical_result_binding.get("target") != for_project(project_id).selector
         or decision.canonical_result_binding.get("exact_claim") != case.exact_claim
         or decision.canonical_result_binding.get("candidate_disposition")
         != case.candidate_disposition
@@ -724,7 +727,7 @@ def _validate_authorizing_chain(
 
 
 def _authorizing_chain_from_selected(
-    selected: object, *, decision_ref: AdmissionEvidenceRef, mission_id: str
+    selected: object, *, decision_ref: AdmissionEvidenceRef, project_id: str, mission_id: str
 ) -> AdmissionDecisionRecord:
     try:
         decision = admission_decision_from_evidence(
@@ -748,6 +751,8 @@ def _authorizing_chain_from_selected(
             "admission_readback_invalid",
             "fetched Admission chain failed exact reconstruction",
         ) from exc
+    if case.project_id != project_id:
+        raise AdmissionToolError("admission_decision_invalid", "the Admission Case belongs to another project")
     _readback_evidence(selected, case.triage_ref)
     _require_frozen_candidate_readback(selected, case=case)
     return _validate_authorizing_chain(
@@ -755,6 +760,7 @@ def _authorizing_chain_from_selected(
         review=review,
         prior_review=prior_review,
         decision=decision,
+        project_id=project_id,
         mission_id=mission_id,
     )
 
@@ -796,7 +802,7 @@ def _read_participant_authorization(payload, *, decision_ref, project_id, missio
     _require_commit(payload["source_release_sha"], "source_release_sha")
     _participant_cut(cut["cut"])
     return _authorizing_chain_from_selected(
-        cut["selected_readback"], decision_ref=decision_ref, mission_id=mission_id
+        cut["selected_readback"], decision_ref=decision_ref, project_id=project_id, mission_id=mission_id
     )
 
 
@@ -911,7 +917,7 @@ def _read_authorizing_decision_from_readback(
             "Admission write requires the latest durable checkpoint before canonical result",
         )
     return _authorizing_chain_from_selected(
-        reconstruction.get("selected_readback"), decision_ref=decision_ref, mission_id=mission_id
+        reconstruction.get("selected_readback"), decision_ref=decision_ref, project_id=project_id, mission_id=mission_id
     )
 
 
@@ -992,6 +998,8 @@ def _load_rebind_request(path_value: str) -> Mapping[str, Any]:
 def _verify_selected_release(
     repo_root: Path,
     selected_release_sha: str,
+    *,
+    project_id: str = PROJECT_ID,
 ) -> CanonicalStateSnapshot:
     record_path = repo_root / RELEASE_RECORD_RELATIVE_PATH
     if record_path.is_symlink() or not record_path.is_file():
@@ -1017,6 +1025,7 @@ def _verify_selected_release(
     loaded = load_canonical_snapshot(
         repo_root,
         source_commit=selected_release_sha,
+        project_id=project_id,
     )
     if not loaded.ok or loaded.value is None:
         raise AdmissionToolError(
@@ -1073,7 +1082,7 @@ def _rebind_canonical_result(
     reference = _decision_ref(
         raw_reference.get("id"), raw_reference.get("digest_sha256")
     )
-    target_snapshot = _verify_selected_release(repo_root, selected_release_sha)
+    target_snapshot = _verify_selected_release(repo_root, selected_release_sha, project_id=project_id)
     def apply(source_release_root: Path | None = None):
         store = _open_store(arguments.workspace_root, project_id)
         _read_authorizing_decision(store, decision_ref=reference, mission_id=mission_id)
@@ -1179,9 +1188,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dry_run=dry_run,
             )
             summary = (
-                "Validated the exact Decision-derived canonical RH result without writing."
+                "Validated the exact Decision-derived canonical result without writing."
                 if dry_run
-                else "Wrote the exact Decision-derived canonical RH result."
+                else "Wrote the exact Decision-derived canonical result."
             )
         else:
             data = _rebind_canonical_result(
@@ -1231,7 +1240,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = _result(
             status="error",
             verb=verb,
-            summary="RH Admission operator command failed; inspect its original outcome before retrying.",
+            summary="Admission operator command failed; inspect its original outcome before retrying.",
             data={
                 "canonical_effect": "none",
                 "mission_effect": "none",

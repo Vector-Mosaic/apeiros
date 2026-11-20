@@ -3,7 +3,7 @@
 An Evidence row retains the exact scientific input and attribution. Only the
 separately identified publication, committed by the Store with the positive
 Decision and its verified chain, is an effective intermediate claim revision.
-The release baseline, historical revisions and terminal RH verdict are distinct.
+The release baseline, historical revisions and terminal verdict are distinct.
 """
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ from .json_support import canonical_json_bytes
 from .participant_authority import validated_participant_binding
 from .proof_criteria import validate_criterion_scope
 from .research_model import deep_freeze, deep_thaw
+from .scientific_target import RH, for_project, for_selector
 
 
 INTERMEDIATE_CASE_PREFIX = "evidence:intermediate-admission-case:"
@@ -41,7 +42,6 @@ INTERMEDIATE_RESERVED_PREFIXES = (INTERMEDIATE_CASE_PREFIX, INTERMEDIATE_REVIEW_
                                   INTERMEDIATE_DECISION_PREFIX)
 INTERMEDIATE_RESERVED_SUBTYPES = frozenset({INTERMEDIATE_CASE_SUBTYPE, INTERMEDIATE_REVIEW_SUBTYPE,
                                            INTERMEDIATE_DECISION_SUBTYPE, INTERMEDIATE_PUBLICATION_SUBTYPE})
-_BOUNDARIES = ("No terminal RH verdict or public disclosure follows from this record.",)
 
 
 def _digest(value: Any) -> str:
@@ -194,8 +194,9 @@ def _check_claim_change(record: Any) -> None:
     _text(record.project_id, "project_id")
     _text(record.change_basis, "change_basis")
     _claim_id(record.claim_id)
-    if record.claim_id == "claim.T-001":
-        raise ValueError("the protected theta target cannot be published as an intermediate claim")
+    target = for_project(record.project_id)
+    if record.claim_id == target.claim_id:
+        raise ValueError("the protected target cannot be published as an intermediate claim")
     _sha(record.baseline_authority_digest, "baseline authority")
     if record.expected_head is not None and (type(record.expected_head) is not ClaimRevisionRef
                                                or record.expected_head.identity != record.claim_id):
@@ -208,6 +209,8 @@ def _check_claim_change(record: Any) -> None:
     object.__setattr__(record, "claim", _qualified_claim(record.claim))
     subjects = _texts(record.proof_criterion_subjects, "proof_criterion_subjects")
     if subjects:
+        if target != RH:
+            raise ValueError("the theta proof criterion belongs to the RH project")
         validate_criterion_scope(record.claim_id, subjects, record.claim, dependencies)
     object.__setattr__(record, "proof_criterion_subjects", subjects)
 
@@ -226,14 +229,22 @@ class _IntermediateRecord:
         # Ordinary and pre-criterion records retain their exact original bytes.
         if subject.get("proof_criterion_subjects") == []:
             del subject["proof_criterion_subjects"]
+        if subject.get("target_selector") == RH.selector:
+            del subject["target_selector"]
         return {"mission_id": self.mission_id, **subject}
 
     @property
     def evidence(self) -> EvidenceItemRevision:
+        if isinstance(self, (IntermediateCase, PublishedClaim)):
+            target = for_project(self.project_id)
+        else:
+            target = for_selector(self.target_selector)
+        boundary = ("No terminal RH verdict or public disclosure follows from this record." if target == RH
+                    else "No terminal verdict or public disclosure follows from this record.")
         return EvidenceItemRevision(evidence_id=self.evidence_id, revision=self.revision, subtype=self.subtype,
             subject=self.subject_payload(), exact_scope=f"{self.subtype} for {self.mission_id}",
             rigor=self.subtype, limitations=tuple(getattr(self, "limitations", ())),
-            non_inferences=(*_BOUNDARIES, *getattr(self, "non_inferences", ())),
+            non_inferences=(boundary, *getattr(self, "non_inferences", ())),
             security_classification="workspace_internal", retention="mission_intermediate_admission",
             blob_roles=(), availability_state="verified_available")
 
@@ -261,6 +272,9 @@ class _IntermediateRecord:
         subject = dict(evidence.subject)
         if cls in (IntermediateCase, PublishedClaim):
             subject.setdefault("proof_criterion_subjects", ())
+        else:
+            # Original RH Reviews and Decisions predate project-specific targets.
+            subject.setdefault("target_selector", RH.selector)
         if set(subject) != {"mission_id", *(field.name for field in fields(cls))}:
             raise ValueError("invalid intermediate Evidence subject fields")
         mission = subject.pop("mission_id")
@@ -339,8 +353,10 @@ class IntermediateReview(_IntermediateRecord):
     non_inferences: tuple[str, ...] = ()
     prior_review_ref: AdmissionEvidenceRef | None = None
     objection_resolutions: tuple[AdmissionObjectionResolution, ...] = ()
+    target_selector: str = RH.selector
 
     def __post_init__(self) -> None:
+        for_selector(self.target_selector)
         if type(self.candidate_ref) is not CandidateA1Ref:
             raise ValueError("Review requires its exact Candidate")
         _check_evidence_ref(self.case_ref, INTERMEDIATE_CASE_PREFIX)
@@ -368,6 +384,7 @@ class IntermediateReview(_IntermediateRecord):
 
     def check_prior_review(self, prior: IntermediateReview) -> None:
         if (type(prior) is not IntermediateReview or self.prior_review_ref != prior.ref
+                or self.target_selector != prior.target_selector
                 or self.case_ref != prior.case_ref or self.candidate_ref != prior.candidate_ref
                 or prior.prior_review_ref is not None or prior.disposition != ADMISSION_REVIEW_MATERIAL_OBJECTION
                 or self.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION):
@@ -390,8 +407,10 @@ class IntermediateDecision(_IntermediateRecord):
     cited_basis: tuple[AdmissionOwnerRevisionRef, ...] = ()
     limitations: tuple[str, ...] = ()
     non_inferences: tuple[str, ...] = ()
+    target_selector: str = RH.selector
 
     def __post_init__(self) -> None:
+        for_selector(self.target_selector)
         if type(self.candidate_ref) is not CandidateA1Ref:
             raise ValueError("Decision requires its exact Candidate")
         _check_evidence_ref(self.case_ref, INTERMEDIATE_CASE_PREFIX)
@@ -464,6 +483,7 @@ class PublishedClaim(_IntermediateRecord):
         case_ref = case.ref
         review_ref = review.ref
         if (decision.disposition != ADMISSION_DECISION_AUTHORIZE or review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
+                or review.target_selector != for_project(case.project_id).selector or decision.target_selector != review.target_selector
                 or review.case_ref != case_ref or decision.case_ref != case_ref or decision.review_ref != review_ref
                 or review.candidate_ref != case.candidate_ref or decision.candidate_ref != case.candidate_ref):
             raise ValueError("intermediate publication requires an authorizing chain on the same frozen Candidate")

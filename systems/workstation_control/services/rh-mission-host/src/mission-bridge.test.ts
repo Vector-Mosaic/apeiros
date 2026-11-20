@@ -461,9 +461,11 @@ test('Python bridge preserves admitted guest closure without inheriting provider
   const priorContext = process.env.VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT
   const priorInvocation = process.env.INVOCATION_ID
   const priorDiscovery = process.env.RH_RESEARCH_DISCOVERY_SOCKET
+  const priorShared = process.env.RESEARCH_SHARED_LIBRARY_SOCKET
   process.env.VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT = 'fixture-owned-native-context'
   process.env.INVOCATION_ID = 'fixture-native-invocation'
   process.env.RH_RESEARCH_DISCOVERY_SOCKET = '/private-fixture/research.sock'
+  process.env.RESEARCH_SHARED_LIBRARY_SOCKET = '/private-fixture/shared-literature.sock'
   t.after(() => {
     if (priorContext === undefined) delete process.env.VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT
     else process.env.VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT = priorContext
@@ -471,6 +473,8 @@ test('Python bridge preserves admitted guest closure without inheriting provider
     else process.env.INVOCATION_ID = priorInvocation
     if (priorDiscovery === undefined) delete process.env.RH_RESEARCH_DISCOVERY_SOCKET
     else process.env.RH_RESEARCH_DISCOVERY_SOCKET = priorDiscovery
+    if (priorShared === undefined) delete process.env.RESEARCH_SHARED_LIBRARY_SOCKET
+    else process.env.RESEARCH_SHARED_LIBRARY_SOCKET = priorShared
   })
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-mission-bridge-'))
   const runtimeDir = path.join(root, 'runtime')
@@ -496,6 +500,7 @@ test('Python bridge preserves admitted guest closure without inheriting provider
       VECTOR_MOSAIC_GUEST_LAUNCH_CONTEXT: 'fixture-owned-native-context',
       INVOCATION_ID: 'fixture-native-invocation',
       RH_RESEARCH_DISCOVERY_SOCKET: '/private-fixture/research.sock',
+      RESEARCH_SHARED_LIBRARY_SOCKET: '/private-fixture/shared-literature.sock',
     })
     assert.equal('CODEX_HOME' in options.env, false)
     assert.equal('HOME' in options.env, false)

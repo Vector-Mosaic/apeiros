@@ -160,7 +160,7 @@
       ],
       "properties": {
         "target": {
-          "const": "riemann_hypothesis"
+          "enum": ["riemann_hypothesis", "birch_swinnerton_dyer"]
         },
         "disposition": {
           "enum": [

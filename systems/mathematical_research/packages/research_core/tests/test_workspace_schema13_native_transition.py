@@ -54,7 +54,7 @@ def _initialize_schema12_fixture(paths, *, project_id, canonical_snapshot, actor
     paths = WorkspacePaths.from_root(paths.root)
     for directory in (paths.cas_sha256, paths.staging, paths.backups, paths.recovery):
         directory.mkdir(parents=True, exist_ok=True)
-    authority = store.canonical_payload(store._verified_live_canonical_authority(canonical_snapshot))
+    authority = store.canonical_payload(store._verified_live_canonical_authority(canonical_snapshot, project_id=project_id))
     now = "2026-10-29T00:00:00Z"
     with closing(schema._connect_workspace(paths.database)) as connection:
         connection.execute("PRAGMA foreign_keys=OFF")

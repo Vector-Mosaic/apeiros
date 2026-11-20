@@ -33,6 +33,10 @@ from research_core.mission_bridge_worker import (  # noqa: E402
     checkpoint_progress_notifier, checkpoint_response_notifier, run_worker,
 )
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core.mission_preparation import (  # noqa: E402
+    MISSION_ID as BSD_MISSION_ID,
+    PROJECT_ID as BSD_PROJECT_ID,
+)
 from research_core.dot6_successor_conversion import (  # noqa: E402
     DOT6_MISSION_ID,
     DOT6_PROJECT_ID,
@@ -230,6 +234,9 @@ MISSION_STATE_ROOT = Path("/example/research-state/rh-mission")
 MISSION_BINDING_PATH = Path("/etc/vector-mosaic/rh-mission/active-mission.json")
 MISSION_SEED_RELATIVE_PATH = Path(
     "systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json"
+)
+BSD_MISSION_SEED_RELATIVE_PATH = Path(
+    "systems/mathematical_research/contracts/bsd_autonomous_mission_seed.v1.json"
 )
 _FULL_GIT_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -3103,14 +3110,22 @@ def _run_owner_genesis(
     if _read_owner_release_commit() != source_commit:
         raise ValueError("owner genesis source commit differs from the installed release")
 
-    canonical = load_canonical_snapshot(REPO_ROOT, source_commit=source_commit)
+    seeds = {
+        (DOT6_PROJECT_ID, DOT6_MISSION_ID): MISSION_SEED_RELATIVE_PATH,
+        (BSD_PROJECT_ID, BSD_MISSION_ID): BSD_MISSION_SEED_RELATIVE_PATH,
+    }
+    if (project_id, mission_id) not in seeds:
+        raise ValueError("no owner genesis seed is installed for this project and Mission")
+    canonical = load_canonical_snapshot(
+        REPO_ROOT, project_id=project_id, source_commit=source_commit,
+    )
     if not canonical.ok or canonical.value is None:
         message = canonical.failure.message if canonical.failure is not None else "unknown failure"
-        raise ValueError(f"canonical RH state could not be loaded: {message}")
+        raise ValueError(f"canonical state for {project_id} could not be loaded: {message}")
     snapshot = canonical.value
 
     seed_raw = _read_file(
-        str(REPO_ROOT / MISSION_SEED_RELATIVE_PATH),
+        str(REPO_ROOT / seeds[(project_id, mission_id)]),
         label="owner Mission seed",
     )
     try:
@@ -3428,6 +3443,17 @@ def _run_owner_scientific_context_initialization(
 ) -> Mapping[str, Any]:
     workspace_root, project_id, mission_id = _require_workspace_options(options)
     request = _read_request(arguments.request)
+    if project_id == BSD_PROJECT_ID:
+        from research_core.opening_science import initialize_fresh_opening_science
+
+        fields = {"schema_version", "project_id", "mission_id", "workspace_root", "source_commit"}
+        root = Path(workspace_root)
+        if (set(request) != fields or request["schema_version"] != "mathematical_research.fresh_opening_science_request.v1"
+            or request["project_id"] != project_id or request["mission_id"] != mission_id or mission_id != BSD_MISSION_ID
+            or not root.is_absolute() or Path(request["workspace_root"]) != root
+            or _read_owner_release_commit() != request["source_commit"]):
+            raise ValueError("fresh scientific initialization differs from the selected BSD Mission, Store or installed release")
+        return initialize_fresh_opening_science(repo_root=REPO_ROOT, workspace_root=root, source_commit=request["source_commit"])
     scientific_keys = {
         "schema_version", "expected_mission_revision", "expected_mission_payload_sha256",
         "expected_canonical_authority_digest", "expected_store_cut", "context_document",

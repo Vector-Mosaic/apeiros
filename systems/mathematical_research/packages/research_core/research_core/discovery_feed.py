@@ -308,7 +308,7 @@ def _ack(sink: Callable[[dict[str, Any]], Mapping[str, Any]], request: dict[str,
 def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, Any]], Mapping[str, Any]],
                  page_size: int = 64, prepare_original: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
                  stop_requested: Callable[[], bool] = lambda: False,
-                 upgrade_recipe_from: str | None = None) -> dict[str, Any]:
+                 upgrade_recipe_from: str | None = None, expected_index_id: str | None = None) -> dict[str, Any]:
     """Commit one resumable indexing page, never one scientific transaction.
 
     Stop between calls on SIGTERM/SIGINT. A failed/stopped call replays at most
@@ -326,6 +326,8 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
         index_id = _ack(sink, {"operation": "status"}).get("index_id")
         if not isinstance(index_id, str) or not index_id:
             raise RuntimeError("discovery sink did not identify its index incarnation")
+        if expected_index_id is not None and index_id != expected_index_id:
+            raise ValueError("discovery sink differs from the operator's selected index")
         with service._store.direct_recovery_read_scope():
             observed = _scope(service, service._store.read_observation_cut())
             identity = {key: observed[key] for key in ("project_id", "mission_id", "root_identity")}
@@ -526,6 +528,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-mode", choices=("ordinary_read", "sealed_read", "prepared_read"))
     parser.add_argument("--canonical-root", type=Path)
     parser.add_argument("--admin-socket", type=Path)
+    parser.add_argument("--expected-index-id", help="require this exact index before the first indexing effect")
     parser.add_argument("--state", type=Path)
     parser.add_argument("--progress-log", type=Path)
     parser.add_argument("--page-size", type=int, default=64)
@@ -626,7 +629,8 @@ def _run(args: Any) -> int:
                 while not stopped and (args.max_pages is None or pages < args.max_pages):
                     result = advance_feed(service, state_path=args.state, sink=sink, page_size=args.page_size,
                                           prepare_original=prepare, stop_requested=lambda: stopped,
-                                          upgrade_recipe_from=args.upgrade_recipe_from)
+                                          upgrade_recipe_from=args.upgrade_recipe_from,
+                                          expected_index_id=args.expected_index_id)
                     pages += 1
                     report(result)
                     if result["complete"]:

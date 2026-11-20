@@ -1,6 +1,6 @@
 # Grounding, discovery, and capabilities
 
-This guide applies the common [RH instructions](AGENTS.md) to understanding the actual question, finding useful scientific material, and using real capabilities. The framework's complete [conceptual](../../../instructions/framework/Conceptual_Model.md) and [relationship](../../../instructions/framework/Relationship_Model.md) owners govern purpose-relative grounding, provenance, currentness, recognition, authority, and exposure. The system's [Vocabulary](../Vocabulary.md), [Research Protocol](../Operations/Research_Protocol.md), and [Security](../Security.md) govern the RH records and boundaries.
+This guide applies the common [Mission instructions](AGENTS.md) to understanding the actual question, finding useful scientific material, and using real capabilities. The framework's complete [conceptual](../../../instructions/framework/Conceptual_Model.md) and [relationship](../../../instructions/framework/Relationship_Model.md) owners govern purpose-relative grounding, provenance, currentness, recognition, authority, and exposure. The system's [Vocabulary](../Vocabulary.md), [Research Protocol](../Operations/Research_Protocol.md), and [Security](../Security.md) govern the Mission records and boundaries.
 
 ## Recover meaning adequate to the decision
 
@@ -100,7 +100,7 @@ interpretation, present selection status, and a later strengthened version.
 A rejected branch may retain a valid ingredient; a formerly promising branch may
 still have its exact obstruction.
 
-For example, a new estimate might remove a specific endpoint restriction in an old transform argument without meeting a separate Jensen or zero-counting requirement. Search and read the relevant old argument and consumer, test the exact bridge, and retain the improved endpoint result even if the complete program still fails. Do not announce a revived RH proof from a shared phrase or dismiss the improvement because it is not a complete proof. This is an illustration, not a claim about the current Mission or a mandated research program.
+For example, a new estimate might remove a specific endpoint restriction in an old transform argument without meeting a separate Jensen or zero-counting requirement. Search and read the relevant old argument and consumer, test the exact bridge, and retain the improved endpoint result even if the complete program still fails. Do not announce a revived proof of the target from a shared phrase or dismiss the improvement because it is not a complete proof. This is an illustration, not a claim about the current Mission or a mandated research program.
 
 ### Read original page images
 

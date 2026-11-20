@@ -18,6 +18,7 @@ from .context_revision import (
 )
 from .json_support import loads_strict_json_object
 from .research_model import deep_freeze, deep_thaw
+from .scientific_target import RH, TARGETS, ScientificTarget, for_project
 from .validator import _schema_violations
 
 
@@ -593,7 +594,7 @@ _CANDIDATE_GENEALOGY = _closed(
 )
 _COMPLETE_TARGET_CLAIM = _closed(
     {
-        "target": {"const": "riemann_hypothesis"},
+        "target": _enum(*(target.selector for target in TARGETS)),
         "disposition": _enum("proof", "disproof"),
     }
 )
@@ -906,7 +907,10 @@ def _root_query_schema(mode: str, properties: Mapping[str, Any], *, required: Se
     )
 
 
+_DISCOVERY_COLLECTION = {**_enum("project", "shared-library"),
+    "description": "The project index is the default. A separately enrolled shared-library serves external literature. Keep the returned collection on exact reads and continuations."}
 _DISCOVERY_QUERY_PROPERTIES = {
+    "collection": _DISCOVERY_COLLECTION,
     "query": {**_TEXT, "description": "Text matching defaults to whitespace-separated literal terms; double quotes group an exact phrase. No synonym inference. Inspect original mathematics before reliance."},
     "matching": {**_enum("text", "literal", "description", "combined"), "description": "Defaults to text: indexed lexical matching without embedding inference. Literal preserves whole-query substring semantics. Choose text, vector (description) or both (combined or separate queries) according to the mathematical need, in any useful order. Vector may be the first or only search; neither route is mandatory."},
     "text_mode": {**_enum("all", "any"), "description": "Text only. Require all clauses (default) or any clause; ranking exposes matched clauses and proximity, not mathematical applicability."},
@@ -930,14 +934,15 @@ _DISCOVERY_SELECTIONS = [
              }, required=("query",)), nonempty=True),
                  "description": "Independent text/literal first pages in one tool call and one scientific/library cut. Each result returns its ordinary discover selection and independently signed continuation. Continue through discover; batches never invoke embeddings."}},
             required=("mode", "purpose", "queries")),
-    _closed({"mode": {"const": "source_read"}, "purpose": _TEXT,
+    _closed({"mode": {"const": "source_read"}, "purpose": _TEXT, "collection": _DISCOVERY_COLLECTION,
              "handle": {"type": "string", "pattern": r"^rd1:[0-9a-f]{64}:.+(?![\s\S])"},
              "representation": _enum("text", "page_image", "original_info"),
              "page_number": {"type": "integer", "minimum": 1},
              "before": {"type": "integer", "minimum": 0, "maximum": 20},
              "after": {"type": "integer", "minimum": 0, "maximum": 20}},
             required=("mode", "purpose", "handle")),
-    _closed({"mode": {"const": "discovery_status"}, "purpose": _TEXT}),
+    _closed({"mode": {"const": "discovery_status"}, "purpose": _TEXT, "collection": _DISCOVERY_COLLECTION},
+            required=("mode", "purpose")),
 ]
 _PAGE_IMAGES = _closed({
     "schema_version": {"const": "mathematical_research.page_images.v1"},
@@ -1175,6 +1180,25 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     CHECKPOINT: _closed({}),
 }
 
+def _complete_proof_example(target: ScientificTarget) -> Mapping[str, Any]:
+    return {
+        "label": f"Preserve a purported complete proof of the {target.title}",
+        "input": {
+            "candidate_id": "candidate:purported-complete-proof",
+            "proposal_kind": "proof_architecture",
+            "exact_statement": target.statement,
+            "standing": {
+                "status": "open",
+                "basis": "The purported proof needs independent checking.",
+                "scope": f"Complete proof of the {target.title}.",
+            },
+            "scope_and_reach": target.statement,
+            "complete_target_claim": {"target": target.selector, "disposition": "proof"},
+            "non_inferences": ["Filing the argument leaves its mathematical correctness open."],
+        },
+    }
+
+
 _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
     ORIENT: (
         {"label": "Read the current Executive orientation", "input": {}},
@@ -1306,28 +1330,6 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
                     "status": "open",
                     "basis": "The exact finite calculation has not been generalized.",
                 },
-            },
-        },
-        {
-            "label": "Preserve a purported complete RH proof as an unverified Candidate",
-            "input": {
-                "candidate_id": "candidate:purported-complete-rh-proof",
-                "proposal_kind": "proof_architecture",
-                "exact_statement": "This purported argument proves the Riemann Hypothesis.",
-                "standing": {
-                    "status": "open",
-                    "basis": "The purported complete proof requires independent adversarial verification.",
-                    "scope": "Unverified purported complete RH proof.",
-                },
-                "mechanism": "A purported unconditional argument for every nontrivial zero.",
-                "scope_and_reach": "Complete proof of the Riemann Hypothesis.",
-                "complete_target_claim": {
-                    "target": "riemann_hypothesis",
-                    "disposition": "proof",
-                },
-                "non_inferences": [
-                    "Do not infer that RH is proved or that the Candidate has survived review."
-                ],
             },
         },
     ),
@@ -1488,7 +1490,7 @@ _FORMAL_REQUEST = _closed({"selected_bet_sha256": _LOWER_SHA256, "bet": _TEXT,
     "discriminator": _TEXT, "purpose": _enum("targeted_falsification", "targeted_verification"), "context_retrieval_handle": _TEXT})
 _FORMAL_TERMINAL = _closed({"attempt_id": _TEXT, "attempt_state": _TEXT, "raw_capture_handle": _nullable(_TEXT)})
 _ADMISSION_READ_REF = _closed({"id": _TEXT, "revision": {"type": "integer", "minimum": 1}, "retrieval_handle": _TEXT})
-_ADMITTED_RESULT = _closed({"target": {"const": "riemann_hypothesis"}, "disposition": _enum("proved", "disproved"),
+_ADMITTED_RESULT = _closed({"target": _enum(*(target.selector for target in TARGETS)), "disposition": _enum("proved", "disproved"),
     "theorem_or_counterexample_claim": _TEXT,
     "candidate_ref": _closed({"mission_id": _TEXT, "candidate_id": _TEXT, "revision": {"type": "integer", "minimum": 1}, "digest_sha256": _LOWER_SHA256}),
     "admission_decision_ref": _closed({"decision_id": _TEXT, "digest_sha256": _LOWER_SHA256})})
@@ -1664,7 +1666,10 @@ _SCIENTIFIC_CONTEXT = _closed({
 })
 _EXECUTIVE_ORIENTATION = _closed({
     "schema_version": {"const": "mathematical_research.executive_orientation.v3"},
-    "target": _closed({"target": {"const": "riemann_hypothesis"}, "statement": {"const": "Every nontrivial zero of the Riemann zeta function has real part one half."}, "canonical_status": _enum("open", "proved", "disproved")}),
+    "target": {"oneOf": [_closed({"target": {"const": target.selector},
+                                "statement": {"const": target.statement},
+                                "canonical_status": _enum("open", "proved", "disproved")})
+                       for target in TARGETS]},
     "mission": _closed({"handle": _TEXT, "lifecycle": _TEXT, "effective": {"type": "boolean"}, "autonomous": {"type": "boolean"}, "purpose": _PURPOSE_READ, "scientific_context_id": _nullable(_TEXT)}),
     "current_strategy": _closed({"handle": _TEXT, **{field: {} for field in _STRATEGY_READ_FIELDS}, "formal_requests": _array(_FORMAL_REQUEST)}),
     "scientific_context": _SCIENTIFIC_CONTEXT,
@@ -1741,7 +1746,7 @@ _HOST_OWNER_REFERENCE = _closed({
 _HOST_OPEN_A1 = _closed({
     "candidate_ref": _HOST_OWNER_REFERENCE,
     "retrieval_handle": _TEXT,
-    "classification": {"const": "purported_complete_rh_proof_or_disproof"},
+    "classification": _enum(*(target.a1_classification for target in TARGETS)),
     "disposition": _enum("proof", "disproof", "legacy_unspecified"),
     "hold_lifecycle": {"const": "open"},
     "canonical_effect": {"const": "none"},
@@ -2079,7 +2084,7 @@ _CANDIDATE_A1_RESULT = _closed(
             }
         ),
         "retrieval_handle": _TEXT,
-        "classification": _enum("purported_complete_rh_proof_or_disproof"),
+        "classification": _enum(*(target.a1_classification for target in TARGETS)),
         "disposition": _enum("proof", "disproof", "legacy_unspecified"),
         "hold_lifecycle": _enum("open"),
     }
@@ -2277,8 +2282,7 @@ _OPERATIONS = (
             "Use canonical_items to enumerate independently admitted intermediate claim heads at one cut. "
             "Read canonical:claims/<id> for its effective meaning or append @revision for its exact "
             "earlier meaning and standing. Revision zero identifies the release seed. "
-            "Reads of claim.T-001 and canonical:obligations/obligation.stieltjes show their separately "
-            "reviewed proof criterion and its standing when one is available. "
+            "A subject with a separately reviewed proof criterion includes that criterion and its standing. "
             "Use captures with exact thread_ids filters and page_size/cursor paging when "
             "selecting several capture descriptors. Read consumes only exact selected handles. "
             "For acquired literature and retained bodies, discover defaults to fast indexed text "
@@ -2377,7 +2381,7 @@ _OPERATIONS = (
         "record-candidate",
         (
             "Record an attributable mathematical proposal within your assignment. If it purports "
-            "to prove or disprove RH, file the exact complete_target_claim and available support "
+            "to prove or disprove the Mission's target, file the exact complete_target_claim and available support "
             "immediately. It opens Candidate A1 atomically. Notify the responsible participant "
             "and Role1 with the returned identity. Revising an existing Candidate requires its "
             "current maintenance authority."
@@ -3087,10 +3091,26 @@ def _semantic_request_schema(
     return deep_freeze(schema)
 
 
-def semantic_request_schema(operation: str) -> Mapping[str, Any]:
-    """Return the root-console request schema, including retained-history reads."""
+def _project_candidate_subject(operation: str, schema: Mapping[str, Any], target: ScientificTarget) -> Mapping[str, Any]:
+    """Display the actual subject wherever the root console can file a Candidate."""
+    if operation not in (RECORD_CANDIDATE, SYNTHESIZE):
+        return schema
+    projected = deep_thaw(schema)
+    if operation == SYNTHESIZE:
+        variants = projected["properties"]["consequences"]["items"]["oneOf"]
+        candidate = next(entry["properties"]["candidate"] for entry in variants if "candidate" in entry["properties"])
+    else:
+        candidate = projected
+    candidate["properties"]["complete_target_claim"]["properties"]["target"] = {"const": target.selector}
+    return deep_freeze(projected)
 
-    return _semantic_request_schema(operation, historical_read=False)
+
+def semantic_request_schema(operation: str, *, project_id: str = RH.project_id) -> Mapping[str, Any]:
+    """Return the subject-bound root-console request schema, including retained-history reads."""
+
+    schema = deep_thaw(_semantic_request_schema(operation, historical_read=False))
+    schema["properties"]["input"] = _project_candidate_subject(operation, schema["properties"]["input"], for_project(project_id))
+    return deep_freeze(schema)
 
 
 def semantic_result_schema(operation: str) -> Mapping[str, Any]:
@@ -3149,6 +3169,7 @@ def _validated_tool_name(tool_name: str) -> str:
 def _projected_semantic_input_schema(
     operation: str,
     *,
+    target: ScientificTarget,
     historical_read: bool,
     admitted_result_closeout: bool,
 ) -> Mapping[str, Any]:
@@ -3156,7 +3177,7 @@ def _projected_semantic_input_schema(
         return _HISTORICAL_RETRIEVE_INPUT_SCHEMA
     schema = mission_operation(operation)["semantic_input_schema"]
     if operation != RECORD_STRATEGY:
-        return schema
+        return _project_candidate_subject(operation, schema, target)
     projected = deep_thaw(_STRATEGY_REPLACEMENT if admitted_result_closeout else schema)
     projected["properties"]["mission_continuation"]["enum"] = [
         "closeout" if admitted_result_closeout else "continue"
@@ -3168,12 +3189,16 @@ def _model_operation_guide(
     operation: str,
     *,
     tool_name: str,
+    target: ScientificTarget,
     historical_read: bool,
     admitted_result_closeout: bool,
 ) -> dict[str, Any]:
     item = mission_operation(operation)
     examples = []
-    for example in _MODEL_INPUT_EXAMPLES[operation]:
+    inputs = _MODEL_INPUT_EXAMPLES[operation]
+    if operation == RECORD_CANDIDATE:
+        inputs = (*inputs, _complete_proof_example(target))
+    for example in inputs:
         example_input = deep_thaw(example["input"])
         example_label = str(example["label"])
         if operation == RECORD_STRATEGY:
@@ -3221,6 +3246,7 @@ def _model_operation_guide(
         "input_schema": deep_thaw(
             _projected_semantic_input_schema(
                 operation,
+                target=target,
                 historical_read=historical_read,
                 admitted_result_closeout=admitted_result_closeout,
             )
@@ -3245,6 +3271,7 @@ def _project_model_usage(
     *,
     for_operation: str | None = None,
     tool_name: str = "rh_mission",
+    target: ScientificTarget,
     historical_read: bool,
     admitted_result_closeout: bool,
 ) -> Mapping[str, Any]:
@@ -3261,6 +3288,7 @@ def _project_model_usage(
             _model_operation_guide(
                 for_operation,
                 tool_name=tool_name,
+                target=target,
                 historical_read=historical_read,
                 admitted_result_closeout=admitted_result_closeout,
             )
@@ -3271,7 +3299,7 @@ def _project_model_usage(
             "tool": tool_name,
             "status": "ok",
             "purpose": (
-                "Use one zero-effect handshake to learn the exact worker-facing RH "
+                "Use one zero-effect handshake to learn the exact worker-facing "
                 "Mission command grammar before issuing a semantic owner operation."
             ),
             "command_grammar": '{"operation":"<usage-or-semantic-operation>","input":{...}}',
@@ -3335,6 +3363,7 @@ def project_model_usage(
     *,
     for_operation: str | None = None,
     tool_name: str = "rh_mission",
+    project_id: str = RH.project_id,
 ) -> Mapping[str, Any]:
     """Project the zero-effect root-console handshake from the semantic owner."""
 
@@ -3342,6 +3371,7 @@ def project_model_usage(
         allowed_operations,
         for_operation=for_operation,
         tool_name=tool_name,
+        target=for_project(project_id),
         historical_read=False,
         admitted_result_closeout=False,
     )
@@ -3351,6 +3381,7 @@ def _project_model_operations(
     allowed_operations: Iterable[str] | None = None,
     *,
     tool_name: str = "rh_mission",
+    target: ScientificTarget,
     historical_read: bool,
     admitted_result_closeout: bool,
 ) -> Mapping[str, Any]:
@@ -3359,7 +3390,7 @@ def _project_model_operations(
     input_schema = {
         "type": "object",
         "description": (
-            "RH Mission console. The zero-effect usage command teaches the exact "
+            f"{target.title} Mission console. The zero-effect usage command teaches the exact "
             "input for one authorized semantic operation. Every non-usage operation "
             "executes immediately through the Mission owner."
         ),
@@ -3393,6 +3424,7 @@ def _project_model_operations(
                 _project_model_usage(
                     allowed,
                     tool_name=tool_name,
+                    target=target,
                     historical_read=historical_read,
                     admitted_result_closeout=admitted_result_closeout,
                 )
@@ -3403,6 +3435,7 @@ def _project_model_operations(
                         allowed,
                         for_operation=operation,
                         tool_name=tool_name,
+                        target=target,
                         historical_read=historical_read,
                         admitted_result_closeout=admitted_result_closeout,
                     )
@@ -3418,18 +3451,20 @@ def project_model_operations(
     allowed_operations: Iterable[str] | None = None,
     *,
     tool_name: str = "rh_mission",
+    project_id: str = RH.project_id,
 ) -> Mapping[str, Any]:
     """Project the root console; delegated history is projected only by its owner."""
 
     return _project_model_operations(
         allowed_operations,
         tool_name=tool_name,
+        target=for_project(project_id),
         historical_read=False,
         admitted_result_closeout=False,
     )
 
 
-def project_mission_host_model_projection() -> Mapping[str, Any]:
+def project_mission_host_model_projection(*, project_id: str = RH.project_id) -> Mapping[str, Any]:
     """Project the root console and its separate delegated specialist planes."""
 
     return deep_freeze(
@@ -3437,7 +3472,7 @@ def project_mission_host_model_projection() -> Mapping[str, Any]:
             "schema_version": MISSION_HOST_MODEL_PROJECTION_SCHEMA_VERSION,
             "root_tool": {
                 "name": "rh_mission",
-                "model_projection": deep_thaw(project_model_operations()),
+                "model_projection": deep_thaw(project_model_operations(project_id=project_id)),
             },
             "closeout_root_tool": {
                 "name": "rh_mission",
@@ -3445,6 +3480,7 @@ def project_mission_host_model_projection() -> Mapping[str, Any]:
                     _project_model_operations(
                         (RECORD_STRATEGY, CHECKPOINT),
                         tool_name="rh_mission",
+                        target=for_project(project_id),
                         historical_read=False,
                         admitted_result_closeout=True,
                     )

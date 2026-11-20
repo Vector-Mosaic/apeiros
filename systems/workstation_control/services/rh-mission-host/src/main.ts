@@ -593,7 +593,7 @@ export async function runMissionHostProcess(
   }
   let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | null = null
   let participantBridge: PythonMissionBridge | null = null
-  const notifications = new ParticipantNotifications(config.missionId, notificationSink)
+  const notifications = new ParticipantNotifications(config.missionId, notificationSink, undefined, config.projectId)
   // The singleton class is reachable only above for exact historical stopped
   // execution reconciliation. The current runtime has one shared owner and
   // independently managed participant lifetimes.

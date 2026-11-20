@@ -1,4 +1,4 @@
-"""Exclusive mechanical writer for one admitted complete RH result.
+"""Exclusive mechanical writer for one admitted complete project result.
 
 Admission Review and Decision records are proof-neutral.  This module is the
 separate canonical writer boundary: it accepts only one exact, persisted
@@ -20,22 +20,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
 
-from .canonical_snapshot import (
-    CANONICAL_STATE_REPO_PATH,
-    load_canonical_snapshot,
-)
+from .canonical_snapshot import load_canonical_snapshot
 from .complete_claim_admission import (
     ADMISSION_DECISION_AUTHORIZE,
     AdmissionDecisionRecord,
 )
 from .json_support import loads_strict_json_bytes
+from .project_preparation import validate_bsd_research_state
+from .scientific_target import BSD, for_selector
 from .research_model import deep_thaw
 from .validator import validate_state
 
 
 _FULL_GIT_SHA = re.compile(r"[0-9a-f]{40}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
-_PROJECT_ID = "project.riemann_hypothesis"
 
 
 class CanonicalAdmissionError(ValueError):
@@ -78,14 +76,14 @@ def _sha256(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _read_git_state(repo_root: Path, source_commit: str) -> bytes:
+def _read_git_state(repo_root: Path, source_commit: str, state_path: str) -> bytes:
     completed = subprocess.run(
         [
             "git",
             "-C",
             str(repo_root),
             "show",
-            f"{source_commit}:{CANONICAL_STATE_REPO_PATH}",
+            f"{source_commit}:{state_path}",
         ],
         check=False,
         stdout=subprocess.PIPE,
@@ -181,7 +179,7 @@ def admitted_result_from_decision(
             "the authorized Decision differs from its exact Candidate",
         )
     return {
-        "target": "riemann_hypothesis",
+        "target": binding["target"],
         "disposition": result,
         "theorem_or_counterexample_claim": binding["exact_claim"],
         "candidate_ref": candidate_ref,
@@ -190,6 +188,16 @@ def admitted_result_from_decision(
             "digest_sha256": decision.payload_digest,
         },
     }
+
+
+def _valid_state(state: Mapping[str, object]) -> bool:
+    if state["project"]["id"] == BSD.project_id:
+        try:
+            validate_bsd_research_state(state)
+        except ValueError:
+            return False
+        return True
+    return validate_state(state).ok
 
 
 def prepare_admitted_research_state(
@@ -204,12 +212,12 @@ def prepare_admitted_research_state(
         )
     prepared = deep_thaw(state)
     project = prepared.get("project")
-    if not isinstance(project, dict) or project.get("id") != _PROJECT_ID:
+    admitted_result = admitted_result_from_decision(decision)
+    if not isinstance(project, dict) or project.get("id") != for_selector(admitted_result["target"]).project_id:
         raise CanonicalAdmissionError(
             "canonical_prestate_invalid",
-            "canonical Research State does not own the RH project",
+            "canonical Research State differs from the admitted Decision target",
         )
-    admitted_result = admitted_result_from_decision(decision)
     existing = project.get("admitted_result")
     if existing is not None or project.get("proof_status") in {"proved", "disproved"}:
         if (
@@ -217,25 +225,23 @@ def prepare_admitted_research_state(
             and project.get("proof_status") == admitted_result["disposition"]
             and "active_target" not in project
         ):
-            validation = validate_state(prepared)
-            if validation.ok:
+            if _valid_state(prepared):
                 return prepared, admitted_result, True
         raise CanonicalAdmissionError(
             "canonical_result_conflict",
             "canonical Research State already carries another terminal disposition",
         )
-    if project.get("proof_status") != "incomplete" or not isinstance(
-        project.get("active_target"), str
+    if project.get("proof_status") != "incomplete" or not isinstance(project.get("active_target"), str) or (
+        project["id"] == BSD.project_id and project["active_target"] != BSD.claim_id
     ):
         raise CanonicalAdmissionError(
             "canonical_prestate_invalid",
-            "canonical RH state is not the exact incomplete active-target prestate",
+            "canonical state is not the exact incomplete active-target prestate",
         )
     project["proof_status"] = admitted_result["disposition"]
     project["admitted_result"] = admitted_result
     del project["active_target"]
-    validation = validate_state(prepared)
-    if not validation.ok:
+    if not _valid_state(prepared):
         raise CanonicalAdmissionError(
             "canonical_poststate_invalid",
             "the exact admitted-result delta does not validate as Research State",
@@ -269,6 +275,9 @@ def _render_minimal_delta(
         + json.dumps(project.get("active_target"), ensure_ascii=False)
         + ",\n"
     )
+    target_is_last = target_line not in text and target_line[:-2] + "\n  }" in text
+    if target_is_last:
+        target_line = target_line[:-2] + "\n"
     if text.count(proof_line) != 1 or text.count(target_line) != 1:
         raise CanonicalAdmissionError(
             "canonical_prestate_shape_changed",
@@ -286,7 +295,11 @@ def _render_minimal_delta(
         + "\n".join(admitted_lines)
         + ",\n"
     )
-    rendered = text.replace(proof_line, replacement, 1).replace(target_line, "", 1)
+    if target_is_last:
+        rendered = text.replace(proof_line, f'    "proof_status": "{admitted_result["disposition"]}",\n', 1)
+        rendered = rendered.replace(target_line, "\n".join(admitted_lines) + "\n", 1)
+    else:
+        rendered = text.replace(proof_line, replacement, 1).replace(target_line, "", 1)
     rendered_raw = rendered.encode("utf-8")
     try:
         reparsed = loads_strict_json_bytes(rendered_raw)
@@ -308,7 +321,7 @@ def _prepare_admitted_result_write(
     source_commit: str,
     expected_prestate_sha256: str,
     decision: AdmissionDecisionRecord,
-    _commit_reader: Callable[[Path, str], bytes] = _read_git_state,
+    _commit_reader: Callable[[Path, str], bytes] | None = None,
     _worktree_verifier: Callable[[Path, str], None] = (
         _verify_clean_selected_worktree
     ),
@@ -326,7 +339,9 @@ def _prepare_admitted_result_write(
             "expected_prestate_sha256 must be lowercase SHA-256",
         )
     _worktree_verifier(root, source_commit)
-    loaded = load_canonical_snapshot(root, source_commit=source_commit)
+    admitted_result = admitted_result_from_decision(decision)
+    project_id = for_selector(admitted_result["target"]).project_id
+    loaded = load_canonical_snapshot(root, source_commit=source_commit, project_id=project_id)
     if not loaded.ok or loaded.value is None:
         message = loaded.failure.message if loaded.failure is not None else "unknown"
         raise CanonicalAdmissionError(
@@ -341,7 +356,9 @@ def _prepare_admitted_result_write(
             "canonical_prestate_stale",
             "canonical Research State differs from the authorized prestate digest",
         )
-    if _commit_reader(root, source_commit) != raw:
+    relative_path = snapshot.authority_vector.canonical_state_path
+    committed = _read_git_state(root, source_commit, relative_path) if _commit_reader is None else _commit_reader(root, source_commit)
+    if committed != raw:
         raise CanonicalAdmissionError(
             "canonical_prestate_uncommitted",
             "canonical Research State differs from the selected source commit",
@@ -359,7 +376,7 @@ def _prepare_admitted_result_write(
             admitted_result=admitted_result,
         )
     result = CanonicalAdmissionWriteResult(
-        state_path=CANONICAL_STATE_REPO_PATH,
+        state_path=relative_path,
         source_commit=source_commit,
         decision_id=decision.evidence.evidence_id,
         decision_digest=decision.payload_digest,
@@ -377,7 +394,7 @@ def preview_admitted_result(
     source_commit: str,
     expected_prestate_sha256: str,
     decision: AdmissionDecisionRecord,
-    _commit_reader: Callable[[Path, str], bytes] = _read_git_state,
+    _commit_reader: Callable[[Path, str], bytes] | None = None,
     _worktree_verifier: Callable[[Path, str], None] = (
         _verify_clean_selected_worktree
     ),
@@ -401,7 +418,7 @@ def write_admitted_result(
     source_commit: str,
     expected_prestate_sha256: str,
     decision: AdmissionDecisionRecord,
-    _commit_reader: Callable[[Path, str], bytes] = _read_git_state,
+    _commit_reader: Callable[[Path, str], bytes] | None = None,
     _worktree_verifier: Callable[[Path, str], None] = (
         _verify_clean_selected_worktree
     ),

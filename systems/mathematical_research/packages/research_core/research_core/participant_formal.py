@@ -8,6 +8,7 @@ remain with their existing owners.
 """
 from __future__ import annotations
 
+
 import hashlib
 import re
 from typing import Any, Mapping
@@ -36,6 +37,7 @@ from .mission_operation_contract import (
 )
 from .participant_authority import authority_actor, validated_participant_binding
 from .research_model import deep_freeze, deep_thaw
+from .scientific_target import RH, for_project
 
 
 FORMAL_ROLES = frozenset({"candidate_a1_reviewer", "admission_reviewer", "admitter"})
@@ -404,7 +406,7 @@ def execute_participant_formal(service: Any, request: Mapping[str, Any], *, gran
         return deep_freeze({"schema_version": "mathematical_research.participant_formal_usage.v1", "mode": "usage",
                             "role": role, "allowed_modes": ["usage", "retrieve", "submit"],
                             "purpose": "Independently examine the exact assigned claim. A correction reviewer receives the prior material-objection Review and may report no remaining objection only with an individually source-backed resolution of each indexed objection on the unchanged case. Shared scientific sources remain available.",
-                            **({"submission_effect": "An author-disjoint approve Decision after a separate favorable review atomically publishes only this intermediate claim revision. The terminal RH verdict remains with its existing owner."} if intermediate else {}),
+                            **({"submission_effect": "An author-disjoint approve Decision after a separate favorable review atomically publishes only this intermediate claim revision. The complete-target process owns the terminal verdict."} if intermediate else {}),
                             "target": deep_thaw(grant["candidate_ref"] if role == "candidate_a1_reviewer" else grant["case_ref"]),
                             "canonical_effect": "none", "public_effect": "none"})
     if parsed["mode"] == "retrieve":
@@ -419,7 +421,7 @@ def _submit_triage(service: Any, parsed: Mapping[str, Any], grant: Mapping[str, 
     candidate_ref = CandidateA1Ref(service._mission_id, ref["candidate_id"], ref["revision"], ref["payload_sha256"])
     reviewer = CandidateA1ReviewerProvenance(reviewer_identity=authority_actor(authority),
         reviewer_thread_id=authority.native_thread_id, **_actor_values(grant))
-    record = prepare_candidate_a1_triage(candidate_ref=candidate_ref, reviewer=reviewer,
+    record = prepare_candidate_a1_triage(project_id=service.project_id, candidate_ref=candidate_ref, reviewer=reviewer,
         disposition=parsed["disposition"], review_finding=parsed["review_finding"],
         cited_basis=tuple(service._candidate_a1_review_evidence_ref(item, mission_id=service._mission_id) for item in parsed.get("cited_basis", ())),
         concrete_defects=tuple(CandidateA1ConcreteDefect(**deep_thaw(item)) for item in parsed.get("concrete_defects", ())),
@@ -480,6 +482,7 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
              "candidate_revision": case.candidate_ref.revision, "candidate_digest": case.candidate_ref.digest_sha256,
              "case_id": case_ref.evidence_id, "case_digest": case_ref.payload_sha256, "grant_id": actor.grant_id}
     if intermediate:
+        common["target_selector"] = for_project(case.project_id).selector
         scope["grant_project_commit_cut"] = grant["project_commit_cut"]
     if reviewing:
         prior = AdmissionEvidenceRef.from_payload(grant["review_ref"]) if grant["review_ref"] is not None else None
@@ -492,7 +495,7 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
                 record.check_prior_review(service._store.read_intermediate_review(prior))
             commit = service._store.commit_intermediate_review
         else:
-            record = prepare_admission_review(**details)
+            record = prepare_admission_review(**details, project_id=case.project_id)
             if prior is not None:
                 validate_objection_resolution(service._store.read_complete_claim_admission_review(prior), record)
             commit = service._store.commit_complete_claim_admission_review
@@ -507,7 +510,7 @@ def _submit_admission(service: Any, parsed: Mapping[str, Any], grant: Mapping[st
             record = IntermediateDecision(**details)
             commit = service._store.commit_intermediate_decision
         else:
-            record = prepare_admission_decision(**details, candidate_disposition=case.candidate_disposition, exact_claim=case.exact_claim)
+            record = prepare_admission_decision(**details, project_id=case.project_id, candidate_disposition=case.candidate_disposition, exact_claim=case.exact_claim)
             commit = service._store.commit_complete_claim_admission_decision
         scope.update(review_id=review_ref.evidence_id, review_digest=review_ref.payload_sha256)
     capture_id = _capture(service, parsed, grant, authority)
@@ -540,7 +543,8 @@ def _open_intermediate_case(service: Any, proposal: Mapping[str, Any], ref: Cand
         expected_head=None if proposal["expected_head"] is None else ClaimRevisionRef.from_payload(proposal["expected_head"]),
         dependencies=tuple(ClaimRevisionRef.from_payload(item) for item in proposal["dependencies"]),
         change_basis=proposal["change_basis"], claim=claim,
-        proof_criterion_subjects=THETA_CRITERION_SUBJECTS if proposal["claim_id"] == THETA_CRITERION_ID else (),
+        proof_criterion_subjects=(THETA_CRITERION_SUBJECTS
+            if for_project(service.project_id) == RH and proposal["claim_id"] == THETA_CRITERION_ID else ()),
         source_closure=tuple(AdmissionOwnerRevisionRef.from_payload(item) for item in
                              service._candidate_a1_review_source_closure(candidate, require_a1=False)),
         contributors=tuple({key: row[key] for key in ("native_thread_id", "participant_id")} for row in authors["contributors"]))
@@ -571,8 +575,8 @@ def open_participant_admission_case(service: Any, request: Mapping[str, Any], *,
     if triage.hold_lifecycle != "open" or triage.triage_disposition != CANDIDATE_A1_TRIAGE_ADMISSION_READY or triage.triage_record is None:
         _fail("admission_candidate_ineligible", "Admission requires an OPEN exact A1 with admission_ready triage.")
     claim = candidate["document"].get("complete_target_claim")
-    if not isinstance(claim, Mapping) or claim.get("target") != "riemann_hypothesis":
-        _fail("admission_candidate_ineligible", "Admission requires the exact complete RH claim.")
+    if not isinstance(claim, Mapping) or claim.get("target") != for_project(service.project_id).selector:
+        _fail("admission_candidate_ineligible", "Admission requires the exact complete claim for the Mission project.")
     author = service._store.read_candidate_author_root_thread(ref)
     reviewer = triage.triage_record.get("subject", {}).get("reviewer", {}).get("reviewer_thread_id")
     if not isinstance(author, str) or not isinstance(reviewer, str):

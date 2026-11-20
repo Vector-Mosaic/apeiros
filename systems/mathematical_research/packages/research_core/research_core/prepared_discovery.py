@@ -41,7 +41,7 @@ class PreparedDiscoveryReader:
             raise WorkspaceIntegrityError("prepared Discovery source changed")
         return authority, loads_strict_json_object(raw)
 
-    def read(self, selection, *, collection="project", continuation=None):
+    def read(self, selection, *, collection=None, continuation=None):
         """Operator reads retain their exact source and index across CLI invocations."""
         from .mission_discovery import retrieve
         from .mission_operation_contract import validate_research_read_request
@@ -49,6 +49,10 @@ class PreparedDiscoveryReader:
         validate_research_read_request({"mode": "retrieve", "selection": selection})
         if selection["mode"] not in ("discover", "source_read", "discovery_status") or "cursor" in selection:
             raise ValueError("select discover, source_read or discovery_status; pass its separate operator continuation")
+        if collection is None:
+            collection = selection.get("collection", "project")
+        elif "collection" in selection and selection["collection"] != collection:
+            raise ValueError("the prepared Discovery selection and operator collection differ")
         if collection not in ("project", "shared-library"):
             raise ValueError("unknown prepared Discovery collection")
         with self._store.direct_recovery_read_scope():

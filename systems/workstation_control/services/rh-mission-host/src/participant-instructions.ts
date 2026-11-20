@@ -3,6 +3,7 @@ import path from 'node:path'
 import { resolveGoalEpochInstructions } from '../../../packages/codex-thread-core/dist/index.js'
 import type { GoalEpochInstructionHierarchy, ManagedParticipantRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import type { ParticipantRole } from './participant-state.js'
+import { BSD_PROJECT_ID, RH_PROJECT_ID, scientificProject } from './scientific-project.js'
 
 export type ParticipantInstructionBindingCode = 'retained_role_layout_mismatch'
   | 'retained_instruction_content_changed' | 'role_inline_source_mismatch' | 'instruction_source_invalid'
@@ -16,6 +17,8 @@ export class ParticipantInstructionBindingError extends Error {
 }
 
 const OWNER = ['docs', 'systems', 'mathematical_research', 'Instructions']
+const BSD_GUIDE = 'systems/mathematical_research/projects/birch_swinnerton_dyer/AGENTS.md'
+const PROJECT_HEADER = 'Complete canonical project source: '
 const ROLES: readonly ParticipantRole[] = ['role1', 'executive', 'researcher', 'helper', 'advisory',
   'candidate_a1_reviewer', 'admission_reviewer', 'admitter', 'closeout']
 
@@ -51,7 +54,27 @@ function source(location: string): string {
   return content
 }
 
-function readBinding(repoRoot: string, role: ParticipantRole) {
+/** Historical RH openings bind their subject through the Mission purpose and have no separate project guide. */
+function projectBrief(repoRoot: string, projectId: string) {
+  scientificProject(projectId)
+  if (projectId === RH_PROJECT_ID) return null
+  try {
+    const location = path.join(repoRoot, BSD_GUIDE)
+    directory(path.dirname(location))
+    const body = source(location)
+    if (!body.trim()) throw new ParticipantInstructionBindingError('instruction_source_invalid')
+    return { body, instruction: `${PROJECT_HEADER}${location}\n${body}` }
+  } catch {
+    throw new ParticipantInstructionBindingError('instruction_source_invalid')
+  }
+}
+
+export function projectScientificInstructions(repoRoot: string, projectId: string): string[] {
+  const brief = projectBrief(repoRoot, projectId)
+  return brief ? [brief.instruction] : []
+}
+
+function readBinding(repoRoot: string, role: ParticipantRole, projectId: string) {
   const layout = participantInstructionLayout(repoRoot, role)
   const { authorityRoot, targetPath } = layout.instructionHierarchy
   try {
@@ -73,18 +96,21 @@ function readBinding(repoRoot: string, role: ParticipantRole) {
       throw new ParticipantInstructionBindingError('retained_role_layout_mismatch')
     }
     const inline = layout.inlineSources.map(name => ({ name, content: source(path.join(authorityRoot, name)) }))
+    const brief = projectBrief(repoRoot, projectId)
     return { ...layout, inherited: resolved.map(item => ({ name: path.relative(authorityRoot, item.path), content: item.content })),
-      inline, roleInstructions: inline.map(item => `Complete canonical role source: ${path.join(authorityRoot, item.name)}\n${item.content}`) }
+      projectBody: brief?.body,
+      inline, roleInstructions: [...(brief ? [brief.instruction] : []),
+        ...inline.map(item => `Complete canonical role source: ${path.join(authorityRoot, item.name)}\n${item.content}`)] }
   } catch (error) {
     if (error instanceof ParticipantInstructionBindingError) throw error
     throw new ParticipantInstructionBindingError('instruction_source_invalid')
   }
 }
 
-export function resolveParticipantInstructions(repoRoot: string, role: ParticipantRole): {
+export function resolveParticipantInstructions(repoRoot: string, role: ParticipantRole, projectId: string = RH_PROJECT_ID): {
   instructionHierarchy: GoalEpochInstructionHierarchy; roleInstructions: string[]
 } {
-  const { instructionHierarchy, roleInstructions } = readBinding(repoRoot, role)
+  const { instructionHierarchy, roleInstructions } = readBinding(repoRoot, role, projectId)
   return { instructionHierarchy, roleInstructions }
 }
 
@@ -115,24 +141,41 @@ export function rebindParticipantInstructions(request: ManagedParticipantRequest
 
 /** Current release instructions for native continuation; the saved request stays original. */
 export function effectiveParticipantInstructions(request: ManagedParticipantRequest, role: ParticipantRole,
-  repoRoot: string): ManagedParticipantRequest {
-  return bindParticipantInstructions(request, role, repoRoot, false)
+  repoRoot: string, projectId: string = RH_PROJECT_ID): ManagedParticipantRequest {
+  return bindParticipantInstructions(request, role, repoRoot, false, projectId)
 }
 
 function bindParticipantInstructions(request: ManagedParticipantRequest, role: ParticipantRole,
-  repoRoot: string, requireEqualContent: boolean): ManagedParticipantRequest {
+  repoRoot: string, requireEqualContent: boolean, expectedProjectId?: string): ManagedParticipantRequest {
   const selected = participantInstructionLayout(repoRoot, role)
   const originalRoot = participantInstructionSourceRoot(request, role)
+  let projectId: string = RH_PROJECT_ID
+  if (request.developerInstructions.startsWith(PROJECT_HEADER)) {
+    if (!request.developerInstructions.startsWith(`${PROJECT_HEADER}${path.join(originalRoot, BSD_GUIDE)}\n`)) {
+      throw new ParticipantInstructionBindingError('role_inline_source_mismatch')
+    }
+    projectId = BSD_PROJECT_ID
+  }
+  if (expectedProjectId !== undefined && projectId !== expectedProjectId) {
+    throw new ParticipantInstructionBindingError('retained_role_layout_mismatch')
+  }
   const retained = request.instructionHierarchy!
   if (originalRoot !== repoRoot && path.dirname(originalRoot) !== path.dirname(repoRoot)) {
     throw new ParticipantInstructionBindingError('retained_role_layout_mismatch')
   }
   if (retained.authorityRoot === selected.instructionHierarchy.authorityRoot
-      && retained.targetPath === selected.instructionHierarchy.targetPath) return request
+      && retained.targetPath === selected.instructionHierarchy.targetPath) {
+    if (projectId === BSD_PROJECT_ID && !request.developerInstructions.startsWith(
+      projectScientificInstructions(repoRoot, projectId)[0] + '\n')) {
+      throw new ParticipantInstructionBindingError('role_inline_source_mismatch')
+    }
+    return request
+  }
 
-  const previous = readBinding(originalRoot, role)
-  const next = readBinding(repoRoot, role)
+  const previous = readBinding(originalRoot, role, projectId)
+  const next = readBinding(repoRoot, role, projectId)
   if (requireEqualContent && (JSON.stringify(previous.inherited) !== JSON.stringify(next.inherited)
+      || previous.projectBody !== next.projectBody
       || JSON.stringify(previous.inline) !== JSON.stringify(next.inline))) {
     throw new ParticipantInstructionBindingError('retained_instruction_content_changed')
   }

@@ -1,3 +1,4 @@
+import { RH_PROJECT_ID, scientificProject } from './scientific-project.js'
 import { participantDigest } from './participant-communications.js'
 
 type Ref = { kind: string; identity: string; revision: number; payload_sha256: string }
@@ -39,9 +40,9 @@ function isEnded(row: Assignment): boolean {
     || ['stopped', 'failed'].includes(row.execution_state ?? '')
 }
 
-function notice(item: OpenA1, ended: Assignment[] = []): Role1ProofNotice {
+function notice(item: OpenA1, projectId: string, ended: Assignment[] = []): Role1ProofNotice {
   const target = item.candidate_ref
-  const claim = `Candidate ${target.candidate_id} revision ${target.revision} (${target.digest_sha256}), reported ${item.claim_disposition} of RH.`
+  const claim = `Candidate ${target.candidate_id} revision ${target.revision} (${target.digest_sha256}), reported ${item.claim_disposition} of ${scientificProject(projectId).shortName}.`
   const references = [target, item.stage_ref]
   const common = 'Read current proof_attention and the actual assignments before acting. Reuse an active writing assignment or start private manuscript work for this revision. Check that each reviewer’s personal grant matches the current exact reference and keep each formal decision independent.'
   let action: string = stages[item.stage]
@@ -65,7 +66,7 @@ function notice(item: OpenA1, ended: Assignment[] = []): Role1ProofNotice {
 /** Core owns selection and stage inference. A holder already running, launching or
  * deliberately held still owns its assignment. Ordinary participant progress does
  * not create a new stage or a recurring interruption. */
-export function role1ProofNotices(missionId: string, values: unknown): Role1ProofNotice[] {
+export function role1ProofNotices(missionId: string, values: unknown, projectId: string = RH_PROJECT_ID): Role1ProofNotice[] {
   if (!Array.isArray(values)) throw new Error('participant_proof_attention_projection_missing')
   return values.flatMap((value: OpenA1) => {
     if (value?.candidate_ref?.mission_id !== missionId || !Object.hasOwn(stages, value.stage)
@@ -74,8 +75,8 @@ export function role1ProofNotices(missionId: string, values: unknown): Role1Proo
       || (value.stage === 'awaiting_admission_decision' && value.review_disposition === 'material_objection'
         && row.role === 'admission_reviewer'))
     if (assigned.length && assigned.every(row => row.work_disposition !== 'suspend' && isEnded(row))) {
-      return [notice(value, assigned)]
+      return [notice(value, projectId, assigned)]
     }
-    return [notice(value)]
+    return [notice(value, projectId)]
   })
 }

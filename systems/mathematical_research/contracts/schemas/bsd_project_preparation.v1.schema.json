@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Birch and Swinnerton-Dyer project preparation",
+  "title": "Birch and Swinnerton-Dyer canonical scientific state",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "kind", "project", "target", "sources"],
@@ -10,12 +10,25 @@
     "project": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "title", "proof_status", "active_target"],
+      "required": ["id", "title", "proof_status"],
+      "oneOf": [
+        {
+          "required": ["active_target"],
+          "properties": {"proof_status": {"const": "incomplete"}},
+          "not": {"required": ["admitted_result"]}
+        },
+        {
+          "required": ["admitted_result"],
+          "properties": {"proof_status": {"enum": ["proved", "disproved"]}},
+          "not": {"required": ["active_target"]}
+        }
+      ],
       "properties": {
         "id": {"const": "project.birch_swinnerton_dyer"},
         "title": {"$ref": "#/$defs/text"},
-        "proof_status": {"const": "incomplete"},
-        "active_target": {"const": "claim.BSD-RANK"}
+        "proof_status": {"enum": ["incomplete", "proved", "disproved"]},
+        "active_target": {"const": "claim.BSD-RANK"},
+        "admitted_result": {"$ref": "#/$defs/admittedResult"}
       }
     },
     "target": {
@@ -55,6 +68,37 @@
     }
   },
   "$defs": {
+    "admittedResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "disposition", "theorem_or_counterexample_claim", "candidate_ref", "admission_decision_ref"],
+      "properties": {
+        "target": {"const": "birch_swinnerton_dyer"},
+        "disposition": {"enum": ["proved", "disproved"]},
+        "theorem_or_counterexample_claim": {"$ref": "#/$defs/text"},
+        "candidate_ref": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mission_id", "candidate_id", "revision", "digest_sha256"],
+          "properties": {
+            "mission_id": {"$ref": "#/$defs/text"},
+            "candidate_id": {"$ref": "#/$defs/text"},
+            "revision": {"type": "integer", "minimum": 1},
+            "digest_sha256": {"$ref": "#/$defs/digest"}
+          }
+        },
+        "admission_decision_ref": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["decision_id", "digest_sha256"],
+          "properties": {
+            "decision_id": {"$ref": "#/$defs/text"},
+            "digest_sha256": {"$ref": "#/$defs/digest"}
+          }
+        }
+      }
+    },
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "text": {"type": "string", "pattern": "\\S"},
     "sourceId": {"type": "string", "pattern": "^source\\.[a-z0-9_]+$"}
   }

@@ -12,6 +12,7 @@ import {
   resolveParticipantInstructions,
 } from './participant-instructions.js'
 import type { ParticipantRole } from './participant-state.js'
+import { BSD_PROJECT_ID, RH_PROJECT_ID } from './scientific-project.js'
 
 const SOURCE_DIRECTORY = path.join('docs', 'systems', 'mathematical_research', 'Instructions')
 const CONTENT: Readonly<Record<string, string>> = {
@@ -82,6 +83,33 @@ function assertBindingFailure(action: () => unknown, code: string): void {
     return true
   })
 }
+
+test('all BSD roles carry the release project guide and recover only within its project', context => {
+  const { oldRoot, selectedRoot } = releases(context)
+  const guide = 'systems/mathematical_research/projects/birch_swinnerton_dyer/AGENTS.md'
+  const body = 'Prove the rank conjecture over the rationals or supply one certified counterexample.\n'
+  const selectedBody = body + 'Check exact analytic vanishing.\n'
+  for (const [root, content] of [[oldRoot, body], [selectedRoot, selectedBody]] as const) {
+    fs.mkdirSync(path.dirname(path.join(root, guide)), { recursive: true })
+    fs.writeFileSync(path.join(root, guide), content)
+  }
+  for (const role of ['role1', 'executive', 'researcher', 'helper', 'advisory', 'candidate_a1_reviewer',
+    'admission_reviewer', 'admitter', 'closeout'] as const) {
+    const opening = resolveParticipantInstructions(oldRoot, role, BSD_PROJECT_ID)
+    assert.equal(opening.roleInstructions[0], `Complete canonical project source: ${path.join(oldRoot, guide)}\n${body}`)
+    assert.equal(opening.roleInstructions.filter(part => part.includes(body)).length, 1)
+    const request = retainedRequest(oldRoot, role, [...opening.roleInstructions, 'Authenticated assignment.'].join('\n'))
+    assert.equal(effectiveParticipantInstructions(request, role, oldRoot, BSD_PROJECT_ID), request)
+    assertBindingFailure(() => effectiveParticipantInstructions(request, role, oldRoot, RH_PROJECT_ID), 'retained_role_layout_mismatch')
+    assertBindingFailure(() => effectiveParticipantInstructions(retainedRequest(oldRoot, role, 'RH opening'), role, oldRoot, BSD_PROJECT_ID), 'retained_role_layout_mismatch')
+    const updated = effectiveParticipantInstructions(request, role, selectedRoot, BSD_PROJECT_ID)
+    assert.ok(updated.developerInstructions.startsWith(`Complete canonical project source: ${path.join(selectedRoot, guide)}\n${selectedBody}`))
+    assert.ok(updated.developerInstructions.endsWith('Authenticated assignment.'))
+    assertBindingFailure(() => rebindParticipantInstructions(request, role, selectedRoot), 'retained_instruction_content_changed')
+  }
+  fs.unlinkSync(path.join(selectedRoot, guide))
+  assertBindingFailure(() => resolveParticipantInstructions(selectedRoot, 'role1', BSD_PROJECT_ID), 'instruction_source_invalid')
+})
 
 test('current instruction selection updates only authenticated canonical configuration and preserves original science', context => {
   const { oldRoot, selectedRoot } = releases(context)

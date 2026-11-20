@@ -13,7 +13,7 @@ Apply [investigations and integration](../../../Mission_Organization/Investigati
 [authority and autonomy](../../../Mission_Organization/Authority_And_Investigative_Autonomy.md),
 and [shared and coupled work](../../../Mission_Organization/Shared_And_Coupled_Work.md).
 The aim is usable cumulative capability toward a correct, novel, independently
-checkable RH resolution. A growing record of activity or local refinements is
+checkable resolution of the Mission target. A growing record of activity or local refinements is
 not a substitute for understanding what the work contributes and can enable.
 
 ## Develop the actual inquiry

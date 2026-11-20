@@ -77,8 +77,14 @@ process. Repeating preparation checks the original Store.
 
 [Private operational or separate-project material omitted.]
 
-The prepared Store records its project, Mission ID, target, source digest and
-objective. Production activation requires a BSD-bound participant Host, proof
-review and alerts. The RH Mission has its own retained Store and operator pause.
+The prepared Store records the project, Mission ID, target, source digest and
+objective for inspection. For autonomous research, the
+[fresh Mission procedure](../../../../docs/systems/workstation_control/Operations/remote-host_RH_Mission_Host.md#fresh-bsd-mission)
+creates a separate writable Store and its opening scientific Context. The Host
+opens a new Role1 thread on that Store. Its private index follows research
+written under this Mission. An A1 names the rank conjecture and its proposed
+direction. Filing starts independent review and alerts the operator. A final
+verdict requires the reviewed proof or counterexample. RH's Store and its
+operator pause retain their own identities across the changeover.
 
 [Search the BSD collection and the shared mathematical library](Discovery.md) by exact text or mathematical description.

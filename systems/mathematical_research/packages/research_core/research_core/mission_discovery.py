@@ -29,6 +29,12 @@ def _error(code: str, message: str) -> None:
 
 def normalize(selection: Mapping[str, Any]) -> dict[str, Any]:
     result = {k: deep_thaw(v) for k, v in selection.items() if k != "cursor"}
+    collection = result.get("collection", "project")
+    if collection == "project":
+        # Explicit default and older selections have the same signed cursor scope.
+        result.pop("collection", None)
+    elif collection != "shared-library":
+        _error("research_discovery_request_invalid", "Unknown mathematical Discovery collection.")
     if result["mode"] == "discover":
         result.setdefault("matching", "text")
         if result["matching"] == "text":
@@ -38,7 +44,10 @@ def normalize(selection: Mapping[str, Any]) -> dict[str, Any]:
         elif any(key in result for key in ("text_mode", "exclude", "bibliography")):
             _error("research_discovery_request_invalid", "text_mode, exclude and bibliography require matching=text.")
         result.setdefault("revision_scope", "retained")
-        result["corpora"] = sorted(set(result.get("corpora", ["internal", "external"])))
+        default_corpora = ["external"] if collection == "shared-library" else ["internal", "external"]
+        result["corpora"] = sorted(set(result.get("corpora", default_corpora)))
+        if collection == "shared-library" and result["corpora"] != ["external"]:
+            _error("research_discovery_request_invalid", "The shared literature library accepts only external sources.")
         result.setdefault("page_size", 25)
         if "source_ids" in result:
             result["source_ids"] = sorted(set(result["source_ids"]))
@@ -205,10 +214,11 @@ def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, cur
         return False
 
 
-def _reader_links(item: dict[str, Any], purpose: str) -> None:
+def _reader_links(item: dict[str, Any], purpose: str, *, shared_library: bool = False) -> None:
     """Expose callable Core selections, not the private engine's wire commands."""
     def selection(handle: str) -> dict[str, str]:
-        return {"mode": "source_read", "purpose": purpose, "handle": handle}
+        return {"mode": "source_read", "purpose": purpose, "handle": handle,
+                **({"collection": "shared-library"} if shared_library else {})}
 
     if isinstance(item.get("handle"), str):
         item["read"] = selection(item["handle"])
@@ -247,11 +257,12 @@ def _trust_class(source: Mapping[str, Any]) -> str:
     return "semantic_owner_projection" if metadata.get("owner_handle") else "untrusted_source_material"
 
 
-def _qualify_source(service: Any, item: dict[str, Any], *, cut: int, purpose: str, cache: dict) -> None:
+def _qualify_source(service: Any, item: dict[str, Any], *, cut: int, purpose: str, cache: dict,
+                    shared_library: bool = False) -> None:
     """Keep exact scientific bytes distinct from the standing of that revision at the selected cut."""
     source = item["source"]
     item["trust_class"] = _trust_class(source)
-    _reader_links(item, purpose)
+    _reader_links(item, purpose, shared_library=shared_library)
     item.pop("canonical_standing", None)
     item.pop("qualified_item_read", None)
     item.pop("admission_qualifications", None)
@@ -322,7 +333,7 @@ def _qualify_source(service: Any, item: dict[str, Any], *, cut: int, purpose: st
 
 
 def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bool,
-                    purpose: str, canonical_cache: dict[str, Any]) -> dict[str, Any] | None:
+                    purpose: str, canonical_cache: dict[str, Any], shared_library: bool = False) -> dict[str, Any] | None:
     """Authorize every exact occurrence before exposing a grouped lead.
 
     Children omit the shared text only when its verified digest agrees. A denied
@@ -331,12 +342,12 @@ def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bo
     """
     if "work_matches" in item or "source_work_group" in item:
         return _authorized_work_hit(service, item, cut=cut, current=current,
-                                    purpose=purpose, canonical_cache=canonical_cache)
+                                    purpose=purpose, canonical_cache=canonical_cache, shared_library=shared_library)
     occurrences = item.get("occurrences")
     if occurrences is None:
         if not _source_authorized(service, item["source"], cut, current=current, canonical_cache=canonical_cache):
             return None
-        _qualify_source(service, item, cut=cut, purpose=purpose, cache=canonical_cache)
+        _qualify_source(service, item, cut=cut, purpose=purpose, cache=canonical_cache, shared_library=shared_library)
         return item
     if not isinstance(occurrences, list) or not occurrences:
         raise WorkspaceIntegrityError("discovery occurrence group is empty or malformed")
@@ -385,7 +396,7 @@ def _authorized_hit(service: Any, item: dict[str, Any], *, cut: int, current: bo
 
 
 def _authorized_work_hit(service: Any, item: dict[str, Any], *, cut: int, current: bool,
-                         purpose: str, canonical_cache: dict[str, Any]) -> dict[str, Any] | None:
+                         purpose: str, canonical_cache: dict[str, Any], shared_library: bool = False) -> dict[str, Any] | None:
     """Keep distinct results of one recorded external work independently bound.
 
     These members do not share mathematical text. Never copy a denied leader's
@@ -413,7 +424,7 @@ def _authorized_work_hit(service: Any, item: dict[str, Any], *, cut: int, curren
             and passage.get("text_omitted") != "read_exact_passage")):
             raise WorkspaceIntegrityError("discovery recorded-work member lacks text or exact-read dependency")
         allowed = _authorized_hit(service, deep_thaw(candidate), cut=cut, current=current,
-                                  purpose=purpose, canonical_cache=canonical_cache)
+                                  purpose=purpose, canonical_cache=canonical_cache, shared_library=shared_library)
         if allowed is not None and allowed["handle"] not in seen:
             authorized.append(allowed)
             seen.add(allowed["handle"])
@@ -476,11 +487,13 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
         "state": "none", "snapshot": None, "recipe_id": None,
         "coverage": {}, "candidate_scope": {}, "items": [], "next_cursor": None,
     }
+    if shared_library:
+        if selection.get("collection", "shared-library") != "shared-library":
+            _error("research_discovery_request_invalid", "Discovery collection differs from the selected reader.")
+        selection = {**selection, "collection": "shared-library"}
+    selection = normalize(selection)
+    shared_library = selection.get("collection") == "shared-library"
     request_reader = _external_library_request if shared_library else _request
-    if shared_library and mode == "discover":
-        if "corpora" in selection and set(selection["corpora"]) != {"external"}:
-            _error("research_discovery_request_invalid", "The shared literature library accepts only external sources.")
-        selection = {**selection, "corpora": ["external"]}
     binding = {} if shared_library else {"mission_id": service._mission_id, "project_id": service.project_id,
                "root_identity": service._store.read_observation_cut()["root_identity"],
                "project_commit_cut": cut}
@@ -529,11 +542,12 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
             result["page_images"] = image_result["page_images"]
             observed = {k: v for k, v in observed.items() if k not in {"passage", "passages"}}
             observed["page_number"] = selection["page_number"]
-        _qualify_source(service, observed, cut=cut, purpose=selection["purpose"], cache=canonical_cache)
+        _qualify_source(service, observed, cut=cut, purpose=selection["purpose"], cache=canonical_cache,
+                        shared_library=shared_library)
         _compact_source_context(observed)
         result["items"] = [observed]
         return result, None
-    query = normalize(selection)
+    query = selection
     if mode != "discover":
         _error("research_discovery_request_invalid", "Discovery batches are orchestrated by the shared research reader.")
     position_fields = {"index_id", "snapshot", "offset", "recipe_id"}
@@ -597,7 +611,7 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
             raise WorkspaceIntegrityError("discovery reader omitted its exact index snapshot")
         for item in observed["items"]:
             authorized = _authorized_hit(service, item, cut=cut, current=query["revision_scope"] == "current",
-                purpose=query["purpose"], canonical_cache=canonical_cache)
+                purpose=query["purpose"], canonical_cache=canonical_cache, shared_library=shared_library)
             if authorized is not None:
                 items.append(authorized)
         next_offset = observed.get("next_offset")

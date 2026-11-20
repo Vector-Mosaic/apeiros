@@ -22,12 +22,18 @@ from .research_model import (
     deep_thaw,
 )
 from .validator import Finding, ValidationResult, validate_state
+from .project_preparation import BSD_STATE_PATH
+from .scientific_target import BSD, RH, for_project
 
 
 CANONICAL_STATE_REPO_PATH = (
     "systems/mathematical_research/projects/riemann_hypothesis/research_state.json"
 )
 _FULL_GIT_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def canonical_state_path_for_project(project_id: str) -> str:
+    return {RH: CANONICAL_STATE_REPO_PATH, BSD: BSD_STATE_PATH}[for_project(project_id)]
 
 
 def _sha256(raw: bytes) -> str:
@@ -62,13 +68,8 @@ def _repo_path(root: Path, path: Path) -> str:
         return path.resolve().as_posix()
 
 
-def _resolve(root: Path, value: Path | str | None) -> Path:
-    raw = Path(CANONICAL_STATE_REPO_PATH) if value is None else Path(value)
-    return (root / raw).resolve() if not raw.is_absolute() else raw.resolve()
-
-
 def _parse_validate_state(
-    raw: bytes, location: str
+    raw: bytes, location: str, canonical_path: str,
 ) -> tuple[
     Mapping[str, Any] | None, ValidationResult | None, OperationResult[Any] | None
 ]:
@@ -96,7 +97,15 @@ def _parse_validate_state(
                 "top-level state must be an object",
             ),
         )
-    validation = validate_state(value)
+    if canonical_path == BSD_STATE_PATH:
+        from .canonical_admission import validate_bsd_research_state
+        try:
+            validate_bsd_research_state(value)
+        except ValueError as exc:
+            return None, None, _failure("canonical_state_invalid", location, str(exc))
+        validation = ValidationResult((), {"targets": 1, "sources": len(value["sources"])})
+    else:
+        validation = validate_state(value)
     if not validation.ok:
         code = (
             "canonical_state_schema_invalid"
@@ -162,10 +171,15 @@ def verify_snapshot_current(
             str(snapshot.authorized_path),
             "live snapshot has no repository root",
         )
-    expected_path = (root / CANONICAL_STATE_REPO_PATH).resolve()
+    project = snapshot.state.get("project")
+    try:
+        canonical_path = canonical_state_path_for_project(project.get("id") if isinstance(project, Mapping) else "")
+    except ValueError as exc:
+        return OperationFailure("canonical_source_not_authoritative", str(snapshot.authorized_path), str(exc))
+    expected_path = (root / canonical_path).resolve()
     if (
         vector.binding_version != 2
-        or vector.canonical_state_path != CANONICAL_STATE_REPO_PATH
+        or vector.canonical_state_path != canonical_path
         or snapshot.authorized_path != expected_path
         or vector.source_commit is None
         or _FULL_GIT_SHA.fullmatch(vector.source_commit) is None
@@ -187,7 +201,7 @@ def verify_snapshot_current(
             str(expected_path),
             "canonical Research State bytes differ from the snapshot binding",
         )
-    disk_state, validation, failed = _parse_validate_state(raw, str(expected_path))
+    disk_state, validation, failed = _parse_validate_state(raw, str(expected_path), canonical_path)
     if failed is not None:
         return failed.failure
     assert disk_state is not None and validation is not None
@@ -211,6 +225,7 @@ def verify_snapshot_current(
 def load_canonical_snapshot(
     repo_root: Path | str,
     *,
+    project_id: str = "project.riemann_hypothesis",
     state_path: Path | str | None = None,
     source_class: SourceClass | str = SourceClass.LIVE_CANONICAL,
     source_commit: str | None = None,
@@ -220,16 +235,17 @@ def load_canonical_snapshot(
     root = Path(repo_root).resolve()
     try:
         source = _coerce_source_class(source_class)
+        canonical_path = canonical_state_path_for_project(project_id)
     except ValueError as exc:
         return _failure("canonical_source_not_authoritative", "source_class", str(exc))
-    resolved_state = _resolve(root, state_path)
-    expected_state = (root / CANONICAL_STATE_REPO_PATH).resolve()
+    expected_state = (root / canonical_path).resolve()
+    resolved_state = (root / state_path).resolve() if state_path is not None else expected_state
     if source is SourceClass.LIVE_CANONICAL:
         if resolved_state != expected_state:
             return _failure(
                 "canonical_source_not_authoritative",
                 str(resolved_state),
-                f"live_canonical source must resolve to {CANONICAL_STATE_REPO_PATH}",
+                f"live_canonical source must resolve to {canonical_path}",
             )
         if (
             type(source_commit) is not str
@@ -252,7 +268,7 @@ def load_canonical_snapshot(
         raw = resolved_state.read_bytes()
     except OSError as exc:
         return _failure("canonical_state_invalid", str(resolved_state), str(exc))
-    state, validation, failed = _parse_validate_state(raw, str(resolved_state))
+    state, validation, failed = _parse_validate_state(raw, str(resolved_state), canonical_path)
     if failed is not None or state is None or validation is None:
         return failed
     schema_version = state.get("schema_version")

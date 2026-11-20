@@ -235,6 +235,17 @@ def _historical_candidate_v2(
 
 
 class CandidateSuccessorContractTests(unittest.TestCase):
+    def test_legacy_rh_schema_digest_still_validates_only_its_original_target(self):
+        original = _base_candidate(_authority(), complete_target_claim={
+            "target": "riemann_hypothesis", "disposition": "proof"})
+        document = deep_thaw(original.document)
+        document["contract_schema_sha256"] = "2d72d6a71d2a61d60f2423fac6788f413d4b05e04eb199760a9f9d1dc82f6126"
+        self.assertTrue(validate_candidate_revision_v4(document).ok)
+        document["complete_target_claim"]["target"] = "birch_swinnerton_dyer"
+        self.assertFalse(validate_candidate_revision_v4(document).ok)
+        with self.assertRaisesRegex(ValueError, "Mission project"):
+            _base_candidate(_authority(), complete_target_claim=document["complete_target_claim"])
+
     def test_v2_is_historical_read_only_at_the_current_core_boundary(self) -> None:
         authority = _authority()
         historical = _historical_candidate_v2(authority)

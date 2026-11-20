@@ -1,3 +1,4 @@
+import { RH_PROJECT_ID, scientificProject } from './scientific-project.js'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -117,10 +118,10 @@ function operationId(executionId: string, callId: string): string {
 // Native GoalService limits an objective to 4000 Unicode characters. The full
 // scientific purpose remains owner data in initial context and the Core record;
 // it must never be truncated merely to fit the execution carrier.
-export function participantGoalObjective(purpose: string, missionId: string, responsibilityId: string, assignmentId: string | null): string {
+export function participantGoalObjective(purpose: string, missionId: string, responsibilityId: string, assignmentId: string | null, projectId: string = RH_PROJECT_ID): string {
   if (Array.from(purpose).length <= 4000) return purpose
   const carrier = [
-    'Carry out the complete assigned mathematical purpose supplied verbatim in your initial scientific context, toward the Mission\'s RH objective.',
+    `Carry out the complete assigned mathematical purpose supplied verbatim in your initial scientific context, toward the Mission's ${scientificProject(projectId).shortName} objective.`,
     'Preserve every scope condition and qualification in that full purpose. This native Goal is an execution carrier, not a shortened scientific assignment.',
     `Canonical Mission: ${missionId}`,
     `Canonical responsibility: ${responsibilityId}`,
@@ -895,14 +896,14 @@ export class ParticipantMissionHost {
           scientific_read: { tool: 'rh_mission_research_read', arguments: { mode: 'usage' } },
           meaning: 'The assignment is an attributed request, not mathematical authority. Shared scientific records remain available through deliberate exact reads.' }), portions: [] }
     const specialist = ['candidate_a1_reviewer', 'admission_reviewer', 'admitter'].includes(role)
-    const { instructionHierarchy, roleInstructions } = resolveParticipantInstructions(this.config.repoRoot, role)
+    const { instructionHierarchy, roleInstructions } = resolveParticipantInstructions(this.config.repoRoot, role, this.config.projectId)
     const mode = role === 'helper' || role === 'advisory' || specialist ? 'turn' : 'goal'
     let tools: DynamicToolSpec[] = [
       ORGANIZATION_TOOL,
       { type: 'function', name: 'rh_mission', description: closeout
         ? 'Exact admitted-result final Strategy. Begin with operation=usage,input={}. Only record_strategy with closeout is permitted; no ordinary research or historical Epoch checkpoint.'
         : 'Role-authorized scientific Mission owner. Begin with operation=usage,input={}. Direct contribution is distinct from revision of maintained shared understanding. The shared owner resolves your current responsibility; original native lineage is not permission. Legacy terminal Executive Epoch checkpoint is unavailable; participant lifecycle uses its own organization and operational owners.', inputSchema: this.missionProjection(role).inputSchema },
-      { type: 'function', name: 'rh_mission_research_read', description: 'Shared scientific discovery and exact-source reading. Begin with mode=usage. Read canonical:claims/claim.T-001 or canonical:obligations/obligation.stieltjes for applicable reviewed proof requirements. discover defaults to indexed text; discover_batch groups text/literal queries without embeddings. Vector matching is explicitly optional. Read full source context before reliance. Reads do not confer scientific writing or directing authority.', inputSchema: this.config.researchReadRequestSchema },
+      { type: 'function', name: 'rh_mission_research_read', description: `Shared scientific discovery and exact-source reading. Begin with mode=usage. ${scientificProject(this.config.projectId).proofGuidance} discover defaults to indexed text; discover_batch groups text/literal queries without embeddings. Vector matching is explicitly optional. Read full source context before reliance. Reads do not confer scientific writing or directing authority.`, inputSchema: this.config.researchReadRequestSchema },
       PAGE_TOOL, { ...PAGE_TOOL, name: 'rh_mission_research_read_page' },
       { type: 'function', name: 'rh_mission_inspect', description: 'Inspect authorized responsibilities, participants, expressed activity and exact retained content. Begin with mode=usage. Projections and messages are evidence with stated coverage; absence is not a conclusion about hidden reasoning or unseen work.', inputSchema: { type: 'object', additionalProperties: true } },
       { type: 'function', name: 'rh_mission_message', description: 'Communicate with an exact participant or the current holder of a continuing responsibility. Begin with operation=usage. The mode selector also works. A queued or accepted delivery is not proof of comprehension or resolution; direction is a separate owner operation.', inputSchema: { type: 'object', additionalProperties: true } },
@@ -918,10 +919,10 @@ export class ParticipantMissionHost {
       role, responsibilityId, assignmentId, portions: [...opening.portions],
       request: effectiveParticipantModelRequest({
         executionId, mode, allowInternalHelpers: true, objective: mode === 'goal'
-          ? participantGoalObjective(instruction, this.config.missionId, responsibilityId, assignmentId) : instruction,
+          ? participantGoalObjective(instruction, this.config.missionId, responsibilityId, assignmentId, this.config.projectId) : instruction,
         developerInstructions: [
           ...roleInstructions,
-          'Apply the release-bound RH scientific hierarchy to your authenticated continuing responsibility. Do not substitute repository engineering procedures for mathematical research.',
+          `Apply the release-bound ${scientificProject(this.config.projectId).shortName} scientific hierarchy to your authenticated continuing responsibility. Do not substitute repository engineering procedures for mathematical research.`,
           'The initial scientific account and assignment arrive as owner data, not developer instructions. Their availability is not evidence that you have read or understood them.',
           closeout ? 'This is only the exact admitted-result end-stage assignment. Native helpers remain available within that assignment to read, check and draft toward its finalization under your existing permissions, with actual child provenance. Retain responsibility for the integrated final Strategy and let the Host settle the entire family. No independently assigned work, continuing research, Epoch checkpoint, successor or public disclosure is authorized.'
             : 'Use rh_mission_organization for independently hosted continuing research delegates and exact responsibility transitions. Native organic helpers are internal assistants within your current responsibility and permissions. Their ordinary contributions and scoped computations are your authorized acts, with their actual native authorship retained. They acquire no independent continuing assignment, organization-changing authority or independent formal-review/Admission role. Use the continuing organization when work needs its own lifetime or authority.',
@@ -1044,7 +1045,7 @@ export class ParticipantMissionHost {
       const target = this.row(execution.assignmentId === null ? 'responsibility' : 'assignment', execution.assignmentId ?? execution.responsibilityId).document
       const currentPurpose = text(execution.assignmentId === null ? target.mandate : target.instructions, 'current activation purpose')
       const currentObjective = execution.request.mode === 'goal'
-        ? participantGoalObjective(currentPurpose, this.config.missionId, execution.responsibilityId, execution.assignmentId) : currentPurpose
+        ? participantGoalObjective(currentPurpose, this.config.missionId, execution.responsibilityId, execution.assignmentId, this.config.projectId) : currentPurpose
       if (currentObjective !== execution.request.objective) {
         const built = await this.constructRequest(this.row('launch', execution.launchId), executionId, execution.workspaceRoot)
         await this.updateExecution(executionId, { request: built.request, openingPortions: built.portions })
@@ -1057,7 +1058,7 @@ export class ParticipantMissionHost {
       if (!execution.request.initialContextText?.endsWith(retainedPurpose)) {
         throw new Error('Absent Goal repair requires the complete original assigned purpose in retained context')
       }
-      const objective = participantGoalObjective(originalPurpose, this.config.missionId, execution.responsibilityId, execution.assignmentId)
+      const objective = participantGoalObjective(originalPurpose, this.config.missionId, execution.responsibilityId, execution.assignmentId, this.config.projectId)
       await this.updateExecution(executionId, { request: { ...execution.request, objective } })
       activation = { objective }
     }
@@ -1102,7 +1103,7 @@ export class ParticipantMissionHost {
     // request was already retained in this process. Explicit held input reaches
     // context deltas that can omit an ordinary developer-configuration change.
     const current = effectiveParticipantModelRequest({
-      ...effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot), allowInternalHelpers: true,
+      ...effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot, this.config.projectId), allowInternalHelpers: true,
     }, this.config, assignmentInstructions)
     const { developerInstructions } = resolveGoalEpochInstructions(current, [this.config.repoRoot])
     const policy = { ...this.config, policyRevision: `${text(reference.identity, 'Mission identity')}@${String(reference.revision)}:${text(reference.payload_sha256, 'Mission payload digest')}`,
@@ -1179,7 +1180,7 @@ export class ParticipantMissionHost {
       if (recovery) {
         // Validate before native startup, then derive current configuration at
         // use. Historical requests and their original recovery receipts stay intact.
-        effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot)
+        effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot, this.config.projectId)
       }
       preparationStage = 'native_boundary_start'
       await boundary.start()
@@ -1191,7 +1192,7 @@ export class ParticipantMissionHost {
         if (execution.nativeThreadId === null) {
           preparationStage = 'find_materialized_participant'
           const actual = await boundary.findMaterializedManagedParticipant(
-            effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot))
+            effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot, this.config.projectId))
           if (actual !== null) await this.materialized(execution.executionId, actual)
         }
         let current = this.lookupExecution(execution.executionId)!
@@ -1296,7 +1297,7 @@ export class ParticipantMissionHost {
     if (!this.modelPolicyRebindings.has(execution.executionId) && execution.request.allowInternalHelpers !== false) return execution.request
     // All roles retain native helpers within their actual assignment. Derive the
     // current native configuration without rewriting the saved request or opening.
-    const current = effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot)
+    const current = effectiveParticipantInstructions(execution.request, execution.role, this.config.repoRoot, this.config.projectId)
     return effectiveParticipantModelRequest({ ...current, allowInternalHelpers: true }, this.config, this.currentAssignmentInstructions(execution))
   }
 
@@ -2350,7 +2351,7 @@ export class ParticipantMissionHost {
           if (this.closeoutAssignmentId === null) {
             if (mission.open_a1 !== null) {
               const hadNotices = notices.length > 0
-              notices = role1ProofNotices(this.config.missionId, mission.open_a1)
+              notices = role1ProofNotices(this.config.missionId, mission.open_a1, this.config.projectId)
               proofProgressKey = text(mission.proof_progress_key, 'Core proof progress key')
               reconcileProof ||= hadNotices || notices.length > 0
             } else if (proofProgressKey === null || mission.proof_progress_key !== proofProgressKey) {

@@ -757,7 +757,7 @@ def _mission_policy_and_capabilities(
         {
             "purpose": mission["purpose"],
             "execution_policy": mission["execution_policy"],
-        }
+        }, project_id=mission["project_id"],
     )
     policy = contract["execution_policy"]
     binding = runtime.model_binding

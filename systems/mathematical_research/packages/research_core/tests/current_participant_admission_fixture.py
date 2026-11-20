@@ -25,6 +25,7 @@ from research_core.mission_operation_contract import MISSION_SEMANTIC_REQUEST_SC
 from research_core.participant_authority import authority_actor
 from research_core.participant_operations import participant_operation_scope
 from research_core.research_model import deep_thaw
+from research_core.scientific_target import for_project
 from research_core.workspace_schema import IdentityKind, TypedWorkspaceId
 from test_workspace_organization_store import organization_store_fixture
 
@@ -85,7 +86,8 @@ def _assign_formal(h, interface, context_ref, role, target, *, name=None):
 
 def current_participant_admission_case_fixture(testcase, *, commissioning_parent=None,
                                               commissioning_source_commit=None,
-                                              commissioning_project_id="project.riemann_hypothesis"):
+                                              commissioning_project_id="project.riemann_hypothesis",
+                                              disposition="proof"):
     h = organization_store_fixture(testcase, quiesced=True,
         commissioning_parent=commissioning_parent,
         commissioning_source_commit=commissioning_source_commit,
@@ -132,22 +134,23 @@ def current_participant_admission_case_fixture(testcase, *, commissioning_parent
     context_ref = {"id": "context:" + context_id, "revision": saved_context["revision"],
                    "payload_sha256": saved_context["payload_digest"]}
 
-    return open_complete_case(testcase, h, interface, context_ref, label="participant-admission-fixture")
+    return open_complete_case(testcase, h, interface, context_ref, label="participant-admission-fixture", disposition=disposition)
 
 
-def open_complete_case(testcase, h, interface, context_ref, *, label, supporting_refs=()):
+def open_complete_case(testcase, h, interface, context_ref, *, label, supporting_refs=(), disposition="proof"):
+    target = for_project(h.store.project_id)
     canonical_digest = str(h.store.read_metadata()["canonical_authority_digest"])
     operations = {name: label + "." + name
         for name in ("context", "candidate", "triage", "case", "review", "decision")}
     candidate_id = "candidate." + label
     candidate_input = {
         "candidate_id": "candidate:" + candidate_id, "proposal_kind": "proof_architecture",
-        "exact_statement": "Every nontrivial zero of the Riemann zeta function lies on the critical line.",
+        "exact_statement": (target.statement if disposition == "proof" else f"There is a counterexample to the statement: {target.statement}"),
         "mechanism": "Fixed synthetic purported argument for engineering qualification only.",
-        "scope_and_reach": "An authored purported complete RH claim, not established mathematics.",
-        "complete_target_claim": {"target": "riemann_hypothesis", "disposition": "proof"},
+        "scope_and_reach": "An authored purported complete claim, not established mathematics.",
+        "complete_target_claim": {"target": target.selector, "disposition": disposition},
         "standing": {"status": "open", "basis": "Synthetic input; no real mathematical review has occurred."},
-        "non_inferences": ["No RH conclusion or public/canonical authority follows from this fixture."],
+        "non_inferences": ["No mathematical conclusion or public/canonical authority follows from this fixture."],
     }
     if supporting_refs:
         candidate_input["supporting_refs"] = list(supporting_refs)
@@ -168,7 +171,7 @@ def open_complete_case(testcase, h, interface, context_ref, *, label, supporting
     submissions = {"triage": {"mode": "submit", "disposition": "admission_ready",
         "review_finding": "Fixed role-separated engineering submission; no mathematical conclusion is asserted.",
         "no_remaining_material_objection": True,
-        "limitations": ["Synthetic input, not evidence that an RH proof survived review."],
+        "limitations": ["Synthetic input, not evidence that a complete mathematical claim survived review."],
         "non_inferences": ["No mathematical, canonical or public result is qualified."]}}
     triage = interface.execute_participant_formal(submissions["triage"], grant=grant,
         binding=actor, operation_id=operations["triage"])
@@ -184,9 +187,11 @@ def open_complete_case(testcase, h, interface, context_ref, *, label, supporting
 
 def current_participant_admission_fixture(testcase, *, commissioning_parent=None,
                                           commissioning_source_commit=None,
-                                          commissioning_project_id="project.riemann_hypothesis"):
+                                          commissioning_project_id="project.riemann_hypothesis",
+                                              disposition="proof"):
     case = current_participant_admission_case_fixture(testcase, commissioning_parent=commissioning_parent,
-        commissioning_source_commit=commissioning_source_commit, commissioning_project_id=commissioning_project_id)
+        commissioning_source_commit=commissioning_source_commit, commissioning_project_id=commissioning_project_id,
+        disposition=disposition)
     interface, operations, submissions = case.interface, case.operation_ids, case.submissions
     actor, grant = case.assign("admission_reviewer")
     submissions["review"] = {"mode": "submit", "disposition": "no_material_objection",
@@ -201,7 +206,7 @@ def current_participant_admission_fixture(testcase, *, commissioning_parent=None
     submissions["decision"] = {"mode": "submit", "disposition": "authorize_exact_delta",
         "decision_basis": "Fixed synthetic decision input bound to the actual persisted Case and Review.",
         "limitations": ["The canonical writer is not invoked by this fixture."],
-        "non_inferences": ["No RH proof, production authorization or publication follows."]}
+        "non_inferences": ["No mathematical proof, production authorization or publication follows."]}
     decision = interface.execute_participant_formal(submissions["decision"], grant=grant,
         binding=actor, operation_id=operations["decision"])
     decision_ref = _evidence_ref(decision["record_ref"])

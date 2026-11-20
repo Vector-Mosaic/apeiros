@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from research_core.project_preparation import BSD_STATE_PATH, load_bsd_preparation_source, validate_bsd_research_state
+from research_core.scientific_target import BSD, RH
 from research_core.candidate_a1_triage import CandidateA1Ref
 from research_core.canonical_admission import (
     CanonicalAdmissionError,
@@ -40,10 +42,10 @@ def _sha256(raw: bytes) -> str:
 
 
 class CanonicalAdmissionTests(unittest.TestCase):
-    def decision(self, candidate_disposition: str = "proof", disposition: str = ADMISSION_DECISION_AUTHORIZE):
+    def decision(self, candidate_disposition: str = "proof", disposition: str = ADMISSION_DECISION_AUTHORIZE, *, project=RH):
         candidate = CandidateA1Ref(
-            mission_id="mission.rh.autonomous.test",
-            candidate_id=f"candidate.rh.{candidate_disposition}.test",
+            mission_id=f"mission.{project.selector}.autonomous.test",
+            candidate_id=f"candidate.{project.selector}.{candidate_disposition}.test",
             revision=3,
             digest_sha256="a" * 64,
         )
@@ -65,6 +67,7 @@ class CanonicalAdmissionTests(unittest.TestCase):
                 ),
             }
         return prepare_admission_decision(
+            project_id=project.project_id,
             candidate_ref=candidate,
             case_ref=AdmissionEvidenceRef(
                 evidence_id="evidence:complete-claim-admission-case:" + "b" * 64,
@@ -93,9 +96,9 @@ class CanonicalAdmissionTests(unittest.TestCase):
             decision_basis="Exact independent Admission review has no material objection.",
             candidate_disposition=candidate_disposition,
             exact_claim=(
-                "Every nontrivial zero of the Riemann zeta function has real part 1/2."
-                if candidate_disposition == "proof"
-                else "A nontrivial zero of the Riemann zeta function has real part other than 1/2."
+                project.statement if candidate_disposition == "proof" else
+                ("There exists an elliptic curve over Q whose analytic and Mordell–Weil ranks differ."
+                 if project == BSD else "A nontrivial zeta zero has real part other than 1/2.")
             ),
             **reject_kwargs,
         )
@@ -143,6 +146,52 @@ class CanonicalAdmissionTests(unittest.TestCase):
             "epistemic_rule",
         ):
             self.assertEqual(prepared["project"][key], original["project"][key])
+
+    def test_bsd_terminal_writer_uses_the_selected_committed_file_and_preserves_rh(self) -> None:
+        rh_bytes = STATE_PATH.read_bytes()
+        bsd_bytes = (REPO_ROOT / BSD_STATE_PATH).read_bytes()
+        for claim, result in (("proof", "proved"), ("disproof", "disproved")):
+            with self.subTest(claim=claim), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for relative, raw in ((STATE_RELATIVE, rh_bytes), (BSD_STATE_PATH, bsd_bytes)):
+                    path = root / relative
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes(raw)
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", directory, *args], text=True).strip()
+                git("init", "--quiet")
+                git("add", ".")
+                def commit(message):
+                    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "--quiet", "-m", message)
+                    return git("rev-parse", "HEAD")
+                decision = self.decision(claim, project=BSD)
+                args = dict(source_commit=commit("Open projects"), decision=decision,
+                            expected_prestate_sha256=_sha256(bsd_bytes))
+                preview = preview_admitted_result(root, **args)
+                self.assertEqual(git("status", "--porcelain"), "")
+                self.assertEqual(write_admitted_result(root, **args), preview)
+                self.assertEqual(git("diff", "--name-only"), BSD_STATE_PATH)
+                self.assertEqual((root / STATE_RELATIVE).read_bytes(), rh_bytes)
+                state = json.loads((root / BSD_STATE_PATH).read_bytes())
+                self.assertEqual(state["target"], json.loads(bsd_bytes)["target"])
+                self.assertEqual(state["project"]["proof_status"], result)
+                self.assertEqual(state["project"]["admitted_result"]["target"], BSD.selector)
+                validate_bsd_research_state(state)
+                git("add", BSD_STATE_PATH)
+                written = commit("Synthetic admitted result")
+                replay = write_admitted_result(root, source_commit=written,
+                    expected_prestate_sha256=preview.poststate_sha256, decision=decision)
+                self.assertTrue(replay.replayed)
+                self.assertEqual(git("status", "--porcelain"), "")
+                with self.assertRaisesRegex(ValueError, "open scientific target"):
+                    load_bsd_preparation_source(root, source_commit=written)
+                state["project"]["proof_status"] = "disproved" if result == "proved" else "proved"
+                with self.assertRaisesRegex(ValueError, "disposition"):
+                    validate_bsd_research_state(state)
+        for raw, decision in ((bsd_bytes, self.decision()), (rh_bytes, self.decision(project=BSD))):
+            with self.assertRaisesRegex(CanonicalAdmissionError, "Decision target"):
+                prepare_admitted_research_state(json.loads(raw), decision)
 
     def test_non_authorizing_decision_has_no_canonical_route(self) -> None:
         with self.assertRaisesRegex(

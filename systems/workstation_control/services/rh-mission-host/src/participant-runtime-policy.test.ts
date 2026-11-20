@@ -6,6 +6,8 @@ import test from 'node:test'
 
 import type { CodexAppServerBoundary, ManagedParticipantInputLocator } from '../../../packages/codex-thread-core/dist/index.js'
 import type { ParticipantBinding } from './mission-bridge.js'
+import { BSD_PROJECT_ID } from './scientific-project.js'
+import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { ParticipantOperationCustody } from './participant-results.js'
 import { deliverParticipantRuntimePolicy, participantRuntimeAssignmentText, participantRuntimeHelperAuthorityText,
   participantRuntimePolicyText, type ParticipantRuntimePolicy } from './participant-runtime-policy.js'
@@ -65,6 +67,24 @@ test('runtime policy states both selected efforts and inherited helper authority
   assert.match(participantRuntimePolicyText({ ...policy, allowInternalHelpers: false,
     developerInstructions: participantRuntimeHelperAuthorityText(false) }), /does not permit organic native helpers/)
   assert.throws(() => participantRuntimePolicyText({ ...policy, allowInternalHelpers: false }), /lack the current helper authority/)
+})
+
+test('the BSD native helper family receives its actual assignment and its own research subject', () => {
+  const projectPolicy = { ...policy, projectId: BSD_PROJECT_ID, expectedModel: 'gpt-6.2-astra' }
+  const assignment = 'Check the order of vanishing on this curve.'
+  const fresh = effectiveParticipantModelRequest({
+    executionId: 'bsd-researcher', mode: 'turn', objective: assignment, dynamicTools: [],
+    developerInstructions: 'Compare analytic and algebraic ranks.', initialInput: { deliveryId: 'initial-bsd-researcher', text: assignment },
+    allowInternalHelpers: true, environments: [{ environmentId: 'local', cwd: '/tmp/test-bsd' }],
+  }, projectPolicy, assignment)
+  const held = participantRuntimePolicyText({ ...projectPolicy, developerInstructions: fresh.developerInstructions, assignmentInstructions: assignment })
+  for (const text of [fresh.developerInstructions, held]) {
+    assert.match(text, /independently hosted BSD participant/)
+    assert.match(text, /Native helpers remain available for every BSD role/)
+    assert.match(text, /current authenticated BSD organizational owner/)
+    assert.match(text, /Check the order of vanishing on this curve/)
+    assert.doesNotMatch(text, /\bRH\b|Riemann/)
+  }
 })
 
 test('runtime policy retains the original preparation before append and reuses it across cold recovery', async t => {

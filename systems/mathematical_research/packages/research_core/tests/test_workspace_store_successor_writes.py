@@ -19,6 +19,7 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(candidate))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core.scientific_target import BSD, for_project  # noqa: E402
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
@@ -57,7 +58,7 @@ def _direct_genesis_fixture(
             / "systems"
             / "mathematical_research"
             / "contracts"
-            / "rh_autonomous_mission_seed.v1.json"
+            / ("bsd_autonomous_mission_seed.v1.json" if for_project(project_id) == BSD else "rh_autonomous_mission_seed.v1.json")
         ).read_text(encoding="utf-8")
     )
     seed["project_id"] = project_id
@@ -117,12 +118,12 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
             if not parent.is_absolute() or parent != parent.resolve(strict=True) or any(parent.iterdir()):
                 raise ValueError("commissioning parent must be an existing empty exact absolute directory")
             self.temporary = SimpleNamespace(name=str(parent))
-        loaded = load_canonical_snapshot(REPO_ROOT,
+        project_id = getattr(self, "commissioning_project_id", None) or "project.rh"
+        loaded = load_canonical_snapshot(REPO_ROOT, project_id=project_id,
             source_commit=getattr(self, "commissioning_source_commit", None) or "a" * 40)
         self.assertTrue(loaded.ok, loaded.failure)
         assert loaded.value is not None
         self.canonical_snapshot = loaded.value
-        project_id = getattr(self, "commissioning_project_id", None) or "project.rh"
         self.store = WorkspaceStore.initialize_direct_mission_workspace(
             WorkspacePaths.from_root(Path(self.temporary.name) / "workspace"),
             project_id=project_id,

@@ -583,7 +583,7 @@ class RhAdmissionCliTests(unittest.TestCase):
         payload = json.loads(stream.getvalue())
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["data"], dict(expected.to_mapping()))
-        verify_release.assert_called_once_with(REPO_ROOT, RELEASE_SHA)
+        verify_release.assert_called_once_with(REPO_ROOT, RELEASE_SHA, project_id=TOOL.PROJECT_ID)
         open_store.assert_called_once_with(workspace_root, TOOL.PROJECT_ID)
         self.assertEqual(len(store.read_refs), 1)
         reference = store.read_refs[0]
@@ -717,7 +717,7 @@ class RhAdmissionCliTests(unittest.TestCase):
             ):
                 result = TOOL._verify_selected_release(root, RELEASE_SHA)
         self.assertIs(result, sentinel)
-        load_snapshot.assert_called_once_with(root, source_commit=RELEASE_SHA)
+        load_snapshot.assert_called_once_with(root, source_commit=RELEASE_SHA, project_id=TOOL.PROJECT_ID)
         verify_snapshot.assert_called_once_with(sentinel)
 
     def test_inactive_fetch_reconstructs_exact_authorizing_chain_without_sqlite(

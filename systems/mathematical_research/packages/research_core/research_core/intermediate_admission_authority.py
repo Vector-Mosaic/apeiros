@@ -13,6 +13,7 @@ from .complete_claim_admission import (
 )
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from .research_model import deep_thaw
+from .scientific_target import RH, for_project
 
 
 def _pin(value: Any) -> dict[str, Any]:
@@ -77,11 +78,11 @@ def _lookup_for_commit(connection, *, mission_id, cas, snapshot, baseline_digest
     from .intermediate_admission_store_read import read_publication
 
     metadata = connection.execute(
-        "SELECT canonical_authority_json,canonical_authority_digest FROM workspace_metadata WHERE singleton=1"
+        "SELECT project_id,canonical_authority_json,canonical_authority_digest FROM workspace_metadata WHERE singleton=1"
     ).fetchone()
     if metadata is None or snapshot is None:
         raise ws.StaleCommandError("Intermediate publication requires its bound mathematical release")
-    verified = ws.canonical_payload(ws._verified_live_canonical_authority(snapshot))
+    verified = ws.canonical_payload(ws._verified_live_canonical_authority(snapshot, project_id=metadata["project_id"]))
     if (verified.text != metadata["canonical_authority_json"] or verified.sha256 != baseline_digest
             or verified.sha256 != metadata["canonical_authority_digest"]):
         raise ws.StaleCommandError("Intermediate publication requires the bound release's authenticated mathematics")
@@ -180,14 +181,15 @@ def assert_publication_premises_current(
     if not pins:
         return
     metadata = connection.execute(
-        "SELECT canonical_authority_json,canonical_authority_digest FROM workspace_metadata WHERE singleton=1"
+        "SELECT project_id,canonical_authority_json,canonical_authority_digest FROM workspace_metadata WHERE singleton=1"
     ).fetchone()
     if metadata is None:
         raise ws.WorkspaceIntegrityError("Publication premises have no Workspace authority")
     if canonical_snapshot is None:
-        authority = ws._validated_current_canonical_authority_json(metadata["canonical_authority_json"])
+        authority = ws._validated_current_canonical_authority_json(
+            metadata["canonical_authority_json"], expected_project_id=metadata["project_id"])
         release = Path(__file__).resolve().parents[5] if source_release_root is None else Path(source_release_root)
-        loaded = load_canonical_snapshot(release, source_commit=authority["source_commit"])
+        loaded = load_canonical_snapshot(release, project_id=metadata["project_id"], source_commit=authority["source_commit"])
         if not loaded.ok or loaded.value is None:
             raise ws.WorkspaceIntegrityError("Bound mathematical release is unavailable for premise checking")
         canonical_snapshot = loaded.value
@@ -283,6 +285,7 @@ def _authenticate_submission(connection, source, prepared_auxiliary, *, case, re
     if request["mode"] != "submit" or raw != canonical_json_bytes(request):
         raise ws.StaleCommandError("Intermediate adjudication requires its exact submitted request bytes")
     common = {
+        "target_selector": for_project(case.project_id).selector,
         "candidate_ref": case.candidate_ref, "case_ref": case.ref, "disposition": request["disposition"],
         "objections": tuple(AdmissionMaterialObjection.from_payload(i) for i in request.get("objections", ())),
         "cited_basis": tuple(AdmissionOwnerRevisionRef.from_payload(i) for i in request.get("cited_basis", ())),
@@ -350,6 +353,7 @@ def validate_intermediate_inputs(store, connection, source, prepared_auxiliary, 
     authority = source.participant_authority
     if (authority is None or authority["mission_id"] != case.mission_id or case.candidate_ref != record.candidate_ref
             or authority["project_id"] != store.project_id or case.project_id != store.project_id
+            or (not opening and record.target_selector != for_project(case.project_id).selector)
             or authority["canonical_authority_digest"] != case.baseline_authority_digest):
         raise ws.StaleCommandError("Intermediate adjudication requires its original Mission, Project, Candidate and baseline")
     actor = None if opening else record.reviewer if reviewing else record.admitter
@@ -383,7 +387,7 @@ def validate_intermediate_inputs(store, connection, source, prepared_auxiliary, 
             raise ws.StaleCommandError("Intermediate Case predecessor is stale")
         # A previously opened, ordinary Case can finish as an ordinary claim.
         # Only a Case opened with the authenticated scope can confer the new effect.
-        if opening and case.claim_id == THETA_CRITERION_ID and not case.proof_criterion_subjects:
+        if opening and for_project(case.project_id) == RH and case.claim_id == THETA_CRITERION_ID and not case.proof_criterion_subjects:
             raise ws.StaleCommandError("The proof-criterion identity requires a scoped scientific Case")
         _require_applicability(case.dependencies, lookup, subject_identity=case.claim_id)
         _require_pinned_sources(connection, case=case, snapshot=source.baseline_snapshot, cas=cas)

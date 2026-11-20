@@ -1637,6 +1637,8 @@ def research_retrieve(
                    for entry in query["queries"]]
         if any(entry["matching"] not in {"text", "literal"} for entry in queries):
             _error("research_discovery_request_invalid", "Batched discovery permits text and literal matching only.")
+        if len({entry.get("collection", "project") for entry in queries}) > 1:
+            _error("research_discovery_request_invalid", "A Discovery batch shares one snapshot. Use one collection per batch.")
         binding = None
         pages = []
         for index, entry in enumerate(queries):

@@ -33,7 +33,7 @@ class CanonicalItemsTests(unittest.TestCase):
                 for name, deps in records]},
             authority_vector=Mock(to_mapping=Mock(return_value=authority)),
         )
-        self.service = SimpleNamespace(_mission_id="mission.rh", _store=Mock())
+        self.service = SimpleNamespace(project_id="project.riemann_hypothesis", _mission_id="mission.rh", _store=Mock())
         self.service._store.read_observation_cut.return_value = {
             "canonical_authority_digest": hashlib.sha256(canonical_json_bytes(authority)).hexdigest()
         }

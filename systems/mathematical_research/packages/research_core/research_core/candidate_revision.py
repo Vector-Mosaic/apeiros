@@ -24,6 +24,7 @@ from .mission_executive import (
 from .participant_authority import ParticipantAuthority, authority_provenance, authority_store_kwargs
 from .research_model import OperationFailure, OperationResult, deep_freeze, deep_thaw
 from .validator import _schema_violations
+from .scientific_target import for_project, for_selector
 
 
 CANDIDATE_REVISION_SCHEMA_VERSION = 2
@@ -68,7 +69,6 @@ _UNORDERED_TEXT_FIELDS = (
 )
 _A1_REQUIREMENT = {
     "kind": "candidate_a1_requirement",
-    "classification": "purported_complete_rh_proof_or_disproof",
     "required_atomic_effect": "open_preservation_first_a1_hold",
 }
 _RH_DIRECT_ASSERTION_RE = re.compile(
@@ -100,9 +100,18 @@ def _default_repo_root() -> Path:
     return Path(__file__).resolve().parents[5]
 
 
+# Historical RH Candidate payloads bind the exact schema bytes. The two
+# shapes that gained another possible target must remain resolvable by digest.
+_RH_ONLY_SCHEMAS = {
+    (4, "2d72d6a71d2a61d60f2423fac6788f413d4b05e04eb199760a9f9d1dc82f6126"): "candidate_revision.v4.rh-only.schema.json",
+    (5, "908388a36f818c458fc1a7d6f74629da8e5abf21ec16e2edf7c50eed9bdb22df"): "candidate_revision.v5.rh-only.schema.json",
+}
+
+
 def _schema_for_version(
     schema_version: int,
     repo_root: Path | str | None,
+    declared_digest: str | None = None,
 ) -> tuple[Mapping[str, Any] | None, str | None, OperationResult[Any] | None]:
     root = _default_repo_root() if repo_root is None else Path(repo_root).resolve()
     schema_paths = {
@@ -123,6 +132,9 @@ def _schema_for_version(
             ),
         )
     path = (root / schema_path).resolve()
+    historical = _RH_ONLY_SCHEMAS.get((schema_version, declared_digest)) if isinstance(declared_digest, str) else None
+    if historical is not None:
+        path = path.with_name(historical)
     try:
         path.relative_to(root)
         raw = path.read_bytes()
@@ -455,7 +467,7 @@ def _validate_candidate_revision(
             "candidate_revision",
             "must be an object",
         )
-    schema, schema_digest, failed = _schema_for_version(schema_version, repo_root)
+    schema, schema_digest, failed = _schema_for_version(schema_version, repo_root, document.get("contract_schema_sha256"))
     if failed is not None or schema is None or schema_digest is None:
         return failed or _failure(
             "candidate_contract_schema_invalid",
@@ -1355,6 +1367,11 @@ def prepare_candidate_revision(
             raise ValueError("provenance must be an object")
         selected_provenance = deep_thaw(provenance)
 
+    if complete_target_claim is not None and (
+        not isinstance(complete_target_claim, Mapping)
+        or complete_target_claim.get("target") != for_project(authority.project_id).selector
+    ):
+        raise ValueError("complete_target_claim must select the Mission project's conjecture")
     participant = type(authority) is ParticipantAuthority
     if participant and selected_provenance.get("kind") in {
         "mission_participant", "native_executive_epoch"
@@ -1525,11 +1542,13 @@ def candidate_complete_target_claim(
 def candidate_a1_requirement(
     document: Mapping[str, Any],
 ) -> Mapping[str, Any] | None:
-    """Return the inseparable preservation requirement for a complete RH claim."""
+    """Return the inseparable preservation requirement for the exact complete claim."""
 
-    if not candidate_requires_a1(document):
+    claim = candidate_complete_target_claim(document)
+    if claim is None:
         return None
-    return deep_freeze(_A1_REQUIREMENT)
+    target = for_selector(claim["target"])
+    return deep_freeze({**_A1_REQUIREMENT, "classification": target.a1_classification})
 
 
 def _candidate_store_dependency_heads(

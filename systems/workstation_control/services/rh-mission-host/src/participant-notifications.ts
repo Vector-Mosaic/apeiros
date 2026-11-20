@@ -1,3 +1,4 @@
+import { RH_PROJECT_ID, scientificProject } from './scientific-project.js'
 import {
   createMissionNotification,
   type AgentCommunicationsNotification,
@@ -30,6 +31,7 @@ export class ParticipantNotifications {
     private readonly diagnostic: Diagnostic = fields => {
       process.stderr.write(`${JSON.stringify(fields)}\n`)
     },
+    private readonly projectId: string = RH_PROJECT_ID,
   ) {}
 
   private log(fields: Readonly<Record<string, unknown>>): void {
@@ -70,7 +72,7 @@ export class ParticipantNotifications {
     this.publish(createMissionNotification(
       attentionOperationId('candidate-a1', this.missionId, candidateId, revision, digest,
         attention.disposition, attention.retrievalHandle),
-      'critical', 'RH Candidate A1 requires review',
+      'critical', `${scientificProject(this.projectId).shortName} Candidate A1 requires review`,
       `Mission ${this.missionId} preserved OPEN Candidate A1 ${candidateId}@${revision}; digest=${digest}; disposition=${attention.disposition}; retrieval_handle=${attention.retrievalHandle}. This notice contains no proof bytes; independent reconstruction and adversarial falsification are required.`,
     ))
   }
@@ -78,14 +80,14 @@ export class ParticipantNotifications {
   /** Call with actual Core reconstruction, never agent prose or native completion. */
   observeScientificState(reconstruction: JsonObject): void {
     this.project('open_candidate_a1_reconstruction', () => {
-      for (const attention of openCandidateA1References(reconstruction)) this.candidate(attention)
+      for (const attention of openCandidateA1References(reconstruction, this.projectId)) this.candidate(attention)
     })
   }
 
   /** Call after retaining the actual complete response from the scientific owner. */
   observeSemanticResult(result: JsonObject): void {
     this.project('open_candidate_a1_result', () => {
-      const attention = openCandidateA1FromSemanticResult(result)
+      const attention = openCandidateA1FromSemanticResult(result, this.projectId)
       if (attention !== null) this.candidate(attention)
     })
   }
@@ -94,7 +96,7 @@ export class ParticipantNotifications {
   usageSuspended(pauseOperationId: string): void {
     this.project('usage_suspension', () => this.publish(createMissionNotification(
       attentionOperationId('participant-usage-suspended', this.missionId, pauseOperationId),
-      'critical', 'RH Mission usage suspended',
+      'critical', `${scientificProject(this.projectId).shortName} Mission usage suspended`,
       `Mission ${this.missionId} recorded usage suspension ${pauseOperationId} without abandoning its retained work. Ordinary continuation uses fresh capacity on the same selected account after recovery is ready; any deliberate pause remains effective.`,
     )))
   }
@@ -109,20 +111,20 @@ export class ParticipantNotifications {
         this.publish(createMissionNotification(
           attentionOperationId('participant-abnormal-closeout', this.missionId,
             String(reference.identity), String(reference.revision), lifecycle),
-          'critical', 'RH Mission stopped abnormally',
+          'critical', `${scientificProject(this.projectId).shortName} Mission stopped abnormally`,
           `Mission ${this.missionId} stopped because Mission owner revision ${String(reference.revision)} is ${lifecycle} and ineffective; inspect retained participant custody and owner state.`,
         ))
         return
       }
       if (missionContinuationFromReconstruction(reconstruction) !== 'closeout') return
-      const admitted = requireAdmittedResult(reconstruction.admitted_result, this.missionId)
+      const admitted = requireAdmittedResult(reconstruction.admitted_result, this.missionId, this.projectId)
       if (admitted === null) throw new Error('Closeout has no canonical admitted result')
       const reference = currentOwnerReference(reconstruction, 'strategy')
       const admission = admitted.admission_decision_ref as JsonObject
       this.publish(createMissionNotification(
         attentionOperationId('participant-strategy-closeout', this.missionId,
           String(reference.identity), String(reference.revision), String(admission.decision_id)),
-        'completed', 'RH Mission requested completion',
+        'completed', `${scientificProject(this.projectId).shortName} Mission requested completion`,
         `Mission ${this.missionId} completed its canonical-result Strategy closeout at revision ${String(reference.revision)}; the already-committed admitted result, not this downstream coordination reaction, carries canonical mathematical authority.`,
       ))
     })
@@ -132,7 +134,7 @@ export class ParticipantNotifications {
   hostFailure(operationId: string, error: unknown): void {
     this.project('host_failure', () => this.publish(createMissionNotification(
       attentionOperationId('participant-host-failure', this.missionId, operationId),
-      'critical', 'RH Mission Host failed',
+      'critical', `${scientificProject(this.projectId).shortName} Mission Host failed`,
       `Mission ${this.missionId} encountered a ${error instanceof Error ? 'Error' : 'UnknownError'} failure; inspect retained participant custody and owner state before resuming.`,
     )))
   }

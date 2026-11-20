@@ -10,6 +10,7 @@ from typing import Any
 from .executive_orientation import canonical_snapshot_in_snapshot
 from .json_support import canonical_json_bytes
 from .research_model import CanonicalStateSnapshot
+from .scientific_target import BSD
 from .workspace_store import WorkspaceIntegrityError
 
 
@@ -20,6 +21,9 @@ _REF_FIELDS = ("family", "identity", "revision", "payload_sha256")
 
 def seed_claim_index(snapshot: CanonicalStateSnapshot) -> dict[str, Mapping[str, Any]]:
     """The validated release already enforces unique mathematical identities."""
+    if snapshot.state.get("project", {}).get("id") == BSD.project_id:
+        target = snapshot.state["target"]
+        return {target["id"]: target}
     return {claim["id"]: claim for claim in snapshot.state["claims"]}
 
 
@@ -39,7 +43,7 @@ def seed_item(snapshot: CanonicalStateSnapshot, *, family: str, identity: str,
         if document is not None:
             dependencies = [_seed_reference(dep, claims[dep]) for dep in document.get("depends_on", ()) if dep in claims]
     else:
-        document = next((row for row in snapshot.state["obligations"] if row["id"] == identity), None)
+        document = next((row for row in snapshot.state.get("obligations", ()) if row["id"] == identity), None)
     if document is None:
         return None
     return {
@@ -180,7 +184,9 @@ def proof_criterion_for_subject(service: Any, *, family: str, identity: str, cut
     """Read only the criterion independently authorized for these subjects at this cut."""
     from .proof_criteria import THETA_CRITERION_ID, THETA_CRITERION_RELEASE_SUBJECTS, THETA_CRITERION_SUBJECTS
 
-    if (family, identity) not in THETA_CRITERION_RELEASE_SUBJECTS:
+    from .scientific_target import RH, for_project
+
+    if (family, identity) not in THETA_CRITERION_RELEASE_SUBJECTS or for_project(service.project_id) != RH:
         return None
     lookup = _cut_lookup(service, cut, cache)
     criterion = lookup.publication("claims", THETA_CRITERION_ID)

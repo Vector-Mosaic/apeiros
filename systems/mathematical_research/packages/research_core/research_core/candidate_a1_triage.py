@@ -9,6 +9,8 @@ Evidence identity and exactly one revision.
 
 from __future__ import annotations
 
+from .scientific_target import RH, TARGETS, for_project
+
 import hashlib
 import re
 from dataclasses import dataclass
@@ -35,7 +37,6 @@ _TRIAGE_RIGOR = "independent_exact_candidate_a1_triage"
 _TRIAGE_SECURITY_CLASSIFICATION = "workspace_internal"
 _TRIAGE_RETENTION = "mission_candidate_a1_triage"
 _CANONICAL_NON_INFERENCES = (
-    "does not change canonical RH truth",
     "does not authorize public disclosure",
 )
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -455,6 +456,8 @@ class CandidateA1TriageRecord:
         )
         limitations = _normalize_texts(self.limitations, "limitations")
         non_inferences = _normalize_texts(self.non_inferences, "non_inferences")
+        if not any(target.truth_non_inference in non_inferences for target in TARGETS):
+            raise ValueError("Candidate A1 triage must preserve canonical/public non-inferences")
         for statement in _CANONICAL_NON_INFERENCES:
             if statement not in non_inferences:
                 raise ValueError(
@@ -544,6 +547,7 @@ def prepare_candidate_a1_triage(
     no_remaining_material_objection: bool,
     limitations: Sequence[str] = (),
     non_inferences: Sequence[str] = (),
+    project_id: str = RH.project_id,
 ) -> CandidateA1TriageRecord:
     """Prepare one inert triage value for a frozen Candidate A1 revision."""
 
@@ -563,7 +567,7 @@ def prepare_candidate_a1_triage(
     normalized_limitations = _normalize_texts(limitations, "limitations")
     normalized_non_inferences = _normalize_texts(non_inferences, "non_inferences")
     normalized_non_inferences = tuple(
-        sorted({*normalized_non_inferences, *_CANONICAL_NON_INFERENCES})
+        sorted({*normalized_non_inferences, *_CANONICAL_NON_INFERENCES, for_project(project_id).truth_non_inference})
     )
     normalized_finding = _require_text(review_finding, "review finding")
     subject = _triage_subject_payload(

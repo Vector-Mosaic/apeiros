@@ -3,8 +3,9 @@
 This system owns structured mathematical-theorem research and adversarial proof
 audit. The [Riemann Hypothesis](projects/riemann_hypothesis/README.md) has
 its own Mission and Store. The [Birch and Swinnerton-Dyer
-project](projects/birch_swinnerton_dyer/README.md) has a separate target and
-an offline Mission preparation path.
+project](projects/birch_swinnerton_dyer/README.md) has its own target, Store
+and participant instructions. The [installed Host](../../docs/systems/workstation_control/Operations/remote-host_RH_Mission_Host.md#change-the-scientific-project-on-the-installed-host)
+can select either commissioned Mission. Each retains its own research history.
 
 Canonical documentation starts at:
 

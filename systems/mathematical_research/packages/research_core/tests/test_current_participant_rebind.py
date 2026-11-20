@@ -14,7 +14,8 @@ for path in (Path(__file__).resolve().parents[1], Path(__file__).resolve().paren
 
 from current_participant_admission_fixture import current_participant_admission_fixture
 from research_core.canonical_admission import prepare_admitted_research_state
-from research_core.canonical_snapshot import CANONICAL_STATE_REPO_PATH, load_canonical_snapshot
+from research_core.canonical_snapshot import canonical_state_path_for_project, load_canonical_snapshot
+from research_core.scientific_target import BSD, RH
 from research_core.mission_interface import MissionInterface
 from research_core.mission_operation_contract import MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION
 from research_core.mission_organization import OrganizationError, closeout_assignment_id
@@ -55,7 +56,14 @@ class CurrentParticipantRebindTests(unittest.TestCase):
         self.assertEqual(dict(store.read_metadata()), closed)
 
     def test_exact_current_cut_rebind_replay_and_research_fence(self):
-        fixture = current_participant_admission_fixture(self)
+        self._check_current_rebind(RH, "proof")
+
+    def test_bsd_counterexample_rebind_replay_and_research_fence(self):
+        self._check_current_rebind(BSD, "disproof")
+
+    def _check_current_rebind(self, project, disposition):
+        fixture = current_participant_admission_fixture(self,
+            commissioning_project_id=project.project_id, disposition=disposition)
         store, interface = fixture.store, fixture.interface
         mission = fixture.harness.mission_id
         def native_cut(label):
@@ -79,13 +87,15 @@ class CurrentParticipantRebindTests(unittest.TestCase):
         terminal, admitted, replayed = prepare_admitted_research_state(
             deep_thaw(fixture.harness.fixture.canonical_snapshot.state), decision)
         self.assertFalse(replayed)
+        self.assertEqual(admitted["target"], project.selector)
+        self.assertEqual(admitted["disposition"], "proved" if disposition == "proof" else "disproved")
         target_dir = tempfile.TemporaryDirectory()
         self.addCleanup(target_dir.cleanup)
-        target_path = Path(target_dir.name) / CANONICAL_STATE_REPO_PATH
+        target_path = Path(target_dir.name) / canonical_state_path_for_project(project.project_id)
         target_path.parent.mkdir(parents=True)
         target_path.write_text(json.dumps(terminal) + "\n")
         target_sha = "b" * 40
-        loaded = load_canonical_snapshot(Path(target_dir.name), source_commit=target_sha)
+        loaded = load_canonical_snapshot(Path(target_dir.name), source_commit=target_sha, project_id=project.project_id)
         self.assertTrue(loaded.ok, loaded.failure)
         target = loaded.value
         before = dict(store.read_metadata())
@@ -135,6 +145,13 @@ class CurrentParticipantRebindTests(unittest.TestCase):
         consumed=operator._read_authorizing_decision_from_readback(str(readback), decision_ref=fixture.decision_ref,
             project_id=store.project_id, mission_id=mission, source_commit=cut["source_commit"])
         self.assertEqual(consumed,decision)
+        if project == BSD:
+            # Changing the envelope cannot turn a genuine BSD Decision into an RH one.
+            mislabeled = {**proof, "participant_admission": {**proof["participant_admission"], "project_id": RH.project_id}}
+            readback.write_text(json.dumps(mislabeled))
+            with self.assertRaisesRegex(operator.AdmissionToolError, "another project"):
+                operator._read_authorizing_decision_from_readback(str(readback), decision_ref=fixture.decision_ref,
+                    project_id=RH.project_id, mission_id=mission, source_commit=cut["source_commit"])
         proof["systemd"]["MainPID"]="123"
         readback.write_text(json.dumps(proof))
         with self.assertRaises(operator.AdmissionToolError):
@@ -150,6 +167,17 @@ class CurrentParticipantRebindTests(unittest.TestCase):
                 with self.assertRaises(WorkspaceStoreError):
                     store.rebind_admitted_result(**{**args, "predecessor_cut": {**cut["cut"], field: value}})
                 self.assertEqual(dict(store.read_metadata()), stopped)
+        if project == BSD:
+            # An otherwise valid source list change cannot accompany a final verdict.
+            tampered = deep_thaw(terminal)
+            tampered["sources"][0]["title"] += " (unapproved edit)"
+            target_path.write_text(json.dumps(tampered) + "\n")
+            changed = load_canonical_snapshot(Path(target_dir.name), source_commit=target_sha, project_id=project.project_id)
+            self.assertTrue(changed.ok, changed.failure)
+            with self.assertRaisesRegex(WorkspaceStoreError, "beyond the admitted result"):
+                store.rebind_admitted_result(**{**args, "target_canonical_snapshot": changed.value})
+            self.assertEqual(dict(store.read_metadata()), stopped)
+            target_path.write_text(json.dumps(terminal) + "\n")
         preview = store.rebind_admitted_result(**args, dry_run=True)
         self.assertFalse(preview.successor_admitted)
         self.assertEqual(dict(store.read_metadata()), stopped)

@@ -2,15 +2,16 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { AgentCommunicationsNotification, MissionNotificationSink } from './agent-communications.js'
 import type { JsonObject } from './mission-bridge.js'
+import { BSD_PROJECT_ID, RH_PROJECT_ID } from './scientific-project.js'
 import { ParticipantNotifications } from './participant-notifications.js'
 
-function fixture() {
+function fixture(projectId: string = RH_PROJECT_ID) {
   const notices: AgentCommunicationsNotification[] = []
   const diagnostics: Readonly<Record<string, unknown>>[] = []
   const sink: MissionNotificationSink = {
     admit(value) { notices.push(structuredClone(value)); return { operationId: value.operationId, disposition: 'admitted' } },
   }
-  return { notices, diagnostics, notifications: new ParticipantNotifications('mission', sink, value => diagnostics.push(value)) }
+  return { notices, diagnostics, notifications: new ParticipantNotifications('mission', sink, value => diagnostics.push(value), projectId) }
 }
 
 function owner(kind: string, identity: string, summary: JsonObject): JsonObject {
@@ -140,4 +141,18 @@ test('unconfigured notification capability remains dormant', () => {
   notifications.hostFailure('failure-one', new Error('private'))
   notifications.usageSuspended('pause-one')
   assert.deepEqual(diagnostics, [])
+})
+
+test('BSD A1 and final notices bind to the selected target through admission and omit private mathematics', () => {
+  const h = fixture(BSD_PROJECT_ID)
+  const candidate = { ...openCandidate(), classification: 'purported_complete_target_proof_or_disproof' }
+  h.notifications.observeSemanticResult({ operation: 'record_candidate', status: 'completed', result: { open_candidate_a1: candidate } })
+  const closed = scientificState('closeout')
+  closed.admitted_result = admittedResult()
+  h.notifications.semanticStop(closed)
+  assert.equal(h.notices.length, 1, 'RH admission cannot close a BSD investigation')
+  closed.admitted_result = { ...admittedResult(), target: 'birch_swinnerton_dyer' }
+  h.notifications.semanticStop(closed)
+  assert.deepEqual(h.notices.map(item => item.title), ['BSD Candidate A1 requires review', 'BSD Mission requested completion'])
+  assert.doesNotMatch(JSON.stringify(h.notices), /PRIVATE MATHEMATICAL BODY/)
 })

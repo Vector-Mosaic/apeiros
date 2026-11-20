@@ -6,6 +6,8 @@ this module intentionally exposes no public raw-SQL mutation hook.
 
 from __future__ import annotations
 
+from .scientific_target import for_project
+
 import base64
 import ctypes
 import errno
@@ -767,6 +769,7 @@ def _issue_recovery_backup_integrity_scope(
 
 def _verified_live_canonical_authority(
     snapshot: CanonicalStateSnapshot,
+    *, project_id: str = "project.riemann_hypothesis",
 ) -> Mapping[str, Any]:
     """Return the exact current v2 authority binding for Mission genesis."""
 
@@ -797,11 +800,13 @@ def _verified_live_canonical_authority(
         raise WorkspaceIntegrityError(
             "Mission runtime canonical snapshot lacks exact v2 release authority"
         )
+    _validated_current_canonical_authority_json(canonical_payload(authority).text, expected_project_id=project_id)
     return authority
 
 
 def _validated_current_canonical_authority_json(
     authority_json: str,
+    *, expected_project_id: str = "project.riemann_hypothesis",
 ) -> Mapping[str, Any]:
     """Reject legacy or receipt-expanded authority in every current Store."""
 
@@ -825,7 +830,9 @@ def _validated_current_canonical_authority_json(
         }
         or authority.get("binding_version") != 2
         or authority.get("source_class") != "live_canonical"
-        or authority.get("canonical_state_path") != CANONICAL_STATE_REPO_PATH
+        or authority.get("canonical_state_path") != (
+            BSD_STATE_PATH if expected_project_id == BSD_PROJECT_ID else CANONICAL_STATE_REPO_PATH
+        )
         or not isinstance(authority.get("canonical_state_sha256"), str)
         or re.fullmatch(r"[0-9a-f]{64}", authority["canonical_state_sha256"])
         is None
@@ -1238,13 +1245,16 @@ def _validated_direct_mission_genesis_seed(
         raise ValueError("direct Mission genesis Mission has the wrong closed shape")
     if mission.get("scientific_context_id") is not None:
         raise ValueError("direct Mission genesis scientific Context must be unbound")
-    if isinstance(mission.get("execution_policy"), Mapping) and "schema_version" in mission["execution_policy"]:
+    if project_id == BSD_PROJECT_ID:
+        if not isinstance(mission.get("execution_policy"), Mapping) or mission["execution_policy"].get("schema_version") != 3:
+            raise ValueError("new BSD genesis requires an explicit model, root and helper effort")
+    elif isinstance(mission.get("execution_policy"), Mapping) and "schema_version" in mission["execution_policy"]:
         raise ValueError("direct Mission genesis retains its unversioned model selection; v2 requires an explicit stopped transition")
     contract = successor_mission_contract(
         {
             "purpose": mission["purpose"],
             "execution_policy": mission["execution_policy"],
-        }
+        }, project_id=project_id,
     )
     if canonical_json_bytes(contract) != canonical_json_bytes(
         {
@@ -2376,7 +2386,7 @@ class CandidateA1StoreBinding:
                     "candidate_ref",
                     "admission_decision_ref",
                 }
-                or admitted.get("target") != "riemann_hypothesis"
+                or admitted.get("target") != for_project(self.project_id).selector
                 or admitted.get("disposition") not in {"proved", "disproved"}
                 or not isinstance(candidate_ref, Mapping)
                 or set(candidate_ref)
@@ -6939,7 +6949,7 @@ def _validate_participant_scientific_authority(
         # The exact assignment, author independence, sources and claim preimages
         # are checked by validate_intermediate_inputs inside this transaction.
         if admitted is not None:
-            raise StaleCommandError("complete RH Admission fences intermediate publication")
+            raise StaleCommandError("complete-target Admission fences intermediate publication")
         return mission_id
     semantic = {**deep_thaw(source.semantic_payload),
                 "organization_effects": _participant_scientific_effect_scopes(connection, source)}
@@ -15396,6 +15406,7 @@ def _authorizing_admission_chain_from_connection(
         or review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
         or review.objections or decision.objections
         or not isinstance(binding, Mapping)
+        or binding.get("target") != for_project(case.project_id).selector
         or binding.get("exact_claim") != case.exact_claim
         or binding.get("candidate_disposition") != case.candidate_disposition):
         raise WorkspaceIntegrityError("Admission does not retain its exact role-disjoint authorizing chain")
@@ -15646,7 +15657,7 @@ def _validate_complete_claim_admission_inputs(
             record.project_id != store.project_id
             or record.triage_ref != expected_triage
             or not isinstance(complete_claim, Mapping)
-            or complete_claim.get("target") != "riemann_hypothesis"
+            or complete_claim.get("target") != for_project(store.project_id).selector
             or record.candidate_disposition != complete_claim.get("disposition")
             or record.exact_claim != candidate.get("exact_statement")
             or record.candidate_author_thread_id
@@ -15733,7 +15744,8 @@ def _validate_complete_claim_admission_inputs(
             "authorize_exact_delta requires an exact no_material_objection review"
         )
     if record.canonical_result_binding is not None and (
-        record.canonical_result_binding["candidate_disposition"] != case.candidate_disposition
+        record.canonical_result_binding["target"] != for_project(case.project_id).selector
+        or record.canonical_result_binding["candidate_disposition"] != case.candidate_disposition
         or record.canonical_result_binding["exact_claim"] != case.exact_claim
     ):
         raise StaleCommandError("Admission canonical-result binding differs from its Case")
@@ -16249,13 +16261,16 @@ def _candidate_a1_route_ids(package_digest: str) -> _CandidateA1RouteIds:
     )
 
 
-_SUCCESSOR_CANDIDATE_A1_REQUIREMENT = MappingProxyType(
-    {
-        "kind": "candidate_a1_requirement",
-        "classification": "purported_complete_rh_proof_or_disproof",
-        "required_atomic_effect": "open_preservation_first_a1_hold",
-    }
-)
+def _verify_candidate_project_target(project_id: str, candidate: Mapping[str, Any]) -> None:
+    from .candidate_revision import candidate_complete_target_claim
+
+    claim = candidate_complete_target_claim(candidate)
+    # Before structured declarations, preserved complete claims were exclusively RH.
+    selector = "riemann_hypothesis" if claim is None else claim["target"]
+    if selector != for_project(project_id).selector:
+        raise WorkspaceIntegrityError("complete Candidate claim differs from the Store's project target")
+
+
 _PURPORTED_COMPLETE_SUBJECT_KEYS = frozenset(
     {
         "kind",
@@ -16664,7 +16679,7 @@ def _candidate_a1_route_from_connection(
         matches = routes.get((candidate["candidate_id"], candidate_digest), ())
     if len(matches) != 1:
         raise StaleCommandError(
-            "full-RH Candidate requires one exact purported-complete A1 intake "
+            "complete Candidate requires one exact purported-complete A1 intake "
             "whose artifact is the canonical Candidate document"
         )
     return matches[0]
@@ -16718,7 +16733,7 @@ def _candidate_a1_material(
     ).fetchone()
     if alert is None or hold is None:
         raise StaleCommandError(
-            "full-RH Candidate intake has no exact persisted A1 alert and hold"
+            "complete Candidate intake has no exact persisted A1 alert and hold"
         )
     summary = loads_strict_json_object(str(alert["summary_json"]))
     scope_value = loads_strict_json(str(hold["exact_scope_json"]))
@@ -17710,6 +17725,7 @@ def _validate_durable_candidate_document(
 
     if not requires_a1:
         return None
+    _verify_candidate_project_target(metadata["project_id"], candidate)
     return _candidate_a1_material(
         store,
         connection,
@@ -18434,10 +18450,10 @@ def _admitted_result_rebind_authorization(
             "admitted-result rebind authorization has the wrong closed binding"
         )
     source_validated = _validated_current_canonical_authority_json(
-        canonical_payload(source_authority).text
+        canonical_payload(source_authority).text, expected_project_id=project_id,
     )
     target_validated = _validated_current_canonical_authority_json(
-        canonical_payload(target_authority).text
+        canonical_payload(target_authority).text, expected_project_id=project_id,
     )
     if (
         canonical_payload(source_validated).sha256 != source_digest
@@ -18509,7 +18525,7 @@ def _admitted_result_rebind_authorization(
             "candidate_ref",
             "admission_decision_ref",
         }
-        or admitted_result.get("target") != "riemann_hypothesis"
+        or admitted_result.get("target") != for_project(project_id).selector
         or admitted_result.get("disposition") not in {"proved", "disproved"}
         or not isinstance(
             admitted_result.get("theorem_or_counterexample_claim"), str
@@ -30055,6 +30071,9 @@ class WorkspaceStore:
             raise WorkspaceIntegrityError("private preparation image requires a pending Mission")
         if project_id == BSD_PROJECT_ID and canonical_authority.get("canonical_state_path") != BSD_STATE_PATH:
             raise WorkspaceIntegrityError("BSD Store cannot use another project's canonical source")
+        if (project_id == BSD_PROJECT_ID and operating_mode == "inactive_foundation"
+                and canonical_authority.get("schema_version") != PREPARATION_SCHEMA):
+            raise WorkspaceIntegrityError("a BSD inactive foundation requires its pending Mission binding")
         paths.revalidate_physical()
         if paths.database.exists():
             raise WorkspaceAlreadyInitializedError(
@@ -30195,10 +30214,10 @@ class WorkspaceStore:
     ) -> "WorkspaceStore":
         """Initialize the schema-10/root-6 direct Mission workspace."""
 
-        canonical_authority = _verified_live_canonical_authority(canonical_snapshot)
+        canonical_authority = _verified_live_canonical_authority(canonical_snapshot, project_id=project_id)
 
         def revalidate_authority() -> None:
-            current = _verified_live_canonical_authority(canonical_snapshot)
+            current = _verified_live_canonical_authority(canonical_snapshot, project_id=project_id)
             if (
                 canonical_payload(current).sha256
                 != canonical_payload(canonical_authority).sha256
@@ -30299,7 +30318,7 @@ class WorkspaceStore:
             ):
                 raise WorkspaceIntegrityError("current root6 metadata contract mismatch")
             authority = _validated_current_canonical_authority_json(
-                str(metadata["canonical_authority_json"])
+                str(metadata["canonical_authority_json"]), expected_project_id=self.project_id,
             )
             if canonical_payload(authority).sha256 != str(metadata["canonical_authority_digest"]):
                 raise WorkspaceIntegrityError("current canonical authority digest mismatch")
@@ -31265,7 +31284,7 @@ class WorkspaceStore:
                     "native root retrieval metadata contract mismatch"
                 )
             authority = _validated_current_canonical_authority_json(
-                str(metadata["canonical_authority_json"])
+                str(metadata["canonical_authority_json"]), expected_project_id=self.project_id,
             )
             if canonical_payload(authority).sha256 != str(
                 metadata["canonical_authority_digest"]
@@ -35672,7 +35691,7 @@ class WorkspaceStore:
             project_id=self.project_id,
             mission_id=mission_id,
         )
-        canonical_authority = _verified_live_canonical_authority(canonical_snapshot)
+        canonical_authority = _verified_live_canonical_authority(canonical_snapshot, project_id=self.project_id)
         canonical_authority_digest = canonical_payload(canonical_authority).sha256
         mission = validated["mission"]
         branch = validated["opening_branch"]
@@ -37586,7 +37605,7 @@ class WorkspaceStore:
                             "evidence_ref": {"kind": "evidence", "identity": case.triage_ref.evidence_id,
                                 "revision": case.triage_ref.revision, "payload_sha256": case.triage_ref.payload_sha256},
                             "retrieval_handle": f"evidence:{case.triage_ref.evidence_id}@{case.triage_ref.revision}"}}})
-                authority = _validated_current_canonical_authority_json(str(metadata["canonical_authority_json"]))
+                authority = _validated_current_canonical_authority_json(str(metadata["canonical_authority_json"]), expected_project_id=self.project_id)
                 return deep_freeze({"schema_version": "mathematical_research.participant_admission_cut.v1",
                     "project_id": self.project_id, "mission_id": mission_id, "cut": deep_thaw(cut),
                     "source_commit": authority["source_commit"], "admitted_result": None,
@@ -37641,7 +37660,7 @@ class WorkspaceStore:
             raise ValueError("selected_release_sha must be one full Git SHA")
 
         target_authority = _verified_live_canonical_authority(
-            target_canonical_snapshot
+            target_canonical_snapshot, project_id=self.project_id
         )
         target_authority_payload = canonical_payload(target_authority)
         if target_authority["source_commit"] != selected_release_sha:
@@ -37701,7 +37720,7 @@ class WorkspaceStore:
                     if int(metadata["root_digest_version"]) == 6:
                         self._verify_current_boundary(connection)
                     source_authority = _validated_current_canonical_authority_json(
-                        str(metadata["canonical_authority_json"])
+                        str(metadata["canonical_authority_json"]), expected_project_id=self.project_id,
                     )
                     if not is_direct_mission_generation(
                         int(metadata["schema_version"]),
@@ -37890,6 +37909,23 @@ class WorkspaceStore:
                         raise StaleCommandError(
                             "selected release does not contain the exact admitted result"
                         )
+
+                    if self.project_id == BSD_PROJECT_ID:
+                        # The authenticated release supplies the whole source charter.
+                        # Reject a target that also changes the rank question or its sources.
+                        from .canonical_admission import prepare_admitted_research_state
+                        from .canonical_snapshot import load_canonical_snapshot
+
+                        baseline = load_canonical_snapshot(
+                            source_release_root or Path(__file__).resolve().parents[5],
+                            project_id=self.project_id, source_commit=source_authority["source_commit"],
+                        )
+                        if (not baseline.ok or baseline.value is None
+                                or baseline.value.raw_sha256 != source_authority["canonical_state_sha256"]):
+                            raise StaleCommandError("the bound BSD source charter is missing or differs")
+                        expected_state, _, _ = prepare_admitted_research_state(baseline.value.state, decision)
+                        if deep_thaw(target_canonical_snapshot.state) != expected_state:
+                            raise StaleCommandError("selected release changes the BSD charter beyond the admitted result")
 
                     predecessor = ({"predecessor_cut": deep_thaw(participant_cut)}
                         if participant_cut is not None else {"predecessor_checkpoint_ref": {
@@ -38257,7 +38293,7 @@ class WorkspaceStore:
                 "closeout_terminal": _participant_closeout_terminal(connection, mission_id)})
 
     def read_admitted_result(self, mission_id: str) -> Mapping[str, Any] | None:
-        """Read canonical RH truth only from the exact current rebind boundary."""
+        """Read canonical project truth only from the exact current rebind boundary."""
 
         mission_id = _require_text(mission_id, "mission_id")
         with self._connection(read_only=True) as connection:
@@ -39247,7 +39283,9 @@ class WorkspaceStore:
                 "Candidate A1 canonical authority is stale before CAS installation"
             )
 
-        claimed_scope = ("claim.rh.complete",)
+        target = for_project(self.project_id)
+        # Earlier RH custody records bind their issued scope in the package digest.
+        claimed_scope = ("claim.rh.complete" if target.selector == "riemann_hypothesis" else target.claim_id,)
         package_body = {
             "kind": "purported_complete_route_package",
             "project_id": self.project_id,
@@ -39319,7 +39357,7 @@ class WorkspaceStore:
             exact_scope="unverified purported-complete Candidate preservation",
             rigor="unverified_claim",
             limitations=("not independently admitted",),
-            non_inferences=("does not establish or canonically admit RH",),
+            non_inferences=(f"does not establish or canonically admit {target.short_name}",),
             security_classification="sensitive",
             retention="retain",
             blob_roles=((_PURPORTED_COMPLETE_ARTIFACT_ROLE, blob.sha256),),
@@ -40409,11 +40447,11 @@ class WorkspaceStore:
                 f"{validation.failure.location}: {validation.failure.message}"
             )
         required_a1 = required_candidate_a1(material)
+        if required_a1 is not None:
+            _verify_candidate_project_target(self.project_id, material)
         if a1_requirement is not None:
             if (
                 required_a1 is None
-                or deep_thaw(a1_requirement)
-                != dict(_SUCCESSOR_CANDIDATE_A1_REQUIREMENT)
                 or deep_thaw(a1_requirement) != deep_thaw(required_a1)
             ):
                 raise WorkspaceIntegrityError(
@@ -42367,10 +42405,7 @@ class WorkspaceStore:
                     "ordinary Candidate cannot persist an A1 auxiliary projection"
                 )
             return
-        if deep_thaw(required_a1) != dict(_SUCCESSOR_CANDIDATE_A1_REQUIREMENT):
-            raise WorkspaceIntegrityError(
-                "current Candidate A1 classification is outside the closed contract"
-            )
+        _verify_candidate_project_target(self.project_id, candidate)
 
         if projection_required:
             counts = {
@@ -47558,9 +47593,7 @@ class WorkspaceStore:
                 elif historical_schema6 or historical_schema7 or historical_schema8:
                     loads_strict_json_object(authority_json)
                 else:
-                    live_authority = _validated_current_canonical_authority_json(authority_json)
-                    if self.project_id == BSD_PROJECT_ID and live_authority["canonical_state_path"] != BSD_STATE_PATH:
-                        raise WorkspaceIntegrityError("BSD Store cannot use another project's canonical source")
+                    _validated_current_canonical_authority_json(authority_json, expected_project_id=self.project_id)
                 if (
                     _digest(authority_json.encode("utf-8"))
                     != metadata["canonical_authority_digest"]
