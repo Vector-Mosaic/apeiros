@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from test_rh_mission_cli import REPO_ROOT, TOOL
 from test_workspace_organization_store import StoreOrganizationHarness
+from research_core.candidate_revision import read_candidate_revision, validate_candidate_revision_v5
 from research_core.mission_operation_contract import MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION
 from research_core.mission_owner import BSD_MISSION_PURPOSE
 from research_core.project_preparation import BSD_STATE_PATH
@@ -218,6 +219,165 @@ class BSDMissionGenesisCliTests(unittest.TestCase):
             "candidate_id": identity, "revision": 2, "digest_sha256": prior["payload_digest"],
         })
         self.assertEqual(stored(identity), prior)
+
+    def test_candidate_mechanism_erratum_and_corroboration_use_existing_revision_fields(self):
+        mission, organization = self.open_organization()
+        role1 = organization.bootstrap()
+        investigation = organization.investigation(role1, identity="central-derivatives")
+        reference = {"id": "branch:branch.bsd.primary.1", "revision": 1}
+        examples = (
+            (role1, "divisibility-case", "For squarefree b and prime m, split sf(bm) by divisibility.",
+             "If b does not divide m, sf(bm)=bm; if m divides b, sf(bm)=b/m.",
+             "If m does not divide b, sf(bm)=bm; if m divides b, sf(bm)=b/m.",
+             {"limitations": ["Erratum: the first condition reads m does not divide b."]}),
+            (investigation, "conductor-cross-check", "Check the conductor of the proposed rank-two seed.",
+             "Determine the conductor from the reduction at bad primes.",
+             "Determine the conductor from the reduction at bad primes. An independent calculation corroborates 2601.",
+             {"supporting_refs": [reference], "argument_edges": [{
+                 "edge_id": "cross-check", "edge_kind": "argument",
+                 "premises": ["An independent calculation gives the same conductor."],
+                 "conclusion": "This corroborates the conductor calculation.",
+                 "authority": {"class": "candidate_only"},
+             }]}),
+        )
+        for writer, identity, statement, mechanism, edited_mechanism, qualification in examples:
+            with self.subTest(candidate=identity):
+                candidate_id = "candidate:" + identity
+                original = {"candidate_id": candidate_id, "proposal_kind": "lemma",
+                            "exact_statement": statement, "mechanism": mechanism,
+                            "standing": {"status": "open", "basis": "Illustrative test proposal."}}
+
+                def file(action, fields):
+                    return mission.execute_participant_semantic_operation({
+                        "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+                        "operation": "record_candidate", "input": fields,
+                    }, binding=writer, operation_id=identity + "-" + action)
+
+                self.assertEqual(file("create", original)["status"], "completed")
+                update = {**original, "predecessor": {"id": candidate_id, "revision": 1},
+                          **qualification}
+                rejected = file("rewrite-mechanism", {**update, "mechanism": edited_mechanism})
+                error = rejected["error"]
+                self.assertEqual(error["code"], "mission_candidate_rejected", rejected)
+                self.assertEqual(error["location"], "$.input.mechanism")
+                for hint in ("limitations", "supporting_refs", "parent", "linked_repair_candidates"):
+                    self.assertIn(hint, error["message"])
+                link, _ = json.JSONDecoder().raw_decode(error["message"][error["message"].index("{"):])
+                self.assertEqual(link, {"predecessor": update["predecessor"],
+                                        "genealogy": [{"relation": "repair_of", "candidate": update["predecessor"]}]})
+
+                denied = file("qualify-without-grant", update)
+                self.assertEqual(denied["error"]["code"], "mission_operation_not_allowed", denied)
+                denial = denied["error"]["message"]
+                for hint in ("rh_mission_message", "grant_maintenance"):
+                    self.assertIn(hint, denial)
+                scope, _ = json.JSONDecoder().raw_decode(denial[denial.index("{"):])
+                self.assertEqual(scope, {"owner_kind": "candidate", "owner_id": identity, "treatment_ids": None})
+                organization.apply("grant_maintenance", {
+                    "grant_id": "grant-" + identity, "grantee_kind": "participant",
+                    "grantee_id": writer["participant_id"],
+                    "scope": scope,
+                    "reason": "Maintain this Candidate's exact qualification.",
+                }, role1)
+                revised = file("qualify-with-grant", update)
+                self.assertEqual(revised["status"], "completed", revised)
+                stored = mission._store.read_candidate_revision(mission_id=TOOL.BSD_MISSION_ID,
+                                                                 candidate_id=identity)
+                self.assertEqual(stored["revision"], 2)
+                self.assertEqual(stored["payload"]["mechanism"], mechanism)
+                if "limitations" in qualification:
+                    self.assertEqual(list(stored["payload"]["limitations"]), qualification["limitations"])
+                else:
+                    self.assertEqual(stored["payload"]["supporting_refs"][0]["id"], "branch.bsd.primary.1")
+                    self.assertEqual(stored["payload"]["argument_edges"][0]["edge_id"], "cross-check")
+
+    def test_candidate_cites_exact_digit_initial_evidence_and_reads_archived_v5(self):
+        mission, organization = self.open_organization()
+        actor = organization.bootstrap()
+
+        def publish(operation, fields, identity):
+            request = {"schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+                       "operation": operation, "input": fields}
+            return mission.execute_participant_semantic_operation(request, binding=actor, operation_id=identity)
+
+        def candidate(identity, refs=()):
+            return {"candidate_id": "candidate:" + identity, "proposal_kind": "lemma",
+                    "exact_statement": "Compare the two conductor-389 trace calculations.",
+                    "standing": {"status": "open", "basis": "An intermediate staging fixture."},
+                    "supporting_refs": list(refs)}
+
+        # Exercise a real stored revision carrying the exact previous writer's schema digest.
+        previous_schema = "86c739fbd83815220a1cfff1519ee8417a4aa5d0a82bafc7a7d2dfbcdb17b44f"
+        with patch("research_core.candidate_revision.candidate_schema_digest_v5", return_value=previous_schema):
+            older = publish("record_candidate", candidate("historical-traces"), "create-historical-traces")
+        self.assertEqual(older["status"], "completed", older)
+        def read(identity):
+            return read_candidate_revision(mission._store, mission_id=TOOL.BSD_MISSION_ID, candidate_id=identity,
+                                           revision=1)
+        historical = read("historical-traces")
+        self.assertEqual(historical.record.document["contract_schema_sha256"], previous_schema)
+
+        identities = ("389-primitive-genus-point-and-conductor-raising-traces",
+                      "389-imprimitive-genus-traces-direct-cm-integrals")
+        refs = []
+        expected = {}
+        for identity in identities:
+            capture = mission.capture_participant_material_observation({
+                "observation_id": identity, "material_kind": "output", "content": "Staging observation " + identity,
+            }, binding=actor)
+            evidence = publish("interpret_material", {
+                "evidence_id": "evidence:" + identity,
+                "capture_scopes": [{"captured_material_id": capture["material_id"], "artifact_ordinal": 0,
+                                    "exact_scope": "Entire fixture.", "coverage": "complete_artifact"}],
+                "interpretation": "A separate conductor-389 trace calculation.", "scope": "Fixture only.",
+                "strength": "heuristic", "limitations": ["No general conclusion."],
+                "significance": "Provide an exact dependency for the comparison.",
+            }, "create-" + identity)
+            self.assertEqual(evidence["status"], "completed", evidence)
+            exact = mission._store.read_evidence_meaning_revision(identity, revision=1)
+            refs.append({"id": "evidence:" + identity, "revision": 1})
+            expected[identity] = exact["payload_digest"]
+
+        filed = publish("record_candidate", candidate("trace-comparison", refs), "cite-traces")
+        self.assertEqual(filed["status"], "completed", filed)
+        record = read("trace-comparison").record
+        self.assertNotEqual(record.document["contract_schema_sha256"], previous_schema)
+        self.assertEqual({(r["kind"], r["id"], r["revision"], r["digest_sha256"])
+                          for r in record.document["supporting_refs"]},
+                         {("evidence", identity, 1, digest) for identity, digest in expected.items()})
+        research = mission.execute_participant_research_read({
+            "mode": "retrieve", "selection": {"mode": "read", "purpose": "Inspect the two cited revisions.",
+                                              "ids": ["candidate:trace-comparison@1", "candidate:historical-traces@1"]},
+        }, binding=actor, participant_query_context={"cursor_mac_key": "35" * 32})
+        items = {item["id"]: item for item in research["result"]["items"]}
+        current_read = items["candidate:trace-comparison@1"]
+        old_read = items["candidate:historical-traces@1"]
+        self.assertEqual((current_read["status"], old_read["status"]), ("readable", "readable"))
+        for identity in identities:
+            self.assertIn(identity, current_read["readable_content"])
+        self.assertEqual(json.loads(old_read["readable_content"])["exact_statement"],
+                         historical.record.document["exact_statement"])
+        self.assertEqual(read("historical-traces").payload_digest, historical.payload_digest)
+        self.assertEqual(read("historical-traces").record.document, historical.record.document)
+
+        for label, ref in (("missing", {"id": "evidence:389-absent", "revision": 1}),
+                           ("wrong-revision", {"id": refs[0]["id"], "revision": 2})):
+            with self.subTest(label=label):
+                rejected = publish("record_candidate", candidate("unresolved-" + label, [ref]), label)
+                self.assertEqual(rejected["status"], "rejected", rejected)
+                self.assertEqual(rejected["error"]["code"], "mission_operation_state_conflict")
+                self.assertIn("Evidence meaning revision is absent", rejected["error"]["message"])
+
+        # Public selectors take an identity and revision. Only the owner resolves the digest.
+        wrong_digest = {**refs[0], "digest_sha256": "0" * 64}
+        forged = publish("record_candidate", candidate("bad-digest", [wrong_digest]), "substitute-digest")
+        self.assertEqual(forged["status"], "rejected", forged)
+        self.assertIn("digest_sha256", forged["error"]["message"])
+        for kind in ("context", "branch", "candidate"):
+            with self.subTest(kind=kind):
+                invalid = deep_thaw(record.document)
+                invalid["supporting_refs"][0]["kind"] = kind
+                self.assertFalse(validate_candidate_revision_v5(invalid).ok)
 
     def test_offline_usage_respects_project_selector(self):
         for project, mission in ((TOOL.BSD_PROJECT_ID, TOOL.BSD_MISSION_ID),

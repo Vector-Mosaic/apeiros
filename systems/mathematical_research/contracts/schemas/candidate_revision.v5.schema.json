@@ -190,7 +190,7 @@
               ]
             },
             "id": {
-              "$ref": "#/$defs/stableId"
+              "type": "string"
             },
             "revision": {
               "type": "integer",
@@ -202,7 +202,21 @@
             "selection": {
               "type": "null"
             }
-          }
+          },
+          "oneOf": [
+            {
+              "properties": {
+                "kind": {"const": "evidence"},
+                "id": {"pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}(?![\\s\\S])"}
+              }
+            },
+            {
+              "properties": {
+                "kind": {"enum": ["branch", "candidate"]},
+                "id": {"$ref": "#/$defs/stableId"}
+              }
+            }
+          ]
         },
         {
           "type": "object",

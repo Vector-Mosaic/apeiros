@@ -1149,8 +1149,11 @@ Candidate v2 retains its historical wording-based A1 interpretation only for
 existing v2 revisions. V3 introduced the explicit complete-target assertion;
 v4 retains sparse purpose-shaped content and selected Context treatment
 references. New participant-authored revisions use v5 for actual participant
-provenance, while the retained Epoch writer uses v4. Earlier revisions keep
-their exact version-aware readers and mathematical meaning. The optional
+provenance, while the retained Epoch writer uses v4. A v5 Candidate can cite a
+digit-initial Evidence identity returned by the Evidence writer. The citation
+binds the same owner, revision and digest as any other Evidence citation. The
+Candidate's own identity starts with a letter. Earlier revisions keep their
+exact schema bytes, digest and mathematical meaning. The optional
 `complete_target_claim` records the Candidate author's semantic assertion that
 the exact Candidate purports to prove or disprove RH; it has no truth or
 Admission authority. Presence of that field requires the Store to atomically

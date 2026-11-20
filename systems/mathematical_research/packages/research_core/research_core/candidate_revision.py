@@ -100,11 +100,11 @@ def _default_repo_root() -> Path:
     return Path(__file__).resolve().parents[5]
 
 
-# Historical RH Candidate payloads bind the exact schema bytes. The two
-# shapes that gained another possible target must remain resolvable by digest.
-_RH_ONLY_SCHEMAS = {
+# Every retained Candidate payload binds the exact schema bytes it used.
+_HISTORICAL_SCHEMAS = {
     (4, "2d72d6a71d2a61d60f2423fac6788f413d4b05e04eb199760a9f9d1dc82f6126"): "candidate_revision.v4.rh-only.schema.json",
     (5, "908388a36f818c458fc1a7d6f74629da8e5abf21ec16e2edf7c50eed9bdb22df"): "candidate_revision.v5.rh-only.schema.json",
+    (5, "86c739fbd83815220a1cfff1519ee8417a4aa5d0a82bafc7a7d2dfbcdb17b44f"): "candidate_revision.v5.stable-evidence-ids.schema.json",
 }
 
 
@@ -132,7 +132,7 @@ def _schema_for_version(
             ),
         )
     path = (root / schema_path).resolve()
-    historical = _RH_ONLY_SCHEMAS.get((schema_version, declared_digest)) if isinstance(declared_digest, str) else None
+    historical = _HISTORICAL_SCHEMAS.get((schema_version, declared_digest)) if isinstance(declared_digest, str) else None
     if historical is not None:
         path = path.with_name(historical)
     try:
@@ -996,14 +996,21 @@ def _candidate_revision_from_document(
 class CandidateIdentityChange(ValueError):
     """A same-ID submission differs on specific fields of the normalized proposal."""
 
-    def __init__(self, changed_fields: tuple[str, ...]) -> None:
+    def __init__(self, changed_fields: tuple[str, ...], predecessor: PersistedCandidateRevision) -> None:
         self.changed_fields = changed_fields
+        selector = {"id": f"candidate:{predecessor.record.document['candidate_id']}", "revision": predecessor.revision}
+        repair_link = canonical_json_bytes({
+            "predecessor": selector, "genealogy": [{"relation": "repair_of", "candidate": selector}],
+        }).decode("utf-8")
         super().__init__(
             "An identity-defining Candidate change requires a linked new identity. "
             "Fields differing from the current revision: " + ", ".join(changed_fields) + ". "
-            "For a support or standing update, copy the current proposal's defining fields exactly "
-            "and retain its still-applicable content. For a different proposal, choose a fresh "
-            "candidate_id and name the same current predecessor revision in predecessor and genealogy."
+            "For a support or standing update on this ID, copy its current defining fields exactly. "
+            "Keep applicable content, append a qualification or erratum to limitations and cite exact Evidence "
+            "in supporting_refs. If you lack maintenance scope, pass the revision, note and reference to "
+            "your parent or its maintainer. For a correction that changes the proposal itself, use a fresh "
+            f"candidate_id and include these fields: {repair_link}. Reading the original revision then shows "
+            "linked_repair_candidates. For a different proposal, choose the genealogy relation it actually bears."
         )
 
 
@@ -1031,7 +1038,7 @@ def _validate_candidate_lineage(
             if previous.get(field) != candidate.document.get(field)
         )
         if changed:
-            raise CandidateIdentityChange(changed)
+            raise CandidateIdentityChange(changed, predecessor)
         return
 
     expected_link = _persisted_reference(predecessor)

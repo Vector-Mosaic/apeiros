@@ -742,6 +742,14 @@ def authorize_scientific_effect(state: OrganizationState, binding: Mapping[str, 
                        "the correction to its maintainer.")
             if scope["owner_kind"] == "evidence":
                 message += " A distinct finding can be preserved as new Evidence with its own identity."
+            elif scope["owner_kind"] == "candidate":
+                message += (
+                    " Give your parent the exact Candidate revision, qualification and any Evidence reference, "
+                    "or send them to the maintainer via rh_mission_message. Role1 or an authorized holder "
+                    "can use rh_mission_organization operation grant_maintenance with scope "
+                    + canonical_json_bytes(scope).decode("utf-8")
+                    + ". Use organization usage for_operation=grant_maintenance for the grantee and other inputs."
+                )
             _fail("mission_scientific_permission_denied", message)
     return facts
 
@@ -1073,6 +1081,15 @@ def organization_usage(*, participant: bool, for_operation: str | None = None) -
                         "Ordinary roles omit formal_scope. Current Role1 must supply the matching formal_scope for formal roles. "
                         "A top-level assignment uses parent_assignment_id=null; a child uses its actual parent assignment ID.",
         }
+    elif for_operation == "grant_maintenance":
+        guide["candidate_scope_example"] = {
+            "owner_kind": "candidate", "owner_id": "squarefree-product-cases", "treatment_ids": None,
+        }
+        guide["candidate_guidance"] = (
+            "Use the Candidate's bare identity as owner_id. Select the actual participant, assignment or "
+            "responsibility in grantee_kind and grantee_id. Role1 can issue this grant. Other issuers "
+            "must already hold the scope. An organic native helper can ask its parent to arrange the grant."
+        )
     return guide
 
 

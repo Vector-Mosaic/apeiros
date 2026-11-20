@@ -169,14 +169,12 @@ def _prefixed_record_id(
     *kinds: str,
     description: str,
     examples: Sequence[str],
+    identity_pattern: str = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,191}",
 ) -> dict[str, Any]:
     alternatives = "|".join(kinds)
     return {
         "type": "string",
-        "pattern": (
-            rf"^(?:{alternatives}):"
-            r"[A-Za-z0-9][A-Za-z0-9._:-]{0,191}(?![\s\S])"
-        ),
+        "pattern": rf"^(?:{alternatives}):{identity_pattern}(?![\s\S])",
         "description": description,
         "examples": list(examples),
     }
@@ -247,8 +245,11 @@ _CONTEXT_RECORD_ID = _prefixed_record_id(
 )
 _CANDIDATE_RECORD_ID = _prefixed_record_id(
     "candidate",
+    identity_pattern=r"[A-Za-z][A-Za-z0-9._:-]{2,159}",
     description=(
-        "Use candidate:<identity>. For a same-ID revision the defining fields must match the current "
+        "Use candidate:<identity>. Start the identity with an ASCII letter and use 3–160 characters "
+        "from A–Z, a–z, 0–9, period, underscore, colon and hyphen. For a new numerical label, use "
+        "a name such as candidate:curve-389. For a same-ID revision the defining fields must match the current "
         f"head. These fields are {', '.join(CANDIDATE_IDENTITY_FIELDS)}. Core compares text exactly. "
         "Even an editorial rewording changes that comparison. Hypotheses and normalization are unordered "
         "lists of distinct exact strings. To add support, copy the defining fields from the current "
@@ -626,7 +627,10 @@ _CANDIDATE_INPUT = _closed(
         "standing": {**_CANDIDATE_STANDING, "description": (
             "Give the current mathematical standing and its basis. Either can change on the same proposal."
         )},
-        "mechanism": _TEXT,
+        "mechanism": {**_TEXT, "description": (
+            "For a same-ID edit copy the current mechanism verbatim. Put independent checks or "
+            "corrected citations in Evidence and cite its exact revision in supporting_refs."
+        )},
         "scope_and_reach": _TEXT,
         "objects": _TEXTS,
         "hypotheses": _TEXTS,
@@ -644,12 +648,16 @@ _CANDIDATE_INPUT = _closed(
         "circularity_risks": _TEXTS,
         "falsifiers": _TEXTS,
         "discriminators": _TEXTS,
-        "limitations": _TEXTS,
+        "limitations": {**_TEXTS, "description": (
+            "Retain applicable limitations. Append a qualification or notation erratum here to annotate "
+            "the existing proposal without editing its defining fields. Identify the affected passage."
+        )},
         "non_inferences": _TEXTS,
         "genealogy": {**_array(_CANDIDATE_GENEALOGY), "description": (
             "Describe how this proposal relates to an exact earlier Candidate revision. When filing "
             "a new ID with an explicit predecessor, include that same ID and revision here. Choose "
-            "the relation that describes the mathematics, such as successor_of or repair_of. A "
+            "repair_of when the new proposal corrects the named revision: reading that original shows "
+            "linked_repair_candidates. Use successor_of for a subsequent development. A "
             "historical link can name an older revision here even after its head has advanced."
         )},
         "complete_target_claim": _COMPLETE_TARGET_CLAIM,
@@ -1380,6 +1388,18 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
                 "supporting_refs": [{"id": "evidence:square-residues-mod-eight", "revision": 1}],
                 "limitations": ["This condition alone does not characterize sums of two squares."],
                 "genealogy": [{"relation": "successor_of", "candidate": {"id": "candidate:two-squares-mod-four", "revision": 2}}],
+            },
+        },
+        {
+            "label": "Repair a reversed divisibility condition in the defining statement of an earlier Candidate",
+            "input": {
+                "candidate_id": "candidate:squarefree-product-cases-corrected",
+                "predecessor": {"id": "candidate:squarefree-product-cases", "revision": 2},
+                "proposal_kind": "lemma",
+                "exact_statement": "For a squarefree positive integer b and a prime m, the squarefree part "
+                                   "of bm is bm if m does not divide b, and b/m if m divides b.",
+                "standing": {"status": "open", "basis": "In the second case the two copies of m form a square."},
+                "genealogy": [{"relation": "repair_of", "candidate": {"id": "candidate:squarefree-product-cases", "revision": 2}}],
             },
         },
     ),
@@ -2443,7 +2463,13 @@ _OPERATIONS = (
             "submit the full authored content for the next revision. Omission drops an optional "
             "field from that revision. Carry forward the "
             "fields you still intend, including qualifications, sources and any complete-target "
-            "declaration that still applies. Use a fresh linked Candidate for a changed defining field."
+            "declaration that still applies. For a citation or independent check, put its exact Evidence "
+            "revision in supporting_refs. Record an erratum on the same proposal in limitations. A helper "
+            "can pass the Candidate revision, note and Evidence reference to its parent or use rh_mission_message "
+            "to reach the responsible executive or maintainer. If a grant is needed, Role1 or a holder of that "
+            "scope can use rh_mission_organization operation grant_maintenance for this Candidate. For a "
+            "changed defining statement that corrects the earlier mathematics, file a fresh Candidate using "
+            "the repair_of example. Reading the original revision shows the linked repair."
         ),
         "noncanonical_candidate_state",
         False,

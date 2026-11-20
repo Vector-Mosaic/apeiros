@@ -411,12 +411,21 @@ class MissionOperationContractTests(unittest.TestCase):
                     self.assertIn(field, properties["candidate_id"]["description"])
                 self.assertIn("editorial", properties["candidate_id"]["description"])
                 self.assertIn("Omission drops", guide["purpose"])
+                for hint in ("limitations", "supporting_refs", "grant_maintenance", "rh_mission_message"):
+                    self.assertIn(hint, guide["purpose"])
                 examples = [example["call"]["input"] for example in guide["examples"]]
                 for item in examples:
                     request = _request(RECORD_CANDIDATE, item)
                     self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
 
-                initial, edit, successor, complete = examples
+                initial, = [item for item in examples if "predecessor" not in item
+                            and "complete_target_claim" not in item and "genealogy" not in item]
+                edit, = [item for item in examples if "predecessor" in item and not item.get("genealogy")]
+                successor, = [item for item in examples if item.get("genealogy", [{}])[0].get("relation")
+                              == "successor_of"]
+                repair, = [item for item in examples if item.get("genealogy", [{}])[0].get("relation")
+                           == "repair_of"]
+                complete, = [item for item in examples if "complete_target_claim" in item]
                 self.assertEqual(edit["predecessor"], {"id": initial["candidate_id"], "revision": 1})
                 self.assertEqual({k: v for k, v in edit.items() if k not in ("supporting_refs", "predecessor")},
                                  {k: v for k, v in initial.items() if k != "supporting_refs"})
@@ -426,6 +435,9 @@ class MissionOperationContractTests(unittest.TestCase):
                 self.assertNotEqual(successor["exact_statement"], edit["exact_statement"])
                 self.assertEqual(successor["predecessor"], {"id": edit["candidate_id"], "revision": 2})
                 self.assertEqual(successor["genealogy"], [{"relation": "successor_of", "candidate": successor["predecessor"]}])
+                self.assertEqual(set(repair["predecessor"]), {"id", "revision"})
+                self.assertNotEqual(repair["candidate_id"], repair["predecessor"]["id"])
+                self.assertEqual(repair["genealogy"], [{"relation": "repair_of", "candidate": repair["predecessor"]}])
                 self.assertEqual(complete["complete_target_claim"], {"target": target.selector, "disposition": "proof"})
 
     def test_historical_inventory_and_search_scopes_are_queries_not_read_permissions(self) -> None:
@@ -694,6 +706,30 @@ class MissionOperationContractTests(unittest.TestCase):
                 validate_executive_orientation(_orientation_with_source_qualification("evidence", {
                     **qualification, "subject": {**qualification["subject"], field: []},
                 }))
+
+    def test_public_candidate_id_preserves_owner_grammar_and_independent_evidence_ids(self) -> None:
+        guide = deep_thaw(project_model_usage(for_operation=RECORD_CANDIDATE))
+        public_id = guide["input_schema"]["properties"]["candidate_id"]
+        proposal = {
+            "candidate_id": "candidate:curve-389-anticyclotomic-anomalous-prime-two-reduced-sha-directions",
+            "proposal_kind": "lemma",
+            "exact_statement": "A conditional fixture statement.",
+            "standing": {"status": "open", "basis": "Independent check pending."},
+            "supporting_refs": [{"id": "evidence:389-imprimitive-genus-traces-direct-cm-integrals", "revision": 1}],
+        }
+        for identity in ("389-anticyclotomic-anomalous-prime-two-reduced-sha-directions", "ab", "a" * 161):
+            request = _request(RECORD_CANDIDATE, {**proposal, "candidate_id": "candidate:" + identity})
+            with self.subTest(identity=identity):
+                with self.assertRaises(MissionOperationContractError) as failure:
+                    validate_semantic_request(request)
+                self.assertEqual(failure.exception.location, "$.input.candidate_id")
+                self.assertEqual(failure.exception.code, "mission_operation_request_invalid")
+        for identity in (proposal["candidate_id"], "candidate:a.0", "candidate:" + "a" * 160):
+            request = _request(RECORD_CANDIDATE, {**proposal, "candidate_id": identity})
+            self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
+        self.assertIn("ASCII letter", public_id["description"])
+        self.assertIn("3–160", public_id["description"])
+        self.assertIn("candidate:curve-389", public_id["description"])
 
     def test_candidate_source_qualification_excludes_graph_and_proof_attention_alias(self) -> None:
         ordinary = {"exact_statement": "Fixture statement", "complete_target_claim": {"disposition": "proof"}}
