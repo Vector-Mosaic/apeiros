@@ -73,6 +73,7 @@ type RuntimeObservationContext = {
   scope: CoreObservationScope
   message: unknown
   receipt: RhObservationPosition | null
+  argumentsPosition?: ManagedToolParkEvent['argumentsPosition']
   projected: boolean
   rejected: boolean
   identity: CoreObservationDraft['identity'] | null
@@ -298,6 +299,11 @@ export type DynamicToolCallResult = {
   /** Internal lifecycle intent consumed by Core and never sent over App Server JSON-RPC. */
   terminalHandoff?: 'owner_checkpoint'
 }
+
+export type ManagedToolParkEvent = Readonly<{
+  pauseId: string
+  argumentsPosition: Readonly<{ incarnation: string; sequence: number; contentKey: string }> | null
+}>
 
 export type GoalEpochCallerStatus = 'root' | GoalEpochDescendantStatus
 
@@ -591,6 +597,11 @@ export type CodexAppServerBoundaryOptions = {
   ) => Promise<DynamicToolCallResult>
   /** The semantic owner may identify reads independent of pending owner effects. */
   isIndependentDynamicToolRead?: (call: DynamicToolCall, context: GoalEpochOperationContext) => boolean
+  /** A previously authorized root call never reached its handler because the Host parked it.
+   * Return null for operations for which the Host has no recovery notice. */
+  onManagedToolParkedBeforeDispatch?: (
+    call: DynamicToolCall, context: GoalEpochOperationContext, event: ManagedToolParkEvent,
+  ) => Promise<DynamicToolCallResult | null>
   /** Pure owner input validation only. A rejection has no effect; state checks still run at execution. */
   preflightDynamicToolCall?: (
     call: DynamicToolCall,
@@ -742,6 +753,8 @@ type ManagedParticipantRecord = {
   commandSequence: number
   closedCommands: Map<string, { custodyId: string; command: ManagedParticipantCommand }>
   pendingOwnerCalls: Set<string>
+  /** Shared by ordered calls admitted under this root turn before its next park. */
+  queuedRootToolTurn?: { turnId: string; plannedPauseId?: string }
   inputQueue: Promise<void>
   inactive: Promise<void>
   signalInactive: () => void
@@ -2622,7 +2635,13 @@ export class CodexAppServerBoundary
         caused_by: null,
       })
       for (const projected of projectNativeObservation(observation.message, observation.scope)) {
-        this.emitExecutionObservation({ ...projected, phase: 'received', caused_by: observation.receipt })
+        const position = this.emitExecutionObservation({ ...projected, phase: 'received', caused_by: observation.receipt })
+        if (position && this.options.onManagedToolParkedBeforeDispatch && message.method === 'item/tool/call' && projected.kind === 'tool') {
+          const args = projected.contents.find(content => content.field === 'arguments' && content.complete)
+          if (args) observation.argumentsPosition = {
+            incarnation: position.incarnation, sequence: position.sequence, contentKey: args.content_key,
+          }
+        }
       }
     } catch {
       // Projection is independent of native parsing, authorization and custody.
@@ -4190,10 +4209,34 @@ export class CodexAppServerBoundary
         : descendant ? `descendant ${descendantToolGrantLabel(delegatedGrant!.family)} grant is no longer active`
           : 'dynamic tool caller is no longer active' }],
     })
+    const managed = binding.runtime.managed
+    let queuedRootTurn: ManagedParticipantRecord['queuedRootToolTurn']
+    if (!cached && managed && !descendant && !independentRead && this.options.onManagedToolParkedBeforeDispatch) {
+      if (managed.queuedRootToolTurn?.turnId !== call.turnId) managed.queuedRootToolTurn = { turnId: call.turnId }
+      queuedRootTurn = managed.queuedRootToolTurn
+    }
     const invoke = async (): Promise<DynamicToolCallResult> => {
       // An admitted effect can wait behind earlier effects. Never execute it
       // after its actual caller/Goal lifetime has ended in the meantime.
-      if (callerEnded()) return inactiveResult()
+      if (callerEnded()) {
+        const pauseId = queuedRootTurn?.plannedPauseId
+        if (!pauseId) return inactiveResult()
+        try {
+          const response = await this.options.onManagedToolParkedBeforeDispatch!(call, context, {
+            pauseId, argumentsPosition: observation?.argumentsPosition ?? null,
+          })
+          if (response === null) return inactiveResult()
+          const checked = coerceDynamicToolResult(response)
+          if (checked.success) throw new Error('parked call cannot report a successful owner operation')
+          return checked
+        } catch {
+          return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({
+            status: 'not_executed', dispatch_state: 'not_started', reason: 'planned_pause_before_dispatch',
+            pause_operation_id: pauseId, thread_id: call.threadId, turn_id: call.turnId,
+            call_id: call.callId, notice_delivery: 'unconfirmed',
+          }) }] }
+        }
+      }
       const executionStarted = performance.now()
       try {
         return coerceDynamicToolResult(await dynamicToolHandler!(call, context))
@@ -5774,6 +5817,7 @@ export class CodexAppServerBoundary
       const runtime = this.findBinding(threadId)?.runtime
       if (!runtime || runtime.stopping || ['retired', 'retiring'].includes(managed.lifecycle)) return result
       const control = await this.nativeManagedControl(managed, 'read')
+      if (options.requireHeld && !control.held) return { ...result, reason: 'owner input requires held canonical admission' }
       if (managed.internalHelperParentThreadId && !control.held) return { ...result,
         reason: 'internal helper owner input requires held canonical admission' }
       if (input.inputKind === 'runtime_policy' && !control.held) return { ...result, reason: 'runtime policy requires held canonical input admission' }
@@ -5948,10 +5992,20 @@ export class CodexAppServerBoundary
     throw cause
   }
 
-  async parkManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited'): Promise<ManagedParticipantParking> {
+  async parkManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited', plannedPauseId?: string): Promise<ManagedParticipantParking> {
     const managed = this.managedParticipant(threadId)
     if (managed.lifecycle === 'retired' || managed.lifecycle === 'retiring') throw new Error('retiring execution cannot be silently converted to a resumable park')
     const runtime = this.activeGoals.get(threadId)
+    const queuedRootTurn = managed.queuedRootToolTurn
+    if (plannedPauseId !== undefined) {
+      if (reason !== 'operator_stop') throw new Error('a planned operational pause requires an operator stop')
+      const pauseId = requireNonEmpty(plannedPauseId, 'planned pause ID')
+      if (queuedRootTurn && managed.lifecycle === 'active' && runtime?.acceptingTools &&
+          !runtime.stopping && !runtime.dynamicOperationController.signal.aborted && runtime.activeTurnId === queuedRootTurn.turnId) {
+        queuedRootTurn.plannedPauseId = pauseId
+      }
+    }
+    delete managed.queuedRootToolTurn
     managed.lifecycle = 'parking'
     managed.signalInactive()
     if (runtime) runtime.acceptingTools = false

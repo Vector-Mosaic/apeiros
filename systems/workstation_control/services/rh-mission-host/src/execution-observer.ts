@@ -100,8 +100,11 @@ export class MissionExecutionObserver {
   }
 
   /** Returns receipt identity immediately. Filesystem work belongs to the detached store. */
-  observe(event: CodexExecutionObservation, epochId: string | null): RhObservationPosition {
+  observe(event: CodexExecutionObservation, epochId: string | null): RhObservationPosition
+  observe(event: CodexExecutionObservation, epochId: string | null, requireArguments: true): RhObservationPosition | undefined
+  observe(event: CodexExecutionObservation, epochId: string | null, requireArguments = false): RhObservationPosition | undefined {
     const position = { incarnation: this.incarnation, sequence: ++this.sequence }
+    let argumentsAccepted = false
     try {
       const contents: RhObservationStoreContent[] = []
       const assistantTextIds = new Set<string>()
@@ -172,6 +175,7 @@ export class MissionExecutionObserver {
         details: details.value,
       } as RhObservationStoreInput
       const admitted = this.store.admit(row, contents)
+      if (requireArguments) argumentsAccepted = admitted && contents.some(part => part.field === 'arguments' && part.complete)
       // Associate only complete visible assistant snapshots from this exact
       // executive turn. Plans, questions, commentary, workers and deltas are not
       // substitutes for its own text. Native unlabeled-phase text is included;
@@ -192,7 +196,7 @@ export class MissionExecutionObserver {
     } catch {
       this.coverage(event, epochId, position, 'observation_projection_failed', 1)
     }
-    return position
+    return requireArguments && !argumentsAccepted ? undefined : position
   }
 
   observeGoalDiagnostic(event: GoalEpochDiagnosticEvent, epochId: string): void {

@@ -8,17 +8,19 @@ import { boundaryErrorLogFields, managedRegistrationAdmissionReady, ManagedParti
 import type {
   CodexExecutionObservation, DynamicToolCall, DynamicToolCallResult, DynamicToolSpec,
   GoalEpochDiagnosticEvent, GoalEpochMaterializedIdentity, GoalEpochNativeMaterialObservation,
-  GoalEpochNativeMaterialCustodyOutcome, GoalEpochOperationContext, GoalEpochStopContext,
+  GoalEpochNativeMaterialCustodyOutcome, GoalEpochOperationContext, GoalEpochStopContext, ManagedToolParkEvent,
   ManagedParticipantRequest, ManagedParticipantState, ManagedParticipantIdentity, ManagedParticipantMaterializedIdentity, ManagedParticipantActivationContent, CodexManagedParticipantBoundary,
 } from '../../../packages/codex-thread-core/dist/index.js'
 import type { RhObservationPosition } from '../../../packages/codex-remote-core/dist/rh-observation.js'
+import { scrubObservationValue } from '../../../packages/codex-remote-core/dist/observation-content.js'
+import { createLogger } from '../../../packages/codex-thread-core/dist/logger.js'
 import type { MissionHostConfig } from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
 import { missionLaunchContract, modelMissionCall, modelMissionUsage, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
-import { participantMessageId, type ParticipantInputOpportunity } from './participant-communications.js'
+import { participantMessageId, type ParticipantCommunications, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError } from './participant-control.js'
 import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1ScientificSource } from './participant-a1-archive.js'
 import { role1ProofNotices, type Role1ProofNotice } from './participant-proof-attention.js'
@@ -50,6 +52,7 @@ export interface ParticipantBoundaryCallbacks {
   onExecutionObservation(event: CodexExecutionObservation): RhObservationPosition | void
   isIndependentDynamicToolRead(call: DynamicToolCall, context: GoalEpochOperationContext): boolean
   onDynamicToolCall(call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult>
+  onManagedToolParkedBeforeDispatch?(call: DynamicToolCall, context: GoalEpochOperationContext, event: ManagedToolParkEvent): Promise<DynamicToolCallResult | null>
   onNativeMaterialObserved(observation: GoalEpochNativeMaterialObservation, context: GoalEpochOperationContext): Promise<GoalEpochNativeMaterialCustodyOutcome | void>
   onGoalTermination(context: GoalEpochStopContext): Promise<void>
   onMissionFence(context: GoalEpochStopContext): Promise<void>
@@ -70,6 +73,7 @@ export interface ParticipantOperationalControl {
   quotaSuspended(evidence: JsonObject): Promise<void>
   refreshCapacity?(): Promise<void>
   pauseOperationIdentity(): Promise<string | null>
+  isPlannedPause(id: string): boolean
   changed(): void
 }
 
@@ -78,6 +82,8 @@ export interface ParticipantToolOwners {
   inspect(request: unknown, caller: ParticipantBinding): Promise<JsonObject>
   communicate(request: unknown, caller: ParticipantBinding): Promise<JsonObject>
   inputOpportunity(opportunity: ParticipantInputOpportunity): Promise<void>
+  queueStoppedScientificCall: ParticipantCommunications['queueStoppedScientificCall']
+  deliverStoppedScientificCalls: ParticipantCommunications['deliverStoppedScientificCalls']
   reconcileInput(executionId: string): Promise<void>
   responsibilityChanged(responsibilityId: string): Promise<void>
   organizationChanged(event: { operationId: string; operation: string; changes: unknown[] }): Promise<JsonObject[]>
@@ -178,7 +184,8 @@ function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
   if (original.success !== false || original.response?.status !== 'rejected' || error?.outcome !== 'not_executed') return false
   const tool = (original.request as JsonObject | null)?.tool
   if (tool === 'rh_mission_a1_review' || tool === 'rh_mission_admission') return error.code === 'participant_runtime_formal_grant_required'
-  return tool === 'rh_mission' && (error.code === 'participant_execution_paused' || error.code === 'participant_control_admission_closed')
+  return (tool === 'rh_mission' || tool === 'rh_mission_formal_grant')
+    && (error.code === 'participant_execution_paused' || error.code === 'participant_control_admission_closed')
 }
 
 function originalEffectRecovery(tool: string, request: JsonObject, binding: ParticipantBinding, originalId: string): JsonObject {
@@ -359,6 +366,39 @@ function isIndependentParticipantRead(call: DynamicToolCall): boolean {
   if (request.operation !== 'usage') return false
   const keys = Object.keys(request.input)
   return keys.length === 0 || (keys.length === 1 && typeof request.input.for_operation === 'string')
+}
+
+const participantOrganizationWrites = new Set(['establish_investigation', 'revise_investigation',
+  'assign_work', 'revise_assignment', 'set_work_state', 'prepare_successor', 'transfer_responsibility',
+  'grant_maintenance', 'revoke_maintenance'])
+
+/** Select public submissions that carry scientific work or organization decisions. */
+function stoppedSubmission(call: DynamicToolCall, execution: ParticipantExecutionRecord,
+  guides: MissionHostConfig['missionModelProjection']['operationGuides']): string | null {
+  if (call.tool === 'rh_mission' || call.tool === 'rh_mission_organization') {
+    let operation: string
+    try { ({ operation } = modelMissionCall(call.arguments)) } catch { return null }
+    if (call.tool === 'rh_mission') {
+      return Object.hasOwn(guides, operation) && !['orient', 'retrieve', 'checkpoint'].includes(operation) ? operation : null
+    }
+    if (call.threadId !== execution.nativeThreadId || execution.role === 'closeout') return null
+    return participantOrganizationWrites.has(operation) || (operation === 'open_intermediate_admission_case' && execution.role === 'role1')
+      ? operation : null
+  }
+  if (call.threadId !== execution.nativeThreadId || !call.arguments || typeof call.arguments !== 'object') return null
+  const fields = call.arguments as JsonObject
+  const mode = fields.mode
+  if (call.tool === 'rh_mission_message' && execution.role !== 'closeout' && (fields.operation ?? mode) === 'send'
+      && (mode === undefined || mode === 'send') && typeof fields.operation_id === 'string' && fields.operation_id.trim()) return 'send'
+  if (call.tool === 'rh_mission_formal_grant' && typeof fields.participant_id === 'string' && fields.participant_id.trim()
+      && Number.isSafeInteger(fields.assignment_revision) && Number(fields.assignment_revision) >= 1
+      && (execution.role === 'role1' || (['candidate_a1_reviewer', 'admission_reviewer', 'admitter'].includes(execution.role)
+        && fields.participant_id === execution.participantId))) return 'resolve_grant'
+  if (call.tool === 'rh_mission_a1_review' && mode === 'submit' && execution.role === 'candidate_a1_reviewer') return 'submit'
+  if (call.tool === 'rh_mission_admission' && mode === 'submit' && ['admission_reviewer', 'admitter'].includes(execution.role)) return 'submit'
+  if (call.tool === 'rh_mission_admission_open' && execution.role === 'role1') return 'open'
+  if (call.tool === 'rh_formal_attempt' && ['role1', 'executive'].includes(execution.role)) return 'prepare'
+  return null
 }
 
 function participantCheckpointUnavailable(): JsonObject {
@@ -1100,9 +1140,11 @@ export class ParticipantMissionHost {
     const opportunity = { executionId, participantId, responsibilityId: assignmentId === null ? responsibilityId : null }
     return {
       onGoalEpochDiagnostic: event => { void this.diagnostic(executionId, event).catch(error => this.fail(error)) },
-      onExecutionObservation: event => this.observer?.observe(event, executionId),
+      onExecutionObservation: event => event.kind === 'tool' && event.source_method === 'item/tool/call'
+        ? this.observer?.observe(event, executionId, true) : this.observer?.observe(event, executionId),
       isIndependentDynamicToolRead: isIndependentParticipantRead,
       onDynamicToolCall: (call, context) => this.tool(executionId, call, context),
+      onManagedToolParkedBeforeDispatch: (call, context, event) => this.parkedSubmission(executionId, call, context, event),
       onNativeMaterialObserved: (observation, context) => this.capture(executionId, observation, context),
       onGoalTermination: context => this.terminated(executionId, context),
       onMissionFence: async context => { await this.updateExecution(executionId, { phase: 'unknown', failure: { reason: context.reason } }); this.fail(new Error('Participant boundary reported a shared Mission fence')) },
@@ -1146,6 +1188,13 @@ export class ParticipantMissionHost {
       if (recipient.freshness !== 'fresh' || !recipient.control?.held) throw new Error('Runtime policy helper admission is not held')
       await deliverParticipantRuntimePolicy({ boundary, operations: this.operations,
         binding: { ...this.binding(execution), nativeThreadId: recipient.threadId }, policy })
+      try { await this.requireTools().deliverStoppedScientificCalls({ ...this.binding(execution), nativeThreadId: recipient.threadId }) }
+      catch {
+        // A notice remains in its owner's custody for another held opportunity. Research may resume.
+        createLogger('rh_mission_host').error('rh_mission.stopped_submission_delivery_unconfirmed', {
+          mission_id: this.config.missionId, execution_id: executionId, native_thread_id: recipient.threadId,
+        })
+      }
     }
   }
 
@@ -1357,6 +1406,39 @@ export class ParticipantMissionHost {
     return execution
   }
 
+  /** The native queue calls this only when the planned park itself closed a previously admitted root call. */
+  private async parkedSubmission(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext,
+    event: ManagedToolParkEvent): Promise<DynamicToolCallResult | null> {
+    const execution = this.authenticated(executionId, call, context)
+    const selection = stoppedSubmission(call, execution, this.missionProjection(execution.role).operationGuides)
+    if (selection === null || call.threadId !== execution.nativeThreadId) return null
+    const recipient = this.binding(execution)
+    const id = operationId(executionId, call.callId)
+    const position = event.argumentsPosition
+    let read: JsonObject
+    if (execution.role !== 'closeout' && position) {
+      read = { tool: 'rh_mission_inspect', arguments: { operation: 'content', target: { kind: 'participant', id: recipient.participantId },
+        execution_id: executionId, incarnation: position.incarnation, revision: position.sequence,
+        content_id: createHash('sha256').update(position.contentKey).digest('hex') } }
+    } else {
+      // Closeout has only private paging. Failed observer coverage also needs a readable original.
+      const page = await this.pages.retain({ tool: call.tool, arguments: scrubObservationValue(call.arguments).value },
+        recipient, 'planned-park-input:' + id)
+      read = { tool: 'rh_mission_page', arguments: { handle: page.handle, offset: 0 } }
+    }
+    const followup = selection === 'send'
+      ? 'If the message still applies, keep the same message operation_id, target and content. Its communication owner deduplicates an earlier matching send.'
+      : selection === 'resolve_grant' ? 'Check the current assignment and personal grant before deciding whether this request is still needed.'
+        : 'Compare with current work before deciding whether to submit again.'
+    const body = `Your ${call.tool} ${selection} submission from turn ${call.turnId}, call ${call.callId}, stopped before its handler ran. Read your original arguments. ${followup}`
+    await this.requireTools().queueStoppedScientificCall({ recipient, operationId: id, body, references: [read] })
+    return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({
+      status: 'not_executed', dispatch_state: 'not_started', reason: 'planned_pause_before_dispatch',
+      pause_operation_id: event.pauseId, thread_id: call.threadId, turn_id: call.turnId, call_id: call.callId,
+      notice_delivery: 'queued_for_original_author', original_arguments_read: read,
+    }) }] }
+  }
+
   private async tool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> {
     const execution = this.authenticated(executionId, call, context)
     const binding = this.binding(execution)
@@ -1402,7 +1484,7 @@ export class ParticipantMissionHost {
     let output: JsonObject
     let admittedRequestDigest: string | null = null
     let responseRecorded = false
-    let scientificDispatchStarted = false
+    let ownerDispatchStarted = false
     try {
       if (execution.role === 'closeout') {
         const allowed = ['rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_research_read'].includes(call.tool)
@@ -1514,13 +1596,16 @@ export class ParticipantMissionHost {
           const request = { schema_version: 'mathematical_research.mission_semantic_request.v1', ...raw }
           const read = raw.operation === 'orient' || raw.operation === 'retrieve'
           const action = () => {
-            scientificDispatchStarted = true
+            ownerDispatchStarted = true
             return this.bridge.executeParticipantSemanticOperation(request, binding, context.signal, { cursor_mac_key: this.state.snapshot().queryCursorKey }, undefined, undefined, originalId)
           }
           output = read ? await action() : await this.requireControl().admit(action)
         }
       } else {
-        output = await this.requireControl().admit(() => this.requireTools().formal(call.tool, call.arguments, binding, context.signal, originalId))
+        output = await this.requireControl().admit(() => {
+          ownerDispatchStarted = true
+          return this.requireTools().formal(call.tool, call.arguments, binding, context.signal, originalId)
+        })
       }
       if (call.tool === 'rh_mission_calculation' && admittedRequestDigest !== null) output = { ...output,
         custody_reference: { reference: `participant-operation:${executionId}#${originalId}`, identity: `sha256:${admittedRequestDigest}` } }
@@ -1540,11 +1625,14 @@ export class ParticipantMissionHost {
         response = { status: 'read_failed', operation_id: originalId, error: wireError(error),
           owner_read: originalOperationRead(originalId),
           meaning: 'This calculation inspection returned no usable result. Its original receipt identifies this read. A fresh call requests a new observation; any earlier action being inspected keeps its own outcome.' }
-      } else if (call.tool === 'rh_mission' && admittedRequestDigest !== null && !responseRecorded && !scientificDispatchStarted
+      } else if ((call.tool === 'rh_mission' || call.tool === 'rh_mission_formal_grant')
+          && admittedRequestDigest !== null && !responseRecorded && !ownerDispatchStarted
           && error instanceof ParticipantAdmissionDeniedError) {
         response = { status: 'rejected', operation_id: originalId, error: { code: error.code, outcome: 'not_executed' },
           owner_read: originalOperationRead(originalId),
-          meaning: 'The Host closed admission before dispatching this write. Read the original submission with owner_read. Once research resumes, submit it as a new call if it still applies.' }
+          meaning: call.tool === 'rh_mission_formal_grant'
+            ? 'The Host closed admission before requesting this formal grant. Read the original request with owner_read. Check the current assignment and personal grant after resume.'
+            : 'The Host closed admission before dispatching this write. Read the original submission with owner_read. Once research resumes, submit it as a new call if it still applies.' }
       } else if (call.tool === 'rh_mission' && admittedRequestDigest !== null && !responseRecorded && participantShapeRejectedBeforeDispatch(error)) {
         response = { status: 'rejected', operation_id: originalId, error: { code: 'mission_operation_request_invalid', outcome: 'not_executed' },
           meaning: 'Core rejected the input before running the scientific operation. Correct the request and submit it again.' }
@@ -1563,8 +1651,23 @@ export class ParticipantMissionHost {
         }
       }
       if (admittedRequestDigest !== null && !responseRecorded) {
-        try { await this.operations.complete(originalId, binding, originalRequest, response, false) }
+        try { await this.operations.complete(originalId, binding, originalRequest, response, false); responseRecorded = true }
         catch { response.response_custody = 'unconfirmed' }
+      }
+      if (responseRecorded && response.status === 'rejected' && !ownerDispatchStarted && error instanceof ParticipantAdmissionDeniedError
+          && error.plannedPauseId && (call.tool === 'rh_mission' || call.tool === 'rh_mission_formal_grant')) {
+        const selection = stoppedSubmission(call, execution, this.missionProjection(execution.role).operationGuides)
+        if (selection) {
+          try {
+            await this.requireTools().queueStoppedScientificCall({ recipient, operationId: originalId,
+              body: `Your ${selection} submission reached the Host, which closed admission before dispatching it. Read the original request and refusal. Check the current work before deciding whether to submit again.`,
+              references: [originalOperationRead(originalId)] })
+          } catch {
+            createLogger('rh_mission_host').error('rh_mission.stopped_submission_notice_unconfirmed', {
+              mission_id: this.config.missionId, execution_id: executionId, operation_id: originalId,
+            })
+          }
+        }
       }
       return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify(response) }] }
     }
@@ -1995,7 +2098,8 @@ export class ParticipantMissionHost {
       const held = await boundary.readManagedParticipantState(threadId)
       const completedBeforePark = held.control?.held === true && drainedNativeCompletion(this.lookupExecution(execution.executionId)!, held)
       site = 'park_native'
-      const parked = await boundary.parkManagedParticipant(threadId, reason)
+      const planned = reason === 'operator_stop' && this.requireControl().isPlannedPause(pauseId)
+      const parked = await boundary.parkManagedParticipant(threadId, reason, planned ? pauseId : undefined)
       const outcome: JsonObject = { state: parked.state, participant: operationalNativeReadback(parked.participant), calculations, nativeOutputs, pause_operation_id: pauseId }
       const settled = parked.state === 'parked' && calculations.status === 'ready' && nativeOutputs.status === 'ready'
       // The pause still settles every independent owner. A verified terminal

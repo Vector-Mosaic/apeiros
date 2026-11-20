@@ -23,7 +23,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
   let current: ParticipantDeliveryTarget = { participantId: 'role1-before', executionId: 'before-execution', nativeThreadId: 'before-thread', acceptsInput: true }
   let outcome: ParticipantInputOutcome = { state: 'accepted', nativeTurnId: 'turn' }
   let reconciliation: ParticipantInputOutcome = { state: 'uncertain', reason: 'original_input_unavailable' }
-  const calls: Array<{ recipient: ParticipantDeliveryTarget; deliveryId: string; text: string }> = []
+  const calls: Array<{ recipient: ParticipantDeliveryTarget; deliveryId: string; text: string; requireHeld?: true }> = []
   let denied = false
   let reconciles = 0
   const owners: ParticipantCommunicationOwners = {
@@ -38,6 +38,74 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
     setCurrent: (value: ParticipantDeliveryTarget) => { current = value }, setOutcome: (value: ParticipantInputOutcome) => { outcome = value },
     setReconcile: (value: ParticipantInputOutcome) => { reconciliation = value }, deny: () => { denied = true }, reconciles: () => reconciles }
 }
+
+test('stopped scientific calls stay private and reach only their original held native author, once', async t => {
+  const f = await fixture(t)
+  const root = { participantId: 'review-participant', executionId: 'review-execution', nativeThreadId: 'review-root' }
+  const helper = { ...root, nativeThreadId: 'original-helper' }
+  const reference = { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: 'original' } } }
+  const notice = { recipient: helper, operationId: 'host/original', body: 'Your submission stopped before dispatch.', references: [reference] }
+  const id = participantDigest({ owner: 'participant_stopped_scientific_call', operation_id: notice.operationId })
+  const communicationTarget = { kind: 'participant' as const, id: root.participantId }
+  await Promise.all([f.instance.queueStoppedScientificCall(notice), f.instance.queueStoppedScientificCall(notice)])
+  assert.equal(f.calls.length, 0)
+  await assert.rejects(f.instance.queueStoppedScientificCall({ ...notice, recipient: root }), /operation_conflict/)
+  await assert.rejects(f.instance.queueStoppedScientificCall({ ...notice, body: 'Different original.' }), /operation_conflict/)
+  await assert.rejects(f.instance.queueStoppedScientificCall({ ...notice, references: [{ tool: 'rh_mission', arguments: { operation: 'record_strategy' } }] }), /reference_invalid/)
+  const second = new ParticipantCommunications(f.directory, f.owners)
+  const list = await second.execute({ operation: 'list', target: communicationTarget }, caller)
+  assert.deepEqual(list.communications, [])
+  await assert.rejects(second.execute({ operation: 'read', message_id: id }, caller), /unavailable/)
+  await assert.rejects(second.execute({ operation: 'attention_note', message_id: id, text: 'suppress', carry_forward: false }, caller), /unavailable/)
+  await second.onParticipantInputOpportunity({ ...root, responsibilityId: 'mission.role1' })
+  await second.onResponsibilityChanged('mission.role1')
+  for (const other of [root, { ...helper, nativeThreadId: 'sibling' }, { ...helper, executionId: 'new-execution' },
+    { ...helper, participantId: 'successor' }]) await second.deliverStoppedScientificCalls(other)
+  assert.equal(f.calls.length, 0)
+  await second.deliverStoppedScientificCalls(helper)
+  const [actual] = f.calls
+  assert.deepEqual(actual!.recipient, { ...helper, acceptsInput: true })
+  assert.deepEqual(JSON.parse(actual!.text), { kind: 'stopped_scientific_call', body: notice.body, original_read: reference })
+  assert.equal(actual!.requireHeld, true)
+  await second.queueStoppedScientificCall(notice)
+  const restarted = new ParticipantCommunications(f.directory, f.owners)
+  await restarted.deliverStoppedScientificCalls(helper)
+  assert.equal(f.calls.length, 1)
+})
+
+test('an exact held author reconciles its original uncertain append without starting a second presentation', async t => {
+  const f = await fixture(t)
+  const recipient = { participantId: 'p', executionId: 'execution', nativeThreadId: 'root' }
+  const notice = { recipient, operationId: 'native-turn/call', body: 'Read the original submission.',
+    references: [{ tool: 'rh_mission_page', arguments: { handle: 'private-author-handle', offset: 0 } }] }
+  let presentations = 0
+  const locators: unknown[] = []
+  const owners: ParticipantCommunicationOwners = { ...f.owners,
+    resolve: async () => { throw new Error('held author must not be replaced by organization lookup') },
+    present: async (actual, input, retainPrepared) => {
+      assert.equal(input.requireHeld, true)
+      assert.deepEqual(actual, { ...recipient, acceptsInput: true })
+      await retainPrepared({ exact: 'native-locator' })
+      presentations++
+      return { state: 'uncertain', reason: 'lost acknowledgement' }
+    },
+    reconcile: async (actual, deliveryId, prepared) => {
+      assert.equal(actual.nativeThreadId, recipient.nativeThreadId)
+      assert.ok(deliveryId)
+      locators.push(prepared?.locator)
+      return { state: locators.length === 1 ? 'uncertain' : 'accepted' }
+    } }
+  const owner = new ParticipantCommunications(f.directory, owners)
+  await owner.queueStoppedScientificCall(notice)
+  await owner.deliverStoppedScientificCalls(recipient)
+  const restarted = new ParticipantCommunications(f.directory, owners)
+  await restarted.onParticipantInputOpportunity({ ...recipient, responsibilityId: null })
+  await restarted.reconcileExecutionDeliveries(recipient.executionId)
+  assert.deepEqual(locators, [])
+  for (let i = 0; i < 3; i++) await restarted.deliverStoppedScientificCalls(recipient)
+  assert.deepEqual(locators, [{ exact: 'native-locator' }, { exact: 'native-locator' }])
+  assert.equal(presentations, 1)
+})
 
 test('A1 attention follows live exact stages through native unavailability, restart and Role1 succession', async t => {
   const f = await fixture(t)

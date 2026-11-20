@@ -613,6 +613,7 @@ export async function runMissionHostProcess(
           goalPolicy: researchGoalProcessConfig(config),
           trustedMcpServerIds: config.trustedMcpServerIds, trustedAppIds: config.trustedAppIds,
           dynamicToolHandler: callbacks.onDynamicToolCall,
+          onManagedToolParkedBeforeDispatch: callbacks.onManagedToolParkedBeforeDispatch,
           isIndependentDynamicToolRead: callbacks.isIndependentDynamicToolRead,
           onGoalEpochDiagnostic: callbacks.onGoalEpochDiagnostic,
           onExecutionObservation: callbacks.onExecutionObservation,

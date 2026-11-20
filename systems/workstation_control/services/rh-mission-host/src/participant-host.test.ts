@@ -3,9 +3,10 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
-import { ManagedParticipantRecoveryPreflightError, resolveGoalEpochInstructions } from '../../../packages/codex-thread-core/dist/index.js'
+import { ManagedParticipantRecoveryPreflightError, projectNativeObservation, resolveGoalEpochInstructions } from '../../../packages/codex-thread-core/dist/index.js'
 import type { ManagedParticipantRequest, ManagedParticipantState, GoalEpochOperationContext,
   GoalEpochNativeMaterialObservation, GoalEpochNativeMaterialCustodyOutcome, DynamicToolCall, DynamicToolCallResult } from '../../../packages/codex-thread-core/dist/index.js'
 import { readMissionHostConfig, type MissionHostConfig } from './config.js'
@@ -20,6 +21,8 @@ import { ParticipantOperationCustody, ParticipantResultCustody, PARTICIPANT_RESU
 import { ParticipantCommunications, ParticipantRecordDirectory, participantDigest,
   type ParticipantCommunication, type ParticipantCommunicationOwners } from './participant-communications.js'
 import { ParticipantAdmissionDeniedError, ParticipantControl } from './participant-control.js'
+import { MissionExecutionObserver } from './execution-observer.js'
+import { LocalParticipantObservationReader } from './participant-inspection.js'
 import { effectiveParticipantInstructions, participantInstructionLayout, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { planOpeningDelivery } from './opening-delivery.js'
@@ -109,6 +112,9 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
   const callbacks = new Map<string, ParticipantBoundaryCallbacks>()
   const live = new Map<string, ManagedParticipantState>()
   const calls: Array<{ operation: string; execution: string }> = []
+  const stoppedNotices: Array<Parameters<ParticipantToolOwners['queueStoppedScientificCall']>[0]> = []
+  const heldAuthors: Array<Parameters<ParticipantToolOwners['deliverStoppedScientificCalls']>[0]> = []
+  const plannedPauses = new Set<string>()
   const nativeRequests: Array<{ operation: 'start' | 'recover' | 'resume' | 'find'; request: ManagedParticipantRequest }> = []
   const directionDeliveries = new Map<string, JsonObject>()
   const bound = new Set<string>()
@@ -242,12 +248,15 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     } }, null, store)
     const stopCalculations = calculationStop?.(host, directory)
     host.installOwners({ a1ArchiveHistory, inspect: async () => ({}), communicate, formal, formalTools: () => [], proofAttention: async () => undefined,
+      queueStoppedScientificCall: async notice => { stoppedNotices.push(notice) },
+      deliverStoppedScientificCalls: async author => { heldAuthors.push(author) },
       inputOpportunity: async () => undefined, reconcileInput: async executionId => { calls.push({ operation: 'reconcile-input', execution: executionId }) }, responsibilityChanged, organizationChanged: async () => [...directionDeliveries.values()], calculation: async () => ({}),
       stopCalculations: async (executionId, pauseId, closedCustodyId) => {
         calls.push({ operation: 'stop-calculations', execution: executionId })
         return stopCalculations ? stopCalculations(executionId, pauseId, closedCustodyId) : { status: 'ready' }
       }, calculationMaterials: async () => [] },
-    { admit, settle, blocked, pauseOperationIdentity: async () => 'fixture-original-pause', quotaSuspended: async () => undefined, changed: () => undefined })
+    { admit, settle, blocked, pauseOperationIdentity: async () => 'fixture-original-pause', isPlannedPause: id => plannedPauses.has(id),
+      quotaSuspended: async () => undefined, changed: () => undefined })
     return host
   }
   const host = createHost()
@@ -274,7 +283,7 @@ async function harness(admit: ParticipantOperationalControl['admit'] = async cal
     const deadline = Date.now() + 3000
     while (!predicate()) { if (Date.now() >= deadline) throw new Error('fixture state did not arrive'); await new Promise(resolve => setTimeout(resolve, 5)) }
   }
-  return { directory, config, store, rows, callbacks, live, calls, native, nativeRequests, bound, nativeFaults, directionDeliveries, restoredCustodies, bridge, host, createHost, add, waitFor,
+  return { directory, config, store, rows, callbacks, live, calls, stoppedNotices, heldAuthors, plannedPauses, native, nativeRequests, bound, nativeFaults, directionDeliveries, restoredCustodies, bridge, host, createHost, add, waitFor,
     get semanticCalls() { return semanticCalls }, loseSemanticReply() { semanticFailure = true },
     async cleanup() { await fs.promises.rm(directory, { recursive: true, force: true }) } }
 }
@@ -1023,6 +1032,7 @@ test('Host release delivers complete current instructions and assignment to the 
         : { state: 'accepted', deliveryId: input.deliveryId, nativeTurnId: null, nativeInputId: `${input.deliveryId}-${threadId}`, reason: null }
     }
     await h.callbacks.get('root')!.onManagedParticipantBeforeRelease({ threadId: 'thread-root', executionId: 'root', mode: 'goal', custodyId: 'custody-root' })
+    assert.deepEqual(h.heldAuthors.map(author => author.nativeThreadId), ['thread-root', 'thread-helper'])
     assert.deepEqual(delivered.map(value => [value.threadId, value.kind]), [
       ['thread-root', undefined], ['thread-root', 'runtime_policy'], ['thread-helper', 'runtime_policy'],
     ])
@@ -1518,6 +1528,9 @@ test('a scientific write drains across a pause and a later refusal preserves the
   }
   const second = write('closed-by-pause', 'second-curve')
   const rejectedId = await verifyRefusal(second, 'participant_execution_paused')
+  assert.deepEqual(h.stoppedNotices.map(({ operationId, recipient, references }) => [operationId, recipient, references]),
+    [[rejectedId, { participantId: 'participant-root', executionId: 'root', nativeThreadId: 'thread-root' },
+      [{ tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: rejectedId } } }]]])
   assert.equal(saved.length, 1)
 
   assert.equal((await control.execute({ operation: 'resume', operation_id: 'resume-exact-pause', binding: controlBinding,
@@ -1541,6 +1554,177 @@ test('a scientific write drains across a pause and a later refusal preserves the
   assert.equal(nestedRequests, 1)
   assert.equal(nested.success, false)
   assert.equal(JSON.parse(nested.contentItems[0]!.text).status, 'not_confirmed')
+  assert.equal(h.stoppedNotices.length, 1, 'lifecycle shutdown and an already-dispatched error cannot queue another author notice')
+})
+
+test('a queued scientific submission at planned park gives only its original author a readable request', async t => {
+  const h = await harness()
+  const observer = new MissionExecutionObserver({ ...h.config, releaseSha: 'a'.repeat(40) }, { limits: { diskReserveBytes: 0 } })
+  t.after(async () => { await observer.close(); await h.cleanup() })
+  const repo = fileURLToPath(new URL('../../../../../', import.meta.url))
+  const reader = new LocalParticipantObservationReader({ python: 'python3', sourceRoot: repo, runtimeDir: h.directory })
+  await h.add('root', 'mission.role1', 'role1')
+  await h.add('review', 'mission.role1', 'candidate_a1_reviewer', 'independent-review')
+  await h.host.initialize()
+  for (const id of ['root', 'review']) {
+    await (h.host as unknown as { startExecution(e: ParticipantExecutionRecord, recover: boolean): Promise<void> })
+      .startExecution(h.host.lookupExecution(id)!, true)
+  }
+  const sender = (id: string) => ({
+    signal: new AbortController().signal, rootThreadId: 'thread-' + id, callerThreadId: 'thread-' + id,
+    parentThreadId: null, depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null, executionId: id, mode: 'goal',
+  } as GoalEpochOperationContext)
+  const call = { threadId: 'thread-root', turnId: 'turn', callId: 'original-scientific-call', tool: 'rh_mission', namespace: null,
+    arguments: { operation: 'record_context', input: { question: 'Which primes can contribute to the independent local conditions?' } } }
+  const draft = projectNativeObservation({ method: 'item/tool/call', params: call }, { rootThreadId: call.threadId,
+    parentThreadId: null, depth: 0, receiptId: 'original-receipt', receivedAt: new Date().toISOString() }).find(row => row.kind === 'tool')!
+  const position = observer.observe({ ...draft, phase: 'received', caused_by: null }, 'root', true)
+  assert.ok(position)
+  const cut = { pauseId: 'park-selected', argumentsPosition: { ...position, contentKey: draft.contents[0]!.content_key } }
+  const root = h.callbacks.get('root')!
+  const response = await root.onManagedToolParkedBeforeDispatch!(call, sender('root'), cut)
+  const result = JSON.parse(response!.contentItems[0]!.text)
+  assert.equal(result.dispatch_state, 'not_started')
+  assert.equal(h.semanticCalls, 0)
+  assert.deepEqual(h.stoppedNotices[0]!.recipient, { participantId: 'participant-root', executionId: 'root', nativeThreadId: call.threadId })
+  assert.deepEqual(h.stoppedNotices[0]!.references, [result.original_arguments_read])
+  await observer.flush()
+  const { target, incarnation, execution_id, ...read } = result.original_arguments_read.arguments
+  assert.deepEqual(target, { kind: 'participant', id: 'participant-root' })
+  const exact = await reader.read({ selection: { mission_id: 'mission', root_thread_id: call.threadId, epoch_id: execution_id, incarnation },
+    authorizedThreadIds: [call.threadId] }, read)
+  assert.deepEqual(JSON.parse(String((exact.page as JsonObject).text)), call.arguments)
+
+  const review = h.callbacks.get('review')!
+  const formal = { ...call, callId: 'independent-review', threadId: 'thread-review', tool: 'rh_mission_a1_review',
+    arguments: { mode: 'submit', review: 'Private staged review statement' } }
+  const fallback = await review.onManagedToolParkedBeforeDispatch!(formal, sender('review'), { ...cut, argumentsPosition: null })
+  const page = JSON.parse(fallback!.contentItems[0]!.text).original_arguments_read
+  assert.equal(page.tool, 'rh_mission_page')
+  const original = await review.onDynamicToolCall({ ...formal, ...page, callId: 'read-private-page' }, sender('review'))
+  assert.deepEqual(JSON.parse(JSON.parse(original.contentItems[0]!.text).content), { tool: formal.tool, arguments: formal.arguments })
+  assert.equal((await root.onDynamicToolCall({ ...call, ...page, callId: 'read-another-page' }, sender('root'))).success, false)
+  assert.deepEqual(h.stoppedNotices.at(-1)!.recipient, { participantId: 'participant-review', executionId: 'review', nativeThreadId: formal.threadId })
+  assert.equal(JSON.stringify(h.stoppedNotices).includes(formal.arguments.review), false)
+
+  for (const read of [{ tool: 'rh_mission', arguments: { operation: 'retrieve', input: {} } },
+    { tool: 'rh_mission_organization', arguments: { operation: 'read', input: {} } },
+    { tool: 'rh_mission_a1_review', arguments: { mode: 'retrieve' } },
+    { tool: 'rh_mission_calculation', arguments: { action: 'read' } }]) {
+    assert.equal(await root.onManagedToolParkedBeforeDispatch!({ ...call, ...read }, sender('root'), cut), null)
+  }
+  assert.equal(h.stoppedNotices.length, 2)
+  await root.onManagedToolParkedBeforeDispatch!({ ...call, tool: 'rh_mission_organization',
+    callId: 'independent-assignment', arguments: { operation: 'assign_work', input: {} } }, sender('root'), cut)
+  assert.equal(h.stoppedNotices.length, 3)
+  const native = h.host.boundaryForExecution('root')!
+  const park = native.parkManagedParticipant.bind(native)
+  const nativePauseIds: Array<string | undefined> = []
+  native.parkManagedParticipant = async (thread, reason, planned) => {
+    nativePauseIds.push(planned)
+    return park(thread, reason, planned)
+  }
+  h.plannedPauses.add('operator-maintenance')
+  await h.host.pause('operator_stop', 'operator-maintenance')
+  await h.host.pause('operator_stop', 'separate-disposition')
+  await h.host.pause('usage_limited', 'account-restriction')
+  assert.deepEqual(nativePauseIds, ['operator-maintenance', undefined, undefined])
+})
+
+test('a surviving internal helper gets its own Host gate refusal and exact original read', async t => {
+  const h = await harness(async () => { throw new ParticipantAdmissionDeniedError('participant_execution_paused', 'operator-pause') })
+  t.after(h.cleanup)
+  await h.add('root', 'mission.role1', 'role1')
+  await h.store.update(state => { state.executions.root!.nativeCustodyId = 'root-custody' })
+  await h.store.reconcileNativeHelpers({ executionId: 'root', rootNativeThreadId: 'thread-root', rootCustodyId: 'root-custody',
+    members: [{ threadId: 'thread-helper', parentThreadId: 'thread-root', custodyId: 'helper-custody' }] })
+  const context = { signal: new AbortController().signal, rootThreadId: 'thread-root', callerThreadId: 'thread-helper',
+    parentThreadId: 'thread-root', internalHelper: true, depth: 1, turnId: 'helper-turn', status: 'active',
+    grantId: null, assignmentId: null, executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+  const owner = h.host as unknown as { tool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+  const call = { threadId: 'thread-helper', turnId: 'helper-turn', callId: 'helper-original', tool: 'rh_mission', namespace: null,
+    arguments: { operation: 'record_context', input: { subject: 'independent local conditions' } } }
+  const denial = JSON.parse((await owner.tool('root', call, context)).contentItems[0]!.text)
+  assert.equal(denial.error.outcome, 'not_executed')
+  assert.deepEqual(h.stoppedNotices.map(n => n.recipient), [{ participantId: 'participant-root', executionId: 'root', nativeThreadId: 'thread-helper' }])
+  const read = await owner.tool('root', { ...call, ...denial.owner_read, callId: 'read-original' }, context)
+  const original = JSON.parse(read.contentItems[0]!.text).original_request
+  assert.deepEqual(original.arguments, call.arguments)
+  assert.equal(original.native_actor.thread_id, 'thread-helper')
+  assert.equal(h.semanticCalls, 0)
+})
+
+test('a parked outgoing message returns the original idempotent send only to its sender', async t => {
+  const h = await harness()
+  t.after(h.cleanup)
+  await h.add('root', 'mission.role1', 'role1')
+  const owner = h.host as unknown as {
+    parkedSubmission(e: string, call: DynamicToolCall, ctx: GoalEpochOperationContext, event: { pauseId: string; argumentsPosition: null }): Promise<DynamicToolCallResult | null>
+    tool(e: string, call: DynamicToolCall, ctx: GoalEpochOperationContext): Promise<DynamicToolCallResult>
+    toolOwners: ParticipantToolOwners
+  }
+  owner.toolOwners.communicate = async () => assert.fail('Recovery must not send the original to its addressee')
+  const ctx = { signal: new AbortController().signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root',
+    parentThreadId: null, depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null,
+    executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+  const args = { operation: 'send', operation_id: 'bsd-quadratic-genus-fixed-arbitrary-curve-1',
+    target: { kind: 'participant', id: 'participant-investigation' }, body: 'Please check this local restriction.' }
+  const call = { threadId: 'thread-root', turnId: 'turn', callId: 'message-1', tool: 'rh_mission_message', namespace: null, arguments: args }
+  const park = { pauseId: 'operational-park', argumentsPosition: null }
+  const result = await owner.parkedSubmission('root', call, ctx, park)
+  const read = JSON.parse(result!.contentItems[0]!.text).original_arguments_read
+  const original = await owner.tool('root', { ...call, ...read, callId: 'read-my-submitted-message' }, ctx)
+  assert.deepEqual(JSON.parse(JSON.parse(original.contentItems[0]!.text).content), { tool: call.tool, arguments: args })
+  assert.deepEqual(h.stoppedNotices.map(n => n.recipient.nativeThreadId), ['thread-root'])
+  assert.match(h.stoppedNotices[0]!.body, /same message operation_id/)
+  assert.equal(JSON.stringify(h.stoppedNotices).includes(args.body), false)
+  const { operation, ...unchanged } = args
+  assert.ok(await owner.parkedSubmission('root', { ...call, callId: 'mode-envelope', arguments: { mode: operation, ...unchanged } }, ctx, park))
+  for (const message of [{ operation: 'read' }, { mode: 'list' }, { operation: 'read', mode: 'send' }, { operation: 'send', mode: 'read' }]) {
+    assert.equal(await owner.parkedSubmission('root', { ...call, arguments: { ...unchanged, ...message } }, ctx, park), null)
+  }
+  assert.equal(h.stoppedNotices.length, 2)
+})
+
+test('a personal grant request closed before dispatch goes only to its requester and never issues a grant', async t => {
+  let paused = true, grants = 0
+  const h = await harness(async action => {
+    if (paused) throw new ParticipantAdmissionDeniedError('participant_execution_paused', 'operational-park')
+    return action()
+  })
+  t.after(h.cleanup)
+  await h.add('root', 'mission.role1', 'role1')
+  await h.add('review', 'mission.role1', 'candidate_a1_reviewer', 'assignment-review')
+  const owner = h.host as unknown as {
+    parkedSubmission(e: string, call: DynamicToolCall, ctx: GoalEpochOperationContext, event: { pauseId: string; argumentsPosition: null }): Promise<DynamicToolCallResult | null>
+    tool(e: string, call: DynamicToolCall, ctx: GoalEpochOperationContext): Promise<DynamicToolCallResult>
+    toolOwners: ParticipantToolOwners
+  }
+  owner.toolOwners.formal = async () => { grants++; throw new ParticipantAdmissionDeniedError('participant_execution_paused', 'operational-park') }
+  const principal = (id: string) => ({ rootThreadId: 'thread-' + id, callerThreadId: 'thread-' + id, signal: new AbortController().signal,
+    parentThreadId: null, depth: 0, turnId: 'grant-turn', status: 'root', grantId: null,
+    assignmentId: null, executionId: id, mode: 'goal' } as GoalEpochOperationContext)
+  const call = { threadId: 'thread-root', turnId: 'grant-turn', callId: 'request-grant', tool: 'rh_mission_formal_grant',
+    namespace: null, arguments: { participant_id: 'participant-review', assignment_revision: 1 } }
+  const park = { pauseId: 'operational-park', argumentsPosition: null }
+  await owner.parkedSubmission('root', call, principal('root'), park)
+  const reviewer = { ...call, callId: 'own-grant', threadId: 'thread-review' }
+  await owner.parkedSubmission('review', reviewer, principal('review'), park)
+  assert.equal(await owner.parkedSubmission('review', { ...reviewer, arguments: { ...call.arguments, participant_id: 'another-reviewer' } },
+    principal('review'), park), null)
+  assert.deepEqual(h.stoppedNotices.map(n => n.recipient.nativeThreadId), ['thread-root', 'thread-review'])
+  const denied = await owner.tool('root', { ...call, callId: 'arrived-at-host' }, principal('root'))
+  const refusal = JSON.parse(denied.contentItems[0]!.text)
+  assert.equal(refusal.error.outcome, 'not_executed')
+  const original = await owner.tool('root', { ...call, ...refusal.owner_read, callId: 'read-my-refusal' }, principal('root'))
+  assert.deepEqual(JSON.parse(original.contentItems[0]!.text).original_request, { tool: call.tool, arguments: call.arguments })
+  assert.equal(h.stoppedNotices.at(-1)!.recipient.participantId, 'participant-root')
+  assert.equal(grants, 0)
+  paused = false
+  const ambiguous = await owner.tool('root', { ...call, callId: 'already-dispatched' }, principal('root'))
+  assert.equal(JSON.parse(ambiguous.contentItems[0]!.text).status, 'not_confirmed')
+  assert.equal(grants, 1)
+  assert.equal(h.stoppedNotices.length, 3)
 })
 
 test('a lost scientific reply retains the original operation and never repeats its effect', async () => {

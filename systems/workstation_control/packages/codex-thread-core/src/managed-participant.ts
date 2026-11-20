@@ -28,6 +28,8 @@ export type ManagedParticipantPreparedInput = Readonly<{
 }>
 export type ManagedParticipantInputOptions = Readonly<{
   prepared?: ManagedParticipantInputLocator
+  /** Use only the held canonical history path for this delivery, including on a root thread. */
+  requireHeld?: true
   /** Must return only after the actual delivery owner durably retains this locator. */
   onPrepared?: (locator: ManagedParticipantInputLocator) => Promise<void>
 }>
@@ -348,7 +350,7 @@ export interface CodexManagedParticipantBoundary {
   listManagedCommands(threadId: string, request: ManagedParticipantCommandPageRequest, signal?: AbortSignal): Promise<ManagedParticipantCommandPage>
   controlManagedCommand(threadId: string, operation: ManagedParticipantCommandOperation): Promise<ManagedParticipantCommandOutcome>
   controlManagedCodeMode(threadId: string, operation: ManagedParticipantCodeModeOperation): Promise<ManagedParticipantCodeModeOutcome>
-  parkManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited'): Promise<ManagedParticipantParking>
+  parkManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited', plannedPauseId?: string): Promise<ManagedParticipantParking>
   suspendManagedParticipant(threadId: string, reason: 'operator_stop' | 'usage_limited'): Promise<GoalEpochStopResult>
   retireManagedParticipant(threadId: string, options?: Readonly<{ interrupt?: boolean }>): Promise<ManagedParticipantRetirement>
 }
