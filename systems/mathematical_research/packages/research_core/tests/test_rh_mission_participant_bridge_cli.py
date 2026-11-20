@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import sys
+import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -263,6 +265,55 @@ class ParticipantBridgeCliTests(unittest.TestCase):
                 _parse("execute_participant_semantic_operation", {
                     "request": request, "binding": PARTICIPANT,
                 })
+
+    def test_semantic_shape_rejection_marks_only_an_undispatched_request(self):
+        action = "execute_participant_semantic_operation"
+        project_id, mission_id = TOOL.BSD_PROJECT_ID, TOOL.BSD_MISSION_ID
+        kinds = ("candidate", "evidence", "candidate", "candidate", "evidence", "evidence", "evidence")
+        material = [
+            {"id": f"{kind}:source-{number}", "revision": 1, "why": f"Source {number} grounds this estimate."}
+            for number, kind in enumerate(kinds)
+        ]
+        context = {"context_id": "context:active-question", "subject": "A research question",
+                   "question": "Which estimates apply?", "material": material,
+                   "known_omissions": ["The general case is open."],
+                   "restricted_uses": ["The estimate applies to this family."]}
+        location = "$.input.material[0].revision"
+        code = "mission_operation_request_invalid"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def invoke(request, name):
+                envelope = _envelope(action, {"binding": PARTICIPANT, "request": request,
+                                              "operation_id": f"operation.{name}"})
+                envelope["binding"] = {"project_id": project_id, "mission_id": mission_id}
+                source, response = root / f"{name}.request.json", root / f"{name}.response.json"
+                source.write_text(json.dumps(envelope), encoding="utf-8")
+                self.assertEqual(TOOL.main(["host-bridge", "--workspace-root", str(root / "workspace"),
+                                            "--project-id", project_id, "--mission-id", mission_id,
+                                            "--request", str(source), "--response", str(response),
+                                            "--format", "json"]), 1)
+                error, = json.loads(response.read_text(encoding="utf-8"))["errors"]
+                return error
+
+            with patch.object(TOOL.MissionInterface, "open") as opened:
+                rejected = invoke(_semantic_request("record_context", context), "invalid")
+                opened.assert_not_called()
+                self.assertEqual((rejected["code"], rejected["location"], rejected["dispatch_state"]),
+                                 (code, location, "not_started"))
+                refused = invoke(_semantic_request("unknown"), "unknown")
+                opened.assert_not_called()
+                self.assertEqual(refused["code"], "mission_operation_not_allowed")
+                self.assertNotIn("dispatch_state", refused)
+
+                for source in material:
+                    del source["revision"]
+                method = opened.return_value.execute_participant_semantic_operation
+                method.side_effect = TOOL.MissionOperationContractError(code, location, rejected["message"])
+                downstream = invoke(_semantic_request("record_context", context), "dispatched")
+                method.assert_called_once()
+                self.assertEqual(downstream, {k: v for k, v in rejected.items() if k != "dispatch_state"})
 
     def test_query_signing_context_stays_closed_and_outside_scientific_request(self):
         payload = {

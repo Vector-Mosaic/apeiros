@@ -16,7 +16,7 @@ import type { MissionHostConfig } from './config.js'
 import type { MissionExecutionObserver } from './execution-observer.js'
 import type { JsonObject, ParticipantBinding, ParticipantMissionOwnerBridge } from './mission-bridge.js'
 import { MissionBridgeError } from './mission-bridge.js'
-import { missionLaunchContract, modelMissionCall, modelMissionUsage, participantRequestCorrection, participantResearchReadCorrection, requireMissionHostSnapshot } from './mission-host.js'
+import { missionLaunchContract, modelMissionCall, modelMissionUsage, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { participantMessageId, type ParticipantInputOpportunity } from './participant-communications.js'
 import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1ScientificSource } from './participant-a1-archive.js'
@@ -1507,14 +1507,17 @@ export class ParticipantMissionHost {
         ? researchPageImages(output) : { metadata: output, images: [] }
       return { success, contentItems: [{ type: 'inputText', text: JSON.stringify(await this.pages.begin(delivery.metadata, recipient, originalId)) }, ...delivery.images] }
     } catch (error) {
-      // A read has no mutating original outcome to recover. An admitted effect
-      // still requires its original owner result; a caught error proves neither
-      // commit nor noncommit. Preserve the actual recovery tool and operands.
-      const response: JsonObject = readOnly
-        ? { status: 'read_failed', operation_id: originalId, error: wireError(error),
-            meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }
-        : { status: 'not_confirmed', operation_id: originalId, error: wireError(error),
-            ...originalEffectRecovery(call.tool, messageRequest, binding, originalId) }
+      let response: JsonObject
+      if (readOnly) {
+        response = { status: 'read_failed', operation_id: originalId, error: wireError(error),
+          meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }
+      } else if (call.tool === 'rh_mission' && admittedRequestDigest !== null && !responseRecorded && participantShapeRejectedBeforeDispatch(error)) {
+        response = { status: 'rejected', operation_id: originalId, error: { code: 'mission_operation_request_invalid', outcome: 'not_executed' },
+          meaning: 'Core rejected the input before running the scientific operation. Correct the request and submit it again.' }
+      } else {
+        response = { status: 'not_confirmed', operation_id: originalId, error: wireError(error),
+          ...originalEffectRecovery(call.tool, messageRequest, binding, originalId) }
+      }
       const correction = call.tool === 'rh_mission' ? participantRequestCorrection(error, argumentsObject, this.missionProjection(execution.role)) : null
       if (correction) response.correction = correction
       if (call.tool === 'rh_mission_research_read') {

@@ -1473,7 +1473,7 @@ test('participant scientific usage serves exact owner guides without dispatching
   } finally { controller.abort(); await running?.catch(() => undefined); await h.cleanup() }
 })
 
-test('participant shape failures identify published fields and preserve original effect recovery', async t => {
+test('participant shape failures distinguish verified pre-dispatch rejection from uncertain effects', async t => {
   const h = await harness()
   t.after(() => h.cleanup())
   await h.add('root', 'mission.role1', 'role1')
@@ -1482,6 +1482,12 @@ test('participant shape failures identify published fields and preserve original
     capture_scopes: { type: 'array', items: { type: 'object', required: ['coverage'] } },
     limitations: { type: 'array' },
   } }] }
+  h.config.missionModelProjection.operationGuides.record_context!.input_schema = {
+    type: 'object', properties: { material: { type: 'array', items: {
+      type: 'object', additionalProperties: false, properties: { id: { type: 'string' }, why: { type: 'string' } },
+    } } },
+  }
+  const originalSemantic = h.bridge.executeParticipantSemanticOperation.bind(h.bridge)
   let location = '$.input.capture_scopes[0]'
   h.bridge.executeParticipantSemanticOperation = async () => {
     throw new MissionBridgeError('private provider detail', 1, [{ code: 'mission_operation_request_invalid',
@@ -1512,6 +1518,40 @@ test('participant shape failures identify published fields and preserve original
   const hidden = await call('rh_mission', 'unknown-field', args)
   assert.doesNotMatch(hidden.contentItems[0]!.text, /private/)
   assert.equal(JSON.parse(hidden.contentItems[0]!.text).correction.enclosing_location, '$.input')
+
+  const material = { id: 'evidence:rank-calculation', why: 'It certifies the lower bound.' }
+  const note = { operation: 'record_context', input: { material: [{ ...material, revision: 1 }] } }
+  const issue = { code: 'mission_operation_request_invalid', dispatch_state: 'not_started',
+    location: '$.input.material[0].revision', message: 'private raw owner message' }
+  const command = { action: 'execute_participant_semantic_operation' }
+  const shapeFailure = new MissionBridgeError('private owner details', 1, [issue], null, undefined, command)
+  let failure = shapeFailure
+  h.bridge.executeParticipantSemanticOperation = async () => { throw failure }
+  const rejected = await call('rh_mission', 'invalid-context', note)
+  const body = JSON.parse(rejected.contentItems[0]!.text)
+  assert.equal(rejected.success, false)
+  assert.equal(body.status, 'rejected')
+  assert.deepEqual(body.error, { code: 'mission_operation_request_invalid', outcome: 'not_executed' })
+  assert.equal(body.correction.enclosing_location, '$.input.material[0]')
+  assert.deepEqual(body.correction.allowed_fields, ['id', 'why'])
+  assert.equal(body.owner_read, undefined)
+  assert.doesNotMatch(rejected.contentItems[0]!.text, /private/)
+  assert.deepEqual(await call('rh_mission', 'invalid-context', note), rejected)
+
+  for (const [name, uncertain] of [
+    ['interrupted', new MissionBridgeError('signal', null, [issue], 'SIGTERM', undefined, command)],
+    ['mixed', new MissionBridgeError('mixed results', 1, [issue, { code: 'another_error' }], null, undefined, command)],
+    ['other-action', new MissionBridgeError('another action', 1, [issue], null, undefined, { action: 'read_organization' })],
+    ['missing-response', new MissionBridgeError('missing owner reply', 1, [], null, undefined, command)],
+  ] as const) {
+    failure = uncertain
+    const ambiguous = JSON.parse((await call('rh_mission', name, note)).contentItems[0]!.text)
+    assert.equal(ambiguous.status, 'not_confirmed', name)
+    assert.equal(ambiguous.error.outcome, 'unresolved', name)
+    assert.equal(ambiguous.owner_read.arguments.input.operation_id, ambiguous.operation_id, name)
+  }
+  h.bridge.executeParticipantSemanticOperation = originalSemantic
+  assert.equal((await call('rh_mission', 'corrected-context', { ...note, input: { material: [material] } })).success, true)
 })
 
 test('message selectors deliver one real correspondence and classify mode reads without mutating receipts', async t => {

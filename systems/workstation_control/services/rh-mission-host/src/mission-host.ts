@@ -1732,6 +1732,14 @@ function schemaBranches(schema: unknown): JsonObject[] {
   return [schema, ...branches]
 }
 
+export function participantShapeRejectedBeforeDispatch(error: unknown): boolean {
+  if (!(error instanceof MissionBridgeError) || error.exitCode !== 1 || error.terminationSignal !== null ||
+      error.processDiagnostic.responseError !== null || error.commandDiagnostic?.action !== 'execute_participant_semantic_operation' ||
+      error.ownerErrors.length !== 1) return false
+  const [issue] = error.ownerErrors
+  return isRecord(issue) && issue.code === 'mission_operation_request_invalid' && issue.dispatch_state === 'not_started'
+}
+
 /** Only the installed participant guide supplies field names and constraints.
  * An owner error's message, arbitrary object keys and process diagnostics can
  * contain private material. None of them are needed to correct a request. */
@@ -1802,7 +1810,12 @@ function projectedFieldCorrection(
       correction.allowed_fields = [...new Set(properties.flatMap(fields => Object.keys(fields)))]
     }
   }
-  if (location !== issueLocation) return { ...correction, enclosing_location: location }
+  if (location !== issueLocation) {
+    if (!readMenu && schemas.length === 1 && schemas[0]?.additionalProperties === false && isRecord(schemas[0].properties)) {
+      correction.allowed_fields = Object.keys(schemas[0].properties)
+    }
+    return { ...correction, enclosing_location: location }
+  }
   const fields = ['type', 'enum', 'const', 'pattern', 'description', 'required', 'minimum', 'minLength', 'minItems', 'maxItems', 'uniqueItems', 'minProperties']
   const constraints = new Map<string, JsonObject>()
   for (const schema of schemas) {

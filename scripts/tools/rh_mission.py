@@ -4541,6 +4541,10 @@ _PARTICIPANT_BRIDGE_ACTIONS = frozenset({
 })
 
 
+class _UndispatchedParticipantRequest(MissionOperationContractError):
+    """The participant semantic request failed shape validation before owner dispatch."""
+
+
 def _validate_recovery_source_cut(value: Any) -> Mapping[str, Any]:
     cut = _require_closed_mapping(
         value, {"project_commit", "root_digest", "canonical_authority_digest", "source_root_identity"},
@@ -4661,7 +4665,13 @@ def _validate_participant_bridge_payload(
     elif action == "execute_participant_semantic_operation":
         if "operation_id" in payload:
             _require_host_text(payload["operation_id"], location="payload.operation_id")
-        payload["request"] = deep_thaw(validate_semantic_request(payload["request"]))
+        try:
+            validated_request = validate_semantic_request(payload["request"])
+        except MissionOperationContractError as exc:
+            if exc.code != "mission_operation_request_invalid":
+                raise
+            raise _UndispatchedParticipantRequest(exc.code, exc.location, exc.message) from exc
+        payload["request"] = deep_thaw(validated_request)
         if payload["request"]["operation"] == "checkpoint":
             raise MissionInterfaceError(
                 "mission_host_bridge_request_invalid",
@@ -5956,6 +5966,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "code": exc.code,
                     "message": str(exc),
                     "location": getattr(exc, "location", None),
+                    **({"dispatch_state": "not_started"} if isinstance(exc, _UndispatchedParticipantRequest) else {}),
                     "missing_owner_primitives": list(
                         getattr(exc, "missing_owner_primitives", ())
                     ),
