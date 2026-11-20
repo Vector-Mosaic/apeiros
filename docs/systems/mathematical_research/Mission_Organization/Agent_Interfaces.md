@@ -730,6 +730,15 @@ can still reach a holder. Role1 checks the current assignments, commissions
 independent review and starts private manuscript work for the exact revision.
 Each formal participant retains responsibility for their own disposition.
 
+When a formal participant calls before receiving its personal grant, the Host
+reports that it stopped the call before dispatch. The assigned participant can
+resolve its own grant with `rh_mission_formal_grant` using its participant ID
+and current assignment revision. For a rejected submission, the original
+operation read returns its exact contents. After receiving the grant, the
+participant checks the current Case or A1 and decides whether to submit anew.
+If the reply was lost after dispatch, recover the original operation before
+considering another submission.
+
 Formal authority remains attached to the exact case, authenticated actor,
 assignment, target and eligibility that grant it. A successor does not inherit
 the predecessor's reviewer or admitter identity. Preserved analysis remains

@@ -169,15 +169,16 @@ function participantFailureLocations(error: unknown): JsonObject[] {
   } catch { return [] }
 }
 
-function originalOperationRead(originalId: string): JsonObject {
+export function originalOperationRead(originalId: string): JsonObject {
   return { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: originalId } } }
 }
 
 function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
   const error = original.response?.error as JsonObject | undefined
-  return (original.request as JsonObject | null)?.tool === 'rh_mission'
-    && original.success === false && original.response?.status === 'rejected' && error?.outcome === 'not_executed'
-    && (error.code === 'participant_execution_paused' || error.code === 'participant_control_admission_closed')
+  if (original.success !== false || original.response?.status !== 'rejected' || error?.outcome !== 'not_executed') return false
+  const tool = (original.request as JsonObject | null)?.tool
+  if (tool === 'rh_mission_a1_review' || tool === 'rh_mission_admission') return error.code === 'participant_runtime_formal_grant_required'
+  return tool === 'rh_mission' && (error.code === 'participant_execution_paused' || error.code === 'participant_control_admission_closed')
 }
 
 function originalEffectRecovery(tool: string, request: JsonObject, binding: ParticipantBinding, originalId: string): JsonObject {

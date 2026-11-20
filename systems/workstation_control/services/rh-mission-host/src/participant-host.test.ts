@@ -506,6 +506,74 @@ test('calculation output listing corrects a thread selector and keeps root and h
   assert.equal(collections, 1)
 })
 
+test('formal submission before its personal grant is recoverable; a lost reply after dispatch stays uncertain', async t => {
+  const h = await harness()
+  let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | undefined
+  t.after(async () => { try { await runtime?.close() } finally { await h.cleanup() } })
+  await h.add('admitter', 'mission.role1', 'admitter', 'mixed-moment')
+  const principal = { participantId: 'participant-admitter', executionId: 'admitter', nativeThreadId: 'thread-admitter' }
+  const context = { signal: new AbortController().signal, rootThreadId: principal.nativeThreadId, callerThreadId: principal.nativeThreadId,
+    parentThreadId: null, depth: 0, turnId: 'turn', status: 'active', grantId: null, assignmentId: 'mixed-moment',
+    executionId: principal.executionId, mode: 'goal' } as GoalEpochOperationContext
+  const grant = { participant_binding: { participant_id: principal.participantId, execution_id: principal.executionId,
+    native_thread_id: principal.nativeThreadId }, assignment: { revision: 1 } }
+  const formalRequest = { mode: 'submit', disposition: 'authorize_exact_delta', decision_basis: 'Exact fixed-triple statement.',
+    limitations: ['Fixed triple only.'], non_inferences: ['No simultaneous bound over all triples.'] }
+  const committed: string[] = []
+  h.bridge.issueParticipantFormalGrant = async (request, caller) => {
+    assert.deepEqual(request, { participant_id: principal.participantId, assignment_revision: 1 })
+    assert.deepEqual(caller, principal)
+    return grant
+  }
+  h.bridge.executeParticipantFormal = async (request, actualGrant, caller, _signal, id) => {
+    assert.deepEqual(request, formalRequest)
+    assert.deepEqual(actualGrant, grant)
+    assert.deepEqual(caller, principal)
+    committed.push(id!)
+    throw new Error('private detail from lost reply')
+  }
+  h.bridge.originalParticipantOperation = async id => {
+    assert.deepEqual(committed, [id])
+    return { state: 'effects_recorded', operation_id: id, effects: [{ command_id: 'formal-decision' }] }
+  }
+  const config = { ...h.config, pythonPath: 'python3', codexHome: h.directory, missionWorkspaceRoot: h.directory, releaseSha: 'a'.repeat(40) }
+  runtime = await createParticipantRuntime(config, h.bridge, { create: () => { throw new Error('No native launch needed') } })
+  const owner = runtime.host as unknown as { tool(id: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+  const call = async (callId: string, tool: string, args: JsonObject) => {
+    const response = await owner.tool(principal.executionId, { callId, tool, threadId: principal.nativeThreadId, turnId: 'turn',
+      namespace: null, arguments: args }, context)
+    return { success: response.success, body: JSON.parse(response.contentItems[0]!.text) }
+  }
+  const usage = await call('usage', 'rh_mission_admission', { mode: 'usage' })
+  assert.equal(usage.body.status, 'read_failed')
+  assert.equal(usage.body.error.code, 'participant_runtime_formal_grant_required')
+  assert.equal(usage.body.owner_read, undefined)
+  const rejected = await call('early-submit', 'rh_mission_admission', formalRequest)
+  assert.equal(rejected.success, false)
+  assert.equal(rejected.body.status, 'rejected')
+  assert.deepEqual(rejected.body.error, { code: 'participant_runtime_formal_grant_required', outcome: 'not_executed' })
+  assert.equal(rejected.body.participant_id, principal.participantId)
+  assert.equal(rejected.body.assignment_id, 'mixed-moment')
+  assert.match(rejected.body.meaning, /rh_mission_formal_grant/)
+  const recovered = await call('recover-rejected', rejected.body.owner_read.tool, rejected.body.owner_read.arguments)
+  assert.deepEqual(recovered.body.original_request, { tool: 'rh_mission_admission', arguments: formalRequest })
+  assert.deepEqual(recovered.body.original_response, rejected.body)
+  assert.deepEqual(committed, [])
+
+  assert.equal((await call('grant', 'rh_mission_formal_grant', { participant_id: principal.participantId, assignment_revision: 1 })).success, true)
+  assert.deepEqual(await call('early-submit', 'rh_mission_admission', formalRequest), rejected)
+  const uncertain = await call('new-submit', 'rh_mission_admission', formalRequest)
+  assert.equal(uncertain.success, false)
+  assert.equal(uncertain.body.status, 'not_confirmed')
+  assert.equal(uncertain.body.error.outcome, 'unresolved')
+  assert.deepEqual(committed, [uncertain.body.operation_id])
+  const checked = await call('recover-dispatched', uncertain.body.owner_read.tool, uncertain.body.owner_read.arguments)
+  assert.equal(checked.body.state, 'effects_recorded')
+  assert.deepEqual(checked.body.effects, [{ command_id: 'formal-decision' }])
+  assert.deepEqual(await call('new-submit', 'rh_mission_admission', formalRequest), uncertain)
+  assert.equal(committed.length, 1)
+})
+
 test('organic helper contributions use current parent authority and retain the actual native actor', async () => {
   const h = await harness()
   try {
