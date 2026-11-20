@@ -19,6 +19,7 @@ import { MissionBridgeError } from './mission-bridge.js'
 import { missionLaunchContract, modelMissionCall, modelMissionUsage, participantRequestCorrection, participantResearchReadCorrection, participantShapeRejectedBeforeDispatch, requireMissionHostSnapshot } from './mission-host.js'
 import { openingMissionHandle, planOpeningDelivery } from './opening-delivery.js'
 import { participantMessageId, type ParticipantInputOpportunity } from './participant-communications.js'
+import { ParticipantAdmissionDeniedError } from './participant-control.js'
 import { ParticipantA1Archive, a1ArchiveIntent, type A1ArchiveInputs, type A1ScientificSource } from './participant-a1-archive.js'
 import { role1ProofNotices, type Role1ProofNotice } from './participant-proof-attention.js'
 import { ParticipantInstructionBindingError, effectiveParticipantInstructions, resolveParticipantInstructions } from './participant-instructions.js'
@@ -168,12 +169,23 @@ function participantFailureLocations(error: unknown): JsonObject[] {
   } catch { return [] }
 }
 
+function originalOperationRead(originalId: string): JsonObject {
+  return { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: originalId } } }
+}
+
+function retainedAdmissionDenial(original: ParticipantOperationState): boolean {
+  const error = original.response?.error as JsonObject | undefined
+  return (original.request as JsonObject | null)?.tool === 'rh_mission'
+    && original.success === false && original.response?.status === 'rejected' && error?.outcome === 'not_executed'
+    && (error.code === 'participant_execution_paused' || error.code === 'participant_control_admission_closed')
+}
+
 function originalEffectRecovery(tool: string, request: JsonObject, binding: ParticipantBinding, originalId: string): JsonObject {
   if (tool === 'rh_mission_message' && request.operation === 'send' && typeof request.operation_id === 'string') {
     return { owner_read: { tool: 'rh_mission_message', arguments: { operation: 'read', message_id: participantMessageId(binding, request.operation_id) } },
       meaning: 'Read the original correspondence and compare its contents and delivery state. If a send is still warranted, replay the same message operation_id, target and content; the communication owner deduplicates exact replays.' }
   }
-  return { owner_read: { tool: 'rh_mission_organization', arguments: { operation: 'original_operation', input: { operation_id: originalId } } },
+  return { owner_read: originalOperationRead(originalId),
     meaning: 'Recover the exact original owner operation before repeating an effect. This response is not proof of noncommit.' }
 }
 
@@ -1384,6 +1396,7 @@ export class ParticipantMissionHost {
     let output: JsonObject
     let admittedRequestDigest: string | null = null
     let responseRecorded = false
+    let scientificDispatchStarted = false
     try {
       if (execution.role === 'closeout') {
         const allowed = ['rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_research_read'].includes(call.tool)
@@ -1457,7 +1470,9 @@ export class ParticipantMissionHost {
             } else own = await this.operations.read(requestedId, binding)
           }
           catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-          if (own?.state === 'completed' && own.success !== false) output = { operation_id: requestedId, status: 'completed', original_response: own.response, original_success: own.success,
+          const originalDenied = own !== null && retainedAdmissionDenial(own)
+          if (own?.state === 'completed' && (own.success !== false || originalDenied)) output = { operation_id: requestedId, status: 'completed', original_response: own.response, original_success: own.success,
+            ...(originalDenied ? { original_request: own.request } : {}),
             custody_reference: { reference: `participant-operation:${own.binding.executionId}#${requestedId}`, identity: `sha256:${own.requestDigest}` } }
           else {
             const original = await this.bridge.originalParticipantOperation(requestedId, binding, context.signal)
@@ -1491,7 +1506,10 @@ export class ParticipantMissionHost {
         } else {
           const request = { schema_version: 'mathematical_research.mission_semantic_request.v1', ...raw }
           const read = raw.operation === 'orient' || raw.operation === 'retrieve'
-          const action = () => this.bridge.executeParticipantSemanticOperation(request, binding, context.signal, { cursor_mac_key: this.state.snapshot().queryCursorKey }, undefined, undefined, originalId)
+          const action = () => {
+            scientificDispatchStarted = true
+            return this.bridge.executeParticipantSemanticOperation(request, binding, context.signal, { cursor_mac_key: this.state.snapshot().queryCursorKey }, undefined, undefined, originalId)
+          }
           output = read ? await action() : await this.requireControl().admit(action)
         }
       } else {
@@ -1511,6 +1529,11 @@ export class ParticipantMissionHost {
       if (readOnly) {
         response = { status: 'read_failed', operation_id: originalId, error: wireError(error),
           meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }
+      } else if (call.tool === 'rh_mission' && admittedRequestDigest !== null && !responseRecorded && !scientificDispatchStarted
+          && error instanceof ParticipantAdmissionDeniedError) {
+        response = { status: 'rejected', operation_id: originalId, error: { code: error.code, outcome: 'not_executed' },
+          owner_read: originalOperationRead(originalId),
+          meaning: 'The Host closed admission before dispatching this write. Read the original submission with owner_read. Once research resumes, submit it as a new call if it still applies.' }
       } else if (call.tool === 'rh_mission' && admittedRequestDigest !== null && !responseRecorded && participantShapeRejectedBeforeDispatch(error)) {
         response = { status: 'rejected', operation_id: originalId, error: { code: 'mission_operation_request_invalid', outcome: 'not_executed' },
           meaning: 'Core rejected the input before running the scientific operation. Correct the request and submit it again.' }

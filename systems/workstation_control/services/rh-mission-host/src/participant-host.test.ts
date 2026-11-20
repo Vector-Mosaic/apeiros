@@ -19,7 +19,7 @@ import { ParticipantStateStore, participantRequestBindingMetadata, type Particip
 import { ParticipantOperationCustody, ParticipantResultCustody, PARTICIPANT_RESULT_PAGE_BYTES } from './participant-results.js'
 import { ParticipantCommunications, ParticipantRecordDirectory, participantDigest,
   type ParticipantCommunication, type ParticipantCommunicationOwners } from './participant-communications.js'
-import { ParticipantControl } from './participant-control.js'
+import { ParticipantAdmissionDeniedError, ParticipantControl } from './participant-control.js'
 import { effectiveParticipantInstructions, participantInstructionLayout, resolveParticipantInstructions } from './participant-instructions.js'
 import { effectiveParticipantModelRequest } from './participant-model-policy.js'
 import { planOpeningDelivery } from './opening-delivery.js'
@@ -1254,6 +1254,123 @@ test('an executive with a partial post-resume read becomes running on a fresh re
     assert.deepEqual(h.nativeRequests.filter(call => call.request.executionId === 'executive').map(call => call.operation), original)
     assert.equal(h.calls.filter(call => call.execution === 'executive' && call.operation === 'activate').length, 1)
   } finally { controller.abort(); await running?.catch(() => undefined); await h.host.close(); await h.cleanup() }
+})
+
+test('a scientific write drains across a pause and a later refusal preserves the exact unexecuted request', async t => {
+  let control!: ParticipantControl
+  let admissionOpen = true
+  const h = await harness(action => control.admit(action), action => control.settle(action))
+  const originalCoreRead = h.bridge.originalParticipantOperation
+  const controlBinding = { mission_id: 'mission', release_sha: 'a'.repeat(40), workspace_root: h.directory }
+  const events: string[] = []
+  control = new ParticipantControl({ directory: path.join(h.directory, 'control'), binding: controlBinding,
+    accountBinding: 'fixture-account', owners: {
+      canReleaseAdmission: () => admissionOpen,
+      stop: async pause => {
+        events.push('stop')
+        // Keep the native callback attached to exercise a call arriving after the real admission fence.
+        if (pause.operation_id !== 'park-native-at-test-end') return { state: 'completed', result: {} }
+        const result = await h.host.pause('operator_stop', pause.operation_id)
+        return { state: result.status === 'stopped' ? 'completed' : 'pending', result }
+      },
+      prepareResume: async () => ({ ready: true, result: {} }),
+      prepareRecoverySource: async () => { throw new Error('unexpected recovery source') },
+      reconcileOperation: async () => { throw new Error('unexpected reconciliation') },
+      readCapacity: async () => { throw new Error('unexpected capacity read') },
+      readAllowance: async () => { throw new Error('unexpected allowance read') },
+    } })
+  let finishFirst!: () => void
+  const firstWrite = new Promise<void>(resolve => { finishFirst = resolve })
+  t.after(async () => {
+    finishFirst()
+    admissionOpen = true
+    h.bridge.originalParticipantOperation = originalCoreRead
+    try {
+      const parked = await control.execute({ operation: 'pause', operation_id: 'park-native-at-test-end',
+        binding: controlBinding, input: { reason: 'operator', detail: 'Park the fixture native participant.' } })
+      assert.equal(parked.state, 'completed', JSON.stringify(parked.result))
+      await h.host.close()
+    } finally { await control.close(); await h.cleanup() }
+  })
+  await h.add('root', 'mission.role1', 'role1')
+  await h.host.initialize()
+  const runtime = h.host as unknown as { startExecution(record: ParticipantExecutionRecord, recovery: boolean): Promise<void> }
+  await runtime.startExecution(h.host.lookupExecution('root')!, true)
+  const callback = h.callbacks.get('root')!
+  const context = { signal: new AbortController().signal, rootThreadId: 'thread-root', callerThreadId: 'thread-root',
+    parentThreadId: null, depth: 0, turnId: 'turn', status: 'root', grantId: null, assignmentId: null,
+    executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+  const write = (callId: string, subject: string) => ({
+    threadId: 'thread-root', turnId: 'turn', callId, namespace: null, tool: 'rh_mission',
+    arguments: { operation: 'record_context', input: { context_id: 'context:' + subject, subject,
+      question: 'Do the certified bounds on these two ranks overlap?',
+      material: [{ id: 'mission:mission', why: 'The exact rank equality being investigated.' }],
+      known_omissions: ['The upper bound for the analytic rank still needs independent certification.'] } },
+  })
+  const saved: string[] = []
+  h.bridge.executeParticipantSemanticOperation = async (_request, _binding, _signal, _query, _options, _actor, operationId) => {
+    assert.ok(operationId)
+    saved.push(operationId)
+    if (saved.length === 1) await firstWrite
+    events.push('saved')
+    return { status: 'completed', error: null, result: { saved: true } }
+  }
+  h.bridge.originalParticipantOperation = async () => { assert.fail('An exact Host refusal is recoverable without Core') }
+  const first = write('accepted-before-pause', 'first-curve')
+  const admitted = callback.onDynamicToolCall(first, context)
+  await h.waitFor(() => saved.length === 1)
+  const pause = control.execute({ operation: 'pause', operation_id: 'pause-before-next-write', binding: controlBinding,
+    input: { reason: 'operator', detail: 'Pause before the next scientific write.' } })
+  finishFirst()
+  assert.equal((await admitted).success, true)
+  assert.equal((await pause).state, 'completed')
+  assert.deepEqual(events, ['saved', 'stop'])
+  assert.equal((await callback.onDynamicToolCall(first, context)).success, true)
+  const verifyRefusal = async (attempt: ReturnType<typeof write>, code: string) => {
+    const denied = await callback.onDynamicToolCall(attempt, context)
+    const response = JSON.parse(denied.contentItems[0]!.text)
+    assert.equal(denied.success, false)
+    assert.equal(response.status, 'rejected')
+    assert.deepEqual(response.error, { code, outcome: 'not_executed' })
+    const operationId = response.operation_id
+    assert.equal(typeof operationId, 'string')
+    assert.deepEqual(response.owner_read, { tool: 'rh_mission_organization',
+      arguments: { operation: 'original_operation', input: { operation_id: operationId } } })
+    const read = await callback.onDynamicToolCall({ ...attempt, callId: 'read-' + attempt.callId,
+      ...response.owner_read }, context)
+    assert.equal(read.success, true)
+    const original = JSON.parse(read.contentItems[0]!.text)
+    assert.deepEqual(original.original_request, { tool: attempt.tool, arguments: attempt.arguments })
+    assert.deepEqual(original.original_response, response)
+    assert.equal(original.original_success, false)
+    assert.deepEqual(await callback.onDynamicToolCall(attempt, context), denied)
+    return operationId
+  }
+  const second = write('closed-by-pause', 'second-curve')
+  const rejectedId = await verifyRefusal(second, 'participant_execution_paused')
+  assert.equal(saved.length, 1)
+
+  assert.equal((await control.execute({ operation: 'resume', operation_id: 'resume-exact-pause', binding: controlBinding,
+    input: { pause_operation_ids: ['pause-before-next-write'] } })).state, 'completed')
+  assert.equal((await callback.onDynamicToolCall(second, context)).success, false)
+  const retried = await callback.onDynamicToolCall({ ...second, callId: 'fresh-after-resume' }, context)
+  assert.equal(retried.success, true)
+  admissionOpen = false
+  await verifyRefusal(write('closed-by-lifecycle', 'third-curve'), 'participant_control_admission_closed')
+  assert.equal(saved.length, 2)
+  assert.equal(new Set(saved).size, 2)
+  assert.equal(saved.includes(rejectedId), false)
+
+  admissionOpen = true
+  let nestedRequests = 0
+  h.bridge.executeParticipantSemanticOperation = async () => {
+    nestedRequests++
+    throw new ParticipantAdmissionDeniedError('participant_execution_paused')
+  }
+  const nested = await callback.onDynamicToolCall(write('already-dispatched', 'fourth-curve'), context)
+  assert.equal(nestedRequests, 1)
+  assert.equal(nested.success, false)
+  assert.equal(JSON.parse(nested.contentItems[0]!.text).status, 'not_confirmed')
 })
 
 test('a lost scientific reply retains the original operation and never repeats its effect', async () => {
