@@ -3698,10 +3698,9 @@ index fba4ce19ccfe577d3f4d750d94fabf0e553a70fb..abe9b26afa0d001d105ce720ac1ab23a
                  let mut guard = network_policy_decider_session.write().await;
                  *guard = Arc::downgrade(&sess);
 diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
-index d775099466fd70af8412533ea889798388c7c4a6..be2b9ed9f793ab38c24e2f43139c5789953665a7 100644
 --- a/codex-rs/core/src/session/turn.rs
 +++ b/codex-rs/core/src/session/turn.rs
-@@ -638,19 +638,12 @@ pub(crate) async fn run_turn(
+@@ -638,19 +638,12 @@
              sess.record_reasoning_effort_override(step_context.as_ref())
                  .await;
  
@@ -3721,7 +3720,19 @@ index d775099466fd70af8412533ea889798388c7c4a6..be2b9ed9f793ab38c24e2f43139c5789
                  cancellation_token.child_token(),
              )
              .await
-@@ -1894,7 +1887,6 @@ async fn run_sampling_request(
+@@ -981,8 +974,9 @@
+                     sess.conversation.retire_handoffs_for_misalignment().await;
+                 }
+                 let error = e.to_codex_protocol_error();
+-                sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone(), e.details())
+-                    .await;
++                sess.emit_turn_error_with_gateway_status(
++                    turn_context.as_ref(), error.clone(), e.details(), e.exhausted_sampling_gateway_status(),
++                ).await;
+                 sess.track_turn_codex_error(turn_context.as_ref(), &e);
+                 let mut error_event = e.to_error_event(/*message_prefix*/ None);
+                 if let Some(rejected) = turn_context
+@@ -1894,7 +1888,6 @@
      turn_store: Arc<codex_extension_api::ExtensionData>,
      turn_diff_tracker: SharedTurnDiffTracker,
      client_session: &mut ModelClientSession,
@@ -3729,7 +3740,7 @@ index d775099466fd70af8412533ea889798388c7c4a6..be2b9ed9f793ab38c24e2f43139c5789
      cancellation_token: CancellationToken,
  ) -> CodexResult<(SamplingRequestResult, Vec<String>)> {
      let turn_context = Arc::clone(&step_context.turn);
-@@ -1928,18 +1920,26 @@ async fn run_sampling_request(
+@@ -1928,18 +1921,26 @@
          incremental_tools,
      );
      let mut retry_state = ResponsesStreamRetryState::default();
@@ -3763,7 +3774,7 @@ index d775099466fd70af8412533ea889798388c7c4a6..be2b9ed9f793ab38c24e2f43139c5789
          let input_item_count = history.raw_items().len();
          let sampling_step_context = Arc::new(StepContext {
              sampled_through_sequence: Some(history.input_sequence()),
-@@ -1975,6 +1975,7 @@ async fn run_sampling_request(
+@@ -1975,6 +1976,7 @@
          if first_attempt && turn_context.config.notify.is_some() {
              notify_messages = legacy_notify_input_messages(&prompt.input);
          }
@@ -3771,7 +3782,7 @@ index d775099466fd70af8412533ea889798388c7c4a6..be2b9ed9f793ab38c24e2f43139c5789
          let _native_search = crate::model_search::SearchOwner::reserve_server_fallback(
              &step_context.extension_data,
              &sess.services.thread_extension_data,
-@@ -2016,6 +2017,7 @@ async fn run_sampling_request(
+@@ -2016,6 +2018,7 @@
              prompt,
              pending_audio,
              input_item_count,
@@ -3779,7 +3790,7 @@ index d775099466fd70af8412533ea889798388c7c4a6..be2b9ed9f793ab38c24e2f43139c5789
              cancellation_token.child_token(),
              &mut draining_for_mailbox,
          )
-@@ -2898,6 +2900,7 @@ async fn try_run_sampling_request(
+@@ -2898,6 +2901,7 @@
      prompt: Prompt,
      mut pending_audio: Option<codex_history::AcceptedFileAudio>,
      input_item_count: usize,
@@ -3787,7 +3798,7 @@ index d775099466fd70af8412533ea889798388c7c4a6..be2b9ed9f793ab38c24e2f43139c5789
      cancellation_token: CancellationToken,
      draining_for_mailbox: &mut bool,
  ) -> CodexResult<SamplingRequestResult> {
-@@ -3780,6 +3783,9 @@ async fn try_run_sampling_request(
+@@ -3780,6 +3784,9 @@
          })
          .await;
      }
@@ -5074,3 +5085,852 @@ diff --git a/codex-rs/network-proxy/src/certs.rs b/codex-rs/network-proxy/src/ce
      let codex_home =
          find_codex_home().context("failed to resolve CODEX_HOME for managed MITM CA")?;
      Ok(codex_home.join(MANAGED_MITM_CA_DIR).to_path_buf())
+diff --git a/codex-rs/core/src/tasks/lifecycle.rs b/codex-rs/core/src/tasks/lifecycle.rs
+--- a/codex-rs/core/src/tasks/lifecycle.rs
++++ b/codex-rs/core/src/tasks/lifecycle.rs
+@@ -110,11 +110,28 @@
+         error: CodexErrorInfo,
+         error_details: &CodexErrorDetails,
+     ) {
++        self.emit_turn_error_with_gateway_status(turn_context, error, error_details, None)
++            .await;
++    }
++
++    pub(crate) async fn emit_turn_error_with_gateway_status(
++        &self,
++        turn_context: &TurnContext,
++        error: CodexErrorInfo,
++        error_details: &CodexErrorDetails,
++        provider_gateway_status: Option<u16>,
++    ) {
++        let managed_gateway_failure = provider_gateway_status.filter(|_| {
++            self.managed_participant.is_bound()
++                && self.managed_participant.is_root_member()
++                && self.managed_participant.ensure_unheld().is_ok()
++        });
+         for contributor in self.services.extensions.turn_lifecycle_contributors() {
+             contributor
+                 .on_turn_error(codex_extension_api::TurnErrorInput {
+                     turn_id: turn_context.sub_id.as_str(),
+                     error: error.clone(),
++                    managed_gateway_failure,
+                     error_details,
+                     session_store: &self.services.session_extension_data,
+                     thread_store: &self.services.thread_extension_data,
+diff --git a/codex-rs/ext/extension-api/src/contributors/turn_lifecycle.rs b/codex-rs/ext/extension-api/src/contributors/turn_lifecycle.rs
+--- a/codex-rs/ext/extension-api/src/contributors/turn_lifecycle.rs
++++ b/codex-rs/ext/extension-api/src/contributors/turn_lifecycle.rs
+@@ -70,6 +70,8 @@
+     pub turn_id: &'a str,
+     /// Error surfaced by the host for this turn.
+     pub error: CodexErrorInfo,
++    /// A verified upstream gateway failure on an operationally admitted managed root.
++    pub managed_gateway_failure: Option<u16>,
+     /// Original error details, including backend metadata omitted from the public category.
+     pub error_details: &'a CodexErrorDetails,
+     /// Store scoped to the host session runtime.
+diff --git a/codex-rs/ext/goal/Cargo.toml b/codex-rs/ext/goal/Cargo.toml
+--- a/codex-rs/ext/goal/Cargo.toml
++++ b/codex-rs/ext/goal/Cargo.toml
+@@ -26,7 +26,7 @@
+ codex-utils-template = { workspace = true }
+ serde = { workspace = true, features = ["derive"] }
+ serde_json = { workspace = true }
+-tokio = { workspace = true, features = ["sync"] }
++tokio = { workspace = true, features = ["sync", "time"] }
+ tracing = { workspace = true }
+ 
+ [dev-dependencies]
+diff --git a/codex-rs/ext/goal/src/extension.rs b/codex-rs/ext/goal/src/extension.rs
+--- a/codex-rs/ext/goal/src/extension.rs
++++ b/codex-rs/ext/goal/src/extension.rs
+@@ -205,6 +205,7 @@
+     fn on_thread_stop<'a>(&'a self, input: ThreadStopInput<'a>) -> ExtensionFuture<'a, ()> {
+         Box::pin(async move {
+             if let Some(runtime) = goal_runtime_handle(input.thread_store) {
++                runtime.clear_provider_cooldown();
+                 self.goal_service.unregister_runtime(&runtime);
+             }
+         })
+@@ -321,6 +322,12 @@
+             }
+ 
+             let turn_id = input.turn_store.level_id();
++            if runtime.finish_provider_turn(turn_id) {
++                let accounting = runtime.accounting_state();
++                accounting.reset_empty_responses();
++                accounting.finish_turn(turn_id);
++                return;
++            }
+             if let Some(expected_goal_id) =
+                 runtime.accounting_state().execution_failure_goal(turn_id)
+                 && let Err(err) = runtime
+@@ -426,8 +433,11 @@
+                 return;
+             };
+ 
+-            let reason = match input.error {
+-                CodexErrorInfo::UsageLimitExceeded => ActiveGoalStopReason::UsageLimit,
++            let reason = match (input.error.clone(), input.managed_gateway_failure) {
++                (CodexErrorInfo::UsageLimitExceeded, _) => ActiveGoalStopReason::UsageLimit,
++                (_, Some(http_status @ 502..=504)) => {
++                    ActiveGoalStopReason::TransientProvider { http_status }
++                }
+                 // The turn has ended because the error was non-retryable or its
+                 // retries were exhausted. Block the goal to prevent automatic
+                 // continuation from looping and consuming tokens, as can happen
+diff --git a/codex-rs/ext/goal/src/runtime.rs b/codex-rs/ext/goal/src/runtime.rs
+--- a/codex-rs/ext/goal/src/runtime.rs
++++ b/codex-rs/ext/goal/src/runtime.rs
+@@ -1,7 +1,10 @@
+ use std::sync::Arc;
++use std::sync::Mutex;
++use std::sync::PoisonError;
+ use std::sync::Weak;
+ use std::sync::atomic::AtomicBool;
+ use std::sync::atomic::Ordering;
++use std::time::Duration;
+ 
+ use codex_core::StartIfIdleSubmission;
+ use codex_core::ThreadManager;
+@@ -37,9 +40,17 @@
+ 
+ pub(crate) enum ActiveGoalStopReason {
+     TurnError,
++    TransientProvider { http_status: u16 },
+     UsageLimit,
+     ExecutionUnavailable { expected_goal_id: String },
+     EmptyResponse,
++}
++
++struct ProviderCooldown {
++    goal_id: String,
++    turn_id: String,
++    consecutive: u32,
++    eligible_at: tokio::time::Instant,
+ }
+ 
+ struct GoalRuntimeInner {
+@@ -55,6 +66,7 @@
+     tools_available_for_thread: bool,
+     tools_visible_for_thread: bool,
+     goal_state_lock: Semaphore,
++    provider_cooldown: Mutex<Option<ProviderCooldown>>,
+ }
+ 
+ pub(crate) struct AccountedGoalProgress {
+@@ -109,6 +121,7 @@
+                 tools_available_for_thread: config.tools_available_for_thread,
+                 tools_visible_for_thread: config.tools_visible_for_thread,
+                 goal_state_lock: Semaphore::new(/*permits*/ 1),
++                provider_cooldown: Mutex::new(None),
+             }),
+         }
+     }
+@@ -195,6 +208,7 @@
+             return Ok(());
+         }
+ 
++        self.clear_provider_cooldown();
+         self.inner.accounting_state.reset_empty_responses();
+         let replaced_existing_goal = previous_goal
+             .as_ref()
+@@ -261,6 +275,7 @@
+             return Ok(());
+         }
+ 
++        self.clear_provider_cooldown();
+         self.inner.analytics.cleared(&goal);
+         self.inner.accounting_state.clear_active_goal();
+         Ok(())
+@@ -310,7 +325,16 @@
+             return Ok(());
+         }
+ 
++        let transient_status = match &reason {
++            ActiveGoalStopReason::TransientProvider { http_status } => Some(*http_status),
++            _ => None,
++        };
+         let (event_name, status, expected_goal_id) = match reason {
++            ActiveGoalStopReason::TransientProvider { .. } => (
++                "provider-cooldown",
++                codex_state::ThreadGoalStatus::Active,
++                Some(accounting_goal_id),
++            ),
+             ActiveGoalStopReason::TurnError => {
+                 ("turn-error", codex_state::ThreadGoalStatus::Blocked, None)
+             }
+@@ -370,6 +394,13 @@
+             self.inner.accounting_state.clear_active_goal();
+             return Ok(());
+         }
++        if let Some(http_status) = transient_status {
++            // Its provider attempt ended. Keep this exact active Goal eligible for its
++            // normal continuation, gated by the cooldown and all native holds.
++            self.defer_provider_continuation(active_goal.goal_id, turn_id, http_status);
++            return Ok(());
++        }
++        self.clear_provider_cooldown();
+         let previous_status = Some(active_goal.status);
+         let Some(goal) = self
+             .inner
+@@ -431,7 +462,87 @@
+         Ok(())
+     }
+ 
++    pub(crate) fn clear_provider_cooldown(&self) {
++        *self
++            .inner
++            .provider_cooldown
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner) = None;
++    }
++
++    /// A failed provider response is neither an empty mathematical response nor
++    /// a successful intervening turn. Other finished turns end the outage streak.
++    pub(crate) fn finish_provider_turn(&self, turn_id: &str) -> bool {
++        let mut cooldown = self
++            .inner
++            .provider_cooldown
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner);
++        if cooldown
++            .as_ref()
++            .is_some_and(|current| current.turn_id == turn_id)
++        {
++            return true;
++        }
++        if self.inner.accounting_state.current_turn_id().as_deref() == Some(turn_id) {
++            *cooldown = None;
++        }
++        false
++    }
++
++    fn defer_provider_continuation(&self, goal_id: String, turn_id: &str, http_status: u16) {
++        let (eligible_at, consecutive, delay) = {
++            let mut cooldown = self
++                .inner
++                .provider_cooldown
++                .lock()
++                .unwrap_or_else(PoisonError::into_inner);
++            if cooldown
++                .as_ref()
++                .is_some_and(|current| current.goal_id == goal_id && current.turn_id == turn_id)
++            {
++                return;
++            }
++            let consecutive = cooldown
++                .as_ref()
++                .filter(|current| current.goal_id == goal_id)
++                .map_or(1, |current| current.consecutive.saturating_add(1));
++            let seconds = (60_u64 << consecutive.saturating_sub(1).min(4)).min(900);
++            let delay = Duration::from_secs(seconds);
++            let eligible_at = tokio::time::Instant::now() + delay;
++            *cooldown = Some(ProviderCooldown {
++                goal_id: goal_id.clone(),
++                turn_id: turn_id.to_string(),
++                consecutive,
++                eligible_at,
++            });
++            (eligible_at, consecutive, delay)
++        };
++        tracing::warn!(target: "codex_goal_extension::provider_recovery",
++            thread_id=%self.thread_id(), %goal_id, %turn_id, http_status, consecutive,
++            retry_after_seconds=delay.as_secs(), "managed Goal waiting for provider recovery");
++        let weak = Arc::downgrade(&self.inner);
++        let failed_turn = turn_id.to_owned();
++        tokio::spawn(async move {
++            tokio::time::sleep_until(eligible_at).await;
++            if let Some(inner) = weak.upgrade() {
++                let runtime = GoalRuntimeHandle { inner };
++                if let Err(error) = runtime
++                    .continue_if_idle_from(Some((&goal_id, &failed_turn)))
++                    .await
++                {
++                    tracing::warn!(target: "codex_goal_extension::provider_recovery",
++                        thread_id=%runtime.thread_id(), %goal_id, %failed_turn, %error, "managed Goal provider continuation failed");
++                }
++            }
++        });
++    }
++
+     pub(crate) async fn continue_if_idle(&self) -> Result<(), String> {
++        self.continue_if_idle_from(None).await
++    }
++
++    async fn continue_if_idle_from(&self, source: Option<(&str, &str)>) -> Result<(), String> {
+         if !self.tools_available() {
+             self.inner.accounting_state.clear_active_goal();
+             return Ok(());
+@@ -459,6 +570,14 @@
+             tracing::debug!("skipping goal continuation because live thread is unavailable");
+             return Ok(());
+         };
++        if source.is_some()
++            && thread
++                .thread_extension_data()
++                .get::<GoalRuntimeHandle>()
++                .is_none_or(|current| !Arc::ptr_eq(&current.inner, &self.inner))
++        {
++            return Ok(());
++        }
+ 
+         let Some(goal) = self
+             .inner
+@@ -474,6 +593,22 @@
+         if goal.status != codex_state::ThreadGoalStatus::Active {
+             self.inner.accounting_state.clear_active_goal();
+             return Ok(());
++        }
++        {
++            let cooldown = self
++                .inner
++                .provider_cooldown
++                .lock()
++                .unwrap_or_else(PoisonError::into_inner);
++            let current = cooldown
++                .as_ref()
++                .filter(|current| current.goal_id == goal.goal_id);
++            if source.is_some_and(|(id, turn)| {
++                current.is_none_or(|c| c.goal_id != id || c.turn_id != turn)
++            }) || current.is_some_and(|c| tokio::time::Instant::now() < c.eligible_at)
++            {
++                return Ok(());
++            }
+         }
+         let start_options = thread
+             .thread_extension_data()
+diff --git a/codex-rs/ext/goal/tests/goal_extension_backend.rs b/codex-rs/ext/goal/tests/goal_extension_backend.rs
+--- a/codex-rs/ext/goal/tests/goal_extension_backend.rs
++++ b/codex-rs/ext/goal/tests/goal_extension_backend.rs
+@@ -867,6 +867,62 @@
+         .await?
+         .ok_or_else(|| anyhow::anyhow!("goal should exist"))?;
+     assert_eq!(codex_state::ThreadGoalStatus::Blocked, goal.status);
++    Ok(())
++}
++
++#[tokio::test]
++async fn managed_gateway_error_preserves_only_its_existing_active_goal() -> anyhow::Result<()> {
++    use codex_state::ThreadGoalStatus as Status;
++    for (prior, code, expected) in [
++        (None, Some(502), Status::Active),
++        (None, Some(503), Status::Active),
++        (None, Some(504), Status::Active),
++        (None, None, Status::Blocked),
++        (None, Some(429), Status::Blocked),
++        (Some("blocked"), Some(503), Status::Blocked),
++        (Some("paused"), Some(503), Status::Paused),
++        (Some("complete"), Some(503), Status::Complete),
++    ] {
++        let storage = test_runtime().await?;
++        let thread_id = test_thread_id()?;
++        seed_thread_metadata(storage.as_ref(), thread_id).await?;
++        let harness = GoalExtensionHarness::new(storage.clone(), thread_id).await?;
++        harness.start_turn("turn-1", &TokenUsage::default()).await;
++        let tools = harness.tools();
++        tool_by_name(&tools, "create_goal")
++            .handle(tool_call(
++                "create_goal",
++                "create",
++                json!({"objective":"continue original mathematics"}),
++            ))
++            .await?;
++        let before = storage
++            .thread_goals()
++            .get_thread_goal(thread_id)
++            .await?
++            .expect("original Goal");
++        if let Some(status) = prior {
++            tool_by_name(&tools, "update_goal")
++                .handle(tool_call(
++                    "update_goal",
++                    "scientific-decision",
++                    json!({"status":status}),
++                ))
++                .await?;
++        }
++        harness
++            .notify_gateway_evidence("turn-1", CodexErr::Fatal("fixture".to_string()), code)
++            .await;
++        harness.stop_turn("turn-1").await;
++        let after = storage
++            .thread_goals()
++            .get_thread_goal(thread_id)
++            .await?
++            .expect("same Goal");
++        assert_eq!(before.goal_id, after.goal_id);
++        assert_eq!(before.objective, after.objective);
++        assert_eq!(expected, after.status);
++    }
+     Ok(())
+ }
+ 
+@@ -1926,12 +1982,22 @@
+     }
+ 
+     async fn notify_turn_error(&self, turn_id: &str, error: CodexErr) {
++        self.notify_gateway_evidence(turn_id, error, None).await;
++    }
++
++    async fn notify_gateway_evidence(
++        &self,
++        turn_id: &str,
++        error: CodexErr,
++        managed_gateway_failure: Option<u16>,
++    ) {
+         let turn_store = ExtensionData::new(turn_id);
+         for contributor in self.registry.turn_lifecycle_contributors() {
+             contributor
+                 .on_turn_error(TurnErrorInput {
+                     turn_id,
+                     error: error.to_codex_protocol_error(),
++                    managed_gateway_failure,
+                     error_details: error.details(),
+                     session_store: &self.session_store,
+                     thread_store: &self.thread_store,
+diff --git a/codex-rs/cli/src/doctor.rs b/codex-rs/cli/src/doctor.rs
+--- a/codex-rs/cli/src/doctor.rs
++++ b/codex-rs/cli/src/doctor.rs
+@@ -2506,7 +2506,9 @@
+             format!("handshake transport error: {detail}")
+         }
+         ApiError::Api { status, .. } => format!("handshake API error: {status} [redacted]"),
+-        ApiError::Stream(_) => "handshake stream error: [redacted]".to_string(),
++        ApiError::Stream(_) | ApiError::ResponseBodyNetwork(_) => {
++            "handshake stream error: [redacted]".to_string()
++        }
+         ApiError::ResponseIncomplete(_) => {
+             "handshake error: incomplete response: [redacted]".to_string()
+         }
+diff --git a/codex-rs/codex-api/src/api_bridge.rs b/codex-rs/codex-api/src/api_bridge.rs
+--- a/codex-rs/codex-api/src/api_bridge.rs
++++ b/codex-rs/codex-api/src/api_bridge.rs
+@@ -30,6 +30,7 @@
+         ApiError::Transport(_)
+         | ApiError::Api { .. }
+         | ApiError::Stream(_)
++        | ApiError::ResponseBodyNetwork(_)
+         | ApiError::ContentFilter
+         | ApiError::ResponseIncomplete(_)
+         | ApiError::ContextWindowExceeded
+@@ -67,6 +68,7 @@
+             CodexErr::new(CodexErrorDetails::RateLimitExceeded(message))
+         }
+         ApiError::Stream(msg) => CodexErr::Stream(msg),
++        ApiError::ResponseBodyNetwork(msg) => CodexErr::response_body_network(msg),
+         ApiError::ContentFilter => CodexErr::new(CodexErrorDetails::ContentFilter),
+         ApiError::ResponseIncomplete(incomplete) => {
+             CodexErr::new(CodexErrorDetails::ResponseIncomplete(incomplete))
+diff --git a/codex-rs/codex-api/src/error.rs b/codex-rs/codex-api/src/error.rs
+--- a/codex-rs/codex-api/src/error.rs
++++ b/codex-rs/codex-api/src/error.rs
+@@ -15,6 +15,9 @@
+     Api { status: StatusCode, message: String },
+     #[error("stream error: {0}")]
+     Stream(String),
++    /// The SSE response body reader returned a network error after HTTP admission.
++    #[error("stream error: {0}")]
++    ResponseBodyNetwork(String),
+     #[error("stream error: Incomplete response returned, reason: content_filter")]
+     ContentFilter,
+     #[error(transparent)]
+diff --git a/codex-rs/codex-api/src/sse/responses.rs b/codex-rs/codex-api/src/sse/responses.rs
+--- a/codex-rs/codex-api/src/sse/responses.rs
++++ b/codex-rs/codex-api/src/sse/responses.rs
+@@ -608,6 +608,11 @@
+                     eventsource_stream::EventStreamError::Transport(
+                         error @ codex_client::TransportError::Policy(_),
+                     ) => ApiError::Transport(error),
++                    error @ eventsource_stream::EventStreamError::Transport(
++                        codex_client::TransportError::Network(_),
++                    ) if response_error.is_none() => {
++                        ApiError::ResponseBodyNetwork(error.to_string())
++                    }
+                     error => ApiError::Stream(error.to_string()),
+                 };
+                 let _ = tx_event.send(Err(error)).await;
+@@ -722,6 +727,70 @@
+     use tokio::sync::mpsc;
+     use tokio_test::io::Builder as IoBuilder;
+     use tokio_util::io::ReaderStream;
++
++    #[tokio::test]
++    async fn response_body_network_provenance_survives_without_matching_diagnostic_text() {
++        let stream = stream::iter([Err(TransportError::Network("fixture decode".into()))]);
++        let (tx, mut rx) = mpsc::channel(1);
++        process_sse(Box::pin(stream), tx, idle_timeout(), None).await;
++        let body_error = rx.recv().await.expect("SSE error").unwrap_err();
++        assert_matches!(&body_error, ApiError::ResponseBodyNetwork(_));
++        let plain = match &body_error {
++            ApiError::ResponseBodyNetwork(message) => ApiError::Stream(message.clone()),
++            _ => unreachable!(),
++        };
++        let mapped = crate::api_bridge::map_api_error(body_error);
++        let generic = crate::api_bridge::map_api_error(plain);
++        assert_eq!(mapped.to_string(), generic.to_string());
++        assert_eq!(
++            mapped.to_codex_protocol_error(),
++            generic.to_codex_protocol_error()
++        );
++        assert_eq!(
++            mapped
++                .with_exhausted_sampling_gateway(Some(503))
++                .exhausted_sampling_gateway_status(),
++            Some(503)
++        );
++        assert_eq!(
++            generic
++                .with_exhausted_sampling_gateway(Some(503))
++                .exhausted_sampling_gateway_status(),
++            None
++        );
++    }
++
++    #[tokio::test]
++    async fn response_body_network_does_not_mask_an_intervening_provider_failure() {
++        let data = Bytes::from_static(
++            b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\"}}}\n\n",
++        );
++        let stream = stream::iter([Ok(data), Err(TransportError::Network("fixture".into()))]);
++        let (tx, mut rx) = mpsc::channel(2);
++        process_sse(Box::pin(stream), tx, idle_timeout(), None).await;
++        let error = rx.recv().await.expect("terminal SSE error").unwrap_err();
++        // Keep the ordinary terminal diagnostic. Earlier provider failure makes
++        // the later network symptom insufficient to grant Goal recovery.
++        assert_matches!(error, ApiError::Stream(_));
++
++        let denied = TransportError::Policy(codex_http_client::NetworkPolicyDenied::Revoked);
++        let (tx, mut rx) = mpsc::channel(1);
++        process_sse(
++            Box::pin(stream::iter([Err(denied)])),
++            tx,
++            idle_timeout(),
++            None,
++        )
++        .await;
++        let error = rx.recv().await.expect("revoked transport").unwrap_err();
++        assert_matches!(&error, ApiError::Transport(TransportError::Policy(_)));
++        assert_eq!(
++            crate::map_api_error(error)
++                .with_exhausted_sampling_gateway(Some(503))
++                .exhausted_sampling_gateway_status(),
++            None,
++        );
++    }
+ 
+     async fn collect_events(chunks: &[&[u8]]) -> Vec<Result<ResponseEvent, ApiError>> {
+         let mut builder = IoBuilder::new();
+diff --git a/codex-rs/core/src/responses_retry.rs b/codex-rs/core/src/responses_retry.rs
+--- a/codex-rs/core/src/responses_retry.rs
++++ b/codex-rs/core/src/responses_retry.rs
+@@ -33,6 +33,8 @@
+     retries: u64,
+     connection_retries: u64,
+     connection_retry_delay: Duration,
++    // Only consecutive attempts of this individual provider request can corroborate each other.
++    last_gateway_status: Option<u16>,
+ }
+ 
+ impl Default for ResponsesStreamRetryState {
+@@ -41,6 +43,7 @@
+             retries: 0,
+             connection_retries: 0,
+             connection_retry_delay: INITIAL_CONNECTION_RETRY_DELAY,
++            last_gateway_status: None,
+         }
+     }
+ }
+@@ -85,9 +88,17 @@
+         ResponsesStreamRequest::Sampling => RetryOperation::Sampling,
+         ResponsesStreamRequest::RemoteCompactionV2 => RetryOperation::RemoteCompactionV2,
+     };
++    let preceding_gateway = retry_state.last_gateway_status;
++    retry_state.last_gateway_status = err.sampling_gateway_status(preceding_gateway);
++    let terminal_error = |error: CodexErr| match request {
++        ResponsesStreamRequest::Sampling => {
++            error.with_exhausted_sampling_gateway(preceding_gateway)
++        }
++        ResponsesStreamRequest::RemoteCompactionV2 => error,
++    };
+     let retry_count = retry_state.retries.saturating_add(1);
+     let Some(delay) = err.retry_delay(retry_count) else {
+-        return Err(err);
++        return Err(terminal_error(err));
+     };
+     let retry_after = err.retry_after();
+ 
+@@ -173,7 +184,7 @@
+             turn_id: turn_context.sub_id.clone(),
+             retry_at: retry_after.map(RetryAfter::deadline),
+         });
+-    Err(err)
++    Err(terminal_error(err))
+ }
+ 
+ fn log_retry(
+diff --git a/codex-rs/core/src/responses_retry_tests.rs b/codex-rs/core/src/responses_retry_tests.rs
+--- a/codex-rs/core/src/responses_retry_tests.rs
++++ b/codex-rs/core/src/responses_retry_tests.rs
+@@ -7,6 +7,7 @@
+ use crate::session::tests::make_session_and_context;
+ use codex_http_client::RetryAfter;
+ use codex_protocol::error::CodexErr;
++use codex_protocol::error::UnexpectedResponseError;
+ use std::sync::Arc;
+ use std::time::Duration;
+ use tokio::sync::Mutex;
+@@ -98,3 +99,135 @@
+         "retry resumed at {resumed_at:?}, expected {advice:?}"
+     );
+ }
++
++#[tokio::test]
++async fn sampling_exhaustion_requires_transport_evidence_from_the_same_request() {
++    fn http_error(status: u16) -> CodexErr {
++        CodexErr::UnexpectedStatus(UnexpectedResponseError {
++            status: http::StatusCode::from_u16(status).unwrap(),
++            body: String::new(),
++            user_message: None,
++            url: None,
++            cf_ray: None,
++            request_id: None,
++            identity_authorization_error: None,
++            identity_error_code: None,
++        })
++    }
++    let body_error = || CodexErr::response_body_network("same visible diagnostic".into());
++    let plain_stream = || CodexErr::Stream("same visible diagnostic".into());
++    let sample = ResponsesStreamRequest::Sampling;
++    let compact = ResponsesStreamRequest::RemoteCompactionV2;
++    let (session, turn_context) = make_session_and_context().await;
++    let step_context = StepContext::for_test(Arc::new(turn_context));
++    let mut client = session.services.model_client.new_session();
++    client.try_switch_fallback_transport(
++        &step_context.turn.session_telemetry,
++        step_context.turn.model_info(),
++    );
++    tokio::time::pause();
++
++    for (name, request, attempts, expected) in [
++        ("direct 502", sample, vec![http_error(502)], Some(502)),
++        ("direct 503", sample, vec![http_error(503)], Some(503)),
++        ("direct 504", sample, vec![http_error(504)], Some(504)),
++        ("uncorroborated decode", sample, vec![body_error()], None),
++        (
++            "decode on retry",
++            sample,
++            vec![http_error(503), body_error()],
++            Some(503),
++        ),
++        (
++            "consecutive body failures on one gateway retry sequence",
++            sample,
++            vec![http_error(503), body_error(), body_error()],
++            Some(503),
++        ),
++        (
++            "uncorroborated body failures on a new sampling request",
++            sample,
++            vec![body_error(), body_error()],
++            None,
++        ),
++        (
++            "authorization interrupts a corroborated body-failure sequence",
++            sample,
++            vec![http_error(503), body_error(), http_error(401), body_error()],
++            None,
++        ),
++        (
++            "different HTTP failure interrupts the sequence",
++            sample,
++            vec![http_error(503), body_error(), http_error(500), body_error()],
++            None,
++        ),
++        (
++            "network policy denial ends the transport sequence",
++            sample,
++            vec![
++                http_error(503),
++                body_error(),
++                CodexErr::Fatal("network policy".into()),
++            ],
++            None,
++        ),
++        (
++            "intervening unrelated retry",
++            sample,
++            vec![http_error(503), plain_stream(), body_error()],
++            None,
++        ),
++        (
++            "generic stream on retry",
++            sample,
++            vec![http_error(503), plain_stream()],
++            None,
++        ),
++        (
++            "quota after retry",
++            sample,
++            vec![http_error(503), CodexErr::QuotaExceeded],
++            None,
++        ),
++        (
++            "cancel after retry",
++            sample,
++            vec![http_error(503), CodexErr::TurnAborted],
++            None,
++        ),
++        ("authorization", sample, vec![http_error(401)], None),
++        ("rate limit", sample, vec![http_error(429)], None),
++        ("other server failure", sample, vec![http_error(500)], None),
++        (
++            "compaction",
++            compact,
++            vec![http_error(503), body_error()],
++            None,
++        ),
++    ] {
++        let mut state = ResponsesStreamRetryState::default();
++        let max_retries = attempts.len() - 1;
++        for (index, error) in attempts.into_iter().enumerate() {
++            let result = handle_response_stream_error(
++                &mut state,
++                max_retries as u64,
++                error,
++                &mut client,
++                &session,
++                &step_context,
++                request,
++            )
++            .await;
++            if index == max_retries {
++                assert_eq!(
++                    result.expect_err(name).exhausted_sampling_gateway_status(),
++                    expected,
++                    "{name}"
++                );
++            } else {
++                result.expect(name);
++            }
++        }
++    }
++}
+diff --git a/codex-rs/ext/guardian-v2/src/async_scorer/metrics.rs b/codex-rs/ext/guardian-v2/src/async_scorer/metrics.rs
+--- a/codex-rs/ext/guardian-v2/src/async_scorer/metrics.rs
++++ b/codex-rs/ext/guardian-v2/src/async_scorer/metrics.rs
+@@ -45,7 +45,9 @@
+             ApiError::Transport(TransportError::Build(_)) => "request_build_error",
+             ApiError::Transport(TransportError::ResponseTooLarge { .. }) => "response_too_large",
+             ApiError::Transport(TransportError::Policy(_)) => "network_policy_denied",
+-            ApiError::Stream(_) | ApiError::ContentFilter => "stream_error",
++            ApiError::Stream(_) | ApiError::ResponseBodyNetwork(_) | ApiError::ContentFilter => {
++                "stream_error"
++            }
+             ApiError::ResponseIncomplete(_) => "incomplete_response",
+             ApiError::ContextWindowExceeded => "context_window_exceeded",
+             ApiError::QuotaExceeded => "quota_exceeded",
+diff --git a/codex-rs/ext/guardian-v2/src/async_scorer/sampler/execution.rs b/codex-rs/ext/guardian-v2/src/async_scorer/sampler/execution.rs
+--- a/codex-rs/ext/guardian-v2/src/async_scorer/sampler/execution.rs
++++ b/codex-rs/ext/guardian-v2/src/async_scorer/sampler/execution.rs
+@@ -114,6 +114,7 @@
+                 ApiError::Retryable { .. }
+                 | ApiError::RateLimitExceeded { .. }
+                 | ApiError::Stream(_)
++                | ApiError::ResponseBodyNetwork(_)
+                 | ApiError::ContentFilter
+                 | ApiError::ServerOverloaded { .. }
+                 | ApiError::PolicyCapacityUnavailable { .. }
+diff --git a/codex-rs/protocol/src/error.rs b/codex-rs/protocol/src/error.rs
+--- a/codex-rs/protocol/src/error.rs
++++ b/codex-rs/protocol/src/error.rs
+@@ -79,6 +79,13 @@
+     details: CodexErrorDetails,
+     retry_after: Option<RetryAfter>,
+     agent_context: Option<AgentErrorContext>,
++    provider_failure: Option<ProviderFailureOrigin>,
++}
++
++#[derive(Clone, Copy)]
++enum ProviderFailureOrigin {
++    ResponseBodyNetwork,
++    ExhaustedSamplingGateway(u16),
+ }
+ 
+ /// A terminal response that stopped before the model finished, with any reported usage.
+@@ -294,6 +301,7 @@
+             details,
+             retry_after: None,
+             agent_context: None,
++            provider_failure: None,
+         }
+     }
+ }
+@@ -359,6 +367,7 @@
+                 details: CodexErrorDetails::$variant,
+                 retry_after: None,
+                 agent_context: None,
++                provider_failure: None,
+             };
+         )*
+     };
+@@ -510,6 +519,47 @@
+         }
+     }
+ 
++    /// Retain transport provenance independently of the existing public stream diagnostic.
++    pub fn response_body_network(message: String) -> Self {
++        let mut error = Self::Stream(message);
++        error.provider_failure = Some(ProviderFailureOrigin::ResponseBodyNetwork);
++        error
++    }
++
++    /// A confirmed gateway rejection can also account for consecutive failures
++    /// of the response-body transport in this same sampling request.
++    pub fn sampling_gateway_status(&self, preceding_gateway: Option<u16>) -> Option<u16> {
++        if matches!(
++            self.provider_failure,
++            Some(ProviderFailureOrigin::ResponseBodyNetwork)
++        ) {
++            return preceding_gateway.filter(|status| matches!(status, 502..=504));
++        }
++        match self.details() {
++            CodexErrorDetails::ConnectionFailed(_)
++            | CodexErrorDetails::UnexpectedStatus(_)
++            | CodexErrorDetails::ResponseStreamFailed(_)
++            | CodexErrorDetails::RetryLimit(_) => self
++                .http_status_code_value()
++                .filter(|status| matches!(status, 502..=504)),
++            _ => None,
++        }
++    }
++
++    /// Attach recovery evidence only to the exact terminal error returned by sampling.
++    pub fn with_exhausted_sampling_gateway(mut self, preceding_gateway: Option<u16>) -> Self {
++        let gateway = self.sampling_gateway_status(preceding_gateway);
++        self.provider_failure = gateway.map(ProviderFailureOrigin::ExhaustedSamplingGateway);
++        self
++    }
++
++    pub fn exhausted_sampling_gateway_status(&self) -> Option<u16> {
++        match self.provider_failure {
++            Some(ProviderFailureOrigin::ExhaustedSamplingGateway(status)) => Some(status),
++            _ => None,
++        }
++    }
++
+     /// Returns the original server-advised instant for callers that pass the error on.
+     pub fn retry_after(&self) -> Option<RetryAfter> {
+         self.retry_after
+diff --git a/codex-rs/response-debug-context/src/lib.rs b/codex-rs/response-debug-context/src/lib.rs
+--- a/codex-rs/response-debug-context/src/lib.rs
++++ b/codex-rs/response-debug-context/src/lib.rs
+@@ -80,7 +80,7 @@
+     match error {
+         ApiError::Transport(transport) => telemetry_transport_error_message(transport),
+         ApiError::Api { status, .. } => format!("api error {}", status.as_u16()),
+-        ApiError::Stream(err) => err.to_string(),
++        ApiError::Stream(err) | ApiError::ResponseBodyNetwork(err) => err.to_string(),
+         ApiError::ContentFilter => {
+             "Incomplete response returned, reason: content_filter".to_string()
+         }
