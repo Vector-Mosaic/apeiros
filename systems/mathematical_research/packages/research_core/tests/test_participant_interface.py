@@ -325,7 +325,7 @@ class ParticipantInterfaceTests(unittest.TestCase):
                                    executive_epoch_id=None, participant_authority=authority())
         facade._participant_authority_in_snapshot.assert_called_once_with(BINDING)
         facade._participant_authority.assert_not_called()
-        read.assert_called_once_with(facade, "context:one", source_project_commit=9)
+        read.assert_called_once_with(facade, "context:one", source_project_commit=9, canonical_cut=9)
         self.assertEqual(result["completeness"], "exhausted")
 
     def test_participant_read_result_has_real_execution_not_legacy_child_identity(self):
