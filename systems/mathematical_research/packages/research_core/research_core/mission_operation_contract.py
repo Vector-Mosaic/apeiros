@@ -1377,6 +1377,17 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
             },
         },
         {
+            "label": "Replace the entire causal_inputs list with one cited revision. All other Strategy fields carry forward.",
+            "input": {
+                "mission_continuation": "continue",
+                "base_strategy": "strategy:mission-wide@7",
+                "causal_inputs": [{
+                    "source": {"id": "evidence:first-obstruction", "revision": 1},
+                    "decision_consequence": "Test whether the normalized obstruction persists.",
+                }],
+            },
+        },
+        {
             "label": "Replace the entire Strategy with this one-bet portfolio; omitted collections become empty.",
             "input": {
                 "mission_continuation": "continue",
@@ -2427,7 +2438,9 @@ _OPERATIONS = (
         "record-strategy",
         (
             "Revise the single Mission-wide causal research Strategy. For a selective change, "
-            "supply base_strategy from orient and only the fields to change. Named fields "
+            "supply base_strategy from orient, mission_continuation='continue', and the fields to change. "
+            "When replacing causal_inputs, put each orient row's source_ref selector (id and revision) "
+            "under source alongside decision_consequence. Omit causal_inputs to keep it unchanged. Named fields "
             "replace their full value; bet_edits can instead add a bet, remove a base row, "
             "or set just the named fields on a base row. An explicit [] clears a collection "
             "and null removes an edited bet's formal_request or discriminator. For an exploratory "

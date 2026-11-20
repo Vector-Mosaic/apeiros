@@ -1233,10 +1233,13 @@ current admitted-result authority inside that write transaction. There is no
 general unsolved-closeout command, numerical score, quota, fixed portfolio, mandatory
 worker choreography, or automatic continuation rule.
 
-For ordinary Strategy revisions, `base_strategy` selects the exact observed
-`strategy:<identity>@<revision>` handle. The writer starts from that revision
-and retains omitted fields and their exact owner references. A supplied
-collection replaces its whole field. Instead of replacing `selected_bets`,
+For ordinary selective Strategy revisions, supply `mission_continuation` as
+`continue` and the exact observed `strategy:<identity>@<revision>` handle as
+`base_strategy`. The writer starts from that revision and retains omitted
+fields and their exact owner references. A supplied collection replaces its
+whole field. In `causal_inputs`, the write takes the exact selector shown as
+`source_ref` by `orient` under the key `source`, alongside
+`decision_consequence`. Instead of replacing `selected_bets`,
 `bet_edits` can add a bet, remove a zero-based row, or set named fields of
 one row. All positions refer to the original base list. A row can be targeted
 once per request. An exploratory bet states its question and mathematical

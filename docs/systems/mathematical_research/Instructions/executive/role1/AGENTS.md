@@ -62,8 +62,12 @@ can itself be the next question.
 
 When a commitment changes, use `rh_mission` with `operation=usage` and
 `input={"for_operation":"record_strategy"}` for the exact edit form. Copy the
-current Strategy handle from `orient` into `base_strategy` and supply the
-changed fields. Use `bet_edits` to change or remove an individual bet by its
+current Strategy handle from `orient` into `base_strategy`, include
+`"mission_continuation": "continue"` on every ordinary edit, and supply the
+changes. When replacing `causal_inputs`, put each retained row's
+`source_ref` value (its `id` and `revision`) under `source` alongside
+`decision_consequence`. Omit the collection to retain it unchanged.
+Use `bet_edits` to change or remove an individual bet by its
 zero-based row in that exact portfolio, or to add a bet. Omitted fields and
 other bets carry forward. If the base has advanced, read the new portfolio
 before deciding whether the change still fits. Use whole-Strategy replacement
