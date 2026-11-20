@@ -62,6 +62,23 @@ def _full_key_compact_profile(engine, kind, item):
     return SimpleNamespace(prefix=prefix, prefix_sizes=prefix_sizes, costs=costs)
 
 
+def _reference_compact_state(engine, kind, state, profile):
+    """Original per-width sum, retained as an independent packing oracle."""
+    if state is None:
+        count, prefix, sizes, costs = 1, profile.prefix, profile.prefix_sizes, profile.costs
+    else:
+        count = state.count + 1
+        prefix = engine._common_key_prefix(state.prefix, profile.prefix)
+        sizes = state.prefix_sizes
+        costs = [a + b for a, b in zip(state.costs, profile.costs)]
+    field = "entries" if kind == "range-cell" else "children"
+    # Fixed JSON punctuation plus additive row/suffix lengths. No complete
+    # candidate page is re-serialized on append or on each possible split.
+    base = len('{"key_prefix":[],"' + field + '":[]}')
+    size = base + sizes[len(prefix)] - 2 + costs[len(prefix)] + count - 1
+    return SimpleNamespace(count=count, prefix=prefix, prefix_sizes=sizes, costs=costs, size=size)
+
+
 def _unfused_event_targets(engine, root, targets):
     """Frozen pre-fusion route; all other packing/validation stays current."""
     scope = engine._scope("events")
@@ -601,7 +618,12 @@ class OwnerContentIndexTests(unittest.TestCase):
                     profiles = [(compact._compact_profile(kind, item,
                         previous_key_lengths=previous_key_lengths) if reuse else
                         _full_key_compact_profile(compact, kind, item)) for item in items]
-                return [vars(profile) for profile in profiles], scalar_calls
+                state, widths = None, []
+                for profile in profiles:
+                    state = (compact._compact_state(kind, state, profile) if reuse else
+                             _reference_compact_state(compact, kind, state, profile))
+                    widths.append((state.prefix, state.size))
+                return widths, scalar_calls
 
             def equal_profiles(kind, items):
                 reference, full_calls = profile_rows(kind, items, reuse=False)
@@ -613,6 +635,22 @@ class OwnerContentIndexTests(unittest.TestCase):
             # only actual typed-equal scalar prefixes can avoid serialization.
             equal_profiles("range-cell", leaf_items)
             equal_profiles("range-cell", list(reversed(leaf_items)))
+            # One or both fences can end exactly at the common prefix. That
+            # affects the separating comma in every compressed key independently.
+            key = ['quoted"\\', 'λ\n', 1]
+            cuts = [key, key + ['é'], key + ['e\u0301'], key + [2], []]
+            equal_profiles("range-cell", [
+                {"key": parts, "value": {"inline": {"weights": [-0.0, 1e-7]}}}
+                for parts in cuts
+            ])
+            fences = [
+                {"digest": "a" * 64, "kind": "range-cell", "count": 1, "height": 0,
+                 "used_bytes": 128, "first": first, "last": last}
+                for first, last in ((cuts[0], cuts[0]), (cuts[0], cuts[1]),
+                                    (cuts[2], cuts[3]), (cuts[4], cuts[0]))
+            ]
+            equal_profiles("range-branch", fences)
+            equal_profiles("range-branch", list(reversed(fences)))
             previous_key_lengths = []
             compact._compact_profile("range-cell", {"key": ["same", 1], "value": {"inline": 0}},
                                      previous_key_lengths=previous_key_lengths)
@@ -640,7 +678,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self.assertLessEqual(used, compact.page_bytes)
                 with self.assertRaisesRegex(IndexIntegrityError, "size accounting"):
                     compact._compact_payload("range-cell", group,
-                        prepared=SimpleNamespace(**{**vars(state), "size": state.size + 1}))
+                        prepared=state._replace(size=state.size + 1))
             with compact._operation():
                 logical = compact._node(root, scope, children=False)
                 equal_profiles("range-branch", logical["children"])
@@ -811,6 +849,8 @@ class OwnerContentIndexTests(unittest.TestCase):
 
                 with (mock.patch.object(parity[1], "_seal", new=unprepared_seal),
                       mock.patch.object(parity[1], "_compact_profile", new=recomputed_profile),
+                      mock.patch.object(parity[1], "_compact_state", new=lambda kind, state, profile:
+                          _reference_compact_state(parity[1], kind, state, profile)),
                       mock.patch.object(parity[1], "_update", new=unbatched_fences_update)):
                     for entries in ([], values[:1], values):
                         roots = [make(engine, entries) for engine in parity]
@@ -834,6 +874,8 @@ class OwnerContentIndexTests(unittest.TestCase):
                     return {key: occurrences[1]._get(selected_root, selected_scope, key) for key in keys}
                 with (mock.patch.object(occurrences[1], "_seal", new=unprepared_seal),
                       mock.patch.object(occurrences[1], "_compact_profile", new=recomputed_profile),
+                      mock.patch.object(occurrences[1], "_compact_state", new=lambda kind, state, profile:
+                          _reference_compact_state(occurrences[1], kind, state, profile)),
                       mock.patch.object(occurrences[1], "_get_many", new=point_preimages)):
                     roots = [engine.build(initial) for engine in occurrences]
                     equal_physical(roots)
@@ -1075,6 +1117,23 @@ class OwnerContentIndexTests(unittest.TestCase):
             with self.assertRaisesRegex(IndexIntegrityError, "invalid object JSON"):
                 store._load_record(digest, kind)
             self.assertEqual(store.node_reads, before + 1)
+            # Use each altered encoding's own digest and a valid page envelope.
+            # Rejection must preserve the distinction between malformed JSON
+            # and a valid JSON value whose spelling is not the canonical one.
+            template = canonical_json_bytes({**json.loads(raw), "probe": "placeholder"}).decode("utf-8")
+            for literal, error in (
+                (r'{"x":1,"\u0078":2}', "invalid object JSON"),
+                ('{"x":1e999}', "invalid object JSON"),
+                (r'"\u03bb"', "object authentication failed"),
+                ("1E0", "object authentication failed"),
+            ):
+                with self.subTest(stored_literal=literal):
+                    text = template.replace('"placeholder"', literal)
+                    changed_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                    connection.execute("INSERT INTO production_page_fixture VALUES (?,?,?)",
+                                       (changed_digest, kind, text))
+                    with self.assertRaisesRegex(IndexIntegrityError, error):
+                        store._load_record(changed_digest, kind)
             connection.rollback()
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM production_page_fixture").fetchone()[0], 0)
 

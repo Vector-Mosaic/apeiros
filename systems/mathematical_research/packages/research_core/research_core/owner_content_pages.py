@@ -13,7 +13,7 @@ import json
 import re
 import sqlite3
 import time
-from collections import OrderedDict
+from collections import OrderedDict, namedtuple
 from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from bisect import bisect_left, bisect_right
@@ -29,6 +29,21 @@ from .owner_content_storage import (
 )
 
 _SOURCE_FIELDS = ("reference", "payload_digest", "origin_commit", "source_origin_commit", "metadata")
+
+
+# Compact size accounting over the uncompressed width, common prefix, and
+# the number of shortest keys. All sizes are checked against the final encoding.
+_CompactRow = namedtuple("_CompactRow", "prefix prefix_widths plain shortest shortest_count")
+_CompactGroup = namedtuple("_CompactGroup", "count prefix prefix_widths plain shortest shortest_count size")
+
+
+def _json_scalar_width(value):
+    if type(value) is str:
+        encoded = json.encoder.encode_basestring(value)
+        return len(encoded) if encoded.isascii() else len(encoded.encode("utf-8"))
+    if type(value) is int:
+        return len(str(value))
+    return len(canonical_json_bytes(value))
 
 
 def _native_json_bytes(value):
@@ -127,8 +142,17 @@ class PageObjectStore:
         stored_raw = self._stored_bytes(row[1])
         try:
             text = row[1] if type(row[1]) is str else stored_raw.decode("utf-8")
-            body = index_module.loads_strict_json_object(text)
+            # The byte-for-byte canonical round trip detects duplicate keys at
+            # every depth, alternate spellings and whitespace. The finite-only
+            # encoder also rejects named nonfinite values and numeric overflow.
+            body = json.loads(text)
+            if type(body) is not dict:
+                raise TypeError("owner content page must be a JSON object")
             raw = _native_json_bytes(body)
+            if raw != stored_raw:
+                # Preserve the malformed-JSON diagnosis for duplicate keys;
+                # valid noncanonical encodings fail authentication below.
+                index_module.loads_strict_json_object(text)
         except (ValueError, TypeError, UnicodeError) as exc:
             raise self.integrity_error("owner content pages: invalid object JSON") from exc
         if (row[0] != kind or body.get("kind") != kind or body.get("domain") != self._DOMAIN
@@ -578,51 +602,57 @@ class PageTree:
         if not isinstance(item, dict) or set(item) != ({"key", "value"} if leaf else self._SUMMARY):
             raise self.integrity_error("owner content pages: compact input shape differs")
         keys = [self._page_key(item["key"])] if leaf else [self._page_key(item[name]) for name in ("first", "last")]
-        suffix_sizes, prefix_sizes = [], None
+        first_widths = None
+        plain = (3 + self._compact_value_size(item["value"], membership_lengths) if leaf else
+                 8 + sum(_json_scalar_width(item[name]) for name in self._CHILD_FIELDS if name not in {"first", "last"}))
         for key in keys:
-            # Only one previous validated key/length vector survives within
-            # this packing pass. Equal typed components have equal canonical
-            # widths; differing suffixes still use the canonical encoder.
-            width = (len(self._common_key_prefix(previous_key_lengths[0], key))
-                     if previous_key_lengths else 0)
-            lengths = previous_key_lengths[1][:width] if width else []
-            lengths.extend(len(canonical_json_bytes(part)) for part in key[width:])
+            # Width of the prefix array's contents at each key boundary. Two
+            # arrays with a validated typed-equal prefix have identical widths.
+            widths = [0]
+            start = 0
+            if previous_key_lengths:
+                start = len(self._common_key_prefix(previous_key_lengths[0], key))
+                widths = previous_key_lengths[1][:start + 1]
+            total = widths[-1]
+            for ordinal, part in enumerate(key[start:], start):
+                total += _json_scalar_width(part) + (ordinal > 0)
+                widths.append(total)
             if previous_key_lengths is not None:
-                previous_key_lengths[:] = (key, lengths)
-            suffix, total = [0] * (len(key) + 1), sum(lengths)
-            for width in range(len(key) + 1):
-                suffix[width] = 2 + total + max(0, len(key) - width - 1)
-                if width < len(key):
-                    total -= lengths[width]
-            suffix_sizes.append(suffix)
-            if prefix_sizes is None:
-                prefix_sizes, total = [2], 0
-                for width, length in enumerate(lengths, 1):
-                    total += length
-                    prefix_sizes.append(2 + total + width - 1)
-        static = (3 + self._compact_value_size(item["value"], membership_lengths) if leaf else
-                  8 + sum(len(canonical_json_bytes(item[name])) for name in self._CHILD_FIELDS if name not in {"first", "last"}))
-        costs = [static + sum(sizes[width] for sizes in suffix_sizes)
-                 for width in range(min(map(len, keys)) + 1)]
-        prefix = keys[0]
-        for key in keys[1:]:
-            prefix = self._common_key_prefix(prefix, key)
-        return SimpleNamespace(prefix=prefix, prefix_sizes=prefix_sizes, costs=costs)
+                previous_key_lengths[:] = (key, widths)
+            if first_widths is None:
+                first_widths = widths
+            plain += 2 + total
+        if leaf:
+            return _CompactRow(keys[0], first_widths, plain, len(keys[0]), 1)
+        first, last = keys
+        return _CompactRow(self._common_key_prefix(first, last), first_widths, plain,
+                           min(len(first), len(last)), 1 + int(len(first) == len(last)))
 
     def _compact_state(self, kind, state, profile):
         if state is None:
-            count, prefix, sizes, costs = 1, profile.prefix, profile.prefix_sizes, profile.costs
+            count, prefix, widths, plain, shortest, shortest_count = 1, *profile
         else:
             count = state.count + 1
             prefix = self._common_key_prefix(state.prefix, profile.prefix)
-            sizes = state.prefix_sizes
-            costs = [a + b for a, b in zip(state.costs, profile.costs)]
-        field = "entries" if kind == "range-cell" else "children"
-        # Fixed JSON punctuation plus additive row/suffix lengths. No complete
-        # candidate page is re-serialized on append or on each possible split.
-        base = len('{"key_prefix":[],"' + field + '":[]}')
-        size = base + sizes[len(prefix)] - 2 + costs[len(prefix)] + count - 1
-        return SimpleNamespace(count=count, prefix=prefix, prefix_sizes=sizes, costs=costs, size=size)
+            widths = state.prefix_widths
+            plain = state.plain + profile.plain
+            if state.shortest == profile.shortest:
+                shortest, shortest_count = state.shortest, state.shortest_count + profile.shortest_count
+            elif state.shortest < profile.shortest:
+                shortest, shortest_count = state.shortest, state.shortest_count
+            else:
+                shortest, shortest_count = profile.shortest, profile.shortest_count
+        leaf = kind == "range-cell"
+        base = len('{"key_prefix":[],"entries":[]}') if leaf else len('{"key_prefix":[],"children":[]}')
+        prefix_width = widths[len(prefix)]
+        size = base + prefix_width + plain + count - 1
+        if prefix:
+            # Removing the prefix also removes one separating comma, except
+            # for keys ending exactly there. All removed components are typed-equal.
+            size -= (count if leaf else 2 * count) * (prefix_width + 1)
+            if len(prefix) == shortest:
+                size += shortest_count
+        return _CompactGroup(count, prefix, widths, plain, shortest, shortest_count, size)
 
     def _compact_payload(self, kind, items, *, prepared=None):
         # A finalized packing group already owns these exact row profiles.
@@ -651,11 +681,12 @@ class PageTree:
         for item in items:
             profile = self._compact_profile(kind, item, previous_key_lengths=previous_key_lengths,
                                             membership_lengths=membership_lengths)
-            alone = self._compact_state(kind, None, profile)
-            if alone.size > self.page_bytes:
-                raise ValueError("owner content pages: routing key exceeds page capacity")
             proposed = self._compact_state(kind, state, profile)
-            if current and proposed.size > self.page_bytes:
+            if proposed.size > self.page_bytes:
+                # A single row has the most prefix compression it can achieve.
+                alone = self._compact_state(kind, None, profile) if current else proposed
+                if alone.size > self.page_bytes:
+                    raise ValueError("owner content pages: routing key exceeds page capacity")
                 if previous is not None:
                     yield [value for value, _profile in previous], previous_state
                 previous, previous_state, current, state = current, state, [], None
@@ -855,7 +886,7 @@ class PageTree:
             # strict typed keys. Source/position/value codecs are unchanged.
             if record.logical_body is None:
                 prefix = self._page_key(body["key_prefix"])
-                items, common = [], None
+                items = []
                 for row in body[field]:
                     if not isinstance(row, list) or len(row) != (2 if leaf else len(self._CHILD_FIELDS)):
                         raise self.integrity_error("owner content pages: compact row arity differs")
@@ -863,20 +894,24 @@ class PageTree:
                         if not isinstance(row[0], list) or not isinstance(row[1], dict):
                             raise self.integrity_error("owner content pages: compact leaf row differs")
                         key = prefix + self._page_key(row[0])
-                        item, keys = {"key": list(key), "value": row[1]}, (key,)
+                        item = {"key": list(key), "value": row[1]}
                     else:
                         item = dict(zip(self._CHILD_FIELDS, row))
-                        keys = []
                         for name in ("first", "last"):
                             if not isinstance(item[name], list):
                                 raise self.integrity_error("owner content pages: compact child fence differs")
                             key = prefix + self._page_key(item[name])
                             item[name] = list(key)
-                            keys.append(key)
-                    for key in keys:
-                        common = key if common is None else self._common_key_prefix(common, key)
                     items.append(item)
-                if prefix != (() if common is None else common):
+                # Every reconstructed key starts with the stored, typed prefix.
+                # It is maximal exactly when its validated suffixes have no
+                # first component in common. An empty page uses the empty prefix.
+                rows = body[field]
+                first_suffix = rows[0][0 if leaf else 3] if rows else ()
+                if ((not rows and prefix) or (first_suffix and (
+                    all(row[0] and row[0][0] == first_suffix[0] for row in rows) if leaf else
+                    all(row[3] and row[4] and row[3][0] == first_suffix[0] == row[4][0] for row in rows)
+                ))):
                     raise self.integrity_error("owner content pages: compact prefix is not canonical")
                 logical = {name: value for name, value in body.items() if name not in {"key_prefix", "page_codec"}}
                 logical[field] = items
