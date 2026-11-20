@@ -319,6 +319,8 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
     state_path = Path(state_path)
     if not state_path.is_absolute() or state_path.is_symlink() or type(page_size) is not int or not 1 <= page_size <= 1000:
         raise ValueError("feed requires an exact private absolute state path and page size 1..1000")
+    from .prepared_discovery import PreparedDiscoveryReader
+    prepared = isinstance(service, PreparedDiscoveryReader)
     with _state_lock(state_path):
         state = json.loads(state_path.read_text()) if state_path.exists() else None
         index_id = _ack(sink, {"operation": "status"}).get("index_id")
@@ -352,8 +354,9 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
                                       or state.get("recipe") != RECIPE or state.get("index_id") != index_id):
                 raise ValueError("feed state belongs to another source incarnation or extraction recipe")
             if state is None:
+                initial_phase = {"phase": "canonical", "after": 0} if prepared else {"phase": "owners", "after": None}
                 state = {"schema_version": SCHEMA, "recipe": RECIPE, "identity": identity, "index_id": index_id,
-                         "completed_binding": None, "run": {"binding": observed, "phase": "owners", "after": None},
+                         "completed_binding": None, "run": {"binding": observed, **initial_phase},
                          "sources_processed": 0, "pages_committed": 0}
             if state["run"] is None:
                 completed = state["completed_binding"]
@@ -365,6 +368,8 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
                             "sources_processed": state["sources_processed"], "pages_committed": state["pages_committed"]}
                 state["run"] = {"binding": observed, "phase": "delta", "after": completed["project_commit"]}
             run = state["run"]
+            if prepared and run["phase"] != "canonical":
+                raise WorkspaceIntegrityError("inactive Discovery has no Mission-owner or Capture history")
             cut = run["binding"]["project_commit"]
             if _scope(service, service._store.read_observation_cut(cut_project_commit=cut)) != run["binding"]:
                 raise WorkspaceIntegrityError("feed in-progress source cut changed")
@@ -491,7 +496,8 @@ def advance_feed(service: Any, *, state_path: Path, sink: Callable[[dict[str, An
                        "coverage": {"corpus": "internal", **run["binding"], "indexed_project_commit": cut,
                                     "source_security": "rechecked_by_core_on_every_read",
                                     "extraction_completeness": "per_source_qualified", "recipe": RECIPE,
-                                    "included_source_families": [*FAMILIES.values(), "authenticated_canonical_state_records"],
+                                    "included_source_families": (["authenticated_canonical_state_records"] if prepared else
+                                        [*FAMILIES.values(), "authenticated_canonical_state_records"]),
                                     "canonical_coverage": "all_schema_owned_record_bodies_referenced_artifacts_not_expanded"}}, index_id)
             state["completed_binding"] = run["binding"]
             if canonical_complete is not None:
@@ -517,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workspace-root", type=Path)
     parser.add_argument("--project-id")
     parser.add_argument("--mission-id")
-    parser.add_argument("--source-mode", choices=("ordinary_read", "sealed_read"))
+    parser.add_argument("--source-mode", choices=("ordinary_read", "sealed_read", "prepared_read"))
     parser.add_argument("--canonical-root", type=Path)
     parser.add_argument("--admin-socket", type=Path)
     parser.add_argument("--state", type=Path)
@@ -546,10 +552,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--max-pages must be positive when explicitly selected")
     if any(not getattr(args, key).is_absolute() for key in ("workspace_root", "admin_socket", "state", "progress_log")):
         parser.error("all selected paths must be absolute")
-    if args.source_mode == "sealed_read" and args.canonical_root is None:
-        parser.error("sealed reads require the exact --canonical-root")
+    if args.source_mode in ("sealed_read", "prepared_read") and args.canonical_root is None:
+        parser.error("sealed and prepared reads require the exact --canonical-root")
     if args.source_mode == "ordinary_read" and args.canonical_root is not None:
-        parser.error("--canonical-root applies only to sealed reads")
+        parser.error("--canonical-root applies only to sealed or prepared reads")
+    if args.source_mode == "prepared_read" and args.upgrade_recipe_from is not None:
+        parser.error("a fresh prepared Mission has no earlier extraction recipe")
     with release_native_environment(REPO_ROOT):
         return _run(args)
 
@@ -570,9 +578,15 @@ def _run(args: Any) -> int:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    service = (MissionInterface.open_sealed_read_only(args.workspace_root, args.project_id, args.mission_id,
-               canonical_repo_root=args.canonical_root) if args.source_mode == "sealed_read" else
-               MissionInterface.open(args.workspace_root, args.project_id, args.mission_id))
+    if args.source_mode == "prepared_read":
+        from .prepared_discovery import PreparedDiscoveryReader
+        service = PreparedDiscoveryReader(args.workspace_root, args.project_id, args.mission_id,
+                                          canonical_root=args.canonical_root)
+    elif args.source_mode == "sealed_read":
+        service = MissionInterface.open_sealed_read_only(args.workspace_root, args.project_id, args.mission_id,
+                                                        canonical_repo_root=args.canonical_root)
+    else:
+        service = MissionInterface.open(args.workspace_root, args.project_id, args.mission_id)
     log_fd = os.open(args.progress_log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(log_fd, "a", encoding="utf-8") as log, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.connect(str(args.admin_socket))

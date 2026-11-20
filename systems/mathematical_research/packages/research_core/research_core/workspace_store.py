@@ -106,6 +106,8 @@ from .mission_owner import (
     direct_mission_reauthorization_successor,
     successor_mission_contract,
 )
+from .mission_preparation import PREPARATION_SCHEMA, PROJECT_ID as BSD_PROJECT_ID, validate_pending_mission
+from .project_preparation import BSD_STATE_PATH
 from .workspace_paths import (
     PrincipalAttestation,
     WorkspacePaths,
@@ -30030,6 +30032,7 @@ class WorkspaceStore:
         operating_mode: str,
         root_digest_version: int,
         revalidate_authority: Callable[[], None] | None = None,
+        preparation_database: Path | None = None,
     ) -> "WorkspaceStore":
         """Private common genesis core for one validated offline workspace."""
 
@@ -30040,6 +30043,18 @@ class WorkspaceStore:
         }:
             raise ValueError("unsupported private workspace operating-mode binding")
         authority = canonical_payload(canonical_authority)
+        if canonical_authority.get("schema_version") == PREPARATION_SCHEMA:
+            if (
+                operating_mode != "inactive_foundation" or preparation_database is None
+                or revalidate_authority is None
+                or project_id != canonical_authority.get("project_id")
+            ):
+                raise WorkspaceIntegrityError("pending Mission requires its validated inactive preparation")
+            validate_pending_mission(canonical_authority)
+        elif preparation_database is not None:
+            raise WorkspaceIntegrityError("private preparation image requires a pending Mission")
+        if project_id == BSD_PROJECT_ID and canonical_authority.get("canonical_state_path") != BSD_STATE_PATH:
+            raise WorkspaceIntegrityError("BSD Store cannot use another project's canonical source")
         paths.revalidate_physical()
         if paths.database.exists():
             raise WorkspaceAlreadyInitializedError(
@@ -30066,12 +30081,13 @@ class WorkspaceStore:
             observation_environment=observation_environment,
         )
         now = clock()
+        database = preparation_database if preparation_database is not None else paths.database
         capability = _genesis_migration_capability(
-            paths.database,
+            database,
             root_identity=paths.root_identity,
         )
         paths.revalidate_physical(require_root=True)
-        connection = _connect_workspace(paths.database)
+        connection = _connect_workspace(database)
         try:
             _apply_migrations(connection, applied_at=now, capability=capability)
             connection.execute("BEGIN IMMEDIATE")
@@ -30140,10 +30156,18 @@ class WorkspaceStore:
                     connection.execute("ROLLBACK")
                 raise
             verify_schema(connection)
+            if preparation_database is not None:
+                store.verify_integrity(_connection_override=connection)
         except BaseException:
             connection.close()
             raise
         connection.close()
+        if preparation_database is not None:
+            # The closed, verified SQLite image is bound to the final root inode.
+            # A killed or concurrent preparation cannot publish a partial image
+            # or replace another Store.
+            paths.revalidate_physical(require_root=True)
+            os.link(preparation_database, paths.database)
         paths.revalidate_physical(require_root=True, require_database=True)
         store.verify_integrity()
         store._observe_event(
@@ -31582,6 +31606,18 @@ class WorkspaceStore:
             raise ValueError("observation cut must be nonnegative")
         metadata = self._metadata(bound)
         schema_version = int(metadata["schema_version"])
+        if (metadata["operating_mode"] == "inactive_foundation"
+            and loads_strict_json_object(metadata["canonical_authority_json"]).get("schema_version") == PREPARATION_SCHEMA):
+            # The only declared cut of a prepared Store is its authenticated
+            # empty genesis. This grants no indexed owner or Mission operations.
+            if cut_project_commit not in (None, 0):
+                raise ValueError("prepared Discovery is bound to the inactive genesis cut")
+            self.verify_integrity(_connection_override=bound)
+            return deep_freeze({
+                "route": "prepared_mission_genesis", "observed_project_commit": 0, "project_commit": 0,
+                "root_identity": metadata["root_identity"], "root_digest": metadata["current_root_digest"],
+                "transition_head_digest": None, "canonical_authority_digest": metadata["canonical_authority_digest"],
+            })
         if schema_version not in {10, 12, 13} or int(metadata["root_digest_version"]) != 6:
             raise OwnerContentIndexUnavailableError("bounded observation authentication requires root6")
         self._verify_native_root6_retrieval_boundary(bound, metadata)
@@ -33716,6 +33752,14 @@ class WorkspaceStore:
             )
         metadata = self._metadata(connection)
         self._verify_current_generation_if_required(connection, metadata)
+        if metadata["operating_mode"] == "inactive_foundation":
+            raw_authority = str(metadata["canonical_authority_json"])
+            foundation = loads_strict_json_object(raw_authority)
+            binding = canonical_payload(foundation)
+            if binding.text != raw_authority or binding.sha256 != metadata["canonical_authority_digest"]:
+                raise WorkspaceIntegrityError("inactive foundation authority binding digest mismatch")
+            if foundation.get("schema_version") == PREPARATION_SCHEMA:
+                raise WorkspaceIntegrityError("a pending Mission has no execution or writer authority")
         if str(metadata["operating_mode"]) == "pre_cutover_observer":
             raise WorkspaceIntegrityError(
                 "retired pre_cutover_observer workspaces are history-only"
@@ -47490,10 +47534,33 @@ class WorkspaceStore:
                 if str(metadata["root_identity"]) != expected_root_identity:
                     raise WorkspaceIntegrityError("workspace root identity changed")
                 authority_json = str(metadata["canonical_authority_json"])
-                if historical_schema6 or historical_schema7 or historical_schema8:
+                foundation_authority = (
+                    loads_strict_json_object(authority_json)
+                    if metadata["operating_mode"] == "inactive_foundation" else {}
+                )
+                if foundation_authority.get("schema_version") == PREPARATION_SCHEMA:
+                    try:
+                        validate_pending_mission(foundation_authority)
+                    except (TypeError, ValueError) as exc:
+                        raise WorkspaceIntegrityError("invalid pending BSD Mission binding") from exc
+                    if (
+                        canonical_payload(foundation_authority).text != authority_json
+                        or self.project_id != foundation_authority["project_id"]
+                        or schema.schema_version != SCHEMA_VERSION
+                        or metadata["root_digest_version"] != 1
+                        or metadata["lifecycle"] != "offline"
+                        or metadata["current_project_commit"] != 0
+                        or metadata["current_writer_epoch"] is not None
+                        or metadata["transition_head_digest"] is not None
+                        or connection.execute("SELECT 1 FROM writer_epoch LIMIT 1").fetchone()
+                    ):
+                        raise WorkspaceIntegrityError("pending BSD Mission must be an unused offline foundation")
+                elif historical_schema6 or historical_schema7 or historical_schema8:
                     loads_strict_json_object(authority_json)
                 else:
-                    _validated_current_canonical_authority_json(authority_json)
+                    live_authority = _validated_current_canonical_authority_json(authority_json)
+                    if self.project_id == BSD_PROJECT_ID and live_authority["canonical_state_path"] != BSD_STATE_PATH:
+                        raise WorkspaceIntegrityError("BSD Store cannot use another project's canonical source")
                 if (
                     _digest(authority_json.encode("utf-8"))
                     != metadata["canonical_authority_digest"]

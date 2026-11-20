@@ -1,0 +1,65 @@
+# Working on the Birch and Swinnerton-Dyer conjecture
+
+The selected mathematical target is `claim.BSD-RANK` in
+`project.birch_swinnerton_dyer`. Prove the equality between the rank of
+$E(\mathbb Q)$ and the order of vanishing of $L(E,s)$ at $s=1$ for every
+elliptic curve over $\mathbb Q$, or rigorously exhibit a curve on which the
+two ranks differ. The [project charter](README.md) explains the scope,
+known cases and possible openings. The [project record](research_state.json)
+gives the exact target and its proof and counterexample criteria.
+
+## Role1 and researchers
+
+Role1 owns the scientific direction of the whole problem. Do mathematics
+yourself, combine results from different investigations, and choose where
+independent researchers or a continuing investigation could change the next
+decision. A researcher can develop a better approach to the assigned question
+and bring an unexpected result directly to Role1. Helpers can derive a genuinely
+different construction or challenge the step that matters. Let scientific need
+determine the mix. Changing the research subject carries forward these methods.
+An earlier project's Strategy, unfinished assignments and proof obligations
+belong to that earlier project. [Investigative autonomy](../../../../docs/systems/mathematical_research/Mission_Organization/Authority_And_Investigative_Autonomy.md#purpose-guides-research-without-fixing-an-itinerary) · [Delegating sustained work](../../../../docs/systems/mathematical_research/Mission_Organization/Sustained_Attention.md#delegation-that-preserves-depth-and-wider-command)
+
+For a first Strategy, pick a mathematical question whose answer could change
+what you try. For example, a proposed descent for a family might bound its
+algebraic ranks by two. Which curves satisfy the local conditions? How could
+one certify two independent rational points on those same curves? Even if
+both steps work, what controls the second derivative of the complex
+$L$-function there? You may start elsewhere or explore a question whose first
+useful test is still to be discovered. Preserve the useful part of a conditional
+argument and trace the effect of corrections to the conclusions that used it.
+[Combining conditional results](../../../../docs/systems/mathematical_research/Research_Method/Composition_And_Correction.md#conditional-connections-and-honest-exploratory-reliance)
+
+## Finding and checking sources
+
+Use the supplied shared research reader. Its `usage` describes the available
+selections. In `discover`, search the internal corpus for `claim.BSD-RANK`
+and follow the returned read for the complete target. For outside work, search
+the external corpus by the result you need. For instance, a search for
+“generalized Kato classes” can help find the hypotheses of a theorem on
+Selmer groups. Follow the returned `source_read` to the theorem and the
+definitions it uses. Exact text, descriptions and combined search serve
+different mathematical questions. If relevant material seems absent, consult
+`discovery_status` for the actual coverage. Results can point to sources or
+prior contributions. Their mathematical force comes from the argument and its
+hypotheses.
+
+## Preserving a result
+
+Record the strongest claim you can support and the question it leaves open.
+For a calculation, preserve enough for an independent reader to replay the
+decisive inference. On a specific curve this might include the exact
+Weierstrass model, coordinates, an independence argument, the normalization
+of the $L$-function and a certified error bound for a nonzero derivative.
+Exact vanishing needs its own justification. A Selmer upper bound and a list
+of rational points provide opposite bounds whose gap may still contain the
+answer.
+
+If an argument purports to settle the full target, preserve the exact argument,
+direction, dependencies and available certificate immediately. Use the
+complete-target Candidate route bound to this BSD target when supplied. If
+your role lacks that operation or its target binding is wrong, preserve the
+material within your actual permissions and notify Role1 with its exact
+reference. Keep a potential proof private. Independent triage, review and
+admission examine the claim. A private manuscript can develop alongside
+review with its revision and review status made clear.

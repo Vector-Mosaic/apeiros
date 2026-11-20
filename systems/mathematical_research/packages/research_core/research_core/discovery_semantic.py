@@ -38,12 +38,17 @@ def canonical_records(service: Any, *, authority_digest: str) -> tuple[dict[str,
     metadata = service._store.read_metadata()
     if metadata["canonical_authority_digest"] != authority_digest:
         raise WorkspaceIntegrityError("discovery canonical authority differs from selected source cut")
-    snapshot = canonical_snapshot_in_snapshot(service)
-    authority = deep_thaw(snapshot.authority_vector.to_mapping())
+    from .prepared_discovery import PreparedDiscoveryReader
+    if isinstance(service, PreparedDiscoveryReader):
+        authority, state = service.canonical_state()
+    else:
+        snapshot = canonical_snapshot_in_snapshot(service)
+        authority = deep_thaw(snapshot.authority_vector.to_mapping())
+        state = deep_thaw(snapshot.state)
     if digest(canonical_json_bytes(authority)) != authority_digest:
         raise WorkspaceIntegrityError("discovery canonical authority digest differs")
     records = []
-    for family, value in sorted(deep_thaw(snapshot.state).items()):
+    for family, value in sorted(state.items()):
         # Enumerate every schema-owned family, including scalar metadata and
         # empty arrays. No benchmark-specific IDs and no field allowlist loss.
         entries = list(enumerate(value)) if isinstance(value, list) and value else [(None, value)]

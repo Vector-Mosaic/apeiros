@@ -45,8 +45,10 @@ def normalize(selection: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _request(payload: Mapping[str, Any], *, source_read: bool = False) -> dict[str, Any]:
-    value = os.environ.get("RH_RESEARCH_DISCOVERY_SOCKET")
+def _request(payload: Mapping[str, Any], *, source_read: bool = False,
+             shared_library: bool = False) -> dict[str, Any]:
+    binding = "RESEARCH_SHARED_LIBRARY_SOCKET" if shared_library else "RH_RESEARCH_DISCOVERY_SOCKET"
+    value = os.environ.get(binding)
     if not value or not Path(value).is_absolute():
         _error("research_discovery_unavailable", "The local mathematical discovery reader is not configured.")
     # The transport bounds malformed responses, not indexing work or useful CPU.
@@ -83,6 +85,54 @@ def _request(payload: Mapping[str, Any], *, source_read: bool = False) -> dict[s
     return result
 
 
+def _external_library_request(payload: Mapping[str, Any], *, source_read: bool = False) -> dict[str, Any]:
+    """Use the separately enrolled library. Its database may also serve other Missions."""
+    operation = payload["operation"]
+    if operation not in {"status", "search", "read", "render_page"}:
+        raise ValueError("unsupported external library read")
+    if operation in {"search", "status"}:
+        payload = {**payload, "corpora": ["external"]}
+    result = _request(payload, source_read=source_read, shared_library=True)
+    denied = {"status": "unavailable", "reason": "source_not_available_to_this_reader"}
+    if result.get("status") == "unavailable":
+        # A supplied handle must not distinguish an absent item from a private one.
+        return denied if operation == "read" else result
+    if operation in {"read", "render_page"} and result.get("source", {}).get("corpus") != "external":
+        return denied
+
+    coverage = result.get("coverage", [])
+    declarations = coverage.get("declared_inputs", []) if isinstance(coverage, dict) else coverage
+    if any(entry.get("corpus") != "external" for entry in declarations):
+        raise WorkspaceIntegrityError("shared library returned coverage outside its external selection")
+    if operation == "status":
+        return result
+    records = result["items"] if operation == "search" else [result]
+    checked_targets = {}
+    for lead in records:
+        for entry in (lead, *lead.get("work_matches", [])):
+            if entry.get("source", {}).get("corpus") != "external" or "occurrences" in entry:
+                raise WorkspaceIntegrityError("shared library returned a hit outside its external selection")
+            # A bibliographic notice belongs to its external source. Its derived
+            # resolution can point anywhere in the underlying multi-Mission index.
+            for notice in entry.get("known_notices", []):
+                resolution = notice.pop("target_resolution", None)
+                if not isinstance(resolution, dict) or resolution.get("state") != "indexed":
+                    continue
+                followup = resolution.get("read", {})
+                handle = followup.get("handle")
+                if not isinstance(handle, str):
+                    continue
+                key = (handle, result["index_id"], resolution.get("observed_generation"))
+                if key not in checked_targets:
+                    target = _request({"operation": "read", "handle": handle, "index_id": key[1],
+                                       "snapshot": key[2]}, source_read=True, shared_library=True)
+                    checked_targets[key] = (target.get("source", {}).get("source_id")
+                                            if target.get("source", {}).get("corpus") == "external" else None)
+                if checked_targets[key] and checked_targets[key] == notice.get("target_source_id"):
+                    notice["target_resolution"] = resolution
+    return result
+
+
 def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, current: bool = False,
                        canonical_cache: dict[str, Any] | None = None) -> bool:
     """Recheck live source custody before exposing any cached internal body."""
@@ -102,6 +152,11 @@ def _source_authorized(service: Any, source: Mapping[str, Any], cut: int, *, cur
     handle = metadata.get("source_handle")
     if not isinstance(handle, str):
         raise WorkspaceIntegrityError("internal discovery source lacks its exact scientific handle")
+    from .prepared_discovery import PreparedDiscoveryReader
+    if isinstance(service, PreparedDiscoveryReader):
+        seed = metadata.get("canonical_record")
+        if not (handle.startswith("canonical:") and isinstance(seed, Mapping) and "revision" not in seed):
+            return False
     original = source.get("original", {})
     expected_digest = original.get("sha256") if isinstance(original, Mapping) else None
     if not isinstance(expected_digest, str) or re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None:
@@ -409,7 +464,8 @@ def _compact_source_context(item: dict[str, Any]) -> None:
 
 def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
              position: Mapping[str, Any] | None,
-             index_binding: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+             index_binding: Mapping[str, Any] | None = None,
+             shared_library: bool = False) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Return a qualified page and a private position for Core's signed cursor."""
     mode = selection["mode"]
     # This cache lives only within this authenticated held read operation. It
@@ -420,11 +476,16 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
         "state": "none", "snapshot": None, "recipe_id": None,
         "coverage": {}, "candidate_scope": {}, "items": [], "next_cursor": None,
     }
-    binding = {"mission_id": service._mission_id, "project_id": service.project_id,
+    request_reader = _external_library_request if shared_library else _request
+    if shared_library and mode == "discover":
+        if "corpora" in selection and set(selection["corpora"]) != {"external"}:
+            _error("research_discovery_request_invalid", "The shared literature library accepts only external sources.")
+        selection = {**selection, "corpora": ["external"]}
+    binding = {} if shared_library else {"mission_id": service._mission_id, "project_id": service.project_id,
                "root_identity": service._store.read_observation_cut()["root_identity"],
                "project_commit_cut": cut}
     if mode == "discovery_status":
-        observed = _request({"operation": "status", **binding})
+        observed = request_reader({"operation": "status", **binding})
         result.update(state="present", snapshot=observed.get("snapshot"), recipe_id=observed.get("recipe_id"),
                       coverage={"index_id": observed.get("index_id"), "configured": True,
                                 "declared_inputs": observed.get("coverage", []),
@@ -434,7 +495,7 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
     if mode == "source_read":
         request = {"operation": "read", "handle": selection["handle"],
                    "before": selection.get("before", 0), "after": selection.get("after", 0)}
-        observed = _request(request, source_read=True)
+        observed = request_reader(request, source_read=True)
         if observed.get("status") == "unavailable":
             result.update(state="unavailable", coverage={"reason": observed["reason"]})
             return result, None
@@ -457,7 +518,7 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
         elif representation == "page_image":
             if type(selection.get("page_number")) is not int or selection["page_number"] < 1:
                 _error("research_discovery_request_invalid", "A page-image read requires an exact positive page number.")
-            image_result = _request({"operation": "render_page", "handle": selection["handle"],
+            image_result = request_reader({"operation": "render_page", "handle": selection["handle"],
                                      "page_number": selection["page_number"],
                                      "index_id": observed["index_id"]}, source_read=True)
             if image_result.get("status") == "unavailable":
@@ -518,7 +579,7 @@ def retrieve(service: Any, selection: Mapping[str, Any], *, cut: int,
                 request[name] = value
         if semantic and ranking_profile is not None:
             request["ranking_profile"] = ranking_profile
-        observed = _request(request)
+        observed = request_reader(request)
         observed_profile = observed.get("ranking_profile")
         if semantic and observed_profile is None:
             # Reader releases before the ranking extension implement only the

@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "kind": "mathematical_research_project_preparation",
+  "project": {
+    "id": "project.birch_swinnerton_dyer",
+    "title": "Birch and Swinnerton-Dyer conjecture",
+    "proof_status": "incomplete",
+    "active_target": "claim.BSD-RANK"
+  },
+  "target": {
+    "id": "claim.BSD-RANK",
+    "objective": "Resolve the rank form of the Birch and Swinnerton-Dyer conjecture. Prove that for every elliptic curve E over Q the order of vanishing at s = 1 of its Hasse–Weil L-function equals the rank of E(Q), or give a rigorously verified counterexample.",
+    "quantifier": "for_every_elliptic_curve_over_Q",
+    "left_hand_side": "order_of_vanishing_of_L(E,s)_at_s=1",
+    "right_hand_side": "rank_over_Z_of_E(Q)_modulo_torsion",
+    "proof_criterion": "An unconditional argument establishes equality for all elliptic curves over Q. A proved reduction to cases all rigorously settled also suffices.",
+    "counterexample_criterion": "Identify one nonsingular elliptic curve over Q and prove that its two ranks differ. Exact ranks or rigorous disjoint bounds suffice.",
+    "related_refinement": "The leading-coefficient formula is a stronger refinement. It can inform a proof, but the rank equality alone settles this target.",
+    "source_ref": "source.wiles_clay_bsd"
+  },
+  "sources": [
+    {
+      "id": "source.wiles_clay_bsd",
+      "author": "Andrew Wiles",
+      "title": "The Birch and Swinnerton-Dyer Conjecture",
+      "url": "https://www.claymath.org/wp-content/uploads/2022/05/birchswin.pdf",
+      "locator": "Page 2, conjecture and remark on the refined formula"
+    }
+  ]
+}

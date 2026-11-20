@@ -1,8 +1,10 @@
 # Mathematical Research
 
 This system owns structured mathematical-theorem research and adversarial proof
-audit. Riemann Hypothesis research is its first and currently only implemented
-project.
+audit. The [Riemann Hypothesis](projects/riemann_hypothesis/README.md) has
+its own Mission and Store. The [Birch and Swinnerton-Dyer
+project](projects/birch_swinnerton_dyer/README.md) has a separate target and
+an offline Mission preparation path.
 
 Canonical documentation starts at:
 
@@ -11,12 +13,8 @@ Canonical documentation starts at:
 Canonical machine state starts at:
 
 - `projects/riemann_hypothesis/research_state.json`
+- `projects/birch_swinnerton_dyer/research_state.json`
 
-Validate the tracked state with:
-
-```text
-python scripts/tools/validate_mathematical_research.py validate --root .
-```
-
-Passing validation or numerical diagnostics is not a proof of RH or of any
-all-order theorem.
+See the [system's testing guide](../../docs/systems/mathematical_research/Testing.md#canonical-commands)
+for staging procedures and [the BSD project](projects/birch_swinnerton_dyer/README.md)
+for its mathematical proof standard.

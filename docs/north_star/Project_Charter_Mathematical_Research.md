@@ -20,14 +20,11 @@ checkable results.
 
 [Private operational or separate-project material omitted.]
 
-The first and currently only implemented project is the Riemann Hypothesis.
-The system boundary is general enough to host another theorem project, but no
-generic proof engine or cross-project abstraction is claimed until a second
-real project establishes that need.
+[Private operational or separate-project material omitted.]
 
 ## Success definition
 
-- The ultimate outcome is a correct proof or disproof of RH whose exact
+- Each project seeks a correct proof or disproof of its own target whose exact
   statement, dependencies, derivation, assumptions, and verification package
   can withstand independent reconstruction. No architecture or software gate
   makes that outcome likely or claims it has occurred.
