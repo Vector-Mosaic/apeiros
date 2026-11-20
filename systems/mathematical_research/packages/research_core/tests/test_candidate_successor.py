@@ -21,6 +21,7 @@ from research_core.candidate_revision import (  # noqa: E402
     CANDIDATE_REVISION_SCHEMA_REPO_PATH,
     CANDIDATE_REVISION_V3_SCHEMA_REPO_PATH,
     CANDIDATE_REVISION_V4_SCHEMA_REPO_PATH,
+    CandidateIdentityChange,
     CandidateRevisionV2,
     CandidateRevisionV3,
     CandidateRevisionV4,
@@ -563,6 +564,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
         first = _base_candidate(authority)
         persisted = _persisted(first)
         changes = {
+            "proposal_kind": "mathematical_statement",
             "exact_statement": "A materially different transfer assertion.",
             "mechanism": "A new resolvent mechanism.",
             "hypotheses": ("a different domain hypothesis",),
@@ -571,22 +573,22 @@ class CandidateSuccessorContractTests(unittest.TestCase):
             "scope_and_reach": "a different theorem scope",
         }
         for field_name, changed_value in changes.items():
-            with (
-                self.subTest(field=field_name),
-                self.assertRaisesRegex(
-                    ValueError,
-                    "linked new identity",
-                ),
-            ):
-                _base_candidate(
-                    authority,
-                    predecessor=persisted,
-                    **{field_name: changed_value},
-                )
+            with self.subTest(field=field_name):
+                with self.assertRaisesRegex(CandidateIdentityChange, "linked new identity") as rejected:
+                    _base_candidate(authority, predecessor=persisted, **{field_name: changed_value})
+                self.assertEqual(rejected.exception.changed_fields, (field_name,))
+
+        with self.assertRaises(CandidateIdentityChange) as omission:
+            _base_candidate(authority, predecessor=persisted, domain=None, normalization=None)
+        self.assertEqual(omission.exception.changed_fields, ("domain", "normalization"))
+        with self.assertRaises(CandidateIdentityChange) as editorial:
+            _base_candidate(authority, predecessor=persisted, exact_statement=first.document["exact_statement"] + " ")
+        self.assertEqual(editorial.exception.changed_fields, ("exact_statement",))
 
         revised_basis = _base_candidate(
             authority,
             predecessor=persisted,
+            hypotheses=tuple(reversed(first.document["hypotheses"])),
             gaps=("the closure argument still has one exact unresolved step",),
             objections=("the current estimate may not survive completion",),
         )

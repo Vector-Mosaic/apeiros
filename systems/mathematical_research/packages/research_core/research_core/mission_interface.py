@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .candidate_revision import (
+    CandidateIdentityChange,
     CandidateRevision,
     PersistedCandidateRevision,
     candidate_a1_requirement,
@@ -5577,15 +5578,14 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                 if isinstance(exc, MissionOperationContractError)
                 else str(exc) or type(exc).__name__
             )
+            error_location = exc.location if isinstance(exc, MissionOperationContractError) else None
+            if operation == RECORD_CANDIDATE and isinstance(exc, CandidateIdentityChange):
+                error_location = "$.input." + exc.changed_fields[0]
             return _semantic_result(
                 operation,
                 error_code=code,
                 error_message=error_message,
-                error_location=(
-                    exc.location
-                    if isinstance(exc, MissionOperationContractError)
-                    else None
-                ),
+                error_location=error_location,
                 unavailable=code
                 in {"mission_material_unavailable", "mission_operation_unavailable", "research_discovery_unavailable"},
             )
@@ -5740,7 +5740,9 @@ class MissionInterface(ParticipantMissionInterfaceMixin):
                     "an existing Candidate can revise only its own current head"
                 )
             predecessor = selected_predecessor
-            if predecessor_dependency is not None:
+            # Revising this Candidate already guards its exact head as the write target.
+            # A fresh Candidate must guard the distinct predecessor as a dependency.
+            if current is None and predecessor_dependency is not None:
                 dependencies = self._merge_dependency_heads(
                     dependencies,
                     {predecessor_dependency[0]: predecessor_dependency[1]},

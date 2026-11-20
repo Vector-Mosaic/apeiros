@@ -404,6 +404,108 @@ test('participant research and root retrieve deliver attributed page images outs
   } finally { await h.cleanup() }
 })
 
+test('calculation output listing corrects a thread selector and keeps root and helper snapshots available as evidence', async t => {
+  const h = await harness()
+  let runtime: Awaited<ReturnType<typeof createParticipantRuntime>> | undefined
+  t.after(async () => { try { await runtime?.close() } finally { await h.cleanup() } })
+  const principal = { participantId: 'participant-root', executionId: 'root', nativeThreadId: 'thread-root' }
+  const helper = { ...principal, nativeThreadId: 'thread-helper' }
+  await h.add('root', 'mission.role1', 'role1')
+  await h.store.update(state => { state.executions.root!.nativeCustodyId = 'custody-root' })
+  await h.store.reconcileNativeHelpers({ executionId: 'root', rootNativeThreadId: principal.nativeThreadId,
+    rootCustodyId: 'custody-root', members: [{ threadId: helper.nativeThreadId, parentThreadId: principal.nativeThreadId, custodyId: 'custody-helper' }] })
+  const pages = new ParticipantResultCustody(path.join(h.directory, 'participant-results'))
+  const operations = new ParticipantOperationCustody(path.join(h.directory, 'participant-operations'), pages)
+  const hash = (value: string) => createHash('sha256').update(value).digest('hex')
+  for (const member of [principal, helper]) {
+    const name = member === principal ? 'root' : 'helper'
+    const key = hash(JSON.stringify(['custody-' + name, 'turn-' + name, 'call-' + name, 'cell-' + name]))
+    const id = hash('root\0host-code-mode:' + key + ':0')
+    const request = { tool: 'host_code_mode_collection', arguments: { collection_key: key, ordinal: 0 } }
+    await operations.begin(id, member, request)
+    await operations.complete(id, member, request, { status: 'collected', output: name + ' exact result' }, true)
+    await h.store.update(state => {
+      const root = state.executions.root!
+      const target = member === principal ? root : root.nativeHelpers![member.nativeThreadId]!
+      target.nativeCodeModeCollections[key] = { custodyId: 'custody-' + name, turnId: 'turn-' + name,
+        callId: 'call-' + name, cellId: 'cell-' + name, ordinal: 0, collected: true,
+        pendingOperationId: null, lastRetainedOperationId: id }
+    })
+  }
+  const readOrg = h.bridge.readOrganization.bind(h.bridge)
+  let failRead = false
+  const privateMarker = 'private calculation owner diagnostic'
+  h.bridge.readOrganization = async (request, ...args) => {
+    if (request.mode !== 'authorize_execution_control') return readOrg(request, ...args)
+    assert.deepEqual(args[0], principal)
+    if (failRead) throw new Error(privateMarker)
+    return { mission_id: 'mission', authorization: { target_participant_id: principal.participantId, target_execution_id: 'root',
+      target_native_thread_id: principal.nativeThreadId, action: request.action } }
+  }
+  const config = { ...h.config, pythonPath: 'python3', codexHome: h.directory, missionWorkspaceRoot: h.directory, releaseSha: 'a'.repeat(40) }
+  runtime = await createParticipantRuntime(config, h.bridge, { create: () => { throw new Error('No native launch needed to list retained output') } })
+  const owner = runtime.host as unknown as { tool(executionId: string, call: DynamicToolCall, context: GoalEpochOperationContext): Promise<DynamicToolCallResult> }
+  const context = { signal: new AbortController().signal, rootThreadId: principal.nativeThreadId, callerThreadId: helper.nativeThreadId,
+    parentThreadId: principal.nativeThreadId, depth: 1, turnId: 'turn', status: 'active', internalHelper: true,
+    grantId: null, assignmentId: null, executionId: 'root', mode: 'goal' } as GoalEpochOperationContext
+  const invoke = async (id: string, args: JsonObject, tool = 'rh_mission_calculation') => {
+    const result = await owner.tool('root', { threadId: helper.nativeThreadId, turnId: 'turn', callId: id,
+      tool, namespace: null, arguments: args }, context)
+    return { success: result.success, body: JSON.parse(result.contentItems[0]!.text) }
+  }
+  const valid = { action: 'code_mode_list', execution_id: 'root', page_size: 20 }
+  const wrong = { ...valid, native_thread_id: helper.nativeThreadId }
+  const rejected = await invoke('wrong-selector', wrong)
+  assert.equal(rejected.success, false)
+  assert.equal(rejected.body.status, 'read_failed')
+  assert.equal(rejected.body.error.code, 'participant_calculation_fields_invalid')
+  assert.deepEqual(rejected.body.correction.call, { tool: 'rh_mission_calculation', arguments: valid })
+  assert.match(rejected.body.correction.meaning, /native_thread_id/)
+  assert.match(rejected.body.correction.meaning, /next_after/)
+  const helperOperationId = (callId: string) => hash(['root', helper.nativeThreadId, callId].join('\0'))
+  const failed = await operations.read(helperOperationId('wrong-selector'), principal)
+  assert.equal(failed.success, false)
+  assert.deepEqual(failed.response, rejected.body)
+  assert.deepEqual(failed.request, { tool: 'rh_mission_calculation', arguments: wrong, native_actor: {
+    root_thread_id: principal.nativeThreadId, parent_thread_id: principal.nativeThreadId, thread_id: helper.nativeThreadId,
+    turn_id: 'turn', call_id: 'wrong-selector' } })
+  assert.deepEqual(await invoke('wrong-selector', wrong), rejected)
+  const listed = await invoke('fixed-list', rejected.body.correction.call.arguments)
+  assert.equal(listed.success, true)
+  assert.deepEqual(listed.body.collections.map((item: JsonObject) => item.native_thread_id).sort(), [helper.nativeThreadId, principal.nativeThreadId])
+  const listId = helperOperationId('fixed-list')
+  assert.deepEqual(listed.body.custody_reference, { reference: 'participant-operation:root#' + listId,
+    identity: 'sha256:' + (await operations.read(listId, principal)).requestDigest })
+  const retained = await runtime.host.readCalculationDemonstration('root', listId, principal)
+  assert.deepEqual(retained.response, listed.body)
+  assert.deepEqual(await invoke('fixed-list', valid), listed)
+  const original = await invoke('read-original-list', { operation: 'original_operation', input: { operation_id: listId } }, 'rh_mission_organization')
+  assert.deepEqual(original.body.original_response, listed.body)
+  const first = await invoke('first-page', { ...valid, page_size: 1 })
+  const last = await invoke('last-page', { ...valid, page_size: 1, after: first.body.next_after })
+  assert.equal(first.body.next_after, first.body.collections[0].collection_key)
+  assert.equal(last.body.next_after, null)
+  assert.deepEqual([...first.body.collections, ...last.body.collections], listed.body.collections)
+  const helperHead = listed.body.collections.find((item: JsonObject) => item.native_thread_id === helper.nativeThreadId)
+  const receipt = await invoke('helper-output', { action: 'code_mode_receipt', execution_id: 'root', collection_key: helperHead.collection_key, ordinal: 0 })
+  assert.equal(receipt.success, true)
+  assert.equal(receipt.body.original.response.output, 'helper exact result')
+  failRead = true
+  const unavailable = await invoke('unavailable-list', valid)
+  assert.equal(unavailable.success, false)
+  assert.equal(unavailable.body.status, 'read_failed')
+  assert.equal(JSON.stringify(unavailable.body).includes(privateMarker), false)
+  failRead = false
+  let collections = 0
+  runtime.host.collectNativeCodeMode = async () => { collections++; throw new Error('lost collection reply') }
+  const collect = { action: 'code_mode_collect', execution_id: 'root' }
+  const uncertain = await invoke('collect-once', collect)
+  assert.equal(uncertain.success, false)
+  assert.equal(uncertain.body.status, 'not_confirmed')
+  assert.deepEqual(await invoke('collect-once', collect), uncertain)
+  assert.equal(collections, 1)
+})
+
 test('organic helper contributions use current parent authority and retain the actual native actor', async () => {
   const h = await harness()
   try {

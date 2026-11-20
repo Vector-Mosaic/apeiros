@@ -1393,6 +1393,11 @@ export class ParticipantMissionHost {
       || (call.tool === 'rh_mission_organization' && ['usage', 'read', 'list', 'original_operation'].includes(String(argumentsObject.operation)))
       || (call.tool === 'rh_mission_message' && ['usage', 'read', 'list'].includes(String(messageRequest.operation)))
       || (['rh_mission_a1_review', 'rh_mission_admission'].includes(call.tool) && ['usage', 'retrieve'].includes(String(argumentsObject.mode)))
+    // Even an observational calculation reply is a citable snapshot with its
+    // own original receipt. Keep these reads on the retained replay path.
+    const calculationInspection = call.tool === 'rh_mission_calculation'
+      && ['usage', 'read', 'list', 'continuation', 'delivery_read', 'code_mode_list', 'code_mode_receipt', 'readOperation'].includes(String(argumentsObject.action))
+    let calculationReadReturned = false
     let output: JsonObject
     let admittedRequestDigest: string | null = null
     let responseRecorded = false
@@ -1441,6 +1446,7 @@ export class ParticipantMissionHost {
         try {
           output = ['write', 'interrupt', 'terminate'].includes(String(action))
             ? await this.requireControl().admit(dispatch) : await dispatch()
+          calculationReadReturned = true
         } finally { this.activeToolCalls.delete(originalId) }
       } else if (call.tool === 'rh_mission_organization') {
         const request = object(call.arguments, 'organization request')
@@ -1529,6 +1535,10 @@ export class ParticipantMissionHost {
       if (readOnly) {
         response = { status: 'read_failed', operation_id: originalId, error: wireError(error),
           meaning: 'This read returned no usable result. Its operation_id identifies this call; it is not a mutating operation receipt. Use the tool usage contract to correct an invalid request; unresolved owner failures require diagnosis.' }
+      } else if (calculationInspection && admittedRequestDigest !== null && !calculationReadReturned) {
+        response = { status: 'read_failed', operation_id: originalId, error: wireError(error),
+          owner_read: originalOperationRead(originalId),
+          meaning: 'This calculation inspection returned no usable result. Its original receipt identifies this read. A fresh call requests a new observation; any earlier action being inspected keeps its own outcome.' }
       } else if (call.tool === 'rh_mission' && admittedRequestDigest !== null && !responseRecorded && !scientificDispatchStarted
           && error instanceof ParticipantAdmissionDeniedError) {
         response = { status: 'rejected', operation_id: originalId, error: { code: error.code, outcome: 'not_executed' },

@@ -44,7 +44,7 @@ CANDIDATE_REVISION_V5_SCHEMA_REPO_PATH = (
     "systems/mathematical_research/contracts/schemas/candidate_revision.v5.schema.json"
 )
 
-_IDENTITY_FIELDS = (
+CANDIDATE_IDENTITY_FIELDS = (
     "proposal_kind",
     "exact_statement",
     "mechanism",
@@ -993,13 +993,18 @@ def _candidate_revision_from_document(
     return CandidateRevisionV5(**values)
 
 
-def _identity_material(document: Mapping[str, Any]) -> Mapping[str, Any]:
-    return deep_freeze(
-        {
-            key: deep_thaw(document[key]) if key in document else None
-            for key in _IDENTITY_FIELDS
-        }
-    )
+class CandidateIdentityChange(ValueError):
+    """A same-ID submission differs on specific fields of the normalized proposal."""
+
+    def __init__(self, changed_fields: tuple[str, ...]) -> None:
+        self.changed_fields = changed_fields
+        super().__init__(
+            "An identity-defining Candidate change requires a linked new identity. "
+            "Fields differing from the current revision: " + ", ".join(changed_fields) + ". "
+            "For a support or standing update, copy the current proposal's defining fields exactly "
+            "and retain its still-applicable content. For a different proposal, choose a fresh "
+            "candidate_id and name the same current predecessor revision in predecessor and genealogy."
+        )
 
 
 def _persisted_reference(
@@ -1012,6 +1017,29 @@ def _persisted_reference(
             "digest_sha256": value.payload_digest,
         }
     )
+
+
+def _validate_candidate_lineage(
+    candidate: CandidateRevision, predecessor: PersistedCandidateRevision | None,
+) -> None:
+    if predecessor is None:
+        return
+    previous = predecessor.record.document
+    if previous["candidate_id"] == candidate.document["candidate_id"]:
+        changed = tuple(
+            field for field in CANDIDATE_IDENTITY_FIELDS
+            if previous.get(field) != candidate.document.get(field)
+        )
+        if changed:
+            raise CandidateIdentityChange(changed)
+        return
+
+    expected_link = _persisted_reference(predecessor)
+    if not any(edge["candidate_ref"] == expected_link for edge in candidate.document.get("genealogy", ())):
+        raise ValueError(
+            "A new Candidate identity requires an exact genealogy link to its predecessor. "
+            "Use the same Candidate id and revision in predecessor and genealogy[].candidate."
+        )
 
 
 def _prepare_candidate_revision_v2_legacy_document(
@@ -1129,27 +1157,7 @@ def _prepare_candidate_revision_v2_legacy_document(
     candidate = _candidate_revision_from_document(document, repo_root=repo_root)
     if type(candidate) is not CandidateRevisionV2:
         raise ValueError("Candidate-v2 preparation produced the wrong schema version")
-    if predecessor is None:
-        return candidate
-    predecessor_id = str(predecessor.record.document["candidate_id"])
-    if predecessor_id == candidate_id:
-        if _identity_material(candidate.document) != _identity_material(
-            predecessor.record.document
-        ):
-            raise ValueError(
-                "identity-defining Candidate change requires a linked new identity"
-            )
-        return candidate
-
-    expected_link = _persisted_reference(predecessor)
-    linked = any(
-        deep_thaw(edge["candidate_ref"]) == deep_thaw(expected_link)
-        for edge in candidate.document.get("genealogy", ())
-    )
-    if not linked:
-        raise ValueError(
-            "new Candidate identity requires an exact genealogy link to its predecessor"
-        )
+    _validate_candidate_lineage(candidate, predecessor)
     return candidate
 
 
@@ -1276,27 +1284,7 @@ def prepare_candidate_revision_v3(
     candidate = _candidate_revision_from_document(document, repo_root=repo_root)
     if type(candidate) is not CandidateRevisionV3:
         raise ValueError("Candidate-v3 preparation produced the wrong schema version")
-    if predecessor is None:
-        return candidate
-    predecessor_id = str(predecessor.record.document["candidate_id"])
-    if predecessor_id == candidate_id:
-        if _identity_material(candidate.document) != _identity_material(
-            predecessor.record.document
-        ):
-            raise ValueError(
-                "identity-defining Candidate change requires a linked new identity"
-            )
-        return candidate
-
-    expected_link = _persisted_reference(predecessor)
-    linked = any(
-        deep_thaw(edge["candidate_ref"]) == deep_thaw(expected_link)
-        for edge in candidate.document.get("genealogy", ())
-    )
-    if not linked:
-        raise ValueError(
-            "new Candidate identity requires an exact genealogy link to its predecessor"
-        )
+    _validate_candidate_lineage(candidate, predecessor)
     return candidate
 
 
@@ -1443,27 +1431,7 @@ def prepare_candidate_revision(
     expected_type = CandidateRevisionV5 if participant else CandidateRevisionV4
     if type(candidate) is not expected_type:
         raise ValueError("Candidate preparation produced the wrong schema version")
-    if predecessor is None:
-        return candidate
-    predecessor_id = str(predecessor.record.document["candidate_id"])
-    if predecessor_id == candidate_id:
-        if _identity_material(candidate.document) != _identity_material(
-            predecessor.record.document
-        ):
-            raise ValueError(
-                "identity-defining Candidate change requires a linked new identity"
-            )
-        return candidate
-
-    expected_link = _persisted_reference(predecessor)
-    linked = any(
-        deep_thaw(edge["candidate_ref"]) == deep_thaw(expected_link)
-        for edge in candidate.document.get("genealogy", ())
-    )
-    if not linked:
-        raise ValueError(
-            "new Candidate identity requires an exact genealogy link to its predecessor"
-        )
+    _validate_candidate_lineage(candidate, predecessor)
     return candidate
 
 
@@ -1726,6 +1694,7 @@ def read_candidate_revision(
 
 
 __all__ = [
+    "CANDIDATE_IDENTITY_FIELDS",
     "CANDIDATE_REVISION_SCHEMA_REPO_PATH",
     "CANDIDATE_REVISION_SCHEMA_VERSION",
     "CANDIDATE_REVISION_V3_SCHEMA_REPO_PATH",
@@ -1734,6 +1703,7 @@ __all__ = [
     "CANDIDATE_REVISION_V3_SCHEMA_VERSION",
     "CANDIDATE_REVISION_V4_SCHEMA_VERSION",
     "CANDIDATE_REVISION_V5_SCHEMA_VERSION",
+    "CandidateIdentityChange",
     "CandidateRevision",
     "CandidateRevisionV2",
     "CandidateRevisionV3",

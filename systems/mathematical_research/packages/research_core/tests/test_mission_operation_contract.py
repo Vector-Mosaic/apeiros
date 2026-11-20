@@ -10,6 +10,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
+from research_core.candidate_revision import CANDIDATE_IDENTITY_FIELDS  # noqa: E402
 from research_core.mission_operation_contract import (  # noqa: E402
     CHECKPOINT,
     INTERPRET_MATERIAL,
@@ -52,6 +53,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     validate_semantic_result,
 )
 from research_core.research_model import deep_thaw  # noqa: E402
+from research_core.scientific_target import BSD, RH  # noqa: E402
 
 
 def _request(operation: str, input_value: dict[str, object]) -> dict[str, object]:
@@ -396,6 +398,35 @@ class MissionOperationContractTests(unittest.TestCase):
         missing_key["input"]["supporting_refs"][0]["selection"]["treatment_ids"] = []
         with self.assertRaises(MissionOperationContractError):
             validate_semantic_request(missing_key)
+
+    def test_candidate_revision_and_successor_examples_reach_each_project(self) -> None:
+        for target in (RH, BSD):
+            with self.subTest(project=target.project_id):
+                bundle = deep_thaw(project_mission_host_model_projection(project_id=target.project_id))
+                guide = bundle["root_tool"]["model_projection"]["usage"]["operation_guides"][RECORD_CANDIDATE]
+                self.assertEqual(guide, deep_thaw(project_model_usage(for_operation=RECORD_CANDIDATE,
+                                                                      project_id=target.project_id)))
+                properties = guide["input_schema"]["properties"]
+                for field in CANDIDATE_IDENTITY_FIELDS:
+                    self.assertIn(field, properties["candidate_id"]["description"])
+                self.assertIn("editorial", properties["candidate_id"]["description"])
+                self.assertIn("Omission drops", guide["purpose"])
+                examples = [example["call"]["input"] for example in guide["examples"]]
+                for item in examples:
+                    request = _request(RECORD_CANDIDATE, item)
+                    self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
+
+                initial, edit, successor, complete = examples
+                self.assertEqual(edit["predecessor"], {"id": initial["candidate_id"], "revision": 1})
+                self.assertEqual({k: v for k, v in edit.items() if k not in ("supporting_refs", "predecessor")},
+                                 {k: v for k, v in initial.items() if k != "supporting_refs"})
+                self.assertEqual(edit["supporting_refs"][:-1], initial["supporting_refs"])
+                self.assertNotIn(edit["supporting_refs"][-1], initial["supporting_refs"])
+                self.assertNotEqual(successor["candidate_id"], edit["candidate_id"])
+                self.assertNotEqual(successor["exact_statement"], edit["exact_statement"])
+                self.assertEqual(successor["predecessor"], {"id": edit["candidate_id"], "revision": 2})
+                self.assertEqual(successor["genealogy"], [{"relation": "successor_of", "candidate": successor["predecessor"]}])
+                self.assertEqual(complete["complete_target_claim"], {"target": target.selector, "disposition": "proof"})
 
     def test_historical_inventory_and_search_scopes_are_queries_not_read_permissions(self) -> None:
         for mode in ("history_inventory", "history_search"):

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, Sequence
 
+from .candidate_revision import CANDIDATE_IDENTITY_FIELDS
 from .context_revision import (
     _validate_scientific_treatment,
     context_reference_key,
@@ -247,8 +248,11 @@ _CONTEXT_RECORD_ID = _prefixed_record_id(
 _CANDIDATE_RECORD_ID = _prefixed_record_id(
     "candidate",
     description=(
-        "The Candidate owner target id in candidate:<identity> form. Use the "
-        "same id to revise an existing Candidate."
+        "Use candidate:<identity>. For a same-ID revision the defining fields must match the current "
+        f"head. These fields are {', '.join(CANDIDATE_IDENTITY_FIELDS)}. Core compares text exactly. "
+        "Even an editorial rewording changes that comparison. Hypotheses and normalization are unordered "
+        "lists of distinct exact strings. To add support, copy the defining fields from the current "
+        "revision. To change one, choose a fresh unused ID and link the claims."
     ),
     examples=("candidate:normalized-obstruction",),
 )
@@ -603,7 +607,11 @@ _COMPLETE_TARGET_CLAIM = _closed(
 _CANDIDATE_INPUT = _closed(
     {
         "candidate_id": _CANDIDATE_RECORD_ID,
-        "predecessor": _CANDIDATE_SELECTOR,
+        "predecessor": {**_CANDIDATE_SELECTOR, "description": (
+            "Select the current head by its unsuffixed ID and revision. For a same-ID edit this "
+            "pins the revision you read. For a new linked ID use the predecessor's current head "
+            "and repeat that exact selector in genealogy. If it advanced, reread before filing."
+        )},
         "proposal_kind": _enum(
             "mathematical_statement",
             "lemma",
@@ -611,8 +619,13 @@ _CANDIDATE_INPUT = _closed(
             "construction",
             "proof_architecture",
         ),
-        "exact_statement": _TEXT,
-        "standing": _CANDIDATE_STANDING,
+        "exact_statement": {**_TEXT, "description": (
+            "Copy the current wording verbatim for a same-ID revision. Put an equivalent explanation "
+            "in the accompanying argument or Evidence. A changed theorem belongs under a fresh linked ID."
+        )},
+        "standing": {**_CANDIDATE_STANDING, "description": (
+            "Give the current mathematical standing and its basis. Either can change on the same proposal."
+        )},
         "mechanism": _TEXT,
         "scope_and_reach": _TEXT,
         "objects": _TEXTS,
@@ -621,7 +634,10 @@ _CANDIDATE_INPUT = _closed(
         "quantifiers": _TEXTS,
         "normalization": _TEXTS,
         "argument_edges": _array(_ARGUMENT_EDGE),
-        "supporting_refs": _array(_CANDIDATE_BASIS_SELECTOR),
+        "supporting_refs": {**_array(_CANDIDATE_BASIS_SELECTOR), "description": (
+            "Supply all support you intend to retain in this revision, including earlier references "
+            "that still apply and any new exact Evidence."
+        )},
         "obligations": _TEXTS,
         "gaps": _TEXTS,
         "objections": _TEXTS,
@@ -630,7 +646,12 @@ _CANDIDATE_INPUT = _closed(
         "discriminators": _TEXTS,
         "limitations": _TEXTS,
         "non_inferences": _TEXTS,
-        "genealogy": _array(_CANDIDATE_GENEALOGY),
+        "genealogy": {**_array(_CANDIDATE_GENEALOGY), "description": (
+            "Describe how this proposal relates to an exact earlier Candidate revision. When filing "
+            "a new ID with an explicit predecessor, include that same ID and revision here. Choose "
+            "the relation that describes the mathematics, such as successor_of or repair_of. A "
+            "historical link can name an older revision here even after its head has advanced."
+        )},
         "complete_target_claim": _COMPLETE_TARGET_CLAIM,
     },
     required=("candidate_id", "proposal_kind", "exact_statement", "standing"),
@@ -1201,6 +1222,17 @@ def _complete_proof_example(target: ScientificTarget) -> Mapping[str, Any]:
     }
 
 
+_TWO_SQUARES_EXAMPLE = {
+    "candidate_id": "candidate:two-squares-mod-four",
+    "proposal_kind": "lemma",
+    "exact_statement": "For all integers a and b, a^2 + b^2 is never 3 modulo 4.",
+    "domain": "All pairs of integers.",
+    "standing": {"status": "open", "basis": "The square residues modulo 4 are 0 and 1."},
+    "supporting_refs": [{"id": "evidence:square-residues-mod-four", "revision": 1}],
+    "limitations": ["This condition alone does not characterize sums of two squares."],
+}
+
+
 _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
     ORIENT: (
         {"label": "Read the current Executive orientation", "input": {}},
@@ -1324,16 +1356,30 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
         },
     ),
     RECORD_CANDIDATE: (
+        {"label": "File an ordinary Candidate with its supporting Evidence", "input": _TWO_SQUARES_EXAMPLE},
         {
-            "label": "Record one ordinary unproved Candidate",
+            "label": "Add independent support to revision 1 of the same claim, retaining its wording and limits",
             "input": {
-                "candidate_id": "candidate:normalized-obstruction",
+                **_TWO_SQUARES_EXAMPLE,
+                "predecessor": {"id": "candidate:two-squares-mod-four", "revision": 1},
+                "supporting_refs": [
+                    *_TWO_SQUARES_EXAMPLE["supporting_refs"],
+                    {"id": "evidence:two-squares-parity-derivation", "revision": 1},
+                ],
+            },
+        },
+        {
+            "label": "File the stronger modulo 8 restriction under a fresh ID linked to the current revision 2",
+            "input": {
+                "candidate_id": "candidate:two-squares-mod-eight",
+                "predecessor": {"id": "candidate:two-squares-mod-four", "revision": 2},
                 "proposal_kind": "lemma",
-                "exact_statement": "The normalized obstruction is positive at n=3.",
-                "standing": {
-                    "status": "open",
-                    "basis": "The exact finite calculation has not been generalized.",
-                },
+                "exact_statement": "For all integers a and b, a^2 + b^2 modulo 8 belongs to {0, 1, 2, 4, 5}.",
+                "domain": "All pairs of integers.",
+                "standing": {"status": "open", "basis": "Adding pairs of square residues modulo 8 also excludes 6."},
+                "supporting_refs": [{"id": "evidence:square-residues-mod-eight", "revision": 1}],
+                "limitations": ["This condition alone does not characterize sums of two squares."],
+                "genealogy": [{"relation": "successor_of", "candidate": {"id": "candidate:two-squares-mod-four", "revision": 2}}],
             },
         },
     ),
@@ -2392,8 +2438,12 @@ _OPERATIONS = (
             "Record an attributable mathematical proposal within your assignment. If it purports "
             "to prove or disprove the Mission's target, file the exact complete_target_claim and available support "
             "immediately. It opens Candidate A1 atomically. Notify the responsible participant "
-            "and Role1 with the returned identity. Revising an existing Candidate requires its "
-            "current maintenance authority."
+            "and Role1 with the returned identity. Revise the same proposal's support, argument, "
+            "gaps or standing with current maintenance authority. Read the current head first and "
+            "submit the full authored content for the next revision. Omission drops an optional "
+            "field from that revision. Carry forward the "
+            "fields you still intend, including qualifications, sources and any complete-target "
+            "declaration that still applies. Use a fresh linked Candidate for a changed defining field."
         ),
         "noncanonical_candidate_state",
         False,
