@@ -21,16 +21,17 @@ Mission artifacts remain provenance; they are not current contract owners.
 
 ## Selected organization and supported contracts
 
-[Mission organization](Mission_Organization.md) owns the selected target of one
-continuing RH-wide Role1, substantially autonomous investigation executives,
-their researchers and helpers, and shared scientific ownership. Its
+[Mission organization](Mission_Organization.md) assigns overall responsibility
+for the selected Mission objective to one continuing Role1. It defines the
+substantial autonomy of investigation executives and how Role1, executives,
+researchers and helpers share ownership of scientific work. Its
 [agent interfaces](Mission_Organization/Agent_Interfaces.md) and
 [concurrent change](Mission_Organization/Concurrent_Change.md) chapters specify
 the action meanings and responsibility boundaries the executable contracts
-must preserve. The participant implementation below is source under
-qualification as of October 29; documentation and source presence do not
-install a role or broaden a deployed caller's permissions. The still-deployed
-opening90f6 release and its evidence remain separately recorded in [Status](Status.md).
+must preserve. Source qualification was underway on October 29 while RH ran
+its opening90f6 release. [Status](Status.md) identifies current and parked
+deployments. A participant's authority comes from the installed release and
+its Mission authorization.
 
 The selected inspection and attention extension connects attributable work to
 continuing responsibilities through expandable exact reads, meaningful arrivals
@@ -1154,9 +1155,10 @@ digit-initial Evidence identity returned by the Evidence writer. The citation
 binds the same owner, revision and digest as any other Evidence citation. The
 Candidate's own identity starts with a letter. Earlier revisions keep their
 exact schema bytes, digest and mathematical meaning. The optional
-`complete_target_claim` records the Candidate author's semantic assertion that
-the exact Candidate purports to prove or disprove RH; it has no truth or
-Admission authority. Presence of that field requires the Store to atomically
+`complete_target_claim` records the author's assertion that the exact
+Candidate proves or disproves the conjecture named by the selected Mission
+objective. The assertion carries no truth or Admission authority. Presence
+of that field requires the Store to atomically
 retain the Candidate and OPEN A1. Proof completeness, Evidence linkage, review
 state, confidence, and source readiness are not Candidate/A1 prerequisites.
 Existing structural validation, applicable participant or retained Executive
@@ -1168,10 +1170,10 @@ revision may explicitly correct or demote current complete-target reach with a
 mathematical basis. The prior revision and its A1 remain immutable history and
 cannot be erased or silently resolved by that correction.
 
-Role1 assesses the strongest warranted combined reach of available mathematics
-throughout its RH-wide research, including newly understood relationships among
-retained results. Before intentionally handing off an epoch containing consequential
-target-facing mathematical changes, it considers their combined reach with
+Role1 assesses what the available mathematics establishes toward the selected
+Mission objective, including what follows from newly understood relationships
+among retained results. Before intentionally handing off an epoch containing
+consequential target-facing mathematical changes, it considers their combined reach with
 exact current or historical owner mathematics those changes make applicable
 and routes any resulting complete claim from itself or any descendant through
 `record_candidate`. This creates no persisted recognition fact, mandatory
